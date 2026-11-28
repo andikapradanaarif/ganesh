@@ -100,11 +100,15 @@ fn normalize_date(s: &str) -> String {
     }
 }
 
+// Official LoCoMo category mapping, verified directly against
+// fixtures/benchmarks/locomo10.json: cat1 = multi-hop (n=282, 276
+// multi-evidence), cat2 = temporal (n=321), cat3 = open-domain (n=96),
+// cat4 = single-hop (n=841), cat5 = adversarial (n=446).
 const CATEGORY_NAMES: &[(&str, &str)] = &[
-    ("1", "single-hop"),
+    ("1", "multi-hop"),
     ("2", "temporal"),
-    ("3", "multi-hop"),
-    ("4", "open-domain"),
+    ("3", "open-domain"),
+    ("4", "single-hop"),
     ("5", "adversarial"),
 ];
 
