@@ -1639,7 +1639,18 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         None
     };
     let qa_margin = debug.trace.qa_margin.unwrap_or(0.0) as f64;
-    let confidence = if debug.idf_union_coverage >= 0.9 && qa_margin >= 0.5 {
+    // Confidence calibration levers (dev-tuned): a supported claim needs both
+    // strong coverage and a clear extraction margin; anything weaker is
+    // honestly uncertain rather than confidently wrong.
+    let supported_margin: f64 = std::env::var("GANESH_SUPPORTED_MARGIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    let supported_coverage: f64 = std::env::var("GANESH_SUPPORTED_COVERAGE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.9);
+    let confidence = if debug.idf_union_coverage >= supported_coverage && qa_margin >= supported_margin {
         "supported"
     } else {
         "uncertain"

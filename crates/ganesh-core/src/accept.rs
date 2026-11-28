@@ -1425,9 +1425,17 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
         trace.qa_span = best_span.clone();
         // Inert when the verifier is absent (no verdict obtained on any
         // passage): negative-infinity is the no-data sentinel, not evidence.
-        if extractive && max_margin.is_finite() && max_margin < 0.0 {
+        // The abstention threshold is env-tunable for calibration: SQuAD-style
+        // span-vs-null margins near zero are weak-extraction territory where
+        // adversarially plausible but unanswerable questions cluster; the
+        // calibrated default is set from dev measurements, never held-out data.
+        let unanswerable_threshold: f32 = std::env::var("GANESH_QA_UNANSWERABLE_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        if extractive && max_margin.is_finite() && max_margin < unanswerable_threshold {
             trace.reasons.push(format!(
-                "qa-unanswerable: max span-vs-null margin {max_margin:.2} below threshold 0.00 (best span `{best_span}`)"
+                "qa-unanswerable: max span-vs-null margin {max_margin:.2} below threshold {unanswerable_threshold:.2} (best span `{best_span}`)"
             ));
         }
 
