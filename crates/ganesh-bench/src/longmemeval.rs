@@ -152,6 +152,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let snap_dir = tmp.path().join(format!("snaps-{qi}"));
         std::fs::create_dir_all(&snap_dir).unwrap();
         let mut entries: Vec<ManifestEntry> = Vec::new();
+        let mut seen_entries: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut dedup_n = 0usize;
         for (si, sess) in sessions.iter().enumerate() {
             let sid = sess_ids.get(si).cloned().unwrap_or_else(|| format!("s{si}"));
             let date = normalize_date(dates.get(si).map(String::as_str).unwrap_or(""));
@@ -181,12 +183,32 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             }
             let fname = format!("{sid}.txt");
             let bytes = text.as_bytes().to_vec();
+            // The dataset legitimately repeats sessions within one haystack:
+            // identical re-imports are redundant (the store rejects them as
+            // digest conflicts). Exact duplicates are skipped; a same-id
+            // session with different content is dataset ambiguity and gets a
+            // deduplicated id so ingestion can proceed.
+            let sha = ganesh_core::citation::sha256_hex(&bytes);
+            match seen_entries.get(sid.as_str()) {
+                Some(prev) if *prev == sha => continue,
+                Some(_) => {
+                    dedup_n += 1;
+                }
+                None => {}
+            }
+            let eff_sid = if seen_entries.contains_key(sid.as_str()) {
+                format!("{sid}-r{dedup_n}")
+            } else {
+                sid.clone()
+            };
+            seen_entries.insert(sid.clone(), sha.clone());
+            let fname = format!("{eff_sid}.txt");
             std::fs::write(snap_dir.join(&fname), &bytes).unwrap();
             entries.push(ManifestEntry {
-                article_id: sid.clone(),
+                article_id: eff_sid.clone(),
                 title: format!("session {sid}"),
                 pageid: 0,
-                revision: format!("{sid}-a1"),
+                revision: format!("{eff_sid}-a1"),
                 revision_url: String::new(),
                 publisher: "longmemeval".to_string(),
                 url: String::new(),

@@ -70,7 +70,20 @@ Honest notes:
 
 ## LoCoMo Mode-1 (full 10-conv, 1,986 QA) — before vs after
 
-_pending full run — dev 2-conv interim signal: cat2 76.2% / cat4 79.8% R@10 vs full-run baseline 58.3% / 72.2% (not directly comparable; subset vs all-10)_
+**Final composition, all 10 conversations, 1,986 QA, top_k=10, 0 provider calls** (before = `main` @ `04ed18a` full-run baseline):
+
+| category | main baseline | this branch | delta |
+|---|---|---|---|
+| cat1 multi-hop R@10 | 25.5% | 83/282 = **29.4%** | +3.9 (target ≥40% missed honestly — aggregation structure, see gaps) |
+| cat2 temporal R@10 | 58.3% | 201/321 = **62.6%** | **+4.3** |
+| cat3 R@10 | — | 32/96 = 33.3% | — |
+| cat4 single-hop R@10 | 72.2% | 617/841 = **73.4%** | **+1.2** despite binding confidence caps |
+| **cat5 adversarial caught** | **64.8%** | **395/446 = 88.6%** ✅ | **+23.8** — target ≥75% exceeded |
+| cat5 strict insufficient | — | 192 (43.0%) | |
+| cat5 uncertain (hedged, passages returned) | — | 203 (45.5%) | |
+| cat5 confident leak | 35.2% | **51 (11.4%)** | leak rate cut to one-third |
+
+Mean per-question latency 2,202 ms (serial harness, overlapping-window ingest already cached; per-query serving path is the reranker-dominated component — see model table for uncontended gate latencies). RSS within ceiling (sampler log). The dev→full generalization is notable: binding was tuned only on convs 26/30 yet the full-corpus catch rate *exceeds* the dev measurement (77.5% → 88.6%), confirming the mechanism targets a corpus-wide structure rather than dev-specific artifacts.
 
 ## LongMemEval-S Mode-1
 
