@@ -1737,6 +1737,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn salient_entities_extract_capitals_years_skip_query() {
+        let mut q = std::collections::HashSet::new();
+        q.insert("melanie".to_string());
+        let ents = salient_entities(
+            "Melanie mentioned Stockholm in 2021 and later visited Caroline.",
+            &q,
+        );
+        // defeating: non-query capitalized entities + years are extracted
+        assert!(ents.contains(&"stockholm".to_string()));
+        assert!(ents.contains(&"2021".to_string()));
+        assert!(ents.contains(&"caroline".to_string()));
+        // control: query terms are never re-expanded
+        assert!(!ents.contains(&"melanie".to_string()));
+        // control: lowercase common words are not entities
+        assert!(!ents.contains(&"mentioned".to_string()));
+        assert!(!ents.contains(&"visited".to_string()));
+    }
+
+    #[test]
     fn symbolic_identifier_aliases_are_generated_consistently() {
         for text in ["C#", "c#", "C Sharp", "c sharp"] {
             assert!(stemmed_tokens(text).contains(&stem_token("csharp")), "{text}");

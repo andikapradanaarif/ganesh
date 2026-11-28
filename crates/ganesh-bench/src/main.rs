@@ -666,6 +666,9 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
         latency_mcp_ms: f64,
         response_bytes_rest: usize,
         response_bytes_mcp: usize,
+        qa_margin: Option<f64>,
+        idf_union_coverage: Option<f64>,
+        confidence: String,
     }
 
     // Fixture validation (issue #165): an answerable question whose key

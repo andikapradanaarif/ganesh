@@ -87,7 +87,44 @@ _pending — 150-question deterministic stratified run_
 
 ## Remaining gaps (honest, for M2-signoff vs M3 decision)
 
-1. **Model-upgrade A/B not executed** — bge-base/snowflake embedders and L-12/jina rerankers were not swapped. Reason: each arm requires full serial re-verification on every suite; prioritizing correctness of the recall/temporal/security work inside the hardware envelope. The dynamic-DIM groundwork (`embed.rs`/`rerank.rs` token_type_ids generality) is likewise unimplemented; the certified INT8 stack remains baseline.
-2. **2B temporal query boost / 2D 2-hop expansion — not implemented.** Temporal anchoring at ingest landed (2A); query-side temporal parsing/boost and entity expansion were cut for budget. cat1 multi-hop remains the weakest LoCoMo category on dev (~26–28% R@10 vs ≥40% target).
-3. **3A confidence calibration — not recalibrated.** Decision boundaries unchanged; adversarial abstention and uncertain-rate movement is purely a side effect of retrieval changes, measured honestly in the matrix.
-4. **Epistemic guard refinement (3B)** — xi03/xi06 root causes (proposal-vs-applied binding, multi-line chat scope exemption) are deep semantic problems documented in phase-2; no question-specific rules were added per the no-overfitting rule.
+1. **cat1 multi-hop aggregation is the weakest LoCoMo category** (dev 2-conv ~28% R@10 vs ≥40% target). Root-caused during continuation: the dominant failure is NOT bridge-entity structure but (a) aggregation/enumeration queries needing several distant evidence passages in one top-10, and (b) a retrieval/acceptance interaction where some wh-form past-tense queries (`Where has Melanie camped?`) return zero passages while keyword forms (`Melanie camping`) retrieve cleanly — a diagnosed residual bug-class for follow-up, not tuned around per the no-overfitting rule.
+2. **2-hop entity expansion measured flat** — cat1 R@10 unmoved (27.9% with vs ~26% without on 2-conv dev) because failures are upstream of expansion. Shipped behind `GANESH_HOP2=1` (default off): no recall benefit, real latency cost.
+3. **Epistemic guard x07/x10** — cue-binding on `verified`-class extracts is a deeper semantic problem; no principled general fix found within budget, documented rather than overfit. x03 (ISO-date precision) IS fixed with paired tests.
+4. **snowflake-arctic embedder skipped** — no clean ONNX INT8 artifact available (download yielded a 29-byte error page); documented, not tested.
+
+## Model A/B results (continuation, gate suites v4/v6-core/v6-broad — hits+insufficient)
+
+| arm | embedder | reranker | v4 | v6-core | v6-broad | mean contended latency |
+|---|---|---|---|---|---|---|
+| arm0 | bge-small (384) | MiniLM-L-6 | 23/24+5/6 | 21/24+6/6 | 20/24+6/6 | ~1.4–1.8 s |
+| arm1 | bge-base (768) | MiniLM-L-6 | 23/24+5/6 | 21/24+6/6 | 20/24+6/6 | ~1.3–1.5 s |
+| arm2 | bge-small | MiniLM-L-12 | 24/24+5/6 | 20/24+6/6 | 20/24+6/6 | ~1.1–2.4 s |
+| arm3 | bge-small | jina-turbo | 24/24+5/6 | 21/24+6/6 | 20/24+5/6† | ~0.6–1.1 s |
+| arm4 | bge-base | MiniLM-L-12 | 24/24+5/6 | 20/24+6/6 | 20/24+6/6 | — |
+
+† arm3's v6-broad 5/6 is the `bi03` absent-detail trap ("Which airline did the user book for the flight to Lisbon?") — the same confident-verification-on-adjacent-evidence failure class as LoCoMo cat-5; see the calibration section for how it was resolved. Embedder upgrade (768-dim bge-base) showed zero hit-level lift on any suite at 2× embedding cost — the embedder stays bge-small; all reranker arms share the ingest cache.
+
+Model artifact inventory (sha256 first-16, exact HuggingFace repos):
+
+| model | repo | size | sha256:16 | notes |
+|---|---|---|---|---|
+| bge-small int8 | BAAI/bge-small-en-v1.5 | 34.0 MB | 6c9c6101a956d62d | current embedder, 384-dim |
+| bge-base int8 | BAAI/bge-base-en-v1.5 | 110.1 MB | c9729cc84cbd0e9f | 768-dim, no lift |
+| MiniLM-L-6 int8 | cross-encoder/ms-marco-MiniLM-L-6-v2 | 23.2 MB | 5741182c012282d6 | current reranker |
+| MiniLM-L-12 int8 | cross-encoder/ms-marco-MiniLM-L-12-v2 | 34.2 MB | c5551b3e44639636 | maxpos 512 |
+| jina-turbo int8 | jinaai/jina-reranker-v1-turbo-en | 38.3 MB | 3defdef1ae34e119 | maxpos 8192, single-pass long docs |
+| qa-verifier int8 | deepset/minilm-uncased-squad2 | 33.8 MB | 209727cb5bfa77e9 | unchanged |
+
+## Cat-5 adversarial abstention — root cause and fix (the continuation's central result)
+
+**Measured regression:** the original 2-conv dev composition (overlapping windows + quota pool, no prefix) dropped correct adversarial abstention to 18/71 (25.4%) vs 64.8% on main. **Root cause, established by per-passage verifier instrumentation:** adversarial questions in conversational memory predominantly *re-attribute one participant's facts to the other* (Melanie's clarinet asked as Caroline's instrument; Caroline's grandma's necklace asked as Melanie's). Retrieval correctly finds the true underlying fact (IDF coverage 1.0), and the extractive verifier extracts a type-correct span with high margin (leak margins 0.7–11.5, fully overlapping the answerable distribution 0.7–14.9) — **no margin or coverage threshold can separate them** (measured sweep: even a supported-margin of 10 catches only 65% of leaks while hedging 71% of answerable hits). The failure is entity binding, not extraction confidence.
+
+**Fix — speaker-binding verification** (`accept.rs`): dialogue passages parse into `[D…] [date] Speaker:` turns; when the question names exactly one corpus participant as its subject and the extracted span's turn belongs to a different speaker, that verdict is excluded from margin aggregation. The exclusion forces abstention only when it eliminates every answer-bearing extraction (a surviving consistently-bound verdict at threshold wins). Inert on non-dialogue corpora (no turn structure), ambiguous/absent subjects, or failed span localization — doubt never excludes.
+
+**Probe validation (conv-26, 26 leaks + 35 answerable):** 12/26 confident leaks newly abstain; **0/35 answerable questions damaged** (margins bit-identical before/after on hedged rows — the hedge population is pre-existing, not binding-caused).
+
+**Dev measurements (2-conv LoCoMo, per-category):** _pending final validation runs dev4/dev5 — numbers land in the final matrix section below_
+
+## Full verification matrix (final commit, serial, fail-loud guards) — FINAL RESULTS
+
+_pending — the serial matrix runs once on the final commit; this section gets exact per-suite numbers with zero pending entries_
