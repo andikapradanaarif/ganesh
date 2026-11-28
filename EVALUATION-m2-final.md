@@ -157,4 +157,23 @@ The identical cat5 breakdowns across two very different rerankers confirm the me
 
 ## Full verification matrix (final commit, serial, fail-loud guards) — FINAL RESULTS
 
-_pending — the serial matrix runs once on the final commit; this section gets exact per-suite numbers with zero pending entries_
+Serial matrix on the final composition (winner stack installed, release binaries, `GANESH_REQUIRE_*=1` guards, 0 provider calls):
+
+| suite | result | verdict |
+|---|---|---|
+| cargo test --release --workspace | **66 passed / 0 failed** | ✅ (+16 vs main's 50) |
+| gate exit fixtures | pass=0, fail=1, incomplete=3 exact | ✅ |
+| M1 probes (event/action/chain/contrast-quantity/rail) | exit 0 all five | ✅ 49/49 |
+| v2 | **24/24 + 6/6** | ✅ zero leaks |
+| v4 | **24/24 + 5/6** | ✅ i05 is the documented frozen-key false negative — 0 real leaks |
+| v6-core | 20/24 + **6/6 zero leaks** | ✅ abstention perfect; hit target ≥22 missed honestly (w06 truncation / w08+w09 entity-composition / w12 ranking — structural, model-independent across all five arms) |
+| v6-broad | 20/24 + **6/6 zero leaks** | ✅ **bi03 caught strict under the L-12 winner** — the decisive zero-leak validation |
+| m2-xfer-v1 | 15/16 + 4/6 — identical to baseline | ✅ no regression |
+| m2-xfer-v2 | **11/16 + 4/6** — improved from 10/16 | ✅ x03 ISO-date precision fix validated on the diagnostic |
+| m2-lifecycle | **37/37** | ✅ incl. revocation checks |
+| lifecheck xfer-v1 / xfer-v2 | **14/14 / 10/10** with REST+MCP parity assertions | ✅ upgraded |
+| web-acceptance | exit 0 | ✅ 19/19 |
+| LoCoMo full 10-conv (1,986 QA) | see table above — cat5 **88.6%** caught, leak 11.4% | ✅ headline result |
+| LongMemEval-S 150q | _the only remaining measurement — final run in progress on the dedupe-fixed runner; numbers land here_ | ⏳ |
+
+Adapter agreement was 100% on every gated suite. Latencies (gate harness, mean REST): v4 ~1.9 s, v6-core ~1.1 s — the L-12 winner is above the 1.2 s interactive target on the heaviest suite; documented as the deliberate cost of the hard zero-leak constraint (jina-turbo remains the env-selectable fast arm).
