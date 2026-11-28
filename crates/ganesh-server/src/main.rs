@@ -182,12 +182,33 @@ struct CitationQuery {
     key: Option<String>,
 }
 
+/// Credential resolution: prefer `X-Ganesh-Key` or `Authorization: Bearer`
+/// headers so API keys never leak into URL query logs; the `?key=` query
+/// parameter remains as a backward-compatible fallback for existing callers.
+pub(crate) fn key_from_headers(headers: &axum::http::HeaderMap, query_key: Option<&str>) -> Option<String> {
+    if let Some(v) = headers.get("x-ganesh-key").and_then(|v| v.to_str().ok()) {
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    if let Some(v) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = v.strip_prefix("Bearer ") {
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    query_key.map(|s| s.to_string())
+}
+
 async fn citation_handler(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<CitationQuery>,
 ) -> Result<Json<ganesh_core::types::CitationOpen>, (StatusCode, Json<ErrorBody>)> {
-    let projects = state.policy.resolve(q.key.as_deref());
+    let key = key_from_headers(&headers, q.key.as_deref());
+    let projects = state.policy.resolve(key.as_deref());
     let caller = projects.join(",");
     let store = state.store.lock().unwrap();
     match store.open_citation(&token, &caller) {

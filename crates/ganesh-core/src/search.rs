@@ -602,6 +602,7 @@ pub struct CandidateRow {
     pub source_type: String,
     pub author: String,
     pub claim_key: String,
+    pub authority: i64,
 }
 
 impl CorpusView {
@@ -759,7 +760,10 @@ impl CorpusView {
             let Some((index_text, revision, section, text, article_id, title, occurred, stype, author)) = row else {
                 continue;
             };
-            let claim_key = eligible_revs.get(&revision).map(|m| m.claim_key.clone()).unwrap_or_default();
+            let (claim_key, authority) = eligible_revs
+                .get(&revision)
+                .map(|m| (m.claim_key.clone(), m.authority))
+                .unwrap_or_default();
             candidates.push(CandidateRow {
                 passage_id,
                 score: bm25_score,
@@ -774,6 +778,7 @@ impl CorpusView {
                 source_type: stype,
                 author,
                 claim_key,
+                authority,
             });
         }
         if candidates.is_empty() {
@@ -1441,18 +1446,53 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         }
     }
 
-    // Conflicting-evidence detection: two eligible, non-superseding revisions
-    // sharing one claim key among the selected evidence means equally
-    // authoritative incompatible claims — surface both, never pick a winner.
-    let mut claim_revs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = std::collections::BTreeMap::new();
+    // Conflicting-evidence detection with authority precedence: revisions
+    // sharing one claim key among the selected evidence conflict only when
+    // the TOP authority is tied — a unique highest-authority claim wins and
+    // lower-authority passages of that claim are retired from the answer,
+    // matching the documented "supersession follows authority" semantics.
+    let mut claim_auths: std::collections::BTreeMap<String, Vec<(String, i64)>> = std::collections::BTreeMap::new();
     for h in &hits {
         if let Some(row) = view.candidates.iter().find(|c| c.passage_id == h.passage_id) {
             if !row.claim_key.is_empty() {
-                claim_revs.entry(row.claim_key.clone()).or_default().insert(row.revision.clone());
+                let e = claim_auths.entry(row.claim_key.clone()).or_default();
+                if !e.iter().any(|(r, _)| *r == row.revision) {
+                    e.push((row.revision.clone(), row.authority));
+                }
             }
         }
     }
-    let conflicted = claim_revs.values().any(|set| set.len() > 1);
+    let mut conflicted = false;
+    let mut loser_revs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for members in claim_auths.values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let max_auth = members.iter().map(|(_, a)| *a).max().unwrap_or(0);
+        let winners: Vec<&String> = members
+            .iter()
+            .filter(|(_, a)| *a == max_auth)
+            .map(|(r, _)| r)
+            .collect();
+        if winners.len() > 1 {
+            conflicted = true;
+        } else {
+            for (r, a) in members {
+                if *a < max_auth {
+                    loser_revs.insert(r.clone());
+                }
+            }
+        }
+    }
+    if !loser_revs.is_empty() {
+        hits.retain(|h| {
+            view.candidates
+                .iter()
+                .find(|c| c.passage_id == h.passage_id)
+                .map(|c| !loser_revs.contains(&c.revision))
+                .unwrap_or(true)
+        });
+    }
 
     let margin = if debug.rerank_scores.len() >= 2 {
         Some((debug.rerank_scores[0].1 - debug.rerank_scores[1].1) as f64)

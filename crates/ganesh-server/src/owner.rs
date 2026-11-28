@@ -44,9 +44,10 @@ pub struct ListQuery {
 
 pub async fn list_revisions_handler(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, q.key.as_deref())?;
+    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
     let rows = store::list_revisions(
         &guard,
@@ -62,9 +63,10 @@ pub async fn list_revisions_handler(
 pub async fn revision_detail_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, q.key.as_deref())?;
+    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
     let rows = store::list_revisions(&guard, &projects, "", "", "", "");
     let Some(row) = rows.iter().find(|r| r.revision == id) else {
@@ -82,9 +84,10 @@ pub async fn revision_detail_handler(
 pub async fn revision_timeline_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, q.key.as_deref())?;
+    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
     // Access rule: the timeline is visible only when the revision itself is
     // visible to this caller (or was before deletion — deleted revisions show
@@ -266,9 +269,10 @@ pub async fn withdraw_revision_handler(
 pub async fn delete_source_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let _projects = authorize(&state, q.key.as_deref())?;
+    let _projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
     match store::delete_source(&guard, &id) {
         Ok((revs, passages)) => Ok(Json(json!({
