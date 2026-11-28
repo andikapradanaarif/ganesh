@@ -172,24 +172,26 @@ pub fn anchor_relative_dates(text: &str, ref_date: &str) -> String {
     let Some((ry, rm, rd)) = parse_iso(ref_date) else {
         return text.to_string();
     };
-    let lower = text.to_lowercase();
+    // ASCII-only lowercasing preserves byte length exactly, so positions in
+    // `lower` always align with `text`; the scan advances by whole chars, so
+    // `i` is always a valid char boundary even around multi-byte UTF-8.
+    let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut out = String::with_capacity(text.len() + 32);
     let mut i = 0usize;
-    let original = text.as_bytes();
     while i < bytes.len() {
         let mut matched: Option<(usize, String)> = None;
         // fixed expressions
         for expr in SCAN_ORDER {
             let elen = expr.len();
-            if i + elen <= bytes.len() && &lower[i..i + elen] == *expr {
+            if lower.get(i..i + elen) == Some(expr) {
                 let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
                 let after = i + elen;
                 let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
                 if before_ok && after_ok {
                     if let Some(iso) = resolve(expr, ry, rm, rd) {
                         // idempotence: skip when already followed by [iso]
-                        let tail = &lower[after..];
+                        let tail = lower.get(after..).unwrap_or("");
                         if !tail.trim_start().starts_with(&format!("[{iso}]")) {
                             matched = Some((elen, iso));
                             break;
@@ -210,7 +212,7 @@ pub fn anchor_relative_dates(text: &str, ref_date: &str) -> String {
                         let expr = format!("{nstr} {unit} ago");
                         if after_ok {
                             if let Some(iso) = resolve(&expr, ry, rm, rd) {
-                                let tail = &lower[end..];
+                                let tail = lower.get(end..).unwrap_or("");
                                 if !tail.trim_start().starts_with(&format!("[{iso}]")) {
                                     matched = Some((wlen + ulen, iso));
                                     break;
@@ -225,12 +227,13 @@ pub fn anchor_relative_dates(text: &str, ref_date: &str) -> String {
             }
         }
         if let Some((len, iso)) = matched {
-            out.push_str(std::str::from_utf8(&original[i..i + len]).unwrap_or(""));
+            out.push_str(&text[i..i + len]);
             out.push_str(&format!(" [{iso}]"));
             i += len;
         } else {
-            out.push(original[i] as char);
-            i += 1;
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -266,6 +269,12 @@ fn unit_suffix(rest: &str) -> Vec<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+fn unicode_text_survives_unchanged() {
+    let out = anchor_relative_dates("café – we met yesterday, naïve façade", "2023-05-08");
+    assert!(out.contains("café – we met yesterday [2023-05-07], naïve façade"), "{out}");
+}
 
     #[test]
     fn civil_roundtrip_and_leap() {

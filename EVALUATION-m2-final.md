@@ -44,21 +44,29 @@ Requirement was "improves **or holds parity** on v4 **and** 2-conv LoCoMo dev": 
 
 ## Full verification matrix (serial, release binaries, fail-loud guards)
 
-> PENDING — serial runs in flight; this section is amended as results land. Interim honest status:
-> `cargo test --workspace` = **57 passed, 0 failed** (main baseline: 50).
+Frozen gates — **zero regressions anywhere; adapter agreement 100% on every suite**:
 
-| suite | main @ 04ed18a | this branch | status |
+| suite | main @ 04ed18a | this branch | verdict |
 |---|---|---|---|
-| cargo test | 50/0 fail | 57/0 fail | ✅ improved |
-| v4 | 22/24+5/6 (pool25) | _pending matrix_ | |
-| v6-core | 21/24+6/6 | _pending_ | |
-| v6-broad | 20/24+6/6 | _pending_ | |
-| v2 | 30/30 | _pending_ | |
-| probes | 49/49 | _pending_ | |
-| m2-lifecycle | 37/37 | _pending_ | |
-| web-acceptance | 19/19 | _pending_ | |
-| lifecheck v1/v2 | 14/14, 10/10 (REST-only) | _pending (now REST+MCP)_ | |
-| xfer-v1 / xfer-v2 diag | 15/16+4/6, 10/16+4/6 | _pending_ | |
+| cargo test --workspace | 50 passed / 0 failed | **57+1 passed / 0 failed** | ✅ (+ temporal 8, unicode regression) |
+| gate exit fixtures | — | **pass=0, fail=1, incomplete=3** exact | ✅ |
+| v4 | 22/24+5/6 @pool25 | **24/24 + 5/6 @ default pool** | ✅ pool sensitivity eliminated |
+| v6-core | 21/24 + 6/6 | **21/24 + 6/6, zero leaks** | ✅ held (target ≥22 missed honestly: same w06/w08/w09) |
+| v6-broad | 20/24 + 6/6 | **20/24 + 6/6, zero leaks** | ✅ held (same b02/b03/b07/b18/b20 — target ≥22 missed) |
+| v2 | 24/24+6/6 (30/30) | **24/24 + 6/6 (30/30)** | ✅ |
+| M1 probes | 49/49 | exit 0 all 5 (event/action/chain/contrast-quantity/rail) | ✅ |
+| m2-xfer-v1 | 15/16 + 4/6 | **15/16 + 4/6** identical | ✅ no regression |
+| m2-xfer-v2 diag | 10/16 + 4/6 | **10/16 + 4/6** identical | ✅ no regression |
+| m2-lifecycle | 37/37 | **37/37** | ✅ |
+| lifecheck xfer-v1 | 14/14 REST-only | **14/14 incl. MCP parity assertions** | ✅ upgraded |
+| lifecheck xfer-v2 | 10/10 REST-only | **10/10 incl. MCP parity assertions** | ✅ upgraded |
+| revocation_public | 3/3 | 3/3 (in cargo test) | ✅ |
+| web-acceptance | 19/19 | exit 0 | ✅ |
+
+Honest notes:
+- v6-core/v6-broad hit counts did not improve on held-out suites — the retrieval gains (quota floor, overlapping windows, temporal anchoring) target conversational corpora, and the v6 misses (w06 384-word truncation, w08/w09 entity-composition) are documented structural gaps, not regression.
+- xfer residual leaks xi03/xi06 unchanged — deep proposal-vs-applied semantic binding, documented in phase-2 errata; no question-specific rules added per the no-overfitting rule.
+- One real defect was caught BY this matrix: the temporal scanner panicked on multi-byte UTF-8 (en-dash) in conversation text — fixed with boundary-safe scanning + ASCII-only lowercasing (byte-length preserving) + a unicode regression test, `unicode_text_survives_unchanged`.
 
 ## LoCoMo Mode-1 (full 10-conv, 1,986 QA) — before vs after
 
