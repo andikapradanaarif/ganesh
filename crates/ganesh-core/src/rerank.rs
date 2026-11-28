@@ -20,6 +20,9 @@ use tokenizers::Tokenizer;
 struct CrossEncoder {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
+    /// Whether the ONNX graph takes token_type_ids (MiniLM yes; Jina/RoBERTa/
+    /// DeBERTa no) — input tuples are built accordingly.
+    has_types: bool,
 }
 
 static MODEL: OnceLock<Option<CrossEncoder>> = OnceLock::new();
@@ -45,12 +48,20 @@ fn load() -> Option<CrossEncoder> {
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(std::env::var("GANESH_ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
         .commit_from_file(weights).ok()?;
-    Some(CrossEncoder { session: Mutex::new(session), tokenizer })
+    let has_types = session.inputs.iter().any(|i| i.name == "token_type_ids");
+    Some(CrossEncoder { session: Mutex::new(session), tokenizer, has_types })
 }
 
 fn encode_pair(tok: &Tokenizer, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     let q_trunc: String = question.split_whitespace().take(64).collect::<Vec<_>>().join(" ");
-    let p_trunc: String = passage.split_whitespace().take(384).collect::<Vec<_>>().join(" ");
+    // Passage truncation is env-parameterized: longer-context rerankers
+    // (jina-reranker-v1-turbo-en handles 1024+ tokens) can ingest whole
+    // passages instead of clipping at 384 words.
+    let p_take: usize = std::env::var("GANESH_RERANK_PASSAGE_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(384);
+    let p_trunc: String = passage.split_whitespace().take(p_take).collect::<Vec<_>>().join(" ");
     let encoding = match tok.encode((q_trunc.as_str(), p_trunc.as_str()), true) {
         Ok(e) => e,
         Err(_) => return (vec![], vec![], vec![]),
@@ -113,7 +124,11 @@ pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
             let types_t = Tensor::from_array((shape.clone(), types_flat)).ok()?;
             let mask_t = Tensor::from_array((shape, mask_flat)).ok()?;
             let mut session = enc.session.lock().ok()?;
-            let outputs = session.run(ort::inputs![ids_t, mask_t, types_t]).ok()?;
+            let outputs = if enc.has_types {
+                session.run(ort::inputs![ids_t, mask_t, types_t]).ok()?
+            } else {
+                session.run(ort::inputs![ids_t, mask_t]).ok()?
+            };
             let (_shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
             for pos in 0..(end - start) {
                 out[start + pos] = data.get(pos).cloned().unwrap_or(0.0);

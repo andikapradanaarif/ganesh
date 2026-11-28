@@ -155,6 +155,8 @@ async fn search_handler(
             confidence: "insufficient_context".to_string(),
             top_margin: None,
             effective_time: t.to_string(),
+            qa_margin: None,
+            idf_union_coverage: None,
         };
         let view = {
             let guard = state2.store.lock().unwrap();
@@ -173,6 +175,8 @@ async fn search_handler(
         confidence: "insufficient_context".to_string(),
         top_margin: None,
         effective_time: as_of.clone(),
+        qa_margin: None,
+        idf_union_coverage: None,
     });
     Json(response)
 }

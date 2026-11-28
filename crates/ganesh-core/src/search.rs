@@ -605,6 +605,34 @@ pub struct CandidateRow {
     pub authority: i64,
 }
 
+
+/// Deterministic salient-entity extraction for hop-2 expansion: capitalized
+/// mid-sentence tokens (skipping sentence-initial position heuristically),
+/// 4-digit years, and ISO dates, minus anything already in the query. Purely
+/// lexical, zero LLM.
+fn salient_entities(text: &str, query_tokens: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (pos, raw) in text.split_whitespace().enumerate() {
+        let tok = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        if tok.len() < 2 {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if query_tokens.contains(&lower) {
+            continue;
+        }
+        let is_year = tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) && tok.starts_with(|c| c == '1' || c == '2');
+        let is_capital = tok.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) && pos > 0;
+        if (is_year || is_capital) && !out.contains(&lower) {
+            out.push(lower);
+        }
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
 impl CorpusView {
     /// Runs every SQLite read the pipeline needs. `terms` are the already-
     /// normalized query terms (the FTS MATCH expression derives from them).
@@ -684,6 +712,69 @@ impl CorpusView {
             }
         }
 
+        // ---- lightweight local 2-hop entity expansion (workstream 2D) ----
+        // Conversational/multi-hop mode only (top_k > 3, so strict top_k = 3
+        // factual gates stay bit-identical): extract salient non-query entity
+        // terms from the hop-1 top-3 lexical passages, run ONE local lexical
+        // expansion query, and admit up to 10 connected eligible passages
+        // into the fusion pool at a floor rank — the cross-encoder decides
+        // whether they matter, recall is what improves.
+        let mut hop2_pids: Vec<String> = Vec::new();
+        if cfg.top_k > 3 && !bm25_hits.is_empty() {
+            let top3: Vec<String> = bm25_hits.iter().take(3).map(|(p, _)| p.clone()).collect();
+            let mut entity_terms: Vec<String> = Vec::new();
+            if !top3.is_empty() {
+                let marks = top3.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT p.id, p.text FROM passages p WHERE p.id IN ({marks})"
+                );
+                if let Ok(mut estmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = top3.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(erows) = estmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    }) {
+                        let query_tokens: std::collections::HashSet<String> = terms.iter().cloned().collect();
+                        for row in erows.flatten() {
+                            for ent in salient_entities(&row.1, &query_tokens) {
+                                if !entity_terms.contains(&ent) {
+                                    entity_terms.push(ent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            entity_terms.truncate(6);
+            if !entity_terms.is_empty() {
+                let eq = entity_terms
+                    .iter()
+                    .map(|t| format!("\"{t}\""))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                if let Ok(mut xstmt) = store.conn.prepare(
+                    "SELECT passage_id, bm25(passages_fts) AS score FROM passages_fts
+                     WHERE passages_fts MATCH ?1
+                     ORDER BY score ASC, passage_id ASC
+                     LIMIT 40",
+                ) {
+                    if let Ok(xrows) = xstmt.query_map(rusqlite::params![eq], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                    }) {
+                        let direct: std::collections::HashSet<String> =
+                            bm25_hits.iter().map(|(p, _)| p.clone()).collect();
+                        for row in xrows.flatten() {
+                            if hop2_pids.len() >= 10 {
+                                break;
+                            }
+                            if eligible_revs.contains_key(&rev_of(&row.0)) && !direct.contains(&row.0) {
+                                hop2_pids.push(row.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- reciprocal rank fusion of the two recall lists ----
         const RRF_K: f64 = 60.0;
         let mut rrf: std::collections::HashMap<String, (f64, usize, Option<usize>, f64)> = std::collections::HashMap::new();
@@ -697,6 +788,12 @@ impl CorpusView {
                     e.2 = Some(rank);
                 })
                 .or_insert((1.0 / (RRF_K + rank as f64 + 1.0), usize::MAX, Some(rank), 0.0));
+        }
+        // Hop-2 expansion passages enter fusion at the floor: present in the
+        // pool for the cross-encoder, never outranking direct lexical/dense
+        // evidence on fusion score alone.
+        for pid in &hop2_pids {
+            rrf.entry(pid.clone()).or_insert((1.0 / (RRF_K + 500.0), usize::MAX, None, 0.0));
         }
         let mut fused: Vec<(String, f64, usize, Option<usize>, f64)> = rrf
             .into_iter()
@@ -878,6 +975,8 @@ pub fn search_full(
             confidence: "insufficient_context".to_string(),
             top_margin: None,
             effective_time: as_of.to_string(),
+            qa_margin: None,
+            idf_union_coverage: None,
         };
     }
     match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
@@ -889,6 +988,8 @@ pub fn search_full(
             confidence: "insufficient_context".to_string(),
             top_margin: None,
             effective_time: as_of.to_string(),
+            qa_margin: None,
+            idf_union_coverage: None,
         },
     }
 }
@@ -915,6 +1016,8 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         confidence: "insufficient_context".to_string(),
         top_margin: None,
         effective_time: crate::types::now_iso(),
+        qa_margin: None,
+        idf_union_coverage: None,
     };
     if terms.is_empty() || !permitted(caller, "public") {
         return (empty, empty_debug(&terms));
@@ -929,6 +1032,17 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         }
         None => (empty, empty_debug(&terms)),
     }
+}
+
+
+/// occurred_at (ISO or ISO-prefixed) inside the temporal window? Open bounds
+/// are empty strings; malformed dates never match.
+fn temporal_in_window(occ: &str, w: &crate::temporal::TemporalWindow) -> bool {
+    let date = occ.get(..10).unwrap_or(occ);
+    if date.len() != 10 || date.as_bytes().get(4) != Some(&b'-') {
+        return false;
+    }
+    (w.start.is_empty() || date >= w.start.as_str()) && (w.end.is_empty() || date <= w.end.as_str())
 }
 
 fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig) -> (SearchResponse, SearchDebug) {
@@ -952,6 +1066,8 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         confidence: "insufficient_context".to_string(),
         top_margin: None,
         effective_time: crate::types::now_iso(),
+        qa_margin: None,
+        idf_union_coverage: None,
     };
 
     let terms = query_terms(query);
@@ -1111,9 +1227,32 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         // forward pass (length-sorted internally to minimize padding waste).
         let mut scores: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
         let passages: Vec<String> = contexts.iter().map(|(_, c)| c.clone()).collect();
+        // Deterministic temporal boost (workstream 2B): when the query carries
+        // an explicit date/month/year/range, eligible passages whose
+        // occurred_at falls inside the window receive a bounded additive
+        // rerank bonus. Undated passages are untouched (neutral), hard as_of
+        // eligibility is unaffected (it already ran in fetch), and queries
+        // without a temporal parse — every undated doc corpus — are inert.
+        let temporal_window = crate::temporal::parse_temporal_query(query);
+        let temporal_boost: f32 = std::env::var("GANESH_TEMPORAL_BOOST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.5);
         if let Some(sc) = crate::rerank::score_batch(query, &passages) {
             for ((i, _), s) in contexts.iter().zip(sc.iter()) {
-                scores.insert(*i, *s);
+                let mut v = *s;
+                if let Some(w) = &temporal_window {
+                    let occ = view
+                        .candidates
+                        .iter()
+                        .find(|c| c.passage_id == rows[*i].passage_id)
+                        .map(|c| c.occurred_at.clone())
+                        .unwrap_or_default();
+                    if !occ.is_empty() && temporal_in_window(&occ, w) {
+                        v += temporal_boost;
+                    }
+                }
+                scores.insert(*i, v);
             }
         }
         for (i, _) in &contexts {
@@ -1506,6 +1645,9 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         "uncertain"
     };
 
+    let qa_margin_dbg = debug.trace.qa_margin.unwrap_or(f32::NEG_INFINITY);
+    let idf_dbg = debug.idf_union_coverage;
+    let dbg_on = std::env::var("GANESH_DEBUG_RESPONSE").ok().as_deref() == Some("1");
     (SearchResponse {
         status: if conflicted { "conflicting_evidence".to_string() } else { "ok".to_string() },
         query: query.to_string(),
@@ -1513,6 +1655,8 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         confidence: confidence.to_string(),
         top_margin: margin,
         effective_time: crate::types::now_iso(),
+        qa_margin: if dbg_on && qa_margin_dbg.is_finite() { Some(qa_margin_dbg as f64) } else { None },
+        idf_union_coverage: if dbg_on { Some(idf_dbg) } else { None },
     }, debug)
 }
 

@@ -112,7 +112,7 @@ const CATEGORY_NAMES: &[(&str, &str)] = &[
     ("5", "adversarial"),
 ];
 
-pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &str, reader_cmd: &str) -> i32 {
+pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &str, reader_cmd: &str, cache_dir: &str) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read locomo data");
     let convs: Vec<Value> = serde_json::from_str(&raw).expect("parse locomo");
     let tmp = tempfile::tempdir().expect("tmpdir");
@@ -234,13 +234,35 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             json!({"keys": {"owner-key": {"installation": "bench", "projects": [sample_id], "owner": true}}}).to_string(),
         )
         .unwrap();
-        {
+        // Dev-iteration cache: ingestion depends only on the dataset, windowing
+        // and embedder, none of which change during decision-boundary
+        // calibration — reuse a previously ingested store when present.
+        // Invalidate manually by deleting the cache dir.
+        let cached = if cache_dir.is_empty() {
+            None
+        } else {
+            let p = std::path::PathBuf::from(cache_dir).join(format!("{sample_id}.db"));
+            if p.exists() {
+                std::fs::copy(&p, &db_path).expect("copy cached db");
+                Some(p)
+            } else {
+                None
+            }
+        };
+        if cached.is_none() {
             let mut store = Store::open(&db_path).expect("open");
             for entry in &entries {
                 let bytes = std::fs::read(snap_dir.join(entry.file.trim_start_matches("snapshots/"))).unwrap();
                 store.import_snapshot(entry, &bytes).expect("import");
             }
             store.rebuild_index().expect("rebuild");
+            drop(store);
+            if !cache_dir.is_empty() {
+                std::fs::create_dir_all(cache_dir).ok();
+                std::fs::copy(&db_path, std::path::PathBuf::from(cache_dir).join(format!("{sample_id}.db"))).ok();
+            }
+        } else {
+            println!("conv {sample_id}: using cached ingest");
         }
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
         store_bytes_total += std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
@@ -251,6 +273,10 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         let mut conv_totals: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut abstain_correct = 0usize;
         let mut abstain_total = 0usize;
+        let mut strict_insufficient = 0usize;
+        let mut uncertain_only = 0usize;
+        let mut confident_leak = 0usize;
+        let mut qa_rows: Vec<Value> = Vec::new();
         let mut uncertain_cnt = 0usize;
 
         for qa in conv["qa"].as_array().unwrap() {
@@ -295,8 +321,14 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
 
             if cat == "5" {
                 abstain_total += 1;
-                if status == "insufficient_context" || confidence == "uncertain" {
+                if status == "insufficient_context" {
                     abstain_correct += 1;
+                    strict_insufficient += 1;
+                } else if confidence == "uncertain" {
+                    abstain_correct += 1;
+                    uncertain_only += 1;
+                } else {
+                    confident_leak += 1;
                 }
             }
 
@@ -304,6 +336,16 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             let r3 = evidence.iter().all(|e| texts.iter().take(3).any(|t| t.contains(e)));
             let r5 = evidence.iter().all(|e| texts.iter().take(5).any(|t| t.contains(e)));
             let r10 = evidence.iter().all(|e| texts.iter().take(10).any(|t| t.contains(e)));
+            qa_rows.push(json!({
+                "question": question,
+                "category": cat.trim_matches('"'),
+                "status": status,
+                "confidence": confidence,
+                "qa_margin": resp["qa_margin"].clone(),
+                "idf_union_coverage": resp["idf_union_coverage"].clone(),
+                "evidence": evidence,
+                "r10": r10,
+            }));
             *conv_totals.entry(cat.clone()).or_default() += 1;
             if r10 {
                 *conv_hits.entry(format!("{cat}|r10")).or_default() += 1;
@@ -328,16 +370,20 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 e[k] = json!(e[k].as_u64().unwrap_or(0) + conv_hits.get(&format!("{cat}|{k}")).copied().unwrap_or(0) as u64);
             }
         }
-        let entry = cat_stats.entry("__abstention__".to_string()).or_insert(json!({"total":0,"correct":0,"uncertain":0}));
+        let entry = cat_stats.entry("__abstention__".to_string()).or_insert(json!({"total":0,"correct":0,"uncertain":0,"strict_insufficient":0,"uncertain_only":0,"confident_leak":0}));
         entry["total"] = json!(entry["total"].as_u64().unwrap_or(0) + abstain_total as u64);
         entry["correct"] = json!(entry["correct"].as_u64().unwrap_or(0) + abstain_correct as u64);
         entry["uncertain"] = json!(entry["uncertain"].as_u64().unwrap_or(0) + uncertain_cnt as u64);
+        entry["strict_insufficient"] = json!(entry["strict_insufficient"].as_u64().unwrap_or(0) + strict_insufficient as u64);
+        entry["uncertain_only"] = json!(entry["uncertain_only"].as_u64().unwrap_or(0) + uncertain_only as u64);
+        entry["confident_leak"] = json!(entry["confident_leak"].as_u64().unwrap_or(0) + confident_leak as u64);
 
         report["conversations"].as_array_mut().unwrap().push(json!({
             "sample_id": sample_id,
             "sessions": entries.len(),
             "qa": conv_totals.values().sum::<usize>(),
             "mean_latency_ms": conv_lat.iter().sum::<f64>() / conv_lat.len().max(1) as f64,
+            "qa_rows": qa_rows,
         }));
         println!("conv {sample_id}: {} sessions, {} qa done", entries.len(), conv_totals.values().sum::<usize>());
     }

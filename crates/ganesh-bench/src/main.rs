@@ -135,10 +135,12 @@ fn main() {
         let mut maxc = 10usize;
         let mut out = "/tmp/locomo-report.json".to_string();
         let mut reader = String::new();
+        let mut cache = String::new();
         let mut j = 2;
         while j < args.len() {
             match args[j].as_str() {
                 "--data" => { data = args.get(j + 1).cloned().unwrap(); j += 2; }
+                "--cache-dir" => { cache = args.get(j + 1).cloned().unwrap_or_default(); j += 2; }
                 "--top-k" => { top_k = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(10); j += 2; }
                 "--conversations" | "--max-convs" => { maxc = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(10); j += 2; }
                 "--out" => { out = args.get(j + 1).cloned().unwrap(); j += 2; }
@@ -146,7 +148,7 @@ fn main() {
                 other => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
             }
         }
-        std::process::exit(locomo::run_locomo(&data, top_k, maxc, &out, &reader));
+        std::process::exit(locomo::run_locomo(&data, top_k, maxc, &out, &reader, &cache));
     }
     if args.len() >= 2 && args[1] == "web-acceptance" {
         // ganesh-bench web-acceptance --corpus <dir>

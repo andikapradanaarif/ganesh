@@ -102,6 +102,10 @@ impl Store {
                support_revision TEXT NOT NULL,
                PRIMARY KEY (claim_revision, support_revision)
              );
+             CREATE TABLE IF NOT EXISTS kv_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS embeddings (
                passage_id TEXT PRIMARY KEY REFERENCES passages(id),
                vector BLOB NOT NULL
@@ -299,6 +303,25 @@ impl Store {
         // that already carry a vector are correct by construction — only
         // embed the missing ones (incremental) instead of re-computing all.
         if crate::embed::available() && !embed_rows.is_empty() {
+            // Dimension-consistent embedding validity: the embedder width is
+            // persisted in kv_meta; when a model swap changes it, every stored
+            // vector is stale and the table is dropped so all rows re-embed.
+            let dim_now = crate::embed::model_dim();
+            let dim_stored: Option<usize> = self
+                .conn
+                .query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get::<_, String>(0))
+                .ok()
+                .and_then(|v| v.parse().ok());
+            if dim_stored != Some(dim_now) && dim_now > 0 {
+                self.conn.execute("DELETE FROM embeddings", [])?;
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
+                    params![dim_now.to_string()],
+                )?;
+                if dim_stored.is_some() {
+                    eprintln!("embedder dimension changed ({dim_stored:?} -> {dim_now}); re-embedding all passages");
+                }
+            }
             let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
             if let Ok(mut hstmt) = self.conn.prepare("SELECT passage_id FROM embeddings") {
                 if let Ok(hrows) = hstmt.query_map([], |row| row.get::<_, String>(0)) {

@@ -123,6 +123,13 @@ pub struct SearchResponse {
     /// The effective time this read answered for (ISO date).
     #[serde(default)]
     pub effective_time: String,
+    /// Decision-boundary diagnostics, populated only when the server runs
+    /// with GANESH_DEBUG_RESPONSE=1 — calibration harness support, absent
+    /// from production responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_margin: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idf_union_coverage: Option<f64>,
 }
 
 /// Current UTC date in ISO YYYY-MM-DD form, computed without external crates.
