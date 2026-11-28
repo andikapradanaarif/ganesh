@@ -281,6 +281,10 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             }
         }
 
+        let texts: Vec<String> = resp["passages"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|p| p["text"].as_str().map(String::from)).collect())
+            .unwrap_or_default();
         let hit_articles: Vec<String> = resp["passages"]
             .as_array()
             .map(|a| {
@@ -307,7 +311,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         } else {
             e["total"] = json!(e["total"].as_u64().unwrap_or(0) + 1);
             for (k, n) in [("r3", 3usize), ("r5", 5usize), ("r10", 10usize)] {
-                let hit = answers.iter().any(|ans| hit_articles.iter().take(n).any(|h| h == ans));
+                // Session-granularity recall mirrors locomo.rs: the session id
+                // is embedded in every ingested turn line as `[<sid>]`, so a
+                // hit is textual presence in the returned passage — robust to
+                // article/revision id ornamentation in passage ids.
+                let hit = answers.iter().any(|ans| texts.iter().take(n).any(|t| t.contains(ans.as_str())));
                 if hit {
                     e[k] = json!(e[k].as_u64().unwrap_or(0) + 1);
                 }
