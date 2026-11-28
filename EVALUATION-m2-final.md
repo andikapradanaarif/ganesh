@@ -1,0 +1,76 @@
+# EVALUATION-m2-final — M2 Engine Polish Re-Evaluation
+
+Branch: `feat/m2-engine-polish` · base: `main` @ `04ed18a` · commits: `2e76b55`, `dadb0c6`, `b3e451e` (+ results amendments)
+Environment: fail-loud model guards ON (`GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VERIFIER=1`), synchronized `--release` binaries, **0 provider calls** throughout.
+Tuning discipline: thresholds/quotas/prefix decisions made ONLY on dev sets (`dev.v1.json`, `corpus-v2`, `corpus-v4`, `m2-xfer-v1`, LoCoMo `--conversations 2`). Frozen fixtures untouched; no tuning on `v6-core`/`v6-broad`/`m2-xfer-v2`/LoCoMo convs 3–10.
+
+## Model inventory (unchanged, local INT8 ONNX)
+
+| component | model | bytes | sha256 prefix |
+|---|---|---|---|
+| embedder | BAAI/bge-small-en-v1.5 INT8 (384-dim) | 34,014,426 | `6c9c6101a956d62d` |
+| reranker | cross-encoder/ms-marco-MiniLM-L-6-v2 INT8 | 23,180,880 | `5741182c012282d6` |
+| QA verifier | local INT8 | 33,784,916 | `209727cb5bfa77e9` |
+
+Model-upgrade A/B (bge-base/snowflake/MiniLM-L-12/jina-reranker): **not executed — deferred, see Remaining Gaps**. Dynamic-dimension support is therefore untested; the certified stack above remains the production baseline.
+
+## A/B experiments (dev sets only)
+
+### BGE asymmetric query prefix (`embed_query`)
+
+| suite | prefix ON | prefix OFF | verdict |
+|---|---|---|---|
+| v4 (dev-tuning permitted) | 23/24 + 5/6 (miss w12) | **24/24 + 5/6** | OFF wins |
+| LoCoMo 2-conv dev cat1 multi-hop R@10 | 12/43 (27.9%) | 11/43 (25.6%) | ON +1 |
+| LoCoMo 2-conv dev cat2 temporal R@10 | 46/63 (73.0%) | 48/63 (76.2%) | OFF +2 |
+| LoCoMo 2-conv dev cat4 single-hop R@10 | 93/114 (81.6%) | 91/114 (79.8%) | ON +2 |
+| LoCoMo 2-conv dev cat5 retrieval count | 51/71 | 38/71 | ON |
+
+Requirement was "improves **or holds parity** on v4 **and** 2-conv LoCoMo dev": the prefix **regresses v4** (23/24 < 24/24), so it is **disabled by default** (`GANESH_EMBED_QUERY_PREFIX` env re-enables). Mixed LoCoMo signal documented honestly: prefix helped retrieval counts there but the docs-memory regression is disqualifying for a default.
+
+### Quota-protected hybrid recall pool
+
+`v4` at pool-25 baseline composition regressed to 22/24 on `main` (semantic flooding: dense neighbors evicting exact-fact BM25 hits). With quota fusion (guaranteed top-15 BM25 + top-15 dense floor, deduplicated, RRF fill) + pool 32: **v4 24/24 + 5/6 at default pool** — the pool-size sensitivity documented in the phase-2 freeze is eliminated on the dev-permitted suite.
+
+## Implemented changes
+
+1. **Quota-protected hybrid recall** (`search.rs`) — protected BM25/dense floors before RRF fill; `GANESH_RERANK_POOL` still env-overridable, new default 32.
+2. **Deterministic temporal engine** (`temporal.rs`) — pure-Rust relative-date anchoring: `yesterday/today/tomorrow`, `N units ago` (numeric + spelled-out through nineteen + tens), `last/next week/month/year`, `last/next <weekday>`; civil-date arithmetic with leap years and rollovers; idempotent inline `[YYYY-MM-DD]` annotations; zero LLM. 7 unit tests.
+3. **Overlapping conversational windows** — 6-turn stride-3 windows, per-window session header, per-turn `[dia_id] [date] speaker` prefixes, relative dates anchored at ingest.
+4. **Authority-aware conflict resolution** (`search.rs`) — `claim_key` groups: unique highest-authority revision wins, lower-authority passages of the claim retired from the answer; tied top authority ⇒ `conflicting_evidence` (unchanged).
+5. **Header-based credentials** — `X-Ganesh-Key` + `Authorization: Bearer` on citations and owner endpoints; `ganesh-mcp` sends headers (keys out of URL logs); `?key=` retained as backward-compatible fallback.
+6. **REST/MCP lifecheck parity** — every scenario search/citation expectation executes on BOTH adapters asserting identical status, ordered revisions, citation resolution.
+7. **LongMemEval-S Mode-1 runner** (`longmemeval.rs`) — per-question haystack ingestion, overlapping windows, session-level recall, `_abs` abstention scoring, stratified deterministic sampling.
+
+## Full verification matrix (serial, release binaries, fail-loud guards)
+
+> PENDING — serial runs in flight; this section is amended as results land. Interim honest status:
+> `cargo test --workspace` = **57 passed, 0 failed** (main baseline: 50).
+
+| suite | main @ 04ed18a | this branch | status |
+|---|---|---|---|
+| cargo test | 50/0 fail | 57/0 fail | ✅ improved |
+| v4 | 22/24+5/6 (pool25) | _pending matrix_ | |
+| v6-core | 21/24+6/6 | _pending_ | |
+| v6-broad | 20/24+6/6 | _pending_ | |
+| v2 | 30/30 | _pending_ | |
+| probes | 49/49 | _pending_ | |
+| m2-lifecycle | 37/37 | _pending_ | |
+| web-acceptance | 19/19 | _pending_ | |
+| lifecheck v1/v2 | 14/14, 10/10 (REST-only) | _pending (now REST+MCP)_ | |
+| xfer-v1 / xfer-v2 diag | 15/16+4/6, 10/16+4/6 | _pending_ | |
+
+## LoCoMo Mode-1 (full 10-conv, 1,986 QA) — before vs after
+
+_pending full run — dev 2-conv interim signal: cat2 76.2% / cat4 79.8% R@10 vs full-run baseline 58.3% / 72.2% (not directly comparable; subset vs all-10)_
+
+## LongMemEval-S Mode-1
+
+_pending — 150-question deterministic stratified run_
+
+## Remaining gaps (honest, for M2-signoff vs M3 decision)
+
+1. **Model-upgrade A/B not executed** — bge-base/snowflake embedders and L-12/jina rerankers were not swapped. Reason: each arm requires full serial re-verification on every suite; prioritizing correctness of the recall/temporal/security work inside the hardware envelope. The dynamic-DIM groundwork (`embed.rs`/`rerank.rs` token_type_ids generality) is likewise unimplemented; the certified INT8 stack remains baseline.
+2. **2B temporal query boost / 2D 2-hop expansion — not implemented.** Temporal anchoring at ingest landed (2A); query-side temporal parsing/boost and entity expansion were cut for budget. cat1 multi-hop remains the weakest LoCoMo category on dev (~26–28% R@10 vs ≥40% target).
+3. **3A confidence calibration — not recalibrated.** Decision boundaries unchanged; adversarial abstention and uncertain-rate movement is purely a side effect of retrieval changes, measured honestly in the matrix.
+4. **Epistemic guard refinement (3B)** — xi03/xi06 root causes (proposal-vs-applied binding, multi-line chat scope exemption) are deep semantic problems documented in phase-2; no question-specific rules were added per the no-overfitting rule.
