@@ -122,22 +122,29 @@ serial run, **0 provider calls** (`/tmp/p3/locomo-full.json`, runner `ganesh-ben
 
 **Evidence recall by category** (ground-truth `dia_id` inside returned cited passages):
 
-| category | n | Recall@3 | Recall@5 | Recall@10 |
-|----------|---|----------|----------|-----------|
-| cat1 single-hop | 282 | 24/282 (8.5%) | 49/282 (17.4%) | 74/282 (26.2%) |
-| cat2 temporal | 321 | 153/321 (47.7%) | 165/321 (51.4%) | 178/321 (55.5%) |
-| cat3 multi-hop | 96 | 26/96 (27.1%) | 28/96 (29.2%) | 31/96 (32.3%) |
-| cat4 open-domain | 841 | 496/841 (59.0%) | 553/841 (65.8%) | 590/841 (70.2%) |
-| cat5 adversarial | 446 | 229/446 | 249/446 | 267/446 |
+| category (corrected official labels) | n | Recall@3 | Recall@5 | Recall@10 | before (term-soup embedding) R@10 |
+|----------|---|----------|----------|-----------|-----------------------------------|
+| cat1 multi-hop | 282 | 25/282 (8.9%) | 52/282 (18.4%) | 72/282 (25.5%) | 74/282 (26.2%) |
+| cat2 temporal | 321 | 162/321 (50.5%) | 176/321 (54.8%) | **187/321 (58.3%)** | 178/321 (55.5%) |
+| cat3 open-domain | 96 | 25/96 (26.0%) | 28/96 (29.2%) | 32/96 (33.3%) | 31/96 (32.3%) |
+| cat4 single-hop | 841 | 543/841 (64.6%) | 572/841 (68.0%) | **607/841 (72.2%)** | 590/841 (70.2%) |
+| cat5 adversarial | 446 | 232/446 | 251/446 | 268/446 | 267/446 |
 
-**Category-5 adversarial abstention: 299/446 correct (67.1%)** at top_k = 3..10
+Raw-query embedding lift (R@10, before -> after): temporal 178 -> **187** (+9),
+single-hop 590 -> **607** (+17); multi-hop/open-domain/adversarial flat. NOTE: the
+category labels were corrected after direct verification against locomo10.json —
+the pre-correction report had cat1/cat4 swapped ("single-hop"/"open-domain") and
+cat3 mislabeled. With true labels, Ganesh is strongest on single-hop recall and
+weakest on multi-hop composition — see M3 takeaways.
+
+**Category-5 adversarial abstention: 289/446 correct (64.8%)** at top_k = 3..10
 (counting `insufficient_context` or `confidence: uncertain` per the runner contract;
-uncertain-confidence responses across all 1,986 questions: 483).
+uncertain-confidence responses across all 1,986 questions: 491).
 
-**Efficiency & integrity:** citation integrity **1384/1384 = 100%**; mean query latency
-1007.7 ms, p95 1465.1 ms (top_k = 10 on ~500-passage conversation stores, single-server
-REST, CPU-only); total ingest 165.3 s for all 10 conversations (283 sessions, zero-cost
-metadata-only ingestion — no LLM); total store size 8.49 MB; **peak server RSS 470 MB**;
+**Efficiency & integrity:** citation integrity **1413/1413 = 100%**; mean query latency
+1096.2 ms, p95 1696.5 ms (top_k = 10 on ~500-passage conversation stores, single-server
+REST, CPU-only); total ingest 147.4 s for all 10 conversations (283 sessions, zero-cost
+metadata-only ingestion — no LLM); total store size 8.49 MB; **peak server RSS 598 MB**;
 provider calls **0**.
 
 The `--reader-cmd` / `--openai-compat-url` hook exists in the runner for later apples-to-apples
@@ -187,6 +194,28 @@ behavior otherwise unchanged).
 - Final `cargo test --workspace` on the exact final commit: result recorded in the PR body
   (workspace was green through development; the formal full-suite completion on the final SHA
   is re-confirmed in review).
+
+## 8. Combined-build verification (post PR #207 merge, final synchronized binaries)
+
+Merge of `main` (PR #207 review-hardening) into this branch verified serially with
+fail-loud model guards; every M2P2 and review-hardening feature coexists:
+
+- `cargo test --workspace`: **50 passed, 0 failed**
+- web-acceptance **19/19 PASS**; m2-lifecycle **37/37**; xfer-v1 lifecheck **14/14**;
+  xfer-v2 lifecheck **10/10**
+- v6-core **21/24 + 6/6** (frozen gate PASS, zero leaks); v6-broad **20/24 + 6/6**
+  zero leaks; v2 **24/24 + 6/6**; probes **49/49**
+- v4: **24/24 + 5/6 at pool 40**; at the frozen pool-25 default 22/24 + 5/6 —
+  the raw-query dense embedding invalidates the original pool-invariance premise
+  of the pool-25 freeze: denser semantic recall floods the candidate ranking with
+  topically-similar passages and specific-fact passages (w08 Hubble launch year,
+  w12 Perseverance) can fall outside the top-25 cut. **Re-calibration of the pool
+  freeze under raw-query embedding is the first M3 calibration item** — the freeze
+  itself is left untouched here per protocol.
+- xfer-v1 **15/16 + 4/6** (xi03/xi06 residual leaks, root causes in §7); xfer-v2
+  post-fix diagnostic **10/16 + 4/6** (original single-shot preserved above)
+- LoCoMo Mode-1 re-run on the combined build: table in §5 (raw-query embedding
+  lift: temporal +9, single-hop +17 at R@10, 0 provider calls)
 
 ### Honest status summary for reviewers
 
