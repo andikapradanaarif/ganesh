@@ -45,7 +45,7 @@ impl Default for RetrievalConfig {
             min_idf_union_coverage: 0.75,
             min_union_coverage: 0.0,
             min_top_coverage: 0.0,
-            candidate_limit: std::env::var("GANESH_RERANK_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(25),
+            candidate_limit: std::env::var("GANESH_RERANK_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
             quantity_binding: std::env::var("GANESH_QUANTITY_BINDING").map(|v| v != "0").unwrap_or(true),
             transition_check: std::env::var("GANESH_TRANSITION_CHECK").map(|v| v != "0").unwrap_or(true),
             proposition_check: std::env::var("GANESH_PROPOSITION_CHECK").map(|v| v != "0").unwrap_or(true),
@@ -707,6 +707,32 @@ impl CorpusView {
                 .then(a.2.cmp(&b.2))
                 .then(a.0.cmp(&b.0))
         });
+        // Quota-protected hybrid recall: pure RRF truncation lets dense
+        // semantic neighbors evict strong BM25 exact-fact hits when the query
+        // is topically narrow (the v4 pool-25 regression). Guarantee a
+        // protected floor of the top-15 BM25 and top-15 dense candidates
+        // (deduplicated), then fill any remaining capacity in fused RRF
+        // order. Retriever-independent exact evidence can never be crowded
+        // out by semantic similarity alone.
+        const PROTECT: usize = 15;
+        let mut protected: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (pid, _) in bm25_hits.iter().take(PROTECT) {
+            protected.insert(pid.clone());
+        }
+        for pid in dense_order.iter().take(PROTECT) {
+            protected.insert(pid.clone());
+        }
+        let mut quota: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        let mut rest: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        for item in fused.into_iter() {
+            if protected.contains(&item.0) {
+                quota.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        let mut fused = quota;
+        fused.extend(rest);
         fused.truncate(cfg.candidate_limit);
         if fused.is_empty() {
             return None;
@@ -809,7 +835,7 @@ pub fn fetch_phase(
     if terms.is_empty() {
         return (None, cfg2);
     }
-    let qvec = crate::embed::embed_one(query);
+    let qvec = crate::embed::embed_query(query);
     (
         CorpusView::fetch(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope),
         cfg2,
@@ -849,7 +875,7 @@ pub fn search_full(
             effective_time: as_of.to_string(),
         };
     }
-    match CorpusView::fetch(store, &terms, crate::embed::embed_one(query).as_deref(), &cfg2, projects, as_of, query_scope) {
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
         Some(view) => evaluate_phase(&view, query, as_of, &cfg2),
         None => SearchResponse {
             status: "insufficient_context".to_string(),
@@ -890,7 +916,7 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
     }
     let projects = vec!["public".to_string()];
     let now = crate::types::now_iso();
-    match CorpusView::fetch(store, &terms, crate::embed::embed_one(query).as_deref(), cfg, &projects, &now, "") {
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "") {
         Some(view) => {
             let (mut r, d) = evaluate(&view, query, caller, cfg);
             r.effective_time = now;

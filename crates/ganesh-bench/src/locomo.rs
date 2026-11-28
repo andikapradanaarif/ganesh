@@ -165,15 +165,30 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             // passages instead of one giant single-newline blob; every turn
             // keeps its [dia_id] [date] speaker prefix so evidence recall
             // against the ground-truth dia ids stays exact.
+            // Overlapping turn windows (6 turns, stride 3): every window
+            // carries a compact session header plus [dia_id] [date] speaker
+            // prefixes, so pronouns and Q/A exchanges crossing turn 4->5
+            // boundaries retain context. Relative-date expressions inside each
+            // turn are anchored inline to the session date.
             let mut text = format!("Conversation {sample_id} {sk} between {spk_a} and {spk_b} on {date}\n\n");
-            for (i, t) in turns.iter().enumerate() {
-                let dia = t["dia_id"].as_str().unwrap_or("");
-                let speaker = t["speaker"].as_str().unwrap_or("");
-                let body = t["text"].as_str().unwrap_or("");
-                text.push_str(&format!("[{dia}] [{date}] {speaker}: {body}\n"));
-                if (i + 1) % 4 == 0 && i + 1 < turns.len() {
-                    text.push('\n');
+            let win = 6usize;
+            let stride = 3usize;
+            let mut start = 0usize;
+            while start < turns.len() {
+                let end = (start + win).min(turns.len());
+                text.push_str(&format!("({spk_a} and {spk_b}, {date})\n"));
+                for t in &turns[start..end] {
+                    let dia = t["dia_id"].as_str().unwrap_or("");
+                    let speaker = t["speaker"].as_str().unwrap_or("");
+                    let body = t["text"].as_str().unwrap_or("");
+                    let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
+                    text.push_str(&format!("[{dia}] [{date}] {speaker}: {anchored}\n"));
                 }
+                text.push('\n');
+                if end == turns.len() {
+                    break;
+                }
+                start += stride;
             }
             let file = format!("snapshots/{sample_id}-{sk}.txt");
             let bytes = text.as_bytes().to_vec();

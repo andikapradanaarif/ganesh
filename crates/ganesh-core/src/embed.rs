@@ -127,6 +127,16 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
     Some(out)
 }
 
+/// Embed a raw query for asymmetric retrieval: BGE-v1.5 expects the query
+/// prefixed while passages stay unprefixed. The prefix is env-configurable so
+/// model swaps stay clean (set GANESH_EMBED_QUERY_PREFIX="" to disable).
+pub fn embed_query(query: &str) -> Option<Vec<f32>> {
+    let prefix = std::env::var("GANESH_EMBED_QUERY_PREFIX").unwrap_or_else(|_| {
+        "Represent this sentence for searching relevant passages: ".to_string()
+    });
+    embed_one(&format!("{prefix}{query}"))
+}
+
 pub fn embed_one(text: &str) -> Option<Vec<f32>> {
     embed_batch(&[text.to_string()]).and_then(|v| v.into_iter().next())
 }
