@@ -718,6 +718,13 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
         oc.rest_ids = rest_json["passages"].as_array().map(|a| {
             a.iter().filter_map(|p| p["passage_id"].as_str().map(String::from)).collect()
         }).unwrap_or_default();
+        // Debug-gated calibration telemetry: the server only emits these
+        // fields with GANESH_DEBUG_RESPONSE=1; absent values stay None.
+        oc.qa_margin = rest_json["qa_margin"].as_f64();
+        oc.idf_union_coverage = rest_json["idf_union_coverage"].as_f64();
+        if let Some(c) = rest_json["confidence"].as_str() {
+            oc.confidence = c.to_string();
+        }
 
         // MCP search.
         let t = Instant::now();
@@ -1009,6 +1016,7 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
             "rest_ids": o.rest_ids, "mcp_ids": o.mcp_ids, "hit": o.hit, "insufficient_correct": o.insufficient_correct,
             "adapter_agree": o.adapter_agree, "citations_checked": o.citations_checked, "citations_ok": o.citations_ok,
             "latency_rest_ms": o.latency_rest_ms, "latency_mcp_ms": o.latency_mcp_ms,
+            "qa_margin": o.qa_margin, "idf_union_coverage": o.idf_union_coverage, "confidence": o.confidence,
         })).collect();
         std::fs::write(dp, serde_json::to_string_pretty(&json!({
             "questions": questions_path, "evidence_correct_answerable": ev_correct, "outcomes": details,
