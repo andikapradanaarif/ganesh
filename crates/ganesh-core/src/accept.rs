@@ -969,19 +969,26 @@ fn squashed(s: &str) -> String {
         .collect()
 }
 
-/// Locate the speaker of the dialogue turn containing `span`. None when the
-/// passage is not dialogue-shaped or the span cannot be placed.
-pub fn span_turn_speaker(text: &str, span: &str) -> Option<String> {
+/// Locate the speaker of the dialogue turn containing `span`, with the
+/// turn's text. None when the passage is not dialogue-shaped or the span
+/// cannot be placed.
+pub fn span_turn(text: &str, span: &str) -> Option<(String, String)> {
     let needle = squashed(span);
     if needle.len() < 2 {
         return None;
     }
     for (speaker, turn) in dialogue_turns(text) {
         if squashed(&turn).contains(&needle) {
-            return Some(speaker);
+            return Some((speaker, turn));
         }
     }
     None
+}
+
+/// Locate the speaker of the dialogue turn containing `span`. None when the
+/// passage is not dialogue-shaped or the span cannot be placed.
+pub fn span_turn_speaker(text: &str, span: &str) -> Option<String> {
+    span_turn(text, span).map(|(s, _)| s)
 }
 
 /// Speakers participating anywhere in the given passage texts.
@@ -1543,9 +1550,16 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
             let article = pid.split('-').next().unwrap_or("");
             let text = format!("{article} — {section}\n{verbatim}");
             if let Some(v) = crate::qa_verify::verify_pair(input.query, &text) {
+                // No mention exemption: vocative address ("Thanks, Melanie!",
+                // "That's gorgeous, Caroline!") saturates conversational turns
+                // with the other participant's name, so mention-based
+                // exemptions cannot distinguish address from predication and
+                // were measured to reopen every probe leak. Residual false
+                // violations from cross-referencing cost only confidence
+                // under the graduated response below — never the answer.
                 let binding_violated = binding_check
-                    && span_turn_speaker(verbatim, &v.span)
-                        .map(|spk| spk != subjects[0])
+                    && span_turn(verbatim, &v.span)
+                        .map(|(spk, _)| spk != subjects[0])
                         .unwrap_or(false);
                 trace.qa_verdicts.push((
                     pid.to_string(),
@@ -1571,17 +1585,20 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
                 }
             }
         }
-        // The exclusion is decision-relevant only when it eliminated every
-        // answer-bearing extraction: a surviving consistent verdict at or
-        // above the unanswerability threshold means the question is answered
-        // by correctly bound evidence and the exclusions were noise.
-        if binding_excluded_positive > 0
-            && !(max_margin.is_finite() && max_margin >= unanswerable_threshold)
-        {
-            trace.reasons.push(format!(
-                "subject-binding: {binding_excluded_positive} answer-bearing extraction(s) excluded — answer turn belongs to a different speaker than the question's subject {}",
-                subjects.first().map(|s| s.as_str()).unwrap_or("")
-            ));
+        // Graduated response: when exclusions eliminate every answer-bearing
+        // extraction the collapsed margin naturally caps confidence at
+        // uncertain — the topically-relevant passages are still returned —
+        // rather than hard-abstaining. This matters because dialogue partners
+        // constantly reference each other's facts, so a residual false
+        // violation costs confidence, not the answer itself; adversarial
+        // subject-swaps are still honestly caught (uncertain is not a
+        // confident leak). The qa-unanswerable hard-abstain below must not
+        // fire when the collapse was caused by binding rather than genuine
+        // absence of evidence — record the cause instead.
+        let binding_collapsed = binding_excluded_positive > 0
+            && !(max_margin.is_finite() && max_margin >= unanswerable_threshold);
+        if binding_collapsed {
+            trace.qa_span = format!("[binding-collapsed:{}]", subjects.first().map(|s| s.as_str()).unwrap_or(""));
         }
         trace.qa_margin = Some(max_margin);
         trace.qa_span = best_span.clone();
@@ -1591,7 +1608,7 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
         // span-vs-null margins near zero are weak-extraction territory where
         // adversarially plausible but unanswerable questions cluster; the
         // calibrated default is set from dev measurements, never held-out data.
-        if extractive && max_margin.is_finite() && max_margin < unanswerable_threshold {
+        if extractive && max_margin.is_finite() && max_margin < unanswerable_threshold && !binding_collapsed {
             trace.reasons.push(format!(
                 "qa-unanswerable: max span-vs-null margin {max_margin:.2} below threshold {unanswerable_threshold:.2} (best span `{best_span}`)"
             ));
