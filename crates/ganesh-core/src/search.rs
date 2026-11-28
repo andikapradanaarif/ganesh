@@ -491,6 +491,27 @@ pub fn date_tier(sentence: &str) -> f64 {
         .split(|c: char| !c.is_ascii_digit())
         .any(|w| w.len() == 4 && w >= "1000" && w <= "2099");
     let has_month = MONTHS.iter().any(|m| low.contains(m));
+    // ISO calendar dates (2026-11-08) are day-precise with an explicit year —
+    // the same precision class as an adjacent textual month-day-year, so
+    // dated chat/journal logs are not penalized for using ISO formatting.
+    let bytes = low.as_bytes();
+    let mut has_iso_date = false;
+    let mut i = 0usize;
+    while i + 10 <= bytes.len() {
+        let seg = &bytes[i..i + 10];
+        if seg[4] == b'-' && seg[7] == b'-'
+            && seg[0..4].iter().all(|b| b.is_ascii_digit())
+            && seg[5..7].iter().all(|b| b.is_ascii_digit())
+            && seg[8..10].iter().all(|b| b.is_ascii_digit())
+        {
+            has_iso_date = true;
+            break;
+        }
+        i += 1;
+    }
+    if has_iso_date {
+        return 3.0;
+    }
     if has_adjacent_month_day(&low) {
         if has_year {
             3.0
@@ -1673,6 +1694,19 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn iso_date_is_day_precise() {
+        // defeating case: ISO-formatted calendar date must reach the top tier
+        assert!(date_tier("batch first tried on 2026-11-08 with good results") >= 3.0);
+        assert!(date_tier("2026-11-08 cranberry walnut trial") >= 3.0);
+    }
+    #[test]
+    fn non_dates_stay_low_tier() {
+        // control: no date content stays at zero, bare year stays at 1.0
+        assert_eq!(date_tier("the batch was tried and loved"), 0.0);
+        assert_eq!(date_tier("sometime in 2026 they tried it"), 1.0);
+    }
+
     use super::*;
 
     #[test]
