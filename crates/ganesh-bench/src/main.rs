@@ -69,6 +69,8 @@ struct StructuralFinding {
 mod lifecycle;
 mod lifecheck;
 mod locomo;
+mod longmemeval;
+mod mcpx;
 mod webaccept;
 
 fn main() {
@@ -89,6 +91,42 @@ fn main() {
             }
         }
         std::process::exit(lifecycle::run_lifecycle(&cdir));
+    }
+    if args.len() >= 2 && args[1] == "longmemeval" {
+        // ganesh-bench longmemeval --data <longmemeval_s_cleaned.json> [--top-k 10] [--max-questions N] [--out report.json]
+        let mut data = String::new();
+        let mut top_k = 10usize;
+        let mut maxq = 0usize;
+        let mut out = "/tmp/longmemeval-report.json".to_string();
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--data" => {
+                    data = args[j + 1].clone();
+                    j += 2;
+                }
+                "--top-k" => {
+                    top_k = args[j + 1].parse().unwrap_or(10);
+                    j += 2;
+                }
+                "--max-questions" => {
+                    maxq = args[j + 1].parse().unwrap_or(0);
+                    j += 2;
+                }
+                "--out" => {
+                    out = args[j + 1].clone();
+                    j += 2;
+                }
+                _ => {
+                    j += 1;
+                }
+            }
+        }
+        if data.is_empty() {
+            eprintln!("longmemeval requires --data <json>");
+            std::process::exit(64);
+        }
+        std::process::exit(longmemeval::run_longmemeval(&data, top_k, maxq, &out));
     }
     if args.len() >= 2 && args[1] == "locomo" {
         // ganesh-bench locomo --data <locomo10.json> [--top-k 10] [--conversations N] [--out report.json] [--reader-cmd cmd]

@@ -131,9 +131,11 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
 /// prefixed while passages stay unprefixed. The prefix is env-configurable so
 /// model swaps stay clean (set GANESH_EMBED_QUERY_PREFIX="" to disable).
 pub fn embed_query(query: &str) -> Option<Vec<f32>> {
-    let prefix = std::env::var("GANESH_EMBED_QUERY_PREFIX").unwrap_or_else(|_| {
-        "Represent this sentence for searching relevant passages: ".to_string()
-    });
+    // A/B verdict (v4 + 2-conv LoCoMo dev, commit-line 2e76b55): the BGE
+    // asymmetric prefix REGRESSED v4 24/24 -> 23/24 (w12 miss) against this
+    // engine's heavily formatted conversational passages, so it is OFF by
+    // default; set GANESH_EMBED_QUERY_PREFIX to re-enable for model swaps.
+    let prefix = std::env::var("GANESH_EMBED_QUERY_PREFIX").unwrap_or_default();
     embed_one(&format!("{prefix}{query}"))
 }
 
