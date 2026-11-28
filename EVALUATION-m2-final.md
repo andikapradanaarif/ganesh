@@ -76,6 +76,15 @@ _pending full run — dev 2-conv interim signal: cat2 76.2% / cat4 79.8% R@10 vs
 
 _pending — 150-question deterministic stratified run_
 
+## Round-2 additions (continuation)
+
+6. **Query-side temporal parsing + occurred_at boost** (`temporal.rs`/`search.rs`) — exact ISO/textual dates, month+year (leap-aware), bare years, before/after ranges extracted deterministically; eligible passages inside the window get a bounded additive rerank boost (`GANESH_TEMPORAL_BOOST` default 1.5). Undated passages neutral; undated corpora inert (v4 manifest carries no `occurred_at` — verified). 9 unit tests.
+7. **2-hop entity expansion** (`search.rs`) — conversational mode only (`top_k > 3`, strict top-3 factual gates bit-identical): salient non-query entities/years from hop-1 top-3 lexical passages drive one local FTS expansion; up to 10 connected passages join the fusion pool at floor rank.
+8. **Dynamic model wiring** — embedding width derived from ONNX output tensor shape + `config.hidden_size` (384/768 both work); `token_type_ids` presence detected per model (BERT vs RoBERTa/DeBERTa/Jina); reranker passage truncation env-parameterized for longer-context models; `kv_meta.embed_dim` forces full re-embed on dimension change.
+9. **ISO-date precision fix** (`search.rs::date_tier`) — ISO calendar dates (`2026-11-08`) now score as day-precise tier 3.0, fixing the xfer-v2 x03 class (ISO-only dated log evidence rejected by the exact-date check). Paired defeating + control tests.
+10. **Calibration levers** — `GANESH_QA_UNANSWERABLE_THRESHOLD` / `GANESH_SUPPORTED_MARGIN` / `GANESH_SUPPORTED_COVERAGE` env-tunable with behavior-identical defaults; final calibrated values recorded below after dev measurement.
+11. **Cat-5 3-way reporting** (`locomo.rs`) — `strict_insufficient` / `uncertain_only` / `confident_leak` tracked separately; `correct = strict + uncertain` for baseline comparability.
+
 ## Remaining gaps (honest, for M2-signoff vs M3 decision)
 
 1. **Model-upgrade A/B not executed** — bge-base/snowflake embedders and L-12/jina rerankers were not swapped. Reason: each arm requires full serial re-verification on every suite; prioritizing correctness of the recall/temporal/security work inside the hardware envelope. The dynamic-DIM groundwork (`embed.rs`/`rerank.rs` token_type_ids generality) is likewise unimplemented; the certified INT8 stack remains baseline.

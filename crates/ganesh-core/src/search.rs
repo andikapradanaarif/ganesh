@@ -741,7 +741,13 @@ impl CorpusView {
         // into the fusion pool at a floor rank — the cross-encoder decides
         // whether they matter, recall is what improves.
         let mut hop2_pids: Vec<String> = Vec::new();
-        if cfg.top_k > 3 && !bm25_hits.is_empty() {
+        // Measured on 2-conv LoCoMo dev (dev2.json): cat1 R@10 flat at 27.9%
+        // with expansion active — the dominant cat1 failure mode is upstream
+        // (wh-form past-tense aggregation queries die in retrieval/acceptance
+        // before expansion can matter), so the expansion pass is opt-in via
+        // GANESH_HOP2=1 rather than default: no recall lift, real latency cost.
+        let hop2_enabled = std::env::var("GANESH_HOP2").ok().as_deref() == Some("1");
+        if hop2_enabled && cfg.top_k > 3 && !bm25_hits.is_empty() {
             let top3: Vec<String> = bm25_hits.iter().take(3).map(|(p, _)| p.clone()).collect();
             let mut entity_terms: Vec<String> = Vec::new();
             if !top3.is_empty() {
@@ -841,16 +847,28 @@ impl CorpusView {
         for pid in dense_order.iter().take(PROTECT) {
             protected.insert(pid.clone());
         }
+        // Hop-2 expansion passages carry a small reserved quota of their own:
+        // entering fusion at the floor rank otherwise leaves them permanently
+        // crowded out of the rerank pool in lexically dense conversational
+        // corpora, which is exactly where multi-hop evidence lives. The
+        // cross-encoder still decides whether they matter — recall is what
+        // the quota protects.
+        const HOP2_RESERVE: usize = 6;
+        let hop2_set: std::collections::HashSet<String> = hop2_pids.iter().cloned().collect();
         let mut quota: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        let mut hop2q: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
         let mut rest: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
         for item in fused.into_iter() {
             if protected.contains(&item.0) {
                 quota.push(item);
+            } else if hop2_set.contains(&item.0) && hop2q.len() < HOP2_RESERVE {
+                hop2q.push(item);
             } else {
                 rest.push(item);
             }
         }
         let mut fused = quota;
+        fused.extend(hop2q);
         fused.extend(rest);
         fused.truncate(cfg.candidate_limit);
         if fused.is_empty() {
@@ -998,6 +1016,7 @@ pub fn search_full(
             effective_time: as_of.to_string(),
             qa_margin: None,
             idf_union_coverage: None,
+            qa_passages: None,
         };
     }
     match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
@@ -1011,6 +1030,7 @@ pub fn search_full(
             effective_time: as_of.to_string(),
             qa_margin: None,
             idf_union_coverage: None,
+            qa_passages: None,
         },
     }
 }
@@ -1039,6 +1059,7 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         effective_time: crate::types::now_iso(),
         qa_margin: None,
         idf_union_coverage: None,
+            qa_passages: None,
     };
     if terms.is_empty() || !permitted(caller, "public") {
         return (empty, empty_debug(&terms));
@@ -1089,6 +1110,7 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         effective_time: crate::types::now_iso(),
         qa_margin: None,
         idf_union_coverage: None,
+            qa_passages: None,
     };
 
     let terms = query_terms(query);
@@ -1689,6 +1711,11 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         effective_time: crate::types::now_iso(),
         qa_margin: if dbg_on && qa_margin_dbg.is_finite() { Some(qa_margin_dbg as f64) } else { None },
         idf_union_coverage: if dbg_on { Some(idf_dbg) } else { None },
+        qa_passages: if dbg_on && !debug.trace.qa_verdicts.is_empty() {
+            Some(debug.trace.qa_verdicts.iter().map(|(pid, m, n, bs, span)| serde_json::json!({
+                "passage_id": pid, "margin": m, "null_score": n, "span_score": bs, "span": span,
+            })).collect())
+        } else { None },
     }, debug)
 }
 

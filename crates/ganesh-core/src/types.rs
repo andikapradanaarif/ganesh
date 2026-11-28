@@ -130,6 +130,10 @@ pub struct SearchResponse {
     pub qa_margin: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idf_union_coverage: Option<f64>,
+    /// Per-passage extractive-verifier detail (passage_id, margin, null_score,
+    /// span_score, span) — calibration harness support, debug-gated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_passages: Option<Vec<serde_json::Value>>,
 }
 
 /// Current UTC date in ISO YYYY-MM-DD form, computed without external crates.

@@ -110,6 +110,8 @@ pub struct AcceptanceTrace {
     pub state_spans: Vec<StateSpan>,
     pub qa_margin: Option<f32>,
     pub qa_span: String,
+    /// Per-passage verifier detail: (passage_id, margin, null_score, span_score, span).
+    pub qa_verdicts: Vec<(String, f32, f32, f32, String)>,
 }
 
 const NUMBER_WORDS: &[&str] = &[
@@ -910,6 +912,108 @@ pub fn past_tense_date_query(query: &str) -> bool {
 /// Entity-binding protection for the semantic coverage override. Extractive
 /// QA cannot represent entity binding: asked "In what year did Yang Zhifa
 /// discover the tomb of Tutankhamun?", the Carter passage yields a confident
+
+/// Dialogue-turn parse for conversational passages shaped
+/// `[D2:1] [2023-05-25] Melanie: utterance`. Returns (speaker, turn-text)
+/// pairs in order. Hand-rolled scan: a turn marker is a `]` followed by
+/// whitespace-free capitalized alpha name and a colon. Inert (empty) on
+/// non-dialogue corpora — Wikipedia/docs/notes never match this shape.
+pub fn dialogue_turns(text: &str) -> Vec<(String, String)> {
+    let b = text.as_bytes();
+    let mut marks: Vec<(usize, usize, String)> = Vec::new(); // (name_start, content_start, name)
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b']' {
+            let mut j = i + 1;
+            while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                j += 1;
+            }
+            let name_start = j;
+            if j < b.len() && b[j].is_ascii_uppercase() {
+                while j < b.len() && b[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                if j > name_start + 1 && j < b.len() && b[j] == b':' {
+                    let name = text[name_start..j].to_string();
+                    marks.push((name_start, j + 1, name));
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut turns = Vec::new();
+    for (k, (_, content_start, name)) in marks.iter().enumerate() {
+        let end = if k + 1 < marks.len() {
+            // turn ends just before the next marker's opening bracket run;
+            // the exact bracket position is irrelevant for containment checks
+            marks[k + 1].0.saturating_sub(1)
+        } else {
+            text.len()
+        };
+        if *content_start <= end && end <= text.len() {
+            turns.push((name.clone(), text[*content_start..end].to_string()));
+        }
+    }
+    turns
+}
+
+/// Whitespace/punctuation-insensitive containment probe: lowercase and drop
+/// every non-alphanumeric byte so tokenizer spacing (`2023 - 07 - 20`,
+/// `self - care`) matches the source surface form.
+fn squashed(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Locate the speaker of the dialogue turn containing `span`. None when the
+/// passage is not dialogue-shaped or the span cannot be placed.
+pub fn span_turn_speaker(text: &str, span: &str) -> Option<String> {
+    let needle = squashed(span);
+    if needle.len() < 2 {
+        return None;
+    }
+    for (speaker, turn) in dialogue_turns(text) {
+        if squashed(&turn).contains(&needle) {
+            return Some(speaker);
+        }
+    }
+    None
+}
+
+/// Speakers participating anywhere in the given passage texts.
+pub fn dialogue_speakers(texts: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in texts {
+        for (spk, _) in dialogue_turns(t) {
+            if !out.contains(&spk) {
+                out.push(spk);
+            }
+        }
+    }
+    out
+}
+
+/// Capitalized tokens of the question that name a corpus speaker — the
+/// question's explicit subject(s). Capitalization is significant: it keeps
+/// common nouns (grandma, necklace) out of the subject set.
+pub fn question_subjects(query: &str, speakers: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in query.split(|c: char| !c.is_alphabetic()) {
+        if w.len() > 1
+            && w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+            && speakers.iter().any(|s| s == w)
+            && !out.iter().any(|o: &String| o == w)
+        {
+            out.push(w.to_string());
+        }
+    }
+    out
+}
+
 /// "1922" regardless of the asked entity, so a strong QA margin cannot vouch
 /// for responsiveness when the question bears entities the evidence never
 /// mentions. Lexical coverage is the only entity signal the system has — so
@@ -1407,6 +1511,30 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
         let extractive = qa_extractive_question(input.query);
         let mut max_margin = f32::NEG_INFINITY;
         let mut best_span = String::new();
+        // Speaker-binding consistency for dialogue corpora: adversarial
+        // questions frequently re-attribute one participant's facts to the
+        // other (Melanie's clarinet asked as Caroline's instrument). The
+        // extractive verifier cannot see the swap — the span is the right
+        // type — so a verdict is excluded from aggregation when the question
+        // names exactly one corpus participant as its subject and the span's
+        // dialogue turn belongs to a different speaker. Inert on non-dialogue
+        // corpora (no turn markers parse), when the subject is ambiguous or
+        // absent, and when the span cannot be placed — doubt never excludes.
+        let passage_texts: Vec<&str> = input
+            .passages
+            .iter()
+            .take(3)
+            .map(|(_, verbatim, _, _)| verbatim.as_str())
+            .collect();
+        let speakers = dialogue_speakers(&passage_texts);
+        let subjects = question_subjects(input.query, &speakers);
+        let binding_check = subjects.len() == 1 && !speakers.is_empty();
+        let mut binding_exclusions = 0usize;
+        let mut binding_excluded_positive = 0usize;
+        let unanswerable_threshold: f32 = std::env::var("GANESH_QA_UNANSWERABLE_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
         // QA verification is a sequential cross-encoder pass per passage;
         // capping at the top-3 keeps top_k > 3 retrieval (multi-hop evidence
         // recall) from multiplying latency, and is bit-identical whenever the
@@ -1415,11 +1543,45 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
             let article = pid.split('-').next().unwrap_or("");
             let text = format!("{article} — {section}\n{verbatim}");
             if let Some(v) = crate::qa_verify::verify_pair(input.query, &text) {
+                let binding_violated = binding_check
+                    && span_turn_speaker(verbatim, &v.span)
+                        .map(|spk| spk != subjects[0])
+                        .unwrap_or(false);
+                trace.qa_verdicts.push((
+                    pid.to_string(),
+                    v.margin,
+                    v.null_score,
+                    v.best_span_score,
+                    if binding_violated {
+                        format!("{} [binding-excluded]", v.span)
+                    } else {
+                        v.span.clone()
+                    },
+                ));
+                if binding_violated {
+                    binding_exclusions += 1;
+                    if v.margin >= unanswerable_threshold {
+                        binding_excluded_positive += 1;
+                    }
+                    continue;
+                }
                 if v.margin > max_margin {
                     max_margin = v.margin;
                     best_span = v.span.clone();
                 }
             }
+        }
+        // The exclusion is decision-relevant only when it eliminated every
+        // answer-bearing extraction: a surviving consistent verdict at or
+        // above the unanswerability threshold means the question is answered
+        // by correctly bound evidence and the exclusions were noise.
+        if binding_excluded_positive > 0
+            && !(max_margin.is_finite() && max_margin >= unanswerable_threshold)
+        {
+            trace.reasons.push(format!(
+                "subject-binding: {binding_excluded_positive} answer-bearing extraction(s) excluded — answer turn belongs to a different speaker than the question's subject {}",
+                subjects.first().map(|s| s.as_str()).unwrap_or("")
+            ));
         }
         trace.qa_margin = Some(max_margin);
         trace.qa_span = best_span.clone();
@@ -1429,10 +1591,6 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
         // span-vs-null margins near zero are weak-extraction territory where
         // adversarially plausible but unanswerable questions cluster; the
         // calibrated default is set from dev measurements, never held-out data.
-        let unanswerable_threshold: f32 = std::env::var("GANESH_QA_UNANSWERABLE_THRESHOLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0);
         if extractive && max_margin.is_finite() && max_margin < unanswerable_threshold {
             trace.reasons.push(format!(
                 "qa-unanswerable: max span-vs-null margin {max_margin:.2} below threshold {unanswerable_threshold:.2} (best span `{best_span}`)"
@@ -1946,6 +2104,45 @@ mod sufficiency_tests {
 
     fn mkpass(text: &str) -> Vec<(String, String, String, Vec<String>)> {
         vec![("p1".to_string(), text.to_string(), String::new(), Vec::new())]
+    }
+
+    #[test]
+    fn dialogue_turns_parse_speaker_markers() {
+        let text = "(Caroline and Melanie, 2023-05-25)\n[D2:1] [2023-05-25] Melanie: I ran a charity race last Saturday.\n[D2:2] [2023-05-25] Caroline: That is wonderful!";
+        let turns = dialogue_turns(text);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].0, "Melanie");
+        assert!(turns[0].1.contains("charity race"));
+        assert_eq!(turns[1].0, "Caroline");
+    }
+
+    #[test]
+    fn dialogue_turns_inert_on_plain_prose() {
+        // control: undated wikipedia-style prose has no turn markers
+        assert!(dialogue_turns("The mirror diameter was reduced from 3 m to 2.4 m in 1990.").is_empty());
+        assert!(dialogue_turns("Note: the batch was tried and loved by everyone.").is_empty());
+    }
+
+    #[test]
+    fn span_turn_speaker_attributes_tokenizer_spaced_spans() {
+        // defeating case: tokenizer spacing (`self - care`) must still localize
+        let text = "[D4:1] [2023-06-27] Caroline: This necklace is a gift from my grandma in my home country, Sweden.\n[D4:2] [2023-06-27] Melanie: It is beautiful!";
+        assert_eq!(span_turn_speaker(text, "sweden").as_deref(), Some("Caroline"));
+        assert_eq!(span_turn_speaker(text, "Sweden").as_deref(), Some("Caroline"));
+        // control: a span in Melanie's turn attributes to Melanie
+        assert_eq!(span_turn_speaker(text, "beautiful").as_deref(), Some("Melanie"));
+        // control: absent span yields no attribution, never a wrong one
+        assert_eq!(span_turn_speaker(text, "clarinet"), None);
+    }
+
+    #[test]
+    fn question_subjects_only_corpus_speakers() {
+        let speakers = vec!["Caroline".to_string(), "Melanie".to_string()];
+        // defeating case: explicit participant subject is extracted
+        assert_eq!(question_subjects("What country is Melanie's grandma from?", &speakers), vec!["Melanie".to_string()]);
+        // control: non-speaker names and lowercase nouns are not subjects
+        assert!(question_subjects("What was grandma's gift to the family?", &speakers).is_empty());
+        assert!(question_subjects("what did melanie paint?", &speakers).is_empty());
     }
 
     fn nosubj() -> std::collections::BTreeSet<String> {

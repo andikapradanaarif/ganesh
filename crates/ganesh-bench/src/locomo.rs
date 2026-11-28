@@ -343,6 +343,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 "confidence": confidence,
                 "qa_margin": resp["qa_margin"].clone(),
                 "idf_union_coverage": resp["idf_union_coverage"].clone(),
+                "qa_passages": resp["qa_passages"].clone(),
                 "evidence": evidence,
                 "r10": r10,
             }));
