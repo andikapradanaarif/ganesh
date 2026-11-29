@@ -127,6 +127,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let mut abs_total = 0usize;
     let mut uncertain_cnt = 0usize;
 
+    let mut qrows: Vec<Value> = Vec::new();
     for (qi, &di) in selection.iter().enumerate() {
         let q = &data[di];
         let qid = q["question_id"].as_str().unwrap_or("q");
@@ -373,6 +374,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             .unwrap_or_default();
 
         let e = type_stats.entry(qtype.to_string()).or_insert(json!({"total":0,"r3":0,"r5":0,"r10":0}));
+        let mut row_hit = json!({"r3": false, "r5": false, "r10": false});
         if is_abs {
             abs_total += 1;
             if status == "insufficient_context" || confidence == "uncertain" {
@@ -388,10 +390,20 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 let hit = answers.iter().any(|ans| texts.iter().take(n).any(|t| t.contains(ans.as_str())));
                 if hit {
                     e[k] = json!(e[k].as_u64().unwrap_or(0) + 1);
+                    row_hit[k] = json!(true);
                 }
             }
         }
 
+        qrows.push(json!({
+            "question_id": q["question_id"].as_str().unwrap_or(""),
+            "question_type": qtype,
+            "status": status,
+            "confidence": confidence,
+            "r3": row_hit["r3"].as_bool().unwrap_or(false),
+            "r5": row_hit["r5"].as_bool().unwrap_or(false),
+            "r10": row_hit["r10"].as_bool().unwrap_or(false),
+        }));
         peak_rss_kb = peak_rss_kb.max(rss_kb(server.child.id()));
         server.child.kill().ok();
         server.child.wait().ok();
@@ -413,6 +425,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         "provider_calls": 0,
         "questions_selected": selection.len(),
         "questions_total": data.len(),
+        "rows": qrows,
         "aggregate": {
             "types": type_stats,
             "abstention": {"total": abs_total, "correct": abs_correct},
