@@ -171,24 +171,85 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             // boundaries retain context. Relative-date expressions inside each
             // turn are anchored inline to the session date.
             let mut text = format!("Conversation {sample_id} {sk} between {spk_a} and {spk_b} on {date}\n\n");
-            let win = 6usize;
-            let stride = 3usize;
-            let mut start = 0usize;
-            while start < turns.len() {
-                let end = (start + win).min(turns.len());
-                text.push_str(&format!("({spk_a} and {spk_b}, {date})\n"));
-                for t in &turns[start..end] {
+            // GANESH_LOCO_WIN_WORDS>0 selects word-budgeted overlapping windows
+            // (same design as the LongMemEval ingestion) so the two chunking
+            // strategies A/B on identical data. Default 0 keeps the measured
+            // 6-turn stride-3 chunking: locomo turns are short (p50 22, max 80
+            // words) so 6-turn windows already sit inside the truncation
+            // budget — unlike LongMemEval's 200-word assistant turns.
+            let win_words: usize = std::env::var("GANESH_LOCO_WIN_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if win_words == 0 {
+                let win = 6usize;
+                let stride = 3usize;
+                let mut start = 0usize;
+                while start < turns.len() {
+                    let end = (start + win).min(turns.len());
+                    text.push_str(&format!("({spk_a} and {spk_b}, {date})\n"));
+                    for t in &turns[start..end] {
+                        let dia = t["dia_id"].as_str().unwrap_or("");
+                        let speaker = t["speaker"].as_str().unwrap_or("");
+                        let body = t["text"].as_str().unwrap_or("");
+                        let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
+                        text.push_str(&format!("[{dia}] [{date}] {speaker}: {anchored}\n"));
+                    }
+                    text.push('\n');
+                    if end == turns.len() {
+                        break;
+                    }
+                    start += stride;
+                }
+            } else {
+                let budget = win_words;
+                let overlap = 50usize;
+                let mut units: Vec<String> = Vec::new();
+                for t in turns {
                     let dia = t["dia_id"].as_str().unwrap_or("");
                     let speaker = t["speaker"].as_str().unwrap_or("");
                     let body = t["text"].as_str().unwrap_or("");
                     let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
-                    text.push_str(&format!("[{dia}] [{date}] {speaker}: {anchored}\n"));
+                    let hdr = format!("[{dia}] [{date}] {speaker}: ");
+                    let words: Vec<&str> = anchored.split_whitespace().collect();
+                    let hdr_words = hdr.split_whitespace().count() + 2;
+                    if words.len() + hdr_words <= budget {
+                        units.push(format!("{hdr}{anchored}"));
+                    } else {
+                        let chunk = (budget - hdr_words).max(40);
+                        let step = chunk.saturating_sub(overlap).max(1);
+                        let mut wstart = 0usize;
+                        while wstart < words.len() {
+                            let wend = (wstart + chunk).min(words.len());
+                            let seg = words[wstart..wend].join(" ");
+                            units.push(format!("{hdr}{seg}"));
+                            if wend == words.len() {
+                                break;
+                            }
+                            wstart += step;
+                        }
+                    }
                 }
-                text.push('\n');
-                if end == turns.len() {
-                    break;
+                let mut cur: Vec<String> = Vec::new();
+                let mut cur_words = 0usize;
+                let mut windows: Vec<Vec<String>> = Vec::new();
+                for u in units {
+                    let uw = u.split_whitespace().count();
+                    if cur_words + uw > budget && !cur.is_empty() {
+                        windows.push(std::mem::take(&mut cur));
+                        cur_words = 0;
+                    }
+                    cur_words += uw;
+                    cur.push(u);
                 }
-                start += stride;
+                if !cur.is_empty() {
+                    windows.push(cur);
+                }
+                for w in &windows {
+                    text.push_str(&format!("({spk_a} and {spk_b}, {date})\n"));
+                    for line in w {
+                        text.push_str(line);
+                        text.push('\n');
+                    }
+                    text.push('\n');
+                }
             }
             let file = format!("snapshots/{sample_id}-{sk}.txt");
             let bytes = text.as_bytes().to_vec();
