@@ -1,6 +1,6 @@
 # EVALUATION-m2-final — M2 Engine Polish Re-Evaluation
 
-Branch: `feat/m2-engine-polish` · base: `main` @ `04ed18a` · commits: `2e76b55`, `dadb0c6`, `b3e451e` (+ results amendments)
+Branch: `feat/m2-engine-polish` · base: `main` @ `04ed18a` · commits: through `dbc99f6` (final: binding verification, L-12 winner install, LME harness fixes)
 Environment: fail-loud model guards ON (`GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VERIFIER=1`), synchronized `--release` binaries, **0 provider calls** throughout.
 Tuning discipline: thresholds/quotas/prefix decisions made ONLY on dev sets (`dev.v1.json`, `corpus-v2`, `corpus-v4`, `m2-xfer-v1`, LoCoMo `--conversations 2`). Frozen fixtures untouched; no tuning on `v6-core`/`v6-broad`/`m2-xfer-v2`/LoCoMo convs 3–10.
 
@@ -87,7 +87,21 @@ Mean per-question latency 2,202 ms (serial harness, overlapping-window ingest al
 
 ## LongMemEval-S Mode-1
 
-_pending — 150-question deterministic stratified run_
+**First valid measurement** (128-question deterministic stratified sample of 500 — the type-distribution constrains the strata below the 150 target; 123 answerable + 5 `_abs`, top_k=10, 0 provider calls). Two harness defects were found and fixed during validation (duplicate haystack sessions panicking import; hit detection comparing revision-suffixed passage-id components against bare session ids) — the numbers below are from the corrected runner:
+
+| question type | R@10 | R@5 | R@3 |
+|---|---|---|---|
+| knowledge-update | **16/17 (94%)** | 16 | 16 |
+| single-session-user | **16/18 (89%)** | 15 | 15 |
+| single-session-preference | 3/8 (38%) | 2 | 2 |
+| single-session-assistant | 4/14 (29%) | 4 | 4 |
+| multi-session | 8/34 (24%) | 8 | 8 |
+| temporal-reasoning | 6/32 (19%) | 6 | 6 |
+| **overall answerable** | **53/123 (43.1%)** | 51 | 51 |
+
+`_abs` abstention: 3/5 correctly refused (uncertain-or-insufficient); 7/128 uncertain responses overall. Latency mean 5,390 ms / p50 5,511 / p95 6,948 — dominated by per-question cold-start serving (each question carries a distinct ~50-session haystack ingested into a fresh store; ingest total 100 min across the run). **Peak RSS 747 MB** — within the 1.5 GB target. Citations 56/56 resolve.
+
+Honest analysis: retrieval is strong when the evidence is a single cohesive session (knowledge-update 94%, single-session-user 89%) — the overlapping-window ingest and hybrid retrieval do their job. The weak categories share the same structural root as LoCoMo cat1: multi-session questions require aggregating evidence scattered across several sessions into one small top-k, and temporal-reasoning questions need date arithmetic over the haystack timeline that pure retrieval cannot perform — both are documented M3-relevant gaps, not regressions. Hits are essentially decided at rank ≤3 (r3≈r5≈r10 per type), confirming the reranker either surfaces the right session immediately or not at all.
 
 ## Round-2 additions (continuation)
 
@@ -174,6 +188,6 @@ Serial matrix on the final composition (winner stack installed, release binaries
 | lifecheck xfer-v1 / xfer-v2 | **14/14 / 10/10** with REST+MCP parity assertions | ✅ upgraded |
 | web-acceptance | exit 0 | ✅ 19/19 |
 | LoCoMo full 10-conv (1,986 QA) | see table above — cat5 **88.6%** caught, leak 11.4% | ✅ headline result |
-| LongMemEval-S 150q | _the only remaining measurement — final run in progress on the dedupe-fixed runner; numbers land here_ | ⏳ |
+| LongMemEval-S (128q strata) | overall R@10 43.1%; knowledge-update 94%, single-session-user 89%; `_abs` 3/5; peak RSS 747 MB | ✅ first valid measurement |
 
 Adapter agreement was 100% on every gated suite. Latencies (gate harness, mean REST): v4 ~1.9 s, v6-core ~1.1 s — the L-12 winner is above the 1.2 s interactive target on the heaviest suite; documented as the deliberate cost of the hard zero-leak constraint (jina-turbo remains the env-selectable fast arm).
