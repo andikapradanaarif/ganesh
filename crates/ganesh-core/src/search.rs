@@ -627,11 +627,32 @@ pub struct CandidateRow {
 }
 
 
+
+/// Revision component of a passage id (`revision#pN`); used by diversity
+/// capping so overlapping windows from one session cannot fill every slot.
+fn revision_of(passage_id: &str) -> &str {
+    passage_id.split('#').next().unwrap_or(passage_id)
+}
+
+/// Per-revision admission decision for diversity-capped selection: true when
+/// the revision still has budget and the admission is recorded. Purely a
+/// function of the revision count map so the capping rule is unit-testable
+/// independent of the retrieval pipeline.
+fn rev_cap_admits(counts: &mut std::collections::HashMap<String, usize>, passage_id: &str, max_per_rev: usize) -> bool {
+    let rev = revision_of(passage_id).to_string();
+    let n = counts.entry(rev).or_insert(0);
+    if *n >= max_per_rev {
+        return false;
+    }
+    *n += 1;
+    true
+}
+
 /// Deterministic salient-entity extraction for hop-2 expansion: capitalized
 /// mid-sentence tokens (skipping sentence-initial position heuristically),
 /// 4-digit years, and ISO dates, minus anything already in the query. Purely
 /// lexical, zero LLM.
-fn salient_entities(text: &str, query_tokens: &std::collections::HashSet<String>) -> Vec<String> {
+pub fn salient_entities(text: &str, query_tokens: &std::collections::HashSet<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (pos, raw) in text.split_whitespace().enumerate() {
         let tok = raw.trim_matches(|c: char| !c.is_alphanumeric());
@@ -802,6 +823,90 @@ impl CorpusView {
             }
         }
 
+        // ---- SQLite entity-passage graph expansion (borrow-3, zero-LLM) ----
+        // Conversational/multi-hop mode only (top_k > 3 — strict top_k = 3
+        // factual gates stay bit-identical). Salient entities of the query
+        // plus hop-1 top-3 passages select passages from DIFFERENT revisions
+        // sharing at least one entity — structured cross-session evidence
+        // linking rather than full-text expansion. Injected at fusion floor
+        // like hop-2: recall material for the cross-encoder, never outranking
+        // direct evidence on fusion score alone.
+        let mut graph_pids: Vec<String> = Vec::new();
+        // Env-gated off pending dev measurement (borrow-3 acceptance rule:
+        // default-on only if multi-hop/multi-session recall improves without
+        // hurting single-hop, cat-5 abstention, or latency).
+        let graph_enabled = std::env::var("GANESH_ENTITY_GRAPH").ok().as_deref() == Some("1");
+        if graph_enabled && cfg.top_k > 3 && !bm25_hits.is_empty() {
+            // Seed entities come from hop-1 top passages only: the raw query
+            // string is not in scope here (fetch sees stemmed terms), and
+            // query-entity matches are already direct retrieval hits — the
+            // graph's value is the second hop.
+            let query_tokens: std::collections::HashSet<String> = terms.iter().cloned().collect();
+            let mut seed_ents: Vec<String> = Vec::new();
+            let top3: Vec<String> = bm25_hits.iter().take(3).map(|(p, _)| p.clone()).collect();
+            if !top3.is_empty() {
+                let marks = top3.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT p.id, p.text FROM passages p WHERE p.id IN ({marks})");
+                if let Ok(mut estmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = top3.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(erows) = estmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    }) {
+                        for row in erows.flatten() {
+                            for ent in salient_entities(&row.1, &query_tokens) {
+                                if !seed_ents.contains(&ent) {
+                                    seed_ents.push(ent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            seed_ents.truncate(8);
+            if !seed_ents.is_empty() {
+                let marks = seed_ents.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                // Count shared entities per candidate passage; require >= 2
+                // shared entities when the seed set is large enough to mean
+                // something, else 1. Prefer passages from revisions not already
+                // in the direct hit set — cross-session links are the point.
+                let sql = format!(
+                    "SELECT passage_id, COUNT(DISTINCT entity) AS shared FROM passage_entities
+                     WHERE entity IN ({marks}) GROUP BY passage_id ORDER BY shared DESC, passage_id ASC LIMIT 60"
+                );
+                if let Ok(mut gstmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = seed_ents.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(grows) = gstmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    }) {
+                        let direct: std::collections::HashSet<String> = bm25_hits.iter().map(|(p, _)| p.clone()).collect();
+                        let direct_revs: std::collections::HashSet<String> = bm25_hits.iter().take(5).map(|(p, _)| rev_of(p).to_string()).collect();
+                        let min_shared: i64 = if seed_ents.len() >= 3 { 2 } else { 1 };
+                        let mut cross: Vec<String> = Vec::new();
+                        let mut same: Vec<String> = Vec::new();
+                        for (pid, shared) in grows.flatten() {
+                            if shared < min_shared || direct.contains(&pid) {
+                                continue;
+                            }
+                            if !eligible_revs.contains_key(&rev_of(&pid)) {
+                                continue;
+                            }
+                            if direct_revs.contains(&rev_of(&pid).to_string()) {
+                                same.push(pid);
+                            } else {
+                                cross.push(pid);
+                            }
+                        }
+                        for pid in cross.into_iter().chain(same.into_iter()) {
+                            if graph_pids.len() >= 10 {
+                                break;
+                            }
+                            graph_pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- reciprocal rank fusion of the two recall lists ----
         const RRF_K: f64 = 60.0;
         let mut rrf: std::collections::HashMap<String, (f64, usize, Option<usize>, f64)> = std::collections::HashMap::new();
@@ -820,6 +925,9 @@ impl CorpusView {
         // pool for the cross-encoder, never outranking direct lexical/dense
         // evidence on fusion score alone.
         for pid in &hop2_pids {
+            rrf.entry(pid.clone()).or_insert((1.0 / (RRF_K + 500.0), usize::MAX, None, 0.0));
+        }
+        for pid in &graph_pids {
             rrf.entry(pid.clone()).or_insert((1.0 / (RRF_K + 500.0), usize::MAX, None, 0.0));
         }
         let mut fused: Vec<(String, f64, usize, Option<usize>, f64)> = rrf
@@ -1320,6 +1428,18 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         // adds at least one uncovered query term if any exist (hybrid
         // coverage slot, predeclared); otherwise next cross-encoder candidate.
         let mut covered = std::collections::BTreeSet::new();
+        // Per-revision diversity cap (conversational/multi-hop mode only —
+        // top_k = 3 factual gates stay bit-identical): overlapping windows
+        // mean one session can fill every slot with near-duplicate chunks,
+        // starving cross-session evidence. Pass 1 admits at most max_per_rev
+        // passages per revision; over-cap candidates are skipped here and
+        // naturally backfilled by the final fill pass below in rerank order.
+        let diversity_mode = cfg.top_k > 3;
+        let max_per_rev: usize = std::env::var("GANESH_MAX_PER_REV")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let mut rev_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for &idx in order.iter() {
             if selected.len() >= want.saturating_sub(1) || selected.len() >= want {
                 break;
@@ -1328,6 +1448,9 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
                 .iter()
                 .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
             if !dup && !selected.contains(&idx) {
+                if diversity_mode && !rev_cap_admits(&mut rev_counts, &rows[idx].passage_id, max_per_rev) {
+                    continue;
+                }
                 for t in &terms {
                     if term_present(t, &candidate_texts[idx].1) {
                         covered.insert(t.clone());
@@ -1753,6 +1876,23 @@ mod tests {
         // control: lowercase common words are not entities
         assert!(!ents.contains(&"mentioned".to_string()));
         assert!(!ents.contains(&"visited".to_string()));
+    }
+
+    #[test]
+    fn revision_cap_admits_up_to_budget_then_defers() {
+        // defeating: a session flooding the candidate order is capped, so a
+        // different session's first candidate always gets through
+        let mut counts = std::collections::HashMap::new();
+        assert!(rev_cap_admits(&mut counts, "sess-a-a1#p1", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-a-a1#p2", 2));
+        assert!(!rev_cap_admits(&mut counts, "sess-a-a1#p3", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-b-a1#p1", 2));
+        // control: cap of 1 admits exactly one per revision
+        let mut c1 = std::collections::HashMap::new();
+        assert!(rev_cap_admits(&mut c1, "sess-a-a1#p1", 1));
+        assert!(!rev_cap_admits(&mut c1, "sess-a-a1#p2", 1));
+        // control: revisions are distinguished by full prefix, not passage number
+        assert_eq!(revision_of("conv-26-session_2-a1#p4"), "conv-26-session_2-a1");
     }
 
     #[test]

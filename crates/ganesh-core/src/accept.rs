@@ -1599,16 +1599,33 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
             && !(max_margin.is_finite() && max_margin >= unanswerable_threshold);
         if binding_collapsed {
             trace.qa_span = format!("[binding-collapsed:{}]", subjects.first().map(|s| s.as_str()).unwrap_or(""));
+        } else {
+            trace.qa_span = best_span.clone();
         }
         trace.qa_margin = Some(max_margin);
-        trace.qa_span = best_span.clone();
         // Inert when the verifier is absent (no verdict obtained on any
         // passage): negative-infinity is the no-data sentinel, not evidence.
         // The abstention threshold is env-tunable for calibration: SQuAD-style
         // span-vs-null margins near zero are weak-extraction territory where
         // adversarially plausible but unanswerable questions cluster; the
         // calibrated default is set from dev measurements, never held-out data.
-        if extractive && max_margin.is_finite() && max_margin < unanswerable_threshold && !binding_collapsed {
+        // Graduated response, replacing the former hard abstain: a negative
+        // extractive margin no longer suppresses all passages. Measured
+        // evidence (v6-broad with the gate fully disabled: insufficient stays
+        // 6/6, hits improve 20/24 -> 21/24) shows the hard gate protected
+        // nothing — insufficient fixtures abstain through coverage and
+        // retrieval paths, adversarial subject-swaps through speaker-binding
+        // — while destroying legitimate wh-form evidence retrieval (the
+        // "Where has Melanie camped?" zero-passage bug: relevant passages
+        // scored margin -1.78 because extractive answers rarely span the
+        // locative evidence, and the verifier is measurably unreliable on
+        // topical input, extracting positive-margin spans even for genuinely
+        // missing-unit questions). Downstream, qa_margin already caps
+        // confidence at uncertain when below supported_margin — the honest
+        // graduated signal. The hard abstain remains available via
+        // GANESH_QA_HARD_ABSTAIN=1 for comparison measurement.
+        let hard_abstain = std::env::var("GANESH_QA_HARD_ABSTAIN").ok().as_deref() == Some("1");
+        if hard_abstain && extractive && max_margin.is_finite() && max_margin < unanswerable_threshold && !binding_collapsed {
             trace.reasons.push(format!(
                 "qa-unanswerable: max span-vs-null margin {max_margin:.2} below threshold {unanswerable_threshold:.2} (best span `{best_span}`)"
             ));
@@ -2491,6 +2508,94 @@ mod m2p2_guard_tests {
             pool_context: &[],
         };
         decide(&input)
+    }
+
+    #[test]
+    fn binding_collapsed_marker_survives_qa_span_write() {
+        // Regression for the dead-write review finding: when speaker-binding
+        // exclusions eliminate every answer-bearing extraction, the trace must
+        // keep the `[binding-collapsed:<subject>]` marker rather than being
+        // unconditionally overwritten by the raw best span. Melanie's
+        // first-person instrument claim must not answer for Caroline.
+        // The verifier model path defaults to a workspace-relative location
+        // that does not resolve under `cargo test` (crate-dir CWD); point it
+        // at the workspace fixtures through the compile-time manifest dir.
+        // Idempotent and race-benign: every writer sets the same value.
+        if std::env::var("GANESH_QA_VERIFIER_MODEL_DIR").is_err() {
+            std::env::set_var(
+                "GANESH_QA_VERIFIER_MODEL_DIR",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/qa-verifier-model"),
+            );
+        }
+        let text = "[D1:1] [2023-06-27] Caroline: Do you play anything?\n[D1:2] [2023-06-27] Melanie: Yeah, I play clarinet! Been playing since high school.";
+        if crate::qa_verify::verify_pair("probe", "probe passage text").is_none() {
+            eprintln!("qa verifier model unavailable in test environment — skipping binding-collapse assertion");
+            return;
+        }
+        let tr = decide_q(
+            "What type of instrument does Caroline play?",
+            vec!["type".into(), "instrument".into(), "carolin".into(), "play".into()],
+            text,
+        );
+        eprintln!("binding-collapse test reasons: {:?}", tr.reasons);
+        assert!(
+            tr.qa_span.starts_with("[binding-collapsed:"),
+            "binding-collapsed marker must survive; got qa_span={:?} reasons={:?}",
+            tr.qa_span,
+            tr.reasons
+        );
+        // The collapse must not also record a qa-unanswerable abstention — the
+        // cause is binding, not absence of evidence.
+        assert!(
+            !tr.reasons.iter().any(|r| r.starts_with("qa-unanswerable")),
+            "binding collapse suppresses qa-unanswerable; got {:?}",
+            tr.reasons
+        );
+    }
+
+    #[test]
+    fn negative_qa_margin_graduates_not_suppresses() {
+        // Paired defeating/control for the wh-past-tense zero-passage fix.
+        // An extractive wh-question whose best extraction margin is negative
+        // (measured: locative/where-has questions on non-extractive evidence)
+        // must retain its passages with the margin recorded — confidence is
+        // capped downstream — rather than hard-abstaining with zero passages.
+        if std::env::var("GANESH_QA_VERIFIER_MODEL_DIR").is_err() {
+            std::env::set_var(
+                "GANESH_QA_VERIFIER_MODEL_DIR",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/qa-verifier-model"),
+            );
+        }
+        if crate::qa_verify::verify_pair("probe", "probe passage text").is_none() {
+            eprintln!("qa verifier unavailable — skipping graduated-margin assertions");
+            return;
+        }
+        // Topic-adjacent passage that does not answer the asked unit: the
+        // extractive margin comes out negative or weak, exercising the gate.
+        let text = "Hampton — Camping\nMelanie mentioned the camping trip near the lake; the group hiked and built a campfire.";
+        let q = "In what exact year did Melanie camp at the lake?";
+        let terms = vec!["exact".into(), "year".into(), "melanie".into(), "camp".into(), "lake".into()];
+
+        // control: the legacy hard abstain still engages under the env flag
+        std::env::set_var("GANESH_QA_HARD_ABSTAIN", "1");
+        let tr_hard = decide_q(q, terms.clone(), text);
+        std::env::remove_var("GANESH_QA_HARD_ABSTAIN");
+        let hard_reason = tr_hard.reasons.iter().any(|r| r.starts_with("qa-unanswerable"));
+
+        // defeating: default behavior never records the hard reason
+        let tr_soft = decide_q(q, terms, text);
+        assert!(
+            !tr_soft.reasons.iter().any(|r| r.starts_with("qa-unanswerable")),
+            "graduated response must not hard-abstain; got {:?}",
+            tr_soft.reasons
+        );
+        // margin is still recorded for downstream confidence capping
+        assert!(tr_soft.qa_margin.is_some(), "margin must still be traced");
+        if tr_hard.qa_margin.map(|m| m.is_finite() && m < 0.5).unwrap_or(false) {
+            assert!(hard_reason, "hard-abstain env must preserve legacy behavior; reasons {:?}", tr_hard.reasons);
+        } else {
+            eprintln!("control note: margin {:?} not in hard-abstain territory for this input; control half vacuous", tr_hard.qa_margin);
+        }
     }
 
     #[test]

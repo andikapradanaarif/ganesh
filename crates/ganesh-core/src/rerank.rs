@@ -23,6 +23,8 @@ struct CrossEncoder {
     /// Whether the ONNX graph takes token_type_ids (MiniLM yes; Jina/RoBERTa/
     /// DeBERTa no) — input tuples are built accordingly.
     has_types: bool,
+    /// Positional embedding ceiling from config.json (512 MiniLM, 8192 jina).
+    max_positions: usize,
 }
 
 static MODEL: OnceLock<Option<CrossEncoder>> = OnceLock::new();
@@ -49,10 +51,20 @@ fn load() -> Option<CrossEncoder> {
         .with_intra_threads(std::env::var("GANESH_ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
         .commit_from_file(weights).ok()?;
     let has_types = session.inputs.iter().any(|i| i.name == "token_type_ids");
-    Some(CrossEncoder { session: Mutex::new(session), tokenizer, has_types })
+    // Model positional capacity: ms-marco MiniLM families cap at 512 while
+    // long-context rerankers (jina-turbo, 8192) accept far longer sequences.
+    // The sequence cap honors the model ceiling so raising the passage-token
+    // budget cannot silently push positions beyond the embedding table.
+    let max_positions: usize = std::fs::read_to_string(format!("{dir}/config.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .and_then(|v| v["max_position_embeddings"].as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(512);
+    Some(CrossEncoder { session: Mutex::new(session), tokenizer, has_types, max_positions })
 }
 
-fn encode_pair(tok: &Tokenizer, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     let q_trunc: String = question.split_whitespace().take(64).collect::<Vec<_>>().join(" ");
     // Passage truncation is env-parameterized: longer-context rerankers
     // (jina-reranker-v1-turbo-en handles 1024+ tokens) can ingest whole
@@ -69,9 +81,15 @@ fn encode_pair(tok: &Tokenizer, question: &str, passage: &str) -> (Vec<i64>, Vec
     let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
     let mut types: Vec<i64> = encoding.get_type_ids().iter().map(|&x| x as i64).collect();
     let mut mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
-    ids.truncate(512);
-    types.truncate(512);
-    mask.truncate(512);
+    // Sequence cap: the word-budgeted passage plus query and special tokens
+    // must actually reach the model — a hardcoded 512 silently nullified any
+    // raised passage budget for long-context rerankers. Cap at the larger of
+    // 512 and the passage budget plus overhead, never beyond the model's own
+    // positional embedding table.
+    let seq_cap = (p_take + 96).max(512).min(max_positions);
+    ids.truncate(seq_cap);
+    types.truncate(seq_cap);
+    mask.truncate(seq_cap);
     (ids, types, mask)
 }
 
@@ -84,7 +102,7 @@ pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
     }
     let mut items: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = passages
         .iter()
-        .map(|p| encode_pair(&enc.tokenizer, question, p))
+        .map(|p| encode_pair(&enc.tokenizer, enc.max_positions, question, p))
         .collect();
     if items.iter().any(|(ids, _, _)| ids.is_empty()) {
         return None;
@@ -214,3 +232,4 @@ pub fn enforce_requirement(caller: &str) {
         std::process::exit(2);
     }
 }
+

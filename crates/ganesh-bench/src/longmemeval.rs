@@ -159,27 +159,97 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             let date = normalize_date(dates.get(si).map(String::as_str).unwrap_or(""));
             let mut text = format!("Chat session {sid} on {date}\n\n");
             let turns: Vec<&Value> = sess.as_array().map(|a| a.iter().collect()).unwrap_or_default();
-            let win = 6usize;
-            let stride = 3usize;
-            let mut start = 0usize;
-            while start < turns.len().max(1) {
-                let end = (start + win).min(turns.len());
-                if end == 0 {
-                    break;
+            // Word-budgeted overlapping windows (replacing blind 6-turn stride-3):
+            // assistant turns in this corpus run 180-250 words while user turns
+            // are 2-30, so fixed 6-turn windows ballooned past 600 words — deep
+            // inside embedder/reranker truncation, which starved exactly the
+            // assistant-heavy evidence. Units are turn-aligned; a single turn
+            // longer than the budget splits into overlapping word chunks that
+            // keep their [sid] [date] role headers with a continuation marker.
+            // GANESH_LME_WIN_WORDS=0 selects the legacy 6-turn stride-3
+            // chunking so the two ingestion modes can A/B on identical data.
+            let budget: usize = std::env::var("GANESH_LME_WIN_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+            if budget == 0 {
+                let win = 6usize;
+                let stride = 3usize;
+                let mut start = 0usize;
+                while start < turns.len().max(1) {
+                    let end = (start + win).min(turns.len());
+                    if end == 0 {
+                        break;
+                    }
+                    text.push_str(&format!("(session {sid}, {date})\n"));
+                    for t in &turns[start..end] {
+                        let role = t["role"].as_str().unwrap_or("user");
+                        let body = t["content"].as_str().unwrap_or("");
+                        let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
+                        let single = anchored.replace('\n', " ");
+                        text.push_str(&format!("[{sid}] [{date}] {role}: {single}\n"));
+                    }
+                    text.push('\n');
+                    if end == turns.len() {
+                        break;
+                    }
+                    start += stride;
                 }
+            } else {
+            let overlap: usize = 50;
+            let mut units: Vec<String> = Vec::new();
+            for t in &turns {
+                let role = t["role"].as_str().unwrap_or("user");
+                let body = t["content"].as_str().unwrap_or("");
+                let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
+                let single = anchored.replace('\n', " ");
+                let words: Vec<&str> = single.split_whitespace().collect();
+                let hdr = format!("[{sid}] [{date}] {role}: ");
+                let hdr_words = hdr.split_whitespace().count() + 2;
+                if words.len() + hdr_words <= budget {
+                    units.push(format!("{hdr}{single}"));
+                } else {
+                    // Long turn: split into overlapping word-budgeted chunks.
+                    let chunk = (budget - hdr_words).max(40);
+                    let step = chunk.saturating_sub(overlap).max(1);
+                    let mut wstart = 0usize;
+                    let mut part = 0usize;
+                    while wstart < words.len() {
+                        let wend = (wstart + chunk).min(words.len());
+                        let seg = words[wstart..wend].join(" ");
+                        let marker = if part == 0 { String::new() } else { format!(" (cont. {})", part + 1) };
+                        units.push(format!("{hdr}{seg}{marker}"));
+                        if wend == words.len() {
+                            break;
+                        }
+                        wstart += step;
+                        part += 1;
+                    }
+                }
+            }
+            // Greedily pack units into budget-bounded windows, carrying the
+            // trailing short unit forward so cross-unit context survives the
+            // boundary (the overlap role stride-3 played for turns).
+            let mut windows: Vec<Vec<String>> = Vec::new();
+            let mut cur: Vec<String> = Vec::new();
+            let mut cur_words = 0usize;
+            for u in units {
+                let uw = u.split_whitespace().count();
+                if cur_words + uw > budget && !cur.is_empty() {
+                    windows.push(std::mem::take(&mut cur));
+                    cur_words = 0;
+                }
+                cur_words += uw;
+                cur.push(u);
+            }
+            if !cur.is_empty() {
+                windows.push(cur);
+            }
+            for w in &windows {
                 text.push_str(&format!("(session {sid}, {date})\n"));
-                for t in &turns[start..end] {
-                    let role = t["role"].as_str().unwrap_or("user");
-                    let body = t["content"].as_str().unwrap_or("");
-                    let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
-                    let single = anchored.replace('\n', " ");
-                    text.push_str(&format!("[{sid}] [{date}] {role}: {single}\n"));
+                for line in w {
+                    text.push_str(line);
+                    text.push('\n');
                 }
                 text.push('\n');
-                if end == turns.len() {
-                    break;
-                }
-                start += stride;
+            }
             }
             let fname = format!("{sid}.txt");
             let bytes = text.as_bytes().to_vec();

@@ -274,7 +274,10 @@ impl Store {
     pub fn rebuild_index(&self) -> Result<usize, StoreError> {
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS passages_fts;
-             CREATE VIRTUAL TABLE passages_fts USING fts5(passage_id UNINDEXED, index_text);",
+             CREATE VIRTUAL TABLE passages_fts USING fts5(passage_id UNINDEXED, index_text);
+             DROP TABLE IF EXISTS passage_entities;
+             CREATE TABLE passage_entities(entity TEXT NOT NULL, passage_id TEXT NOT NULL);
+             CREATE INDEX idx_passage_entities_entity ON passage_entities(entity);",
         )?;
         let mut stmt = self.conn.prepare(
             "SELECT p.id, p.text, p.section, s.title,
@@ -295,7 +298,24 @@ impl Store {
                 "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
                 params![id, index_text],
             )?;
-            embed_rows.push((id, crate::search::rendered_context_text(&occurred, &stype, &author, &title, &section, &text)));
+            embed_rows.push((id.clone(), crate::search::rendered_context_text(&occurred, &stype, &author, &title, &section, &text)));
+            // Derived entity-passage graph (zero-LLM, deterministic): salient
+            // proper nouns/years extracted from the passage text plus the
+            // speaker/author metadata power cross-session evidence linking at
+            // query time. Derived state only — rebuilt wholesale here.
+            let empty_q: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut ents = crate::search::salient_entities(&text, &empty_q);
+            for extra in crate::search::salient_entities(&author, &empty_q) {
+                if !ents.contains(&extra) {
+                    ents.push(extra);
+                }
+            }
+            for ent in ents {
+                self.conn.execute(
+                    "INSERT INTO passage_entities (entity, passage_id) VALUES (?1, ?2)",
+                    params![ent, id],
+                )?;
+            }
             count += 1;
         }
         // Rebuild dense embeddings alongside FTS so the two stay in sync.
@@ -979,3 +999,4 @@ pub fn insert_audit(store: &Store, event: &str, revision: &str, detail: &str) {
         )
         .ok();
 }
+
