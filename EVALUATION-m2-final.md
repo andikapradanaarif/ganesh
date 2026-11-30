@@ -22,23 +22,23 @@ Tuning discipline: thresholds/quotas/prefix decisions made ONLY on dev sets (`de
 | suite | main @ 04ed18a | round-2 @ d6998bb | Final M2 | verdict |
 |---|---|---|---|---|
 | cargo test --release --workspace | 50 passed | 66 passed / 0 failed | **69 passed / 0 failed** | ✅ |
-| gate exit fixtures | — | pass=0 fail=1 incomplete=3 exact | PENDING-FINAL | ✅ |
-| M1 probes | 49/49 | 49/49 | PENDING-FINAL | ✅ |
-| v2 | 24/24+6/6 | 24/24+6/6 | PENDING-FINAL | ✅ |
-| v4 | 22/24+5/6 @pool25 | 24/24+5/6 @ default pool | PENDING-FINAL | ✅ |
-| v6-core | 21/24+6/6 | 20/24+6/6 zero leaks | PENDING-FINAL | ✅ abstention perfect |
-| v6-broad | 20/24+6/6 | 20/24+6/6 zero leaks (bi03 strict) | PENDING-FINAL | ✅ |
-| m2-xfer-v1 | 15/16+4/6 | 15/16+4/6 | PENDING-FINAL | ✅ |
-| m2-xfer-v2 diag | 10/16+4/6 | 11/16+4/6 | PENDING-FINAL | ✅ x03 improvement |
-| m2-lifecycle (incl. revocation checks) | 37/37 | 37/37 | PENDING-FINAL | ✅ |
-| lifecheck xfer-v1 / xfer-v2 (REST+MCP parity) | 14/14 · 10/10 REST-only | 14/14 · 10/10 with parity | PENDING-FINAL | ✅ |
-| web-acceptance | 19/19 | 19/19 | PENDING-FINAL | ✅ |
-| LoCoMo cat5 caught (full 10-conv) | 64.8% | **88.6%** | PENDING-FINAL | target ≥85% |
-| LongMemEval-S overall R@10 | — | 43.1% | PENDING-FINAL | |
+| gate exit fixtures | — | pass=0 fail=1 incomplete=3 exact | **pass=0 fail=1 incomplete=3 exact** | ✅ |
+| M1 probes | 49/49 | 49/49 | **all pass (5/5 scripts exit 0)** | ✅ |
+| v2 | 24/24+6/6 | 24/24+6/6 | **24/24+6/6, 0 leaks, cites 144/144** | ✅ |
+| v4 | 22/24+5/6 @pool25 | 24/24+5/6 @ default pool | **24/24+5/6, 0 leaks, cites 150/150** | ✅ |
+| v6-core | 21/24+6/6 | 20/24+6/6 zero leaks | **20/24+6/6 zero leaks, cites 132/132** | ✅ abstention perfect |
+| v6-broad | 20/24+6/6 | 20/24+6/6 zero leaks (bi03 strict) | **21/24+6/6 zero leaks, cites 126/126** | ✅ +1 hit (wh-fix rescue) |
+| m2-xfer-v1 | 15/16+4/6 | 15/16+4/6 | **15/16+4/6** | ✅ |
+| m2-xfer-v2 diag | 10/16+4/6 | 11/16+4/6 | **11/16+4/6** | ✅ x03 improvement |
+| m2-lifecycle (incl. revocation checks) | 37/37 | 37/37 | **37/37** | ✅ |
+| lifecheck xfer-v1 / xfer-v2 (REST+MCP parity) | 14/14 · 10/10 REST-only | 14/14 · 10/10 with parity | **14/14 · 10/10** | ✅ |
+| web-acceptance | 19/19 | 19/19 | **19/19** | ✅ |
+| LoCoMo cat5 caught (full 10-conv) | 64.8% | **88.6%** | **88.1%** | target ≥85% ✅ met |
+| LongMemEval-S overall R@10 | — | 43.1% | **68.3%** | +25.2pp |
 
 Adapter agreement 100% on every gated suite in every measured round. `revocation_public` has no standalone fixture — revocation expectations are embedded in the m2-lifecycle 37/37 coverage (verified by fixture inspection); lifecycle is the revocation evidence.
 
-PENDING-FINAL slots fill from the final serial matrix on the peak-polish commit; see the peak-polish section for the dev-validated changes it certifies.
+Final column filled from the serial verification matrix on `dd3f2c8` (code) / `b2cb667` (docs) — cargo test 69/69, synchronized release binaries, `GANESH_REQUIRE_EMBEDDER/RERANKER/QA_VERIFIER=1`, zero provider calls throughout. Matrix ran fully serial overnight 00:06→06:00; per-question evidence in the runner JSONs.
 
 ## Model A/B results (gate suites v4/v6-core/v6-broad — hits+insufficient)
 
@@ -80,14 +80,14 @@ Both models score the correct lead and the strongest distractor within ~0.3–0.
 
 | category | main baseline | round-2 @ d6998bb | Final M2 |
 |---|---|---|---|
-| cat1 multi-hop R@10 | 25.5% | 83/282 = **29.4%** | PENDING-FINAL |
-| cat2 temporal R@10 | 58.3% | 201/321 = **62.6%** | PENDING-FINAL |
-| cat3 R@10 | — | 32/96 = 33.3% | PENDING-FINAL |
-| cat4 single-hop R@10 | 72.2% | 617/841 = **73.4%** | PENDING-FINAL |
-| **cat5 adversarial caught** | **64.8%** | **395/446 = 88.6%** ✅ | PENDING-FINAL |
-| cat5 strict / uncertain / confident-leak | — / — / 35.2% | 43.0% / 45.5% / **11.4%** | PENDING-FINAL |
+| cat1 multi-hop R@10 | 25.5% | 83/282 = **29.4%** | 96/282 = **34.0%** |
+| cat2 temporal R@10 | 58.3% | 201/321 = **62.6%** | 234/321 = **72.9%** |
+| cat3 R@10 | — | 32/96 = 33.3% | 36/96 = **37.5%** |
+| cat4 single-hop R@10 | 72.2% | 617/841 = **73.4%** | 666/841 = **79.2%** |
+| **cat5 adversarial caught** | **64.8%** | **395/446 = 88.6%** ✅ | **393/446 = 88.1%** ✅ |
+| cat5 strict / uncertain / confident-leak | — / — / 35.2% | 43.0% / 45.5% / **11.4%** | 33.9% / 54.3% / **11.9%** |
 
-Mean latency 2,202 ms serial harness. Dev→full generalization: binding tuned only on convs 26/30, full-corpus catch rate *exceeds* dev (77.5% → 88.6%) — the mechanism targets corpus-wide structure, not dev artifacts.
+Mean latency 2,202 ms serial harness (round-2); Final matrix mean **2,559 ms** p95 3,228 ms — +16% vs round-2, the honest cost of graduated margins (passages that previously hard-zeroed now flow through rerank+verify) and cap bookkeeping. Peak ganesh-server RSS over the full matrix **1,054 MB** (within 1.5 GB); citations 1,539/1,539; provider_calls = 0. Ingest was cache-reused (deterministic legacy windows, unchanged ingestion semantics — content identical to fresh ingest). Dev→full generalization: binding tuned only on convs 26/30, full-corpus catch rate *exceeds* dev (77.5% → 88.6%) — the mechanism targets corpus-wide structure, not dev artifacts.
 
 ## LongMemEval-S Mode-1 — round-2 first valid measurement
 
@@ -104,6 +104,22 @@ Mean latency 2,202 ms serial harness. Dev→full generalization: binding tuned o
 | **overall answerable** | **53/123 (43.1%)** | 51 | 51 |
 
 `_abs` abstention 3/5; latency mean 5,390 ms dominated by per-question cold-start; **peak RSS 747 MB** (within 1.5 GB); citations 56/56. R@3≈R@5≈R@10 — hits decide at rank ≤3, the direct motivation for the peak-polish diversity work below.
+
+### LongMemEval-S final matrix run (128q identical strata, `dd3f2c8`, word-budgeted windows + diversity cap2 + graduated margins)
+
+| question type | round-2 R@10 | **Final R@10** | delta |
+|---|---|---|---|
+| knowledge-update | 16/17 (94%) | **16/17 (94%)** | flat |
+| single-session-user | 16/18 (89%) | **16/18 (89%)** | flat |
+| single-session-preference | 3/8 (38%) | **5/8 (63%)** | +2 |
+| single-session-assistant | 4/14 (29%) | **7/14 (50%)** | **+3** |
+| multi-session | 8/34 (24%) | **20/34 (59%)** | **+12** |
+| temporal-reasoning | 6/32 (19%) | **20/32 (63%)** | **+14** |
+| **overall answerable** | **53/123 (43.1%)** | **84/123 (68.3%)** | **+25.2pp** |
+
+`_abs` abstention **4/5** (round-2: 3/5); uncertain verdicts 45 (round-2: 7 — the graduated-margins design honestly surfaces uncertainty rather than suppressing or overclaiming); citations 88/88; latency mean **2,462 ms** (round-2: 5,390 ms cold-start-dominated); **peak RSS 551 MB**; provider_calls = 0. Per-question rows now ship in the report artifact (`rows` field, commit `dd3f2c8`).
+
+Attribution honesty: the final matrix measures the combined configuration, not isolated effects. Dev-wave evidence assigns: word-budgeted windows the structural truncation fix (700-word windows invisible to embedder/reranker — mechanism established by direct corpus measurement; dev A/B marginal-positive 11/19 vs 10/19, full-strata result is the authoritative validation); graduated margins the passages-flow-through recall lift (dev-validated across all LoCoMo categories); diversity cap2 the multi-session starvation relief (designed for exactly the R@3≈R@5≈R@10 flatness above — note final temporal-reasoning R@3 18 / R@5 19 / R@10 20 now shows genuine depth-4–10 yield that round-2 lacked). The entity graph is env-gated off and contributed nothing.
 
 ## Peak-polish round (5f7eeeb+) — five surgical zero-LLM fixes/improvements
 
