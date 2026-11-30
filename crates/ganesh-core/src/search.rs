@@ -624,6 +624,10 @@ pub struct CandidateRow {
     pub author: String,
     pub claim_key: String,
     pub authority: i64,
+    /// Direct supersession target (empty when none) — conflict detection
+    /// excludes chain relatives: a correction chain is resolved evolution,
+    /// not independent contradictory evidence.
+    pub supersedes: String,
     pub scope: String,
     pub effective_from: String,
     pub effective_until: String,
@@ -1013,9 +1017,9 @@ impl CorpusView {
             let Some((index_text, revision, section, text, article_id, title, occurred, stype, author, scope, eff_from, eff_until)) = row else {
                 continue;
             };
-            let (claim_key, authority) = eligible_revs
+            let (claim_key, authority, supersedes) = eligible_revs
                 .get(&revision)
-                .map(|m| (m.claim_key.clone(), m.authority))
+                .map(|m| (m.claim_key.clone(), m.authority, m.supersedes.clone().unwrap_or_default()))
                 .unwrap_or_default();
             candidates.push(CandidateRow {
                 passage_id,
@@ -1032,6 +1036,7 @@ impl CorpusView {
                 author,
                 claim_key,
                 authority,
+                supersedes,
                 scope,
                 effective_from: eff_from,
                 effective_until: eff_until,
@@ -1118,15 +1123,52 @@ fn conflicting_revisions(
             }
         }
     }
-    let mut claim_auths: std::collections::BTreeMap<String, Vec<(String, i64)>> = std::collections::BTreeMap::new();
+    // Competing revisions must be answer-competing evidence FOR THIS QUERY:
+    // a nonzero bm25 score means real lexical overlap. Dense-floor/hop-2 pool
+    // noise (score exactly 0.0 — the fusion default for non-lexical entries)
+    // never contradicts an answer it does not even address. Without this
+    // gate, a noise hit sharing one incidental term would let semantically
+    // unrelated pool members manufacture conflicts for unrelated queries.
+    let mut claim_auths: std::collections::BTreeMap<String, Vec<(String, i64, String)>> = std::collections::BTreeMap::new();
     for row in candidates {
-        if row.claim_key.is_empty() || !seed_keys.contains(&row.claim_key) {
+        if row.claim_key.is_empty() || !seed_keys.contains(&row.claim_key) || row.score == 0.0 {
             continue;
         }
         let e = claim_auths.entry(row.claim_key.clone()).or_default();
-        if !e.iter().any(|(r, _)| *r == row.revision) {
-            e.push((row.revision.clone(), row.authority));
+        if !e.iter().any(|(r, _, _)| *r == row.revision) {
+            e.push((row.revision.clone(), row.authority, row.supersedes.clone()));
         }
+    }
+    // Supersession-chain exclusion: within one claim group, a revision that
+    // is an ancestor (through supersedes links) of another member represents
+    // the SAME position at an earlier point — correction chains are how
+    // conflicts get resolved, not conflicts themselves. Drop ancestors so
+    // only independent positions compare.
+    for members in claim_auths.values_mut() {
+        let chain_links: std::collections::HashMap<String, String> = members
+            .iter()
+            .map(|(r, _, s)| (r.clone(), s.clone()))
+            .collect();
+        let is_ancestor_of_member = |rev: &str, members: &[(String, i64, String)]| -> bool {
+            members.iter().any(|(other, _, _)| {
+                if other == rev {
+                    return false;
+                }
+                // Walk other's supersedes chain (as far as pool knowledge reaches).
+                let mut cur = chain_links.get(other).cloned().unwrap_or_default();
+                let mut steps = 0;
+                while !cur.is_empty() && steps < 32 {
+                    if cur == rev {
+                        return true;
+                    }
+                    cur = chain_links.get(&cur).cloned().unwrap_or_default();
+                    steps += 1;
+                }
+                false
+            })
+        };
+        let snapshot = members.clone();
+        members.retain(|(r, _, _)| !is_ancestor_of_member(r, &snapshot));
     }
     let mut conflicted = false;
     let mut loser_revs: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1134,16 +1176,16 @@ fn conflicting_revisions(
         if members.len() < 2 {
             continue;
         }
-        let max_auth = members.iter().map(|(_, a)| *a).max().unwrap_or(0);
+        let max_auth = members.iter().map(|(_, a, _)| *a).max().unwrap_or(0);
         let winners: Vec<&String> = members
             .iter()
-            .filter(|(_, a)| *a == max_auth)
-            .map(|(r, _)| r)
+            .filter(|(_, a, _)| *a == max_auth)
+            .map(|(r, _, _)| r)
             .collect();
         if winners.len() > 1 {
             conflicted = true;
         } else {
-            for (r, a) in members {
+            for (r, a, _) in members {
                 if *a < max_auth {
                     loser_revs.insert(r.clone());
                 }
@@ -1930,11 +1972,15 @@ mod tests {
     use super::{conflicting_revisions, CandidateRow};
 
     fn cand(pid: &str, rev: &str, claim: &str, auth: i64) -> CandidateRow {
+        cand_full(pid, rev, claim, auth, 1.0, "")
+    }
+
+    fn cand_full(pid: &str, rev: &str, claim: &str, auth: i64, score: f64, supersedes: &str) -> CandidateRow {
         CandidateRow {
-            passage_id: pid.into(), score: 1.0, index_text: String::new(), article_id: "a".into(),
+            passage_id: pid.into(), score, index_text: String::new(), article_id: "a".into(),
             revision: rev.into(), section: String::new(), text: String::new(), title: String::new(),
             dense_rank: None, occurred_at: String::new(), source_type: "rfc".into(), author: "t".into(),
-            claim_key: claim.into(), authority: auth, scope: String::new(),
+            claim_key: claim.into(), authority: auth, supersedes: supersedes.into(), scope: String::new(),
             effective_from: String::new(), effective_until: String::new(),
         }
     }
@@ -1979,6 +2025,37 @@ mod tests {
         ];
         let (conflicted, _) = conflicting_revisions(&hits, &candidates);
         assert!(!conflicted, "empty-key (ineligible) rows never enter conflict detection");
+
+        // Query-irrelevant competitors (zero lexical overlap — dense-floor or
+        // hop-2 pool noise) never contradict an answer they do not address:
+        // the lifecycle s4 noise-hit shape, where "fleet-wide" in an incident
+        // report noise-matches a cache-capacity query.
+        let candidates = vec![
+            cand_full("r1#p1", "r1", "deployclaim", 1, 1.0, ""),
+            cand_full("r2#p1", "r2", "deployclaim", 1, 0.0, ""),
+        ];
+        let (conflicted, _) = conflicting_revisions(&hits, &candidates);
+        assert!(!conflicted, "zero-overlap pool noise is not answer-competing evidence");
+
+        // Supersession-chain relatives never conflict: r2 corrects r1, so the
+        // pair is resolved evolution, not independent contradiction.
+        let candidates = vec![
+            cand_full("r1#p1", "r1", "deployclaim", 1, 1.0, ""),
+            cand_full("r2#p1", "r2", "deployclaim", 1, 1.0, "r1"),
+        ];
+        let hits2 = vec!["r2#p1".to_string()];
+        let (conflicted, _) = conflicting_revisions(&hits2, &candidates);
+        assert!(!conflicted, "correction chains are resolved evolution, not conflict");
+
+        // ...but an independent equal-authority position still conflicts with
+        // the chain head even when the ancestor is also present.
+        let candidates = vec![
+            cand_full("r1#p1", "r1", "deployclaim", 1, 1.0, ""),
+            cand_full("r2#p1", "r2", "deployclaim", 1, 1.0, "r1"),
+            cand_full("r3#p1", "r3", "deployclaim", 1, 1.0, ""),
+        ];
+        let (conflicted, _) = conflicting_revisions(&hits2, &candidates);
+        assert!(conflicted, "independent competitor still conflicts with the chain head");
     }
 
     #[test]
