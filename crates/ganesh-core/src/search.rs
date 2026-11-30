@@ -1045,9 +1045,14 @@ impl CorpusView {
         // caller-ELIGIBLE rows only. Global statistics would let hidden
         // corpus composition shift IDF-weighted acceptance — a behavioral
         // side channel even though no restricted text is returned.
-        let eligible_articles: std::collections::HashSet<String> = candidates
-            .iter()
-            .map(|c| c.article_id.clone())
+        // Source inventory keyed on ELIGIBILITY, not candidate membership:
+        // titles drive subject detection in acceptance, and making that
+        // vocabulary rank-dependent would let acceptance behavior flip based
+        // on which articles happened to make the candidate cut. Still a
+        // caller-visible subset — never the whole corpus.
+        let eligible_articles: std::collections::HashSet<String> = eligible_revs
+            .values()
+            .map(|m| m.article_id.clone())
             .collect();
         let mut sources = Vec::new();
         if let Ok(mut stmt) = store.conn.prepare("SELECT article_id, title FROM sources") {

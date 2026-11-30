@@ -305,14 +305,14 @@ pub async fn delete_source_handler(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
-    // Deletion is destructive across every revision of the source, so the
-    // caller must be authorized for ALL of them: count the source's revisions
-    // and require the caller-visible subset to cover them. Anything less is
-    // cross-project privilege escalation; 404 keeps existence hidden.
-    let total = store::count_source_revisions(&guard, &id);
-    let visible = store::list_revisions(&guard, &projects, "", "", "", "")
-        .iter().filter(|r| r.article_id == id).count();
-    if total == 0 || visible < total {
+    // Deletion authority keys on OWNERSHIP, not visibility: every revision
+    // of the source must belong to a project in the caller's key. Read-grant
+    // visibility is wrong in both directions — it would let anyone a public
+    // or audience-shared source was shared WITH destroy the owner's data,
+    // and it would deadlock retention compliance because withdrawal makes a
+    // revision invisible to its own owner. 404 keeps existence hidden.
+    let (total, non_owned) = store::source_deletion_authority(&guard, &id, &projects);
+    if total == 0 || non_owned > 0 {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "source not found or not visible"}))));
     }
     match store::delete_source(&guard, &id) {
