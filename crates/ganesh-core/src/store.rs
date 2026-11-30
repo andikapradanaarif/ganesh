@@ -1336,6 +1336,24 @@ mod isolation_tests {
     }
 
     #[test]
+    fn deletion_authority_ignores_revocation_and_grants() {
+        // Withdrawn (revoked everywhere) revisions remain deletable by their
+        // owner: authority keys on ownership, so revocation does not deadlock
+        // retention compliance.
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "alpha-art", "alpha", None), "alpha content");
+        revoke(&store, "r1", "alpha").expect("revoke");
+        let owners = vec!["alpha".to_string()];
+        let (total, non_owned) = source_deletion_authority(&store, "alpha-art", &owners);
+        assert_eq!((total, non_owned), (1, 0), "owner keeps deletion authority over withdrawn material");
+        // A beta caller — even one the source was shared with via audience —
+        // has no deletion authority over alpha's revision.
+        let beta = vec!["beta".to_string()];
+        let (_, non_owned_beta) = source_deletion_authority(&store, "alpha-art", &beta);
+        assert_eq!(non_owned_beta, 1, "recipient of shared material must not be able to delete it");
+    }
+
+    #[test]
     fn self_support_never_grounds() {
         let mut store = mem_store();
         let mut e = entry("c1", "a", "alpha", None);
