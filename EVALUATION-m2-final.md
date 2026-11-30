@@ -78,6 +78,8 @@ Both models score the correct lead and the strongest distractor within ~0.3–0.
 
 ## LoCoMo Mode-1 (full 10-conv, 1,986 QA) — round-2 final
 
+**Metric precision (review-clarified):** LoCoMo/LongMemEval "R@10" below measures **session/dialogue-locality recall** — a hit counts when a returned passage carries the gold session/dialogue identifier embedded at ingestion. Because every passage from the correct session carries that ID, this is a locality measurement, not proof that answer-bearing content itself was retrieved; it is strictly the retrieval-side upper signal. Abstention correctness (cat5) and the frozen gates measure the semantic outcomes separately.
+
 | category | main baseline | round-2 @ d6998bb | Final M2 |
 |---|---|---|---|
 | cat1 multi-hop R@10 | 25.5% | 83/282 = **29.4%** | 96/282 = **34.0%** |
@@ -90,6 +92,8 @@ Both models score the correct lead and the strongest distractor within ~0.3–0.
 Mean latency 2,202 ms serial harness (round-2); Final matrix mean **2,559 ms** p95 3,228 ms — +16% vs round-2, the honest cost of graduated margins (passages that previously hard-zeroed now flow through rerank+verify) and cap bookkeeping. Peak ganesh-server RSS over the full matrix **1,054 MB** (within 1.5 GB); citations 1,539/1,539; provider_calls = 0. Ingest was cache-reused (deterministic legacy windows, unchanged ingestion semantics — content identical to fresh ingest). Dev→full generalization: binding tuned only on convs 26/30, full-corpus catch rate *exceeds* dev (77.5% → 88.6%) — the mechanism targets corpus-wide structure, not dev artifacts.
 
 ## LongMemEval-S Mode-1 — round-2 first valid measurement
+
+**Ingestion disclosure (review-clarified):** both conversational benchmark ingestions rewrite turn bodies through `anchor_relative_dates` before storage — relative dates ("last Tuesday") are resolved to ISO annotations against the session date, so stored passages are normalized records rather than byte-verbatim source text, and temporal questions are partially pre-resolved by these annotations. Session dates are legitimate corpus metadata (no answer-key leakage), but the normalization is part of the measured pipeline, not optional.
 
 128-question deterministic stratified sample of 500 (type distribution constrains strata below the 150 target; 123 answerable + 5 `_abs`, top_k=10, 0 provider calls; two harness defects found+fixed during validation — duplicate haystack sessions panicking import, fragile passage-id hit detection):
 
@@ -155,6 +159,10 @@ The cat5 strict/uncertain split shifts 28/27 → 21/35 (more caught-via-uncertai
 
 A latent test-infrastructure defect surfaced and fixed along the way: the QA verifier never loaded under `cargo test` (cwd-relative model path unresolvable from the crate dir), so `smoke_margins` had never actually executed its assertions — when the verifier genuinely loads, the original missing-unit assertion fails on the real +3.56 margin. `model_dir()` now falls back to the compile-time workspace location; the smoke test asserts verified model behavior (topic-mismatch strongly negative) and documents the missing-unit limitation explicitly.
 
+### Confidence-verification scope (review-clarified)
+
+QA verification and the confidence signal inspect the **top 3 ranked passages only** (`accept.rs`), regardless of `top_k`. When harnesses retrieve with `top_k=10` for multi-hop recall, passages at ranks 4–10 are returned and counted for retrieval recall but do not participate in verification or confidence. Confidence is therefore a **top-3-only signal** by design (latency bound: verification cost does not multiply with retrieval width); retrieval recall at depth is the separate measurement documented below.
+
 ### Fix 3 — per-revision diversity cap for top_k > 3 (borrow-1)
 
 Motivation: LongMemEval R@3 = 51, R@5 = 51, R@10 = 53 — slots 4–10 starved by overlapping chunks of the same 1–2 sessions. Implementation (`search.rs`): when `top_k > 3` (strict top_k = 3 factual gates bit-identical), pass-1 admits at most `GANESH_MAX_PER_REV` (default 2) passages per revision in cross-encoder order; final fill backfills remaining slots from skipped candidates in rerank order. Pure `rev_cap_admits` core with unit tests.
@@ -182,13 +190,30 @@ Motivation: LongMemEval R@3 = 51, R@5 = 51, R@10 = 53 — slots 4–10 starved b
 5. **temporal-reasoning needs date arithmetic** beyond retrieval (LongMemEval temporal-reasoning 63%, LoCoMo cat2 72.9% — retrieval strong, multi-step date arithmetic remains M3 scope).
 6. **snowflake-arctic embedder skipped** — no clean ONNX INT8 artifact available.
 
+## Post-review contract hardening (fix/m2-contract-hardening)
+
+Fixes for the nine confirmed findings of the deep review of `main @ dd04e1d`:
+
+1. **Owner corrections no longer retroactively falsify history** — corrections default `effective_from` to their creation date (caller-overridable); REST regression w20/w21 in web-acceptance proves corrections invisible before creation and effective from creation onward.
+2. **Scoped lifecycle generalized** — `SearchRequest.scope` (and MCP `search_context`) explicit precedence; fallback recognizes the union of corpus-present scope values (owner-defined `canary`/`eu` work without code changes) and the well-known environment vocabulary — a production query stays production-scoped even when the corpus only carries staging corrections (lifecycle s3 semantics caught this in verification; pure corpus-derived matching was insufficient). `prod`→`production` alias kept.
+3. **Support invalidation is fail-closed** — claims require at least one support surviving in the fully-filtered eligible set (visible && temporal && in-scope && non-superseded), iterated to a fixed point so chains cascade; partial scoped supersession invalidates only inside its scope. Regression tests: full supersession, historical read, chain cascade, scoped partial.
+4. **Internal failure no longer masquerades as abstention** — `spawn_blocking`/mutex failure returns HTTP 500 `internal_error`; `insufficient_context` is purely semantic.
+5. **Truncation preserves the terminal `[SEP]`** — shared `truncate_keep_terminator` in embedder/reranker/QA verifier; unit-tested including pair-encoding segment types.
+6. **Confidence scope documented** as a top-3-only signal (see the clarification note above).
+7. **Credentials consistent** — header acceptance uniform on search/correct/withdraw; UI sends `X-Ganesh-Key` exclusively; revocation lookup fails closed (only `QueryReturnedNoRows` means not-revoked); owner correction import+audit commit in one transaction (rebuild remains best-effort derived state; startup stale-index detection compares passage rows against FTS rows and rebuilds on divergence, so a failed post-correction rebuild recovers at next server start); withdrawal revocation writes + audit transacted; `as_of` validated `YYYY-MM-DD` (HTTP 400 otherwise); MCP description updated.
+8/9. **Benchmark methodology disclosed** — R@10 labeled session/turn-locality recall; date-anchored ingestion disclosed.
+
+Scope-inference caveat (documented): corpus-derived scope recognition widens the false-positive surface for owner scopes that are common English words — a query merely mentioning the word becomes a scoped read. This is inherent to query-text inference; the explicit `scope` field on SearchRequest/`search_context` is the clean deterministic path for clients that need exact semantics. Scope matching is case-insensitive and owner-written scopes are normalized (trim + lowercase) at write time.
+
+Known-ordering note (documented, not restructured): authority-loser retirement runs after acceptance, so coverage/QA confidence technically describe the pre-retirement evidence set. Losers are same-claim lower-authority near-duplicates, so verdict impact is negligible; restructuring the pipeline for this narrow edge was judged unclean.
+
 ## Round-2 implemented changes (archive index)
 
 1. Quota-protected hybrid recall pool (guaranteed BM25/dense floors; `GANESH_RERANK_POOL` default 32) — v4 pool-size sensitivity eliminated.
 2. Deterministic temporal engine — pure-Rust relative-date anchoring, civil-date arithmetic, idempotent annotations.
 3. Overlapping conversational windows (6-turn stride-3) with per-turn `[dia_id] [date] speaker` prefixes.
 4. Authority-aware conflict resolution — claim_key groups, highest-authority wins, ties yield conflicting_evidence.
-5. Header-based credentials on citations and owner endpoints; keys out of URL logs.
+5. Header-based credentials (`X-Ganesh-Key` / Bearer) uniformly accepted on all endpoints (corrected post-review: previously body-only on POST search/correct/withdraw); UI and owner flows send headers, keys out of URL logs.
 6. REST/MCP lifecheck parity assertions on both adapters.
 7. LongMemEval-S Mode-1 runner with stratified deterministic sampling.
 8. Query-side temporal parsing + occurred_at boost (`GANESH_TEMPORAL_BOOST` default 1.5; undated corpora inert).

@@ -144,6 +144,14 @@ impl Store {
     /// same revision and bytes is idempotent; a reused revision ID with different
     /// bytes is an error.
     pub fn import_snapshot(&mut self, entry: &ManifestEntry, bytes: &[u8]) -> Result<ImportOutcome, StoreError> {
+        self.import_snapshot_with_event(entry, bytes, None)
+    }
+
+    /// Import a snapshot like `import_snapshot`, additionally recording one
+    /// extra audit event inside the same transaction — owner corrections use
+    /// this so the correction and its audit record commit or roll back
+    /// together. `extra` is (event, detail).
+    pub fn import_snapshot_with_event(&mut self, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportOutcome, StoreError> {
         let actual = citation::sha256_hex(bytes);
         if actual != entry.sha256 {
             return Err(StoreError::DigestMismatch {
@@ -214,6 +222,12 @@ impl Store {
             "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'import', ?2, ?3)",
             params![now, entry.revision, format!("article {} digest {}", entry.article_id, &actual[..12])],
         )?;
+        if let Some((event, detail)) = extra {
+            tx.execute(
+                "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
+                params![now, event, entry.revision, detail],
+            )?;
+        }
         for sup in &entry.supports {
             tx.execute(
                 "INSERT OR IGNORE INTO supports (claim_revision, support_revision) VALUES (?1, ?2)",
@@ -501,14 +515,18 @@ pub fn visible_to(store: &Store, meta: &RevisionMeta, projects: &[String]) -> bo
     sources.sort();
     sources.dedup();
     for src_project in &sources {
-        let revoked: bool = store
-            .conn
-            .query_row(
-                "SELECT 1 FROM revocations WHERE revision = ?1 AND project = ?2",
-                params![meta.revision, src_project],
-                |_| Ok(()),
-            )
-            .is_ok();
+        // Authorization fails closed: only a clean no-rows answer means "not
+        // revoked". An unexpected SQLite error is treated as revoked — an
+        // authorization lookup must never fail open.
+        let revoked = match store.conn.query_row(
+            "SELECT 1 FROM revocations WHERE revision = ?1 AND project = ?2",
+            params![meta.revision, src_project],
+            |_| Ok(()),
+        ) {
+            Ok(()) => true,
+            Err(rusqlite::Error::QueryReturnedNoRows) => false,
+            Err(_) => true,
+        };
         if !revoked {
             return true;
         }
@@ -575,7 +593,7 @@ fn supersedes_in_scope(s: &RevisionMeta, query_scope: &str) -> bool {
     if s.supersede_mode == "full" || s.scope.is_empty() {
         return true;
     }
-    !query_scope.is_empty() && s.scope == query_scope
+    !query_scope.is_empty() && s.scope.eq_ignore_ascii_case(query_scope)
 }
 
 /// Compute the eligible revision set for one read: visible to the caller,
@@ -608,7 +626,7 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
     // its own scope. Scope visibility filtering happens after supersession.
     let mut scope_filtered = base.clone();
     if !query_scope.is_empty() {
-        scope_filtered.retain(|_, m| m.scope.is_empty() || m.scope == query_scope);
+        scope_filtered.retain(|_, m| m.scope.is_empty() || m.scope.eq_ignore_ascii_case(query_scope));
     }
     let mut base = scope_filtered;
     // shadow for the passes below: supersession looks at the unfiltered set
@@ -639,37 +657,61 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
     for rev in &superseded {
         base.remove(rev);
     }
-    // Multi-source support pass: a claim revision with support links stays
-    // only while at least one support is itself visible and temporally
-    // eligible to this caller.
-    let mut supported_out: Vec<String> = Vec::new();
-    for r in base.values() {
-        let mut stmt = match store.conn.prepare(
-            "SELECT support_revision FROM supports WHERE claim_revision = ?1",
-        ) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let supports: Vec<String> = stmt
-            .query_map(params![r.revision], |row| row.get(0))
-            .map(|rows| rows.filter_map(|x| x.ok()).collect())
-            .unwrap_or_default();
-        if supports.is_empty() {
-            continue;
+    // Multi-source support pass, fail-closed with fixed-point cascade: a
+    // claim revision with support links stays only while at least one support
+    // itself survives in the eligible set — visible, temporally valid, inside
+    // the read scope, and neither superseded nor support-invalidated. Because
+    // claims can themselves support other claims, removal iterates to a fixed
+    // point so chains (sup1 -> claimA -> claimB) cascade cleanly. A support
+    // superseded only inside one scope still counts outside that scope,
+    // because the superseded set above is already scope-aware.
+    let support_links: std::collections::HashMap<String, Vec<String>> = {
+        let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        if let Ok(mut stmt) = store
+            .conn
+            .prepare("SELECT claim_revision, support_revision FROM supports")
+        {
+            if let Ok(rows) = stmt.query_map(params![], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for pair in rows.flatten() {
+                    map.entry(pair.0).or_default().push(pair.1);
+                }
+            }
         }
-        let any_valid = supports.iter().any(|sup| {
-            all.iter().any(|m| {
-                m.revision == *sup && visible_to(store, m, projects) && temporal(m)
-            })
-        });
-        if !any_valid {
-            supported_out.push(r.revision.clone());
+        map
+    };
+    loop {
+        let mut invalidated: Vec<String> = Vec::new();
+        for rev in base.keys() {
+            if let Some(supports) = support_links.get(rev) {
+                if !supports.is_empty() && !supports.iter().any(|sup| base.contains_key(sup)) {
+                    invalidated.push(rev.clone());
+                }
+            }
         }
-    }
-    for rev in &supported_out {
-        base.remove(rev);
+        if invalidated.is_empty() {
+            break;
+        }
+        for rev in &invalidated {
+            base.remove(rev);
+        }
     }
     base
+}
+
+/// Distinct non-empty applicability scopes present in the corpus. Used for
+/// corpus-derived query-scope recognition: any scope the owner actually uses
+/// is recognized, rather than a hard-coded environment list.
+pub fn distinct_scopes(store: &Store) -> Vec<String> {
+    store
+        .conn
+        .prepare("SELECT DISTINCT scope FROM revisions WHERE scope != ''")
+        .and_then(|mut stmt| {
+            stmt.query_map(params![], |row| row.get::<_, String>(0))
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default()
 }
 
 /// Revoke one revision's visibility for one project. Persisted in SQLite, so
@@ -945,16 +987,18 @@ pub fn withdraw_revision(store: &Store, revision: &str) -> Result<(), StoreError
             projects.push(a.to_string());
         }
     }
+    let tx = store.conn.unchecked_transaction()?;
     for p in &projects {
-        store.conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO revocations (revision, project) VALUES (?1, ?2)",
             params![revision, p],
         )?;
     }
-    store.conn.execute(
+    tx.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'withdraw', ?2, ?3)",
         params![crate::types::now_iso(), revision, format!("owner withdrawal across {} projects", projects.len())],
     )?;
+    tx.commit()?;
     Ok(())
 }
 

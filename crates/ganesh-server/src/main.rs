@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 /// audience. A request's self-asserted project or caller label can never
 /// expand access; the key resolves to a fixed installation and project set.
 #[derive(Debug, Clone, serde::Deserialize)]
-struct Policy {
+pub struct Policy {
     #[serde(default)]
     pub keys: HashMap<String, KeyEntry>,
 }
@@ -26,6 +26,7 @@ struct Policy {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct KeyEntry {
     #[serde(default)]
+    #[allow(dead_code)]
     installation: String,
     #[serde(default)]
     projects: Vec<String>,
@@ -82,6 +83,19 @@ async fn main() {
         None => Policy { keys: HashMap::new() },
     };
     let store = Store::open(std::path::Path::new(&db_path)).expect("open store");
+    // Stale-index recovery: the post-correction rebuild is best-effort, so a
+    // crash or failure there must not leave content permanently invisible to
+    // FTS/dense retrieval. Passage rows are the system of record; when the
+    // FTS index diverges (including a missing table after a failed DROP), the
+    // index is rebuilt once at startup. Steady state costs one count query.
+    {
+        let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap_or(0);
+        let fts: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages_fts", [], |r| r.get(0)).unwrap_or(-1);
+        if passages > 0 && fts != passages {
+            eprintln!("index stale (passages {passages}, fts {fts}) — rebuilding");
+            store.rebuild_index().expect("startup index rebuild");
+        }
+    }
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         config: RetrievalConfig::default(),
@@ -108,29 +122,74 @@ async fn main() {
     axum::serve(listener, app).await.expect("serve");
 }
 
-/// Environment scope mentioned in the query, for scoped supersession. Kept
-/// deliberately minimal: exact lowercase word match on known scope terms.
-fn query_scope_of(query: &str) -> String {
+/// Environment/applicability scope mentioned in the query, for scoped
+/// supersession. Corpus-derived: any non-empty scope value actually present
+/// in the stored revisions is recognized (exact lowercase word match), so
+/// owner-defined scopes like "canary" or "eu" work without code changes. The
+/// `prod` -> `production` alias is kept as a convenience shorthand.
+fn query_scope_of(query: &str, known_scopes: &[String]) -> String {
     let low = query.to_lowercase();
-    for scope in ["staging", "production", "prod", "dev", "development"] {
-        if low.split(|c: char| !c.is_alphanumeric()).any(|w| w == scope) {
-            return if scope == "prod" { "production".to_string() } else { scope.to_string() };
+    let words: std::collections::HashSet<String> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect();
+    // Recognized scopes are the union of corpus-present values (owner-defined
+    // scopes like "canary" or "eu" work without code changes) and the
+    // well-known environment vocabulary: a query about "production" is a
+    // production-scoped read even when the corpus only carries staging-scoped
+    // corrections — scoped reads must still filter non-matching content.
+    let mut recognized: Vec<String> = known_scopes.iter().map(|s| s.to_lowercase()).collect();
+    for w in ["staging", "production", "dev", "development"] {
+        if !recognized.iter().any(|s| s == w) {
+            recognized.push(w.to_string());
         }
+    }
+    for scope in &recognized {
+        if words.contains(scope) {
+            return scope.clone();
+        }
+    }
+    if words.contains("prod") {
+        return "production".to_string();
     }
     String::new()
 }
 
 async fn search_handler(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SearchRequest>,
-) -> Json<ganesh_core::types::SearchResponse> {
-    // Access resolution is credential-only. `caller` remains an informational
-    // label; `key` is resolved against the server policy. No request field can
-    // widen the project set.
-    let projects = state.policy.resolve(req.key.as_deref());
+) -> Result<Json<ganesh_core::types::SearchResponse>, (StatusCode, Json<ErrorBody>)> {
+    // Access resolution is credential-only; `caller` remains an informational
+    // label. Headers preferred (X-Ganesh-Key / Bearer) so keys stay out of
+    // URL logs; the request body's `key` remains as a backward-compatible
+    // fallback. No request field can widen the project set.
+    let key = key_from_headers(&headers, req.key.as_deref());
+    let projects = state.policy.resolve(key.as_deref());
+    // Historical reads must be date-formatted; arbitrary strings would be
+    // lexicographically compared with undefined boundary semantics.
+    if let Some(a) = req.as_of.as_deref() {
+        let valid = a.len() == 10
+            && a.as_bytes()[4] == b'-'
+            && a.as_bytes()[7] == b'-'
+            && a.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+            && a[5..7].parse::<u32>().map(|m| (1..=12).contains(&m)).unwrap_or(false)
+            && a[8..10].parse::<u32>().map(|d| (1..=31).contains(&d)).unwrap_or(false);
+        if !valid {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: "invalid as_of: expected YYYY-MM-DD".to_string(),
+                }),
+            ));
+        }
+    }
     let as_of = req.as_of.clone().unwrap_or_else(ganesh_core::types::now_iso);
     let top_k = req.top_k.unwrap_or(3);
-    let query_scope = query_scope_of(&req.query);
+    // Explicit scope takes precedence; otherwise derive from corpus-known
+    // scopes inside the store closure below.
+    let explicit_scope = req.scope.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let query = req.query.clone();
     let as_of2 = as_of.clone();
     let cfg = state.config.clone();
@@ -161,26 +220,31 @@ async fn search_handler(
         };
         let view = {
             let guard = state2.store.lock().unwrap();
-            ganesh_core::search::fetch_phase(&guard, &query, &projects, &as_of2, top_k, &query_scope, &cfg)
+            let scope = match &explicit_scope {
+                Some(s) => s.clone(),
+                None => query_scope_of(&query, &ganesh_core::store::distinct_scopes(&guard)),
+            };
+            ganesh_core::search::fetch_phase(&guard, &query, &projects, &as_of2, top_k, &scope, &cfg)
         };
         match view.0 {
             Some(v) => ganesh_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
             None => insufficient(&query, &as_of2),
         }
     })
-    .await
-    .unwrap_or_else(|_| ganesh_core::types::SearchResponse {
-        status: "insufficient_context".to_string(),
-        query: req.query.clone(),
-        passages: vec![],
-        confidence: "insufficient_context".to_string(),
-        top_margin: None,
-        effective_time: as_of.clone(),
-        qa_margin: None,
-        idf_union_coverage: None,
-            qa_passages: None,
-    });
-    Json(response)
+    .await;
+    // Internal failure (panic, poisoned store mutex, cancelled blocking task)
+    // must never masquerade as honest abstention: insufficient_context is a
+    // semantic verdict about evidence, not a disposition for operational
+    // failure.
+    match response {
+        Ok(r) => Ok(Json(r)),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: format!("internal_error: search evaluation failed ({e})"),
+            }),
+        )),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -229,5 +293,46 @@ async fn citation_handler(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody { error: e.to_string() }),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::query_scope_of;
+
+    fn scopes(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn corpus_derived_scope_recognizes_owner_defined_values() {
+        let known = scopes(&["staging", "canary", "eu"]);
+        assert_eq!(query_scope_of("is the canary deploy automated?", &known), "canary");
+        assert_eq!(query_scope_of("what applies in the EU region?", &known), "eu");
+        assert_eq!(query_scope_of("staging approval flow", &known), "staging");
+    }
+
+    #[test]
+    fn unknown_scopes_are_not_invented() {
+        let known = scopes(&["staging"]);
+        // "canary" is not a corpus scope here: no derivation, no false scoped read.
+        assert_eq!(query_scope_of("is the canary deploy automated?", &known), "");
+        assert_eq!(query_scope_of("ordinary factual question", &known), "");
+    }
+
+    #[test]
+    fn prod_alias_maps_to_production() {
+        assert_eq!(query_scope_of("prod deployment rule", &scopes(&["production"])), "production");
+        assert_eq!(query_scope_of("prod deployment rule", &scopes(&["staging"])), "production");
+    }
+
+    #[test]
+    fn environment_vocabulary_is_recognized_even_when_absent_from_corpus() {
+        // A production query is production-scoped even if the corpus only
+        // carries staging corrections — scoped reads must filter staging
+        // content (lifecycle s3 semantics).
+        let staging_only = scopes(&["staging"]);
+        assert_eq!(query_scope_of("what happened in production", &staging_only), "production");
+        assert_eq!(query_scope_of("staging deployment rule", &[]), "staging");
     }
 }

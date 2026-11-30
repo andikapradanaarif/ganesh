@@ -104,14 +104,6 @@ fn normalize_date(s: &str) -> String {
 // fixtures/benchmarks/locomo10.json: cat1 = multi-hop (n=282, 276
 // multi-evidence), cat2 = temporal (n=321), cat3 = open-domain (n=96),
 // cat4 = single-hop (n=841), cat5 = adversarial (n=446).
-const CATEGORY_NAMES: &[(&str, &str)] = &[
-    ("1", "multi-hop"),
-    ("2", "temporal"),
-    ("3", "open-domain"),
-    ("4", "single-hop"),
-    ("5", "adversarial"),
-];
-
 pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &str, reader_cmd: &str, cache_dir: &str) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read locomo data");
     let convs: Vec<Value> = serde_json::from_str(&raw).expect("parse locomo");

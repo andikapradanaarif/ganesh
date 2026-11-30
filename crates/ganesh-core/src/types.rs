@@ -91,6 +91,10 @@ pub struct SearchRequest {
     /// Historical read: ISO date (YYYY-MM-DD). Default = current time.
     #[serde(default)]
     pub as_of: Option<String>,
+    /// Explicit applicability scope for scoped supersession (e.g. "staging",
+    /// "canary", "eu"). Takes precedence over query-text scope derivation.
+    #[serde(default)]
+    pub scope: Option<String>,
     /// Passages to return (default 3, up to 15 for multi-hop synthesis).
     #[serde(default)]
     pub top_k: Option<usize>,

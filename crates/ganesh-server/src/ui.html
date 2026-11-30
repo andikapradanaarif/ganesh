@@ -80,9 +80,13 @@ function setKey() {
   loadList();
 }
 function qs(params) {
-  const u = new URLSearchParams(params); u.set("key", KEY); return u.toString();
+  return new URLSearchParams(params).toString();
 }
 async function api(path, opts) {
+  // Credentials travel in the X-Ganesh-Key header, never in URLs — query
+  // strings end up in browser history and access logs.
+  opts = opts || {};
+  opts.headers = Object.assign({}, opts.headers, KEY ? { "X-Ganesh-Key": KEY } : {});
   const r = await fetch(path, opts);
   const j = await r.json().catch(() => ({}));
   return { status: r.status, body: j };
@@ -158,7 +162,6 @@ async function saveCorrection() {
   const msg = document.getElementById("edit-msg");
   msg.className = "msg"; msg.textContent = "";
   const payload = {
-    key: KEY,
     new_text: document.getElementById("edit-text").value,
     narrow_scope: document.getElementById("edit-scope").value.trim(),
     reason: document.getElementById("edit-reason").value.trim(),
@@ -182,7 +185,7 @@ async function saveCorrection() {
 async function withdraw() {
   if (!confirm("withdraw " + CUR + " everywhere? history stays inspectable.")) return;
   await api("/v1/revisions/" + encodeURIComponent(CUR) + "/withdraw", {
-    method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify({key: KEY}),
+    method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify({}),
   });
   openRev(CUR);
 }

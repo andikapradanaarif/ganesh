@@ -17,7 +17,7 @@ use ort::value::Tensor;
 use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
-struct QaModel {
+pub struct QaModel {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
 }
@@ -158,9 +158,7 @@ fn score_window(m: &QaModel, question: &str, passage: &str) -> ort::Result<QaVer
     let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
     let mut types: Vec<i64> = encoding.get_type_ids().iter().map(|&x| x as i64).collect();
     let mut mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
-    ids.truncate(512);
-    types.truncate(512);
-    mask.truncate(512);
+    crate::embed::truncate_keep_terminator(&mut ids, &mut types, &mut mask, 512);
     let len = ids.len();
     let shape = vec![1usize, len];
     let ids_t = Tensor::from_array((shape.clone(), ids.clone()))?;
