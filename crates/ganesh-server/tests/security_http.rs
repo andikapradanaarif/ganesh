@@ -272,7 +272,10 @@ fn selective_revocation_blocks_only_the_target_project() {
     };
     let beta_tok = token_of("key-beta");
     let alpha_tok = token_of("key-alpha");
-    assert!(beta_tok.is_some() || alpha_tok.is_some(), "shared revision retrievable before revocation");
+    // Both pre-revocation citations must exist — otherwise the post-revocation
+    // beta assertions would be vacuously clean for the wrong reason.
+    assert!(beta_tok.is_some(), "beta citation token must exist before revocation");
+    assert!(alpha_tok.is_some(), "alpha citation token must exist before revocation");
 
     // alpha owner revokes beta's access selectively.
     let (st, resp) = post_key(&rest, "/v1/revisions/alpha-shared-r1/revoke", "key-alpha", json!({
@@ -291,10 +294,8 @@ fn selective_revocation_blocks_only_the_target_project() {
         a.iter().filter_map(|p| p["revision"].as_str()).collect()
     }).unwrap_or_default();
     assert!(!asof_revs.contains(&"alpha-shared-r1"), "as-of reads equally blocked for beta: {asof_revs:?}");
-    if let Some(tok) = &beta_tok {
-        let (st, _) = get_key(&rest, &format!("/v1/citations/{tok}"), "key-beta");
-        assert_eq!(st, 404, "beta citation open must 404 after revocation, got {st}");
-    }
+    let (st, _) = get_key(&rest, &format!("/v1/citations/{}", beta_tok.as_deref().unwrap()), "key-beta");
+    assert_eq!(st, 404, "beta citation open must 404 after revocation, got {st}");
 
     // alpha: retains full access — search and citations unaffected.
     let (_, alpha_search) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": "zebra quasar lantern"}));
@@ -302,10 +303,8 @@ fn selective_revocation_blocks_only_the_target_project() {
         a.iter().filter_map(|p| p["revision"].as_str()).collect()
     }).unwrap_or_default();
     assert!(alpha_revs.contains(&"alpha-shared-r1"), "alpha retains access after beta revocation: {alpha_revs:?}");
-    if let Some(tok) = &alpha_tok {
-        let (st, _) = get_key(&rest, &format!("/v1/citations/{tok}"), "key-alpha");
-        assert_eq!(st, 200, "alpha citation open unaffected, got {st}");
-    }
+    let (st, _) = get_key(&rest, &format!("/v1/citations/{}", alpha_tok.as_deref().unwrap()), "key-alpha");
+    assert_eq!(st, 200, "alpha citation open unaffected, got {st}");
 
     // The audit detail records the non-secret actor, never the key.
     let (_, timeline) = get_key(&rest, "/v1/revisions/alpha-shared-r1/timeline", "key-alpha");
@@ -334,4 +333,51 @@ fn corrections_require_optimistic_concurrency_precondition() {
     let rev = resp["revision"].as_str().expect("forced revision").to_string();
     let (_, timeline) = get_key(&rest, &format!("/v1/revisions/{rev}/timeline"), "key-alpha");
     assert!(timeline.to_string().contains("[forced]"), "forced correction marked in audit: {timeline}");
+
+    // force bypasses only the REQUIREMENT — a supplied expectation is still
+    // honored: stale expected head with force must still conflict.
+    let (st, resp) = post_key(&rest, "/v1/revisions/alpha-shared-r1/correct", "key-alpha", json!({
+        "new_text": "forced but stale correction attempt",
+        "expected_revision_id": "alpha-shared-r1",
+        "force": true,
+    }));
+    assert_eq!(st, 409, "force must never override a supplied stale expectation, got {st}: {resp}");
+}
+
+#[test]
+fn startup_migration_redacts_pre_fix_leaked_keys() {
+    // Simulate a database written by the vulnerable pre-fix version: revision
+    // authorship and audit detail bearing raw bearer keys.
+    let dir = tmpdir("migrate");
+    let db = dir.join("test.db");
+    seed(&db);
+    {
+        let store = Store::open(&db).expect("open");
+        store.conn.execute(
+            "UPDATE revisions SET author = 'key-alpha' WHERE revision = 'alpha-shared-r1'",
+            [],
+        ).expect("seed vulnerable author");
+        store.conn.execute(
+            "INSERT INTO audit_events (ts, event, revision, detail) VALUES ('2026-01-01', 'correct', 'alpha-shared-r1', 'owner key-alpha corrected alpha-shared-r1: pre-fix write')",
+            [],
+        ).expect("seed vulnerable audit");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+
+    // After startup migration, no row anywhere carries raw key material.
+    let store = Store::open(&db).expect("open db");
+    let author: String = store.conn.query_row(
+        "SELECT author FROM revisions WHERE revision = 'alpha-shared-r1'", [], |r| r.get(0),
+    ).expect("author row");
+    assert_eq!(author, "laptop-a", "pre-fix author redacted to the installation label");
+    let detail: String = store.conn.query_row(
+        "SELECT detail FROM audit_events WHERE revision = 'alpha-shared-r1' AND event = 'correct'", [], |r| r.get(0),
+    ).expect("audit row");
+    assert!(!detail.contains("key-alpha"), "audit detail redacted: {detail}");
+    assert!(detail.contains("laptop-a"), "redaction substitutes the installation label: {detail}");
+
+    // And the served surfaces are clean as well.
+    let (_, list) = get_key(&server.rest, "/v1/revisions", "key-alpha");
+    assert!(!list.to_string().contains("key-alpha"), "served owner list carries no raw key");
 }

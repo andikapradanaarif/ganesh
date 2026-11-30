@@ -196,6 +196,14 @@ pub fn model_dim() -> usize {
     MODEL.get_or_init(load).as_ref().map(|e| e.dim).unwrap_or(0)
 }
 
+/// sha256 prefix of the active embedder weights — the model-identity half of
+/// embedding validity. Dimension alone cannot detect a same-dimension model
+/// swap; the hash can. "missing"/empty when unavailable.
+pub fn model_hash() -> String {
+    let weights = format!("{}/model-int8.onnx", model_dir());
+    sha256_prefix(&weights)
+}
+
 pub fn available() -> bool {
     MODEL.get_or_init(load).is_some()
 }

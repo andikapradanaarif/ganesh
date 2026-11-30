@@ -83,7 +83,9 @@ target/release/ganesh-bench lifecycle     # 37/37 PASS on main
 
 The full evaluation protocol, per-question evidence, model A/B measurements
 and honest remaining gaps are documented in
-[`EVALUATION-m2-final.md`](EVALUATION-m2-final.md).
+[`EVALUATION-m2-final.md`](EVALUATION-m2-final.md) (frozen measurement record);
+current operational status is in
+[`EVALUATION-m2-security-final.md`](EVALUATION-m2-security-final.md).
 
 ## Verified results (M2 final, zero provider calls)
 
@@ -150,7 +152,9 @@ GANESH_REST_URL=http://127.0.0.1:4315 target/release/ganesh-mcp   # stdio JSON-R
   stage gates.
 - `EVALUATION-m2-final.md` — authoritative model inventory, full
   before/after scorecards, benchmark evidence, root-cause analyses and the
-  honest remaining-gaps list.
+  honest remaining-gaps list (frozen measurement record).
+- `EVALUATION-m2-security-final.md` — current operational status: verification
+  matrix, security-round decision notes, upgrade remediation behavior.
 
 ## Verification properties under test
 

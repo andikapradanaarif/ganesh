@@ -94,6 +94,35 @@ async fn main() {
         None => Policy { keys: HashMap::new() },
     };
     let store = Store::open(std::path::Path::new(&db_path)).expect("open store");
+    // Pre-fix credential remediation: databases written before the credential
+    // -hygiene round can carry raw bearer keys in revisions.author and audit
+    // detail. Exact configured-key matches are redacted to the key's
+    // installation label once at startup — upgrade remediation is automatic
+    // rather than operator-manual. Keys are installation-scoped secrets, so
+    // exact-match replacement cannot collide with legitimate content.
+    {
+        let mut redacted = 0usize;
+        for (key, entry) in &policy.keys {
+            let label = {
+                let t = entry.installation.trim();
+                if t.is_empty() { "owner".to_string() } else { t.to_string() }
+            };
+            redacted += store
+                .conn
+                .execute("UPDATE revisions SET author = ?1 WHERE author = ?2", rusqlite::params![label, key])
+                .unwrap_or(0);
+            redacted += store
+                .conn
+                .execute(
+                    "UPDATE audit_events SET detail = REPLACE(detail, ?1, ?2) WHERE instr(detail, ?1) > 0",
+                    rusqlite::params![key, label],
+                )
+                .unwrap_or(0);
+        }
+        if redacted > 0 {
+            eprintln!("credential remediation: redacted {redacted} pre-fix row(s) bearing raw key material");
+        }
+    }
     // Stale-index recovery: the post-correction rebuild is best-effort, so a
     // crash or failure there must not leave content permanently invisible to
     // FTS/dense retrieval. Passage rows are the system of record; when the
@@ -106,22 +135,34 @@ async fn main() {
             eprintln!("index stale (passages {passages}, fts {fts}) — rebuilding");
             store.rebuild_index().expect("startup index rebuild");
         }
-        // Embedder-dimension validation: import-time dimension checks only
-        // fire when a rebuild happens to run, so a model swap on an otherwise
-        // healthy index would silently keep serving stale-width vectors
-        // (dot products over truncated/mismatched lengths). Compare the
-        // persisted width against the active model once at startup and force
-        // the rebuild that re-embeds everything at the correct width.
+        // Embedding-validity validation: import-time checks only fire when a
+        // rebuild happens to run, so a model swap — or a store indexed while
+        // the embedder was unavailable — would silently keep serving stale or
+        // absent vectors with the FTS count still matching. An ABSENT or
+        // unparsable watermark is the dangerous uncertain state, not a valid
+        // one: there is no evidence the embeddings were ever correct, so the
+        // only sound response is the (idempotent) rebuild that establishes
+        // it. Validity is the pair (width, model identity) — dimension alone
+        // cannot detect a same-dimension model swap.
         if passages > 0 && ganesh_core::embed::available() {
-            let stored: Option<usize> = store
+            let stored_dim: Option<usize> = store
                 .conn
                 .query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get::<_, String>(0))
                 .ok()
                 .and_then(|v| v.parse().ok());
-            let active = ganesh_core::embed::model_dim();
-            if active > 0 && stored.map_or(false, |s| s != active) {
-                eprintln!("embedder dimension mismatch (stored {stored:?}, active {active}) — rebuilding index");
-                store.rebuild_index().expect("startup dim-mismatch rebuild");
+            let stored_model: Option<String> = store
+                .conn
+                .query_row("SELECT value FROM kv_meta WHERE key = 'embed_model'", [], |r| r.get::<_, String>(0))
+                .ok();
+            let active_dim = ganesh_core::embed::model_dim();
+            let active_model = ganesh_core::embed::model_hash();
+            let invalid = active_dim > 0
+                && (stored_dim != Some(active_dim) || stored_model.as_deref() != Some(active_model.as_str()));
+            if invalid {
+                eprintln!(
+                    "embedding validity unestablished or stale (dim {stored_dim:?} vs {active_dim}, model {stored_model:?} vs {active_model}) — rebuilding index"
+                );
+                store.rebuild_index().expect("startup embedding-validity rebuild");
             }
         }
     }

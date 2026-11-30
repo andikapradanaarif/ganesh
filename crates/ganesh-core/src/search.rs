@@ -624,10 +624,18 @@ pub struct CandidateRow {
     pub author: String,
     pub claim_key: String,
     pub authority: i64,
-    /// Direct supersession target (empty when none) — conflict detection
-    /// excludes chain relatives: a correction chain is resolved evolution,
-    /// not independent contradictory evidence.
-    pub supersedes: String,
+    /// Supersession-chain lineage root, computed from FULL revision metadata
+    /// (live rows union deletion tombstones) — never from the truncated
+    /// retrieval pool, which often lacks the intermediate links needed to
+    /// prove ancestry. Chain relatives are resolved evolution, not
+    /// independent contradictory evidence.
+    pub chain_root: String,
+    /// True when this candidate genuinely lexically matched the query (came
+    /// through the bm25 scan), as opposed to dense-floor/hop-2/graph pool
+    /// entry. Explicit provenance — deliberately not inferred from the
+    /// floating-point score, because high-df terms legitimately score
+    /// near-zero.
+    pub lexically_matched: bool,
     pub scope: String,
     pub effective_from: String,
     pub effective_until: String,
@@ -995,6 +1003,9 @@ impl CorpusView {
             return None;
         }
 
+        // Chain lineage from the store's full revision metadata — the
+        // truncated pool can never prove ancestry on its own.
+        let chain_roots = crate::store::chain_roots(store);
         let mut candidates = Vec::new();
         for (passage_id, _rrf_score, _bm_rank, dense_rank, bm25_score) in fused {
             let row: Option<(String, String, String, String, String, String, String, String, String, String, String, String)> = store
@@ -1017,10 +1028,11 @@ impl CorpusView {
             let Some((index_text, revision, section, text, article_id, title, occurred, stype, author, scope, eff_from, eff_until)) = row else {
                 continue;
             };
-            let (claim_key, authority, supersedes) = eligible_revs
+            let (claim_key, authority) = eligible_revs
                 .get(&revision)
-                .map(|m| (m.claim_key.clone(), m.authority, m.supersedes.clone().unwrap_or_default()))
+                .map(|m| (m.claim_key.clone(), m.authority))
                 .unwrap_or_default();
+            let chain_root = chain_roots.get(&revision).cloned().unwrap_or_else(|| revision.clone());
             candidates.push(CandidateRow {
                 passage_id,
                 score: bm25_score,
@@ -1036,7 +1048,8 @@ impl CorpusView {
                 author,
                 claim_key,
                 authority,
-                supersedes,
+                chain_root,
+                lexically_matched: _bm_rank != usize::MAX,
                 scope,
                 effective_from: eff_from,
                 effective_until: eff_until,
@@ -1124,51 +1137,41 @@ fn conflicting_revisions(
         }
     }
     // Competing revisions must be answer-competing evidence FOR THIS QUERY:
-    // a nonzero bm25 score means real lexical overlap. Dense-floor/hop-2 pool
-    // noise (score exactly 0.0 — the fusion default for non-lexical entries)
-    // never contradicts an answer it does not even address. Without this
-    // gate, a noise hit sharing one incidental term would let semantically
-    // unrelated pool members manufacture conflicts for unrelated queries.
+    // genuine lexical matches only. Dense-floor/hop-2/graph pool noise never
+    // contradicts an answer it does not even address. Without this gate, a
+    // noise hit sharing one incidental term would let semantically unrelated
+    // pool members manufacture conflicts for unrelated queries.
     let mut claim_auths: std::collections::BTreeMap<String, Vec<(String, i64, String)>> = std::collections::BTreeMap::new();
     for row in candidates {
-        if row.claim_key.is_empty() || !seed_keys.contains(&row.claim_key) || row.score == 0.0 {
+        if row.claim_key.is_empty() || !seed_keys.contains(&row.claim_key) || !row.lexically_matched {
             continue;
         }
         let e = claim_auths.entry(row.claim_key.clone()).or_default();
         if !e.iter().any(|(r, _, _)| *r == row.revision) {
-            e.push((row.revision.clone(), row.authority, row.supersedes.clone()));
+            e.push((row.revision.clone(), row.authority, row.chain_root.clone()));
         }
     }
-    // Supersession-chain exclusion: within one claim group, a revision that
-    // is an ancestor (through supersedes links) of another member represents
-    // the SAME position at an earlier point — correction chains are how
-    // conflicts get resolved, not conflicts themselves. Drop ancestors so
-    // only independent positions compare.
+    // Chain-lineage collapse: members sharing one lineage root are the SAME
+    // position at different points of its correction history — resolved
+    // evolution, not independent contradiction. Because lineage comes from
+    // full revision metadata including deletion tombstones, this holds even
+    // when the intermediate links are ineligible (or purged) and absent from
+    // the pool: mixed full/partial chains cannot manufacture false conflicts.
+    // Each lineage contributes only its single highest-authority member to
+    // the comparison of independent positions.
     for members in claim_auths.values_mut() {
-        let chain_links: std::collections::HashMap<String, String> = members
-            .iter()
-            .map(|(r, _, s)| (r.clone(), s.clone()))
-            .collect();
-        let is_ancestor_of_member = |rev: &str, members: &[(String, i64, String)]| -> bool {
-            members.iter().any(|(other, _, _)| {
-                if other == rev {
-                    return false;
-                }
-                // Walk other's supersedes chain (as far as pool knowledge reaches).
-                let mut cur = chain_links.get(other).cloned().unwrap_or_default();
-                let mut steps = 0;
-                while !cur.is_empty() && steps < 32 {
-                    if cur == rev {
-                        return true;
+        let mut by_root: std::collections::HashMap<String, (String, i64, String)> = std::collections::HashMap::new();
+        for (r, a, root) in members.iter() {
+            by_root
+                .entry(root.clone())
+                .and_modify(|e| {
+                    if *a > e.1 {
+                        *e = (r.clone(), *a, root.clone());
                     }
-                    cur = chain_links.get(&cur).cloned().unwrap_or_default();
-                    steps += 1;
-                }
-                false
-            })
-        };
-        let snapshot = members.clone();
-        members.retain(|(r, _, _)| !is_ancestor_of_member(r, &snapshot));
+                })
+                .or_insert_with(|| (r.clone(), *a, root.clone()));
+        }
+        *members = by_root.into_values().collect();
     }
     let mut conflicted = false;
     let mut loser_revs: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1972,15 +1975,16 @@ mod tests {
     use super::{conflicting_revisions, CandidateRow};
 
     fn cand(pid: &str, rev: &str, claim: &str, auth: i64) -> CandidateRow {
-        cand_full(pid, rev, claim, auth, 1.0, "")
+        cand_full(pid, rev, claim, auth, true, rev)
     }
 
-    fn cand_full(pid: &str, rev: &str, claim: &str, auth: i64, score: f64, supersedes: &str) -> CandidateRow {
+    fn cand_full(pid: &str, rev: &str, claim: &str, auth: i64, lex: bool, chain_root: &str) -> CandidateRow {
         CandidateRow {
-            passage_id: pid.into(), score, index_text: String::new(), article_id: "a".into(),
+            passage_id: pid.into(), score: -1.0, index_text: String::new(), article_id: "a".into(),
             revision: rev.into(), section: String::new(), text: String::new(), title: String::new(),
             dense_rank: None, occurred_at: String::new(), source_type: "rfc".into(), author: "t".into(),
-            claim_key: claim.into(), authority: auth, supersedes: supersedes.into(), scope: String::new(),
+            claim_key: claim.into(), authority: auth, chain_root: chain_root.into(),
+            lexically_matched: lex, scope: String::new(),
             effective_from: String::new(), effective_until: String::new(),
         }
     }
@@ -2026,36 +2030,51 @@ mod tests {
         let (conflicted, _) = conflicting_revisions(&hits, &candidates);
         assert!(!conflicted, "empty-key (ineligible) rows never enter conflict detection");
 
-        // Query-irrelevant competitors (zero lexical overlap — dense-floor or
+        // Query-irrelevant competitors (no lexical match — dense-floor or
         // hop-2 pool noise) never contradict an answer they do not address:
         // the lifecycle s4 noise-hit shape, where "fleet-wide" in an incident
         // report noise-matches a cache-capacity query.
         let candidates = vec![
-            cand_full("r1#p1", "r1", "deployclaim", 1, 1.0, ""),
-            cand_full("r2#p1", "r2", "deployclaim", 1, 0.0, ""),
+            cand_full("r1#p1", "r1", "deployclaim", 1, true, "r1"),
+            cand_full("r2#p1", "r2", "deployclaim", 1, false, "r2"),
         ];
         let (conflicted, _) = conflicting_revisions(&hits, &candidates);
-        assert!(!conflicted, "zero-overlap pool noise is not answer-competing evidence");
+        assert!(!conflicted, "non-lexical pool noise is not answer-competing evidence");
 
-        // Supersession-chain relatives never conflict: r2 corrects r1, so the
-        // pair is resolved evolution, not independent contradiction.
+        // Supersession-chain relatives never conflict: one lineage root means
+        // resolved evolution, not independent contradiction — even when the
+        // intermediate link is absent from the pool entirely (the mixed
+        // full/partial chain shape, where lineage comes from full metadata).
         let candidates = vec![
-            cand_full("r1#p1", "r1", "deployclaim", 1, 1.0, ""),
-            cand_full("r2#p1", "r2", "deployclaim", 1, 1.0, "r1"),
+            cand_full("r1#p1", "r1", "deployclaim", 1, true, "r1"),
+            cand_full("r3#p1", "r3", "deployclaim", 1, true, "r1"),
         ];
-        let hits2 = vec!["r2#p1".to_string()];
+        let hits2 = vec!["r3#p1".to_string()];
         let (conflicted, _) = conflicting_revisions(&hits2, &candidates);
-        assert!(!conflicted, "correction chains are resolved evolution, not conflict");
+        assert!(!conflicted, "shared lineage root is one position, not a conflict");
 
         // ...but an independent equal-authority position still conflicts with
-        // the chain head even when the ancestor is also present.
+        // a lineage even when several chain members are present.
         let candidates = vec![
-            cand_full("r1#p1", "r1", "deployclaim", 1, 1.0, ""),
-            cand_full("r2#p1", "r2", "deployclaim", 1, 1.0, "r1"),
-            cand_full("r3#p1", "r3", "deployclaim", 1, 1.0, ""),
+            cand_full("r1#p1", "r1", "deployclaim", 1, true, "r1"),
+            cand_full("r3#p1", "r3", "deployclaim", 1, true, "r1"),
+            cand_full("ry#p1", "ry", "deployclaim", 1, true, "ry"),
         ];
         let (conflicted, _) = conflicting_revisions(&hits2, &candidates);
-        assert!(conflicted, "independent competitor still conflicts with the chain head");
+        assert!(conflicted, "independent competitor still conflicts with the lineage");
+
+        // Lineage collapse keeps the higher-authority chain member as the
+        // lineage's position: unique independent high authority resolves
+        // without conflict and retires the lower one.
+        let candidates = vec![
+            cand_full("r1#p1", "r1", "deployclaim", 2, true, "r1"),
+            cand_full("r3#p1", "r3", "deployclaim", 1, true, "r1"),
+            cand_full("ry#p1", "ry", "deployclaim", 1, true, "ry"),
+        ];
+        let hits3 = vec!["r1#p1".to_string()];
+        let (conflicted, losers) = conflicting_revisions(&hits3, &candidates);
+        assert!(!conflicted, "unique top authority across lineages resolves cleanly");
+        assert!(losers.contains("ry"), "the lower independent position is retired");
     }
 
     #[test]

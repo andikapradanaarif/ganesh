@@ -10,6 +10,7 @@ ganesh-core = { path = "../ganesh-core" }
 serde.workspace = true
 serde_json.workspace = true
 axum = "0.7"
+rusqlite.workspace = true
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]

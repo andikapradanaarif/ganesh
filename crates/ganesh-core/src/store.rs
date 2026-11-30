@@ -399,14 +399,26 @@ impl Store {
                 .query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get::<_, String>(0))
                 .ok()
                 .and_then(|v| v.parse().ok());
-            if dim_stored != Some(dim_now) && dim_now > 0 {
+            let model_now = crate::embed::model_hash();
+            let model_stored: Option<String> = self
+                .conn
+                .query_row("SELECT value FROM kv_meta WHERE key = 'embed_model'", [], |r| r.get::<_, String>(0))
+                .ok();
+            // Dimension alone cannot detect a same-dimension model swap —
+            // validity is the pair (width, model identity).
+            let stale = dim_stored != Some(dim_now) || model_stored.as_deref() != Some(model_now.as_str());
+            if stale && dim_now > 0 {
                 self.conn.execute("DELETE FROM embeddings", [])?;
                 self.conn.execute(
                     "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
                     params![dim_now.to_string()],
                 )?;
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
+                    params![model_now],
+                )?;
                 if dim_stored.is_some() {
-                    eprintln!("embedder dimension changed ({dim_stored:?} -> {dim_now}); re-embedding all passages");
+                    eprintln!("embedder identity changed (dim {dim_stored:?} -> {dim_now}); re-embedding all passages");
                 }
             }
             let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1302,6 +1314,58 @@ pub fn revision_exists(store: &Store, revision: &str) -> bool {
         .is_ok()
 }
 
+/// Chain lineage: map every known revision to the root of its supersession
+/// chain — the oldest ancestor reachable by walking supersedes links through
+/// live revisions UNION deletion tombstones. Lineage is pure ancestry: scope,
+/// liveness, revocation and visibility are irrelevant to it. Conflict
+/// detection keys on this because the retrieval pool is truncated and often
+/// lacks the intermediate links needed to prove ancestry — a chain-relative
+/// pair is resolved evolution regardless of which members happen to surface.
+pub fn chain_roots(store: &Store) -> std::collections::HashMap<String, String> {
+    let mut links: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for m in all_revision_meta(store) {
+        if let Some(target) = m.supersedes.as_deref().filter(|t| !t.is_empty()) {
+            links.insert(m.revision.clone(), target.to_string());
+        }
+    }
+    if let Ok(mut stmt) = store.conn.prepare("SELECT revision, supersedes FROM revision_tombstones") {
+        if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+            for (rev, target) in rows.flatten() {
+                if !target.is_empty() {
+                    // Live rows win where both exist — the live row is the
+                    // authority — but tombstones fill the gaps deletion left.
+                    links.entry(rev).or_insert(target);
+                }
+            }
+        }
+    }
+    let mut roots: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for start in links.keys() {
+        // Walk with cycle protection; memoize so deep chains cost once.
+        let mut path: Vec<String> = Vec::new();
+        let mut cur = start.clone();
+        let root = loop {
+            if let Some(r) = roots.get(&cur) {
+                break r.clone();
+            }
+            if path.contains(&cur) {
+                // Cycle: treat the start itself as its own root — a cyclic
+                // chain has no meaningful shared ancestry.
+                break start.clone();
+            }
+            path.push(cur.clone());
+            match links.get(&cur) {
+                Some(next) => cur = next.clone(),
+                None => break cur.clone(),
+            }
+        };
+        for rev in path {
+            roots.insert(rev, root.clone());
+        }
+    }
+    roots
+}
+
 /// Append one audit event (owner API corrections/annotations).
 pub fn insert_audit(store: &Store, event: &str, revision: &str, detail: &str) {
     store
@@ -1464,5 +1528,30 @@ mod isolation_tests {
         let projects = vec!["alpha".to_string()];
         let elig = eligible_revisions(&store, &projects, "", "");
         assert!(!elig.contains_key("c1"), "self-support must fail closed");
+    }
+
+    #[test]
+    fn chain_roots_follow_full_and_partial_and_tombstone_links() {
+        let mut store = mem_store();
+        // The reviewer's exact shape: broad r1, partial-staging r2, full r3.
+        let mut e2 = entry("chain-r2", "a", "alpha", Some("chain-r1"));
+        e2.supersede_mode = "partial".into();
+        e2.scope = "staging".into();
+        imp(&mut store, entry("chain-r1", "a", "alpha", None), "v1");
+        imp(&mut store, e2, "v2");
+        imp(&mut store, entry("chain-r3", "a", "alpha", Some("chain-r2")), "v3");
+        let roots = chain_roots(&store);
+        assert_eq!(roots.get("chain-r3").map(String::as_str), Some("chain-r1"), "chain head shares the root");
+        assert_eq!(roots.get("chain-r2").map(String::as_str), Some("chain-r1"), "intermediate shares the root");
+
+        // Deleting the intermediate must not break lineage — tombstones carry it.
+        delete_revision(&store, "chain-r2").expect("delete intermediate");
+        let roots = chain_roots(&store);
+        assert_eq!(roots.get("chain-r3").map(String::as_str), Some("chain-r1"), "tombstone linkage preserves lineage across deletion");
+
+        // Unchained revisions simply have no entry — callers default to self.
+        imp(&mut store, entry("solo-r1", "b", "alpha", None), "solo");
+        let roots = chain_roots(&store);
+        assert!(roots.get("solo-r1").is_none(), "unchained revisions are their own lineage");
     }
 }

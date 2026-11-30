@@ -1,0 +1,32 @@
+# M2 Security-Final Evaluation — 2026-11-30
+
+**Status: PR-state document** — written against branch `fix/m2-security-final` (issue #216), unmerged at time of writing. This document supersedes nothing in `EVALUATION-m2-final.md`; it is the current operational-status companion to that frozen measurement record. The frozen document remains byte-identical to its measurement round per the repository's evidence discipline — read it for what was measured then, read this for what is true now.
+
+## Current verification state (PR head, synchronized release binaries, all three model guards on)
+
+| check | result |
+|---|---|
+| `cargo test --release --workspace` | **94 passed / 0 failed**, zero warnings |
+| m2-lifecycle | **37/37**, exit 0 |
+| web-acceptance | **21/21**, exit 0 |
+| lifecheck xfer-v1 / xfer-v2 | **14/14 / 10/10**, exit 0 |
+| v2 | 24/24 + 6/6, exit 0 |
+| v4 | 24/24 + 5/6, exit 1 — pre-existing frozen deviation, verified byte-identical on pre-PR main |
+| v6-core | 20/24 + 6/6, exit 0 |
+| v6-broad | 21/24 + 6/6, exit 0 |
+| xfer-v1 | 15/16 + 4/6 |
+| xfer-v2 | 11/16 + 4/6 |
+
+Test-count delta vs the frozen scorecard's 69: security HTTP integration tests (4), width-independent conflict-detection units, embed-dot guard, plus the hardening rounds' isolation/grounding/tombstone tests. Web-acceptance 19/19 → 21/21 reflects the post-freeze correction effective-at-creation and correction-not-retroactive checks.
+
+## Security-final round decision notes
+
+**Credential hygiene.** Bearer keys are never persisted or exposed: owner mutations record the non-secret `installation` label as actor. A startup migration redacts exact configured-key matches in `revisions.author` and `audit_events.detail` of pre-fix databases to their installation labels — upgrade remediation is automatic rather than operator-manual. Keys configured but never used as actors are untouched.
+
+**Ownership-keyed mutation authority.** Mutation (correct/withdraw/revoke/delete) requires the target's project in the key's *owned* projects — the raw policy list without the implicit public sphere. Owner-sanctioned interim fail-closed behavior: public-project content is administrable only by keys listing `"public"` explicitly. This narrows but does not close the ownership-model question — **issue #214 remains the open decision** of who legitimately administers public content in multi-owner deployments (concrete owning project at import vs. explicit admin role). Single-owner deployments unaffected.
+
+**Width-independent conflict detection, refined.** Detection seeds claim keys from selected hits but scans the full eligible candidate pool, so `top_k` truncation cannot silence an unresolved equal-authority tie. Two guards keep pool-scanning honest, both regression-tested: (a) competitors must genuinely lexically match the query — dense-floor/hop-2 pool noise is not answer-competing evidence (explicit `lexically_matched` provenance, not a floating-point-score proxy); (b) chain relatives never conflict — lineage is computed from full revision metadata including deletion tombstones as a shared lineage root, because the truncated pool often lacks the intermediate links needed to prove ancestry (mixed full/partial chains are the realistic failure shape). Independent positions still conflict with chain heads.
+
+**Embedding validity is the pair (width, model identity).** Startup treats an absent or unparsable watermark as invalid — the uncertain state, never a valid one — and rebuilds. Dimension alone cannot detect a same-dimension model swap, so `kv_meta` persists the embedder weights hash alongside the width; either mismatch forces re-embedding. `embed::dot` returns 0.0 on mismatched widths as defense-in-depth only; the startup validation is the real guarantee.
+
+**Conditional residual documented.** Pre-fix databases written by the vulnerable version may carry bearer keys in `author`/audit rows — addressed by the startup migration above. Deployments that never ran a pre-fix server against real content have no exposure.
