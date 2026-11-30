@@ -95,7 +95,10 @@ pub async fn revision_timeline_handler(
     let rows = store::list_revisions(&guard, &projects, "", "", "", "");
     let visible = rows.iter().any(|r| r.revision == id);
     let timeline = store::revision_timeline(&guard, &id);
-    if !visible && timeline.is_empty() {
+    // Audit history uses the same access rules as the underlying material:
+    // an invisible revision's timeline must not reveal existence, title or
+    // path to owners of other projects — regardless of whether events exist.
+    if !visible {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
     }
     Ok(Json(json!({
@@ -300,8 +303,18 @@ pub async fn delete_source_handler(
     headers: axum::http::HeaderMap,
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let _projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
+    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
+    // Deletion authority keys on OWNERSHIP, not visibility: every revision
+    // of the source must belong to a project in the caller's key. Read-grant
+    // visibility is wrong in both directions — it would let anyone a public
+    // or audience-shared source was shared WITH destroy the owner's data,
+    // and it would deadlock retention compliance because withdrawal makes a
+    // revision invisible to its own owner. 404 keeps existence hidden.
+    let (total, non_owned) = store::source_deletion_authority(&guard, &id, &projects);
+    if total == 0 || non_owned > 0 {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "source not found or not visible"}))));
+    }
     match store::delete_source(&guard, &id) {
         Ok((revs, passages)) => Ok(Json(json!({
             "status": "deleted",

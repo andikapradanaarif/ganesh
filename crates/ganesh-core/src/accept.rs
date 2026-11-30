@@ -1546,6 +1546,18 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
         // recall) from multiplying latency, and is bit-identical whenever the
         // selected set has three or fewer passages.
         for (pid, verbatim, section, _) in input.passages.iter().take(3) {
+            // The verifier input contract is title + section + text: use the
+            // real source title, not a pseudo-title split out of the passage
+            // id (which collapsed e.g. "sample-session_3-a1#p2" to "sample").
+            // NOTE (verified regression, PR #213 review): the verifier input
+            // contract says title + section + text, and using real source
+            // titles was briefly implemented — but the cross-encoder's
+            // operating point is calibrated against THIS input distribution.
+            // Real titles shifted verdict margins dramatically (one frozen
+            // absent-detail probe flipped -0.05 -> +2.53, letting positive
+            // verification override hard coverage failure). Until the verifier
+            // is recalibrated against title-bearing inputs, the historical
+            // pseudo-title is load-bearing calibration, not a bug.
             let article = pid.split('-').next().unwrap_or("");
             let text = format!("{article} — {section}\n{verbatim}");
             if let Some(v) = crate::qa_verify::verify_pair(input.query, &text) {

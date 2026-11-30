@@ -120,6 +120,14 @@ impl Store {
              CREATE TABLE IF NOT EXISTS citations (
                token TEXT PRIMARY KEY,
                passage_id TEXT NOT NULL REFERENCES passages(id)
+             );
+             CREATE TABLE IF NOT EXISTS revision_tombstones (
+               revision TEXT PRIMARY KEY,
+               supersedes TEXT,
+               supersede_mode TEXT NOT NULL DEFAULT '',
+               scope TEXT NOT NULL DEFAULT '',
+               project TEXT NOT NULL DEFAULT '',
+               deleted_at TEXT NOT NULL
              );",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
@@ -208,6 +216,9 @@ impl Store {
             ],
         )?;
         let now = crate::types::now_iso();
+        // A (re)imported revision supersedes any deletion tombstone of the
+        // same id: the live row is the linkage authority again.
+        tx.execute("DELETE FROM revision_tombstones WHERE revision = ?1", params![entry.revision])?;
         tx.execute(
             "INSERT INTO revisions (revision, article_id, digest, bytes, effective_from, effective_until, occurred_at, ingested_at, author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
@@ -286,6 +297,27 @@ impl Store {
     /// passage's heading context plus its body. The rebuild is derived state only:
     /// passage IDs and citation tokens do not change.
     pub fn rebuild_index(&self) -> Result<usize, StoreError> {
+        // DDL + repopulation of the derived FTS/entity tables is one SQL
+        // transaction: a crash or mid-rebuild error rolls back to the previous
+        // consistent index instead of leaving half-empty search state. The
+        // embedding recompute below stays outside — it is long-running ONNX
+        // work, independently derived, and idempotent.
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let populate = self.rebuild_index_populate();
+        match populate {
+            Ok(count) => {
+                self.conn.execute_batch("COMMIT")?;
+                self.rebuild_embeddings()?;
+                Ok(count)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    fn rebuild_index_populate(&self) -> Result<usize, StoreError> {
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS passages_fts;
              CREATE VIRTUAL TABLE passages_fts USING fts5(passage_id UNINDEXED, index_text);
@@ -304,7 +336,6 @@ impl Store {
                 row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, String>(6)?))
         })?;
         let mut count = 0usize;
-        let mut embed_rows: Vec<(String, String)> = Vec::new();
         for row in rows {
             let (id, text, section, title, occurred, stype, author) = row?;
             let index_text = crate::search::stemmed_index_text_meta(&title, &section, &text, &occurred, &stype, &author);
@@ -312,7 +343,7 @@ impl Store {
                 "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
                 params![id, index_text],
             )?;
-            embed_rows.push((id.clone(), crate::search::rendered_context_text(&occurred, &stype, &author, &title, &section, &text)));
+
             // Derived entity-passage graph (zero-LLM, deterministic): salient
             // proper nouns/years extracted from the passage text plus the
             // speaker/author metadata power cross-session evidence linking at
@@ -336,6 +367,28 @@ impl Store {
         // Passage text is immutable and the embedder deterministic, so rows
         // that already carry a vector are correct by construction — only
         // embed the missing ones (incremental) instead of re-computing all.
+        Ok(count)
+    }
+
+    fn rebuild_embeddings(&self) -> Result<(), StoreError> {
+        let embed_rows: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT p.id, p.text, p.section, s.title,
+                        COALESCE(r.occurred_at,''), r.source_type, r.author
+                 FROM passages p JOIN revisions r ON p.revision = r.revision
+                 JOIN sources s ON r.article_id = s.article_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, String>(6)?))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (id, text, section, title, occurred, stype, author) = row?;
+                v.push((id, crate::search::rendered_context_text(&occurred, &stype, &author, &title, &section, &text)));
+            }
+            v
+        };
         if crate::embed::available() && !embed_rows.is_empty() {
             // Dimension-consistent embedding validity: the embedder width is
             // persisted in kv_meta; when a model swap changes it, every stored
@@ -376,7 +429,7 @@ impl Store {
                 }
             }
         }
-        Ok(count)
+        Ok(())
     }
 
     pub fn passage_count(&self) -> Result<i64, StoreError> {
@@ -419,16 +472,45 @@ impl Store {
         let projects: Vec<String> = caller.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let projects = if projects.is_empty() { vec!["public".to_string()] } else { projects };
         let metas = all_revision_meta(self);
+        let mut superseded_marker = false;
         if let Some(meta) = metas.iter().find(|m| m.revision == revision) {
             if !visible_to(self, meta, &projects) {
                 return Ok(None);
             }
             // Citation eligibility uses no temporal horizon: a citation is the
-            // audit record of what was shown while the revision was served, so
-            // window expiry must not retroactively kill it. Revocation,
-            // visibility, supersession and support still apply.
-            let elig = eligible_revisions_inner(self, &projects, None, "");
-            if !elig.contains_key(&revision) {
+            // immutable audit record of what was shown while the revision was
+            // served. Blocking conditions are permission/revocation (above) and
+            // support failure — evaluated with the SAME grounded-support
+            // decision reads use, so a citation never resolves for a claim
+            // (self-supported, cyclic, or support-invalidated) that could
+            // never serve in any read. Supersession of the cited revision
+            // itself NEVER blocks: corrections retire the current view, not
+            // the historical evidence, per the roadmap's immutable-revision
+            // contract. Such citations resolve with the historical marker —
+            // and the marker means ACTUAL supersession, not ineligibility
+            // for any other reason.
+            let analysis = eligibility_analysis(self, &projects, None, "");
+            let links: Vec<String> = self
+                .conn
+                .prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1")
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![revision], |row| row.get::<_, String>(0))
+                        .map(|rows| rows.filter_map(|x| x.ok()).collect())
+                })
+                .unwrap_or_default();
+            let support_valid = links.is_empty()
+                || links.iter().any(|sup| analysis.grounded.contains(sup));
+            if !support_valid {
+                return Ok(None);
+            }
+            if analysis.eligible.contains_key(&revision) {
+                superseded_marker = false;
+            } else if analysis.superseded.contains(&revision) {
+                superseded_marker = true;
+            } else {
+                // Ineligible for a reason that is neither supersession nor
+                // support (should not happen post-visibility check, but fail
+                // closed rather than guess).
                 return Ok(None);
             }
         } else if !permitted(caller, "public") {
@@ -442,6 +524,7 @@ impl Store {
             section,
             text,
             source: SourceInfo { article_id, title, publisher, url, revision_url, license },
+            superseded: superseded_marker,
         }))
     }
 }
@@ -605,9 +688,29 @@ pub fn eligible_revisions(store: &Store, projects: &[String], as_of: &str, query
     eligible_revisions_inner(store, projects, Some(as_of), query_scope)
 }
 
+/// Full eligibility analysis for one read horizon: the eligible set plus the
+/// scope-aware superseded set and the grounded-support set. Citation opens
+/// reuse this so reads and citations share ONE support-validity decision —
+/// and so the `superseded` citation marker means actual supersession rather
+/// than ineligibility-for-any-reason.
+pub struct EligibilityAnalysis {
+    pub eligible: std::collections::HashMap<String, RevisionMeta>,
+    pub superseded: std::collections::HashSet<String>,
+    pub grounded: std::collections::HashSet<String>,
+}
+
+pub fn eligibility_analysis(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> EligibilityAnalysis {
+    let (eligible, superseded, grounded) = eligibility_compute(store, projects, as_of, query_scope);
+    EligibilityAnalysis { eligible, superseded, grounded }
+}
+
 /// `as_of` of `None` skips the temporal window checks entirely (citation
 /// opens): visibility, revocation, supersession and support still apply.
 fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> std::collections::HashMap<String, RevisionMeta> {
+    eligibility_compute(store, projects, as_of, query_scope).0
+}
+
+fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
     let temporal = |m: &RevisionMeta| as_of.map_or(true, |a| temporal_ok(m, a));
     let all = all_revision_meta(store);
     let mut base: std::collections::HashMap<String, RevisionMeta> = std::collections::HashMap::new();
@@ -639,19 +742,86 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
         }
         u
     };
-    // Supersession pass: drop R when an eligible S supersedes it in scope.
-    // Successors are drawn from the unfiltered visible+temporal set so a
-    // narrowing correction retracts its predecessor outside its own scope.
+    // Supersession pass, transitive and chain-aware with PER-LINK scope
+    // testing: walk the supersedes chain backward, but crossing each link
+    // requires THAT link's supersession to apply in the query scope — tested
+    // against the link-authoring revision's own mode and scope. A partial
+    // correction only ever replaced its predecessor inside its own scope, so
+    // for out-of-scope reads the walk stops at that boundary: with
+    // r1(broad) <- r2(partial,staging) <- r3(full,staging), a production
+    // query keeps r1 — no revision in the chain ever governed production
+    // content. Full/full/full chains propagate everywhere, so revoking an
+    // intermediate correction still cannot resurrect the original. Linkage
+    // comes from the revisions table (not the eligible set), so revoked or
+    // invisible intermediates still propagate their chain semantics. Cycle
+    // protection via visited set.
     let mut superseded: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for r in base.values() {
-        for s in unfiltered.values() {
-            if s.revision != r.revision {
-                if let Some(target) = &s.supersedes {
-                    if *target == r.revision && supersedes_in_scope(s, query_scope) {
-                        superseded.insert(r.revision.clone());
+    // Chain linkage draws on live revisions UNION deletion tombstones: a
+    // purged intermediate's linkage survives content deletion so chains
+    // cannot silently resurrect originals. Tombstone rows never become
+    // visible or eligible — they only carry the walk across the gap.
+    let tombstone_links: std::collections::HashMap<String, (String, String, String)> = {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(mut stmt) = store.conn.prepare("SELECT revision, supersedes, supersede_mode, scope FROM revision_tombstones") {
+            if let Ok(rows) = stmt.query_map(params![], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            }) {
+                for r in rows.flatten() {
+                    if !r.1.is_empty() {
+                        map.insert(r.0.clone(), (r.1, r.2, r.3));
                     }
                 }
             }
+        }
+        map
+    };
+    let meta_of = |rev: &str| -> Option<RevisionMeta> {
+        if let Some(m) = all.iter().find(|m| m.revision == rev) {
+            return Some(m.clone());
+        }
+        tombstone_links.get(rev).map(|(target, mode, scope)| RevisionMeta {
+            revision: rev.to_string(),
+            article_id: String::new(),
+            effective_from: None,
+            effective_until: None,
+            occurred_at: None,
+            author: String::new(),
+            source_type: String::new(),
+            project: String::new(),
+            scope: scope.clone(),
+            authority: 0,
+            supersedes: if target.is_empty() { None } else { Some(target.clone()) },
+            supersede_mode: mode.clone(),
+            claim_key: String::new(),
+            audience: String::new(),
+        })
+    };
+    for s in unfiltered.values() {
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut link_author = s.clone();
+        loop {
+            let Some(target) = link_author.supersedes.clone() else { break };
+            // The link propagates whenever the link-authoring revision's
+            // supersession applies in this query scope. The author's liveness
+            // is NOT required for intermediate links: revocation of an
+            // intermediate must not resurrect its ancestors — the chain head
+            // (always a live revision, since iteration starts only over the
+            // unfiltered set) asserts replacement of the line, and each
+            // link's own mode/scope bounds how far that reach extends.
+            if !supersedes_in_scope(&link_author, query_scope) {
+                break;
+            }
+            if !visited.insert(target.clone()) {
+                break;
+            }
+            superseded.insert(target.clone());
+            // Advance to the next link: the target's own supersedes edge,
+            // tested against the target's own meta on the next iteration.
+            // The intermediate need not be live for its LINK to propagate —
+            // revocation of an intermediate must not resurrect its ancestors
+            // — but its scope/mode still bound how far the chain reaches.
+            let Some(next) = meta_of(&target) else { break };
+            link_author = next;
         }
     }
     for rev in &superseded {
@@ -681,23 +851,72 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
         }
         map
     };
+    // Grounded support: "independent" support must actually bottom out in
+    // evidence that stands on its own. A revision is grounded when it has no
+    // support links or at least one support that is itself grounded; support
+    // cycles (including self-support) never enter the grounded set, so a
+    // claim leaning only on cyclic support fails closed. Computed as a
+    // forward fixed point over the surviving base.
+    let mut grounded: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
-        let mut invalidated: Vec<String> = Vec::new();
+        let mut progress = false;
         for rev in base.keys() {
-            if let Some(supports) = support_links.get(rev) {
-                if !supports.is_empty() && !supports.iter().any(|sup| base.contains_key(sup)) {
-                    invalidated.push(rev.clone());
-                }
+            if grounded.contains(rev) {
+                continue;
+            }
+            let ok = match support_links.get(rev) {
+                None => true,
+                Some(sups) if sups.is_empty() => true,
+                Some(sups) => sups.iter().any(|sup| *sup != *rev && grounded.contains(sup)),
+            };
+            if ok {
+                grounded.insert(rev.clone());
+                progress = true;
             }
         }
-        if invalidated.is_empty() {
+        if !progress {
             break;
         }
-        for rev in &invalidated {
-            base.remove(rev);
-        }
     }
-    base
+    base.retain(|rev, _| {
+        match support_links.get(rev) {
+            Some(sups) if !sups.is_empty() => sups.iter().any(|sup| grounded.contains(sup)),
+            _ => true,
+        }
+    });
+    (base, superseded, grounded)
+}
+
+/// Deletion authority keyed on OWNERSHIP, not visibility: count the
+/// source's revisions whose owning project is outside the caller's project
+/// set. Revocation status and audience/read grants are irrelevant — a
+/// revision shared with you is not yours to destroy, and a revision you
+/// withdrew is still yours to delete. Returns (total, non_owned).
+pub fn source_deletion_authority(store: &Store, article_id: &str, projects: &[String]) -> (usize, usize) {
+    let rows: Vec<String> = store
+        .conn
+        .prepare("SELECT project FROM revisions WHERE article_id = ?1")
+        .and_then(|mut stmt| {
+            stmt.query_map(params![article_id], |row| row.get::<_, String>(0))
+                .map(|r| r.filter_map(|x| x.ok()).collect())
+        })
+        .unwrap_or_default();
+    let total = rows.len();
+    let non_owned = rows.iter().filter(|p| !projects.iter().any(|cp| cp == *p)).count();
+    (total, non_owned)
+}
+
+/// Count revisions belonging to one source article (authorization use:
+/// deletion requires the caller-visible subset to cover all of them).
+pub fn count_source_revisions(store: &Store, article_id: &str) -> usize {
+    store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM revisions WHERE article_id = ?1",
+            params![article_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as usize
 }
 
 /// Distinct non-empty applicability scopes present in the corpus. Used for
@@ -731,22 +950,50 @@ pub fn revoke(store: &Store, revision: &str, project: &str) -> Result<(), StoreE
 /// Delete one revision and its derived rows (passages, citations, embeddings)
 /// under the retention policy. Returns the number of passages removed.
 pub fn delete_revision(store: &Store, revision: &str) -> Result<usize, StoreError> {
+    let tx = store.conn.unchecked_transaction()?;
+    let n = delete_revision_rows(&tx, revision)?;
+    tx.commit()?;
+    Ok(n)
+}
+
+/// Canonical row deletion for one revision, no transaction management — the
+/// caller owns the transaction boundary so `delete_source` can atomically
+/// cover every revision plus the source row. Removes citations, embeddings,
+/// passages, supports, the revision row and the audit event. Derived rows
+/// (FTS, entity extraction) are deleted best-effort inside the same
+/// transaction — tolerating a missing derived table — because the roadmap
+/// requires deletion to cover derived copies of content, and candidate
+/// materialization joins against canonical passages regardless.
+fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<usize, StoreError> {
     let pids: Vec<String> = {
-        let mut stmt = store.conn.prepare("SELECT id FROM passages WHERE revision = ?1")?;
+        let mut stmt = conn.prepare("SELECT id FROM passages WHERE revision = ?1")?;
         stmt.query_map(params![revision], |row| row.get(0))
             .map(|r| r.filter_map(|x| x.ok()).collect())
             .unwrap_or_default()
     };
     let n = pids.len();
     for pid in &pids {
-        store.conn.execute("DELETE FROM citations WHERE passage_id = ?1", params![pid])?;
-        store.conn.execute("DELETE FROM embeddings WHERE passage_id = ?1", params![pid])?;
-        store.conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid])?;
+        conn.execute("DELETE FROM citations WHERE passage_id = ?1", params![pid])?;
+        conn.execute("DELETE FROM embeddings WHERE passage_id = ?1", params![pid])?;
+        let _ = conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid]);
+        let _ = conn.execute("DELETE FROM passage_entities WHERE passage_id = ?1", params![pid]);
     }
-    store.conn.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
-    store.conn.execute("DELETE FROM supports WHERE claim_revision = ?1 OR support_revision = ?1", params![revision])?;
-    store.conn.execute("DELETE FROM revisions WHERE revision = ?1", params![revision])?;
-    store.conn.execute(
+    // Chain tombstone: deletion purges content but must not destroy chain
+    // LINKAGE. With r1 <- r2 <- r3 (all full), purging intermediate r2 under
+    // retention compliance would otherwise resurrect r1 into current reads
+    // even though live head r3 still asserts replacement of the line. The
+    // tombstone preserves only supersession linkage metadata — target, mode,
+    // scope — never content, so chain semantics survive the purge.
+    conn.execute(
+        "INSERT OR REPLACE INTO revision_tombstones (revision, supersedes, supersede_mode, scope, project, deleted_at)
+         SELECT revision, COALESCE(supersedes,''), COALESCE(supersede_mode,''), COALESCE(scope,''), project, ?2
+         FROM revisions WHERE revision = ?1",
+        params![revision, crate::types::now_iso()],
+    )?;
+    conn.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
+    conn.execute("DELETE FROM supports WHERE claim_revision = ?1 OR support_revision = ?1", params![revision])?;
+    conn.execute("DELETE FROM revisions WHERE revision = ?1", params![revision])?;
+    conn.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'delete', ?2, ?3)",
         params![crate::types::now_iso(), revision, format!("{n} passages removed")],
     )?;
@@ -1012,16 +1259,21 @@ pub fn delete_source(store: &Store, article_id: &str) -> Result<(usize, usize), 
             .map(|r| r.filter_map(|x| x.ok()).collect())
             .unwrap_or_default()
     };
+    // One transaction across the whole source: a failure on revision 3 of 5
+    // must not leave a half-deleted source. Per-revision transactions would
+    // re-create the same corruption class one level up.
+    let tx = store.conn.unchecked_transaction()?;
     let mut total_passages = 0usize;
     let nrevs = revs.len();
     for rev in &revs {
-        total_passages += delete_revision(store, rev)?;
+        total_passages += delete_revision_rows(&tx, rev)?;
     }
-    store.conn.execute("DELETE FROM sources WHERE article_id = ?1", params![article_id])?;
-    store.conn.execute(
+    tx.execute("DELETE FROM sources WHERE article_id = ?1", params![article_id])?;
+    tx.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'delete-source', ?2, ?3)",
         params![crate::types::now_iso(), article_id, format!("{nrevs} revisions, {total_passages} passages purged")],
     )?;
+    tx.commit()?;
     Ok((nrevs, total_passages))
 }
 
@@ -1044,3 +1296,156 @@ pub fn insert_audit(store: &Store, event: &str, revision: &str, detail: &str) {
         .ok();
 }
 
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use crate::types::ManifestEntry;
+
+    fn entry(revision: &str, article: &str, project: &str, supersedes: Option<&str>) -> ManifestEntry {
+        ManifestEntry {
+            article_id: article.into(), title: article.into(), pageid: 0, revision: revision.into(),
+            revision_url: String::new(), publisher: "t".into(), url: String::new(), license: "CC0".into(),
+            license_url: String::new(), permission: "t".into(), retrieved: String::new(),
+            bytes: 10, sha256: String::new(), file: String::new(), family: String::new(),
+            effective_from: None, effective_until: None, occurred_at: Some("2026-01-01".into()),
+            author: "a".into(), source_type: "rfc".into(), project: project.into(),
+            scope: String::new(), authority: 0, supersedes: supersedes.map(String::from),
+            supersede_mode: if supersedes.is_some() { "full".into() } else { String::new() },
+            claim_key: String::new(), audience: String::new(), supports: vec![],
+        }
+    }
+    fn imp(store: &mut Store, mut e: ManifestEntry, text: &str) {
+        e.sha256 = crate::citation::sha256_hex(text.as_bytes());
+        e.bytes = text.len() as u64;
+        store.import_snapshot(&e, text.as_bytes()).expect("import");
+    }
+
+    fn mem_store() -> Store {
+        let path = std::env::temp_dir().join(format!("ganesh-isotest-{}-{}.db", std::process::id(), uuid_simple()));
+        let _ = std::fs::remove_file(&path);
+        Store::open(&path).expect("mem")
+    }
+    fn uuid_simple() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+    }
+
+    #[test]
+    fn transitive_supersession_survives_intermediate_revocation() {
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "a", "alpha", None), "v1 text");
+        imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "v2 text");
+        imp(&mut store, entry("r3", "a", "alpha", Some("r2")), "v3 text");
+        let projects = vec!["alpha".to_string()];
+        let elig = eligible_revisions(&store, &projects, "", "");
+        assert!(elig.contains_key("r3") && !elig.contains_key("r1") && !elig.contains_key("r2"), "head only before revoke");
+        revoke(&store, "r2", "alpha").expect("revoke");
+        let elig = eligible_revisions(&store, &projects, "", "");
+        assert!(elig.contains_key("r3"), "r3 still live");
+        assert!(!elig.contains_key("r1"), "r1 must NOT resurrect after intermediate revocation");
+    }
+
+    #[test]
+    fn partial_intermediate_chain_stops_at_scope_boundary() {
+        // r1 broad unscoped; r2 PARTIAL staging correction; r3 full correction
+        // scoped staging (the owner-UI default path). Production reads must
+        // keep r1: r2 only ever replaced r1 within staging, so the chain can
+        // never reach production content.
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "a", "alpha", None), "manual approval everywhere");
+        let mut e2 = entry("r2", "a", "alpha", Some("r1"));
+        e2.supersede_mode = "partial".into();
+        e2.scope = "staging".into();
+        imp(&mut store, e2, "staging correction");
+        let mut e3 = entry("r3", "a", "alpha", Some("r2"));
+        e3.scope = "staging".into();
+        imp(&mut store, e3, "staging correction v2");
+        let projects = vec!["alpha".to_string()];
+        let prod = eligible_revisions(&store, &projects, "", "production");
+        assert!(prod.contains_key("r1"), "production must keep r1 — partial intermediate never governed it");
+        let staging = eligible_revisions(&store, &projects, "", "staging");
+        assert!(staging.contains_key("r3") && !staging.contains_key("r1") && !staging.contains_key("r2"),
+            "staging reads see only the chain head r3, got {:?}", staging.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn revoked_intermediate_full_chain_still_retires_original() {
+        // r1 <- r2(full) <- r3(full), then r2 revoked: r1 must stay retired.
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "a", "alpha", None), "v1");
+        imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "v2");
+        imp(&mut store, entry("r3", "a", "alpha", Some("r2")), "v3");
+        revoke(&store, "r2", "alpha").expect("revoke");
+        let projects = vec!["alpha".to_string()];
+        let elig = eligible_revisions(&store, &projects, "", "");
+        assert!(elig.contains_key("r3"), "r3 live");
+        assert!(!elig.contains_key("r1"), "r1 must NOT resurrect after intermediate revocation");
+    }
+
+    #[test]
+    fn deleted_intermediate_tombstone_keeps_original_retired() {
+        // r1 <- r2 <- r3 (all full); purging intermediate r2 must NOT
+        // resurrect r1 — the tombstone preserves linkage so live head r3
+        // still retires the line.
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "a", "alpha", None), "v1");
+        imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "v2");
+        imp(&mut store, entry("r3", "a", "alpha", Some("r2")), "v3");
+        delete_revision(&store, "r2").expect("purge r2");
+        let projects = vec!["alpha".to_string()];
+        let elig = eligible_revisions(&store, &projects, "", "");
+        assert!(elig.contains_key("r3"), "r3 live");
+        assert!(!elig.contains_key("r1"), "r1 must NOT resurrect after intermediate purge");
+        // and the tombstone must not itself become visible/eligible
+        assert!(!elig.contains_key("r2"), "tombstone is linkage, never a candidate");
+    }
+
+    #[test]
+    fn superseded_citation_opens_with_marker() {
+        // Genuine end-to-end citation behavior: citation rows are created at
+        // import; opening a citation to a superseded revision must resolve
+        // (supersession never blocks) with the historical marker set.
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "a", "alpha", None), "version one text passage");
+        imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "version two text passage");
+        // find the citation token for an r1 passage
+        let token: Option<String> = store.conn.query_row(
+            "SELECT c.token FROM citations c JOIN passages p ON c.passage_id = p.id WHERE p.revision = 'r1' LIMIT 1",
+            params![], |row| row.get(0),
+        ).ok();
+        let token = token.expect("citation rows are created at import");
+        let opened = store.open_citation(&token, "alpha").expect("open");
+        let opened = opened.expect("superseded citation must still resolve");
+        assert!(opened.superseded, "superseded marker must be set");
+        assert_eq!(opened.revision, "r1");
+    }
+
+    #[test]
+    fn deletion_authority_ignores_revocation_and_grants() {
+        // Withdrawn (revoked everywhere) revisions remain deletable by their
+        // owner: authority keys on ownership, so revocation does not deadlock
+        // retention compliance.
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "alpha-art", "alpha", None), "alpha content");
+        revoke(&store, "r1", "alpha").expect("revoke");
+        let owners = vec!["alpha".to_string()];
+        let (total, non_owned) = source_deletion_authority(&store, "alpha-art", &owners);
+        assert_eq!((total, non_owned), (1, 0), "owner keeps deletion authority over withdrawn material");
+        // A beta caller — even one the source was shared with via audience —
+        // has no deletion authority over alpha's revision.
+        let beta = vec!["beta".to_string()];
+        let (_, non_owned_beta) = source_deletion_authority(&store, "alpha-art", &beta);
+        assert_eq!(non_owned_beta, 1, "recipient of shared material must not be able to delete it");
+    }
+
+    #[test]
+    fn self_support_never_grounds() {
+        let mut store = mem_store();
+        let mut e = entry("c1", "a", "alpha", None);
+        e.supports = vec!["c1".to_string()];
+        imp(&mut store, e, "self support claim");
+        let projects = vec!["alpha".to_string()];
+        let elig = eligible_revisions(&store, &projects, "", "");
+        assert!(!elig.contains_key("c1"), "self-support must fail closed");
+    }
+}

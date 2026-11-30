@@ -297,6 +297,12 @@ pub fn run_lifecycle(corpus_dir: &str) -> i32 {
         delete_revision(&store, "deployrules-r2").expect("delete r2");
         import(&mut store, "deployrules-r1");
         import(&mut store, "deployrules-r2");
+        // Genuineness fix: reimport only restores canonical rows — FTS rows
+        // come from rebuild. Without this the replayed r1/r2 passages are
+        // invisible to retrieval entirely, so replay-cannot-undo could not
+        // distinguish correct supersession from unsearchable rows. With the
+        // rebuild the replayed rows ARE retrievable and must still lose to r3.
+        store.rebuild_index().expect("rebuild after replay");
     }
     std::thread::sleep(Duration::from_millis(150));
     let r3read2 = rest_search(&server.rest, "key-alpha", "does staging require manual approval", None, None);

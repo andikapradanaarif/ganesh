@@ -182,6 +182,14 @@ pub fn run_web_acceptance(corpus_dir: &str) -> i32 {
     println!("STEP 4 — stale capture replay immunity");
     {
         let mut store = Store::open(&db_path).expect("open");
+        // Genuine replay: an identical reimport is AlreadyPresent and writes
+        // nothing, which would make this check vacuous. Replay immunity only
+        // matters when the stale capture truly re-arrives — model it by
+        // purging the original rows first, re-importing the stale bytes, and
+        // rebuilding so the replayed passages really are searchable. The
+        // owner correction must still win: supersession lives on the
+        // correction revision, independent of the predecessor's presence.
+        ganesh_core::store::delete_revision(&store, "deployrules-r1").expect("delete r1");
         import_rev(&mut store, "deployrules-r1"); // replay: same snapshot again
         store.rebuild_index().expect("rebuild");
     }
