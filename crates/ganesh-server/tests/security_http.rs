@@ -381,3 +381,61 @@ fn startup_migration_redacts_pre_fix_leaked_keys() {
     let (_, list) = get_key(&server.rest, "/v1/revisions", "key-alpha");
     assert!(!list.to_string().contains("key-alpha"), "served owner list carries no raw key");
 }
+
+#[test]
+fn mixed_full_partial_chain_never_false_conflicts() {
+    // The review's exact reproduction shape: broad r1, partial-staging r2,
+    // full r3. On a broad read, r2 is ineligible (fully superseded by r3) and
+    // absent from the retrieval pool — but r1 and r3 share one lineage, so no
+    // conflict may surface at any retrieval width.
+    let dir = tmpdir("mixchain");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open seed db");
+        let mut r1 = entry("chain-r1", "chain-art", "alpha", "", "chainclaim");
+        r1.authority = 1;
+        imp(&mut store, r1.clone(), "quantum falcon ridge the broad deployment rule original");
+        let mut r2 = entry("chain-r2", "chain-art", "alpha", "", "chainclaim");
+        r2.supersedes = Some("chain-r1".into());
+        r2.supersede_mode = "partial".into();
+        r2.scope = "staging".into();
+        r2.authority = 1;
+        imp(&mut store, r2, "quantum falcon ridge the staging deployment rule intermediate");
+        let mut r3 = entry("chain-r3", "chain-art", "alpha", "", "chainclaim");
+        r3.supersedes = Some("chain-r2".into());
+        r3.supersede_mode = "full".into();
+        r3.scope = "staging".into();
+        r3.authority = 1;
+        imp(&mut store, r3, "quantum falcon ridge the staging deployment rule corrected");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+
+    for top_k in [1usize, 3] {
+        let (_, s) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+            "query": "quantum falcon ridge", "top_k": top_k,
+        }));
+        let status = s["status"].as_str().unwrap_or("");
+        assert_ne!(status, "conflicting_evidence",
+            "chain relatives are one position — top_k={top_k} must never false-conflict: {s}");
+    }
+
+    // Control: an independent equal-authority position on the same claim key
+    // DOES conflict — the lineage collapse must not suppress genuine disputes.
+    {
+        let mut store = Store::open(&db).expect("open");
+        let mut ry = entry("indep-r1", "indep-art", "alpha", "", "chainclaim");
+        ry.authority = 1;
+        imp(&mut store, ry, "quantum falcon ridge an independent contradictory position");
+        store.rebuild_index().expect("rebuild");
+    }
+    // Restart the server so the new import is served (store is opened per boot).
+    drop(server);
+    let server = spawn_server(&db, &policy);
+    let (_, s) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "quantum falcon ridge", "top_k": 3,
+    }));
+    assert_eq!(s["status"].as_str(), Some("conflicting_evidence"),
+        "independent positions must still conflict: {s}");
+}
