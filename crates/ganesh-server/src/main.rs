@@ -121,13 +121,23 @@ fn query_scope_of(query: &str, known_scopes: &[String]) -> String {
         .filter(|w| !w.is_empty())
         .map(|w| w.to_string())
         .collect();
-    for scope in known_scopes {
-        let s = scope.to_lowercase();
-        if words.contains(&s) {
-            return s;
+    // Recognized scopes are the union of corpus-present values (owner-defined
+    // scopes like "canary" or "eu" work without code changes) and the
+    // well-known environment vocabulary: a query about "production" is a
+    // production-scoped read even when the corpus only carries staging-scoped
+    // corrections — scoped reads must still filter non-matching content.
+    let mut recognized: Vec<String> = known_scopes.iter().map(|s| s.to_lowercase()).collect();
+    for w in ["staging", "production", "dev", "development"] {
+        if !recognized.iter().any(|s| s == w) {
+            recognized.push(w.to_string());
         }
     }
-    if words.contains("prod") && known_scopes.iter().any(|s| s.eq_ignore_ascii_case("production")) {
+    for scope in &recognized {
+        if words.contains(scope) {
+            return scope.clone();
+        }
+    }
+    if words.contains("prod") {
         return "production".to_string();
     }
     String::new()
@@ -298,15 +308,18 @@ mod tests {
     }
 
     #[test]
-    fn prod_alias_maps_to_production_only_when_corpus_uses_it() {
-        let with_prod = scopes(&["production"]);
-        assert_eq!(query_scope_of("prod deployment rule", &with_prod), "production");
-        let without_prod = scopes(&["staging"]);
-        assert_eq!(query_scope_of("prod deployment rule", &without_prod), "");
+    fn prod_alias_maps_to_production() {
+        assert_eq!(query_scope_of("prod deployment rule", &scopes(&["production"])), "production");
+        assert_eq!(query_scope_of("prod deployment rule", &scopes(&["staging"])), "production");
     }
 
     #[test]
-    fn empty_corpus_scopes_make_derivation_inert() {
-        assert_eq!(query_scope_of("staging deployment rule", &[]), "");
+    fn environment_vocabulary_is_recognized_even_when_absent_from_corpus() {
+        // A production query is production-scoped even if the corpus only
+        // carries staging corrections — scoped reads must filter staging
+        // content (lifecycle s3 semantics).
+        let staging_only = scopes(&["staging"]);
+        assert_eq!(query_scope_of("what happened in production", &staging_only), "production");
+        assert_eq!(query_scope_of("staging deployment rule", &[]), "staging");
     }
 }
