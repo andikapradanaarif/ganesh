@@ -56,7 +56,7 @@ export GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VER
 
 ```
 cargo build --release --workspace
-cargo test --release --workspace    # 104 passed / 0 failed on main
+cargo test --release --workspace    # 111 passed / 0 failed on main
 ```
 
 ## Running the benchmarks (offline, frozen inputs)
@@ -85,7 +85,7 @@ The full evaluation protocol, per-question evidence, model A/B measurements
 and honest remaining gaps are documented in
 [`EVALUATION-m2-final.md`](EVALUATION-m2-final.md) (frozen measurement record);
 current operational status is in
-[`EVALUATION-m2-security-final.md`](EVALUATION-m2-security-final.md).
+[`EVALUATION-m2-correctness-final.md`](EVALUATION-m2-correctness-final.md).
 
 ## Verified results (M2 final, zero provider calls)
 
@@ -153,8 +153,10 @@ GANESH_REST_URL=http://127.0.0.1:4315 target/release/ganesh-mcp   # stdio JSON-R
 - `EVALUATION-m2-final.md` — authoritative model inventory, full
   before/after scorecards, benchmark evidence, root-cause analyses and the
   honest remaining-gaps list (frozen measurement record).
-- `EVALUATION-m2-security-final.md` — current operational status: verification
-  matrix, security-round decision notes, upgrade remediation behavior.
+- `EVALUATION-m2-security-final.md` — security-round record: verification
+  matrix, decision notes, upgrade remediation behavior.
+- `EVALUATION-m2-correctness-final.md` — current operational status:
+  verification matrix, correctness-round decision notes, pipeline invariants.
 
 ## Verification properties under test
 
@@ -164,4 +166,4 @@ no-op, reused revision ID with different bytes is an error); binding-collapse
 markers survive QA-span writes; negative QA margins graduate to uncertainty
 instead of suppressing evidence; diversity capping preserves exact top-3
 gate behavior. `cargo test` covers these plus the retrieval, temporal,
-conflict-resolution and lifecycle units — 104 tests, all passing.
+conflict-resolution and lifecycle units — 111 tests, all passing.
