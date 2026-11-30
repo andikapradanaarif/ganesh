@@ -1737,17 +1737,11 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         }
     }
 
-    let titles_by_id: std::collections::HashMap<String, String> = view
-        .candidates
-        .iter()
-        .map(|c| (c.passage_id.clone(), c.title.clone()))
-        .collect();
     let input = accept::DecideInput {
         query,
         terms: &terms,
         subject_terms: &subject_query_terms,
         passages: &selected_full,
-        passage_titles: &titles_by_id,
         idf_union_coverage: debug.idf_union_coverage,
         union_coverage,
         top_coverage,
