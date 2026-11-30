@@ -383,6 +383,46 @@ fn startup_migration_redacts_pre_fix_leaked_keys() {
 }
 
 #[test]
+fn startup_migration_redaction_is_token_exact() {
+    // Naive substring replacement would rewrite the key inside LONGER tokens
+    // (key-alpha inside key-alphabet), altering unrelated audit text. Only
+    // token-boundary-delimited exact occurrences may be redacted.
+    let dir = tmpdir("tokexact");
+    let db = dir.join("test.db");
+    seed(&db);
+    {
+        let store = Store::open(&db).expect("open");
+        store.conn.execute(
+            "INSERT INTO audit_events (rowid, ts, event, revision, detail) VALUES (901, '2026-01-01', 'correct', 'alpha-shared-r1', 'exact key-alpha here')",
+            [],
+        ).expect("exact token row");
+        store.conn.execute(
+            "INSERT INTO audit_events (rowid, ts, event, revision, detail) VALUES (902, '2026-01-01', 'correct', 'alpha-shared-r1', 'decoy key-alphabet must survive')",
+            [],
+        ).expect("decoy suffix row");
+        store.conn.execute(
+            "INSERT INTO audit_events (rowid, ts, event, revision, detail) VALUES (903, '2026-01-01', 'correct', 'alpha-shared-r1', 'decoy xkey-alpha must survive')",
+            [],
+        ).expect("decoy prefix row");
+        store.conn.execute(
+            "INSERT INTO audit_events (rowid, ts, event, revision, detail) VALUES (904, '2026-01-01', 'correct', 'alpha-shared-r1', 'punctuated key-alpha, redacted')",
+            [],
+        ).expect("punctuation row");
+    }
+    let policy = write_policy(&dir);
+    let _server = spawn_server(&db, &policy);
+
+    let store = Store::open(&db).expect("open db");
+    let detail = |rowid: i64| -> String {
+        store.conn.query_row("SELECT detail FROM audit_events WHERE rowid = ?1", rusqlite::params![rowid], |r| r.get(0)).expect("row")
+    };
+    assert_eq!(detail(901), "exact laptop-a here", "whole-token occurrence redacted");
+    assert_eq!(detail(902), "decoy key-alphabet must survive", "key as a prefix of a longer token is not the key");
+    assert_eq!(detail(903), "decoy xkey-alpha must survive", "key embedded in a longer token is not the key");
+    assert_eq!(detail(904), "punctuated laptop-a, redacted", "punctuation is a token boundary");
+}
+
+#[test]
 fn mixed_full_partial_chain_never_false_conflicts() {
     // The review's exact reproduction shape: broad r1, partial-staging r2,
     // full r3. On a broad read, r2 is ineligible (fully superseded by r3) and
@@ -448,11 +488,23 @@ fn startup_rebuilds_when_embedding_watermark_absent() {
     // matches the passage count, so the older stale-index check cannot fire;
     // without strict validation the server would serve BM25-only retrieval
     // silently. Startup must treat the absent watermark as invalid and rebuild.
+    // Boot once so the store reaches a known-complete valid state — the
+    // corruption below must be measured against real watermarks and rows,
+    // never against a vacuous absence.
     let dir = tmpdir("nowatermark");
     let db = dir.join("test.db");
     seed(&db);
+    let policy = write_policy(&dir);
+    {
+        let server = spawn_server(&db, &policy);
+        drop(server);
+    }
     {
         let store = Store::open(&db).expect("open");
+        let emb: i64 = store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap_or(0);
+        let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap_or(-1);
+        assert_eq!(emb, passages, "first boot establishes completeness");
+        assert!(emb > 0, "non-vacuous precondition");
         store.conn.execute("DELETE FROM kv_meta WHERE key IN ('embed_dim', 'embed_model')", []).expect("strip watermark");
         store.conn.execute("DELETE FROM embeddings", []).expect("strip embeddings");
     }
@@ -462,7 +514,6 @@ fn startup_rebuilds_when_embedding_watermark_absent() {
     };
     assert_eq!(before, 0, "precondition: no embeddings before server start");
 
-    let policy = write_policy(&dir);
     let _server = spawn_server(&db, &policy);
 
     let after: i64 = {
@@ -475,4 +526,116 @@ fn startup_rebuilds_when_embedding_watermark_absent() {
         store.conn.query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get(0)).ok()
     };
     assert!(watermark.is_some(), "watermark persisted after the validity rebuild");
+}
+
+#[test]
+fn branching_corrections_conflict_end_to_end() {
+    // The review's false-negative shape: r2 and r3 are INDEPENDENT full
+    // corrections of the shared ancestor r1 — a branching history the owner
+    // correction API never produces but imports/manifests can. Neither
+    // descends from the other, so they are independent positions and the
+    // equal-authority dispute MUST surface — at any retrieval width.
+    let dir = tmpdir("branch");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open seed db");
+        let mut r1 = entry("branch-r1", "branch-art", "alpha", "", "branchclaim");
+        r1.authority = 1;
+        imp(&mut store, r1, "ember quartz meridian the original deployment position");
+        let mut r2 = entry("branch-r2", "branch-art", "alpha", "", "branchclaim");
+        r2.supersedes = Some("branch-r1".into());
+        r2.supersede_mode = "full".into();
+        r2.authority = 1;
+        imp(&mut store, r2, "ember quartz meridian the first incompatible correction");
+        let mut r3 = entry("branch-r3", "branch-art", "alpha", "", "branchclaim");
+        r3.supersedes = Some("branch-r1".into());
+        r3.supersede_mode = "full".into();
+        r3.authority = 1;
+        imp(&mut store, r3, "ember quartz meridian the second incompatible correction");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+
+    for top_k in [1usize, 3] {
+        let (_, s) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+            "query": "ember quartz meridian", "top_k": top_k,
+        }));
+        assert_eq!(s["status"].as_str(), Some("conflicting_evidence"),
+            "branching corrections are independent positions — top_k={top_k} must conflict: {s}");
+    }
+}
+
+#[test]
+fn startup_rebuilds_when_embeddings_partial_despite_valid_watermarks() {
+    // The review's crash shape: correct watermarks, partial embeddings —
+    // exactly what a kill between batch start and finish leaves behind.
+    // Watermark comparison alone can never see it; completeness validation
+    // must restore every passage's embedding row.
+    let dir = tmpdir("partial");
+    let db = dir.join("test.db");
+    seed(&db);
+    let policy = write_policy(&dir);
+    // Boot once to establish the complete valid state, then simulate the
+    // crash debris: correct watermarks, rows missing.
+    {
+        let server = spawn_server(&db, &policy);
+        drop(server);
+    }
+    {
+        let store = Store::open(&db).expect("open");
+        let emb_before: i64 = store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap();
+        assert_eq!(emb_before, passages, "first boot establishes completeness");
+        store.conn.execute(
+            "DELETE FROM embeddings WHERE rowid IN (SELECT rowid FROM embeddings LIMIT 2)", [],
+        ).expect("drop partial rows");
+        let remaining: i64 = store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        assert!(remaining < passages, "precondition: partial embeddings");
+        // Watermarks are correct — this is the state watermark comparison cannot see.
+        let dim: Option<String> = store.conn.query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get(0)).ok();
+        assert!(dim.is_some(), "precondition: watermark present");
+    }
+    let _server = spawn_server(&db, &policy);
+
+    let store = Store::open(&db).expect("open db");
+    let emb: i64 = store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+    let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap();
+    assert_eq!(emb, passages, "startup must restore completeness: {emb}/{passages}");
+}
+
+#[test]
+fn startup_rebuilds_when_embedding_blob_malformed() {
+    // A truncated blob is wrong recall exactly as surely as a missing row:
+    // count equality cannot see it, so the per-row length check must.
+    let dir = tmpdir("malform");
+    let db = dir.join("test.db");
+    seed(&db);
+    let policy = write_policy(&dir);
+    {
+        let server = spawn_server(&db, &policy);
+        drop(server);
+    }
+    {
+        let store = Store::open(&db).expect("open");
+        let emb_before: i64 = store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap();
+        assert_eq!(emb_before, passages, "first boot establishes completeness");
+        store.conn.execute(
+            "UPDATE embeddings SET vector = substr(vector, 1, length(vector) - 4) WHERE rowid IN (SELECT rowid FROM embeddings LIMIT 1)",
+            [],
+        ).expect("truncate one blob");
+    }
+    let _server = spawn_server(&db, &policy);
+
+    let store = Store::open(&db).expect("open db");
+    let dim: usize = store.conn.query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get::<_, String>(0))
+        .ok().and_then(|v| v.parse().ok()).expect("watermark");
+    let malformed: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1", rusqlite::params![(dim * 4) as i64], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(malformed, 0, "no malformed rows may survive startup");
+    let emb: i64 = store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+    let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap();
+    assert_eq!(emb, passages, "completeness restored alongside well-formedness");
 }

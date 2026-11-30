@@ -200,8 +200,36 @@ pub fn model_dim() -> usize {
 /// embedding validity. Dimension alone cannot detect a same-dimension model
 /// swap; the hash can. "missing"/empty when unavailable.
 pub fn model_hash() -> String {
-    let weights = format!("{}/model-int8.onnx", model_dir());
-    sha256_prefix(&weights)
+    // Model identity is the input-affecting BUNDLE, not the weights alone:
+    // a tokenizer or config change alters embedding inputs just as surely as
+    // a weights swap, so all three feed the hash in fixed order, each framed
+    // by its file name so ordering is unambiguous.
+    use sha2::Digest;
+    let dir = model_dir();
+    let mut h = sha2::Sha256::new();
+    use std::io::Read;
+    let mut any = false;
+    for name in ["config.json", "model-int8.onnx", "tokenizer.json"] {
+        let path = format!("{dir}/{name}");
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        any = true;
+        h.update(name.as_bytes());
+        let mut buf = [0u8; 65536];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => h.update(&buf[..n]),
+                Err(_) => return "error".to_string(),
+            }
+        }
+    }
+    if !any {
+        return "missing".to_string();
+    }
+    format!("{:x}", h.finalize())[..12].to_string()
 }
 
 pub fn available() -> bool {

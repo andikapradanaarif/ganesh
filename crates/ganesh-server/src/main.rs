@@ -111,13 +111,32 @@ async fn main() {
                 .conn
                 .execute("UPDATE revisions SET author = ?1 WHERE author = ?2", rusqlite::params![label, key])
                 .unwrap_or(0);
-            redacted += store
+            // Audit detail is prose, not a column exact-match — but naive
+            // substring REPLACE would also rewrite the key when it appears
+            // inside a LONGER token (key-alpha inside key-alphabet), altering
+            // unrelated audit text. Token-boundary replacement: only exact
+            // key occurrences delimited by non-token characters count.
+            let mut stmt = store
                 .conn
-                .execute(
-                    "UPDATE audit_events SET detail = REPLACE(detail, ?1, ?2) WHERE instr(detail, ?1) > 0",
-                    rusqlite::params![key, label],
-                )
-                .unwrap_or(0);
+                .prepare("SELECT rowid, detail FROM audit_events WHERE instr(detail, ?1) > 0")
+                .expect("audit scan");
+            let rows: Vec<(i64, String)> = stmt
+                .query_map(rusqlite::params![key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("audit rows")
+                .flatten()
+                .collect();
+            for (rowid, detail) in rows {
+                let redacted_detail = redact_token(&detail, key, &label);
+                if redacted_detail != detail {
+                    redacted += store
+                        .conn
+                        .execute(
+                            "UPDATE audit_events SET detail = ?1 WHERE rowid = ?2",
+                            rusqlite::params![redacted_detail, rowid],
+                        )
+                        .unwrap_or(0);
+                }
+            }
         }
         if redacted > 0 {
             eprintln!("credential remediation: redacted {redacted} pre-fix row(s) bearing raw key material");
@@ -156,11 +175,40 @@ async fn main() {
                 .ok();
             let active_dim = ganesh_core::embed::model_dim();
             let active_model = ganesh_core::embed::model_hash();
+            // Completeness is part of validity: correct watermarks over
+            // partial embeddings is exactly what a crash between batch start
+            // and finish leaves behind, and watermark comparison alone can
+            // never see it. Every passage must carry an embedding row, and
+            // every row must be exactly dim*4 bytes (f32 width) — a truncated
+            // or foreign-width blob is silently wrong recall.
+            let missing: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM passages p LEFT JOIN embeddings e ON e.passage_id = p.id WHERE e.passage_id IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let malformed: i64 = if active_dim > 0 {
+                store
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
+                        rusqlite::params![(active_dim * 4) as i64],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             let invalid = active_dim > 0
-                && (stored_dim != Some(active_dim) || stored_model.as_deref() != Some(active_model.as_str()));
+                && (stored_dim != Some(active_dim)
+                    || stored_model.as_deref() != Some(active_model.as_str())
+                    || missing > 0
+                    || malformed > 0);
             if invalid {
                 eprintln!(
-                    "embedding validity unestablished or stale (dim {stored_dim:?} vs {active_dim}, model {stored_model:?} vs {active_model}) — rebuilding index"
+                    "embedding validity unestablished, stale or incomplete (dim {stored_dim:?} vs {active_dim}, model {stored_model:?} vs {active_model}, missing rows {missing}, malformed rows {malformed}) — rebuilding index"
                 );
                 store.rebuild_index().expect("startup embedding-validity rebuild");
             }
@@ -409,4 +457,31 @@ mod tests {
         assert_eq!(query_scope_of("what happened in production", &staging_only), "production");
         assert_eq!(query_scope_of("staging deployment rule", &[]), "staging");
     }
+}
+
+/// Replace occurrences of `key` in `text` with `label`, but only where the
+/// key appears as a whole token — bounded on both sides by start/end of
+/// string or a character outside the bearer-token alphabet. Substring
+/// matches inside longer tokens (key-alpha inside key-alphabet2) are left
+/// untouched: they are not the configured key.
+fn redact_token(text: &str, key: &str, label: &str) -> String {
+    fn token_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '-' || c == '_'
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(key) {
+        let before_ok = rest[..pos].chars().last().map_or(true, |c| !token_char(c));
+        let after = &rest[pos + key.len()..];
+        let after_ok = after.chars().next().map_or(true, |c| !token_char(c));
+        if before_ok && after_ok {
+            out.push_str(&rest[..pos]);
+            out.push_str(label);
+        } else {
+            out.push_str(&rest[..pos + key.len()]);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }

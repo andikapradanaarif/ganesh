@@ -409,21 +409,21 @@ impl Store {
             let stale = dim_stored != Some(dim_now) || model_stored.as_deref() != Some(model_now.as_str());
             if stale && dim_now > 0 {
                 self.conn.execute("DELETE FROM embeddings", [])?;
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
-                    params![dim_now.to_string()],
-                )?;
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
-                    params![model_now],
-                )?;
+                // The validity watermark is written ONLY after all rows are
+                // present below — writing it here would let a crash mid-batch
+                // leave correct-looking watermarks over partial embeddings
+                // with no recovery signal.
                 if dim_stored.is_some() {
                     eprintln!("embedder identity changed (dim {dim_stored:?} -> {dim_now}); re-embedding all passages");
                 }
             }
+            // Only well-formed rows count as present: a truncated or
+            // foreign-width blob (crash debris, pre-fix corruption) is wrong
+            // recall exactly as surely as a missing row, so it is re-embedded
+            // rather than trusted. Completeness validation keys on this too.
             let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
-            if let Ok(mut hstmt) = self.conn.prepare("SELECT passage_id FROM embeddings") {
-                if let Ok(hrows) = hstmt.query_map([], |row| row.get::<_, String>(0)) {
+            if let Ok(mut hstmt) = self.conn.prepare("SELECT passage_id FROM embeddings WHERE length(vector) = ?1") {
+                if let Ok(hrows) = hstmt.query_map(params![(dim_now * 4) as i64], |row| row.get::<_, String>(0)) {
                     for h in hrows.flatten() {
                         have.insert(h);
                     }
@@ -439,6 +439,26 @@ impl Store {
                         params![id, blob],
                     )?;
                 }
+            }
+            // Rows whose passage no longer exists are debris from purged
+            // sources; they carry no recall value and would otherwise noise
+            // up completeness accounting.
+            self.conn.execute(
+                "DELETE FROM embeddings WHERE passage_id NOT IN (SELECT id FROM passages)",
+                [],
+            )?;
+            if stale && dim_now > 0 {
+                // Validity is asserted only now, with every row the batch
+                // could produce present: correct watermarks over partial
+                // embeddings must never be a state this store can represent.
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
+                    params![dim_now.to_string()],
+                )?;
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
+                    params![model_now],
+                )?;
             }
         }
         Ok(())
@@ -1314,14 +1334,12 @@ pub fn revision_exists(store: &Store, revision: &str) -> bool {
         .is_ok()
 }
 
-/// Chain lineage: map every known revision to the root of its supersession
-/// chain — the oldest ancestor reachable by walking supersedes links through
-/// live revisions UNION deletion tombstones. Lineage is pure ancestry: scope,
-/// liveness, revocation and visibility are irrelevant to it. Conflict
-/// detection keys on this because the retrieval pool is truncated and often
-/// lacks the intermediate links needed to prove ancestry — a chain-relative
-/// pair is resolved evolution regardless of which members happen to surface.
-pub fn chain_roots(store: &Store) -> std::collections::HashMap<String, String> {
+/// Supersession links from FULL revision metadata: live rows union deletion
+/// tombstones. Lineage is pure ancestry — scope, liveness, revocation and
+/// visibility are irrelevant to it. Conflict detection keys on this because
+/// the retrieval pool is truncated and often lacks the intermediate links
+/// needed to prove ancestry.
+fn supersession_links(store: &Store) -> std::collections::HashMap<String, String> {
     let mut links: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for m in all_revision_meta(store) {
         if let Some(target) = m.supersedes.as_deref().filter(|t| !t.is_empty()) {
@@ -1339,31 +1357,39 @@ pub fn chain_roots(store: &Store) -> std::collections::HashMap<String, String> {
             }
         }
     }
-    let mut roots: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    links
+}
+
+/// Chain lineage: map every known revision to the set of ALL its transitive
+/// supersession ancestors, walking live revisions UNION deletion tombstones
+/// with cycle protection. True lineal ancestry — not root-only grouping —
+/// because correction histories can BRANCH: two independent corrections of
+/// one revision share an ancestor yet neither descends from the other, and
+/// they may assert incompatible positions. Root-collapse would treat them as
+/// one position and suppress exactly the unresolved dispute conflict
+/// detection exists to expose; pairwise ancestry keeps branches conflicting
+/// while linear chains (one member descending from the other, even through
+/// ineligible or purged intermediates) never do.
+pub fn chain_ancestors(store: &Store) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+    let links = supersession_links(store);
+    let mut out: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
     for start in links.keys() {
-        // Walk with cycle protection; memoize so deep chains cost once.
-        let mut path: Vec<String> = Vec::new();
+        // Walk the supersedes chain, collecting every reachable ancestor.
+        // The visited set doubles as cycle protection: a cyclic link ends
+        // the walk instead of looping. Chains in correction histories are
+        // short, so an unmemoized walk per revision is cheap and — more
+        // importantly — obviously correct.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut cur = start.clone();
-        let root = loop {
-            if let Some(r) = roots.get(&cur) {
-                break r.clone();
+        while let Some(next) = links.get(&cur).cloned() {
+            if !seen.insert(next.clone()) {
+                break;
             }
-            if path.contains(&cur) {
-                // Cycle: treat the start itself as its own root — a cyclic
-                // chain has no meaningful shared ancestry.
-                break start.clone();
-            }
-            path.push(cur.clone());
-            match links.get(&cur) {
-                Some(next) => cur = next.clone(),
-                None => break cur.clone(),
-            }
-        };
-        for rev in path {
-            roots.insert(rev, root.clone());
+            cur = next;
         }
+        out.insert(start.clone(), seen);
     }
-    roots
+    out
 }
 
 /// Append one audit event (owner API corrections/annotations).
@@ -1531,7 +1557,7 @@ mod isolation_tests {
     }
 
     #[test]
-    fn chain_roots_follow_full_and_partial_and_tombstone_links() {
+    fn chain_ancestors_follow_full_and_partial_and_tombstone_links() {
         let mut store = mem_store();
         // The reviewer's exact shape: broad r1, partial-staging r2, full r3.
         let mut e2 = entry("chain-r2", "a", "alpha", Some("chain-r1"));
@@ -1540,18 +1566,36 @@ mod isolation_tests {
         imp(&mut store, entry("chain-r1", "a", "alpha", None), "v1");
         imp(&mut store, e2, "v2");
         imp(&mut store, entry("chain-r3", "a", "alpha", Some("chain-r2")), "v3");
-        let roots = chain_roots(&store);
-        assert_eq!(roots.get("chain-r3").map(String::as_str), Some("chain-r1"), "chain head shares the root");
-        assert_eq!(roots.get("chain-r2").map(String::as_str), Some("chain-r1"), "intermediate shares the root");
+        let anc = chain_ancestors(&store);
+        assert!(anc["chain-r3"].contains("chain-r2") && anc["chain-r3"].contains("chain-r1"), "transitive closure reaches the root");
+        assert!(anc["chain-r2"].contains("chain-r1") && !anc["chain-r2"].contains("chain-r3"), "ancestry is directional");
+        assert!(anc.get("chain-r1").is_none(), "the root itself has no ancestors");
 
         // Deleting the intermediate must not break lineage — tombstones carry it.
         delete_revision(&store, "chain-r2").expect("delete intermediate");
-        let roots = chain_roots(&store);
-        assert_eq!(roots.get("chain-r3").map(String::as_str), Some("chain-r1"), "tombstone linkage preserves lineage across deletion");
+        let anc = chain_ancestors(&store);
+        assert!(anc["chain-r3"].contains("chain-r1"), "tombstone linkage preserves transitive ancestry across deletion");
+        assert!(anc["chain-r3"].contains("chain-r2"), "the purged intermediate remains visible to lineage");
 
-        // Unchained revisions simply have no entry — callers default to self.
+        // Unchained revisions simply have no entry — callers default to empty.
         imp(&mut store, entry("solo-r1", "b", "alpha", None), "solo");
-        let roots = chain_roots(&store);
-        assert!(roots.get("solo-r1").is_none(), "unchained revisions are their own lineage");
+        let anc = chain_ancestors(&store);
+        assert!(anc.get("solo-r1").is_none(), "unchained revisions have no lineage");
+    }
+
+    #[test]
+    fn chain_ancestors_branching_corrections_share_ancestor_but_not_each_other() {
+        let mut store = mem_store();
+        // Branching history: r2 and r3 are INDEPENDENT corrections of r1 —
+        // neither descends from the other. This is the shape root-only
+        // grouping collapsed into one false-negative position.
+        imp(&mut store, entry("branch-r1", "a", "alpha", None), "v1");
+        imp(&mut store, entry("branch-r2", "a", "alpha", Some("branch-r1")), "v2");
+        imp(&mut store, entry("branch-r3", "a", "alpha", Some("branch-r1")), "v3");
+        let anc = chain_ancestors(&store);
+        assert!(anc["branch-r2"].contains("branch-r1"), "r2 descends from r1");
+        assert!(anc["branch-r3"].contains("branch-r1"), "r3 descends from r1");
+        assert!(!anc["branch-r2"].contains("branch-r3"), "branches are NOT lineally related — r2 does not descend from r3");
+        assert!(!anc["branch-r3"].contains("branch-r2"), "branches are NOT lineally related — r3 does not descend from r2");
     }
 }
