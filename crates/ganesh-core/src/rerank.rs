@@ -87,9 +87,7 @@ fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &
     // 512 and the passage budget plus overhead, never beyond the model's own
     // positional embedding table.
     let seq_cap = (p_take + 96).max(512).min(max_positions);
-    ids.truncate(seq_cap);
-    types.truncate(seq_cap);
-    mask.truncate(seq_cap);
+    crate::embed::truncate_keep_terminator(&mut ids, &mut types, &mut mask, seq_cap);
     (ids, types, mask)
 }
 

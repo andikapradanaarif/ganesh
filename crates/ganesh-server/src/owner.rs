@@ -12,7 +12,7 @@ use axum::{
 use ganesh_core::store::{self, Store};
 use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::AppState;
 
@@ -123,15 +123,21 @@ pub struct CorrectBody {
     /// only") — retires the overbroad predecessor everywhere, because the
     /// owner has asserted the old claim is wrong as stated.
     partial: Option<bool>,
+    /// When the correction takes effect (YYYY-MM-DD). Default: the
+    /// correction's creation date — a correction must never rewrite reads
+    /// from before it existed.
+    effective_from: Option<String>,
 }
 
 pub async fn correct_revision_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<CorrectBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, body.key.as_deref())?;
-    let owner_key = body.key.clone().unwrap_or_default();
+    let key = crate::key_from_headers(&headers, body.key.as_deref());
+    let projects = authorize(&state, key.as_deref())?;
+    let owner_key = key.clone().unwrap_or_default();
     let mut guard = state.store.lock().unwrap();
 
     let rows = store::list_revisions(&guard, &projects, "", "", "", "");
@@ -203,7 +209,10 @@ pub async fn correct_revision_handler(
         sha256: ganesh_core::citation::sha256_hex(&bytes),
         file: String::new(),
         family: String::new(),
-        effective_from: None,
+        effective_from: Some(match body.effective_from.as_deref() {
+            Some(f) if !f.trim().is_empty() => f.trim().to_string(),
+            _ => ganesh_core::types::now_iso()[..10].to_string(),
+        }),
         effective_until: None,
         occurred_at: Some(ganesh_core::types::now_iso()),
         author: owner_key.clone(),
@@ -221,16 +230,15 @@ pub async fn correct_revision_handler(
         audience: orig.audience.clone(),
         supports: vec![],
     };
-    let mut store_ref: &mut Store = &mut guard;
-    let outcome = store_ref.import_snapshot(&entry, &bytes);
+    let detail = format!("owner {owner_key} corrected {head}: {}", body.reason.as_deref().unwrap_or(""));
+    let outcome = {
+        let store_ref: &mut Store = &mut guard;
+        // Correction import and its audit record commit in one transaction —
+        // a crash between them can never leave an unaudited correction.
+        store_ref.import_snapshot_with_event(&entry, &bytes, Some(("correct", &detail)))
+    };
     match outcome {
         Ok(_) => {
-            store::insert_audit(
-                &guard,
-                "correct",
-                &new_revision,
-                &format!("owner {owner_key} corrected {head}: {}", body.reason.as_deref().unwrap_or("")),
-            );
             guard.rebuild_index().ok();
             Ok(Json(json!({
                 "status": "corrected",
@@ -246,15 +254,18 @@ pub async fn correct_revision_handler(
 #[derive(serde::Deserialize)]
 pub struct WithdrawBody {
     key: Option<String>,
+    #[allow(dead_code)]
     reason: Option<String>,
 }
 
 pub async fn withdraw_revision_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<WithdrawBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, body.key.as_deref())?;
+    let key = crate::key_from_headers(&headers, body.key.as_deref());
+    let projects = authorize(&state, key.as_deref())?;
     let guard = state.store.lock().unwrap();
     let rows = store::list_revisions(&guard, &projects, "", "", "", "");
     if !rows.iter().any(|r| r.revision == id) {

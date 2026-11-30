@@ -98,3 +98,116 @@ fn full_supersession_retires_predecessor_on_scoped_and_unscoped_reads() {
         "explicit partial mode keeps the predecessor on unscoped reads"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Support-invalidation semantics (fail-closed): a claim survives only while
+// at least one of its supports itself survives in the eligible set.
+// ---------------------------------------------------------------------------
+
+fn entry_with_supports(
+    revision: &str,
+    scope: &str,
+    supersedes: Option<&str>,
+    mode: &str,
+    text: &str,
+    supports: Vec<&str>,
+    effective_from: Option<&str>,
+) -> (ManifestEntry, Vec<u8>) {
+    let (mut e, b) = entry(revision, scope, supersedes, mode, text);
+    e.supports = supports.iter().map(|s| s.to_string()).collect();
+    e.effective_from = effective_from.map(|s| s.to_string());
+    (e, b)
+}
+
+fn import(store: &mut Store, eb: (ManifestEntry, Vec<u8>)) {
+    store.import_snapshot(&eb.0, &eb.1).unwrap();
+}
+
+#[test]
+fn superseded_support_invalidates_dependent_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+    let projects = vec!["alpha".to_string()];
+    let as_of = "2026-06-01T00:00:00Z";
+
+    import(&mut store, entry_with_supports("sup1", "", None, "", "Evidence v1.", vec![], None));
+    import(&mut store, entry_with_supports("claim", "", None, "", "Claim depending on sup1.", vec!["sup1"], None));
+
+    // Baseline: claim eligible while sup1 survives.
+    let elig = eligible_revisions(&store, &projects, as_of, "");
+    assert!(elig.contains_key("claim"), "claim must be eligible while its support survives");
+    assert!(elig.contains_key("sup1"));
+
+    // sup1 fully superseded by sup2 — the claim does not link sup2, so its
+    // only support is dead provenance and the claim must fall (fail closed).
+    import(&mut store, entry_with_supports("sup2", "", Some("sup1"), "full", "Evidence v2 correcting v1.", vec![], None));
+    let elig = eligible_revisions(&store, &projects, as_of, "");
+    assert!(!elig.contains_key("sup1"), "superseded support must retire");
+    assert!(elig.contains_key("sup2"));
+    assert!(
+        !elig.contains_key("claim"),
+        "claim whose sole support is superseded must be invalidated (fail closed)"
+    );
+}
+
+#[test]
+fn support_invalidation_respects_historical_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+    let projects = vec!["alpha".to_string()];
+
+    import(&mut store, entry_with_supports("sup1", "", None, "", "Evidence v1.", vec![], Some("2026-01-01")));
+    import(&mut store, entry_with_supports("claim", "", None, "", "Claim depending on sup1.", vec!["sup1"], Some("2026-01-01")));
+    // Correction of the support becomes effective 2026-06-01.
+    import(&mut store, entry_with_supports("sup2", "", Some("sup1"), "full", "Evidence v2.", vec![], Some("2026-06-01")));
+
+    // Historical read before the correction existed: sup1 survives, claim intact.
+    let hist = eligible_revisions(&store, &projects, "2026-03-01", "");
+    assert!(hist.contains_key("sup1") && hist.contains_key("claim"),
+        "historical reads must still see the claim supported by the then-valid evidence");
+    // Current read: sup1 superseded, claim invalidated.
+    let now = eligible_revisions(&store, &projects, "2026-07-01", "");
+    assert!(!now.contains_key("sup1") && !now.contains_key("claim") && now.contains_key("sup2"),
+        "after the correction takes effect the dependent claim must fall");
+}
+
+#[test]
+fn support_invalidation_cascades_through_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+    let projects = vec!["alpha".to_string()];
+    let as_of = "2026-06-01T00:00:00Z";
+
+    import(&mut store, entry_with_supports("sup1", "", None, "", "Base evidence.", vec![], None));
+    import(&mut store, entry_with_supports("claimA", "", None, "", "Claim A on sup1.", vec!["sup1"], None));
+    import(&mut store, entry_with_supports("claimB", "", None, "", "Claim B on claimA.", vec!["claimA"], None));
+
+    let elig = eligible_revisions(&store, &projects, as_of, "");
+    assert!(elig.contains_key("claimA") && elig.contains_key("claimB"), "chain intact before supersession");
+
+    import(&mut store, entry_with_supports("sup2", "", Some("sup1"), "full", "Corrected evidence.", vec![], None));
+    let elig = eligible_revisions(&store, &projects, as_of, "");
+    assert!(!elig.contains_key("claimA"), "direct dependent must fall");
+    assert!(!elig.contains_key("claimB"), "transitive dependent must fall via fixed-point cascade");
+}
+
+#[test]
+fn partial_scoped_supersession_of_support_invalidates_only_in_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+    let projects = vec!["alpha".to_string()];
+    let as_of = "2026-06-01T00:00:00Z";
+
+    import(&mut store, entry_with_supports("sup1", "", None, "", "Evidence.", vec![], None));
+    import(&mut store, entry_with_supports("claim", "", None, "", "Claim on sup1.", vec!["sup1"], None));
+    // Partial scoped correction: sup1 superseded only within staging.
+    import(&mut store, entry_with_supports("sup2", "staging", Some("sup1"), "partial", "Evidence corrected for staging.", vec![], None));
+
+    let in_scope = eligible_revisions(&store, &projects, as_of, "staging");
+    assert!(!in_scope.contains_key("sup1"), "support superseded inside staging");
+    assert!(!in_scope.contains_key("claim"), "claim invalidated inside the superseded scope");
+
+    let out_scope = eligible_revisions(&store, &projects, as_of, "production");
+    assert!(out_scope.contains_key("sup1") && out_scope.contains_key("claim"),
+        "outside the partial scope the support and claim survive");
+}

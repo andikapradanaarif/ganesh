@@ -153,6 +153,23 @@ pub fn run_web_acceptance(corpus_dir: &str) -> i32 {
     };
     check("w7.mcp-reflects-correction", mcp_ok, "");
 
+    println!("STEP 2b — owner correction must not rewrite history before its creation");
+    // r1 is effective 2026-05-01; the correction is created today. A read at
+    // as_of 2026-05-15 predates the correction's existence, so the original
+    // revision must still be served there and the correction must not appear.
+    let (_, hist) = post(&rest, "/v1/search", json!({"query": "deployments manual approval release captain", "key": "key-alpha", "as_of": "2026-05-15"}));
+    let hist_revs: Vec<String> = hist["passages"].as_array().map(|a| {
+        a.iter().filter_map(|p| p["revision"].as_str().map(String::from)).collect()
+    }).unwrap_or_default();
+    check("w20.correction-not-retroactive", hist_revs.iter().any(|r| r == "deployrules-r1") && !hist_revs.iter().any(|r| r == &correction_rev), &format!("hist revs {hist_revs:?}"));
+    // And the correction is visible from its creation date onward.
+    let today = ganesh_core::types::now_iso()[..10].to_string();
+    let (_, now_read) = post(&rest, "/v1/search", json!({"query": "deployments manual approval release captain", "key": "key-alpha", "as_of": today}));
+    let now_revs: Vec<String> = now_read["passages"].as_array().map(|a| {
+        a.iter().filter_map(|p| p["revision"].as_str().map(String::from)).collect()
+    }).unwrap_or_default();
+    check("w21.correction-effective-at-creation", now_revs.iter().any(|r| r == &correction_rev) && !now_revs.iter().any(|r| r == "deployrules-r1"), &format!("now revs {now_revs:?}"));
+
     println!("STEP 3 — optimistic concurrency conflict");
     let (st, body) = post(&rest, format!("/v1/revisions/deployrules-r1/correct").as_str(), json!({
         "key": "key-alpha",

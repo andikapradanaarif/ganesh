@@ -48,13 +48,14 @@ fn main() {
                         "tools": [
                             {
                                 "name": "search_context",
-                                "description": "Search the Ganesh corpus. Returns up to three passages with citations, or explicit insufficient_context.",
+                                "description": "Search the Ganesh corpus. Returns up to top_k passages with citations (default 3, up to 15), or explicit insufficient_context.",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {
                                         "query": { "type": "string" },
                                         "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for a historical read." },
-                                        "top_k": { "type": "integer", "description": "Passages to return (default 3, up to 15)." }
+                                        "top_k": { "type": "integer", "description": "Passages to return (default 3, up to 15)." },
+                                        "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." }
                                     },
                                     "required": ["query"]
                                 }
@@ -101,6 +102,9 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
             }
             if let Some(as_of) = args.get("as_of").and_then(Value::as_str) {
                 body["as_of"] = json!(as_of);
+            }
+            if let Some(scope) = args.get("scope").and_then(Value::as_str) {
+                body["scope"] = json!(scope);
             }
             if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
                 body["top_k"] = json!(top_k);

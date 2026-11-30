@@ -58,6 +58,26 @@ fn load() -> Option<BiEncoder> {
     Some(BiEncoder { session: Mutex::new(session), tokenizer, has_types, dim })
 }
 
+/// Truncate encoded sequences to `cap`, preserving the template's terminal
+/// token (the final [SEP] for BERT-family pair/single templates). Naive
+/// truncation chops the terminator off over-cap inputs and presents malformed
+/// sequences to the model — and whitespace-word pre-caps do not guarantee
+/// subword budgets, so over-cap inputs are real (384 mixed-vocabulary words
+/// can exceed 512 WordPiece tokens).
+pub(crate) fn truncate_keep_terminator(ids: &mut Vec<i64>, types: &mut Vec<i64>, mask: &mut Vec<i64>, cap: usize) {
+    if ids.len() > cap && cap > 0 {
+        let term_id = *ids.last().unwrap();
+        let term_type = types.last().copied().unwrap_or(0);
+        ids.truncate(cap);
+        types.truncate(cap);
+        mask.truncate(cap);
+        ids[cap - 1] = term_id;
+        if types.len() == ids.len() {
+            types[cap - 1] = term_type;
+        }
+    }
+}
+
 fn encode_text(tok: &Tokenizer, text: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     let t_trunc: String = text.split_whitespace().take(384).collect::<Vec<_>>().join(" ");
     let encoding = match tok.encode(t_trunc.as_str(), true) {
@@ -67,9 +87,7 @@ fn encode_text(tok: &Tokenizer, text: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
     let mut types: Vec<i64> = encoding.get_type_ids().iter().map(|&x| x as i64).collect();
     let mut mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
-    ids.truncate(512);
-    types.truncate(512);
-    mask.truncate(512);
+    truncate_keep_terminator(&mut ids, &mut types, &mut mask, 512);
     (ids, types, mask)
 }
 
@@ -209,5 +227,50 @@ pub fn enforce_requirement(caller: &str) {
     if std::env::var("GANESH_REQUIRE_EMBEDDER").ok().as_deref() == Some("1") && !available() {
         eprintln!("{caller}: GANESH_REQUIRE_EMBEDDER=1 but embedder model unavailable");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_keep_terminator;
+
+    #[test]
+    fn truncation_preserves_terminal_sep() {
+        // Synthetic BERT-style encoding: [CLS]=101, tokens, terminal [SEP]=102.
+        let mut ids: Vec<i64> = vec![101];
+        ids.extend(1000..1600);
+        ids.push(102);
+        let mut types: Vec<i64> = vec![0; ids.len()];
+        let mut mask: Vec<i64> = vec![1; ids.len()];
+        let full_len = ids.len();
+        assert!(full_len > 512);
+        truncate_keep_terminator(&mut ids, &mut types, &mut mask, 512);
+        assert_eq!(ids.len(), 512);
+        assert_eq!(ids[511], 102, "terminal [SEP] must survive truncation");
+        assert_eq!(ids[0], 101, "[CLS] unaffected");
+    }
+
+    #[test]
+    fn under_cap_sequences_are_untouched() {
+        let mut ids: Vec<i64> = vec![101, 500, 501, 102];
+        let mut types: Vec<i64> = vec![0, 0, 0, 0];
+        let mut mask: Vec<i64> = vec![1, 1, 1, 1];
+        truncate_keep_terminator(&mut ids, &mut types, &mut mask, 512);
+        assert_eq!(ids, vec![101, 500, 501, 102], "under-cap input must be bit-identical");
+    }
+
+    #[test]
+    fn pair_encoding_preserves_second_segment_sep_and_type() {
+        // Pair template: [CLS] q [SEP] p ... [SEP](type 1 at the end).
+        let mut ids: Vec<i64> = vec![101, 200, 102];
+        ids.extend(3000..3600);
+        ids.push(102);
+        let mut types: Vec<i64> = vec![0, 0, 0];
+        types.extend(vec![1; 600]);
+        types.push(1);
+        let mut mask: Vec<i64> = vec![1; ids.len()];
+        truncate_keep_terminator(&mut ids, &mut types, &mut mask, 512);
+        assert_eq!(ids[511], 102);
+        assert_eq!(types[511], 1, "terminal token keeps its second-segment type id");
     }
 }

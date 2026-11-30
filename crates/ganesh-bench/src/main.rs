@@ -28,6 +28,7 @@ struct KeyQuestion {
     #[serde(default)]
     missing_detail: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     plausible_misleading: Option<String>,
 }
 
@@ -38,6 +39,7 @@ struct KeyFact {
     #[serde(default)]
     spans: Vec<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     answer_polarity: Option<String>,
 }
 

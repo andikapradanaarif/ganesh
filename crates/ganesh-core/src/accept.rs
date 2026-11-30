@@ -1536,7 +1536,6 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
         let speakers = dialogue_speakers(&passage_texts);
         let subjects = question_subjects(input.query, &speakers);
         let binding_check = subjects.len() == 1 && !speakers.is_empty();
-        let mut binding_exclusions = 0usize;
         let mut binding_excluded_positive = 0usize;
         let unanswerable_threshold: f32 = std::env::var("GANESH_QA_UNANSWERABLE_THRESHOLD")
             .ok()
@@ -1573,7 +1572,6 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
                     },
                 ));
                 if binding_violated {
-                    binding_exclusions += 1;
                     if v.margin >= unanswerable_threshold {
                         binding_excluded_positive += 1;
                     }

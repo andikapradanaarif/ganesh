@@ -7,9 +7,8 @@ use ganesh_core::store::{delete_revision, revoke, Store};
 use crate::mcpx::Mcp;
 use ganesh_core::types::Manifest;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::Duration;
 
 struct Ctx {

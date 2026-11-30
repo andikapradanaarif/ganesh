@@ -252,7 +252,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 text.push('\n');
             }
             }
-            let fname = format!("{sid}.txt");
+            let _fname = format!("{sid}.txt");
             let bytes = text.as_bytes().to_vec();
             // The dataset legitimately repeats sessions within one haystack:
             // identical re-imports are redundant (the store rejects them as
@@ -356,7 +356,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             .as_array()
             .map(|a| a.iter().filter_map(|p| p["text"].as_str().map(String::from)).collect())
             .unwrap_or_default();
-        let hit_articles: Vec<String> = resp["passages"]
+        let _hit_articles: Vec<String> = resp["passages"]
             .as_array()
             .map(|a| {
                 a.iter()
