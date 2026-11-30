@@ -120,6 +120,14 @@ impl Store {
              CREATE TABLE IF NOT EXISTS citations (
                token TEXT PRIMARY KEY,
                passage_id TEXT NOT NULL REFERENCES passages(id)
+             );
+             CREATE TABLE IF NOT EXISTS revision_tombstones (
+               revision TEXT PRIMARY KEY,
+               supersedes TEXT,
+               supersede_mode TEXT NOT NULL DEFAULT '',
+               scope TEXT NOT NULL DEFAULT '',
+               project TEXT NOT NULL DEFAULT '',
+               deleted_at TEXT NOT NULL
              );",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
@@ -208,6 +216,9 @@ impl Store {
             ],
         )?;
         let now = crate::types::now_iso();
+        // A (re)imported revision supersedes any deletion tombstone of the
+        // same id: the live row is the linkage authority again.
+        tx.execute("DELETE FROM revision_tombstones WHERE revision = ?1", params![entry.revision])?;
         tx.execute(
             "INSERT INTO revisions (revision, article_id, digest, bytes, effective_from, effective_until, occurred_at, ingested_at, author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
@@ -745,7 +756,46 @@ fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, 
     // invisible intermediates still propagate their chain semantics. Cycle
     // protection via visited set.
     let mut superseded: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let meta_of = |rev: &str| all.iter().find(|m| m.revision == rev).cloned();
+    // Chain linkage draws on live revisions UNION deletion tombstones: a
+    // purged intermediate's linkage survives content deletion so chains
+    // cannot silently resurrect originals. Tombstone rows never become
+    // visible or eligible — they only carry the walk across the gap.
+    let tombstone_links: std::collections::HashMap<String, (String, String, String)> = {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(mut stmt) = store.conn.prepare("SELECT revision, supersedes, supersede_mode, scope FROM revision_tombstones") {
+            if let Ok(rows) = stmt.query_map(params![], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            }) {
+                for r in rows.flatten() {
+                    if !r.1.is_empty() {
+                        map.insert(r.0.clone(), (r.1, r.2, r.3));
+                    }
+                }
+            }
+        }
+        map
+    };
+    let meta_of = |rev: &str| -> Option<RevisionMeta> {
+        if let Some(m) = all.iter().find(|m| m.revision == rev) {
+            return Some(m.clone());
+        }
+        tombstone_links.get(rev).map(|(target, mode, scope)| RevisionMeta {
+            revision: rev.to_string(),
+            article_id: String::new(),
+            effective_from: None,
+            effective_until: None,
+            occurred_at: None,
+            author: String::new(),
+            source_type: String::new(),
+            project: String::new(),
+            scope: scope.clone(),
+            authority: 0,
+            supersedes: if target.is_empty() { None } else { Some(target.clone()) },
+            supersede_mode: mode.clone(),
+            claim_key: String::new(),
+            audience: String::new(),
+        })
+    };
     for s in unfiltered.values() {
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut link_author = s.clone();
@@ -928,6 +978,18 @@ fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<usize, Stor
         let _ = conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid]);
         let _ = conn.execute("DELETE FROM passage_entities WHERE passage_id = ?1", params![pid]);
     }
+    // Chain tombstone: deletion purges content but must not destroy chain
+    // LINKAGE. With r1 <- r2 <- r3 (all full), purging intermediate r2 under
+    // retention compliance would otherwise resurrect r1 into current reads
+    // even though live head r3 still asserts replacement of the line. The
+    // tombstone preserves only supersession linkage metadata — target, mode,
+    // scope — never content, so chain semantics survive the purge.
+    conn.execute(
+        "INSERT OR REPLACE INTO revision_tombstones (revision, supersedes, supersede_mode, scope, project, deleted_at)
+         SELECT revision, COALESCE(supersedes,''), COALESCE(supersede_mode,''), COALESCE(scope,''), project, ?2
+         FROM revisions WHERE revision = ?1",
+        params![revision, crate::types::now_iso()],
+    )?;
     conn.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
     conn.execute("DELETE FROM supports WHERE claim_revision = ?1 OR support_revision = ?1", params![revision])?;
     conn.execute("DELETE FROM revisions WHERE revision = ?1", params![revision])?;
@@ -1284,21 +1346,6 @@ mod isolation_tests {
     }
 
     #[test]
-    fn superseded_citation_still_opens_with_marker() {
-        let mut store = mem_store();
-        imp(&mut store, entry("r1", "a", "alpha", None), "v1 text");
-        let pid = "r1#p1";
-        let tok = crate::citation::token_for(pid);
-        // citation row exists only if passages were segmented; assert open path robustly
-        let _ = &tok;
-        imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "v2 text");
-        // direct-row citations may not exist in-memory segmentation; test eligibility semantics instead:
-        let projects = vec!["alpha".to_string()];
-        let elig = eligible_revisions(&store, &projects, "", "");
-        assert!(!elig.contains_key("r1"), "r1 superseded in current view");
-    }
-
-    #[test]
     fn partial_intermediate_chain_stops_at_scope_boundary() {
         // r1 broad unscoped; r2 PARTIAL staging correction; r3 full correction
         // scoped staging (the owner-UI default path). Production reads must
@@ -1333,6 +1380,44 @@ mod isolation_tests {
         let elig = eligible_revisions(&store, &projects, "", "");
         assert!(elig.contains_key("r3"), "r3 live");
         assert!(!elig.contains_key("r1"), "r1 must NOT resurrect after intermediate revocation");
+    }
+
+    #[test]
+    fn deleted_intermediate_tombstone_keeps_original_retired() {
+        // r1 <- r2 <- r3 (all full); purging intermediate r2 must NOT
+        // resurrect r1 — the tombstone preserves linkage so live head r3
+        // still retires the line.
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "a", "alpha", None), "v1");
+        imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "v2");
+        imp(&mut store, entry("r3", "a", "alpha", Some("r2")), "v3");
+        delete_revision(&store, "r2").expect("purge r2");
+        let projects = vec!["alpha".to_string()];
+        let elig = eligible_revisions(&store, &projects, "", "");
+        assert!(elig.contains_key("r3"), "r3 live");
+        assert!(!elig.contains_key("r1"), "r1 must NOT resurrect after intermediate purge");
+        // and the tombstone must not itself become visible/eligible
+        assert!(!elig.contains_key("r2"), "tombstone is linkage, never a candidate");
+    }
+
+    #[test]
+    fn superseded_citation_opens_with_marker() {
+        // Genuine end-to-end citation behavior: citation rows are created at
+        // import; opening a citation to a superseded revision must resolve
+        // (supersession never blocks) with the historical marker set.
+        let mut store = mem_store();
+        imp(&mut store, entry("r1", "a", "alpha", None), "version one text passage");
+        imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "version two text passage");
+        // find the citation token for an r1 passage
+        let token: Option<String> = store.conn.query_row(
+            "SELECT c.token FROM citations c JOIN passages p ON c.passage_id = p.id WHERE p.revision = 'r1' LIMIT 1",
+            params![], |row| row.get(0),
+        ).ok();
+        let token = token.expect("citation rows are created at import");
+        let opened = store.open_citation(&token, "alpha").expect("open");
+        let opened = opened.expect("superseded citation must still resolve");
+        assert!(opened.superseded, "superseded marker must be set");
+        assert_eq!(opened.revision, "r1");
     }
 
     #[test]

@@ -223,3 +223,13 @@ Known-ordering note (documented, not restructured): authority-loser retirement r
 12. Calibration levers env-tunable with behavior-identical defaults.
 13. Cat-5 3-way reporting in the LoCoMo runner.
 14. BGE asymmetric query prefix measured and **disabled by default** (v4 regression 23/24 < 24/24 disqualifying; mixed LoCoMo signal documented).
+
+## Lifecycle-model decision notes (M2 hardening review)
+
+**Chain tombstones.** Deletion purges content but preserves supersession linkage metadata (revision id, supersedes target, mode, scope — never content) in `revision_tombstones`. Without this, purging a chain intermediate under retention compliance silently resurrected the outdated original into current reads even while the live head still asserted replacement. Tombstones are linkage only: never visible, never eligible, cleaned on re-import of the same revision id.
+
+**Public-project ownership is a documented gap, not yet a decision.** `public` is a visibility domain, not an ownership domain: every credential's project list implicitly includes `public`, so in a multi-owner deployment any owner key can delete (and withdraw) public-project sources. Mitigating context: those keys could already withdraw the same content permanently, so the marginal escalation is purge-vs-hide — but irreversible destruction is exactly the distinction retention compliance cares about. The candidate data-model fixes are (a) require a concrete owning project at import with public as audience-only, or (b) designate explicit admin ownership for public sources. Decision deferred to the owner; single-owner deployments (the M2 target) are unaffected.
+
+**Withdrawn revisions are uninspectable even by their owner.** Absolute-revocation doctrine: after withdrawal, detail/timeline 404 for everyone including the withdrawing owner, so owners cannot audit what they withdrew. Deletion is the intentional escape hatch for retention compliance. This is a conscious consequence of treating audit history as bound to the same access rules as the material; if owner-side post-withdrawal auditability is ever required, it needs an explicit exception in the access model rather than an ad-hoc endpoint.
+
+**QA verifier input calibration.** The cross-encoder verifier's operating point is calibrated against its historical input distribution (passage-id-derived pseudo-title + section + text). Supplying real source titles — although closer to the documented input contract — shifted verdict margins enough to override hard coverage failure on absent-detail probes (measured -0.05 → +2.53 on a frozen probe). Real titles require a recalibration effort before adoption; the pseudo-title input is load-bearing calibration, documented in code.
