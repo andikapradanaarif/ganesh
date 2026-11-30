@@ -211,3 +211,29 @@ fn partial_scoped_supersession_of_support_invalidates_only_in_scope() {
     assert!(out_scope.contains_key("sup1") && out_scope.contains_key("claim"),
         "outside the partial scope the support and claim survive");
 }
+
+#[test]
+fn scope_matching_is_case_insensitive() {
+    // A revision imported or written with a mixed-case scope ("Canary") must
+    // still be recognized and applied by lowercase query scopes ("canary").
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+    let projects = vec!["alpha".to_string()];
+    let as_of = "2026-06-01T00:00:00Z";
+
+    import(&mut store, entry("deployrules-r1", "", None, "", "All deployments automatic.\n\nDetails."));
+    import(&mut store, entry("deployrules-r1-oc1", "Canary", Some("deployrules-r1"), "partial", "Canary deployments manual.\n\nDetails."));
+
+    // Scoped read with the lowercase form: partial correction retires the
+    // predecessor inside its scope regardless of stored casing.
+    let scoped = eligible_revisions(&store, &projects, as_of, "canary");
+    assert!(
+        !scoped.contains_key("deployrules-r1"),
+        "mixed-case scoped correction must retire predecessor for lowercase scoped reads"
+    );
+    assert!(scoped.contains_key("deployrules-r1-oc1"));
+
+    // Out-of-scope reads keep the predecessor (partial semantics).
+    let outscoped = eligible_revisions(&store, &projects, as_of, "production");
+    assert!(outscoped.contains_key("deployrules-r1"));
+}

@@ -138,6 +138,20 @@ pub async fn correct_revision_handler(
     let key = crate::key_from_headers(&headers, body.key.as_deref());
     let projects = authorize(&state, key.as_deref())?;
     let owner_key = key.clone().unwrap_or_default();
+    // Caller-supplied effective_from is lexicographically compared against
+    // as_of dates, so it must be a real YYYY-MM-DD date — same validation as
+    // as_of itself.
+    if let Some(f) = body.effective_from.as_deref().map(|f| f.trim()).filter(|f| !f.is_empty()) {
+        let valid = f.len() == 10
+            && f.as_bytes()[4] == b'-'
+            && f.as_bytes()[7] == b'-'
+            && f.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+            && f[5..7].parse::<u32>().map(|m| (1..=12).contains(&m)).unwrap_or(false)
+            && f[8..10].parse::<u32>().map(|d| (1..=31).contains(&d)).unwrap_or(false);
+        if !valid {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid effective_from: expected YYYY-MM-DD"}))));
+        }
+    }
     let mut guard = state.store.lock().unwrap();
 
     let rows = store::list_revisions(&guard, &projects, "", "", "", "");
@@ -218,7 +232,10 @@ pub async fn correct_revision_handler(
         author: owner_key.clone(),
         source_type: orig.source_type.clone(),
         project: orig.project.clone(),
-        scope: body.narrow_scope.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| orig.scope.clone()),
+        // Normalize owner-written scopes (trim + lowercase): the free-text UI
+        // field makes "Staging"/"staging " easy typos, and scope comparisons
+        // must never silently miss on casing or whitespace.
+        scope: body.narrow_scope.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| orig.scope.clone()),
         authority: orig.authority.max(1),
         supersedes: Some(head.clone()),
         supersede_mode: if body.partial.unwrap_or(false) {

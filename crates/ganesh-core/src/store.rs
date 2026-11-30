@@ -593,7 +593,7 @@ fn supersedes_in_scope(s: &RevisionMeta, query_scope: &str) -> bool {
     if s.supersede_mode == "full" || s.scope.is_empty() {
         return true;
     }
-    !query_scope.is_empty() && s.scope == query_scope
+    !query_scope.is_empty() && s.scope.eq_ignore_ascii_case(query_scope)
 }
 
 /// Compute the eligible revision set for one read: visible to the caller,
@@ -626,7 +626,7 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
     // its own scope. Scope visibility filtering happens after supersession.
     let mut scope_filtered = base.clone();
     if !query_scope.is_empty() {
-        scope_filtered.retain(|_, m| m.scope.is_empty() || m.scope == query_scope);
+        scope_filtered.retain(|_, m| m.scope.is_empty() || m.scope.eq_ignore_ascii_case(query_scope));
     }
     let mut base = scope_filtered;
     // shadow for the passes below: supersession looks at the unfiltered set

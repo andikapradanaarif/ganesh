@@ -83,6 +83,19 @@ async fn main() {
         None => Policy { keys: HashMap::new() },
     };
     let store = Store::open(std::path::Path::new(&db_path)).expect("open store");
+    // Stale-index recovery: the post-correction rebuild is best-effort, so a
+    // crash or failure there must not leave content permanently invisible to
+    // FTS/dense retrieval. Passage rows are the system of record; when the
+    // FTS index diverges (including a missing table after a failed DROP), the
+    // index is rebuilt once at startup. Steady state costs one count query.
+    {
+        let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap_or(0);
+        let fts: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages_fts", [], |r| r.get(0)).unwrap_or(-1);
+        if passages > 0 && fts != passages {
+            eprintln!("index stale (passages {passages}, fts {fts}) — rebuilding");
+            store.rebuild_index().expect("startup index rebuild");
+        }
+    }
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         config: RetrievalConfig::default(),
