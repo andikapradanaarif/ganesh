@@ -1186,9 +1186,18 @@ mod isolation_tests {
         store.import_snapshot(&e, text.as_bytes()).expect("import");
     }
 
+    fn mem_store() -> Store {
+        let path = std::env::temp_dir().join(format!("ganesh-isotest-{}-{}.db", std::process::id(), uuid_simple()));
+        let _ = std::fs::remove_file(&path);
+        Store::open(&path).expect("mem")
+    }
+    fn uuid_simple() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+    }
+
     #[test]
     fn transitive_supersession_survives_intermediate_revocation() {
-        let mut store = Store::open_memory().expect("mem");
+        let mut store = mem_store();
         imp(&mut store, entry("r1", "a", "alpha", None), "v1 text");
         imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "v2 text");
         imp(&mut store, entry("r3", "a", "alpha", Some("r2")), "v3 text");
@@ -1203,7 +1212,7 @@ mod isolation_tests {
 
     #[test]
     fn superseded_citation_still_opens_with_marker() {
-        let mut store = Store::open_memory().expect("mem");
+        let mut store = mem_store();
         imp(&mut store, entry("r1", "a", "alpha", None), "v1 text");
         let pid = "r1#p1";
         let tok = crate::citation::token_for(pid);
@@ -1218,7 +1227,7 @@ mod isolation_tests {
 
     #[test]
     fn self_support_never_grounds() {
-        let mut store = Store::open_memory().expect("mem");
+        let mut store = mem_store();
         let mut e = entry("c1", "a", "alpha", None);
         e.supports = vec!["c1".to_string()];
         imp(&mut store, e, "self support claim");
