@@ -286,6 +286,27 @@ impl Store {
     /// passage's heading context plus its body. The rebuild is derived state only:
     /// passage IDs and citation tokens do not change.
     pub fn rebuild_index(&self) -> Result<usize, StoreError> {
+        // DDL + repopulation of the derived FTS/entity tables is one SQL
+        // transaction: a crash or mid-rebuild error rolls back to the previous
+        // consistent index instead of leaving half-empty search state. The
+        // embedding recompute below stays outside — it is long-running ONNX
+        // work, independently derived, and idempotent.
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let populate = self.rebuild_index_populate();
+        match populate {
+            Ok(count) => {
+                self.conn.execute_batch("COMMIT")?;
+                self.rebuild_embeddings()?;
+                Ok(count)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    fn rebuild_index_populate(&self) -> Result<usize, StoreError> {
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS passages_fts;
              CREATE VIRTUAL TABLE passages_fts USING fts5(passage_id UNINDEXED, index_text);
@@ -336,6 +357,29 @@ impl Store {
         // Passage text is immutable and the embedder deterministic, so rows
         // that already carry a vector are correct by construction — only
         // embed the missing ones (incremental) instead of re-computing all.
+        let _ = embed_rows;
+        Ok(count)
+    }
+
+    fn rebuild_embeddings(&self) -> Result<(), StoreError> {
+        let embed_rows: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT p.id, p.text, p.section, s.title,
+                        COALESCE(r.occurred_at,''), r.source_type, r.author
+                 FROM passages p JOIN revisions r ON p.revision = r.revision
+                 JOIN sources s ON r.article_id = s.article_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, String>(6)?))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (id, text, section, title, occurred, stype, author) = row?;
+                v.push((id, crate::search::rendered_context_text(&occurred, &stype, &author, &title, &section, &text)));
+            }
+            v
+        };
         if crate::embed::available() && !embed_rows.is_empty() {
             // Dimension-consistent embedding validity: the embedder width is
             // persisted in kv_meta; when a model swap changes it, every stored
@@ -376,7 +420,7 @@ impl Store {
                 }
             }
         }
-        Ok(count)
+        Ok(())
     }
 
     pub fn passage_count(&self) -> Result<i64, StoreError> {
@@ -419,18 +463,37 @@ impl Store {
         let projects: Vec<String> = caller.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let projects = if projects.is_empty() { vec!["public".to_string()] } else { projects };
         let metas = all_revision_meta(self);
+        let mut superseded_marker = false;
         if let Some(meta) = metas.iter().find(|m| m.revision == revision) {
             if !visible_to(self, meta, &projects) {
                 return Ok(None);
             }
             // Citation eligibility uses no temporal horizon: a citation is the
-            // audit record of what was shown while the revision was served, so
-            // window expiry must not retroactively kill it. Revocation,
-            // visibility, supersession and support still apply.
-            let elig = eligible_revisions_inner(self, &projects, None, "");
-            if !elig.contains_key(&revision) {
-                return Ok(None);
+            // immutable audit record of what was shown while the revision was
+            // served. Blocking conditions are permission/revocation (above) and
+            // support withdrawal — a claim whose supporting evidence is itself
+            // revoked or invisible must not resolve. Supersession NEVER blocks:
+            // corrections retire the current view, not the historical evidence,
+            // per the roadmap's immutable-revision contract. Superseded
+            // citations resolve with a historical marker instead.
+            let links: Vec<String> = self
+                .conn
+                .prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1")
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![revision], |row| row.get::<_, String>(0))
+                        .map(|rows| rows.filter_map(|x| x.ok()).collect())
+                })
+                .unwrap_or_default();
+            if !links.is_empty() {
+                let any_alive = links.iter().any(|sup| {
+                    metas.iter().any(|m| m.revision == *sup && visible_to(self, m, &projects))
+                });
+                if !any_alive {
+                    return Ok(None);
+                }
             }
+            let elig = eligible_revisions_inner(self, &projects, None, "");
+            superseded_marker = !elig.contains_key(&revision);
         } else if !permitted(caller, "public") {
             return Ok(None);
         }
@@ -442,6 +505,7 @@ impl Store {
             section,
             text,
             source: SourceInfo { article_id, title, publisher, url, revision_url, license },
+            superseded: superseded_marker,
         }))
     }
 }
@@ -639,21 +703,35 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
         }
         u
     };
-    // Supersession pass: drop R when an eligible S supersedes it in scope.
-    // Successors are drawn from the unfiltered visible+temporal set so a
-    // narrowing correction retracts its predecessor outside its own scope.
+    // Supersession pass, transitive and chain-aware: walk the supersedes
+    // chain backward from every eligible successor, retiring every ancestor.
+    // This matters under revocation: with r1 <- r2 <- r3, revoking the
+    // intermediate r2 must NOT resurrect r1 — the live chain head r3 retires
+    // the whole ancestral line it replaced. Successors are drawn from the
+    // unfiltered visible+temporal set so a narrowing correction retracts its
+    // predecessor outside its own scope. Cycle protection via visited set.
     let mut superseded: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for r in base.values() {
-        for s in unfiltered.values() {
-            if s.revision != r.revision {
-                if let Some(target) = &s.supersedes {
-                    if *target == r.revision && supersedes_in_scope(s, query_scope) {
-                        superseded.insert(r.revision.clone());
-                    }
-                }
+    let by_rev: std::collections::HashMap<String, &RevisionMeta> =
+        unfiltered.iter().map(|(k, v)| (k.clone(), v)).collect();
+    for s in unfiltered.values() {
+        if !supersedes_in_scope(s, query_scope) {
+            continue;
+        }
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cursor = s.supersedes.clone();
+        while let Some(target) = cursor {
+            if !visited.insert(target.clone()) {
+                break;
             }
+            superseded.insert(target.clone());
+            // Continue walking the chain even through revisions that are
+            // themselves revoked or invisible: the chain head asserts
+            // replacement of the entire line. Chain linkage comes from the
+            // revisions table, not the eligible set.
+            cursor = all.iter().find(|m| m.revision == target).and_then(|m| m.supersedes.clone());
         }
     }
+    let _ = &by_rev;
     for rev in &superseded {
         base.remove(rev);
     }
@@ -681,23 +759,53 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
         }
         map
     };
+    // Grounded support: "independent" support must actually bottom out in
+    // evidence that stands on its own. A revision is grounded when it has no
+    // support links or at least one support that is itself grounded; support
+    // cycles (including self-support) never enter the grounded set, so a
+    // claim leaning only on cyclic support fails closed. Computed as a
+    // forward fixed point over the surviving base.
+    let mut grounded: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
-        let mut invalidated: Vec<String> = Vec::new();
+        let mut progress = false;
         for rev in base.keys() {
-            if let Some(supports) = support_links.get(rev) {
-                if !supports.is_empty() && !supports.iter().any(|sup| base.contains_key(sup)) {
-                    invalidated.push(rev.clone());
-                }
+            if grounded.contains(rev) {
+                continue;
+            }
+            let ok = match support_links.get(rev) {
+                None => true,
+                Some(sups) if sups.is_empty() => true,
+                Some(sups) => sups.iter().any(|sup| *sup != *rev && grounded.contains(sup)),
+            };
+            if ok {
+                grounded.insert(rev.clone());
+                progress = true;
             }
         }
-        if invalidated.is_empty() {
+        if !progress {
             break;
         }
-        for rev in &invalidated {
-            base.remove(rev);
-        }
     }
+    base.retain(|rev, _| {
+        match support_links.get(rev) {
+            Some(sups) if !sups.is_empty() => sups.iter().any(|sup| grounded.contains(sup)),
+            _ => true,
+        }
+    });
     base
+}
+
+/// Count revisions belonging to one source article (authorization use:
+/// deletion requires the caller-visible subset to cover all of them).
+pub fn count_source_revisions(store: &Store, article_id: &str) -> usize {
+    store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM revisions WHERE article_id = ?1",
+            params![article_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as usize
 }
 
 /// Distinct non-empty applicability scopes present in the corpus. Used for
@@ -738,18 +846,27 @@ pub fn delete_revision(store: &Store, revision: &str) -> Result<usize, StoreErro
             .unwrap_or_default()
     };
     let n = pids.len();
+    // Canonical removal is atomic: citations, embeddings, passages, supports,
+    // the revision row and the audit event commit together or not at all.
+    // Deletion compliance is worse-than-useless when half-applied. FTS rows
+    // are derived state: they are best-effort inside the same transaction
+    // (tolerating a missing passages_fts table) because candidate
+    // materialization joins FTS against passages — with canonical rows gone,
+    // orphaned FTS rows can never surface and are cleaned by the next rebuild.
+    let tx = store.conn.unchecked_transaction()?;
     for pid in &pids {
-        store.conn.execute("DELETE FROM citations WHERE passage_id = ?1", params![pid])?;
-        store.conn.execute("DELETE FROM embeddings WHERE passage_id = ?1", params![pid])?;
-        store.conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid])?;
+        tx.execute("DELETE FROM citations WHERE passage_id = ?1", params![pid])?;
+        tx.execute("DELETE FROM embeddings WHERE passage_id = ?1", params![pid])?;
+        let _ = tx.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid]);
     }
-    store.conn.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
-    store.conn.execute("DELETE FROM supports WHERE claim_revision = ?1 OR support_revision = ?1", params![revision])?;
-    store.conn.execute("DELETE FROM revisions WHERE revision = ?1", params![revision])?;
-    store.conn.execute(
+    tx.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
+    tx.execute("DELETE FROM supports WHERE claim_revision = ?1 OR support_revision = ?1", params![revision])?;
+    tx.execute("DELETE FROM revisions WHERE revision = ?1", params![revision])?;
+    tx.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'delete', ?2, ?3)",
         params![crate::types::now_iso(), revision, format!("{n} passages removed")],
     )?;
+    tx.commit()?;
     Ok(n)
 }
 

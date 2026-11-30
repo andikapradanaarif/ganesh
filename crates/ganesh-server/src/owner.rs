@@ -95,7 +95,10 @@ pub async fn revision_timeline_handler(
     let rows = store::list_revisions(&guard, &projects, "", "", "", "");
     let visible = rows.iter().any(|r| r.revision == id);
     let timeline = store::revision_timeline(&guard, &id);
-    if !visible && timeline.is_empty() {
+    // Audit history uses the same access rules as the underlying material:
+    // an invisible revision's timeline must not reveal existence, title or
+    // path to owners of other projects — regardless of whether events exist.
+    if !visible {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
     }
     Ok(Json(json!({
@@ -300,8 +303,18 @@ pub async fn delete_source_handler(
     headers: axum::http::HeaderMap,
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let _projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
+    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
+    // Deletion is destructive across every revision of the source, so the
+    // caller must be authorized for ALL of them: count the source's revisions
+    // and require the caller-visible subset to cover them. Anything less is
+    // cross-project privilege escalation; 404 keeps existence hidden.
+    let total = store::count_source_revisions(&guard, &id);
+    let visible = store::list_revisions(&guard, &projects, "", "", "", "")
+        .iter().filter(|r| r.article_id == id).count();
+    if total == 0 || visible < total {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "source not found or not visible"}))));
+    }
     match store::delete_source(&guard, &id) {
         Ok((revs, passages)) => Ok(Json(json!({
             "status": "deleted",

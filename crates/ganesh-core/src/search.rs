@@ -624,6 +624,9 @@ pub struct CandidateRow {
     pub author: String,
     pub claim_key: String,
     pub authority: i64,
+    pub scope: String,
+    pub effective_from: String,
+    pub effective_until: String,
 }
 
 
@@ -697,16 +700,21 @@ impl CorpusView {
         }
 
         // ---- lexical recall: BM25 over FTS5, overfetched then filtered ----
+        // Access-correct scanning: the FTS scan is NOT capped before
+        // eligibility filtering. A fixed overfetch let ineligible (hidden,
+        // revoked, superseded) hits crowd out permitted evidence — at
+        // personal-memory scale the correct strategy is to scan every match
+        // in bm25 order, drop ineligible rows, and only then truncate to the
+        // candidate budget. Cost is bounded by the match count of the query,
+        // which is small at this scale.
         let q = fts_query(terms);
         let mut stmt = store.conn.prepare(
             "SELECT passage_id, bm25(passages_fts) AS score FROM passages_fts
              WHERE passages_fts MATCH ?1
-             ORDER BY score ASC, passage_id ASC
-             LIMIT ?2",
+             ORDER BY score ASC, passage_id ASC",
         ).ok()?;
-        let overfetch = (cfg.candidate_limit as i64) * 4;
         let rows = stmt
-            .query_map(rusqlite::params![q, overfetch], |row| {
+            .query_map(rusqlite::params![q], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
             })
             .map(|r| r.filter_map(|x| x.ok()).collect::<Vec<_>>())
@@ -985,11 +993,12 @@ impl CorpusView {
 
         let mut candidates = Vec::new();
         for (passage_id, _rrf_score, _bm_rank, dense_rank, bm25_score) in fused {
-            let row: Option<(String, String, String, String, String, String, String, String, String)> = store
+            let row: Option<(String, String, String, String, String, String, String, String, String, String, String, String)> = store
                 .conn
                 .query_row(
                     "SELECT f.index_text, p.revision, p.section, p.text, r.article_id, s.title,
-                            COALESCE(r.occurred_at,''), r.source_type, r.author
+                            COALESCE(r.occurred_at,''), r.source_type, r.author,
+                            COALESCE(r.scope,''), COALESCE(r.effective_from,''), COALESCE(r.effective_until,'')
                      FROM passages p
                      JOIN revisions r ON p.revision = r.revision
                      JOIN sources s ON r.article_id = s.article_id
@@ -997,11 +1006,11 @@ impl CorpusView {
                      WHERE p.id = ?1",
                     rusqlite::params![passage_id],
                     |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?))
                     },
                 )
                 .ok();
-            let Some((index_text, revision, section, text, article_id, title, occurred, stype, author)) = row else {
+            let Some((index_text, revision, section, text, article_id, title, occurred, stype, author, scope, eff_from, eff_until)) = row else {
                 continue;
             };
             let (claim_key, authority) = eligible_revs
@@ -1023,27 +1032,46 @@ impl CorpusView {
                 author,
                 claim_key,
                 authority,
+                scope,
+                effective_from: eff_from,
+                effective_until: eff_until,
             });
         }
         if candidates.is_empty() {
             return None;
         }
+        // One-access-decision statistics: corpus statistics (document
+        // frequencies, source title inventory) are computed over the
+        // caller-ELIGIBLE rows only. Global statistics would let hidden
+        // corpus composition shift IDF-weighted acceptance — a behavioral
+        // side channel even though no restricted text is returned.
+        let eligible_articles: std::collections::HashSet<String> = candidates
+            .iter()
+            .map(|c| c.article_id.clone())
+            .collect();
         let mut sources = Vec::new();
         if let Ok(mut stmt) = store.conn.prepare("SELECT article_id, title FROM sources") {
             if let Ok(source_rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
                 for row in source_rows.flatten() {
-                    sources.push(row);
+                    if eligible_articles.contains(&row.0) {
+                        sources.push(row);
+                    }
                 }
             }
         }
         let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut npass = 0usize;
-        if let Ok(mut stmt) = store.conn.prepare("SELECT index_text FROM passages_fts") {
-            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+        if let Ok(mut stmt) = store.conn.prepare(
+            "SELECT f.index_text, p.revision FROM passages_fts f JOIN passages p ON f.passage_id = p.id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
                 for row in rows.flatten() {
+                    if !eligible_revs.contains_key(&row.1) {
+                        continue;
+                    }
                     npass += 1;
                     let mut seen = std::collections::BTreeSet::new();
-                    for t in row.split_whitespace() {
+                    for t in row.0.split_whitespace() {
                         if seen.insert(t.to_string()) {
                             *df.entry(t.to_string()).or_insert(0) += 1;
                         }
@@ -1072,6 +1100,7 @@ pub fn search(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -
 pub fn fetch_phase(
     store: &Store,
     query: &str,
+    qvec: Option<&[f32]>,
     projects: &[String],
     as_of: &str,
     top_k: usize,
@@ -1084,9 +1113,12 @@ pub fn fetch_phase(
     if terms.is_empty() {
         return (None, cfg2);
     }
-    let qvec = crate::embed::embed_query(query);
+    // The query embedding is computed by the caller BEFORE the store lock is
+    // taken (ONNX inference under the lock would serialize every search
+    // against citation opens and defeat the concurrency split). fetch_phase
+    // only consumes the vector.
     (
-        CorpusView::fetch(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope),
+        CorpusView::fetch(store, &terms, qvec, &cfg2, projects, as_of, query_scope),
         cfg2,
     )
 }
@@ -1700,11 +1732,17 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         }
     }
 
+    let titles_by_id: std::collections::HashMap<String, String> = view
+        .candidates
+        .iter()
+        .map(|c| (c.passage_id.clone(), c.title.clone()))
+        .collect();
     let input = accept::DecideInput {
         query,
         terms: &terms,
         subject_terms: &subject_query_terms,
         passages: &selected_full,
+        passage_titles: &titles_by_id,
         idf_union_coverage: debug.idf_union_coverage,
         union_coverage,
         top_coverage,
@@ -1739,6 +1777,7 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
             .find(|c| &c.passage_id == pid)
             .map(|c| (c.revision.clone(), c.section.clone(), c.text.clone(), c.article_id.clone()));
         if let Some((revision, section, text, article_id)) = row {
+            let cand = view.candidates.iter().find(|c| c.passage_id == *pid);
             hits.push(PassageHit {
                 rank: i as u32 + 1,
                 passage_id: pid.clone(),
@@ -1747,6 +1786,20 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
                 section,
                 text,
                 citation: citation::token_for(pid),
+                scope: cand.map(|c| c.scope.clone()).unwrap_or_default(),
+                provenance: cand
+                    .map(|c| {
+                        if c.author.is_empty() {
+                            c.source_type.clone()
+                        } else if c.source_type.is_empty() {
+                            c.author.clone()
+                        } else {
+                            format!("{} ({})", c.author, c.source_type)
+                        }
+                    })
+                    .unwrap_or_default(),
+                effective_from: cand.map(|c| c.effective_from.clone()).unwrap_or_default(),
+                effective_until: cand.map(|c| c.effective_until.clone()).unwrap_or_default(),
             });
         }
     }

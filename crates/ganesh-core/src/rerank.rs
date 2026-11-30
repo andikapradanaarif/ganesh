@@ -172,10 +172,15 @@ pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
     let ids_t = Tensor::from_array((shape.clone(), ids_flat)).ok()?;
     let types_t = Tensor::from_array((shape.clone(), types_flat)).ok()?;
     let mask_t = Tensor::from_array((shape, mask_flat)).ok()?;
+    // Honor the model's input signature in the non-chunked path exactly as
+    // the chunked path does: RoBERTa/jina-style encoders have no
+    // token_type_ids input and fail inference if one is passed.
     let mut session = enc.session.lock().ok()?;
-    let outputs = session
-        .run(ort::inputs![ids_t, mask_t, types_t])
-        .ok()?;
+    let outputs = if enc.has_types {
+        session.run(ort::inputs![ids_t, mask_t, types_t]).ok()?
+    } else {
+        session.run(ort::inputs![ids_t, mask_t]).ok()?
+    };
     let (_shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
     let mut out = vec![0f32; batch];
     for (pos, &orig) in order.iter().enumerate() {

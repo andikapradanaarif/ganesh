@@ -218,13 +218,16 @@ async fn search_handler(
             idf_union_coverage: None,
             qa_passages: None,
         };
+        // Embed OUTSIDE the store lock: ONNX inference is the expensive part
+        // of the fetch phase and must not serialize against other readers.
+        let qvec = ganesh_core::embed::embed_query(&query);
         let view = {
             let guard = state2.store.lock().unwrap();
             let scope = match &explicit_scope {
                 Some(s) => s.clone(),
                 None => query_scope_of(&query, &ganesh_core::store::distinct_scopes(&guard)),
             };
-            ganesh_core::search::fetch_phase(&guard, &query, &projects, &as_of2, top_k, &scope, &cfg)
+            ganesh_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &scope, &cfg)
         };
         match view.0 {
             Some(v) => ganesh_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),

@@ -400,6 +400,8 @@ pub struct DecideInput<'a> {
     pub subject_terms: &'a std::collections::BTreeSet<String>,
     /// Selected passages: id, verbatim text, section heading, stemmed index tokens.
     pub passages: &'a [(String, String, String, Vec<String>)],
+    /// Real source titles by passage id for QA verification context.
+    pub passage_titles: &'a std::collections::HashMap<String, String>,
     pub idf_union_coverage: f64,
     pub union_coverage: f64,
     pub top_coverage: f64,
@@ -1546,7 +1548,14 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
         // recall) from multiplying latency, and is bit-identical whenever the
         // selected set has three or fewer passages.
         for (pid, verbatim, section, _) in input.passages.iter().take(3) {
-            let article = pid.split('-').next().unwrap_or("");
+            // The verifier input contract is title + section + text: use the
+            // real source title, not a pseudo-title split out of the passage
+            // id (which collapsed e.g. "sample-session_3-a1#p2" to "sample").
+            let article = input
+                .passage_titles
+                .get(pid)
+                .cloned()
+                .unwrap_or_else(|| pid.split('-').next().unwrap_or("").to_string());
             let text = format!("{article} — {section}\n{verbatim}");
             if let Some(v) = crate::qa_verify::verify_pair(input.query, &text) {
                 // No mention exemption: vocative address ("Thanks, Melanie!",

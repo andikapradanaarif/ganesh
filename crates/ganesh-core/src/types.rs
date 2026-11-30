@@ -109,6 +109,21 @@ pub struct PassageHit {
     pub section: String,
     pub text: String,
     pub citation: String,
+    /// Applicability scope of the underlying revision (empty = unscoped).
+    /// Required by the M2 provenance contract: a broad response can mix
+    /// revisions with different applicability, and the caller must see which.
+    #[serde(default)]
+    pub scope: String,
+    /// Provenance label: author with source-type qualification when both are
+    /// known (e.g. "Melanie (conversational)").
+    #[serde(default)]
+    pub provenance: String,
+    /// Start of the revision's applicable interval when known (YYYY-MM-DD).
+    #[serde(default)]
+    pub effective_from: String,
+    /// End of the revision's applicable interval when known.
+    #[serde(default)]
+    pub effective_until: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -184,6 +199,10 @@ pub struct CitationOpen {
     pub section: String,
     pub text: String,
     pub source: SourceInfo,
+    /// True when the revision is superseded in the current view: the citation
+    /// resolves as immutable historical evidence, not current authority.
+    #[serde(default)]
+    pub superseded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
