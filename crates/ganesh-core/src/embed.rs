@@ -19,6 +19,12 @@ use tokenizers::Tokenizer;
 struct BiEncoder {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
+    /// Whether the ONNX graph takes token_type_ids as a third input
+    /// (BERT-style yes; RoBERTa/DeBERTa-style no).
+    has_types: bool,
+    /// Hidden width of the model output, read from config.json — drives
+    /// dimension-aware pooling and the store's re-embed-on-dim-change logic.
+    dim: usize,
 }
 
 static MODEL: OnceLock<Option<BiEncoder>> = OnceLock::new();
@@ -42,7 +48,14 @@ fn load() -> Option<BiEncoder> {
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(std::env::var("GANESH_ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
         .commit_from_file(weights).ok()?;
-    Some(BiEncoder { session: Mutex::new(session), tokenizer })
+    let has_types = session.inputs.iter().any(|i| i.name == "token_type_ids");
+    let dim = std::fs::read_to_string(format!("{dir}/config.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .and_then(|v| v["hidden_size"].as_u64())
+        .map(|d| d as usize)
+        .unwrap_or(DIM);
+    Some(BiEncoder { session: Mutex::new(session), tokenizer, has_types, dim })
 }
 
 fn encode_text(tok: &Tokenizer, text: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
@@ -101,18 +114,23 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
     let mask_t = Tensor::from_array(([n, maxlen], mask)).ok()?;
     let types_t = Tensor::from_array(([n, maxlen], types)).ok()?;
     let mut session = enc.session.lock().ok()?;
-    let outputs = session
-        .run(ort::inputs![ids_t, mask_t, types_t])
-        .ok()?;
-    // Output 0: last_hidden_state [n, maxlen, 384]; CLS pooling = index 0.
-    let (_, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+    let outputs = if enc.has_types {
+        session.run(ort::inputs![ids_t, mask_t, types_t]).ok()?
+    } else {
+        session.run(ort::inputs![ids_t, mask_t]).ok()?
+    };
+    // Output 0: last_hidden_state [n, maxlen, dim]; CLS pooling = index 0.
+    // The width is read from the tensor shape so 384-dim and 768-dim
+    // bi-encoders both work without recompilation.
+    let (shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+    let dim = shape.last().map(|d| *d as usize).unwrap_or(enc.dim);
     let mut out: Vec<Vec<f32>> = Vec::with_capacity(n);
     for row in 0..n {
-        let base = row * maxlen * DIM;
+        let base = row * maxlen * dim;
         // Panic-free slicing: an unexpected tensor shape must yield no
         // embedding rather than panic inside the locked inference region
         // (a poisoned mutex would abort every subsequent search/open).
-        let mut v: Vec<f32> = match data.get(base..base + DIM) {
+        let mut v: Vec<f32> = match data.get(base..base + dim) {
             Some(slice) => slice.to_vec(),
             None => return None,
         };
@@ -127,6 +145,18 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
     Some(out)
 }
 
+/// Embed a raw query for asymmetric retrieval: BGE-v1.5 expects the query
+/// prefixed while passages stay unprefixed. The prefix is env-configurable so
+/// model swaps stay clean (set GANESH_EMBED_QUERY_PREFIX="" to disable).
+pub fn embed_query(query: &str) -> Option<Vec<f32>> {
+    // A/B verdict (v4 + 2-conv LoCoMo dev, commit-line 2e76b55): the BGE
+    // asymmetric prefix REGRESSED v4 24/24 -> 23/24 (w12 miss) against this
+    // engine's heavily formatted conversational passages, so it is OFF by
+    // default; set GANESH_EMBED_QUERY_PREFIX to re-enable for model swaps.
+    let prefix = std::env::var("GANESH_EMBED_QUERY_PREFIX").unwrap_or_default();
+    embed_one(&format!("{prefix}{query}"))
+}
+
 pub fn embed_one(text: &str) -> Option<Vec<f32>> {
     embed_batch(&[text.to_string()]).and_then(|v| v.into_iter().next())
 }
@@ -134,6 +164,12 @@ pub fn embed_one(text: &str) -> Option<Vec<f32>> {
 /// Cosine similarity of L2-normalized vectors = dot product.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// Hidden width of the active embedder (0 when unavailable) — the store
+/// keys its embedding table validity on this.
+pub fn model_dim() -> usize {
+    MODEL.get_or_init(load).as_ref().map(|e| e.dim).unwrap_or(0)
 }
 
 pub fn available() -> bool {

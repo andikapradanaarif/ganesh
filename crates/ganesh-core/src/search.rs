@@ -45,7 +45,7 @@ impl Default for RetrievalConfig {
             min_idf_union_coverage: 0.75,
             min_union_coverage: 0.0,
             min_top_coverage: 0.0,
-            candidate_limit: std::env::var("GANESH_RERANK_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(25),
+            candidate_limit: std::env::var("GANESH_RERANK_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
             quantity_binding: std::env::var("GANESH_QUANTITY_BINDING").map(|v| v != "0").unwrap_or(true),
             transition_check: std::env::var("GANESH_TRANSITION_CHECK").map(|v| v != "0").unwrap_or(true),
             proposition_check: std::env::var("GANESH_PROPOSITION_CHECK").map(|v| v != "0").unwrap_or(true),
@@ -491,6 +491,27 @@ pub fn date_tier(sentence: &str) -> f64 {
         .split(|c: char| !c.is_ascii_digit())
         .any(|w| w.len() == 4 && w >= "1000" && w <= "2099");
     let has_month = MONTHS.iter().any(|m| low.contains(m));
+    // ISO calendar dates (2026-11-08) are day-precise with an explicit year —
+    // the same precision class as an adjacent textual month-day-year, so
+    // dated chat/journal logs are not penalized for using ISO formatting.
+    let bytes = low.as_bytes();
+    let mut has_iso_date = false;
+    let mut i = 0usize;
+    while i + 10 <= bytes.len() {
+        let seg = &bytes[i..i + 10];
+        if seg[4] == b'-' && seg[7] == b'-'
+            && seg[0..4].iter().all(|b| b.is_ascii_digit())
+            && seg[5..7].iter().all(|b| b.is_ascii_digit())
+            && seg[8..10].iter().all(|b| b.is_ascii_digit())
+        {
+            has_iso_date = true;
+            break;
+        }
+        i += 1;
+    }
+    if has_iso_date {
+        return 3.0;
+    }
     if has_adjacent_month_day(&low) {
         if has_year {
             3.0
@@ -602,6 +623,56 @@ pub struct CandidateRow {
     pub source_type: String,
     pub author: String,
     pub claim_key: String,
+    pub authority: i64,
+}
+
+
+
+/// Revision component of a passage id (`revision#pN`); used by diversity
+/// capping so overlapping windows from one session cannot fill every slot.
+fn revision_of(passage_id: &str) -> &str {
+    passage_id.split('#').next().unwrap_or(passage_id)
+}
+
+/// Per-revision admission decision for diversity-capped selection: true when
+/// the revision still has budget and the admission is recorded. Purely a
+/// function of the revision count map so the capping rule is unit-testable
+/// independent of the retrieval pipeline.
+fn rev_cap_admits(counts: &mut std::collections::HashMap<String, usize>, passage_id: &str, max_per_rev: usize) -> bool {
+    let rev = revision_of(passage_id).to_string();
+    let n = counts.entry(rev).or_insert(0);
+    if *n >= max_per_rev {
+        return false;
+    }
+    *n += 1;
+    true
+}
+
+/// Deterministic salient-entity extraction for hop-2 expansion: capitalized
+/// mid-sentence tokens (skipping sentence-initial position heuristically),
+/// 4-digit years, and ISO dates, minus anything already in the query. Purely
+/// lexical, zero LLM.
+pub fn salient_entities(text: &str, query_tokens: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (pos, raw) in text.split_whitespace().enumerate() {
+        let tok = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        if tok.len() < 2 {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if query_tokens.contains(&lower) {
+            continue;
+        }
+        let is_year = tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) && tok.starts_with(|c| c == '1' || c == '2');
+        let is_capital = tok.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) && pos > 0;
+        if (is_year || is_capital) && !out.contains(&lower) {
+            out.push(lower);
+        }
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
 }
 
 impl CorpusView {
@@ -683,6 +754,159 @@ impl CorpusView {
             }
         }
 
+        // ---- lightweight local 2-hop entity expansion (workstream 2D) ----
+        // Conversational/multi-hop mode only (top_k > 3, so strict top_k = 3
+        // factual gates stay bit-identical): extract salient non-query entity
+        // terms from the hop-1 top-3 lexical passages, run ONE local lexical
+        // expansion query, and admit up to 10 connected eligible passages
+        // into the fusion pool at a floor rank — the cross-encoder decides
+        // whether they matter, recall is what improves.
+        let mut hop2_pids: Vec<String> = Vec::new();
+        // Measured on 2-conv LoCoMo dev (dev2.json): cat1 R@10 flat at 27.9%
+        // with expansion active — the dominant cat1 failure mode is upstream
+        // (wh-form past-tense aggregation queries die in retrieval/acceptance
+        // before expansion can matter), so the expansion pass is opt-in via
+        // GANESH_HOP2=1 rather than default: no recall lift, real latency cost.
+        let hop2_enabled = std::env::var("GANESH_HOP2").ok().as_deref() == Some("1");
+        if hop2_enabled && cfg.top_k > 3 && !bm25_hits.is_empty() {
+            let top3: Vec<String> = bm25_hits.iter().take(3).map(|(p, _)| p.clone()).collect();
+            let mut entity_terms: Vec<String> = Vec::new();
+            if !top3.is_empty() {
+                let marks = top3.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT p.id, p.text FROM passages p WHERE p.id IN ({marks})"
+                );
+                if let Ok(mut estmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = top3.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(erows) = estmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    }) {
+                        let query_tokens: std::collections::HashSet<String> = terms.iter().cloned().collect();
+                        for row in erows.flatten() {
+                            for ent in salient_entities(&row.1, &query_tokens) {
+                                if !entity_terms.contains(&ent) {
+                                    entity_terms.push(ent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            entity_terms.truncate(6);
+            if !entity_terms.is_empty() {
+                let eq = entity_terms
+                    .iter()
+                    .map(|t| format!("\"{t}\""))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                if let Ok(mut xstmt) = store.conn.prepare(
+                    "SELECT passage_id, bm25(passages_fts) AS score FROM passages_fts
+                     WHERE passages_fts MATCH ?1
+                     ORDER BY score ASC, passage_id ASC
+                     LIMIT 40",
+                ) {
+                    if let Ok(xrows) = xstmt.query_map(rusqlite::params![eq], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                    }) {
+                        let direct: std::collections::HashSet<String> =
+                            bm25_hits.iter().map(|(p, _)| p.clone()).collect();
+                        for row in xrows.flatten() {
+                            if hop2_pids.len() >= 10 {
+                                break;
+                            }
+                            if eligible_revs.contains_key(&rev_of(&row.0)) && !direct.contains(&row.0) {
+                                hop2_pids.push(row.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- SQLite entity-passage graph expansion (borrow-3, zero-LLM) ----
+        // Conversational/multi-hop mode only (top_k > 3 — strict top_k = 3
+        // factual gates stay bit-identical). Salient entities of the query
+        // plus hop-1 top-3 passages select passages from DIFFERENT revisions
+        // sharing at least one entity — structured cross-session evidence
+        // linking rather than full-text expansion. Injected at fusion floor
+        // like hop-2: recall material for the cross-encoder, never outranking
+        // direct evidence on fusion score alone.
+        let mut graph_pids: Vec<String> = Vec::new();
+        // Env-gated off pending dev measurement (borrow-3 acceptance rule:
+        // default-on only if multi-hop/multi-session recall improves without
+        // hurting single-hop, cat-5 abstention, or latency).
+        let graph_enabled = std::env::var("GANESH_ENTITY_GRAPH").ok().as_deref() == Some("1");
+        if graph_enabled && cfg.top_k > 3 && !bm25_hits.is_empty() {
+            // Seed entities come from hop-1 top passages only: the raw query
+            // string is not in scope here (fetch sees stemmed terms), and
+            // query-entity matches are already direct retrieval hits — the
+            // graph's value is the second hop.
+            let query_tokens: std::collections::HashSet<String> = terms.iter().cloned().collect();
+            let mut seed_ents: Vec<String> = Vec::new();
+            let top3: Vec<String> = bm25_hits.iter().take(3).map(|(p, _)| p.clone()).collect();
+            if !top3.is_empty() {
+                let marks = top3.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT p.id, p.text FROM passages p WHERE p.id IN ({marks})");
+                if let Ok(mut estmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = top3.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(erows) = estmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    }) {
+                        for row in erows.flatten() {
+                            for ent in salient_entities(&row.1, &query_tokens) {
+                                if !seed_ents.contains(&ent) {
+                                    seed_ents.push(ent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            seed_ents.truncate(8);
+            if !seed_ents.is_empty() {
+                let marks = seed_ents.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                // Count shared entities per candidate passage; require >= 2
+                // shared entities when the seed set is large enough to mean
+                // something, else 1. Prefer passages from revisions not already
+                // in the direct hit set — cross-session links are the point.
+                let sql = format!(
+                    "SELECT passage_id, COUNT(DISTINCT entity) AS shared FROM passage_entities
+                     WHERE entity IN ({marks}) GROUP BY passage_id ORDER BY shared DESC, passage_id ASC LIMIT 60"
+                );
+                if let Ok(mut gstmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = seed_ents.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(grows) = gstmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    }) {
+                        let direct: std::collections::HashSet<String> = bm25_hits.iter().map(|(p, _)| p.clone()).collect();
+                        let direct_revs: std::collections::HashSet<String> = bm25_hits.iter().take(5).map(|(p, _)| rev_of(p).to_string()).collect();
+                        let min_shared: i64 = if seed_ents.len() >= 3 { 2 } else { 1 };
+                        let mut cross: Vec<String> = Vec::new();
+                        let mut same: Vec<String> = Vec::new();
+                        for (pid, shared) in grows.flatten() {
+                            if shared < min_shared || direct.contains(&pid) {
+                                continue;
+                            }
+                            if !eligible_revs.contains_key(&rev_of(&pid)) {
+                                continue;
+                            }
+                            if direct_revs.contains(&rev_of(&pid).to_string()) {
+                                same.push(pid);
+                            } else {
+                                cross.push(pid);
+                            }
+                        }
+                        for pid in cross.into_iter().chain(same.into_iter()) {
+                            if graph_pids.len() >= 10 {
+                                break;
+                            }
+                            graph_pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- reciprocal rank fusion of the two recall lists ----
         const RRF_K: f64 = 60.0;
         let mut rrf: std::collections::HashMap<String, (f64, usize, Option<usize>, f64)> = std::collections::HashMap::new();
@@ -697,6 +921,15 @@ impl CorpusView {
                 })
                 .or_insert((1.0 / (RRF_K + rank as f64 + 1.0), usize::MAX, Some(rank), 0.0));
         }
+        // Hop-2 expansion passages enter fusion at the floor: present in the
+        // pool for the cross-encoder, never outranking direct lexical/dense
+        // evidence on fusion score alone.
+        for pid in &hop2_pids {
+            rrf.entry(pid.clone()).or_insert((1.0 / (RRF_K + 500.0), usize::MAX, None, 0.0));
+        }
+        for pid in &graph_pids {
+            rrf.entry(pid.clone()).or_insert((1.0 / (RRF_K + 500.0), usize::MAX, None, 0.0));
+        }
         let mut fused: Vec<(String, f64, usize, Option<usize>, f64)> = rrf
             .into_iter()
             .map(|(pid, (s, brank, drank, bm))| (pid, s, brank, drank, bm))
@@ -707,6 +940,44 @@ impl CorpusView {
                 .then(a.2.cmp(&b.2))
                 .then(a.0.cmp(&b.0))
         });
+        // Quota-protected hybrid recall: pure RRF truncation lets dense
+        // semantic neighbors evict strong BM25 exact-fact hits when the query
+        // is topically narrow (the v4 pool-25 regression). Guarantee a
+        // protected floor of the top-15 BM25 and top-15 dense candidates
+        // (deduplicated), then fill any remaining capacity in fused RRF
+        // order. Retriever-independent exact evidence can never be crowded
+        // out by semantic similarity alone.
+        const PROTECT: usize = 15;
+        let mut protected: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (pid, _) in bm25_hits.iter().take(PROTECT) {
+            protected.insert(pid.clone());
+        }
+        for pid in dense_order.iter().take(PROTECT) {
+            protected.insert(pid.clone());
+        }
+        // Hop-2 expansion passages carry a small reserved quota of their own:
+        // entering fusion at the floor rank otherwise leaves them permanently
+        // crowded out of the rerank pool in lexically dense conversational
+        // corpora, which is exactly where multi-hop evidence lives. The
+        // cross-encoder still decides whether they matter — recall is what
+        // the quota protects.
+        const HOP2_RESERVE: usize = 6;
+        let hop2_set: std::collections::HashSet<String> = hop2_pids.iter().cloned().collect();
+        let mut quota: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        let mut hop2q: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        let mut rest: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        for item in fused.into_iter() {
+            if protected.contains(&item.0) {
+                quota.push(item);
+            } else if hop2_set.contains(&item.0) && hop2q.len() < HOP2_RESERVE {
+                hop2q.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        let mut fused = quota;
+        fused.extend(hop2q);
+        fused.extend(rest);
         fused.truncate(cfg.candidate_limit);
         if fused.is_empty() {
             return None;
@@ -733,7 +1004,10 @@ impl CorpusView {
             let Some((index_text, revision, section, text, article_id, title, occurred, stype, author)) = row else {
                 continue;
             };
-            let claim_key = eligible_revs.get(&revision).map(|m| m.claim_key.clone()).unwrap_or_default();
+            let (claim_key, authority) = eligible_revs
+                .get(&revision)
+                .map(|m| (m.claim_key.clone(), m.authority))
+                .unwrap_or_default();
             candidates.push(CandidateRow {
                 passage_id,
                 score: bm25_score,
@@ -748,6 +1022,7 @@ impl CorpusView {
                 source_type: stype,
                 author,
                 claim_key,
+                authority,
             });
         }
         if candidates.is_empty() {
@@ -809,7 +1084,7 @@ pub fn fetch_phase(
     if terms.is_empty() {
         return (None, cfg2);
     }
-    let qvec = crate::embed::embed_one(query);
+    let qvec = crate::embed::embed_query(query);
     (
         CorpusView::fetch(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope),
         cfg2,
@@ -847,9 +1122,12 @@ pub fn search_full(
             confidence: "insufficient_context".to_string(),
             top_margin: None,
             effective_time: as_of.to_string(),
+            qa_margin: None,
+            idf_union_coverage: None,
+            qa_passages: None,
         };
     }
-    match CorpusView::fetch(store, &terms, crate::embed::embed_one(query).as_deref(), &cfg2, projects, as_of, query_scope) {
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
         Some(view) => evaluate_phase(&view, query, as_of, &cfg2),
         None => SearchResponse {
             status: "insufficient_context".to_string(),
@@ -858,6 +1136,9 @@ pub fn search_full(
             confidence: "insufficient_context".to_string(),
             top_margin: None,
             effective_time: as_of.to_string(),
+            qa_margin: None,
+            idf_union_coverage: None,
+            qa_passages: None,
         },
     }
 }
@@ -884,13 +1165,16 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         confidence: "insufficient_context".to_string(),
         top_margin: None,
         effective_time: crate::types::now_iso(),
+        qa_margin: None,
+        idf_union_coverage: None,
+            qa_passages: None,
     };
     if terms.is_empty() || !permitted(caller, "public") {
         return (empty, empty_debug(&terms));
     }
     let projects = vec!["public".to_string()];
     let now = crate::types::now_iso();
-    match CorpusView::fetch(store, &terms, crate::embed::embed_one(query).as_deref(), cfg, &projects, &now, "") {
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "") {
         Some(view) => {
             let (mut r, d) = evaluate(&view, query, caller, cfg);
             r.effective_time = now;
@@ -898,6 +1182,17 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         }
         None => (empty, empty_debug(&terms)),
     }
+}
+
+
+/// occurred_at (ISO or ISO-prefixed) inside the temporal window? Open bounds
+/// are empty strings; malformed dates never match.
+fn temporal_in_window(occ: &str, w: &crate::temporal::TemporalWindow) -> bool {
+    let date = occ.get(..10).unwrap_or(occ);
+    if date.len() != 10 || date.as_bytes().get(4) != Some(&b'-') {
+        return false;
+    }
+    (w.start.is_empty() || date >= w.start.as_str()) && (w.end.is_empty() || date <= w.end.as_str())
 }
 
 fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig) -> (SearchResponse, SearchDebug) {
@@ -921,6 +1216,9 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         confidence: "insufficient_context".to_string(),
         top_margin: None,
         effective_time: crate::types::now_iso(),
+        qa_margin: None,
+        idf_union_coverage: None,
+            qa_passages: None,
     };
 
     let terms = query_terms(query);
@@ -1080,9 +1378,32 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         // forward pass (length-sorted internally to minimize padding waste).
         let mut scores: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
         let passages: Vec<String> = contexts.iter().map(|(_, c)| c.clone()).collect();
+        // Deterministic temporal boost (workstream 2B): when the query carries
+        // an explicit date/month/year/range, eligible passages whose
+        // occurred_at falls inside the window receive a bounded additive
+        // rerank bonus. Undated passages are untouched (neutral), hard as_of
+        // eligibility is unaffected (it already ran in fetch), and queries
+        // without a temporal parse — every undated doc corpus — are inert.
+        let temporal_window = crate::temporal::parse_temporal_query(query);
+        let temporal_boost: f32 = std::env::var("GANESH_TEMPORAL_BOOST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.5);
         if let Some(sc) = crate::rerank::score_batch(query, &passages) {
             for ((i, _), s) in contexts.iter().zip(sc.iter()) {
-                scores.insert(*i, *s);
+                let mut v = *s;
+                if let Some(w) = &temporal_window {
+                    let occ = view
+                        .candidates
+                        .iter()
+                        .find(|c| c.passage_id == rows[*i].passage_id)
+                        .map(|c| c.occurred_at.clone())
+                        .unwrap_or_default();
+                    if !occ.is_empty() && temporal_in_window(&occ, w) {
+                        v += temporal_boost;
+                    }
+                }
+                scores.insert(*i, v);
             }
         }
         for (i, _) in &contexts {
@@ -1107,6 +1428,18 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         // adds at least one uncovered query term if any exist (hybrid
         // coverage slot, predeclared); otherwise next cross-encoder candidate.
         let mut covered = std::collections::BTreeSet::new();
+        // Per-revision diversity cap (conversational/multi-hop mode only —
+        // top_k = 3 factual gates stay bit-identical): overlapping windows
+        // mean one session can fill every slot with near-duplicate chunks,
+        // starving cross-session evidence. Pass 1 admits at most max_per_rev
+        // passages per revision; over-cap candidates are skipped here and
+        // naturally backfilled by the final fill pass below in rerank order.
+        let diversity_mode = cfg.top_k > 3;
+        let max_per_rev: usize = std::env::var("GANESH_MAX_PER_REV")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let mut rev_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for &idx in order.iter() {
             if selected.len() >= want.saturating_sub(1) || selected.len() >= want {
                 break;
@@ -1115,6 +1448,9 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
                 .iter()
                 .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
             if !dup && !selected.contains(&idx) {
+                if diversity_mode && !rev_cap_admits(&mut rev_counts, &rows[idx].passage_id, max_per_rev) {
+                    continue;
+                }
                 for t in &terms {
                     if term_present(t, &candidate_texts[idx].1) {
                         covered.insert(t.clone());
@@ -1415,18 +1751,53 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         }
     }
 
-    // Conflicting-evidence detection: two eligible, non-superseding revisions
-    // sharing one claim key among the selected evidence means equally
-    // authoritative incompatible claims — surface both, never pick a winner.
-    let mut claim_revs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = std::collections::BTreeMap::new();
+    // Conflicting-evidence detection with authority precedence: revisions
+    // sharing one claim key among the selected evidence conflict only when
+    // the TOP authority is tied — a unique highest-authority claim wins and
+    // lower-authority passages of that claim are retired from the answer,
+    // matching the documented "supersession follows authority" semantics.
+    let mut claim_auths: std::collections::BTreeMap<String, Vec<(String, i64)>> = std::collections::BTreeMap::new();
     for h in &hits {
         if let Some(row) = view.candidates.iter().find(|c| c.passage_id == h.passage_id) {
             if !row.claim_key.is_empty() {
-                claim_revs.entry(row.claim_key.clone()).or_default().insert(row.revision.clone());
+                let e = claim_auths.entry(row.claim_key.clone()).or_default();
+                if !e.iter().any(|(r, _)| *r == row.revision) {
+                    e.push((row.revision.clone(), row.authority));
+                }
             }
         }
     }
-    let conflicted = claim_revs.values().any(|set| set.len() > 1);
+    let mut conflicted = false;
+    let mut loser_revs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for members in claim_auths.values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let max_auth = members.iter().map(|(_, a)| *a).max().unwrap_or(0);
+        let winners: Vec<&String> = members
+            .iter()
+            .filter(|(_, a)| *a == max_auth)
+            .map(|(r, _)| r)
+            .collect();
+        if winners.len() > 1 {
+            conflicted = true;
+        } else {
+            for (r, a) in members {
+                if *a < max_auth {
+                    loser_revs.insert(r.clone());
+                }
+            }
+        }
+    }
+    if !loser_revs.is_empty() {
+        hits.retain(|h| {
+            view.candidates
+                .iter()
+                .find(|c| c.passage_id == h.passage_id)
+                .map(|c| !loser_revs.contains(&c.revision))
+                .unwrap_or(true)
+        });
+    }
 
     let margin = if debug.rerank_scores.len() >= 2 {
         Some((debug.rerank_scores[0].1 - debug.rerank_scores[1].1) as f64)
@@ -1434,12 +1805,26 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         None
     };
     let qa_margin = debug.trace.qa_margin.unwrap_or(0.0) as f64;
-    let confidence = if debug.idf_union_coverage >= 0.9 && qa_margin >= 0.5 {
+    // Confidence calibration levers (dev-tuned): a supported claim needs both
+    // strong coverage and a clear extraction margin; anything weaker is
+    // honestly uncertain rather than confidently wrong.
+    let supported_margin: f64 = std::env::var("GANESH_SUPPORTED_MARGIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    let supported_coverage: f64 = std::env::var("GANESH_SUPPORTED_COVERAGE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.9);
+    let confidence = if debug.idf_union_coverage >= supported_coverage && qa_margin >= supported_margin {
         "supported"
     } else {
         "uncertain"
     };
 
+    let qa_margin_dbg = debug.trace.qa_margin.unwrap_or(f32::NEG_INFINITY);
+    let idf_dbg = debug.idf_union_coverage;
+    let dbg_on = std::env::var("GANESH_DEBUG_RESPONSE").ok().as_deref() == Some("1");
     (SearchResponse {
         status: if conflicted { "conflicting_evidence".to_string() } else { "ok".to_string() },
         query: query.to_string(),
@@ -1447,12 +1832,68 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         confidence: confidence.to_string(),
         top_margin: margin,
         effective_time: crate::types::now_iso(),
+        qa_margin: if dbg_on && qa_margin_dbg.is_finite() { Some(qa_margin_dbg as f64) } else { None },
+        idf_union_coverage: if dbg_on { Some(idf_dbg) } else { None },
+        qa_passages: if dbg_on && !debug.trace.qa_verdicts.is_empty() {
+            Some(debug.trace.qa_verdicts.iter().map(|(pid, m, n, bs, span)| serde_json::json!({
+                "passage_id": pid, "margin": m, "null_score": n, "span_score": bs, "span": span,
+            })).collect())
+        } else { None },
     }, debug)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn iso_date_is_day_precise() {
+        // defeating case: ISO-formatted calendar date must reach the top tier
+        assert!(date_tier("batch first tried on 2026-11-08 with good results") >= 3.0);
+        assert!(date_tier("2026-11-08 cranberry walnut trial") >= 3.0);
+    }
+    #[test]
+    fn non_dates_stay_low_tier() {
+        // control: no date content stays at zero, bare year stays at 1.0
+        assert_eq!(date_tier("the batch was tried and loved"), 0.0);
+        assert_eq!(date_tier("sometime in 2026 they tried it"), 1.0);
+    }
+
     use super::*;
+
+    #[test]
+    fn salient_entities_extract_capitals_years_skip_query() {
+        let mut q = std::collections::HashSet::new();
+        q.insert("melanie".to_string());
+        let ents = salient_entities(
+            "Melanie mentioned Stockholm in 2021 and later visited Caroline.",
+            &q,
+        );
+        // defeating: non-query capitalized entities + years are extracted
+        assert!(ents.contains(&"stockholm".to_string()));
+        assert!(ents.contains(&"2021".to_string()));
+        assert!(ents.contains(&"caroline".to_string()));
+        // control: query terms are never re-expanded
+        assert!(!ents.contains(&"melanie".to_string()));
+        // control: lowercase common words are not entities
+        assert!(!ents.contains(&"mentioned".to_string()));
+        assert!(!ents.contains(&"visited".to_string()));
+    }
+
+    #[test]
+    fn revision_cap_admits_up_to_budget_then_defers() {
+        // defeating: a session flooding the candidate order is capped, so a
+        // different session's first candidate always gets through
+        let mut counts = std::collections::HashMap::new();
+        assert!(rev_cap_admits(&mut counts, "sess-a-a1#p1", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-a-a1#p2", 2));
+        assert!(!rev_cap_admits(&mut counts, "sess-a-a1#p3", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-b-a1#p1", 2));
+        // control: cap of 1 admits exactly one per revision
+        let mut c1 = std::collections::HashMap::new();
+        assert!(rev_cap_admits(&mut c1, "sess-a-a1#p1", 1));
+        assert!(!rev_cap_admits(&mut c1, "sess-a-a1#p2", 1));
+        // control: revisions are distinguished by full prefix, not passage number
+        assert_eq!(revision_of("conv-26-session_2-a1#p4"), "conv-26-session_2-a1");
+    }
 
     #[test]
     fn symbolic_identifier_aliases_are_generated_consistently() {

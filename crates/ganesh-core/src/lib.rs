@@ -6,4 +6,5 @@ pub mod rerank;
 pub mod search;
 pub mod segment;
 pub mod store;
+pub mod temporal;
 pub mod types;

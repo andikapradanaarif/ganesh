@@ -69,6 +69,8 @@ struct StructuralFinding {
 mod lifecycle;
 mod lifecheck;
 mod locomo;
+mod longmemeval;
+mod mcpx;
 mod webaccept;
 
 fn main() {
@@ -90,6 +92,42 @@ fn main() {
         }
         std::process::exit(lifecycle::run_lifecycle(&cdir));
     }
+    if args.len() >= 2 && args[1] == "longmemeval" {
+        // ganesh-bench longmemeval --data <longmemeval_s_cleaned.json> [--top-k 10] [--max-questions N] [--out report.json]
+        let mut data = String::new();
+        let mut top_k = 10usize;
+        let mut maxq = 0usize;
+        let mut out = "/tmp/longmemeval-report.json".to_string();
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--data" => {
+                    data = args[j + 1].clone();
+                    j += 2;
+                }
+                "--top-k" => {
+                    top_k = args[j + 1].parse().unwrap_or(10);
+                    j += 2;
+                }
+                "--max-questions" => {
+                    maxq = args[j + 1].parse().unwrap_or(0);
+                    j += 2;
+                }
+                "--out" => {
+                    out = args[j + 1].clone();
+                    j += 2;
+                }
+                _ => {
+                    j += 1;
+                }
+            }
+        }
+        if data.is_empty() {
+            eprintln!("longmemeval requires --data <json>");
+            std::process::exit(64);
+        }
+        std::process::exit(longmemeval::run_longmemeval(&data, top_k, maxq, &out));
+    }
     if args.len() >= 2 && args[1] == "locomo" {
         // ganesh-bench locomo --data <locomo10.json> [--top-k 10] [--conversations N] [--out report.json] [--reader-cmd cmd]
         let mut data = String::new();
@@ -97,10 +135,12 @@ fn main() {
         let mut maxc = 10usize;
         let mut out = "/tmp/locomo-report.json".to_string();
         let mut reader = String::new();
+        let mut cache = String::new();
         let mut j = 2;
         while j < args.len() {
             match args[j].as_str() {
                 "--data" => { data = args.get(j + 1).cloned().unwrap(); j += 2; }
+                "--cache-dir" => { cache = args.get(j + 1).cloned().unwrap_or_default(); j += 2; }
                 "--top-k" => { top_k = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(10); j += 2; }
                 "--conversations" | "--max-convs" => { maxc = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(10); j += 2; }
                 "--out" => { out = args.get(j + 1).cloned().unwrap(); j += 2; }
@@ -108,7 +148,7 @@ fn main() {
                 other => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
             }
         }
-        std::process::exit(locomo::run_locomo(&data, top_k, maxc, &out, &reader));
+        std::process::exit(locomo::run_locomo(&data, top_k, maxc, &out, &reader, &cache));
     }
     if args.len() >= 2 && args[1] == "web-acceptance" {
         // ganesh-bench web-acceptance --corpus <dir>
@@ -626,6 +666,9 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
         latency_mcp_ms: f64,
         response_bytes_rest: usize,
         response_bytes_mcp: usize,
+        qa_margin: Option<f64>,
+        idf_union_coverage: Option<f64>,
+        confidence: String,
     }
 
     // Fixture validation (issue #165): an answerable question whose key
@@ -675,6 +718,13 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
         oc.rest_ids = rest_json["passages"].as_array().map(|a| {
             a.iter().filter_map(|p| p["passage_id"].as_str().map(String::from)).collect()
         }).unwrap_or_default();
+        // Debug-gated calibration telemetry: the server only emits these
+        // fields with GANESH_DEBUG_RESPONSE=1; absent values stay None.
+        oc.qa_margin = rest_json["qa_margin"].as_f64();
+        oc.idf_union_coverage = rest_json["idf_union_coverage"].as_f64();
+        if let Some(c) = rest_json["confidence"].as_str() {
+            oc.confidence = c.to_string();
+        }
 
         // MCP search.
         let t = Instant::now();
@@ -966,6 +1016,7 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
             "rest_ids": o.rest_ids, "mcp_ids": o.mcp_ids, "hit": o.hit, "insufficient_correct": o.insufficient_correct,
             "adapter_agree": o.adapter_agree, "citations_checked": o.citations_checked, "citations_ok": o.citations_ok,
             "latency_rest_ms": o.latency_rest_ms, "latency_mcp_ms": o.latency_mcp_ms,
+            "qa_margin": o.qa_margin, "idf_union_coverage": o.idf_union_coverage, "confidence": o.confidence,
         })).collect();
         std::fs::write(dp, serde_json::to_string_pretty(&json!({
             "questions": questions_path, "evidence_correct_answerable": ev_correct, "outcomes": details,

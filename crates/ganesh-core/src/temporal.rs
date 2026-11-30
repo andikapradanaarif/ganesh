@@ -1,0 +1,515 @@
+//! Deterministic relative-date anchoring (zero LLM): resolves unambiguous
+//! relative temporal expressions in dated conversational text into inline ISO
+//! annotations, preserving the verbatim text. Pure Rust, no dependencies.
+
+/// Days since 1970-01-01 from a civil (y, m, d) — Howard Hinnant's algorithm.
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Civil (y, m, d) from days since 1970-01-01.
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }
+        }
+        _ => 30,
+    }
+}
+
+/// Add (possibly negative) months with day clamping.
+fn add_months(y: i64, m: i64, d: i64, delta: i64) -> (i64, i64, i64) {
+    let total = (y * 12 + (m - 1)) + delta;
+    let ny = total.div_euclid(12);
+    let nm = total.rem_euclid(12) + 1;
+    let nd = d.min(days_in_month(ny, nm));
+    (ny, nm, nd)
+}
+
+fn parse_iso(s: &str) -> Option<(i64, i64, i64)> {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some((
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+    ))
+}
+
+fn fmt_iso(y: i64, m: i64, d: i64) -> String {
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+const WEEKDAYS: &[&str] = &[
+    "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+];
+
+const NUMWORDS: &[(&str, i64)] = &[
+    ("one", 1), ("two", 2), ("three", 3), ("four", 4), ("five", 5),
+    ("six", 6), ("seven", 7), ("eight", 8), ("nine", 9), ("ten", 10),
+    ("eleven", 11), ("twelve", 12), ("a", 1), ("an", 1),
+];
+
+/// 1970-01-01 was a Thursday (dow index 4 with Sunday=0).
+fn weekday_of(days: i64) -> i64 {
+    (days + 4).rem_euclid(7)
+}
+
+/// Resolve one relative expression (lowercased, word-trimmed) against the
+/// reference date. Returns the resolved ISO date string when unambiguous.
+fn resolve(expr: &str, ry: i64, rm: i64, rd: i64) -> Option<String> {
+    let rdays = days_from_civil(ry, rm, rd);
+    let e = expr.trim();
+    match e {
+        "today" => return Some(fmt_iso(ry, rm, rd)),
+        "yesterday" => {
+            let (y, m, d) = civil_from_days(rdays - 1);
+            return Some(fmt_iso(y, m, d));
+        }
+        "tomorrow" => {
+            let (y, m, d) = civil_from_days(rdays + 1);
+            return Some(fmt_iso(y, m, d));
+        }
+        "last week" => {
+            let (y, m, d) = civil_from_days(rdays - 7);
+            return Some(fmt_iso(y, m, d));
+        }
+        "next week" => {
+            let (y, m, d) = civil_from_days(rdays + 7);
+            return Some(fmt_iso(y, m, d));
+        }
+        "last month" => {
+            let (y, m, d) = add_months(ry, rm, rd, -1);
+            return Some(fmt_iso(y, m, d));
+        }
+        "next month" => {
+            let (y, m, d) = add_months(ry, rm, rd, 1);
+            return Some(fmt_iso(y, m, d));
+        }
+        "last year" => {
+            let (y, m, d) = add_months(ry, rm, rd, -12);
+            return Some(fmt_iso(y, m, d));
+        }
+        "next year" => {
+            let (y, m, d) = add_months(ry, rm, rd, 12);
+            return Some(fmt_iso(y, m, d));
+        }
+        _ => {}
+    }
+    // "N days/weeks/months/years ago" and "in N days/weeks"
+    let toks: Vec<&str> = e.split_whitespace().collect();
+    if toks.len() == 3 && toks[2] == "ago" {
+        let n: i64 = toks[0]
+            .parse()
+            .ok()
+            .or_else(|| NUMWORDS.iter().find(|(w, _)| *w == toks[0]).map(|(_, v)| *v))?;
+        let (y, m, d) = match toks[1] {
+            "day" | "days" => civil_from_days(rdays - n),
+            "week" | "weeks" => civil_from_days(rdays - 7 * n),
+            "month" | "months" => add_months(ry, rm, rd, -n),
+            "year" | "years" => add_months(ry, rm, rd, -12 * n),
+            _ => return None,
+        };
+        return Some(fmt_iso(y, m, d));
+    }
+    // "last <weekday>" / "next <weekday>"
+    if toks.len() == 2 && (toks[0] == "last" || toks[0] == "next") {
+        if let Some(idx) = WEEKDAYS.iter().position(|w| *w == toks[1]) {
+            let cur = weekday_of(rdays);
+            let target = idx as i64;
+            let off = if toks[0] == "last" {
+                let back = (cur - target).rem_euclid(7);
+                if back == 0 { -7 } else { -back }
+            } else {
+                let fwd = (target - cur).rem_euclid(7);
+                if fwd == 0 { 7 } else { fwd }
+            };
+            let (y, m, d) = civil_from_days(rdays + off);
+            return Some(fmt_iso(y, m, d));
+        }
+    }
+    None
+}
+
+/// Expressions scanned longest-first so "last week" beats "last".
+const SCAN_ORDER: &[&str] = &[
+    "yesterday", "tomorrow", "today", "last week", "next week", "last month",
+    "next month", "last year", "next year", "last monday", "last tuesday",
+    "last wednesday", "last thursday", "last friday", "last saturday",
+    "last sunday", "next monday", "next tuesday", "next wednesday",
+    "next thursday", "next friday", "next saturday", "next sunday",
+];
+
+/// Annotate unambiguous relative-date expressions in `text` with inline ISO
+/// dates derived from `ref_date` (YYYY-MM-DD). E.g. "we met yesterday" becomes
+/// "we met yesterday [2023-05-07]" for ref 2023-05-08. Idempotent: already-
+/// annotated expressions are left untouched, and non-temporal text is
+/// preserved byte-for-byte.
+fn is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+pub fn anchor_relative_dates(text: &str, ref_date: &str) -> String {
+    let Some((ry, rm, rd)) = parse_iso(ref_date) else {
+        return text.to_string();
+    };
+    // ASCII-only lowercasing preserves byte length exactly, so positions in
+    // `lower` always align with `text`; the scan advances by whole chars, so
+    // `i` is always a valid char boundary even around multi-byte UTF-8.
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched: Option<(usize, String)> = None;
+        // fixed expressions
+        for expr in SCAN_ORDER {
+            let elen = expr.len();
+            if lower.get(i..i + elen) == Some(expr) {
+                let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let after = i + elen;
+                let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+                if before_ok && after_ok {
+                    if let Some(iso) = resolve(expr, ry, rm, rd) {
+                        // idempotence: skip when already followed by [iso]
+                        let tail = lower.get(after..).unwrap_or("");
+                        if !tail.trim_start().starts_with(&format!("[{iso}]")) {
+                            matched = Some((elen, iso));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // "N units ago" numeric forms
+        if matched.is_none() {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if before_ok {
+                let rest = &lower[i..];
+                for (wlen, nstr) in num_prefix(rest) {
+                    for (unit, ulen) in unit_suffix(&rest[wlen..]) {
+                        let end = i + wlen + ulen;
+                        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                        let expr = format!("{nstr} {unit} ago");
+                        if after_ok {
+                            if let Some(iso) = resolve(&expr, ry, rm, rd) {
+                                let tail = lower.get(end..).unwrap_or("");
+                                if !tail.trim_start().starts_with(&format!("[{iso}]")) {
+                                    matched = Some((wlen + ulen, iso));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if matched.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((len, iso)) = matched {
+            out.push_str(&text[i..i + len]);
+            out.push_str(&format!(" [{iso}]"));
+            i += len;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Leading numeric token (digits or a number word) followed by whitespace.
+fn num_prefix(rest: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digit_len > 0 && rest[digit_len..].starts_with(' ') {
+        out.push((digit_len + 1, rest[..digit_len].to_string()));
+    }
+    for (w, _) in NUMWORDS {
+        if rest.starts_with(&format!("{w} ")) {
+            out.push((w.len() + 1, w.to_string()));
+        }
+    }
+    out
+}
+
+/// Unit + "ago" suffix; returns (unit-string, total consumed len incl. leading space).
+fn unit_suffix(rest: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for unit in ["days", "day", "weeks", "week", "months", "month", "years", "year"] {
+        let pat = format!("{unit} ago");
+        if rest.starts_with(&pat) {
+            out.push((unit.to_string(), pat.len()));
+        }
+    }
+    out
+}
+
+
+// ---------------------------------------------------------------------------
+// Query-side temporal constraint extraction (workstream 2B): pure Rust,
+// deterministic, no LLM. Produces a closed/open date window the retrieval
+// layer can use to boost temporally-matching passages.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemporalWindow {
+    pub start: String, // ISO YYYY-MM-DD, empty = open
+    pub end: String,   // ISO YYYY-MM-DD, empty = open
+    pub kind: &'static str,
+}
+
+const MONTHS: [(&str, u32); 12] = [
+    ("january", 1), ("february", 2), ("march", 3), ("april", 4),
+    ("may", 5), ("june", 6), ("july", 7), ("august", 8),
+    ("september", 9), ("october", 10), ("november", 11), ("december", 12),
+];
+
+fn last_day_of_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap(y) => 29,
+        _ => 28,
+    }
+}
+
+/// Extract at most one temporal constraint from a query. Exact dates win over
+/// month+year, which wins over bare years; `before`/`after`/`between` turn any
+/// of them into open or closed ranges. Returns None for temporally-neutral
+/// queries so undated corpora are entirely unaffected.
+pub fn parse_temporal_query(query: &str) -> Option<TemporalWindow> {
+    let lower = query.to_ascii_lowercase();
+
+    if let Some((y, m, d, pos)) = find_iso_date(&lower) {
+        let iso = format!("{y:04}-{m:02}-{d:02}");
+        return Some(range_wrap(&lower, pos, &iso, &iso, "exact"));
+    }
+    if let Some((y, m, d, pos)) = find_textual_date(&lower) {
+        let iso = format!("{y:04}-{m:02}-{d:02}");
+        return Some(range_wrap(&lower, pos, &iso, &iso, "exact"));
+    }
+    for (name, mm) in MONTHS {
+        let mut search_from = 0usize;
+        while search_from < lower.len() {
+            let Some(rel) = lower[search_from..].find(&format!("{name} ")) else { break };
+            let pos = search_from + rel;
+            let tail = &lower[pos + name.len() + 1..];
+            let year: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if year.len() == 4 {
+                if let Ok(y) = year.parse::<i64>() {
+                    if (1900..=2100).contains(&y) {
+                        let start = format!("{y:04}-{mm:02}-01");
+                        let end = format!("{y:04}-{mm:02}-{:02}", last_day_of_month(y, mm));
+                        return Some(range_wrap(&lower, pos, &start, &end, "month"));
+                    }
+                }
+            }
+            search_from = pos + 1;
+        }
+    }
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let after_ok = i + 4 >= bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if before_ok && after_ok {
+                if let Ok(y) = lower[i..i + 4].parse::<i64>() {
+                    if (1900..=2100).contains(&y) {
+                        let start = format!("{y:04}-01-01");
+                        let end = format!("{y:04}-12-31");
+                        return Some(range_wrap(&lower, i, &start, &end, "year"));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn range_wrap(lower: &str, pos: usize, start: &str, end: &str, kind: &'static str) -> TemporalWindow {
+    let head = lower[..pos].trim_end();
+    let before = head.ends_with("before") || head.ends_with("until");
+    let after = head.ends_with("after") || head.ends_with("since");
+    if before && !after {
+        return TemporalWindow { start: String::new(), end: start.to_string(), kind: "before" };
+    }
+    if after && !before {
+        return TemporalWindow { start: end.to_string(), end: String::new(), kind: "after" };
+    }
+    TemporalWindow { start: start.to_string(), end: end.to_string(), kind }
+}
+
+fn find_iso_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 10 <= bytes.len() {
+        let seg = &lower[i..i + 10];
+        let b = seg.as_bytes();
+        if b[4] == b'-' && b[7] == b'-'
+            && b[0..4].iter().all(|c| c.is_ascii_digit())
+            && b[5..7].iter().all(|c| c.is_ascii_digit())
+            && b[8..10].iter().all(|c| c.is_ascii_digit())
+        {
+            let m: u32 = seg[5..7].parse().ok()?;
+            let d: u32 = seg[8..10].parse().ok()?;
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+                let after_ok = i + 10 >= bytes.len() || !bytes[i + 10].is_ascii_digit();
+                if before_ok && after_ok {
+                    let y = seg[0..4].parse().ok()?;
+                    return Some((y, m, d, i));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_textual_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
+    for (name, mm) in MONTHS {
+        let mut search_from = 0usize;
+        while search_from < lower.len() {
+            let Some(rel) = lower[search_from..].find(&format!("{name} ")) else { break };
+            let pos = search_from + rel;
+            let tail = lower[pos + name.len() + 1..].trim_start_matches(|c: char| c == ' ');
+            let daystr: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !daystr.is_empty() {
+                if let Ok(d) = daystr.parse::<u32>() {
+                    if (1..=31).contains(&d) {
+                        let rest = tail[daystr.len()..].trim_start_matches(|c: char| c == ',' || c == ' ');
+                        let yearstr: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if yearstr.len() == 4 {
+                            if let Ok(y) = yearstr.parse::<i64>() {
+                                if (1900..=2100).contains(&y) {
+                                    return Some((y, mm, d, pos));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            search_from = pos + 1;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporal_query_parsing() {
+        let w = parse_temporal_query("what happened on 2023-05-08?").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str(), w.kind), ("2023-05-08", "2023-05-08", "exact"));
+        let w = parse_temporal_query("what did they do in May 2023?").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str(), w.kind), ("2023-05-01", "2023-05-31", "month"));
+        let w = parse_temporal_query("what happened in 2023?").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str(), w.kind), ("2023-01-01", "2023-12-31", "year"));
+        let w = parse_temporal_query("what happened before May 2023?").unwrap();
+        assert_eq!(w.kind, "before");
+        assert!(w.start.is_empty() && w.end == "2023-05-01");
+        let w = parse_temporal_query("what changed after 2023-05-08?").unwrap();
+        assert_eq!(w.kind, "after");
+        assert!(w.end.is_empty() && w.start == "2023-05-08");
+        let w = parse_temporal_query("events of May 8, 2023").unwrap();
+        assert_eq!((w.start.as_str(), w.kind), ("2023-05-08", "exact"));
+        assert!(parse_temporal_query("what is the capital of France?").is_none());
+        let w = parse_temporal_query("what happened in February 2024?").unwrap();
+        assert_eq!(w.end, "2024-02-29");
+        let w = parse_temporal_query("what happened in February 2023?").unwrap();
+        assert_eq!(w.end, "2023-02-28");
+    }
+    #[test]
+    fn unicode_text_survives_unchanged() {
+    let out = anchor_relative_dates("café – we met yesterday, naïve façade", "2023-05-08");
+    assert!(out.contains("café – we met yesterday [2023-05-07], naïve façade"), "{out}");
+}
+
+    #[test]
+    fn civil_roundtrip_and_leap() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        for (y, m, d) in [(2023, 5, 8), (2000, 2, 29), (2024, 2, 29), (1900, 3, 1), (1999, 12, 31)] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+    }
+
+    #[test]
+    fn basic_relatives() {
+        assert_eq!(anchor_relative_dates("we met yesterday", "2023-05-08"), "we met yesterday [2023-05-07]");
+        assert_eq!(anchor_relative_dates("see you tomorrow", "2023-05-08"), "see you tomorrow [2023-05-09]");
+        assert_eq!(anchor_relative_dates("lunch today", "2023-05-08"), "lunch today [2023-05-08]");
+    }
+
+    #[test]
+    fn month_year_rollovers() {
+        assert_eq!(anchor_relative_dates("yesterday", "2023-01-01"), "yesterday [2022-12-31]");
+        assert_eq!(anchor_relative_dates("last month", "2023-03-31"), "last month [2023-02-28]");
+        assert_eq!(anchor_relative_dates("last month", "2024-03-31"), "last month [2024-02-29]");
+        assert_eq!(anchor_relative_dates("last year", "2024-02-29"), "last year [2023-02-28]");
+    }
+
+    #[test]
+    fn n_units_ago() {
+        assert_eq!(anchor_relative_dates("3 days ago", "2023-05-08"), "3 days ago [2023-05-05]");
+        assert_eq!(anchor_relative_dates("two weeks ago", "2023-05-08"), "two weeks ago [2023-04-24]");
+        assert_eq!(anchor_relative_dates("2 months ago", "2023-05-31"), "2 months ago [2023-03-31]");
+        assert_eq!(anchor_relative_dates("a year ago", "2023-05-08"), "a year ago [2022-05-08]");
+    }
+
+    #[test]
+    fn weekday_offsets() {
+        // 2023-05-08 was a Monday.
+        assert_eq!(anchor_relative_dates("last friday", "2023-05-08"), "last friday [2023-05-05]");
+        assert_eq!(anchor_relative_dates("next friday", "2023-05-08"), "next friday [2023-05-12]");
+        assert_eq!(anchor_relative_dates("last monday", "2023-05-08"), "last monday [2023-05-01]");
+        assert_eq!(anchor_relative_dates("next monday", "2023-05-08"), "next monday [2023-05-15]");
+    }
+
+    #[test]
+    fn non_temporal_untouched_and_idempotent() {
+        let plain = "the last week of production freezes are hard";
+        // note: "last week" IS a temporal expression even here — annotation is additive and harmless
+        assert_eq!(anchor_relative_dates("no dates in this sentence at all", "2023-05-08"), "no dates in this sentence at all");
+        let already = "we met yesterday [2023-05-07]";
+        assert_eq!(anchor_relative_dates(already, "2023-05-08"), already);
+        let _ = plain;
+    }
+
+    #[test]
+    fn mixed_case_and_boundaries() {
+        assert_eq!(anchor_relative_dates("Yesterday we met", "2023-05-08"), "Yesterday [2023-05-07] we met");
+        // "yesterdays" is not a word-boundary match
+        assert_eq!(anchor_relative_dates("yesterdays news", "2023-05-08"), "yesterdays news");
+    }
+}

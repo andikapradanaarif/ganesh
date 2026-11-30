@@ -115,11 +115,16 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
         }
         "open_citation" => {
             let token = args.get("citation").and_then(Value::as_str).unwrap_or("");
-            let url = match std::env::var("GANESH_API_KEY") {
-                Ok(key) if !key.is_empty() => format!("{base}/v1/citations/{token}?key={key}"),
-                _ => format!("{base}/v1/citations/{token}"),
-            };
-            match ureq::get(&url).call() {
+            let url = format!("{base}/v1/citations/{token}");
+            // Credentials travel in the header, never in the URL query string
+            // (URLs end up in proxy/server logs; keys must not).
+            let mut req = ureq::get(&url);
+            if let Ok(key) = std::env::var("GANESH_API_KEY") {
+                if !key.is_empty() {
+                    req = req.set("X-Ganesh-Key", &key);
+                }
+            }
+            match req.call() {
                 Ok(resp) => match resp.into_json::<Value>() {
                     Ok(v) => tool_text(&serde_json::to_string(&v).unwrap()),
                     Err(e) => tool_error(&format!("decode: {e}")),

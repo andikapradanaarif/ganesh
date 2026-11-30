@@ -137,8 +137,18 @@ pub fn run_scenario(corpus_dir: &str, scenario_path: &str) -> i32 {
                     ok = ok && !revs.contains(&unwanted.as_str().unwrap().to_string());
                 }
             }
+            // REST/MCP parity: the same query over the real ganesh-mcp bridge
+            // must return the identical status and ordered revision list.
+            let mut mcp = crate::mcpx::Mcp::spawn(rest, es["key"].as_str().unwrap());
+            let mr = mcp.search(es["query"].as_str().unwrap(), es.get("as_of").and_then(Value::as_str));
+            let mstatus = mr.get("status").and_then(Value::as_str).unwrap_or("missing");
+            let mrevs: Vec<String> = mr.get("passages").and_then(Value::as_array)
+                .map(|ps| ps.iter().filter_map(|p| p.get("revision").and_then(Value::as_str).map(String::from)).collect())
+                .unwrap_or_default();
+            let parity = mstatus == status && mrevs == revs;
+            ok = ok && parity;
             let name = es.get("name").and_then(Value::as_str).unwrap_or("expect_search");
-            println!("  [{}] {name} — status {status} revs {:?}", if ok { "PASS" } else { "FAIL" }, revs);
+            println!("  [{}] {name} — status {status} revs {:?} mcp-parity {parity}", if ok { "PASS" } else { "FAIL" }, revs);
             if ok { passed += 1; }
         }
         if let Some(ec) = step.get("expect_citation") {
@@ -146,8 +156,11 @@ pub fn run_scenario(corpus_dir: &str, scenario_path: &str) -> i32 {
             let rest = &server.as_ref().expect("server running").rest;
             let token = first_passage_token(&db_path, ec["revision"].as_str().unwrap());
             let got = rest_open(rest, ec["key"].as_str().unwrap(), &token);
+            let mut mcp = crate::mcpx::Mcp::spawn(rest, ec["key"].as_str().unwrap());
+            let mres = mcp.open(&token);
+            let mgot = mres.get("passage_id").is_some() || mres.get("verbatim").is_some();
             let want = ec["openable"].as_bool().unwrap();
-            let ok = got == want;
+            let ok = got == want && mgot == want;
             let name = ec.get("name").and_then(Value::as_str).unwrap_or("expect_citation");
             println!("  [{}] {name} — openable {got} want {want}", if ok { "PASS" } else { "FAIL" });
             if ok { passed += 1; }
