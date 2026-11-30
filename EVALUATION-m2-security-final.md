@@ -6,7 +6,7 @@
 
 | check | result |
 |---|---|
-| `cargo test --release --workspace` | **94 passed / 0 failed**, zero warnings |
+| `cargo test --release --workspace` | **98 passed / 0 failed**, zero warnings |
 | m2-lifecycle | **37/37**, exit 0 |
 | web-acceptance | **21/21**, exit 0 |
 | lifecheck xfer-v1 / xfer-v2 | **14/14 / 10/10**, exit 0 |
@@ -17,7 +17,7 @@
 | xfer-v1 | 15/16 + 4/6 |
 | xfer-v2 | 11/16 + 4/6 |
 
-Test-count delta vs the frozen scorecard's 69: security HTTP integration tests (4), width-independent conflict-detection units, embed-dot guard, plus the hardening rounds' isolation/grounding/tombstone tests. Web-acceptance 19/19 → 21/21 reflects the post-freeze correction effective-at-creation and correction-not-retroactive checks.
+Test-count delta vs the frozen scorecard's 69: security HTTP integration tests (7 — key non-exposure, ownership gates, selective revocation, mandatory concurrency, credential-migration redaction, the mixed full/partial-chain false-conflict probe, the absent-watermark startup rebuild), width-independent conflict-detection units, chain-lineage units, embed-dot guard, plus the hardening rounds' isolation/grounding/tombstone tests. Web-acceptance 19/19 → 21/21 reflects the post-freeze correction effective-at-creation and correction-not-retroactive checks.
 
 ## Security-final round decision notes
 
@@ -29,4 +29,4 @@ Test-count delta vs the frozen scorecard's 69: security HTTP integration tests (
 
 **Embedding validity is the pair (width, model identity).** Startup treats an absent or unparsable watermark as invalid — the uncertain state, never a valid one — and rebuilds. Dimension alone cannot detect a same-dimension model swap, so `kv_meta` persists the embedder weights hash alongside the width; either mismatch forces re-embedding. `embed::dot` returns 0.0 on mismatched widths as defense-in-depth only; the startup validation is the real guarantee.
 
-**Conditional residual documented.** Pre-fix databases written by the vulnerable version may carry bearer keys in `author`/audit rows — addressed by the startup migration above. Deployments that never ran a pre-fix server against real content have no exposure.
+**Conditional residual documented.** Pre-fix databases written by the vulnerable version may carry bearer keys in `author`/audit rows — addressed by the startup migration above. The migration matches only keys present in the current policy configuration; a key rotated out of config before upgrade cannot be matched and any rows carrying it stay exposed. Because any key ever written to a pre-fix store is compromised by that fact alone, **operators upgrading a pre-fix deployment should rotate all owner keys as a matter of course** — redaction protects read surfaces, rotation closes the credential itself. Deployments that never ran a pre-fix server against real content have no exposure.

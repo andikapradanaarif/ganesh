@@ -56,7 +56,7 @@ export GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VER
 
 ```
 cargo build --release --workspace
-cargo test --release --workspace    # 94 passed / 0 failed on main
+cargo test --release --workspace    # 98 passed / 0 failed on main
 ```
 
 ## Running the benchmarks (offline, frozen inputs)
@@ -164,4 +164,4 @@ no-op, reused revision ID with different bytes is an error); binding-collapse
 markers survive QA-span writes; negative QA margins graduate to uncertainty
 instead of suppressing evidence; diversity capping preserves exact top-3
 gate behavior. `cargo test` covers these plus the retrieval, temporal,
-conflict-resolution and lifecycle units — 94 tests, all passing.
+conflict-resolution and lifecycle units — 98 tests, all passing.
