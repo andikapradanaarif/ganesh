@@ -56,7 +56,7 @@ export GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VER
 
 ```
 cargo build --release --workspace
-cargo test --release --workspace    # 69 passed / 0 failed on main
+cargo test --release --workspace    # 104 passed / 0 failed on main
 ```
 
 ## Running the benchmarks (offline, frozen inputs)
@@ -83,7 +83,9 @@ target/release/ganesh-bench lifecycle     # 37/37 PASS on main
 
 The full evaluation protocol, per-question evidence, model A/B measurements
 and honest remaining gaps are documented in
-[`EVALUATION-m2-final.md`](EVALUATION-m2-final.md).
+[`EVALUATION-m2-final.md`](EVALUATION-m2-final.md) (frozen measurement record);
+current operational status is in
+[`EVALUATION-m2-security-final.md`](EVALUATION-m2-security-final.md).
 
 ## Verified results (M2 final, zero provider calls)
 
@@ -101,7 +103,7 @@ on; serial execution; full methodology and per-question rows in
 | v6-broad | 21/24 + 6/6 | 0 |
 | m2-lifecycle (incl. revocation) | 37/37 | — |
 | lifecheck REST+MCP parity | 14/14 · 10/10 | — |
-| web-acceptance | 19/19 | — |
+| web-acceptance | 21/21 | — |
 
 ### LoCoMo — full 10-conversation corpus (1,986 QA, top_k=10)
 
@@ -150,7 +152,9 @@ GANESH_REST_URL=http://127.0.0.1:4315 target/release/ganesh-mcp   # stdio JSON-R
   stage gates.
 - `EVALUATION-m2-final.md` — authoritative model inventory, full
   before/after scorecards, benchmark evidence, root-cause analyses and the
-  honest remaining-gaps list.
+  honest remaining-gaps list (frozen measurement record).
+- `EVALUATION-m2-security-final.md` — current operational status: verification
+  matrix, security-round decision notes, upgrade remediation behavior.
 
 ## Verification properties under test
 
@@ -160,4 +164,4 @@ no-op, reused revision ID with different bytes is an error); binding-collapse
 markers survive QA-span writes; negative QA margins graduate to uncertainty
 instead of suppressing evidence; diversity capping preserves exact top-3
 gate behavior. `cargo test` covers these plus the retrieval, temporal,
-conflict-resolution and lifecycle units — 69 tests, all passing.
+conflict-resolution and lifecycle units — 104 tests, all passing.

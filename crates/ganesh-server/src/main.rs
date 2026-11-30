@@ -25,9 +25,11 @@ pub struct Policy {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct KeyEntry {
+    /// Non-secret installation label — the ONLY caller identity ever
+    /// recorded in revision authorship or audit detail. The bearer key
+    /// string itself must never be persisted or exposed.
     #[serde(default)]
-    #[allow(dead_code)]
-    installation: String,
+    pub installation: String,
     #[serde(default)]
     projects: Vec<String>,
     /// Owner keys may use the owner inspection/correction/deletion API and UI.
@@ -48,6 +50,15 @@ impl Policy {
             }
         }
         projects
+    }
+
+    /// Owned projects: the key's raw project list with NO implicit "public".
+    /// Ownership is the mutation authority primitive for correct/withdraw/
+    /// revoke/delete — distinct from read visibility (`resolve`), because
+    /// public is a visibility domain, not an ownership domain. A key that
+    /// legitimately administers public content must list "public" explicitly.
+    pub fn owned_projects(&self, key: Option<&str>) -> Vec<String> {
+        key.and_then(|k| self.keys.get(k)).map(|e| e.projects.clone()).unwrap_or_default()
     }
 }
 
@@ -83,6 +94,54 @@ async fn main() {
         None => Policy { keys: HashMap::new() },
     };
     let store = Store::open(std::path::Path::new(&db_path)).expect("open store");
+    // Pre-fix credential remediation: databases written before the credential
+    // -hygiene round can carry raw bearer keys in revisions.author and audit
+    // detail. Exact configured-key matches are redacted to the key's
+    // installation label once at startup — upgrade remediation is automatic
+    // rather than operator-manual. Keys are installation-scoped secrets, so
+    // exact-match replacement cannot collide with legitimate content.
+    {
+        let mut redacted = 0usize;
+        for (key, entry) in &policy.keys {
+            let label = {
+                let t = entry.installation.trim();
+                if t.is_empty() { "owner".to_string() } else { t.to_string() }
+            };
+            redacted += store
+                .conn
+                .execute("UPDATE revisions SET author = ?1 WHERE author = ?2", rusqlite::params![label, key])
+                .unwrap_or(0);
+            // Audit detail is prose, not a column exact-match — but naive
+            // substring REPLACE would also rewrite the key when it appears
+            // inside a LONGER token (key-alpha inside key-alphabet), altering
+            // unrelated audit text. Token-boundary replacement: only exact
+            // key occurrences delimited by non-token characters count.
+            let mut stmt = store
+                .conn
+                .prepare("SELECT rowid, detail FROM audit_events WHERE instr(detail, ?1) > 0")
+                .expect("audit scan");
+            let rows: Vec<(i64, String)> = stmt
+                .query_map(rusqlite::params![key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("audit rows")
+                .flatten()
+                .collect();
+            for (rowid, detail) in rows {
+                let redacted_detail = redact_token(&detail, key, &label);
+                if redacted_detail != detail {
+                    redacted += store
+                        .conn
+                        .execute(
+                            "UPDATE audit_events SET detail = ?1 WHERE rowid = ?2",
+                            rusqlite::params![redacted_detail, rowid],
+                        )
+                        .unwrap_or(0);
+                }
+            }
+        }
+        if redacted > 0 {
+            eprintln!("credential remediation: redacted {redacted} pre-fix row(s) bearing raw key material");
+        }
+    }
     // Stale-index recovery: the post-correction rebuild is best-effort, so a
     // crash or failure there must not leave content permanently invisible to
     // FTS/dense retrieval. Passage rows are the system of record; when the
@@ -94,6 +153,65 @@ async fn main() {
         if passages > 0 && fts != passages {
             eprintln!("index stale (passages {passages}, fts {fts}) — rebuilding");
             store.rebuild_index().expect("startup index rebuild");
+        }
+        // Embedding-validity validation: import-time checks only fire when a
+        // rebuild happens to run, so a model swap — or a store indexed while
+        // the embedder was unavailable — would silently keep serving stale or
+        // absent vectors with the FTS count still matching. An ABSENT or
+        // unparsable watermark is the dangerous uncertain state, not a valid
+        // one: there is no evidence the embeddings were ever correct, so the
+        // only sound response is the (idempotent) rebuild that establishes
+        // it. Validity is the pair (width, model identity) — dimension alone
+        // cannot detect a same-dimension model swap.
+        if passages > 0 && ganesh_core::embed::available() {
+            let stored_dim: Option<usize> = store
+                .conn
+                .query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get::<_, String>(0))
+                .ok()
+                .and_then(|v| v.parse().ok());
+            let stored_model: Option<String> = store
+                .conn
+                .query_row("SELECT value FROM kv_meta WHERE key = 'embed_model'", [], |r| r.get::<_, String>(0))
+                .ok();
+            let active_dim = ganesh_core::embed::model_dim();
+            let active_model = ganesh_core::embed::model_hash();
+            // Completeness is part of validity: correct watermarks over
+            // partial embeddings is exactly what a crash between batch start
+            // and finish leaves behind, and watermark comparison alone can
+            // never see it. Every passage must carry an embedding row, and
+            // every row must be exactly dim*4 bytes (f32 width) — a truncated
+            // or foreign-width blob is silently wrong recall.
+            let missing: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM passages p LEFT JOIN embeddings e ON e.passage_id = p.id WHERE e.passage_id IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let malformed: i64 = if active_dim > 0 {
+                store
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
+                        rusqlite::params![(active_dim * 4) as i64],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let invalid = active_dim > 0
+                && (stored_dim != Some(active_dim)
+                    || stored_model.as_deref() != Some(active_model.as_str())
+                    || missing > 0
+                    || malformed > 0);
+            if invalid {
+                eprintln!(
+                    "embedding validity unestablished, stale or incomplete (dim {stored_dim:?} vs {active_dim}, model {stored_model:?} vs {active_model}, missing rows {missing}, malformed rows {malformed}) — rebuilding index"
+                );
+                store.rebuild_index().expect("startup embedding-validity rebuild");
+            }
         }
     }
     let state = Arc::new(AppState {
@@ -111,6 +229,7 @@ async fn main() {
         .route("/v1/revisions/:id/timeline", get(owner::revision_timeline_handler))
         .route("/v1/revisions/:id/correct", post(owner::correct_revision_handler))
         .route("/v1/revisions/:id/withdraw", post(owner::withdraw_revision_handler))
+        .route("/v1/revisions/:id/revoke", post(owner::revoke_revision_handler))
         .route("/v1/sources/:id", axum::routing::delete(owner::delete_source_handler))
         .route("/ui", get(owner::ui_handler))
         .with_state(state);
@@ -338,4 +457,31 @@ mod tests {
         assert_eq!(query_scope_of("what happened in production", &staging_only), "production");
         assert_eq!(query_scope_of("staging deployment rule", &[]), "staging");
     }
+}
+
+/// Replace occurrences of `key` in `text` with `label`, but only where the
+/// key appears as a whole token — bounded on both sides by start/end of
+/// string or a character outside the bearer-token alphabet. Substring
+/// matches inside longer tokens (key-alpha inside key-alphabet2) are left
+/// untouched: they are not the configured key.
+fn redact_token(text: &str, key: &str, label: &str) -> String {
+    fn token_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '-' || c == '_'
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(key) {
+        let before_ok = rest[..pos].chars().last().map_or(true, |c| !token_char(c));
+        let after = &rest[pos + key.len()..];
+        let after_ok = after.chars().next().map_or(true, |c| !token_char(c));
+        if before_ok && after_ok {
+            out.push_str(&rest[..pos]);
+            out.push_str(label);
+        } else {
+            out.push_str(&rest[..pos + key.len()]);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }

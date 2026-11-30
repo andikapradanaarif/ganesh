@@ -41,7 +41,14 @@ fn main() {
                     }));
                 }
             }
-            "notifications/initialized" | "ping" => {}
+            "notifications/initialized" => {}
+            "ping" => {
+                // JSON-RPC ping is a request, not a notification: when it
+                // carries an id the client expects an (empty) result.
+                if let Some(id) = id {
+                    respond(&mut out, id, json!({}));
+                }
+            }
             "tools/list" => {
                 if let Some(id) = id {
                     respond(&mut out, id, json!({
@@ -95,11 +102,6 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
         "search_context" => {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
             let mut body = json!({ "query": query });
-            if let Ok(key) = std::env::var("GANESH_API_KEY") {
-                if !key.is_empty() {
-                    body["key"] = json!(key);
-                }
-            }
             if let Some(as_of) = args.get("as_of").and_then(Value::as_str) {
                 body["as_of"] = json!(as_of);
             }
@@ -109,7 +111,16 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
             if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
                 body["top_k"] = json!(top_k);
             }
-            match ureq::post(&format!("{base}/v1/search")).send_json(body) {
+            // Credentials travel in the header, never in the JSON body:
+            // request bodies are logged, cached and forwarded far more
+            // casually than headers, and a key in a body field is a key at rest.
+            let mut req = ureq::post(&format!("{base}/v1/search"));
+            if let Ok(key) = std::env::var("GANESH_API_KEY") {
+                if !key.is_empty() {
+                    req = req.set("X-Ganesh-Key", &key);
+                }
+            }
+            match req.send_json(body) {
                 Ok(resp) => match resp.into_json::<Value>() {
                     Ok(v) => tool_text(&serde_json::to_string(&v).unwrap()),
                     Err(e) => tool_error(&format!("decode: {e}")),

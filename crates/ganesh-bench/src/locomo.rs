@@ -367,7 +367,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             // Citation integrity spot check on the first returned passage.
             if let Some(tok) = resp["passages"].as_array().and_then(|a| a.first()).and_then(|p| p["citation"].as_str()) {
                 cites_checked += 1;
-                if ureq::get(&format!("{}/v1/citations/{tok}?key=owner-key", server.rest)).call().is_ok() {
+                if ureq::get(&format!("{}/v1/citations/{tok}", server.rest)).set("X-Ganesh-Key", "owner-key").call().is_ok() {
                     cites_ok += 1;
                 }
             }

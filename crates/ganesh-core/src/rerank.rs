@@ -1,8 +1,8 @@
 //! Local cross-encoder passage reranker — INT8 ONNX Runtime edition.
 //!
 //! Frozen configuration:
-//! - Model: cross-encoder/ms-marco-MiniLM-L-6-v2, dynamic INT8 ONNX
-//!   (temsa/ms-marco-MiniLM-L-6-v2-onnx-cpu-qint8, sha256 logged per report).
+//! - Model: cross-encoder/ms-marco-MiniLM-L-12-v2, dynamic INT8 ONNX
+//!   (sha256 logged per report).
 //! - Runtime: ONNX Runtime CPU execution provider via `ort`, zero network at
 //!   runtime, no provider calls.
 //! - Input pair: [CLS] question [SEP] passage [SEP]. Question truncated to 64

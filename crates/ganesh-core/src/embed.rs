@@ -180,7 +180,13 @@ pub fn embed_one(text: &str) -> Option<Vec<f32>> {
 }
 
 /// Cosine similarity of L2-normalized vectors = dot product.
+/// Mismatched lengths return 0.0 rather than silently computing a truncated
+/// dot: a truncated comparison of different-width vectors is not a cosine
+/// similarity of anything and must never rank as one.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
@@ -188,6 +194,42 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// keys its embedding table validity on this.
 pub fn model_dim() -> usize {
     MODEL.get_or_init(load).as_ref().map(|e| e.dim).unwrap_or(0)
+}
+
+/// sha256 prefix of the active embedder weights — the model-identity half of
+/// embedding validity. Dimension alone cannot detect a same-dimension model
+/// swap; the hash can. "missing"/empty when unavailable.
+pub fn model_hash() -> String {
+    // Model identity is the input-affecting BUNDLE, not the weights alone:
+    // a tokenizer or config change alters embedding inputs just as surely as
+    // a weights swap, so all three feed the hash in fixed order, each framed
+    // by its file name so ordering is unambiguous.
+    use sha2::Digest;
+    let dir = model_dir();
+    let mut h = sha2::Sha256::new();
+    use std::io::Read;
+    let mut any = false;
+    for name in ["config.json", "model-int8.onnx", "tokenizer.json"] {
+        let path = format!("{dir}/{name}");
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        any = true;
+        h.update(name.as_bytes());
+        let mut buf = [0u8; 65536];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => h.update(&buf[..n]),
+                Err(_) => return "error".to_string(),
+            }
+        }
+    }
+    if !any {
+        return "missing".to_string();
+    }
+    format!("{:x}", h.finalize())[..12].to_string()
 }
 
 pub fn available() -> bool {
@@ -272,5 +314,13 @@ mod tests {
         truncate_keep_terminator(&mut ids, &mut types, &mut mask, 512);
         assert_eq!(ids[511], 102);
         assert_eq!(types[511], 1, "terminal token keeps its second-segment type id");
+    }
+    #[test]
+    fn dot_mismatched_lengths_yield_zero_not_truncated_similarity() {
+        let a = vec![1.0f32, 0.0, 0.0];
+        let b = vec![1.0f32, 0.0];
+        assert_eq!(super::dot(&a, &b), 0.0, "mismatched widths must not produce a partial dot");
+        let c = vec![1.0f32, 0.0, 0.0];
+        assert!((super::dot(&a, &c) - 1.0).abs() < 1e-6, "matched widths still compute the real dot");
     }
 }

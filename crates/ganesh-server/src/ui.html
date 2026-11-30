@@ -183,7 +183,7 @@ async function saveCorrection() {
   }
 }
 async function withdraw() {
-  if (!confirm("withdraw " + CUR + " everywhere? history stays inspectable.")) return;
+  if (!confirm("withdraw " + CUR + " everywhere? it will be hidden from all reads and inspection; deletion remains available.")) return;
   await api("/v1/revisions/" + encodeURIComponent(CUR) + "/withdraw", {
     method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify({}),
   });

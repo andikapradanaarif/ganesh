@@ -48,7 +48,7 @@ fn rest_search(rest: &str, key: &str, query: &str, as_of: Option<&str>) -> Value
 }
 
 fn rest_open(rest: &str, key: &str, token: &str) -> bool {
-    matches!(ureq::get(&format!("{rest}/v1/citations/{token}?key={key}")).call(), Ok(_))
+    matches!(ureq::get(&format!("{rest}/v1/citations/{token}")).set("X-Ganesh-Key", key).call(), Ok(_))
 }
 
 fn first_passage_token(db: &std::path::Path, revision: &str) -> String {

@@ -64,7 +64,7 @@ fn rest_search(rest: &str, key: &str, query: &str, as_of: Option<&str>, top_k: O
 }
 
 fn rest_open(rest: &str, key: &str, token: &str) -> Result<Value, u16> {
-    match ureq::get(&format!("{rest}/v1/citations/{token}?key={key}")).call() {
+    match ureq::get(&format!("{rest}/v1/citations/{token}")).set("X-Ganesh-Key", key).call() {
         Ok(resp) => Ok(resp.into_json::<Value>().unwrap_or(json!({}))),
         Err(ureq::Error::Status(code, _)) => Err(code),
         Err(_) => Err(0),

@@ -16,14 +16,35 @@ use std::sync::Arc;
 
 use crate::AppState;
 
+/// Owner authorization result: read visibility, mutation authority, and the
+/// non-secret actor label are deliberately distinct. `projects` carries the
+/// implicit public sphere for read filtering; `owned` does not — mutation
+/// authority over a revision requires its project in `owned`. `actor` is the
+/// installation label recorded in authorship/audit, NEVER the bearer key.
+pub struct OwnerAuth {
+    pub projects: Vec<String>,
+    pub owned: Vec<String>,
+    pub actor: String,
+}
+
 /// Owner authorization: the resolved key must carry `owner: true` in policy.
-fn authorize(state: &AppState, key: Option<&str>) -> Result<Vec<String>, (StatusCode, Json<Value>)> {
+fn authorize(state: &AppState, key: Option<&str>) -> Result<OwnerAuth, (StatusCode, Json<Value>)> {
     let Some(k) = key else {
         return Err((StatusCode::FORBIDDEN, Json(json!({"error": "owner credential required"}))));
     };
     let entry = state.policy.keys.get(k);
     match entry {
-        Some(e) if e.owner => Ok(state.policy.resolve(Some(k))),
+        Some(e) if e.owner => {
+            let actor = {
+                let label = e.installation.trim();
+                if label.is_empty() { "owner".to_string() } else { label.to_string() }
+            };
+            Ok(OwnerAuth {
+                projects: state.policy.resolve(Some(k)),
+                owned: state.policy.owned_projects(Some(k)),
+                actor,
+            })
+        }
         _ => Err((StatusCode::FORBIDDEN, Json(json!({"error": "owner credential required"})))),
     }
 }
@@ -47,11 +68,11 @@ pub async fn list_revisions_handler(
     headers: axum::http::HeaderMap,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
+    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
     let rows = store::list_revisions(
         &guard,
-        &projects,
+        &auth.projects,
         q.project.as_deref().unwrap_or(""),
         q.scope.as_deref().unwrap_or(""),
         q.status.as_deref().unwrap_or(""),
@@ -66,9 +87,9 @@ pub async fn revision_detail_handler(
     headers: axum::http::HeaderMap,
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
+    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
-    let rows = store::list_revisions(&guard, &projects, "", "", "", "");
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
     let Some(row) = rows.iter().find(|r| r.revision == id) else {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
     };
@@ -87,12 +108,12 @@ pub async fn revision_timeline_handler(
     headers: axum::http::HeaderMap,
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
+    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
     // Access rule: the timeline is visible only when the revision itself is
     // visible to this caller (or was before deletion — deleted revisions show
     // their purge events to the owner who is inspecting history).
-    let rows = store::list_revisions(&guard, &projects, "", "", "", "");
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
     let visible = rows.iter().any(|r| r.revision == id);
     let timeline = store::revision_timeline(&guard, &id);
     // Audit history uses the same access rules as the underlying material:
@@ -130,6 +151,10 @@ pub struct CorrectBody {
     /// correction's creation date — a correction must never rewrite reads
     /// from before it existed.
     effective_from: Option<String>,
+    /// Explicit escape hatch for correcting without an optimistic-concurrency
+    /// precondition. Omitting expected_revision_id is otherwise a 400: silent
+    /// blind corrections are exactly how stale-UI edits destroy newer work.
+    force: Option<bool>,
 }
 
 pub async fn correct_revision_handler(
@@ -139,8 +164,18 @@ pub async fn correct_revision_handler(
     Json(body): Json<CorrectBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let key = crate::key_from_headers(&headers, body.key.as_deref());
-    let projects = authorize(&state, key.as_deref())?;
-    let owner_key = key.clone().unwrap_or_default();
+    let auth = authorize(&state, key.as_deref())?;
+    // Optimistic-concurrency precondition is mandatory: a correction issued
+    // without the chain head the caller saw is a blind write, and blind
+    // writes are how stale owner UIs silently destroy newer corrections.
+    // `force: true` is the explicit, audit-marked escape hatch.
+    let forced = body.force.unwrap_or(false);
+    if body.expected_revision_id.is_none() && !forced {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "expected_revision_id required: pass the chain head you saw, or force: true to override"})),
+        ));
+    }
     // Caller-supplied effective_from is lexicographically compared against
     // as_of dates, so it must be a real YYYY-MM-DD date — same validation as
     // as_of itself.
@@ -157,10 +192,17 @@ pub async fn correct_revision_handler(
     }
     let mut guard = state.store.lock().unwrap();
 
-    let rows = store::list_revisions(&guard, &projects, "", "", "", "");
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
     let Some(orig) = rows.iter().find(|r| r.revision == id).cloned() else {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
     };
+    // Mutation authority keys on OWNERSHIP: visibility (public sphere or an
+    // audience share) must never confer the right to alter another owner's
+    // revision. 404 rather than 403 — existence of the revision is itself
+    // not revealed beyond what reads already disclose.
+    if !auth.owned.iter().any(|p| *p == orig.project) {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
+    }
 
     // Optimistic concurrency: resolve the chain head; if it differs from what
     // the caller expects, the item changed while open — 409 with the newer payload.
@@ -168,7 +210,7 @@ pub async fn correct_revision_handler(
     let head = if succ.is_empty() { id.clone() } else { succ };
     if let Some(expected) = &body.expected_revision_id {
         if *expected != head {
-            let rows2 = store::list_revisions(&guard, &projects, "", "", "", "");
+            let rows2 = store::list_revisions(&guard, &auth.projects, "", "", "", "");
             let newer = rows2.iter().find(|r| r.revision == head);
             return Err((
                 StatusCode::CONFLICT,
@@ -232,7 +274,7 @@ pub async fn correct_revision_handler(
         }),
         effective_until: None,
         occurred_at: Some(ganesh_core::types::now_iso()),
-        author: owner_key.clone(),
+        author: auth.actor.clone(),
         source_type: orig.source_type.clone(),
         project: orig.project.clone(),
         // Normalize owner-written scopes (trim + lowercase): the free-text UI
@@ -250,7 +292,12 @@ pub async fn correct_revision_handler(
         audience: orig.audience.clone(),
         supports: vec![],
     };
-    let detail = format!("owner {owner_key} corrected {head}: {}", body.reason.as_deref().unwrap_or(""));
+    let detail = format!(
+        "{}{} corrected {head}: {}",
+        if forced { "[forced] " } else { "" },
+        auth.actor,
+        body.reason.as_deref().unwrap_or("")
+    );
     let outcome = {
         let store_ref: &mut Store = &mut guard;
         // Correction import and its audit record commit in one transaction —
@@ -285,14 +332,61 @@ pub async fn withdraw_revision_handler(
     Json(body): Json<WithdrawBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let key = crate::key_from_headers(&headers, body.key.as_deref());
-    let projects = authorize(&state, key.as_deref())?;
+    let auth = authorize(&state, key.as_deref())?;
     let guard = state.store.lock().unwrap();
-    let rows = store::list_revisions(&guard, &projects, "", "", "", "");
-    if !rows.iter().any(|r| r.revision == id) {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
+    let orig = rows.iter().find(|r| r.revision == id);
+    // Ownership-keyed mutation authority, same rule as correct/delete:
+    // a share recipient must never withdraw the owner's revision.
+    match orig {
+        Some(row) if auth.owned.iter().any(|p| *p == row.project) => {}
+        _ => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"})))),
     }
     match store::withdraw_revision(&guard, &id) {
         Ok(()) => Ok(Json(json!({"status": "withdrawn", "revision": id}))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct RevokeBody {
+    key: Option<String>,
+    /// Target project whose access is revoked — selective revocation, the
+    /// per-project primitive withdrawal generalizes. Required.
+    project: Option<String>,
+    reason: Option<String>,
+}
+
+/// Selective revocation: remove one project's access to a revision while
+/// other projects retain it. Owner-authenticated, ownership-checked on the
+/// revision's owning project — a share recipient can never revoke access to
+/// someone else's material.
+pub async fn revoke_revision_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<RevokeBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let key = crate::key_from_headers(&headers, body.key.as_deref());
+    let auth = authorize(&state, key.as_deref())?;
+    let target = body.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let Some(target) = target else {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "project required: the project whose access is revoked"}))));
+    };
+    let guard = state.store.lock().unwrap();
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
+    let orig = rows.iter().find(|r| r.revision == id);
+    match orig {
+        Some(row) if auth.owned.iter().any(|p| *p == row.project) => {}
+        _ => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"})))),
+    }
+    let actor_detail = format!(
+        "{}: {}",
+        auth.actor,
+        body.reason.as_deref().unwrap_or("")
+    );
+    match store::revoke_with_actor(&guard, &id, target, &actor_detail) {
+        Ok(()) => Ok(Json(json!({"status": "revoked", "revision": id, "project": target}))),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
     }
 }
@@ -303,7 +397,7 @@ pub async fn delete_source_handler(
     headers: axum::http::HeaderMap,
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let projects = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
+    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
     // Deletion authority keys on OWNERSHIP, not visibility: every revision
     // of the source must belong to a project in the caller's key. Read-grant
@@ -311,7 +405,9 @@ pub async fn delete_source_handler(
     // or audience-shared source was shared WITH destroy the owner's data,
     // and it would deadlock retention compliance because withdrawal makes a
     // revision invisible to its own owner. 404 keeps existence hidden.
-    let (total, non_owned) = store::source_deletion_authority(&guard, &id, &projects);
+    // Note: `owned` excludes the implicit public sphere — a key administers
+    // public content only when "public" is explicitly in its project list.
+    let (total, non_owned) = store::source_deletion_authority(&guard, &id, &auth.owned);
     if total == 0 || non_owned > 0 {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "source not found or not visible"}))));
     }
