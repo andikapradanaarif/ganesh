@@ -439,3 +439,40 @@ fn mixed_full_partial_chain_never_false_conflicts() {
     assert_eq!(s["status"].as_str(), Some("conflicting_evidence"),
         "independent positions must still conflict: {s}");
 }
+
+#[test]
+fn startup_rebuilds_when_embedding_watermark_absent() {
+    // The review's reproduction: indexed passages, but no embed_dim/embed_model
+    // watermark and no embedding rows — a store indexed while the embedder was
+    // unavailable, or upgraded from a pre-watermark version. The FTS count
+    // matches the passage count, so the older stale-index check cannot fire;
+    // without strict validation the server would serve BM25-only retrieval
+    // silently. Startup must treat the absent watermark as invalid and rebuild.
+    let dir = tmpdir("nowatermark");
+    let db = dir.join("test.db");
+    seed(&db);
+    {
+        let store = Store::open(&db).expect("open");
+        store.conn.execute("DELETE FROM kv_meta WHERE key IN ('embed_dim', 'embed_model')", []).expect("strip watermark");
+        store.conn.execute("DELETE FROM embeddings", []).expect("strip embeddings");
+    }
+    let before: i64 = {
+        let store = Store::open(&db).expect("open");
+        store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap_or(-1)
+    };
+    assert_eq!(before, 0, "precondition: no embeddings before server start");
+
+    let policy = write_policy(&dir);
+    let _server = spawn_server(&db, &policy);
+
+    let after: i64 = {
+        let store = Store::open(&db).expect("open");
+        store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap_or(-1)
+    };
+    assert!(after > 0, "startup must re-establish embedding validity, got {after}");
+    let watermark: Option<String> = {
+        let store = Store::open(&db).expect("open");
+        store.conn.query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get(0)).ok()
+    };
+    assert!(watermark.is_some(), "watermark persisted after the validity rebuild");
+}
