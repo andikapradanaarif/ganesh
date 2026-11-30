@@ -179,7 +179,7 @@ Motivation: LongMemEval R@3 = 51, R@5 = 51, R@10 = 53 — slots 4–10 starved b
 2. **2-hop entity expansion measured flat** — cat1 R@10 unmoved because failures were upstream of expansion. Shipped behind `GANESH_HOP2=1` (default off). The entity-graph (borrow-3) is the structured successor; its measurement decides.
 3. **Epistemic guard x07/x10** — cue-binding on `verified`-class extracts is a deeper semantic problem; no principled general fix found within budget.
 4. **v6 hit targets (≥22/24) missed** — w06/w08/w09 structural, model-independent across all five arms.
-5. **temporal-reasoning needs date arithmetic** beyond retrieval (LongMemEval 19%, LoCoMo cat2 partial) — documented M3 scope.
+5. **temporal-reasoning needs date arithmetic** beyond retrieval (LongMemEval temporal-reasoning 63%, LoCoMo cat2 72.9% — retrieval strong, multi-step date arithmetic remains M3 scope).
 6. **snowflake-arctic embedder skipped** — no clean ONNX INT8 artifact available.
 
 ## Round-2 implemented changes (archive index)
