@@ -180,7 +180,13 @@ pub fn embed_one(text: &str) -> Option<Vec<f32>> {
 }
 
 /// Cosine similarity of L2-normalized vectors = dot product.
+/// Mismatched lengths return 0.0 rather than silently computing a truncated
+/// dot: a truncated comparison of different-width vectors is not a cosine
+/// similarity of anything and must never rank as one.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
@@ -272,5 +278,13 @@ mod tests {
         truncate_keep_terminator(&mut ids, &mut types, &mut mask, 512);
         assert_eq!(ids[511], 102);
         assert_eq!(types[511], 1, "terminal token keeps its second-segment type id");
+    }
+    #[test]
+    fn dot_mismatched_lengths_yield_zero_not_truncated_similarity() {
+        let a = vec![1.0f32, 0.0, 0.0];
+        let b = vec![1.0f32, 0.0];
+        assert_eq!(super::dot(&a, &b), 0.0, "mismatched widths must not produce a partial dot");
+        let c = vec![1.0f32, 0.0, 0.0];
+        assert!((super::dot(&a, &c) - 1.0).abs() < 1e-6, "matched widths still compute the real dot");
     }
 }

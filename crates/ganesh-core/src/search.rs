@@ -1088,6 +1088,71 @@ impl CorpusView {
     }
 }
 
+/// Conflicting-evidence detection with authority precedence, extracted as a
+/// pure function of the selected hit ids and the full eligible candidate
+/// pool: revisions sharing one claim key conflict only when the TOP
+/// authority is tied — a unique highest-authority claim wins and
+/// lower-authority revisions are retired from the answer, matching the
+/// documented "supersession follows authority" semantics.
+///
+/// Detection is independent of retrieval width by construction: the claim
+/// keys the answer relies on are seeded from the selected hits, but
+/// competing revisions are collected from the ENTIRE candidate pool, not
+/// the truncated hit list. Otherwise top_k = 1 would silently crown a
+/// winner whenever the tied competitor ranked just below the cut.
+/// Candidates whose revisions are ineligible to the caller carry an empty
+/// claim key by construction, so the empty-key guard excludes them exactly
+/// as read eligibility does everywhere else.
+///
+/// Returns (any_conflict, loser_revision_ids) — losers are the strictly
+/// lower-authority revisions retired when a unique winner exists.
+fn conflicting_revisions(
+    hit_passage_ids: &[String],
+    candidates: &[CandidateRow],
+) -> (bool, std::collections::HashSet<String>) {
+    let mut seed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for pid in hit_passage_ids {
+        if let Some(row) = candidates.iter().find(|c| c.passage_id == *pid) {
+            if !row.claim_key.is_empty() {
+                seed_keys.insert(row.claim_key.clone());
+            }
+        }
+    }
+    let mut claim_auths: std::collections::BTreeMap<String, Vec<(String, i64)>> = std::collections::BTreeMap::new();
+    for row in candidates {
+        if row.claim_key.is_empty() || !seed_keys.contains(&row.claim_key) {
+            continue;
+        }
+        let e = claim_auths.entry(row.claim_key.clone()).or_default();
+        if !e.iter().any(|(r, _)| *r == row.revision) {
+            e.push((row.revision.clone(), row.authority));
+        }
+    }
+    let mut conflicted = false;
+    let mut loser_revs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for members in claim_auths.values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let max_auth = members.iter().map(|(_, a)| *a).max().unwrap_or(0);
+        let winners: Vec<&String> = members
+            .iter()
+            .filter(|(_, a)| *a == max_auth)
+            .map(|(r, _)| r)
+            .collect();
+        if winners.len() > 1 {
+            conflicted = true;
+        } else {
+            for (r, a) in members {
+                if *a < max_auth {
+                    loser_revs.insert(r.clone());
+                }
+            }
+        }
+    }
+    (conflicted, loser_revs)
+}
+
 /// Evaluate a query against a pre-fetched corpus view. Pure compute: no
 /// SQLite access, safe to run outside any store lock.
 pub fn evaluate_view(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig) -> (SearchResponse, SearchDebug) {
@@ -1803,44 +1868,10 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
         }
     }
 
-    // Conflicting-evidence detection with authority precedence: revisions
-    // sharing one claim key among the selected evidence conflict only when
-    // the TOP authority is tied — a unique highest-authority claim wins and
-    // lower-authority passages of that claim are retired from the answer,
-    // matching the documented "supersession follows authority" semantics.
-    let mut claim_auths: std::collections::BTreeMap<String, Vec<(String, i64)>> = std::collections::BTreeMap::new();
-    for h in &hits {
-        if let Some(row) = view.candidates.iter().find(|c| c.passage_id == h.passage_id) {
-            if !row.claim_key.is_empty() {
-                let e = claim_auths.entry(row.claim_key.clone()).or_default();
-                if !e.iter().any(|(r, _)| *r == row.revision) {
-                    e.push((row.revision.clone(), row.authority));
-                }
-            }
-        }
-    }
-    let mut conflicted = false;
-    let mut loser_revs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for members in claim_auths.values() {
-        if members.len() < 2 {
-            continue;
-        }
-        let max_auth = members.iter().map(|(_, a)| *a).max().unwrap_or(0);
-        let winners: Vec<&String> = members
-            .iter()
-            .filter(|(_, a)| *a == max_auth)
-            .map(|(r, _)| r)
-            .collect();
-        if winners.len() > 1 {
-            conflicted = true;
-        } else {
-            for (r, a) in members {
-                if *a < max_auth {
-                    loser_revs.insert(r.clone());
-                }
-            }
-        }
-    }
+    let (conflicted, loser_revs) = conflicting_revisions(
+        &hits.iter().map(|h| h.passage_id.clone()).collect::<Vec<_>>(),
+        &view.candidates,
+    );
     if !loser_revs.is_empty() {
         hits.retain(|h| {
             view.candidates
@@ -1896,6 +1927,60 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
 
 #[cfg(test)]
 mod tests {
+    use super::{conflicting_revisions, CandidateRow};
+
+    fn cand(pid: &str, rev: &str, claim: &str, auth: i64) -> CandidateRow {
+        CandidateRow {
+            passage_id: pid.into(), score: 1.0, index_text: String::new(), article_id: "a".into(),
+            revision: rev.into(), section: String::new(), text: String::new(), title: String::new(),
+            dense_rank: None, occurred_at: String::new(), source_type: "rfc".into(), author: "t".into(),
+            claim_key: claim.into(), authority: auth, scope: String::new(),
+            effective_from: String::new(), effective_until: String::new(),
+        }
+    }
+
+    #[test]
+    fn conflict_detection_is_independent_of_retrieval_width() {
+        // Equal-authority competitors share one claim key. With top_k = 1 only
+        // the first revision's passage is a selected hit — the competitor sits
+        // in the eligible candidate pool just below the cut. Detection must
+        // still surface the tie: silently picking a winner is the width-
+        // dependent failure this regression test pins shut.
+        let candidates = vec![
+            cand("r1#p1", "r1", "deployclaim", 1),
+            cand("r2#p1", "r2", "deployclaim", 1),
+        ];
+        let hits = vec!["r1#p1".to_string()];
+        let (conflicted, losers) = conflicting_revisions(&hits, &candidates);
+        assert!(conflicted, "equal-authority tie must conflict even at top_k = 1");
+        assert!(losers.is_empty(), "no unique winner means no retired losers");
+
+        // A unique highest authority wins instead: no conflict, loser retired.
+        let candidates = vec![
+            cand("r1#p1", "r1", "deployclaim", 2),
+            cand("r2#p1", "r2", "deployclaim", 1),
+        ];
+        let (conflicted, losers) = conflicting_revisions(&hits, &candidates);
+        assert!(!conflicted, "unique top authority resolves without conflict");
+        assert!(losers.contains("r2"), "strictly-lower authority is retired");
+
+        // Unrelated claim keys in the pool never seed detection.
+        let candidates = vec![
+            cand("r1#p1", "r1", "deployclaim", 1),
+            cand("r9#p1", "r9", "otherclaim", 1),
+        ];
+        let (conflicted, _) = conflicting_revisions(&hits, &candidates);
+        assert!(!conflicted, "competitors of unrelated claims are irrelevant");
+
+        // Ineligible candidates carry empty claim keys and cannot conflict.
+        let candidates = vec![
+            cand("r1#p1", "r1", "deployclaim", 1),
+            cand("r3#p1", "r3", "", 1),
+        ];
+        let (conflicted, _) = conflicting_revisions(&hits, &candidates);
+        assert!(!conflicted, "empty-key (ineligible) rows never enter conflict detection");
+    }
+
     #[test]
     fn iso_date_is_day_precise() {
         // defeating case: ISO-formatted calendar date must reach the top tier

@@ -759,11 +759,12 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
         // Citation opening through both adapters. Every returned passage
         // contributes one expected opening before its token is inspected.
         let (rest_checked, rest_opened) = citation_openings(&rest_json, |token| {
-            let url = match gate_key.as_deref() {
-                Some(k) => format!("{rest}/v1/citations/{token}?key={k}"),
-                None => format!("{rest}/v1/citations/{token}"),
-            };
-            ureq::get(&url).call().ok()
+            let url = format!("{rest}/v1/citations/{token}");
+            let mut req = ureq::get(&url);
+            if let Some(k) = gate_key.as_deref() {
+                req = req.set("X-Ganesh-Key", k);
+            }
+            req.call().ok()
                 .and_then(|r| r.into_json::<Value>().ok())
         });
         oc.citations_checked += rest_checked;

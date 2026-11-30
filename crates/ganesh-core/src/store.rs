@@ -936,14 +936,28 @@ pub fn distinct_scopes(store: &Store) -> Vec<String> {
 /// Revoke one revision's visibility for one project. Persisted in SQLite, so
 /// it survives restarts and is re-checked on every read and citation open.
 pub fn revoke(store: &Store, revision: &str, project: &str) -> Result<(), StoreError> {
-    store.conn.execute(
+    revoke_with_actor(store, revision, project, "")
+}
+
+/// Selective revocation with an audit detail suffix — the REST owner API
+/// records the non-secret actor label and reason here. Revocation rows and
+/// their audit event commit atomically.
+pub fn revoke_with_actor(store: &Store, revision: &str, project: &str, actor_detail: &str) -> Result<(), StoreError> {
+    let tx = store.conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT OR IGNORE INTO revocations (revision, project) VALUES (?1, ?2)",
         params![revision, project],
     )?;
-    store.conn.execute(
+    let detail = if actor_detail.is_empty() {
+        format!("project {project}")
+    } else {
+        format!("project {project} — {actor_detail}")
+    };
+    tx.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'revoke', ?2, ?3)",
-        params![crate::types::now_iso(), revision, format!("project {project}")],
+        params![crate::types::now_iso(), revision, detail],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1209,7 +1223,10 @@ pub fn revision_passages(store: &Store, revision: &str) -> Vec<(String, String, 
 
 /// Withdraw a revision everywhere: revocation rows for every project plus the
 /// public sphere, audit-recorded as a distinct owner withdrawal. Reads (current
-/// and as-of) stop surfacing it immediately; history remains inspectable.
+/// and as-of) stop surfacing it immediately — and because revocation is
+/// absolute, the withdrawn revision is hidden from reads, citations, and the
+/// owner detail/timeline APIs alike. Retention deletion via ownership remains
+/// available as the compliance escape hatch.
 pub fn withdraw_revision(store: &Store, revision: &str) -> Result<(), StoreError> {
     let mut projects: Vec<String> = vec!["public".to_string()];
     if let Ok(mut stmt) = store.conn.prepare("SELECT DISTINCT project FROM revisions") {

@@ -25,9 +25,11 @@ pub struct Policy {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct KeyEntry {
+    /// Non-secret installation label — the ONLY caller identity ever
+    /// recorded in revision authorship or audit detail. The bearer key
+    /// string itself must never be persisted or exposed.
     #[serde(default)]
-    #[allow(dead_code)]
-    installation: String,
+    pub installation: String,
     #[serde(default)]
     projects: Vec<String>,
     /// Owner keys may use the owner inspection/correction/deletion API and UI.
@@ -48,6 +50,15 @@ impl Policy {
             }
         }
         projects
+    }
+
+    /// Owned projects: the key's raw project list with NO implicit "public".
+    /// Ownership is the mutation authority primitive for correct/withdraw/
+    /// revoke/delete — distinct from read visibility (`resolve`), because
+    /// public is a visibility domain, not an ownership domain. A key that
+    /// legitimately administers public content must list "public" explicitly.
+    pub fn owned_projects(&self, key: Option<&str>) -> Vec<String> {
+        key.and_then(|k| self.keys.get(k)).map(|e| e.projects.clone()).unwrap_or_default()
     }
 }
 
@@ -95,6 +106,24 @@ async fn main() {
             eprintln!("index stale (passages {passages}, fts {fts}) — rebuilding");
             store.rebuild_index().expect("startup index rebuild");
         }
+        // Embedder-dimension validation: import-time dimension checks only
+        // fire when a rebuild happens to run, so a model swap on an otherwise
+        // healthy index would silently keep serving stale-width vectors
+        // (dot products over truncated/mismatched lengths). Compare the
+        // persisted width against the active model once at startup and force
+        // the rebuild that re-embeds everything at the correct width.
+        if passages > 0 && ganesh_core::embed::available() {
+            let stored: Option<usize> = store
+                .conn
+                .query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get::<_, String>(0))
+                .ok()
+                .and_then(|v| v.parse().ok());
+            let active = ganesh_core::embed::model_dim();
+            if active > 0 && stored.map_or(false, |s| s != active) {
+                eprintln!("embedder dimension mismatch (stored {stored:?}, active {active}) — rebuilding index");
+                store.rebuild_index().expect("startup dim-mismatch rebuild");
+            }
+        }
     }
     let state = Arc::new(AppState {
         store: Mutex::new(store),
@@ -111,6 +140,7 @@ async fn main() {
         .route("/v1/revisions/:id/timeline", get(owner::revision_timeline_handler))
         .route("/v1/revisions/:id/correct", post(owner::correct_revision_handler))
         .route("/v1/revisions/:id/withdraw", post(owner::withdraw_revision_handler))
+        .route("/v1/revisions/:id/revoke", post(owner::revoke_revision_handler))
         .route("/v1/sources/:id", axum::routing::delete(owner::delete_source_handler))
         .route("/ui", get(owner::ui_handler))
         .with_state(state);

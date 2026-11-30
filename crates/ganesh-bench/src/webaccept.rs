@@ -44,15 +44,27 @@ fn post(rest: &str, path: &str, body: Value) -> (u16, Value) {
 }
 
 fn get(rest: &str, path: &str) -> (u16, Value) {
-    match ureq::get(&format!("{rest}{path}")).call() {
+    get_key(rest, path, "")
+}
+
+fn get_key(rest: &str, path: &str, key: &str) -> (u16, Value) {
+    let mut req = ureq::get(&format!("{rest}{path}"));
+    if !key.is_empty() {
+        req = req.set("X-Ganesh-Key", key);
+    }
+    match req.call() {
         Ok(r) => (r.status(), r.into_json::<Value>().unwrap_or(json!({}))),
         Err(ureq::Error::Status(code, r)) => (code, r.into_json::<Value>().unwrap_or(json!({}))),
         Err(e) => (599, json!({"error": format!("{e}")})),
     }
 }
 
-fn del(rest: &str, path: &str) -> (u16, Value) {
-    match ureq::delete(&format!("{rest}{path}")).call() {
+fn del_key(rest: &str, path: &str, key: &str) -> (u16, Value) {
+    let mut req = ureq::delete(&format!("{rest}{path}"));
+    if !key.is_empty() {
+        req = req.set("X-Ganesh-Key", key);
+    }
+    match req.call() {
         Ok(r) => (r.status(), r.into_json::<Value>().unwrap_or(json!({}))),
         Err(ureq::Error::Status(code, r)) => (code, r.into_json::<Value>().unwrap_or(json!({}))),
         Err(e) => (599, json!({"error": format!("{e}")})),
@@ -95,15 +107,15 @@ pub fn run_web_acceptance(corpus_dir: &str) -> i32 {
     let mut server = spawn_server(&db_path, &policy_path);
     let rest = server.rest.clone();
 
-    let (st, body) = get(&rest, "/v1/revisions?key=key-alpha");
+    let (st, body) = get_key(&rest, "/v1/revisions", "key-alpha");
     let listed = body["revisions"].as_array().map(|a| a.iter().any(|r| r["revision"].as_str() == Some("deployrules-r1"))).unwrap_or(false);
     check("w1.list-revisions", st == 200 && listed, &format!("status {st}"));
 
-    let (st, body) = get(&rest, "/v1/revisions/deployrules-r1?key=key-alpha");
+    let (st, body) = get_key(&rest, "/v1/revisions/deployrules-r1", "key-alpha");
     let has_passages = body["passages"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
     check("w2.revision-detail", st == 200 && has_passages, &format!("status {st}"));
 
-    let (st, body) = get(&rest, "/v1/revisions/deployrules-r1/timeline?key=key-alpha");
+    let (st, body) = get_key(&rest, "/v1/revisions/deployrules-r1/timeline", "key-alpha");
     let has_import = body["events"].as_array().map(|a| a.iter().any(|e| e["event"].as_str() == Some("import"))).unwrap_or(false);
     check("w3.audit-timeline", st == 200 && has_import, &format!("status {st}"));
 
@@ -200,12 +212,12 @@ pub fn run_web_acceptance(corpus_dir: &str) -> i32 {
     let immune = after2_revs.iter().any(|r| r == &correction_rev) && !after2_revs.iter().any(|r| r == "deployrules-r1");
     check("w9.replay-immunity", immune, &format!("revs {after2_revs:?}"));
 
-    let (_, tl) = get(&rest, &format!("/v1/revisions/{correction_rev}/timeline?key=key-alpha"));
+    let (_, tl) = get_key(&rest, &format!("/v1/revisions/{correction_rev}/timeline"), "key-alpha");
     let has_correct = tl["events"].as_array().map(|a| a.iter().any(|e| e["event"].as_str() == Some("correct") || e["event"].as_str() == Some("import"))).unwrap_or(false);
     check("w10.audit-records-correction", has_correct, "");
 
     println!("STEP 5 — source deletion and zero-leak persistence");
-    let (st, body) = del(&rest, "/v1/sources/deploy-rules?key=key-alpha");
+    let (st, body) = del_key(&rest, "/v1/sources/deploy-rules", "key-alpha");
     check("w11.delete-source", st == 200 && body["status"].as_str() == Some("deleted"), &format!("status {st}"));
 
     let (_, gone) = post(&rest, "/v1/search", json!({"query": "deployments manual approval release captain", "key": "key-alpha"}));
@@ -221,7 +233,7 @@ pub fn run_web_acceptance(corpus_dir: &str) -> i32 {
     check("w13.no-asof-leak", !asof_revs.iter().any(|r| r.starts_with("deployrules")), &format!("revs {asof_revs:?}"));
 
     if let Some(tok) = &base_token {
-        let (st, _) = get(&rest, &format!("/v1/citations/{tok}?key=key-alpha"));
+        let (st, _) = get_key(&rest, &format!("/v1/citations/{tok}"), "key-alpha");
         check("w14.citation-purged", st != 200, &format!("status {st}"));
     } else {
         check("w14.citation-purged", false, "no baseline token captured");
@@ -244,9 +256,9 @@ pub fn run_web_acceptance(corpus_dir: &str) -> i32 {
         "key": "key-beta", "new_text": "malicious edit",
     }));
     check("w16.nonowner-correct-403", st == 403, &format!("status {st}"));
-    let (st, _) = get(&rest2, "/v1/revisions?key=key-beta");
+    let (st, _) = get_key(&rest2, "/v1/revisions", "key-beta");
     check("w17.nonowner-list-403", st == 403, &format!("status {st}"));
-    let (st, _) = del(&rest2, "/v1/sources/deploy-rules?key=key-beta");
+    let (st, _) = del_key(&rest2, "/v1/sources/deploy-rules", "key-beta");
     check("w18.nonowner-delete-403", st == 403, &format!("status {st}"));
     let (st, _) = get(&rest2, "/v1/revisions");
     check("w19.anonymous-403", st == 403, &format!("status {st}"));
