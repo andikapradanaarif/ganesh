@@ -1568,10 +1568,14 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
     // Complementary selection: keep the best BM25 candidate, then add the
     // candidate with the largest weighted marginal coverage of query terms not
     // already covered. When no candidate adds a term, fill by original rank.
-    // Final display order remains the original BM25 order of the selected set.
+    // Extraction as a closure is not cosmetics: authority-loser resolution
+    // must rerun selection over the loser-free pool BEFORE acceptance, so the
+    // winner is substituted and acceptance evaluates the final passage set
+    // rather than one built partly from retired evidence.
+    let do_selection = |eligible: &[usize], rerank_order: &Option<Vec<usize>>| -> Vec<usize> {
     let want = cfg.top_k.min(eligible.len());
     let mut selected: Vec<usize> = Vec::new();
-    if let Some(order) = &rerank_order {
+    if let Some(order) = rerank_order {
         // Slots 1..want-1: greedy cross-encoder order with Jaccard >= 0.7
         // diversity skip. Final slot: highest-scored remaining candidate that
         // adds at least one uncovered query term if any exist (hybrid
@@ -1632,7 +1636,12 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
                 }
             }
         }
-        selected.sort_unstable();
+        // No re-sorting: the cross-encoder IS the ranking. The selected
+        // indices refer to the fused candidate array, so a numeric sort here
+        // would silently restore BM25/fused order and discard the rerank
+        // order the greedy pass just applied — top-passage designation,
+        // top-coverage acceptance inputs, hit ranks and citation order all
+        // follow the cross-encoder, as documented.
     } else if want > 0 {
         match promoted {
             Some(idx) if date_scores[eligible[0]] <= 0.0 && idx != eligible[0] => {
@@ -1682,8 +1691,38 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
             }
             selected.push(next);
         }
+        // Fallback order is the original BM25/fused rank order — intended
+        // here because no cross-encoder opinion exists to preserve.
         selected.sort_unstable();
     }
+    selected
+    };
+    let mut selected: Vec<usize> = do_selection(&eligible, &rerank_order);
+
+    // Authority-loser resolution BEFORE acceptance. The preliminary selection
+    // seeds the claim keys the answer would rely on; lower-authority losing
+    // revisions are then removed from the pool and selection is rerun, so the
+    // higher-authority winner is substituted rather than silently absent.
+    // Rerank scores are positional over the candidate array, so filtering the
+    // order vectors costs no second cross-encoder pass. Acceptance below then
+    // evaluates exactly the passage set the answer ships — never one whose
+    // union coverage or typed evidence was partly supplied by retired
+    // revisions — and an empty survivor set cannot masquerade as ok.
+    let prelim_ids: Vec<String> = selected.iter().map(|idx| candidate_texts[*idx].0.clone()).collect();
+    let (_prelim_conflicted, authority_losers) = conflicting_revisions(&prelim_ids, &view.candidates);
+    if !authority_losers.is_empty() {
+        let keeps = |idx: usize| !authority_losers.contains(&view.candidates[idx].revision);
+        let filtered_eligible: Vec<usize> = eligible.iter().cloned().filter(|&i| keeps(i)).collect();
+        let filtered_order: Option<Vec<usize>> = rerank_order
+            .as_ref()
+            .map(|o| o.iter().cloned().filter(|&i| keeps(i)).collect());
+        selected = if filtered_eligible.is_empty() {
+            Vec::new()
+        } else {
+            do_selection(&filtered_eligible, &filtered_order)
+        };
+    }
+
     let passage_texts: Vec<(String, Vec<String>)> = selected.iter()
         .map(|idx| (candidate_texts[*idx].0.clone(), candidate_texts[*idx].1.clone()))
         .collect();
@@ -1927,6 +1966,16 @@ fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig)
                 .map(|c| !loser_revs.contains(&c.revision))
                 .unwrap_or(true)
         });
+    }
+
+    // Structural invariant: ok can never ship an empty passage list. Loser
+    // retirement before acceptance already reselects and re-evaluates, but if
+    // every survivor is nevertheless retired — or the pool itself was nothing
+    // but losers — the honest answer is insufficient context, not a vacuous
+    // ok. This guard is deliberately unreachable in the common path; it is
+    // the load-bearing wall for exactly the envelope the review reproduced.
+    if hits.is_empty() {
+        return (empty("insufficient_context"), debug);
     }
 
     let margin = if debug.rerank_scores.len() >= 2 {

@@ -140,6 +140,10 @@ pub struct CorrectBody {
     narrow_scope: Option<String>,
     /// Optimistic concurrency precondition: the chain head the caller saw.
     expected_revision_id: Option<String>,
+    /// Explicit support-link replacement. Absent: the predecessor's links are
+    /// inherited — a correction never silently severs the claim's evidence
+    /// contract. Present (even empty): the owner's informed decision.
+    supports: Option<Vec<String>>,
     /// Owner note recorded in the audit timeline.
     reason: Option<String>,
     /// Explicit opt-in to partial supersession. Default is full: an owner
@@ -180,12 +184,10 @@ pub async fn correct_revision_handler(
     // as_of dates, so it must be a real YYYY-MM-DD date — same validation as
     // as_of itself.
     if let Some(f) = body.effective_from.as_deref().map(|f| f.trim()).filter(|f| !f.is_empty()) {
-        let valid = f.len() == 10
-            && f.as_bytes()[4] == b'-'
-            && f.as_bytes()[7] == b'-'
-            && f.bytes().all(|c| c.is_ascii_digit() || c == b'-')
-            && f[5..7].parse::<u32>().map(|m| (1..=12).contains(&m)).unwrap_or(false)
-            && f[8..10].parse::<u32>().map(|d| (1..=31).contains(&d)).unwrap_or(false);
+        // Real calendar dates, not shape plus broad ranges: 2026-02-31 passes
+        // the naive check yet never occurs, and lexicographic windows would
+        // silently mis-order it. Same rule as the import boundary.
+        let valid = ganesh_core::types::valid_calendar_date(f);
         if !valid {
             return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid effective_from: expected YYYY-MM-DD"}))));
         }
@@ -206,8 +208,22 @@ pub async fn correct_revision_handler(
 
     // Optimistic concurrency: resolve the chain head; if it differs from what
     // the caller expects, the item changed while open — 409 with the newer payload.
-    let succ = store::current_successor(&guard, &id);
-    let head = if succ.is_empty() { id.clone() } else { succ };
+    // Branching correction histories have several terminal heads, and they are
+    // independent positions — never an arbitrary single successor. Correcting
+    // a revision whose chain has branched is ambiguous: the owner must choose
+    // a branch by posting against the chosen branch head itself.
+    let heads: Vec<String> = store::chain_heads(&guard, &id).into_iter().collect();
+    if heads.len() > 1 {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "conflict: correction history has branched — correct a chosen branch head",
+                "ambiguous": true,
+                "current_heads": heads,
+            })),
+        ));
+    }
+    let head = heads.into_iter().next().unwrap_or_else(|| id.clone());
     if let Some(expected) = &body.expected_revision_id {
         if *expected != head {
             let rows2 = store::list_revisions(&guard, &auth.projects, "", "", "", "");
@@ -238,6 +254,29 @@ pub async fn correct_revision_handler(
         }
     };
 
+    // Lifecycle metadata comes from the chain HEAD, not the URL-named
+    // revision: correcting through an older revision must not silently undo
+    // scope narrowings, audience changes or authority evolution that later
+    // corrections established. orig keys existence and ownership only.
+    let head_row = rows.iter().find(|r| r.revision == head).cloned().unwrap_or_else(|| orig.clone());
+    // Support links are part of the claim's evidence contract: silently
+    // dropping them converts a multi-source-supported claim into a
+    // self-grounded one, so later revocation of its evidence no longer
+    // invalidates it. Corrections inherit the predecessor's links by default;
+    // an explicit `supports` array in the request is the informed owner
+    // decision to replace (or deliberately clear) them.
+    let inherited_supports: Vec<String> = {
+        let mut stmt = guard.conn.prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1")
+            .expect("supports query");
+        stmt.query_map(rusqlite::params![head], |r| r.get::<_, String>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    };
+    let supports = match &body.supports {
+        Some(explicit) => explicit.clone(),
+        None => inherited_supports,
+    };
+
     // Unique owner-correction revision id: head plus ordinal suffix.
     let ordinal = {
         let mut n = 1usize;
@@ -253,8 +292,8 @@ pub async fn correct_revision_handler(
     let new_revision = format!("{}-oc{}", head, ordinal);
     let bytes = new_text.as_bytes().to_vec();
     let entry = ManifestEntry {
-        article_id: orig.article_id.clone(),
-        title: orig.title.clone(),
+        article_id: head_row.article_id.clone(),
+        title: head_row.title.clone(),
         pageid: 0,
         revision: new_revision.clone(),
         revision_url: String::new(),
@@ -275,22 +314,22 @@ pub async fn correct_revision_handler(
         effective_until: None,
         occurred_at: Some(ganesh_core::types::now_iso()),
         author: auth.actor.clone(),
-        source_type: orig.source_type.clone(),
-        project: orig.project.clone(),
+        source_type: head_row.source_type.clone(),
+        project: head_row.project.clone(),
         // Normalize owner-written scopes (trim + lowercase): the free-text UI
         // field makes "Staging"/"staging " easy typos, and scope comparisons
         // must never silently miss on casing or whitespace.
-        scope: body.narrow_scope.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| orig.scope.clone()),
-        authority: orig.authority.max(1),
+        scope: body.narrow_scope.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| head_row.scope.clone()),
+        authority: head_row.authority.max(1),
         supersedes: Some(head.clone()),
         supersede_mode: if body.partial.unwrap_or(false) {
             "partial".to_string()
         } else {
             "full".to_string()
         },
-        claim_key: orig.claim_key.clone(),
-        audience: orig.audience.clone(),
-        supports: vec![],
+        claim_key: head_row.claim_key.clone(),
+        audience: head_row.audience.clone(),
+        supports,
     };
     let detail = format!(
         "{}{} corrected {head}: {}",
@@ -321,7 +360,6 @@ pub async fn correct_revision_handler(
 #[derive(serde::Deserialize)]
 pub struct WithdrawBody {
     key: Option<String>,
-    #[allow(dead_code)]
     reason: Option<String>,
 }
 
@@ -342,7 +380,12 @@ pub async fn withdraw_revision_handler(
         Some(row) if auth.owned.iter().any(|p| *p == row.project) => {}
         _ => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"})))),
     }
-    match store::withdraw_revision(&guard, &id) {
+    let actor_detail = format!(
+        "{}: {}",
+        auth.actor,
+        body.reason.as_deref().unwrap_or("")
+    );
+    match store::withdraw_revision(&guard, &id, &actor_detail) {
         Ok(()) => Ok(Json(json!({"status": "withdrawn", "revision": id}))),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
     }
@@ -391,11 +434,17 @@ pub async fn revoke_revision_handler(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct DeleteQuery {
+    key: Option<String>,
+    reason: Option<String>,
+}
+
 pub async fn delete_source_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
-    Query(q): Query<KeyQuery>,
+    Query(q): Query<DeleteQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = state.store.lock().unwrap();
@@ -411,7 +460,12 @@ pub async fn delete_source_handler(
     if total == 0 || non_owned > 0 {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "source not found or not visible"}))));
     }
-    match store::delete_source(&guard, &id) {
+    let actor_detail = format!(
+        "{}: {}",
+        auth.actor,
+        q.reason.as_deref().unwrap_or("")
+    );
+    match store::delete_source(&guard, &id, &actor_detail) {
         Ok((revs, passages)) => Ok(Json(json!({
             "status": "deleted",
             "source": id,

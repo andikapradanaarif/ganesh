@@ -7,6 +7,9 @@ use std::fmt;
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(rusqlite::Error),
+    /// Lifecycle window dates must be real calendar dates — malformed strings
+    /// silently corrupt visibility ordering because windows compare lexicographically.
+    InvalidLifecycleDate { revision: String, field: String, value: String },
     /// The on-disk schema predates the M2 lifecycle columns — fail loud
     /// instead of silently degrading every read to insufficient_context.
     SchemaMismatch { detail: String },
@@ -21,6 +24,9 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
+            StoreError::InvalidLifecycleDate { revision, field, value } => {
+                write!(f, "invalid lifecycle date for {revision}: {field} = {value:?} is not a real calendar date")
+            }
             StoreError::SchemaMismatch { detail } => write!(f, "schema mismatch: {detail}"),
             StoreError::DigestMismatch { article_id, expected, actual } => {
                 write!(f, "digest mismatch for {article_id}: manifest {expected}, snapshot {actual}")
@@ -127,6 +133,8 @@ impl Store {
                supersede_mode TEXT NOT NULL DEFAULT '',
                scope TEXT NOT NULL DEFAULT '',
                project TEXT NOT NULL DEFAULT '',
+               digest TEXT NOT NULL DEFAULT '',
+               bytes INTEGER NOT NULL DEFAULT 0,
                deleted_at TEXT NOT NULL
              );",
         )?;
@@ -143,6 +151,21 @@ impl Store {
             return Err(StoreError::SchemaMismatch {
                 detail: "revisions table predates the M2 lifecycle schema; rebuild the store from snapshots".to_string(),
             });
+        }
+        // Tombstone-identity migration: pre-hardening tombstones carry no
+        // digest/byte-length, so reimport exactness is unverifiable for them
+        // and those ids stay burned (fail-closed). All later deletions record
+        // identity and permit exact late-arrival reimport only.
+        let tcols: Vec<String> = {
+            let mut tstmt = conn.prepare("PRAGMA table_info(revision_tombstones)")?;
+            tstmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                .unwrap_or_default()
+        };
+        if !tcols.is_empty() && !tcols.iter().any(|c| c == "digest") {
+            conn.execute("ALTER TABLE revision_tombstones ADD COLUMN digest TEXT NOT NULL DEFAULT ''", [])?;
+            conn.execute("ALTER TABLE revision_tombstones ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0", [])?;
         }
         Ok(Store { conn })
     }
@@ -176,6 +199,25 @@ impl Store {
             });
         }
 
+        // Lifecycle windows are lexicographically-compared strings everywhere
+        // — a malformed date is silently never-visible, always-visible, or
+        // mis-ordered. The import path is the system boundary: enforce real
+        // calendar dates for every write, not only owner-API writes.
+        for (field, value) in [
+            ("effective_from", entry.effective_from.as_deref()),
+            ("effective_until", entry.effective_until.as_deref()),
+        ] {
+            if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                if !crate::types::valid_calendar_date(v) {
+                    return Err(StoreError::InvalidLifecycleDate {
+                        revision: entry.revision.clone(),
+                        field: field.to_string(),
+                        value: v.to_string(),
+                    });
+                }
+            }
+        }
+
         let existing: Option<(String, i64)> = self
             .conn
             .query_row(
@@ -201,6 +243,31 @@ impl Store {
             });
         }
 
+        // Revision-ID immutability across deletion: a tombstoned id may be
+        // reimported ONLY byte-for-byte (the late-arrival path). Tombstones
+        // carry the deleted digest and byte length precisely so exactness is
+        // decidable after the content itself is purged; anything else is
+        // identity substitution — deterministic citation tokens would resolve
+        // to different bytes — and is rejected forever. Legacy pre-hardening
+        // tombstones carry no identity, exactness is unverifiable, and those
+        // ids stay burned (fail-closed).
+        if let Some((tdigest, tbytes)) = self
+            .conn
+            .query_row(
+                "SELECT digest, bytes FROM revision_tombstones WHERE revision = ?1",
+                params![entry.revision],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .ok()
+        {
+            let exact = !tdigest.is_empty() && tdigest == actual && tbytes == bytes.len() as i64;
+            if !exact {
+                return Err(StoreError::ReusedRevisionConflict {
+                    revision: entry.revision.clone(),
+                });
+            }
+        }
+
         let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
         let passages = segment::segment(text);
         let n = passages.len();
@@ -217,7 +284,8 @@ impl Store {
         )?;
         let now = crate::types::now_iso();
         // A (re)imported revision supersedes any deletion tombstone of the
-        // same id: the live row is the linkage authority again.
+        // same id: the live row is the linkage authority again. Reaching this
+        // line means exactness was proven above.
         tx.execute("DELETE FROM revision_tombstones WHERE revision = ?1", params![entry.revision])?;
         tx.execute(
             "INSERT INTO revisions (revision, article_id, digest, bytes, effective_from, effective_until, occurred_at, ingested_at, author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience)
@@ -1031,8 +1099,8 @@ fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<usize, Stor
     // tombstone preserves only supersession linkage metadata — target, mode,
     // scope — never content, so chain semantics survive the purge.
     conn.execute(
-        "INSERT OR REPLACE INTO revision_tombstones (revision, supersedes, supersede_mode, scope, project, deleted_at)
-         SELECT revision, COALESCE(supersedes,''), COALESCE(supersede_mode,''), COALESCE(scope,''), project, ?2
+        "INSERT OR REPLACE INTO revision_tombstones (revision, supersedes, supersede_mode, scope, project, digest, bytes, deleted_at)
+         SELECT revision, COALESCE(supersedes,''), COALESCE(supersede_mode,''), COALESCE(scope,''), project, digest, bytes, ?2
          FROM revisions WHERE revision = ?1",
         params![revision, crate::types::now_iso()],
     )?;
@@ -1089,26 +1157,50 @@ pub struct OwnerRevisionRow {
 /// Compute the current successor of a revision chain: the revision that
 /// transitively supersedes `revision`, or empty when `revision` is current.
 pub fn current_successor(store: &Store, revision: &str) -> String {
-    let mut cur = revision.to_string();
-    for _ in 0..64 {
-        let next: Option<String> = store
-            .conn
-            .query_row(
-                "SELECT revision FROM revisions WHERE supersedes = ?1",
-                params![cur],
-                |row| row.get(0),
-            )
-            .ok();
-        match next {
-            Some(n) => cur = n,
-            None => break,
+    // Linear fast path: exactly one reachable head means no branching. When
+    // branches exist this returns EMPTY rather than an arbitrary branch —
+    // callers must use chain_heads and require the owner to choose. The prior
+    // single-row query hid whichever branch SQLite didn't happen to return
+    // first, in exactly the cases where conflict resolution matters most.
+    let heads = chain_heads(store, revision);
+    if heads.len() == 1 {
+        heads.into_iter().next().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// All terminal chain heads reachable from `revision` through live
+/// supersession successors, cycle-protected. Empty when the revision itself
+/// is terminal (or unknown). Branching correction histories legitimately
+/// produce several heads: they are independent positions (conflict detection
+/// treats them that way), so optimistic concurrency must represent them
+/// explicitly instead of picking one arbitrarily.
+pub fn chain_heads(store: &Store, revision: &str) -> std::collections::BTreeSet<String> {
+    let mut heads = std::collections::BTreeSet::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack = vec![revision.to_string()];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur.clone()) {
+            continue;
+        }
+        let mut succs: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = store.conn.prepare("SELECT revision FROM revisions WHERE supersedes = ?1") {
+            if let Ok(rows) = stmt.query_map(params![cur], |row| row.get::<_, String>(0)) {
+                succs = rows.flatten().collect();
+            }
+        }
+        if succs.is_empty() {
+            if cur != revision {
+                heads.insert(cur);
+            }
+        } else {
+            for s in succs {
+                stack.push(s);
+            }
         }
     }
-    if cur == revision {
-        String::new()
-    } else {
-        cur
-    }
+    heads
 }
 
 /// Lifecycle status of one revision for the owner view.
@@ -1139,7 +1231,19 @@ pub fn revision_status(store: &Store, revision: &str) -> String {
     if withdrawn {
         return "withdrawn".to_string();
     }
-    if !current_successor(store, revision).is_empty() {
+    // Superseded means something supersedes THIS revision — direct-successor
+    // existence, not a terminal-head lookup: with branching histories the
+    // terminal-head set can be ambiguous (several heads) while the revision
+    // is unambiguously superseded by each of its branches.
+    let has_successor: bool = store
+        .conn
+        .query_row(
+            "SELECT 1 FROM revisions WHERE supersedes = ?1 LIMIT 1",
+            params![revision],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if has_successor {
         return "superseded".to_string();
     }
     if revoked_count > 0 {
@@ -1208,7 +1312,12 @@ pub fn list_revisions(
             audience: m.audience.clone(),
             supersedes: m.supersedes.clone().unwrap_or_default(),
             claim_key: m.claim_key.clone(),
-            superseded_by: current_successor(store, &m.revision),
+            superseded_by: {
+                // Linear chains display their single terminal head exactly as
+                // before; branched histories must not hide a branch, so every
+                // terminal head is shown.
+                chain_heads(store, &m.revision).into_iter().collect::<Vec<_>>().join(",")
+            },
             status: st,
             passages,
         });
@@ -1259,7 +1368,7 @@ pub fn revision_passages(store: &Store, revision: &str) -> Vec<(String, String, 
 /// absolute, the withdrawn revision is hidden from reads, citations, and the
 /// owner detail/timeline APIs alike. Retention deletion via ownership remains
 /// available as the compliance escape hatch.
-pub fn withdraw_revision(store: &Store, revision: &str) -> Result<(), StoreError> {
+pub fn withdraw_revision(store: &Store, revision: &str, actor_detail: &str) -> Result<(), StoreError> {
     let mut projects: Vec<String> = vec!["public".to_string()];
     if let Ok(mut stmt) = store.conn.prepare("SELECT DISTINCT project FROM revisions") {
         if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
@@ -1290,9 +1399,16 @@ pub fn withdraw_revision(store: &Store, revision: &str) -> Result<(), StoreError
             params![revision, p],
         )?;
     }
+    // The roadmap's timeline requires WHO and WHY, not only what: the audit
+    // detail carries the non-secret installation actor and the owner's
+    // reason exactly as corrections and selective revocations do.
     tx.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'withdraw', ?2, ?3)",
-        params![crate::types::now_iso(), revision, format!("owner withdrawal across {} projects", projects.len())],
+        params![
+            crate::types::now_iso(),
+            revision,
+            format!("{actor_detail} — withdrawal across {} projects", projects.len())
+        ],
     )?;
     tx.commit()?;
     Ok(())
@@ -1301,7 +1417,7 @@ pub fn withdraw_revision(store: &Store, revision: &str) -> Result<(), StoreError
 /// Delete an entire source: every revision of the article with all derived
 /// rows (passages, FTS, embeddings, citations), then the source row itself.
 /// Returns (revisions removed, passages removed).
-pub fn delete_source(store: &Store, article_id: &str) -> Result<(usize, usize), StoreError> {
+pub fn delete_source(store: &Store, article_id: &str, actor_detail: &str) -> Result<(usize, usize), StoreError> {
     let revs: Vec<String> = {
         let mut stmt = store.conn.prepare("SELECT revision FROM revisions WHERE article_id = ?1")?;
         stmt.query_map(params![article_id], |row| row.get(0))
@@ -1320,7 +1436,11 @@ pub fn delete_source(store: &Store, article_id: &str) -> Result<(usize, usize), 
     tx.execute("DELETE FROM sources WHERE article_id = ?1", params![article_id])?;
     tx.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'delete-source', ?2, ?3)",
-        params![crate::types::now_iso(), article_id, format!("{nrevs} revisions, {total_passages} passages purged")],
+        params![
+            crate::types::now_iso(),
+            article_id,
+            format!("{actor_detail} — {nrevs} revisions, {total_passages} passages purged")
+        ],
     )?;
     tx.commit()?;
     Ok((nrevs, total_passages))
