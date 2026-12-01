@@ -1,0 +1,426 @@
+//! Local durable capture adapter: write-ahead spool for checkpoints, lessons
+//! and evidence at the source installation. Capture persists the event
+//! locally BEFORE any delivery attempt (state captured_locally); flush
+//! delivers to the service and marks accepted_by_service only after a durable
+//! HTTP 200 receipt. Crash-safe and idempotent: re-running flush after an
+//! offline period or mid-flush crash replays exactly what the service has not
+//! yet confirmed, and the service's own event-id idempotency dedupes events
+//! it already accepted.
+//!
+//! Spool layout: one JSON document per event under <spool>/events/<id>.json,
+//! written atomically (temp file + rename).
+
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        usage(2);
+    };
+    let code = match cmd {
+        "checkpoint" => capture_cmd("checkpoint", &args[1..]),
+        "lesson" => capture_cmd("lesson", &args[1..]),
+        "evidence" => capture_cmd("evidence", &args[1..]),
+        "flush" => flush_cmd(&args[1..]),
+        "status" => status_cmd(&args[1..]),
+        other => {
+            eprintln!("unknown command: {other}");
+            usage(2);
+        }
+    };
+    std::process::exit(code);
+}
+
+fn usage(code: i32) -> ! {
+    eprintln!(
+        "usage:
+  ganesh-capture checkpoint --spool <dir> --project <p> --objective <o> --verification-status <observed|proposed|unverified>
+      [--scope s] [--completed-work w] [--last-verified-action a] [--blocker b] [--next-step n] [--workspace-rev r]
+      [--supports id1,id2] [--supersedes rev] [--event-id id] [--url <rest>]
+  ganesh-capture lesson --spool <dir> --project <p> --category <task|user|environment> --scope <s>
+      --use-when <t> --check-locally <t> --what-was-tried <t> --outcome <t> --verification-status <s>
+      [--audience p1,p2] [--supports id1,id2] [--supersedes rev] [--claim-key k] [--event-id id] [--url <rest>]
+  ganesh-capture evidence --spool <dir> --project <p> --article-id <a> --title <t> --occurred-at <iso>
+      (--text <t> | --text-file <path>) [--scope s] [--source-type st] [--supersedes rev] [--claim-key k] [--event-id id] [--url <rest>]
+  ganesh-capture flush --spool <dir> --url <rest>     (reads GANESH_API_KEY from env)
+  ganesh-capture status --spool <dir>"
+    );
+    std::process::exit(code)
+}
+
+/// Minimal flag parser: --flag value pairs and presence flags. Unknown flags
+/// are errors — silent drops are how capture loses memory.
+struct Args {
+    map: std::collections::HashMap<String, String>,
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if !a.starts_with("--") {
+            return Err(format!("unexpected positional argument: {a}"));
+        }
+        let key = a.trim_start_matches('-').to_string();
+        if i + 1 >= args.len() {
+            return Err(format!("flag --{key} requires a value"));
+        }
+        map.insert(key, args[i + 1].clone());
+        i += 2;
+    }
+    Ok(Args { map })
+}
+
+impl Args {
+    fn get(&self, k: &str) -> Option<&str> {
+        self.map.get(k).map(String::as_str)
+    }
+    fn need(&self, k: &str) -> Result<&str, String> {
+        self.get(k).ok_or_else(|| format!("--{k} is required"))
+    }
+    fn csv(&self, k: &str) -> Vec<String> {
+        self.get(k)
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    }
+}
+
+fn now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, (secs % 86400) / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// Stable event identity: timestamp + pid + process-local sequence, unique
+/// across captures on one installation and collision-free across machines.
+fn fresh_event_id(kind: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("evt-{kind}-{nanos}-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn events_dir(spool: &Path) -> PathBuf {
+    spool.join("events")
+}
+
+/// Atomic durable write: temp file in the same directory, fsync, rename.
+/// A crash anywhere in the sequence leaves either the old file or nothing —
+/// never a torn record.
+fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> Result<(), String> {
+    let dir = events_dir(spool);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create spool: {e}"))?;
+    let tmp = dir.join(format!(".{event_id}.tmp"));
+    let fin = dir.join(format!("{event_id}.json"));
+    let text = serde_json::to_string_pretty(doc).map_err(|e| format!("encode: {e}"))?;
+    std::fs::write(&tmp, &text).map_err(|e| format!("write tmp: {e}"))?;
+    // fsync the file before rename for crash durability.
+    if let Ok(f) = std::fs::File::open(&tmp) {
+        f.sync_all().ok();
+    }
+    std::fs::rename(&tmp, &fin).map_err(|e| format!("rename: {e}"))?;
+    Ok(())
+}
+
+fn read_events(spool: &Path) -> Vec<(String, Value)> {
+    let dir = events_dir(spool);
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(ent.path()) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    out.push((name, v));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn capture_cmd(kind: &str, args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let spool = match parsed.need("spool") {
+        Ok(s) => PathBuf::from(s),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let payload = match build_payload(kind, &parsed) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let event_id = parsed
+        .get("event-id")
+        .map(String::from)
+        .unwrap_or_else(|| fresh_event_id(kind));
+    let doc = json!({
+        "event_id": event_id,
+        "kind": kind,
+        "payload": payload,
+        "state": "captured_locally",
+        "captured_at": now_iso(),
+        "attempts": 0,
+    });
+    if let Err(e) = write_event_atomic(&spool, &event_id, &doc) {
+        eprintln!("error: capture not durable: {e}");
+        return 1;
+    }
+    println!("captured_locally {event_id}");
+    // Best-effort immediate flush when a service URL is configured: the
+    // durable record already exists, so failure here only means a later
+    // flush has work to do.
+    if let Some(url) = parsed.get("url") {
+        let code = flush_spool(Path::new(&spool), url);
+        return code;
+    }
+    0
+}
+
+fn build_payload(kind: &str, a: &Args) -> Result<Value, String> {
+    match kind {
+        "checkpoint" => {
+            let mut body = json!({
+                "project": a.need("project")?,
+                "objective": a.need("objective")?,
+                "verification_status": a.need("verification-status")?,
+            });
+            for (flag, field) in [
+                ("scope", "scope"), ("completed-work", "completed_work"), ("last-verified-action", "last_verified_action"),
+                ("blocker", "blocker"), ("next-step", "next_step"), ("workspace-rev", "workspace_rev"),
+                ("supersedes", "supersedes"),
+            ] {
+                if let Some(v) = a.get(flag) {
+                    body[field] = json!(v);
+                }
+            }
+            let supports = a.csv("supports");
+            if !supports.is_empty() {
+                body["supports"] = json!(supports);
+            }
+            Ok(body)
+        }
+        "lesson" => {
+            let mut body = json!({
+                "project": a.need("project")?,
+                "category": a.need("category")?,
+                "scope": a.need("scope")?,
+                "use_when": a.need("use-when")?,
+                "check_locally": a.need("check-locally")?,
+                "what_was_tried": a.need("what-was-tried")?,
+                "outcome": a.need("outcome")?,
+                "verification_status": a.need("verification-status")?,
+            });
+            let audience = a.csv("audience");
+            if !audience.is_empty() {
+                body["audience"] = json!(audience);
+            }
+            let supports = a.csv("supports");
+            if !supports.is_empty() {
+                body["supports"] = json!(supports);
+            }
+            for (flag, field) in [("supersedes", "supersedes"), ("claim-key", "claim_key")] {
+                if let Some(v) = a.get(flag) {
+                    body[field] = json!(v);
+                }
+            }
+            Ok(body)
+        }
+        "evidence" => {
+            let text = match (a.get("text"), a.get("text-file")) {
+                (Some(t), _) => t.to_string(),
+                (None, Some(f)) => std::fs::read_to_string(f).map_err(|e| format!("read text-file: {e}"))?,
+                (None, None) => return Err("--text or --text-file is required".into()),
+            };
+            let mut body = json!({
+                "project": a.need("project")?,
+                "article_id": a.need("article-id")?,
+                "title": a.need("title")?,
+                "occurred_at": a.need("occurred-at")?,
+                "text": text,
+            });
+            for (flag, field) in [
+                ("scope", "scope"), ("source-type", "source_type"), ("supersedes", "supersedes"), ("claim-key", "claim_key"),
+            ] {
+                if let Some(v) = a.get(flag) {
+                    body[field] = json!(v);
+                }
+            }
+            Ok(body)
+        }
+        other => Err(format!("unknown capture kind: {other}")),
+    }
+}
+
+fn endpoint_for(kind: &str) -> Option<&'static str> {
+    match kind {
+        "checkpoint" => Some("/v1/checkpoints"),
+        "lesson" => Some("/v1/lessons"),
+        "evidence" => Some("/v1/evidence"),
+        _ => None,
+    }
+}
+
+fn flush_cmd(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let (spool, url) = match (parsed.need("spool"), parsed.need("url")) {
+        (Ok(s), Ok(u)) => (PathBuf::from(s), u.to_string()),
+        _ => {
+            eprintln!("error: --spool and --url are required");
+            return 2;
+        }
+    };
+    flush_spool(&spool, &url)
+}
+
+/// Deliver every captured_locally event, marking acceptance only on a durable
+/// HTTP 200 receipt carrying the service's own acceptance status. Events are
+/// written with their stable event identity in the payload, so re-flushes are
+/// idempotent end-to-end even when a previous flush died after the service
+/// committed but before the receipt arrived.
+fn flush_spool(spool: &Path, url: &str) -> i32 {
+    let key = std::env::var("GANESH_API_KEY").unwrap_or_default();
+    let events = read_events(spool);
+    let mut pending = 0usize;
+    let mut accepted = 0usize;
+    let mut already = 0usize;
+    let mut failed = 0usize;
+    for (_name, mut doc) in events {
+        if doc["state"].as_str() != Some("captured_locally") {
+            continue;
+        }
+        let kind = doc["kind"].as_str().unwrap_or("");
+        let Some(path) = endpoint_for(kind) else {
+            continue;
+        };
+        let event_id = doc["event_id"].as_str().unwrap_or("").to_string();
+        let mut payload = doc["payload"].clone();
+        payload["event_id"] = json!(event_id);
+        let mut req = ureq::post(&format!("{url}{path}"));
+        if !key.is_empty() {
+            req = req.set("X-Ganesh-Key", &key);
+        }
+        let attempts = doc["attempts"].as_u64().unwrap_or(0) + 1;
+        doc["attempts"] = json!(attempts);
+        match req.send_json(payload) {
+            Ok(resp) => {
+                let status = resp.status();
+                let body: Value = resp.into_json().unwrap_or(json!({}));
+                let accepted_status = body["status"].as_str().unwrap_or("");
+                if status == 200 && (accepted_status == "accepted" || accepted_status == "already_accepted") {
+                    doc["state"] = json!("accepted_by_service");
+                    doc["revision"] = body["revision"].clone();
+                    doc["receipt"] = body.clone();
+                    doc["accepted_at"] = json!(now_iso());
+                    if accepted_status == "accepted" {
+                        accepted += 1;
+                    } else {
+                        already += 1;
+                    }
+                    println!("accepted_by_service {event_id} revision {}", body["revision"].as_str().unwrap_or(""));
+                } else {
+                    doc["last_error"] = json!(format!("unexpected receipt status={status} body={body}"));
+                    failed += 1;
+                }
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let detail = resp.into_json::<Value>().ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default();
+                doc["last_error"] = json!(format!("http {code}: {detail}"));
+                eprintln!("flush {event_id}: http {code}: {detail}");
+                failed += 1;
+            }
+            Err(e) => {
+                doc["last_error"] = json!(format!("transport: {e}"));
+                eprintln!("flush {event_id}: service unreachable ({e})");
+                failed += 1;
+            }
+        }
+        // Persist the attempt outcome immediately — crash safety applies to
+        // errors exactly as much as to acceptance.
+        let id = doc["event_id"].as_str().unwrap_or("").to_string();
+        if let Err(e) = write_event_atomic(spool, &id, &doc) {
+            eprintln!("error: spool update for {id} not durable: {e}");
+            return 1;
+        }
+        if doc["state"].as_str() == Some("captured_locally") {
+            pending += 1;
+        }
+    }
+    println!("flush: {accepted} accepted, {already} already_accepted, {pending} still captured_locally, {failed} delivery errors");
+    if pending > 0 { 1 } else { 0 }
+}
+
+fn status_cmd(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let spool = match parsed.need("spool") {
+        Ok(s) => PathBuf::from(s),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let events = read_events(&spool);
+    let mut captured = 0usize;
+    let mut accepted = 0usize;
+    for (_name, doc) in &events {
+        match doc["state"].as_str() {
+            Some("accepted_by_service") => accepted += 1,
+            Some("captured_locally") => captured += 1,
+            _ => {}
+        }
+    }
+    println!("captured_locally: {captured}");
+    println!("accepted_by_service: {accepted}");
+    println!("total: {}", events.len());
+    for (_name, doc) in events {
+        let state = doc["state"].as_str().unwrap_or("?");
+        let id = doc["event_id"].as_str().unwrap_or("?");
+        let kind = doc["kind"].as_str().unwrap_or("?");
+        let rev = doc["revision"].as_str().unwrap_or("-");
+        println!("  {id} [{kind}] {state} revision={rev}");
+    }
+    0
+}

@@ -1,7 +1,11 @@
 //! Thin local MCP bridge: stdio JSON-RPC server forwarding to the REST service.
-//! Implements initialize, tools/list and tools/call with two tools:
+//! Implements initialize, tools/list and tools/call with six tools:
 //!   search_context {query}  -> POST /v1/search
 //!   open_citation {citation} -> GET /v1/citations/{token}
+//!   get_brief {project} -> POST /v1/brief
+//!   save_checkpoint -> POST /v1/checkpoints
+//!   publish_lesson -> POST /v1/lessons
+//!   report_outcome -> POST /v1/events/use
 //! The bridge adds no retrieval logic of its own; the service makes the one
 //! access decision for both adapters.
 //!
@@ -74,6 +78,80 @@ fn main() {
                                     "type": "object",
                                     "properties": { "citation": { "type": "string" } },
                                     "required": ["citation"]
+                                }
+                            },
+                            {
+                                "name": "get_brief",
+                                "description": "Compact startup brief for the active project: latest checkpoint(s) with objective/last verified action/blocker/next step, plus the permitted lesson trigger map. Call at session start before exploring.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "project": { "type": "string" },
+                                        "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for a historical read." },
+                                        "scope": { "type": "string", "description": "Optional applicability scope filter." }
+                                    },
+                                    "required": ["project"]
+                                }
+                            },
+                            {
+                                "name": "save_checkpoint",
+                                "description": "Save a working-memory checkpoint at a meaningful work boundary. Supply a stable event_id so retries are safe. Observed-status checkpoints require tier-1 support references or inline evidence.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "event_id": { "type": "string", "description": "Stable event identity, e.g. evt-<timestamp>-<n>." },
+                                        "project": { "type": "string" },
+                                        "scope": { "type": "string" },
+                                        "objective": { "type": "string" },
+                                        "completed_work": { "type": "string" },
+                                        "last_verified_action": { "type": "string" },
+                                        "blocker": { "type": "string" },
+                                        "next_step": { "type": "string" },
+                                        "workspace_rev": { "type": "string" },
+                                        "verification_status": { "type": "string", "enum": ["observed", "proposed", "unverified"] },
+                                        "supports": { "type": "array", "items": { "type": "string" }, "description": "Tier-1 evidence revision ids grounding this checkpoint." },
+                                        "supersedes": { "type": "string", "description": "Checkpoint revision this one replaces." },
+                                        "inline_evidence": { "type": "object", "description": "Optional verbatim evidence excerpt imported atomically as tier-1 support." }
+                                    },
+                                    "required": ["event_id", "project", "objective", "verification_status"]
+                                }
+                            },
+                            {
+                                "name": "publish_lesson",
+                                "description": "Publish a reusable lesson: imperative 'Use when...' trigger, local check, what was tried and outcome. Cross-project audience requires tier-1 grounding. Body cap 1200 bytes.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "event_id": { "type": "string" },
+                                        "project": { "type": "string" },
+                                        "audience": { "type": "array", "items": { "type": "string" }, "description": "Additional projects permitted to read the published lesson." },
+                                        "category": { "type": "string", "enum": ["task", "user", "environment"] },
+                                        "scope": { "type": "string" },
+                                        "use_when": { "type": "string", "description": "Imperative trigger of the form 'Use when...'." },
+                                        "check_locally": { "type": "string", "description": "What the receiving agent must verify locally before applying." },
+                                        "what_was_tried": { "type": "string" },
+                                        "outcome": { "type": "string" },
+                                        "verification_status": { "type": "string", "enum": ["observed", "proposed", "unverified"] },
+                                        "supports": { "type": "array", "items": { "type": "string" } },
+                                        "supersedes": { "type": "string" },
+                                        "claim_key": { "type": "string" },
+                                        "inline_evidence": { "type": "object" }
+                                    },
+                                    "required": ["event_id", "project", "category", "use_when", "check_locally", "what_was_tried", "outcome", "verification_status"]
+                                }
+                            },
+                            {
+                                "name": "report_outcome",
+                                "description": "Report evidence of use for a delivered memory: helpful, unhelpful, declined, or used without valence. Optional note. Feedback is optional but never invented.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "revision": { "type": "string" },
+                                        "project": { "type": "string" },
+                                        "outcome": { "type": "string", "enum": ["used", "helpful", "unhelpful", "declined"] },
+                                        "note": { "type": "string" }
+                                    },
+                                    "required": ["revision", "project", "outcome"]
                                 }
                             }
                         ]
@@ -148,7 +226,68 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
                 Err(e) => tool_error(&format!("rest: {e}")),
             }
         }
+        "get_brief" => {
+            let mut body = json!({});
+            for f in ["project", "as_of", "scope"] {
+                if let Some(v) = args.get(f).and_then(Value::as_str) {
+                    body[f] = json!(v);
+                }
+            }
+            post_json(base, "/v1/brief", body)
+        }
+        "save_checkpoint" => {
+            post_json(base, "/v1/checkpoints", forward_body(args, &[
+                "event_id", "project", "scope", "objective", "completed_work", "last_verified_action",
+                "blocker", "next_step", "workspace_rev", "verification_status", "supports", "supersedes",
+                "inline_evidence",
+            ]))
+        }
+        "publish_lesson" => {
+            post_json(base, "/v1/lessons", forward_body(args, &[
+                "event_id", "project", "audience", "category", "scope", "use_when", "check_locally",
+                "what_was_tried", "outcome", "verification_status", "supports", "supersedes", "claim_key",
+                "inline_evidence",
+            ]))
+        }
+        "report_outcome" => {
+            post_json(base, "/v1/events/use", forward_body(args, &["revision", "project", "outcome", "note"]))
+        }
         _ => tool_error(&format!("unknown tool: {name}")),
+    }
+}
+
+/// Copy the named fields verbatim from the MCP arguments into the REST body —
+/// the bridge forwards, the service validates.
+fn forward_body(args: &Value, fields: &[&str]) -> Value {
+    let mut body = json!({});
+    for f in fields {
+        if let Some(v) = args.get(*f) {
+            body[*f] = v.clone();
+        }
+    }
+    body
+}
+
+/// POST one JSON body with header credentials and decode the response. The
+/// service receipt/error payload passes through unchanged — the bridge adds
+/// no logic of its own.
+fn post_json(base: &str, path: &str, body: Value) -> Value {
+    let mut req = ureq::post(&format!("{base}{path}"));
+    if let Ok(key) = std::env::var("GANESH_API_KEY") {
+        if !key.is_empty() {
+            req = req.set("X-Ganesh-Key", &key);
+        }
+    }
+    match req.send_json(body) {
+        Ok(resp) => match resp.into_json::<Value>() {
+            Ok(v) => tool_text(&serde_json::to_string(&v).unwrap()),
+            Err(e) => tool_error(&format!("decode: {e}")),
+        },
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_json::<Value>().ok().and_then(|v| v.get("error").and_then(Value::as_str).map(String::from)).unwrap_or_default();
+            tool_error(&format!("rest {code}: {detail}"))
+        }
+        Err(e) => tool_error(&format!("rest: {e}")),
     }
 }
 

@@ -230,6 +230,7 @@ async fn main() {
     let app = Router::new()
         .route("/v1/search", post(search_handler))
         .route("/v1/brief", post(brief_handler))
+        .route("/v1/events/use", post(use_event_handler))
         .route("/v1/evidence", post(tier2api::evidence_handler))
         .route("/v1/checkpoints", post(tier2api::checkpoint_handler))
         .route("/v1/lessons", post(tier2api::lesson_handler))
@@ -491,14 +492,78 @@ async fn brief_handler(
     // records the memory's home project so cross-project publications count
     // toward the project whose memory traveled, and the actor is the
     // non-secret installation label.
+    // The ledger's project column is the ACTIVITY CONTEXT — the project whose
+    // handoff received the memory — so a cross-project lesson delivered in B's
+    // brief counts toward B's handoffs while its revision linkage still ties
+    // it home. Search/citation events fall back to the memory's home project
+    // because reads carry no active-project context.
     for rev in &surfaced {
-        let home: String = guard
-            .conn
-            .query_row("SELECT project FROM revisions WHERE revision = ?1", rusqlite::params![rev], |r| r.get(0))
-            .unwrap_or_else(|_| project.clone());
-        ganesh_core::brief::record_usage(&guard, "delivered", rev, &home, &actor, "brief");
+        ganesh_core::brief::record_usage(&guard, "delivered", rev, &project, &actor, "brief");
     }
     Ok(Json(brief))
+}
+
+#[derive(serde::Deserialize)]
+struct UseEventRequest {
+    revision: String,
+    project: String,
+    outcome: String,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// Outcome reporting: the caller records evidence of use (or unuse) for a
+/// revision they could actually have received. Existence and permission
+/// collapse into one uniform 404 — probing revision ids must not distinguish
+/// "does not exist" from "not permitted".
+async fn use_event_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<UseEventRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let key = key_from_headers(&headers, req.key.as_deref());
+    let projects = state.policy.resolve(key.as_deref());
+    let outcome = req.outcome.trim().to_string();
+    if !["used", "helpful", "unhelpful", "declined"].contains(&outcome.as_str()) {
+        return Err((StatusCode::BAD_REQUEST, Json(ErrorBody {
+            error: "outcome must be one of used|helpful|unhelpful|declined".into(),
+        })));
+    }
+    let project = req.project.trim().to_string();
+    if project.is_empty() || !projects.iter().any(|p| *p == project) {
+        return Err((StatusCode::FORBIDDEN, Json(ErrorBody {
+            error: "project not permitted for this credential".into(),
+        })));
+    }
+    let actor = key
+        .as_deref()
+        .and_then(|k| state.policy.keys.get(k))
+        .map(|e| {
+            let t = e.installation.trim();
+            if t.is_empty() { "agent".to_string() } else { t.to_string() }
+        })
+        .unwrap_or_else(|| "agent".to_string());
+    let guard = state.store.lock().unwrap();
+    // The report is accepted only for revisions visible to this caller —
+    // outcome evidence attaches to what the caller could have received.
+    let metas = ganesh_core::store::all_revision_meta(&guard);
+    let visible = metas
+        .iter()
+        .any(|m| m.revision == req.revision && ganesh_core::store::visible_to(&guard, m, &projects));
+    if !visible {
+        return Err((StatusCode::NOT_FOUND, Json(ErrorBody {
+            error: "revision not found or not permitted".into(),
+        })));
+    }
+    let detail = req.note.clone().unwrap_or_default();
+    ganesh_core::brief::record_usage(&guard, &outcome, &req.revision, &project, &actor, &detail);
+    Ok(Json(serde_json::json!({
+        "status": "recorded",
+        "revision": req.revision,
+        "outcome": outcome,
+    })))
 }
 
 async fn health_handler(
