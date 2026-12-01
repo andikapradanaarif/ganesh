@@ -168,5 +168,32 @@ fn owner_correction_with_tier2_update_replaces_typed_fields() {
     let post_txt = serde_json::to_string(&post).unwrap();
     assert!(post_txt.contains("Use when regeneration corrupts the lockfile"),
         "updated typed field must surface in brief: {post_txt}");
+
+    // Double correction: text-only first (corrected_text fallback engages),
+    // then a typed update — the curated typed projection must win over the
+    // stale corrected-text fallback rather than being shadowed by it.
+    let rev_now = corr["revision"].as_str().expect("correction revision").to_string();
+    let (cs2, corr2) = post_key(&server.rest, &format!("/v1/revisions/{rev_now}/correct"), KEY_OWNER, json!({
+        "new_text": "Prose-only correction round two.",
+        "expected_revision_id": rev_now,
+        "reason": "text-only second round",
+    }));
+    assert_eq!(cs2, 200, "second correction accepted: {corr2}");
+    let rev_third_base = corr2["revision"].as_str().expect("second revision").to_string();
+    let (_, mid) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
+    assert!(serde_json::to_string(&mid).unwrap().contains("typed_fields_stale"),
+        "text-only correction engages the fallback: {}", serde_json::to_string(&mid).unwrap());
+    let (cs3, corr3) = post_key(&server.rest, &format!("/v1/revisions/{rev_third_base}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": rev_third_base,
+        "reason": "typed curation after text-only round",
+        "tier2_update": { "use_when": "Use when typed curation is restored" }
+    }));
+    assert_eq!(cs3, 200, "third correction accepted: {corr3}");
+    let (_, fin) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
+    let fin_txt = serde_json::to_string(&fin).unwrap();
+    assert!(fin_txt.contains("Use when typed curation is restored"),
+        "typed curation must win over the stale corrected-text fallback: {fin_txt}");
+    assert!(!fin_txt.contains("typed_fields_stale"),
+        "fallback marker must clear once typed state is curated: {fin_txt}");
     let _ = std::fs::remove_dir_all(&dir);
 }

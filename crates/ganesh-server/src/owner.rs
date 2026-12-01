@@ -256,8 +256,12 @@ pub async fn correct_revision_handler(
     let new_text = match (&body.new_text, &body.narrow_scope) {
         (Some(t), _) if !t.trim().is_empty() => t.clone(),
         (None, Some(scope)) if !scope.trim().is_empty() => original_text.clone(),
+        // Typed-metadata curation is itself a correction dimension since the
+        // tier-2 payload carries served state: verbatim text carry-over, same
+        // as scope-only corrections.
+        (None, _) if body.tier2_update.is_some() => original_text.clone(),
         _ => {
-            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "new_text or narrow_scope required"}))));
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "new_text, narrow_scope or tier2_update required"}))));
         }
     };
 
@@ -368,6 +372,12 @@ pub async fn correct_revision_handler(
         let type_edited = body.new_text.is_some();
         match (&body.tier2_update, type_edited) {
             (Some(update), _) => {
+                // The owner is explicitly curating typed state: any earlier
+                // corrected-text fallback (from a text-only correction up the
+                // lineage) is superseded by the typed projection, exactly as
+                // a first correction with typed updates never sets it.
+                obj.remove("corrected_text");
+                obj.remove("typed_fields_stale");
                 if let Value::Object(u) = update {
                     for (k, v) in u {
                         if v.is_null() {
