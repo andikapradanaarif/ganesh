@@ -482,10 +482,19 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
     // the same bytes forever on every future flush.
     let events = read_events(spool);
     for (_name, mut doc) in events {
-        if doc["state"].as_str() == Some("captured_locally")
-            && doc["last_error"].as_str().unwrap_or("").starts_with("http 400")
+        // Grounding failures ("not usable" / "grounding") are world-state,
+        // not byte-state: the support may simply not have been captured yet,
+        // and a later capture makes the write valid. Only true validation
+        // failures dead-letter; grounding failures retry forever, which is
+        // the correct semantics for early-not-invalid memory.
+        let err = doc["last_error"].as_str().unwrap_or("");
+        let conflict = err.starts_with("http 409");
+        let permanent = (err.starts_with("http 400")
+            && !err.contains("not usable")
+            && !err.contains("grounding")) || conflict;
+        if doc["state"].as_str() == Some("captured_locally") && permanent
         {
-            doc["state"] = json!("rejected_invalid");
+            doc["state"] = json!(if conflict { "rejected_conflict" } else { "rejected_invalid" });
             let id = doc["event_id"].as_str().unwrap_or("").to_string();
             if let Err(e) = write_event_atomic(spool, &id, &doc) {
                 eprintln!("error: spool update for {id} not durable: {e}");
@@ -531,7 +540,7 @@ fn status_cmd(args: &[String]) -> i32 {
     for (_name, doc) in &events {
         match doc["state"].as_str() {
             Some("accepted_by_service") => accepted += 1,
-            Some("rejected_deleted") | Some("rejected_invalid") => rejected += 1,
+            Some("rejected_deleted") | Some("rejected_invalid") | Some("rejected_conflict") => rejected += 1,
             Some("captured_locally") => captured += 1,
             _ => {}
         }

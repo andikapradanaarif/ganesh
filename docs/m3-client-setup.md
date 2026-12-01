@@ -150,3 +150,7 @@ deliveries, citation opens, reported uses and observed outcomes per revision,
 with unknown outcomes labelled unknown rather than guessed. Feedback is
 optional — `report_outcome` exists so agents can record use, but a memory
 delivered and ignored still counts as delivered.
+
+## Chronology note
+
+The MCP write tools deliberately do not expose `occurred_at`: MCP-written records carry server-now chronology, which is correct for real-time agents. Honest historical chronology flows through `ganesh-capture` (offline capture stamps) or the REST write endpoints directly — use those when replaying offline batches where original ordering matters.

@@ -1,7 +1,7 @@
 # EVALUATION — M3 Phase 1: Tier-2 Grounded Memory, Startup Brief, Local Capture & Automatic Handoff
 
 **Branch:** `feat/m3-phase1-handoff` · **Issue:** #220 · **PR:** #221
-**Final commit:** `bacb1c3` (+ evaluation-document commit on top; code final at `bacb1c3`)
+**Final commit:** `bacb1c3` (+ evaluation-document commit on top; code final at the head of `feat/m3-phase1-handoff` — see the round sections below for per-round verification commits
 **Base:** `main` @ `f4cfb3a` (M2 correctness-final)
 **Verification:** synchronized `--release` binaries, `GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VERIFIER=1` throughout, serial matrix.
 
@@ -158,6 +158,16 @@ corrected to honest replay semantics.
 ### Fourth-round verification (synchronized release binaries)
 
 Zero warnings · **169/169 release tests** · handoff **44/44 PASS** — the dead-letter design itself was corrected mid-round: 400s are only permanent after multi-pass convergence, because dependency-ordering failures are 400-shaped and transient within passes.
+
+## Fifth review round — 3 defects fixed
+
+1. **Flush dead-letter overreach** — grounding failures are world-state, not byte-state: a dependent captured before its evidence is *early*, never invalid, and intervening flushes must not kill it. The server now emits contractual  on 400s; capture dead-letters only validation failures while grounding failures retry forever (correct pre-fix semantics for early memory). The live-proven loss scenario — flush intervening before the dependency is even captured — is structurally closed.
+2. **Non-object ** — array/string shapes are 400 instead of a byte-identical correction with a success receipt; the silent-drop class is closed at every shape (HTTP-tested).
+3. **409 conflicts** — provably permanent (the ledger never changes), now dead-letter as  at convergence instead of retrying forever.
+
+Minors: stale eval header corrected; MCP occurred_at limitation documented in client setup; occurred_at storage trimmed. QA-env parallel-test race is pre-existing M2 and out of scope.
+
+Verification: zero warnings, **170/170 tests**, handoff **44/44 PASS** on synchronized release binaries.
 
 ## Invariants held
 

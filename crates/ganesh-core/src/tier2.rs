@@ -278,7 +278,7 @@ fn resolve_occurred_at(specific: &Option<String>) -> Result<String, Tier2Error> 
                     )));
                 }
             }
-            Ok(s.to_string())
+            Ok(s.trim().to_string())
         }
         None => Ok(crate::types::now_rfc3339()),
     }

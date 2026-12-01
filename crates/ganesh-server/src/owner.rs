@@ -276,6 +276,13 @@ pub async fn correct_revision_handler(
             "error": "pass either new_text (freeform correction) or tier2_update (typed curation), not both"
         }))));
     }
+    if let Some(u) = &body.tier2_update {
+        if !u.is_object() {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({
+                "error": "tier2_update must be an object of curatable field updates"
+            }))));
+        }
+    }
     if body.tier2_update.is_some() && predecessor_tier2.is_none() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({
             "error": "tier2_update targets typed tier-2 records; this revision is not a tier-2 record"

@@ -530,3 +530,19 @@ fn curation_rejects_dead_scope_nontier2_bad_category_passive_trigger_and_nonstri
     assert_eq!(s, 400, "tier2_update on tier-1 rejected: {b}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn non_object_tier2_update_rejected() {
+    // Fifth-round defect: array/string-shaped tier2_update must not silently
+    // no-op with a success receipt.
+    let dir = tmpdir("nonobj");
+    let server = spawn_three_key_server(&dir);
+    let lesson_rev = seed_observed_lesson(&server.rest, "no");
+    for bad in [json!(["not", "an", "object"]), json!("a string")] {
+        let (s, b) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
+            "expected_revision_id": lesson_rev, "tier2_update": bad, "reason": "shape probe",
+        }));
+        assert_eq!(s, 400, "non-object tier2_update rejected: {b}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
