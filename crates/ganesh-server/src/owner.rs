@@ -343,6 +343,19 @@ pub async fn correct_revision_handler(
         // a crash between them can never leave an unaudited correction.
         store_ref.import_snapshot_with_event(&entry, &bytes, Some(("correct", &detail)))
     };
+    // Tier-2 records keep their identity across owner correction: without
+    // the metadata carry-over a corrected checkpoint or lesson would silently
+    // vanish from briefs — the exact handoff surface the correction was meant
+    // to fix. The typed payload carries over unchanged; the owner's free-text
+    // edit is the authoritative prose, and the trigger map still reflects the
+    // record's original typed fields.
+    if outcome.is_ok() {
+        guard.conn.execute(
+            "INSERT OR REPLACE INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json)
+             SELECT ?1, record_kind, category, use_when, check_locally, verification_status, payload_json FROM tier2_meta WHERE revision = ?2",
+            rusqlite::params![new_revision, head],
+        ).ok();
+    }
     match outcome {
         Ok(_) => {
             // Rebuild failures must never vanish into `.ok()`: the correction

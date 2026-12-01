@@ -1,4 +1,5 @@
 mod owner;
+mod tier2api;
 
 use axum::{
     extract::{Path, Query, State},
@@ -228,6 +229,9 @@ async fn main() {
 
     let app = Router::new()
         .route("/v1/search", post(search_handler))
+        .route("/v1/evidence", post(tier2api::evidence_handler))
+        .route("/v1/checkpoints", post(tier2api::checkpoint_handler))
+        .route("/v1/lessons", post(tier2api::lesson_handler))
         .route("/v1/citations/:token", get(citation_handler))
         .route("/v1/health", get(health_handler))
         .route("/v1/revisions", get(owner::list_revisions_handler))

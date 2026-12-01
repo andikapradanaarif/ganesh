@@ -7,4 +7,5 @@ pub mod search;
 pub mod segment;
 pub mod store;
 pub mod temporal;
+pub mod tier2;
 pub mod types;
