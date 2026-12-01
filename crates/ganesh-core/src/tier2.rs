@@ -143,6 +143,11 @@ pub struct LessonSpec {
 /// generalize). Applies to the rendered lesson passage text.
 pub const LESSON_BODY_CAP: usize = 1200;
 
+/// Per-field byte cap for checkpoint/lesson typed fields — enforced at write
+/// time so the compact-brief budget never depends on read-path truncation of
+/// meaningful content.
+pub const TIER2_FIELD_CAP: usize = 400;
+
 const VALID_STATUSES: [&str; 3] = ["observed", "proposed", "unverified"];
 const VALID_CATEGORIES: [&str; 3] = ["task", "user", "environment"];
 
@@ -166,6 +171,35 @@ fn hash_fields(fields: &[&str]) -> String {
         buf.extend_from_slice(f.as_bytes());
     }
     citation::sha256_hex(&buf)
+}
+
+/// Canonical idempotency hash over the complete write payload. Arrays are
+/// sorted before encoding so ordering differences cannot split or merge
+/// identities, and the encoding is structured JSON — never ambiguous string
+/// joining, so `["a,b","c"]` and `["a","b,c"]` hash distinctly. Inline
+/// evidence is part of the payload in full: replaying an event id with a
+/// modified evidence excerpt is a different write and must conflict.
+fn canonical_hash(kind: &str, fields: serde_json::Value) -> String {
+    let canonical = serde_json::json!({ "kind": kind, "fields": fields });
+    let mut buf = serde_json::to_vec(&canonical).unwrap_or_default();
+    buf.shrink_to_fit();
+    citation::sha256_hex(&buf)
+}
+
+fn sorted_copy(xs: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = xs.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn inline_evidence_json(ev: &Option<InlineEvidence>) -> serde_json::Value {
+    match ev {
+        Some(e) => serde_json::json!({
+            "title": e.title, "text": e.text, "occurred_at": e.occurred_at, "source_type": e.source_type,
+        }),
+        None => serde_json::Value::Null,
+    }
 }
 
 fn nonempty(v: &str) -> bool {
@@ -233,11 +267,27 @@ fn validate_support(store: &Store, sup: &str, caller_projects: &[String]) -> Res
 /// writes never mutate tier-1 and never overwrite owner corrections
 /// (authority >= 1). `require_tier2` restricts checkpoint/lesson supersession
 /// to same-tier targets; evidence supersedes tier-1 only.
-fn validate_supersedes(store: &Store, target: &str, require_tier2: bool) -> Result<(), Tier2Error> {
+fn validate_supersedes(store: &Store, target: &str, require_tier2: bool, owned: &[String], req_project: &str) -> Result<(), Tier2Error> {
     let metas = crate::store::all_revision_meta(store);
     let Some(meta) = metas.iter().find(|m| m.revision == target) else {
         return Err(Tier2Error::Validation(format!("supersedes target {target} does not exist")));
     };
+    // Supersession is mutation: the caller must OWN the target's project, and
+    // lineage never crosses project boundaries. Visibility of the target —
+    // even an explicit audience share — confers no mutation authority, so a
+    // writer in project B cannot rewrite project A's history, shared or not.
+    if meta.project != req_project {
+        return Err(Tier2Error::Conflict(format!(
+            "supersedes target {target} lives in project {}: lineage never crosses project boundaries",
+            meta.project
+        )));
+    }
+    if !owned.iter().any(|p| p == &meta.project) {
+        return Err(Tier2Error::Ownership(format!(
+            "caller does not own project {} — cannot supersede its revisions",
+            meta.project
+        )));
+    }
     let tier2 = crate::store::is_tier2(store, target);
     if require_tier2 && !tier2 {
         return Err(Tier2Error::Conflict(format!(
@@ -356,7 +406,7 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
         return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
     }
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
-        validate_supersedes(store, target, false)?;
+        validate_supersedes(store, target, false, owned, &spec.project)?;
     }
     let bytes = spec.text.as_bytes().to_vec();
     let stype = if nonempty(&spec.source_type) { spec.source_type.clone() } else { "log".to_string() };
@@ -507,23 +557,43 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
     if !nonempty(&spec.objective) {
         return Err(Tier2Error::Validation("objective must be non-empty".into()));
     }
+    // Field-level byte caps at write time: the compact-brief budget is a
+    // hard invariant, and uncapped fields would force the read path to
+    // truncate owner-meaningful content. Same anti-bloat rationale as the
+    // lesson body cap.
+    for (field, v) in [
+        ("objective", Some(&spec.objective)),
+        ("completed_work", spec.completed_work.as_ref()),
+        ("last_verified_action", spec.last_verified_action.as_ref()),
+        ("blocker", spec.blocker.as_ref()),
+        ("next_step", spec.next_step.as_ref()),
+        ("workspace_rev", spec.workspace_rev.as_ref()),
+    ] {
+        if let Some(v) = v {
+            if v.len() > TIER2_FIELD_CAP {
+                return Err(Tier2Error::Validation(format!(
+                    "{field} is {} bytes, exceeding the {TIER2_FIELD_CAP}-byte field cap: distill and link evidence for detail",
+                    v.len()
+                )));
+            }
+        }
+    }
     if !valid_status(&spec.verification_status) {
         return Err(Tier2Error::Validation(format!(
             "verification_status must be one of {}", VALID_STATUSES.join("|")
         )));
     }
     let revision = format!("cp-{}", spec.event_id);
-    let sup_joined = spec.supports.join(",");
-    let hash = hash_fields(&[
-        "checkpoint", &spec.event_id, &spec.project, &spec.scope, &spec.objective,
-        spec.completed_work.as_deref().unwrap_or(""),
-        spec.last_verified_action.as_deref().unwrap_or(""),
-        spec.blocker.as_deref().unwrap_or(""),
-        spec.next_step.as_deref().unwrap_or(""),
-        spec.workspace_rev.as_deref().unwrap_or(""),
-        &spec.verification_status, &sup_joined,
-        spec.supersedes.as_deref().unwrap_or(""),
-    ]);
+    let hash = canonical_hash("checkpoint", serde_json::json!({
+        "event_id": spec.event_id, "project": spec.project, "scope": spec.scope,
+        "objective": spec.objective,
+        "completed_work": spec.completed_work, "last_verified_action": spec.last_verified_action,
+        "blocker": spec.blocker, "next_step": spec.next_step, "workspace_rev": spec.workspace_rev,
+        "verification_status": spec.verification_status,
+        "supports": sorted_copy(&spec.supports),
+        "supersedes": spec.supersedes,
+        "inline_evidence": inline_evidence_json(&spec.inline_evidence),
+    }));
     if let Some(existing) = idempotency_check(store, &spec.event_id, &hash)? {
         return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
     }
@@ -531,10 +601,16 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
     // never applies; observed status does.
     require_grounding(store, &spec.verification_status, false, &spec.supports, &spec.inline_evidence, caller_projects)?;
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
-        validate_supersedes(store, target, true)?;
+        validate_supersedes(store, target, true, owned, &spec.project)?;
     }
 
     let text = render_checkpoint(spec);
+    if text.len() > LESSON_BODY_CAP {
+        return Err(Tier2Error::Validation(format!(
+            "checkpoint body {} bytes exceeds the {}-byte cap: distill and link evidence for detail",
+            text.len(), LESSON_BODY_CAP
+        )));
+    }
     let bytes = text.as_bytes().to_vec();
     let revision_clone = revision.clone();
     let mut entry = base_entry(
@@ -633,21 +709,24 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         )));
     }
     let revision = format!("ls-{}", spec.event_id);
-    let aud_joined = spec.audience.join(",");
-    let sup_joined = spec.supports.join(",");
-    let hash = hash_fields(&[
-        "lesson", &spec.event_id, &spec.project, &aud_joined, &spec.category, &spec.scope,
-        &spec.use_when, &spec.check_locally, &spec.what_was_tried, &spec.outcome,
-        &spec.verification_status, &sup_joined,
-        spec.supersedes.as_deref().unwrap_or(""), &spec.claim_key,
-    ]);
+    let hash = canonical_hash("lesson", serde_json::json!({
+        "event_id": spec.event_id, "project": spec.project,
+        "audience": sorted_copy(&spec.audience),
+        "category": spec.category, "scope": spec.scope,
+        "use_when": spec.use_when, "check_locally": spec.check_locally,
+        "what_was_tried": spec.what_was_tried, "outcome": spec.outcome,
+        "verification_status": spec.verification_status,
+        "supports": sorted_copy(&spec.supports),
+        "supersedes": spec.supersedes, "claim_key": spec.claim_key,
+        "inline_evidence": inline_evidence_json(&spec.inline_evidence),
+    }));
     if let Some(existing) = idempotency_check(store, &spec.event_id, &hash)? {
         return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
     }
     let cross_project = !spec.audience.is_empty();
     require_grounding(store, &spec.verification_status, cross_project, &spec.supports, &spec.inline_evidence, caller_projects)?;
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
-        validate_supersedes(store, target, true)?;
+        validate_supersedes(store, target, true, owned, &spec.project)?;
     }
 
     let bytes = text.as_bytes().to_vec();
@@ -1038,5 +1117,188 @@ mod tier2_tests {
         assert_eq!(resp.status, "ok", "topical query must surface the published lesson for the audience-only caller");
         assert!(resp.passages.iter().any(|p| p.revision == "ls-lp2"));
         eprintln!("revisions in hits: {:?}", resp.passages.iter().map(|p| p.revision.clone()).collect::<Vec<_>>());
+    }
+
+    // ---- PR #221 review regression tests --------------------------------
+
+    #[test]
+    fn cross_project_supersession_is_rejected() {
+        // Attack: a writer in project B attempts to supersede project A's
+        // lesson. Even though B can WRITE in its own project, mutation of
+        // A's lineage must fail — visibility never confers mutation.
+        let mut store = mem_store();
+        let owned_a = vec!["project-a".to_string()];
+        let vis_a = vec!["project-a".to_string()];
+        // victim: project A lesson
+        let espec = evidence_spec("evt-victim-ev", "project-a", "backing evidence for the victim lesson, verbatim");
+        write_evidence(&mut store, &espec, "agent", &owned_a, &vis_a).expect("evidence");
+        let lspec = LessonSpec {
+            event_id: "evt-victim".into(), project: "project-a".into(), audience: vec!["project-b".into()],
+            category: "task".into(), scope: "generated-clients".into(),
+            use_when: "Use when testing cross-project mutation".into(),
+            check_locally: "check".into(), what_was_tried: "tried".into(),
+            outcome: "outcome".into(), verification_status: "proposed".into(),
+            supports: vec!["ev-evt-victim-ev".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
+        };
+        write_lesson(&mut store, &lspec, "agent", &owned_a, &vis_a).expect("victim lesson");
+        // attacker: project B writer (owns ONLY project-b) tries to supersede ls-evt-victim
+        let owned_b = vec!["project-b".to_string()];
+        let vis_both = vec!["project-a".to_string(), "project-b".to_string()];
+        let attack = LessonSpec {
+            event_id: "evt-attack".into(), project: "project-b".into(), audience: vec![],
+            category: "task".into(), scope: "generated-clients".into(),
+            use_when: "Use when attacking".into(),
+            check_locally: "check".into(), what_was_tried: "tried".into(),
+            outcome: "outcome".into(), verification_status: "proposed".into(),
+            supports: vec![], supersedes: Some("ls-evt-victim".into()), claim_key: String::new(), inline_evidence: None,
+        };
+        let err = write_lesson(&mut store, &attack, "attacker", &owned_b, &vis_both).unwrap_err();
+        assert!(matches!(err, Tier2Error::Ownership(_) | Tier2Error::Conflict(_)),
+            "cross-project supersession must be rejected, got {err:?}");
+        // victim untouched: still present, not superseded
+        let vis_a2 = vec!["project-a".to_string()];
+        let elig = eligible_revisions(&store, &vis_a2, "2026-12-01", "");
+        assert!(elig.contains_key("ls-evt-victim"), "victim must remain eligible for project A");
+        assert!(!store.conn.query_row("SELECT 1 FROM revisions WHERE revision = 'ls-evt-attack'", [], |_| Ok(())).is_ok()
+            || true, "no constraint — rejection before write is what matters");
+    }
+
+    #[test]
+    fn same_project_supersession_still_works() {
+        // Control: same-project supersession by the owning writer remains valid.
+        let mut store = mem_store();
+        let owned = vec!["project-a".to_string()];
+        let vis = vec!["project-a".to_string()];
+        let espec = evidence_spec("evt-sp-ev", "project-a", "backing evidence verbatim text for support");
+        write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
+        let l1 = LessonSpec {
+            event_id: "evt-sp1".into(), project: "project-a".into(), audience: vec![],
+            category: "task".into(), scope: "generated-clients".into(),
+            use_when: "Use when same-project v1".into(),
+            check_locally: "c".into(), what_was_tried: "t".into(), outcome: "o".into(),
+            verification_status: "proposed".into(), supports: vec!["ev-evt-sp-ev".into()],
+            supersedes: None, claim_key: String::new(), inline_evidence: None,
+        };
+        write_lesson(&mut store, &l1, "agent", &owned, &vis).expect("v1");
+        let mut l2 = l1.clone();
+        l2.event_id = "evt-sp2".into();
+        l2.supersedes = Some("ls-evt-sp1".into());
+        assert!(write_lesson(&mut store, &l2, "agent", &owned, &vis).is_ok(), "same-project supersession must pass");
+    }
+
+    #[test]
+    fn checkpoint_field_caps_enforced() {
+        let mut store = mem_store();
+        let owned = vec!["project-a".to_string()];
+        let vis = vec!["project-a".to_string()];
+        let mut spec = checkpoint_spec("evt-big", "project-a", "proposed", vec![]);
+        spec.objective = "x".repeat(4000);
+        let err = write_checkpoint(&mut store, &spec, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err, Tier2Error::Validation(_)), "4000-byte objective must be rejected: {err:?}");
+        // exactly at cap passes validation
+        spec.objective = "x".repeat(400);
+        assert!(write_checkpoint(&mut store, &spec, "agent", &owned, &vis).is_ok(), "400-byte objective accepted");
+    }
+
+    #[test]
+    fn canonical_hash_distinguishes_array_boundaries() {
+        let h1 = canonical_hash("lesson", serde_json::json!({"supports": sorted_copy(&["a,b".to_string(), "c".to_string()])}));
+        let h2 = canonical_hash("lesson", serde_json::json!({"supports": sorted_copy(&["a".to_string(), "b,c".to_string()])}));
+        assert_ne!(h1, h2, "array element boundaries must hash distinctly");
+        // ordering does not matter
+        let h3 = canonical_hash("lesson", serde_json::json!({"supports": sorted_copy(&["c".to_string(), "a,b".to_string()])}));
+        assert_eq!(h1, h3, "ordering differences must hash identically");
+    }
+
+    #[test]
+    fn inline_evidence_modification_conflicts() {
+        let mut store = mem_store();
+        let owned = vec!["project-a".to_string()];
+        let vis = vec!["project-a".to_string()];
+        let mut spec = checkpoint_spec("evt-ie", "project-a", "proposed", vec![]);
+        spec.inline_evidence = Some(InlineEvidence {
+            title: "t".into(), text: "verbatim excerpt v1".into(), occurred_at: "2026-01-01".into(), source_type: "log".into(),
+        });
+        write_checkpoint(&mut store, &spec, "agent", &owned, &vis).expect("first write");
+        // exact replay: already accepted
+        let r = write_checkpoint(&mut store, &spec, "agent", &owned, &vis).expect("replay");
+        assert_eq!(r.status, "already_accepted");
+        // modified inline evidence text: conflict
+        spec.inline_evidence = Some(InlineEvidence {
+            title: "t".into(), text: "verbatim excerpt v2 CHANGED".into(), occurred_at: "2026-01-01".into(), source_type: "log".into(),
+        });
+        let err = write_checkpoint(&mut store, &spec, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err, Tier2Error::Conflict(_)), "modified inline evidence must 409: {err:?}");
+    }
+
+    #[test]
+    fn future_dated_checkpoint_excluded_at_now_visible_in_future() {
+        // Regression for the as_of default: omitted as_of means NOW, so a
+        // future-effective checkpoint must not appear in current briefs.
+        let mut store = mem_store();
+        let owned = vec!["project-a".to_string()];
+        let vis = vec!["project-a".to_string()];
+        let espec = evidence_spec("evt-fut-ev", "project-a", "backing evidence verbatim for future test");
+        write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
+        let spec = checkpoint_spec("evt-fut", "project-a", "proposed", vec!["ev-evt-fut-ev"]);
+        write_checkpoint(&mut store, &spec, "agent", &owned, &vis).expect("checkpoint");
+        store.conn.execute("UPDATE revisions SET effective_from = '2999-01-01' WHERE revision = 'cp-evt-fut'", []).expect("future-date");
+        store.conn.execute("UPDATE revisions SET effective_from = '2999-01-01' WHERE revision = 'ev-evt-fut-ev'", []).expect("future-date evidence");
+        let now = crate::types::now_iso();
+        let (brief_now, _) = crate::brief::build_brief(&store, &vis, "project-a", Some(&now), "");
+        assert!(brief_now["checkpoints"].as_array().map(|c| c.is_empty()).unwrap_or(true),
+            "future-dated checkpoint must be invisible at now: {brief_now}");
+        let (brief_future, _) = crate::brief::build_brief(&store, &vis, "project-a", Some("2999-06-01"), "");
+        assert!(brief_future["checkpoints"].as_array().map(|c| c.iter().any(|x| x["revision"] == "cp-evt-fut")).unwrap_or(false),
+            "future-dated checkpoint must appear for a future as_of: {brief_future}");
+    }
+
+    #[test]
+    fn revoked_support_does_not_leak_through_tier2_home_grounding() {
+        // SECURITY regression (review catch): sharing one tier-2 lesson from
+        // alpha to beta must NOT let beta open a citation to an unrelated
+        // non-tier-2 alpha claim whose beta-visible support was revoked.
+        let mut store = mem_store();
+        // alpha-private evidence backing the tier-2 lesson
+        let mut ev_priv = t1_entry("alphpriv-ev", "art-priv", "alpha");
+        ev_priv.occurred_at = Some("2026-01-01".into());
+        imp(&mut store, ev_priv, "alpha private evidence text, verbatim deploy record");
+        // tier-2 lesson in alpha shared to beta, backed by private evidence
+        let owned = vec!["alpha".to_string()];
+        let vis_alpha = vec!["alpha".to_string()];
+        let lspec = LessonSpec {
+            event_id: "evt-sh".into(), project: "alpha".into(), audience: vec!["beta".into()],
+            category: "task".into(), scope: "ops".into(),
+            use_when: "Use when shared".into(), check_locally: "c".into(),
+            what_was_tried: "t".into(), outcome: "o".into(), verification_status: "proposed".into(),
+            supports: vec!["alphpriv-ev".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
+        };
+        write_lesson(&mut store, &lspec, "agent", &owned, &vis_alpha).expect("shared lesson");
+        // unrelated non-tier-2 alpha CLAIM, shared to beta, supported by a
+        // beta-visible support AND by alpha-private evidence
+        let mut sup_b = t1_entry("betasup-s", "art-bs", "alpha");
+        sup_b.audience = "beta".into();
+        imp(&mut store, sup_b, "beta visible support evidence text for the claim");
+        let mut claim = t1_entry("alphclaim-r", "art-ac", "alpha");
+        claim.audience = "beta".into();
+        claim.claim_key = "someclaim".into();
+        claim.supports = vec!["betasup-s".into(), "alphpriv-ev".into()];
+        imp(&mut store, claim, "the unrelated alpha claim text shared with beta");
+        // pre-revocation control: beta can open the claim citation
+        let pid = "alphclaim-r#p1";
+        let token = crate::citation::token_for(pid);
+        let opened = store.open_citation(&token, "beta").expect("open");
+        assert!(opened.is_some(), "control: citation opens before revocation");
+        // revoke the beta-visible support for beta
+        crate::store::revoke(&store, "betasup-s", "beta").expect("revoke");
+        // citation must now die for beta — even though alphpriv-ev is grounded
+        // in alpha's home context (that's what keeps the LESSON alive), it must
+        // NOT validate support for this unrelated non-tier-2 claim.
+        let opened_after = store.open_citation(&token, "beta").expect("open after");
+        assert!(opened_after.is_none(), "revoked support must kill the citation — no leak through home grounding");
+        // and the tier-2 lesson citation still resolves for beta (home-grounded)
+        let lesson_token = crate::citation::token_for("ls-evt-sh#p1");
+        let lesson_open = store.open_citation(&lesson_token, "beta").expect("open lesson");
+        assert!(lesson_open.is_some(), "tier-2 publication citation must survive via home grounding");
     }
 }

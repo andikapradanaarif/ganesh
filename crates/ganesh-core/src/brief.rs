@@ -119,20 +119,44 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
             checkpoints.push(cp);
         } else {
             let payload_json: Value = serde_json::from_str(&row.payload).unwrap_or(json!({}));
-            lessons.push(json!({
+            let mut l = json!({
                 "revision": rev,
                 "category": row.category,
-                "use_when": payload_json.get("use_when").and_then(Value::as_str).unwrap_or(""),
-                "check_locally": payload_json.get("check_locally").and_then(Value::as_str).unwrap_or(""),
                 "scope": rscope,
                 "verification_status": row.vstatus,
                 "provenance": provenance,
                 "citation": cite,
-            }));
+            });
+            // Owner-corrected records surface the corrected prose; the
+            // pre-correction typed fields are absent from the payload (never
+            // served as contradicted text). Uncorrected records project
+            // their typed triggers exactly as written.
+            if let Some(ct) = payload_json.get("corrected_text").and_then(Value::as_str) {
+                l["corrected_text"] = json!(ct);
+                l["typed_fields_stale"] = json!(true);
+            } else {
+                l["use_when"] = json!(payload_json.get("use_when").and_then(Value::as_str).unwrap_or(""));
+                l["check_locally"] = json!(payload_json.get("check_locally").and_then(Value::as_str).unwrap_or(""));
+            }
+            lessons.push(l);
         }
     }
 
     assemble_bounded(project, as_of, checkpoints, lessons, surfaced)
+}
+
+/// UTF-8-safe truncation: byte-index slicing panics on multi-byte
+/// characters straddling the cut. Returns the longest prefix of `s` within
+/// `max_bytes` ending on a char boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Progressive shedding to the hard budget: drop oldest lessons first (the
@@ -181,7 +205,9 @@ fn assemble_bounded(project: &str, as_of: Option<&str>, mut checkpoints: Vec<Val
             for field in ["completed_work", "blocker", "next_step", "last_verified_action"] {
                 if let Some(s) = cp.get(field).and_then(Value::as_str) {
                     if s.len() > 240 {
-                        cp[field] = json!(format!("{}…", &s[..240]));
+                        // 237 + 3-byte ellipsis <= 240: the result never
+                        // re-triggers this same truncation pass.
+                        cp[field] = json!(format!("{}…", truncate_utf8(s, 237)));
                         shrunk = true;
                     }
                 }
@@ -193,12 +219,53 @@ fn assemble_bounded(project: &str, as_of: Option<&str>, mut checkpoints: Vec<Val
             break;
         }
     }
-    let v = build(&checkpoints, &lessons, true);
-    let kept: std::collections::HashSet<String> = checkpoints.iter().chain(lessons.iter())
-        .filter_map(|x| x.get("revision").and_then(Value::as_str).map(String::from))
-        .collect();
-    surfaced.retain(|r| kept.contains(r));
-    (v, surfaced)
+    // Hard invariant: the serialized brief NEVER exceeds BRIEF_BUDGET, for
+    // any combination of legacy or adversarial content. The shedding loop
+    // above handles the common shapes; whatever remains over budget is
+    // truncated field-by-field with char-boundary safety, and as a final
+    // resort entries are dropped entirely — an empty-but-valid brief is
+    // always preferable to an over-budget one.
+    loop {
+        let v = build(&checkpoints, &lessons, true);
+        if serde_json::to_string(&v).unwrap().len() <= BRIEF_BUDGET {
+            let kept: std::collections::HashSet<String> = checkpoints.iter().chain(lessons.iter())
+                .filter_map(|x| x.get("revision").and_then(Value::as_str).map(String::from))
+                .collect();
+            surfaced.retain(|r| kept.contains(r));
+            return (v, surfaced);
+        }
+        // Truncate every overlong string field in every remaining entry.
+        let mut shrank = false;
+        for entry in checkpoints.iter_mut().chain(lessons.iter_mut()) {
+            if let Some(obj) = entry.as_object_mut() {
+                let keys: Vec<String> = obj.keys().cloned().collect();
+                for k in keys {
+                    if let Some(s) = obj.get(&k).and_then(Value::as_str).map(String::from) {
+                        if s.len() > 120 {
+                            obj.insert(k, json!(format!("{}…", truncate_utf8(&s, 117))));
+                            shrank = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !shrank {
+            // Nothing left to shrink: drop entries until it fits. Lessons go
+            // first (compressible), then checkpoints — but even the last
+            // checkpoint is droppable: the budget invariant dominates.
+            if !lessons.is_empty() {
+                lessons.pop();
+            } else if !checkpoints.is_empty() {
+                checkpoints.pop();
+            } else {
+                // Structurally unreachable: an empty brief is far under
+                // budget — but return it rather than risk the invariant.
+                let v = build(&checkpoints, &lessons, true);
+                surfaced.clear();
+                return (v, surfaced);
+            }
+        }
+    }
 }
 
 /// Record delivery telemetry. Every surface that ships a revision to a caller
@@ -420,5 +487,60 @@ mod brief_tests {
         assert!(brief["checkpoints"].as_array().unwrap().is_empty());
         assert!(brief["lessons"].as_array().unwrap().is_empty());
         assert!(surfaced.is_empty());
+    }
+
+    #[test]
+    fn utf8_truncation_never_panics_on_multibyte_boundary() {
+        // Multi-byte characters straddling the truncation byte must never
+        // panic — byte-index slicing would. '…' is 3 bytes in UTF-8.
+        let s: String = std::iter::repeat('…').take(200).collect();
+        let t = super::truncate_utf8(&s, 240);
+        assert!(t.len() <= 240);
+        assert!(t.is_char_boundary(t.len()));
+        // exactly at a char boundary works too
+        let t2 = super::truncate_utf8(&s, 3);
+        assert_eq!(t2.len(), 3);
+        let t0 = super::truncate_utf8(&s, 0);
+        assert_eq!(t0, "");
+    }
+
+    #[test]
+    fn brief_never_exceeds_budget_with_oversized_legacy_content() {
+        // Hard invariant: even with adversarial pre-cap rows in the store
+        // (oversized typed fields the write path would now reject), the
+        // serialized brief stays within BRIEF_BUDGET.
+        let mut store = mem_store();
+        t1(&mut store, "cp-ev", "proj", "verbatim evidence text backing the checkpoint, deploy record");
+        // adversarial checkpoint with multi-byte oversized fields inserted
+        // directly, simulating pre-cap legacy rows
+        let big: String = std::iter::repeat('…').take(900).collect(); // 2700 bytes
+        let payload = serde_json::json!({
+            "objective": big,
+            "completed_work": big,
+            "blocker": big,
+        });
+        let now = crate::types::now_iso();
+        let bytes = b"checkpoint body".to_vec();
+        let mut e = crate::types::ManifestEntry {
+            article_id: "cp-proj".into(), title: "Checkpoint — proj".into(), pageid: 0,
+            revision: "cp-legacy".into(), revision_url: String::new(), publisher: "t".into(),
+            url: String::new(), license: String::new(), license_url: String::new(), permission: String::new(),
+            retrieved: String::new(), bytes: bytes.len() as u64,
+            sha256: crate::citation::sha256_hex(&bytes), file: String::new(), family: String::new(),
+            effective_from: None, effective_until: None, occurred_at: Some(now),
+            author: "agent".into(), source_type: "checkpoint".into(), project: "proj".into(),
+            scope: String::new(), authority: 0, supersedes: None, supersede_mode: String::new(),
+            claim_key: String::new(), audience: String::new(), supports: vec![],
+        };
+        e.sha256 = crate::citation::sha256_hex(&bytes);
+        store.import_snapshot(&e, &bytes).expect("import");
+        store.conn.execute(
+            "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES (?1,'checkpoint','checkpoint','','','proposed',?2)",
+            rusqlite::params!["cp-legacy", serde_json::to_string(&payload).unwrap()],
+        ).expect("tier2 row");
+        let vis = vec!["proj".to_string()];
+        let (brief, _) = build_brief(&store, &vis, "proj", Some("2026-12-01"), "");
+        let len = serde_json::to_string(&brief).unwrap().len();
+        assert!(len <= super::BRIEF_BUDGET, "brief {} bytes must never exceed {} — hard invariant", len, super::BRIEF_BUDGET);
     }
 }

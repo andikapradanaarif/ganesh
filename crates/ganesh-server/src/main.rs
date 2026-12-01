@@ -488,7 +488,11 @@ async fn brief_handler(
         .unwrap_or_else(|| "agent".to_string());
     let scope = req.scope.clone().unwrap_or_default();
     let guard = state.store.lock().unwrap();
-    let (brief, surfaced) = ganesh_core::brief::build_brief(&guard, &projects, &project, req.as_of.as_deref(), &scope);
+    // Same temporal contract as /v1/search: an omitted as_of means NOW, so
+    // future-dated records stay invisible to current briefs. Explicit
+    // historical or future as_of values still answer exactly as requested.
+    let as_of = req.as_of.clone().unwrap_or_else(ganesh_core::types::now_iso);
+    let (brief, surfaced) = ganesh_core::brief::build_brief(&guard, &projects, &project, Some(&as_of), &scope);
     // Delivery telemetry: exactly one event per surfaced revision. The ledger
     // records the memory's home project so cross-project publications count
     // toward the project whose memory traveled, and the actor is the

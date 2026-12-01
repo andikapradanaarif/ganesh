@@ -417,10 +417,16 @@ pub fn run_handoff() -> i32 {
     let (_, b6post) = post(&server.rest, KEY_B, "/v1/brief", json!({"project": "project-b"}));
     cx.record(&b6post);
     let post_txt = serde_json::to_string(&b6post).unwrap_or_default();
+    // Exact assertions: the brief must carry the corrected revision id AND
+    // the corrected text itself (distinctive fragment), not a vague trace.
     cx.check(
-        "project-b read reflects owner correction",
-        post_txt.contains(&corrected_rev) || post_txt.contains("owner"),
-        format!("corrected rev in brief: {}", post_txt.contains(&corrected_rev)),
+        "project-b read reflects exact owner correction",
+        post_txt.contains(&corrected_rev) && post_txt.contains("pin-then-regenerate"),
+        format!(
+            "corrected rev in brief: {}, corrected text in brief: {}",
+            post_txt.contains(&corrected_rev),
+            post_txt.contains("pin-then-regenerate"),
+        ),
     );
 
     // Selective revocation: project-b loses the audience, owner keeps memory.
@@ -459,8 +465,20 @@ pub fn run_handoff() -> i32 {
         !hblob.contains("pin-then-regenerate") && !hblob.contains(&corrected_rev),
         "revocation applies across time",
     );
-    let (oc, _) = get(&server.rest, KEY_SERVER, &format!("/v1/citations/{lesson_cit}"));
-    cx.check("restricted citation stays closed", oc == 404 || oc == 403, format!("http {oc}"));
+    // Restricted-citation assertions use the project-b-only credential —
+    // the honest recipient identity. KEY_SERVER owns project-a, so a refusal
+    // observed under it would prove nothing about recipient isolation. Both
+    // the revoked corrected lesson citation and project-a's private tier-1
+    // evidence citation must stay closed for project-b.
+    // The corrected revision's citation token is deterministic — derive it
+    // rather than relying on response fields: exactness, not convenience.
+    let corr_cit = ganesh_core::citation::token_for(&format!("{corrected_rev}#p1"));
+    let (occ, _) = get(&server.rest, KEY_B, &format!("/v1/citations/{corr_cit}"));
+    cx.check("revoked corrected lesson citation closed for project-b", occ == 404 || occ == 403, format!("http {occ}"));
+    let (oc, _) = get(&server.rest, KEY_B, &format!("/v1/citations/{lesson_cit}"));
+    cx.check("restricted citation stays closed for project-b", oc == 404 || oc == 403, format!("http {oc}"));
+    let (ope, _) = get(&server.rest, KEY_B, &format!("/v1/citations/{ev_citation}"));
+    cx.check("private tier-1 citation closed for project-b", ope == 404 || ope == 403, format!("http {ope}"));
     // Memory survives for its rightful audience: project-a owner read.
     let (_, b6owner) = post(&server.rest, KEY_OWNER, "/v1/brief", json!({"project": "project-a"}));
     cx.record(&b6owner);
@@ -504,10 +522,20 @@ pub fn run_handoff() -> i32 {
 
     // ============ Step 8: zero secret leakage ==============================
     println!("\n== Step 8: zero secret leakage across surfaces ==");
-    // Spool receipts: scan the whole spool directory.
-    for entry in std::fs::read_dir(&spool).into_iter().flatten().flatten() {
-        if let Ok(content) = std::fs::read_to_string(entry.path()) {
-            cx.record_raw(&content);
+    // Spool receipts: recursively scan every file in the spool tree —
+    // events live in <spool>/events/ as individual JSON files, and a flat
+    // top-level listing would silently miss them.
+    let mut walk: Vec<std::path::PathBuf> = vec![spool.clone()];
+    while let Some(dir) = walk.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk.push(p);
+                } else if let Ok(content) = std::fs::read_to_string(&p) {
+                    cx.record_raw(&content);
+                }
+            }
         }
     }
     // Audit rows: scan the owner timeline for the corrected revision.

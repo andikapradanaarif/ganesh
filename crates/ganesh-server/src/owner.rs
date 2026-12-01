@@ -159,6 +159,13 @@ pub struct CorrectBody {
     /// precondition. Omitting expected_revision_id is otherwise a 400: silent
     /// blind corrections are exactly how stale-UI edits destroy newer work.
     force: Option<bool>,
+    /// Optional updated Tier-2 typed fields for checkpoint/lesson corrections:
+    /// a JSON object merged into the carried payload — present keys replace,
+    /// null values delete. When absent while `new_text` rewrites content, the
+    /// brief surfaces the corrected text itself and the pre-correction typed
+    /// fields are marked stale rather than served as contradicted prose.
+    #[serde(default)]
+    tier2_update: Option<serde_json::Value>,
 }
 
 pub async fn correct_revision_handler(
@@ -337,25 +344,76 @@ pub async fn correct_revision_handler(
         auth.actor,
         body.reason.as_deref().unwrap_or("")
     );
+    // Tier-2 metadata carry-over, computed BEFORE the import so it commits in
+    // the same transaction. Three cases: (a) the owner supplies updated typed
+    // fields — merge, present keys replace and null deletes; (b) the owner
+    // rewrites content with new_text but supplies no typed update — the typed
+    // fields may now contradict the authoritative prose, so the payload
+    // surfaces the corrected text and marks the typed fields stale instead
+    // of serving contradictions; (c) scope-only correction — the typed
+    // payload carries unchanged because nothing it says was contradicted.
+    let predecessor_tier2: Option<(String, String, String, String, String, String)> = guard
+        .conn
+        .query_row(
+            "SELECT record_kind, category, use_when, check_locally, verification_status, payload_json FROM tier2_meta WHERE revision = ?1",
+            rusqlite::params![head],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )
+        .ok();
+    let tier2_carry: Option<(String, String, String)> = predecessor_tier2.and_then(|(kind, category, _uw, _cl, _vs, payload)| {
+        let mut obj: serde_json::Map<String, Value> = serde_json::from_str(&payload).ok().and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })?;
+        let type_edited = body.new_text.is_some();
+        match (&body.tier2_update, type_edited) {
+            (Some(update), _) => {
+                if let Value::Object(u) = update {
+                    for (k, v) in u {
+                        if v.is_null() {
+                            obj.remove(k);
+                        } else {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            (None, true) => {
+                obj.clear();
+                obj.insert("corrected_text".to_string(), json!(new_text));
+                obj.insert("typed_fields_stale".to_string(), json!(true));
+            }
+            (None, false) => {}
+        }
+        let payload_out = serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
+        Some((kind, category, payload_out))
+    });
     let outcome = {
         let store_ref: &mut Store = &mut guard;
-        // Correction import and its audit record commit in one transaction —
-        // a crash between them can never leave an unaudited correction.
-        store_ref.import_snapshot_with_event(&entry, &bytes, Some(("correct", &detail)))
+        // Correction import, its audit record AND the tier-2 metadata
+        // carry-over commit in one transaction — a crash can never leave an
+        // unaudited correction or a corrected revision without its metadata.
+        let carry = tier2_carry.clone();
+        let new_rev = new_revision.clone();
+        let head_for_hook = head.clone();
+        store_ref.import_snapshot_with_event_hook(&entry, &bytes, Some(("correct", &detail)), move |tx| {
+            if let Some((kind, category, payload)) = carry {
+                // use_when/check_locally/verification_status carry from the
+                // predecessor row; the payload reflects the merge or the
+                // corrected-text replacement computed above.
+                let (use_when, check_locally, vstatus): (String, String, String) = tx.query_row(
+                    "SELECT use_when, check_locally, verification_status FROM tier2_meta WHERE revision = ?1",
+                    rusqlite::params![head_for_hook],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).unwrap_or_default();
+                tx.execute(
+                    "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![new_rev, kind, category, use_when, check_locally, vstatus, payload],
+                ).map_err(ganesh_core::store::StoreError::Sqlite)?;
+            }
+            Ok(())
+        })
     };
-    // Tier-2 records keep their identity across owner correction: without
-    // the metadata carry-over a corrected checkpoint or lesson would silently
-    // vanish from briefs — the exact handoff surface the correction was meant
-    // to fix. The typed payload carries over unchanged; the owner's free-text
-    // edit is the authoritative prose, and the trigger map still reflects the
-    // record's original typed fields.
-    if outcome.is_ok() {
-        guard.conn.execute(
-            "INSERT OR REPLACE INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json)
-             SELECT ?1, record_kind, category, use_when, check_locally, verification_status, payload_json FROM tier2_meta WHERE revision = ?2",
-            rusqlite::params![new_revision, head],
-        ).ok();
-    }
     match outcome {
         Ok(_) => {
             // Rebuild failures must never vanish into `.ok()`: the correction

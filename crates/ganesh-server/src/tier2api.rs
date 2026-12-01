@@ -63,6 +63,17 @@ fn rebuild_and_status(state: &AppState, guard: &ganesh_core::store::Store) -> &'
     }
 }
 
+/// Honest index health for idempotent replays: no rebuild is needed because
+/// nothing changed, but the receipt must not claim a healthy index when the
+/// service is actually degraded — the caller uses this signal operationally.
+fn current_index_status(state: &AppState) -> &'static str {
+    if state.index_degraded.load(std::sync::atomic::Ordering::Relaxed) {
+        "degraded"
+    } else {
+        "rebuilt"
+    }
+}
+
 fn receipt_json(r: &tier2::WriteReceipt, index_status: &str) -> Value {
     json!({
         "status": r.status,
@@ -85,7 +96,7 @@ pub async fn evidence_handler(
     let mut guard = state.store.lock().unwrap();
     match tier2::write_evidence(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { "rebuilt" };
+            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),
@@ -104,7 +115,7 @@ pub async fn checkpoint_handler(
     let mut guard = state.store.lock().unwrap();
     match tier2::write_checkpoint(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { "rebuilt" };
+            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),
@@ -123,7 +134,7 @@ pub async fn lesson_handler(
     let mut guard = state.store.lock().unwrap();
     match tier2::write_lesson(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { "rebuilt" };
+            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),

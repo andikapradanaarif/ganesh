@@ -124,7 +124,20 @@ fn events_dir(spool: &Path) -> PathBuf {
 /// Atomic durable write: temp file in the same directory, fsync, rename.
 /// A crash anywhere in the sequence leaves either the old file or nothing —
 /// never a torn record.
+/// Event identifiers become spool file names: enforce the service's strict
+/// alphabet before any path is built. `/`, `..` and friends are rejected
+/// here rather than relying on the filesystem to fail safe.
+fn valid_event_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        && !id.contains("..")
+}
+
 fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> Result<(), String> {
+    if !valid_event_id(event_id) {
+        return Err(format!("invalid event id {event_id:?}: must be [A-Za-z0-9._-], no '..', <= 200 chars"));
+    }
     let dir = events_dir(spool);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create spool: {e}"))?;
     let tmp = dir.join(format!(".{event_id}.tmp"));
@@ -195,6 +208,10 @@ fn capture_cmd(kind: &str, args: &[String]) -> i32 {
         .get("event-id")
         .map(String::from)
         .unwrap_or_else(|| fresh_event_id(kind));
+    if !valid_event_id(&event_id) {
+        eprintln!("error: invalid event id {event_id:?}: must be [A-Za-z0-9._-], no '..', <= 200 chars");
+        return 2;
+    }
     let doc = json!({
         "event_id": event_id,
         "kind": kind,
@@ -454,4 +471,19 @@ fn status_cmd(args: &[String]) -> i32 {
         println!("  {id} [{kind}] {state} revision={rev}");
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_event_id;
+
+    #[test]
+    fn event_id_rejects_path_traversal() {
+        assert!(!valid_event_id("../escape"));
+        assert!(!valid_event_id("a/b"));
+        assert!(!valid_event_id(".."));
+        assert!(!valid_event_id(""));
+        assert!(valid_event_id("evt-a-cp1"));
+        assert!(valid_event_id("checkpoint_2026.01.15-x"));
+    }
 }

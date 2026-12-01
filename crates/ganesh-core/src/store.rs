@@ -307,6 +307,21 @@ impl Store {
     /// this so the correction and its audit record commit or roll back
     /// together. `extra` is (event, detail).
     pub fn import_snapshot_with_event(&mut self, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportOutcome, StoreError> {
+        self.import_snapshot_with_event_hook(entry, bytes, extra, |_| Ok(()))
+    }
+
+    /// Import exactly like `import_snapshot_with_event`, additionally running
+    /// `hook` INSIDE the same transaction — owner corrections use this to
+    /// carry tier-2 typed metadata atomically, so a crash can never commit
+    /// the corrected revision without its metadata row (or vice versa).
+    /// Hook errors abort the transaction; nothing is discarded.
+    pub fn import_snapshot_with_event_hook(
+        &mut self,
+        entry: &ManifestEntry,
+        bytes: &[u8],
+        extra: Option<(&str, &str)>,
+        hook: impl FnOnce(&Connection) -> Result<(), StoreError>,
+    ) -> Result<ImportOutcome, StoreError> {
         let actual = citation::sha256_hex(bytes);
         if actual != entry.sha256 {
             return Err(StoreError::DigestMismatch {
@@ -400,6 +415,7 @@ impl Store {
         };
         let tx = self.conn.transaction()?;
         import_rows_tx(&tx, entry, bytes, extra)?;
+        hook(&tx)?;
         tx.commit()?;
         Ok(ImportOutcome::Imported { passages: n })
     }
@@ -641,8 +657,19 @@ impl Store {
                         .map(|rows| rows.filter_map(|x| x.ok()).collect())
                 })
                 .unwrap_or_default();
+            // Support validation shares the read path's ONE decision: a
+            // support link is valid when reader-relative grounded, exactly
+            // as in search and briefs. Tier-2 publications additionally
+            // validate when the publication itself is home-grounded — keyed
+            // on the tier-2 revision's membership in that set, so no private
+            // home-project revision ever becomes citation-validating support
+            // for an unrelated claim (the confused-deputy shape the old
+            // unioned grounded set permitted).
+            let tier2_backed = analysis.tier2_home_supported.contains(&revision)
+                && crate::store::is_tier2(self, &revision);
             let support_valid = links.is_empty()
-                || links.iter().any(|sup| analysis.grounded.contains(sup));
+                || links.iter().any(|sup| analysis.grounded.contains(sup))
+                || tier2_backed;
             if !support_valid {
                 return Ok(None);
             }
@@ -840,11 +867,16 @@ pub struct EligibilityAnalysis {
     pub eligible: std::collections::HashMap<String, RevisionMeta>,
     pub superseded: std::collections::HashSet<String>,
     pub grounded: std::collections::HashSet<String>,
+    /// Tier-2 publication revisions whose support validated through
+    /// home-project grounding rather than reader-relative grounding.
+    /// Citation support-validation keys on membership here — never on the
+    /// private support revisions themselves, which stay invisible.
+    pub tier2_home_supported: std::collections::HashSet<String>,
 }
 
 pub fn eligibility_analysis(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> EligibilityAnalysis {
-    let (eligible, superseded, grounded) = eligibility_compute(store, projects, as_of, query_scope);
-    EligibilityAnalysis { eligible, superseded, grounded }
+    let (eligible, superseded, grounded, tier2_home_supported) = eligibility_compute(store, projects, as_of, query_scope);
+    EligibilityAnalysis { eligible, superseded, grounded, tier2_home_supported }
 }
 
 /// `as_of` of `None` skips the temporal window checks entirely (citation
@@ -853,7 +885,7 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
     eligibility_compute(store, projects, as_of, query_scope).0
 }
 
-fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
+fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
     eligibility_compute_depth(store, projects, as_of, query_scope, 0)
 }
 
@@ -862,7 +894,7 @@ fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, 
 /// it must not nest again — depth 1 uses reader-relative grounding only, which
 /// in home context is the same thing. One level suffices because tier-2 write
 /// guards require direct supports to be tier-1 revisions.
-fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str, depth: usize) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
+fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str, depth: usize) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
     let temporal = |m: &RevisionMeta| as_of.map_or(true, |a| temporal_ok(m, a));
     let all = all_revision_meta(store);
     let mut base: std::collections::HashMap<String, RevisionMeta> = std::collections::HashMap::new();
@@ -1072,7 +1104,7 @@ fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&
             .collect();
         for home in homes_needed {
             let home_projects = vec![home.clone()];
-            let (_, _, hg) = eligibility_compute_depth(store, &home_projects, as_of, query_scope, 1);
+            let (_, _, hg, _) = eligibility_compute_depth(store, &home_projects, as_of, query_scope, 1);
             home_grounded.insert(home, hg);
         }
     }
@@ -1101,20 +1133,14 @@ fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&
             _ => true,
         }
     });
-    // Citation support-validation shares this grounded set: a published
-    // lesson's citation must resolve for the recipient exactly while the
-    // lesson itself is served. Unioning the home-grounded support revisions
-    // (not the private content — visibility still gates opening the support's
-    // own citations) makes the one access decision uniform across reads,
-    // briefs and citation opens.
-    if !tier2_home_supported.is_empty() {
-        for hg in home_grounded.values() {
-            for rev in hg {
-                grounded.insert(rev.clone());
-            }
-        }
-    }
-    (base, superseded, grounded)
+    // Grounded stays strictly reader-relative. Home-grounded private support
+    // revisions are NOT unioned in: the union would let an unrelated revoked
+    // non-tier-2 claim in the home project pass citation support-validation
+    // for the recipient — a confused-deputy leak through the support graph.
+    // Tier-2 publications validated via home-grounding are returned as their
+    // own set; citation support-validation keys on the tier-2 revision's
+    // membership in exactly that set, never on the private support's.
+    (base, superseded, grounded, tier2_home_supported)
 }
 
 /// Whether a revision carries tier-2 metadata (checkpoint or lesson).
