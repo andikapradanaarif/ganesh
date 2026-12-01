@@ -535,7 +535,7 @@ pub fn run_handoff() -> i32 {
     println!("\nhandoff: {passed}/{total} checks passed");
     let _ = std::fs::remove_dir_all(&root);
     if passed == total { println!("HANDOFF PASS"); 0 } else {
-        for (n, ok, d) in cx.checks.iter().filter(|c| !c.1) {
+        for (n, _ok, d) in cx.checks.iter().filter(|c| !c.1) {
             println!("  failing: {n} — {d}");
         }
         println!("HANDOFF FAIL");

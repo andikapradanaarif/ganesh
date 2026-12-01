@@ -758,7 +758,6 @@ mod tier2_tests {
         }
     }
 
-    const A: &[&str] = &["project-a"];
     fn owned_a() -> Vec<String> { vec!["project-a".to_string()] }
     fn vis_a() -> Vec<String> { vec!["public".to_string(), "project-a".to_string()] }
     fn vis_b() -> Vec<String> { vec!["public".to_string(), "project-b".to_string()] }
