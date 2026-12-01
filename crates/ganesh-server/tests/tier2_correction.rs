@@ -498,3 +498,35 @@ fn correction_rejects_mixed_and_unknown_update_shapes() {
     assert_eq!(cur["category"], "environment", "category column synced: {cur}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn curation_rejects_dead_scope_nontier2_bad_category_passive_trigger_and_nonstring() {
+    // Fourth-round defect battery:
+    //  1. scope is not curatable (narrow_scope is the scope dimension)
+    //  2. tier2_update on a non-tier-2 revision is a 400, not a silent no-op
+    //  3. category vocabulary + imperative trigger enforced in curation
+    //  4. non-string typed values rejected (string-or-null only)
+    let dir = tmpdir("defects4");
+    let server = spawn_three_key_server(&dir);
+    let lesson_rev = seed_observed_lesson(&server.rest, "d4");
+    let correct = |rev: &str, update: Value| post_key(&server.rest, &format!("/v1/revisions/{rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": rev, "tier2_update": update, "reason": "defect probe",
+    }));
+
+    let (s, b) = correct(&lesson_rev, json!({"scope": "production"}));
+    assert_eq!(s, 400, "scope curation rejected: {b}");
+    let (s, b) = correct(&lesson_rev, json!({"category": "total-nonsense"}));
+    assert_eq!(s, 400, "bad category rejected: {b}");
+    let (s, b) = correct(&lesson_rev, json!({"use_when": "generated clients sometimes break"}));
+    assert_eq!(s, 400, "passive trigger rejected: {b}");
+    let (s, b) = correct(&lesson_rev, json!({"outcome": ["array-instead-of-string"]}));
+    assert_eq!(s, 400, "non-string value rejected: {b}");
+    // null deletes remain valid curation
+    let (s, b) = correct(&lesson_rev, json!({"check_locally": null, "what_was_tried": null, "outcome": null, "use_when": null}));
+    assert_eq!(s, 400, "hollowing-out still rejected even with nulls: {b}");
+
+    // tier2_update against tier-1 evidence: 400, no silent no-op
+    let (s, b) = correct("ev-evt-xd4-ev", json!({"use_when": "Use when x"}));
+    assert_eq!(s, 400, "tier2_update on tier-1 rejected: {b}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

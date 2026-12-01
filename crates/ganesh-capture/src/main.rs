@@ -441,7 +441,16 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
                 Err(ureq::Error::Status(code, resp)) => {
                     let body = resp.into_json::<Value>().unwrap_or(json!({}));
                     let detail = body["error"].as_str().unwrap_or("").to_string();
-                    if code == 410 && body["status"].as_str() == Some("deleted_by_retention") {
+                    if code == 400 {
+                        // Deterministic validation failures are permanent —
+                        // retrying the same bytes forever keeps flush at
+                        // exit 1 with zero chance of progress. Dead-letter
+                        // the event; the operator edits or re-captures.
+                        doc["state"] = json!("rejected_invalid");
+                        doc["receipt"] = body.clone();
+                        progress = true;
+                        println!("rejected_invalid {event_id} — service validation failed permanently: {detail}");
+                    } else if code == 410 && body["status"].as_str() == Some("deleted_by_retention") {
                         // Terminal: retention deletion is a deliberate
                         // lifecycle end, never retryable and never
                         // re-acceptable. Distinct state so `status` surfaces
@@ -512,7 +521,7 @@ fn status_cmd(args: &[String]) -> i32 {
     for (_name, doc) in &events {
         match doc["state"].as_str() {
             Some("accepted_by_service") => accepted += 1,
-            Some("rejected_deleted") => rejected += 1,
+            Some("rejected_deleted") | Some("rejected_invalid") => rejected += 1,
             Some("captured_locally") => captured += 1,
             _ => {}
         }

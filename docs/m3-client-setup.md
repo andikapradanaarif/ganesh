@@ -23,7 +23,7 @@ The policy maps bearer keys to installations and projects:
 ```
 
 Keys are secrets. They travel only in the `X-Ganesh-Key` header (or
-`Authorization: Bearer`), never in URLs or request bodies, and the service
+`Authorization: Bearer`), never in URLs, and the service
 never persists them — audit and authorship record the non-secret installation
 label.
 

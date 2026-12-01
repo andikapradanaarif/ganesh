@@ -276,6 +276,11 @@ pub async fn correct_revision_handler(
             "error": "pass either new_text (freeform correction) or tier2_update (typed curation), not both"
         }))));
     }
+    if body.tier2_update.is_some() && predecessor_tier2.is_none() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({
+            "error": "tier2_update targets typed tier-2 records; this revision is not a tier-2 record"
+        }))));
+    }
     if let Some((kind, category, pred_uw, pred_cl, pred_vs, payload)) = predecessor_tier2 {
         let mut obj: serde_json::Map<String, Value> = serde_json::from_str(&payload).ok().and_then(|v| match v {
             Value::Object(m) => Some(m),
@@ -295,10 +300,13 @@ pub async fn correct_revision_handler(
                     // project them, so accepting them would silently drop
                     // owner intent. Validate against the curatable field set
                     // for the record kind before merging anything.
+                    // NOTE: scope is deliberately absent — applicability
+                    // scope lives in the revision column and is corrected
+                    // through narrow_scope, never through typed curation.
                     let curatable: &[&str] = if kind == "lesson" {
-                        &["use_when", "check_locally", "what_was_tried", "outcome", "verification_status", "category", "scope"]
+                        &["use_when", "check_locally", "what_was_tried", "outcome", "verification_status", "category"]
                     } else {
-                        &["objective", "completed_work", "last_verified_action", "blocker", "next_step", "workspace_rev", "verification_status", "scope"]
+                        &["objective", "completed_work", "last_verified_action", "blocker", "next_step", "workspace_rev", "verification_status"]
                     };
                     for k in u.keys() {
                         if !curatable.contains(&k.as_str()) {
@@ -321,10 +329,22 @@ pub async fn correct_revision_handler(
                 // verification status. A correction must never produce a
                 // record the write path itself would have rejected.
                 for (k, v) in obj.iter() {
-                    if let Some(s) = v.as_str() {
-                        if s.len() > ganesh_core::tier2::TIER2_FIELD_CAP {
+                    match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            if s.len() > ganesh_core::tier2::TIER2_FIELD_CAP {
+                                return Err((StatusCode::BAD_REQUEST, Json(json!({
+                                    "error": format!("tier2_update field {k} is {} bytes, exceeding the {}-byte field cap", s.len(), ganesh_core::tier2::TIER2_FIELD_CAP)
+                                }))));
+                            }
+                        }
+                        // Non-string typed state cannot survive the canonical
+                        // renderer (which projects as_str), so accepting it
+                        // would split the brief's verbatim projection from the
+                        // re-rendered passage text — one record, two truths.
+                        _ => {
                             return Err((StatusCode::BAD_REQUEST, Json(json!({
-                                "error": format!("tier2_update field {k} is {} bytes, exceeding the {}-byte field cap", s.len(), ganesh_core::tier2::TIER2_FIELD_CAP)
+                                "error": format!("tier2_update field {k} must be a string or null")
                             }))));
                         }
                     }
@@ -334,6 +354,26 @@ pub async fn correct_revision_handler(
                         return Err((StatusCode::BAD_REQUEST, Json(json!({
                             "error": format!("verification_status must be one of {}", ganesh_core::tier2::VALID_STATUSES.join("|"))
                         }))));
+                    }
+                }
+                // Write-time constraints the merge must not bypass: category
+                // vocabulary and the imperative-trigger form that makes
+                // lessons load at all (FrontierMemory 1.0 — passive summaries
+                // are ignored by design).
+                if kind == "lesson" {
+                    if let Some(cat) = obj.get("category").and_then(Value::as_str) {
+                        if !ganesh_core::tier2::VALID_CATEGORIES.contains(&cat) {
+                            return Err((StatusCode::BAD_REQUEST, Json(json!({
+                                "error": format!("category must be one of {}", ganesh_core::tier2::VALID_CATEGORIES.join("|"))
+                            }))));
+                        }
+                    }
+                    if let Some(uw) = obj.get("use_when").and_then(Value::as_str) {
+                        if uw.trim().is_empty() || !uw.trim().to_ascii_lowercase().starts_with("use when") {
+                            return Err((StatusCode::BAD_REQUEST, Json(json!({
+                                "error": "use_when must be a non-empty imperative trigger of the form \"Use when...\""
+                            }))));
+                        }
                     }
                 }
                 let rendered = match kind.as_str() {

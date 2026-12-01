@@ -553,10 +553,11 @@ pub fn run_handoff() -> i32 {
     let leak_l = union.contains(KEY_LAPTOP);
     let leak_s = union.contains(KEY_SERVER);
     let leak_o = union.contains(KEY_OWNER);
+    let leak_b = union.contains(KEY_B);
     cx.check(
         "no raw bearer key in any captured surface",
-        !leak_l && !leak_s && !leak_o,
-        format!("laptop key: {leak_l}, server key: {leak_s}, owner key: {leak_o}"),
+        !leak_l && !leak_s && !leak_o && !leak_b,
+        format!("laptop key: {leak_l}, server key: {leak_s}, owner key: {leak_o}, project-b key: {leak_b}"),
     );
     cx.check(
         "installation labels present instead of keys",

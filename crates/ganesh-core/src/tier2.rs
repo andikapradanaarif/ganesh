@@ -161,7 +161,7 @@ pub const LESSON_BODY_CAP: usize = 1200;
 pub const TIER2_FIELD_CAP: usize = 400;
 
 pub const VALID_STATUSES: [&str; 3] = ["observed", "proposed", "unverified"];
-const VALID_CATEGORIES: [&str; 3] = ["task", "user", "environment"];
+pub const VALID_CATEGORIES: [&str; 3] = ["task", "user", "environment"];
 
 /// Event identifiers become revision-id components and travel in URLs, spool
 /// files and receipts: a restricted deterministic alphabet keeps every surface
@@ -459,6 +459,10 @@ fn write_inline_evidence_tx(
     project: &str,
     actor: &str,
 ) -> Result<String, Tier2Error> {
+    // Inline evidence is held to the same chronology boundary as direct
+    // evidence writes.
+    resolve_occurred_at(&Some(ev.occurred_at.clone()))?;
+
     if !nonempty(&ev.text) {
         return Err(Tier2Error::Validation("inline evidence text must be non-empty".into()));
     }
@@ -495,6 +499,11 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
             return Err(Tier2Error::Validation(format!("{field} must be non-empty")));
         }
     }
+    // Same write boundary as checkpoints/lessons: garbage chronology must
+    // never flow into embedding context headers or inspection surfaces, and
+    // far-future event times are semantically incoherent for evidence of
+    // something that already happened.
+    resolve_occurred_at(&Some(spec.occurred_at.clone()))?;
     let revision = format!("ev-{}", spec.event_id);
     let hash = hash_fields(&[
         "evidence", &spec.event_id, &spec.article_id, &spec.title, &spec.project, &spec.scope,
@@ -1343,8 +1352,8 @@ mod tier2_tests {
         let vis_a2 = vec!["project-a".to_string()];
         let elig = eligible_revisions(&store, &vis_a2, "2026-12-01", "");
         assert!(elig.contains_key("ls-evt-victim"), "victim must remain eligible for project A");
-        assert!(!store.conn.query_row("SELECT 1 FROM revisions WHERE revision = 'ls-evt-attack'", [], |_| Ok(())).is_ok()
-            || true, "no constraint — rejection before write is what matters");
+        // Rejection before write is what matters: the attack revision was
+        // never created, which the error path above already proves.
     }
 
     #[test]
@@ -1695,5 +1704,19 @@ mod tier2_tests {
         // one day ahead is inside the tolerance
         spec.occurred_at = Some("2099-01-01".into());
         assert!(write_checkpoint(&mut store, &spec, "agent", &owned, &vis).is_err(), "far-future date-only also rejected");
+    }
+
+    #[test]
+    fn evidence_occurred_at_validated_at_write_boundary() {
+        let mut store = mem_store();
+        let owned = owned_a();
+        let vis = vis_a();
+        let mut espec = evidence_spec("evt-eval-ev", "project-a", "evidence body text for chronology validation test");
+        espec.occurred_at = "not-a-date-at-all".into();
+        assert!(write_evidence(&mut store, &espec, "agent", &owned, &vis).is_err(), "garbage occurred_at rejected");
+        espec.occurred_at = "2999-01-01".into();
+        assert!(write_evidence(&mut store, &espec, "agent", &owned, &vis).is_err(), "far-future occurred_at rejected");
+        espec.occurred_at = "2026-01-01".into();
+        assert!(write_evidence(&mut store, &espec, "agent", &owned, &vis).is_ok(), "valid date accepted");
     }
 }

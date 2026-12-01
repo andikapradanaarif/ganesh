@@ -142,6 +142,19 @@ genuinely different write under the completed idempotency identity and
 correctly conflicts, which the harness briefly demonstrated before being
 corrected to honest replay semantics.
 
+## Fourth review round — 5 probed defects fixed, minors triaged
+
+1. **`tier2_update.scope` dead state** — removed `scope` from the curatable sets entirely: applicability scope lives in the revision column and is corrected through `narrow_scope` (the deliberate scope-correction dimension), never through typed curation. HTTP-tested: scope curation → 400.
+2. **`tier2_update` on non-tier-2 revisions** — now 400 (`not a tier-2 record`) instead of a byte-identical superseding revision with vanished intent. HTTP-tested against tier-1 evidence.
+3. **Curation write-parity** — merged payloads now enforce the category vocabulary and the imperative-trigger form exactly as write time does; probed nonsense category and passive trigger both rejected (HTTP-tested).
+4. **Non-string typed values** — constrained to string-or-null; arrays/objects can no longer split the brief's verbatim projection from the re-rendered passage text. HTTP-tested.
+5. **Evidence chronology validation** — `write_evidence` and inline evidence now pass the same `valid_occurred_at` format check and 24h future-skew bound as tier-2 writes; garbage and far-future dates rejected (unit-tested).
+
+### Minor observations triage
+
+- **Fixed**: capture flush dead-letters deterministic 400s as terminal `rejected_invalid` instead of retrying forever; KEY_B added to the step-8 secret scan; the tautological `|| true` assertion removed; `docs/m3-client-setup.md` body-key overclaim corrected (header-only claim dropped, matching the M2 body-key seam).
+- **Documented, deliberate**: year-precision `"before 2023"` boundary — single-day edge, unfrozen either way, not worth churning query parsing. Value-view `outcomes_unknown` counts bare `used` events as observed-use evidence — all raw counts are displayed so the owner reads through any understatement; tightening the semantic is a product decision, not a defect fix. `capture --url` exit 1 on undelivered immediate flush is deliberate scripting semantics (capture is durable; delivery is best-effort) — the git-hook example documents `|| true`. Value-view example chains include pre-delivery same-actor events — the chain is an audit view, not a causal proof. Keyless outcome reporting for `public`-project revisions is telemetry-only within the localhost threat model. Full FTS rebuild per tier-2 write is O(corpus) but correct at personal-memory scale; embeddings are incremental, and the rebuild cost curve is a documented scaling consideration for a later milestone.
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.
