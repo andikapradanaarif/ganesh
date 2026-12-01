@@ -155,7 +155,17 @@ fn read_events(spool: &Path) -> Vec<(String, Value)> {
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    // Flush order is causal capture order: a checkpoint or lesson is
+    // captured only after the evidence it grounds on exists locally, so
+    // captured_at ordering guarantees supports resolve by the time dependent
+    // events are delivered. Filename order would put evt-…-cp before evt-…-ev
+    // and break intra-spool grounding. Same-millisecond captures tie-break
+    // deterministically on the filename.
+    out.sort_by(|a, b| {
+        let ca = a.1.get("captured_at").and_then(Value::as_str).unwrap_or("");
+        let cb = b.1.get("captured_at").and_then(Value::as_str).unwrap_or("");
+        ca.cmp(cb).then_with(|| a.0.cmp(&b.0))
+    });
     out
 }
 
@@ -317,70 +327,91 @@ fn flush_cmd(args: &[String]) -> i32 {
 /// committed but before the receipt arrived.
 fn flush_spool(spool: &Path, url: &str) -> i32 {
     let key = std::env::var("GANESH_API_KEY").unwrap_or_default();
-    let events = read_events(spool);
-    let mut pending = 0usize;
+    // Multi-pass delivery: events are attempted in causal capture order, but
+    // a dependent event captured BEFORE its evidence (or clock-tie-ordered
+    // ahead of it) fails grounding validation on first pass and succeeds once
+    // the support has landed. Passes repeat while progress is made; transport
+    // failure aborts immediately since nothing can succeed while unreachable.
     let mut accepted = 0usize;
     let mut already = 0usize;
     let mut failed = 0usize;
-    for (_name, mut doc) in events {
-        if doc["state"].as_str() != Some("captured_locally") {
-            continue;
-        }
-        let kind = doc["kind"].as_str().unwrap_or("");
-        let Some(path) = endpoint_for(kind) else {
-            continue;
-        };
-        let event_id = doc["event_id"].as_str().unwrap_or("").to_string();
-        let mut payload = doc["payload"].clone();
-        payload["event_id"] = json!(event_id);
-        let mut req = ureq::post(&format!("{url}{path}"));
-        if !key.is_empty() {
-            req = req.set("X-Ganesh-Key", &key);
-        }
-        let attempts = doc["attempts"].as_u64().unwrap_or(0) + 1;
-        doc["attempts"] = json!(attempts);
-        match req.send_json(payload) {
-            Ok(resp) => {
-                let status = resp.status();
-                let body: Value = resp.into_json().unwrap_or(json!({}));
-                let accepted_status = body["status"].as_str().unwrap_or("");
-                if status == 200 && (accepted_status == "accepted" || accepted_status == "already_accepted") {
-                    doc["state"] = json!("accepted_by_service");
-                    doc["revision"] = body["revision"].clone();
-                    doc["receipt"] = body.clone();
-                    doc["accepted_at"] = json!(now_iso());
-                    if accepted_status == "accepted" {
-                        accepted += 1;
+    loop {
+        let events = read_events(spool);
+        let mut progress = false;
+        let mut unreachable = false;
+        for (_name, mut doc) in events {
+            if doc["state"].as_str() != Some("captured_locally") {
+                continue;
+            }
+            let kind = doc["kind"].as_str().unwrap_or("");
+            let Some(path) = endpoint_for(kind) else {
+                continue;
+            };
+            let event_id = doc["event_id"].as_str().unwrap_or("").to_string();
+            let mut payload = doc["payload"].clone();
+            payload["event_id"] = json!(event_id);
+            let mut req = ureq::post(&format!("{url}{path}"));
+            if !key.is_empty() {
+                req = req.set("X-Ganesh-Key", &key);
+            }
+            let attempts = doc["attempts"].as_u64().unwrap_or(0) + 1;
+            doc["attempts"] = json!(attempts);
+            match req.send_json(payload) {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body: Value = resp.into_json().unwrap_or(json!({}));
+                    let accepted_status = body["status"].as_str().unwrap_or("");
+                    if status == 200 && (accepted_status == "accepted" || accepted_status == "already_accepted") {
+                        doc["state"] = json!("accepted_by_service");
+                        doc["revision"] = body["revision"].clone();
+                        doc["receipt"] = body.clone();
+                        doc["accepted_at"] = json!(now_iso());
+                        doc["delivery_passes"] = json!(attempts);
+                        if accepted_status == "accepted" {
+                            accepted += 1;
+                        } else {
+                            already += 1;
+                        }
+                        progress = true;
+                        println!("accepted_by_service {event_id} revision {}", body["revision"].as_str().unwrap_or(""));
                     } else {
-                        already += 1;
+                        doc["last_error"] = json!(format!("unexpected receipt status={status} body={body}"));
                     }
-                    println!("accepted_by_service {event_id} revision {}", body["revision"].as_str().unwrap_or(""));
-                } else {
-                    doc["last_error"] = json!(format!("unexpected receipt status={status} body={body}"));
-                    failed += 1;
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let detail = resp.into_json::<Value>().ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default();
+                    doc["last_error"] = json!(format!("http {code}: {detail}"));
+                }
+                Err(e) => {
+                    doc["last_error"] = json!(format!("transport: {e}"));
+                    eprintln!("flush {event_id}: service unreachable ({e})");
+                    unreachable = true;
                 }
             }
-            Err(ureq::Error::Status(code, resp)) => {
-                let detail = resp.into_json::<Value>().ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default();
-                doc["last_error"] = json!(format!("http {code}: {detail}"));
-                eprintln!("flush {event_id}: http {code}: {detail}");
-                failed += 1;
+            // Persist the attempt outcome immediately — crash safety applies
+            // to errors exactly as much as to acceptance.
+            let id = doc["event_id"].as_str().unwrap_or("").to_string();
+            if let Err(e) = write_event_atomic(spool, &id, &doc) {
+                eprintln!("error: spool update for {id} not durable: {e}");
+                return 1;
             }
-            Err(e) => {
-                doc["last_error"] = json!(format!("transport: {e}"));
-                eprintln!("flush {event_id}: service unreachable ({e})");
-                failed += 1;
+            if unreachable {
+                break;
             }
         }
-        // Persist the attempt outcome immediately — crash safety applies to
-        // errors exactly as much as to acceptance.
-        let id = doc["event_id"].as_str().unwrap_or("").to_string();
-        if let Err(e) = write_event_atomic(spool, &id, &doc) {
-            eprintln!("error: spool update for {id} not durable: {e}");
-            return 1;
+        if unreachable || !progress {
+            break;
         }
+    }
+    let events = read_events(spool);
+    let mut pending = 0usize;
+    for (_name, doc) in &events {
         if doc["state"].as_str() == Some("captured_locally") {
             pending += 1;
+            if doc.get("last_error").is_some() {
+                failed += 1;
+                eprintln!("flush {}: {}", doc["event_id"].as_str().unwrap_or(""), doc["last_error"].as_str().unwrap_or(""));
+            }
         }
     }
     println!("flush: {accepted} accepted, {already} already_accepted, {pending} still captured_locally, {failed} delivery errors");

@@ -68,6 +68,7 @@ struct StructuralFinding {
     problem: String,
 }
 
+mod handoff;
 mod lifecycle;
 mod lifecheck;
 mod locomo;
@@ -80,6 +81,9 @@ fn main() {
     ganesh_core::embed::enforce_requirement("ganesh-bench");
     ganesh_core::qa_verify::enforce_requirement("ganesh-bench");
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "handoff" {
+        std::process::exit(handoff::run_handoff());
+    }
     if args.len() >= 2 && args[1] == "lifecycle" {
         // ganesh-bench lifecycle --corpus fixtures/m2-lifecycle
         // M2 lifecycle replay gate (roadmap section 7): drives a live server
