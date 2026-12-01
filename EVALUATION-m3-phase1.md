@@ -1,0 +1,97 @@
+# EVALUATION — M3 Phase 1: Tier-2 Grounded Memory, Startup Brief, Local Capture & Automatic Handoff
+
+**Branch:** `feat/m3-phase1-handoff` · **Issue:** #220 · **PR:** #221
+**Base:** `main` @ `f4cfb3a` (M2 correctness-final)
+**Verification:** synchronized `--release` binaries, `GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VERIFIER=1` throughout, serial matrix.
+
+## Scope delivered
+
+All five workstreams of the M3 Phase 1 specification:
+
+1. **WS0 — M2 hygiene:** owner-correction index status honesty (`rebuilt`/`degraded` surfaced in responses and `/v1/health`), multi-scope query ambiguity falls back to broad, exclusive month boundaries in temporal parsing, process-global env isolation in bench/QA, README metric wording clarified.
+2. **WS1 — Tier-2 grounded memory:** `idempotency_events` + `tier2_meta` schema (additive migration), typed checkpoints, lessons with imperative triggers and 1,200-byte body caps, mandatory tier-1 grounding for `observed` writes and cross-project publications, authority immutability (agent tier-2 strictly below owner corrections), safe cross-project publication with automatic withdrawal when backing support is superseded/revoked/deleted. Write endpoints: `POST /v1/evidence`, `/v1/checkpoints`, `/v1/lessons` — idempotent receipts `{status, event_id, revision, citation, index_status}`.
+3. **WS2 — compact startup brief:** `POST /v1/brief` / `ganesh_core::brief::build_brief` — active checkpoints (incompatible concurrent installations surfaced together, never silently merged), lesson trigger map, hard ≤2,048-byte invariant with UTF-8-safe progressive shedding, zero LLM (`provider_calls = 0`), delivery telemetry into `usage_events`.
+4. **WS3 — MCP tools + durable capture:** `get_brief`, `save_checkpoint`, `publish_lesson`, `report_outcome` alongside `search_context`/`open_citation` (thin pure-HTTP forwarder); `ganesh-capture` CLI with durable local spool (`captured_locally` → `accepted_by_service` only after durable HTTP 200), multi-pass dependency-resilient flush, idempotent re-flush, status command; `docs/m3-client-setup.md` for Claude Code / Codex / generic MCP.
+5. **WS4 — owner value view:** `POST /v1/events/use`, `GET /v1/value` (per-revision + aggregate `deliveries`, `citations_opened`, `reported_uses`, `outcomes_helpful/unhelpful/unknown` — unknown counted explicitly, never guessed), traceable delivery→actor→outcome examples, Value tab in the owner UI.
+
+## Handoff demonstration — `ganesh-bench handoff` (release binary)
+
+**44/44 checks passed.** The eight-step demonstration runs the real server, real MCP bridge and real capture spool:
+
+1. Offline laptop capture lands `captured_locally`; flush marks `accepted_by_service`; re-flush is idempotent (`already_accepted`, zero duplicates).
+2. Fresh server agent resumes project A via MCP: exact `last_verified_action`/`blocker`/`next_step`/`installation`, unknown fields absent, tier-1 citation resolves verbatim evidence, outcome reported.
+3. Incompatible concurrent checkpoints from a second installation both surface in the brief.
+4. Cross-project lesson A→B: recipient receives the published lesson and citation; project A's private evidence citation refuses project B (zero leakage of paths/titles/text).
+5. Unattended supersession of backing evidence automatically withdraws the dependent lesson from project B briefs and search.
+6. Re-linked lesson, owner correction (exact corrected revision id + corrected text verified in project-B reads), selective revocation surviving a full server restart across brief/search/historical `as_of`/citations; revoked corrected-lesson citation and private tier-1 citation both closed to the project-b-only credential; owner retains the corrected memory.
+7. Value view counts checkpoint deliveries (3), observed helpful use (1), unknown outcomes counted explicitly (9), traceable examples linking delivery to actor.
+8. Zero raw bearer keys in any captured surface — responses, recursive spool scan, revision authors, audit rows — installation labels present instead.
+
+## Brief cost measurements (release binary, 20 samples)
+
+| project | serialized bytes (budget ≤ 2,048) | latency min | p50 | max |
+|---|---|---|---|---|
+| project-a (checkpoint + lesson) | **734 B** | 1.901 ms | 2.479 ms | 38.306 ms |
+| project-b (published lesson only) | **374 B** | 1.533 ms | 2.007 ms | 46.023 ms |
+
+Latencies measured while the regression matrix ran concurrently on the same machine — conservative upper bounds. The budget requirement (< 50 ms) holds at p50 by 20×; brief generation is pure SQLite eligibility + metadata projection, zero inference, `provider_calls = 0`.
+
+## Value view output (measurement fixture)
+
+Two brief deliveries of `cp-m-cp1`, one helpful outcome reported, second delivery with no observed outcome:
+
+```
+revisions: [{ revision: "cp-m-cp1", deliveries: 2, citations_opened: 0,
+              reported_uses: 1, outcomes_helpful: 1, outcomes_unhelpful: 0,
+              outcomes_unknown: 1 }]
+totals:    { deliveries: 2, outcomes_helpful: 1, outcomes_unknown: 1, ... }
+examples:  [ { actor: "agent-a", revision: "cp-m-cp1", via: "brief",
+               outcome: [{ event: "helpful", detail: "resumed exactly at the blocker" }] } ]
+```
+
+Unobserved deliveries count as `unknown` explicitly — never guessed.
+
+## PR #221 review round — 10 findings, all fixed
+
+1. **Cross-project supersession authorization** — `validate_supersedes` requires caller ownership of the target's project and same-project lineage; regression test proves a project-B writer cannot supersede project-A records and the victim stays eligible.
+2. **Hard ≤2,048-byte brief invariant** — write-time field caps (400 B/field, 1,200 B/body), UTF-8-safe truncation, progressive shedding with guaranteed termination. The adversarial UTF-8 regression test exposed an infinite re-truncation loop in the first implementation (the ellipsis marker re-exceeded the threshold); fixed by budgeting the ellipsis inside the truncation length.
+3. **Omitted `as_of` defaults to now** — matching `/v1/search`; regression test proves future-effective checkpoints invisible in current briefs, visible for future `as_of`.
+4. **Atomic tier-2 owner correction** — metadata carry-over commits inside the correction transaction (`import_snapshot_with_event_hook`); text-only corrections surface `corrected_text` with `typed_fields_stale` instead of serving contradicted typed prose; `tier2_update` merges with present-key-replace / null-delete semantics; HTTP integration tests confirm briefs reflect corrections immediately.
+5. **Canonical idempotency hash** — canonical JSON encoding with sorted arrays and complete inline-evidence payloads; `["a,b","c"]` vs `["a","b,c"]` hash distinctly; modified inline evidence yields 409 Conflict.
+6. **Capture path traversal** — event ids validated (`[A-Za-z0-9._-]`, no `..`, bounded length) before any spool path construction; unit tests reject `../escape` and `a/b`.
+7. **Handoff assertions tightened** — exact corrected revision id + corrected text (not substring), project-b-only credential for citation isolation, recursive spool scan, deterministic citation derivation.
+8. **Honest replay index status** — idempotent replays report actual service index health instead of hardcoded `rebuilt`.
+9. **`tier2_home_supported` isolated from `grounded`** — home-grounded private support no longer validates citations of unrelated non-tier-2 claims; citation validation keys on tier-2 membership. Regression test: revoked support kills the unrelated alpha citation for beta while the shared tier-2 lesson citation survives.
+10. **This evaluation + cleanup** — scratch notes removed, PR finalized.
+
+## Verification matrix
+
+| check | result |
+|---|---|
+| `cargo build --release --workspace` | exit 0, **zero warnings** |
+| `cargo test --release --workspace` | **150 passed / 0 failed** |
+| `ganesh-bench handoff` | **44/44 checks, HANDOFF PASS** |
+| gate exit fixtures (pass/fail/incomplete) | **exit 0 / 1 / 3 exact baseline** |
+
+### M2 regression parity (exact-baseline requirement)
+
+| suite | M2 correctness-final baseline | M3 Phase 1 | verdict |
+|---|---|---|---|
+| v2 | 24/24+6/6, exit 0 | _matrix running_ | |
+| v4 | 24/24+5/6, exit 1 (frozen deviation) | _matrix running_ | |
+| v6-core | 20/24+6/6, exit 0 | _matrix running_ | |
+| v6-broad | 21/24+6/6, exit 0 | _matrix running_ | |
+| m2-xfer-v1 | 15/16+4/6 | _matrix running_ | |
+| m2-xfer-v2 | 11/16+4/6 | _matrix running_ | |
+| m2-lifecycle | 37/37, exit 0 | _matrix running_ | |
+| web-acceptance | 21/21, exit 0 | _matrix running_ | |
+| lifecheck xfer-v1 / xfer-v2 | 14/14 / 10/10 | _matrix running_ | |
+
+## Invariants held
+
+- Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.
+- One access decision everywhere: brief, search, citations and value share the same eligibility/revocation/bi-temporal/ownership computation (regression-pinned by the fix-9 test).
+- Restricted material never leaks existence, titles, paths, text or metadata — verified post-restart in the handoff.
+- Bearer keys never in URLs, bodies, authors, provenance, audit rows or spool receipts — recursive scan verified.
+- Mutation authority restricted to owned projects; `public` never implicitly owned; cross-project supersession rejected (fix 1).
+- Frozen M1/M2 fixtures and historical evaluations untouched; no `.onnx` or dataset files committed.
