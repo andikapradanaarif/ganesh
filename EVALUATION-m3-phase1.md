@@ -90,6 +90,30 @@ Unobserved deliveries count as `unknown` explicitly — never guessed.
 
 Zero regressions: every suite matches the frozen M2 correctness-final baseline exactly, including the documented frozen deviations (v4 5/6 abstention, xfer coverage). The matrix ran serially on synchronized release binaries; the final owner-correction refinement (`bacb1c3`) touches only code paths unreachable without a `tier2_update` field — a field no M2 fixture sends — and handoff plus the full release test suite were re-verified on the final synchronized build afterwards.
 
+## Review round 2 — 8 findings + 3 hygiene items, all fixed (d86ce22+)
+
+1. **Deletion fails closed** — incoming support rows survive the deletion of their target as dangling references: a lesson whose last backing evidence is deleted withdraws everywhere, citation included (regression-tested). Previously the cascade deleted the links themselves, silently dropping the grounding requirement.
+2. **Content purge on deletion** — `tier2_meta` rows die with their revision in the same transaction; usage-ledger notes scrub to `[purged]` while row shape survives for honest value auditing (documented tombstone-consistent choice: linkage survives, content does not).
+3. **tier2_update consistency** — merged payloads validated against write-time caps, serving columns synced from merged state (never blindly carried), passage text re-rendered with the canonical formatter when `new_text` is omitted; brief, search and citations project one typed state (HTTP regression covers all three surfaces plus verification_status sync). Hollowing-out curations are rejected — after a text-only correction cleared typed state, restoration must be complete.
+4. **Honest chronology** — `occurred_at` (validated RFC3339/date) on checkpoint/lesson specs; ganesh-capture stamps capture time so offline replays keep original ordering; brief orders by `(occurred_at DESC, rowid DESC)` — regression tests cover same-day insertion order and offline-replay chronology.
+5. **Standing sharing policy** — `publish_targets` on policy keys; audience targets outside owned ∪ publish_targets rejected; handoff policy updated; HTTP regression proves public/unapproved rejection.
+6. **Oracle-free validation** — nonexistent/invisible/unowned support and supersedes targets collapse into one uniform opaque error template; HTTP test verifies identical status + template for nonexistent vs private-cross-project targets.
+7. **Superseded citations resolve** — `tier2_home_supported` computed over all visible+temporal tier-2 revisions including superseded ones; v1's citation opens for the recipient with `superseded: true` while backing evidence remains valid (regression-tested).
+8. **Crash-durable spool** — sync errors propagated, directory fsync after rename, payload-byte-keyed idempotent rewrite, conflict without clobbering on differing payloads. Note: the first implementation compared whole-doc bytes and broke flush state transitions — caught by the handoff harness itself, fixed to key on canonical payload bytes per the review's letter.
+9. **Hygiene** — per-field caps on lesson fields, `idempotency_check` fails closed on unexpected SQLite errors, value-view visibility contract documented (historical/superseded revisions auditable, deleted/non-permitted cleanly excluded).
+
+### Round-2 verification (synchronized release binaries)
+
+| check | result |
+|---|---|
+| cargo build/test --release --workspace | zero warnings, **161/161 passed** |
+| ganesh-bench handoff | **44/44 PASS** (final binaries incl. capture fix) |
+| m2-lifecycle | **37/37** exact |
+| web-acceptance | **21/21** exact |
+| lifecheck xfer-v1 / xfer-v2 | **14/14 / 10/10** exact |
+| v6-core | **20/24+6/6**, adapter 30/30, citations 132/132 exact |
+| v6-broad | **21/24+6/6**, adapter 30/30, citations 126/126 exact |
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.

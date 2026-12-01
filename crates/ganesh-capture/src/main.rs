@@ -149,19 +149,30 @@ fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> Result<(), S
     let tmp = dir.join(format!(".{event_id}.tmp"));
     let fin = dir.join(format!("{event_id}.json"));
     let text = serde_json::to_string_pretty(doc).map_err(|e| format!("encode: {e}"))?;
-    // Idempotency is byte-exact: the service dedupes by payload hash, so the
-    // spool dedupes by canonical payload bytes. Same event id with identical
-    // content is a silent no-op (crash between write and acknowledgment);
-    // same id with DIFFERENT content is a conflict — never a silent
-    // overwrite, because overwriting would rewrite history the service may
-    // already have accepted under the original payload.
+    // Idempotency keys on the canonical PAYLOAD bytes — the same identity
+    // the service dedupes by. The doc envelope legitimately mutates across
+    // flush state transitions (captured_locally → accepted_by_service plus
+    // the returned revision), so envelope comparison would reject the
+    // flush's own bookkeeping. Same event id with a DIFFERENT payload is a
+    // conflict — never a silent overwrite, because overwriting would rewrite
+    // history the service may already have accepted under the original
+    // payload.
     if let Ok(existing) = std::fs::read_to_string(&fin) {
-        if existing == text {
-            return Ok(());
+        let payload_of = |text: &str| -> String {
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|v| v.get("payload").cloned())
+                .map(|p| serde_json::to_string(&p).unwrap_or_default())
+                .unwrap_or_else(|| text.to_string())
+        };
+        if payload_of(&existing) == payload_of(&text) {
+            // Same event payload: legitimate state transition or idempotent
+            // rewrite — the write proceeds and replaces the envelope.
+        } else {
+            return Err(format!(
+                "event id {event_id:?} already captured with different payload — choose a fresh event id instead of overwriting local history"
+            ));
         }
-        return Err(format!(
-            "event id {event_id:?} already captured with different payload — choose a fresh event id instead of overwriting local history"
-        ));
     }
     std::fs::write(&tmp, &text).map_err(|e| format!("write tmp: {e}"))?;
     // fsync the file before rename, and propagate failure: a capture that
@@ -538,6 +549,12 @@ mod tests {
         let on_disk = std::fs::read_to_string(dir.join("events").join("evt-x.json")).expect("spool file survives");
         assert!(on_disk.contains("original"), "original payload must not be clobbered");
         assert!(!on_disk.contains("changed"), "conflicting payload must never land");
+        // Envelope transitions with the SAME payload must succeed — this is
+        // the flush state-update path (captured_locally → accepted_by_service).
+        let doc3 = json!({"event_id": "evt-x", "state": "accepted_by_service", "revision": "cp-evt-x", "payload": {"objective": "original"}});
+        write_event_atomic(&dir, "evt-x", &doc3).expect("same-payload state transition must be writable");
+        let updated = std::fs::read_to_string(dir.join("events").join("evt-x.json")).expect("spool file");
+        assert!(updated.contains("accepted_by_service"), "state transition lands: {updated}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
