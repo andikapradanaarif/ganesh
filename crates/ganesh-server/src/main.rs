@@ -229,6 +229,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/v1/search", post(search_handler))
+        .route("/v1/brief", post(brief_handler))
         .route("/v1/evidence", post(tier2api::evidence_handler))
         .route("/v1/checkpoints", post(tier2api::checkpoint_handler))
         .route("/v1/lessons", post(tier2api::lesson_handler))
@@ -377,7 +378,33 @@ async fn search_handler(
     // semantic verdict about evidence, not a disposition for operational
     // failure.
     match response {
-        Ok(r) => Ok(Json(r)),
+        Ok(r) => {
+            // Delivery telemetry: one event per distinct revision shipped in
+            // this response, attributed to the memory's home project with the
+            // non-secret installation actor.
+            if !r.passages.is_empty() {
+                let actor = key
+                    .as_deref()
+                    .and_then(|k| state.policy.keys.get(k))
+                    .map(|e| {
+                        let t = e.installation.trim();
+                        if t.is_empty() { "agent".to_string() } else { t.to_string() }
+                    })
+                    .unwrap_or_else(|| "agent".to_string());
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let guard = state.store.lock().unwrap();
+                for hit in &r.passages {
+                    if seen.insert(hit.revision.clone()) {
+                        let home: String = guard
+                            .conn
+                            .query_row("SELECT project FROM revisions WHERE revision = ?1", rusqlite::params![hit.revision], |row| row.get(0))
+                            .unwrap_or_default();
+                        ganesh_core::brief::record_usage(&guard, "delivered", &hit.revision, &home, &actor, "search");
+                    }
+                }
+            }
+            Ok(Json(r))
+        }
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
@@ -411,6 +438,69 @@ pub(crate) fn key_from_headers(headers: &axum::http::HeaderMap, query_key: Optio
     query_key.map(|s| s.to_string())
 }
 
+#[derive(serde::Deserialize)]
+struct BriefRequest {
+    project: String,
+    #[serde(default)]
+    as_of: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// Compact startup brief: pure-SQL eligibility + metadata projection. The
+/// caller must hold the requested project in their credential-resolved set —
+/// no request parameter can widen access, and a project the caller cannot see
+/// yields 403 rather than a uselessly empty brief.
+async fn brief_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<BriefRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let key = key_from_headers(&headers, req.key.as_deref());
+    let projects = state.policy.resolve(key.as_deref());
+    let project = req.project.trim().to_string();
+    if project.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(ErrorBody { error: "project required".into() })));
+    }
+    if !projects.iter().any(|p| *p == project) {
+        return Err((StatusCode::FORBIDDEN, Json(ErrorBody {
+            error: "project not permitted for this credential".into(),
+        })));
+    }
+    if let Some(a) = req.as_of.as_deref() {
+        if !ganesh_core::types::valid_calendar_date(a) {
+            return Err((StatusCode::BAD_REQUEST, Json(ErrorBody {
+                error: "invalid as_of: expected YYYY-MM-DD".into(),
+            })));
+        }
+    }
+    let actor = key
+        .as_deref()
+        .and_then(|k| state.policy.keys.get(k))
+        .map(|e| {
+            let t = e.installation.trim();
+            if t.is_empty() { "agent".to_string() } else { t.to_string() }
+        })
+        .unwrap_or_else(|| "agent".to_string());
+    let scope = req.scope.clone().unwrap_or_default();
+    let guard = state.store.lock().unwrap();
+    let (brief, surfaced) = ganesh_core::brief::build_brief(&guard, &projects, &project, req.as_of.as_deref(), &scope);
+    // Delivery telemetry: exactly one event per surfaced revision. The ledger
+    // records the memory's home project so cross-project publications count
+    // toward the project whose memory traveled, and the actor is the
+    // non-secret installation label.
+    for rev in &surfaced {
+        let home: String = guard
+            .conn
+            .query_row("SELECT project FROM revisions WHERE revision = ?1", rusqlite::params![rev], |r| r.get(0))
+            .unwrap_or_else(|_| project.clone());
+        ganesh_core::brief::record_usage(&guard, "delivered", rev, &home, &actor, "brief");
+    }
+    Ok(Json(brief))
+}
+
 async fn health_handler(
     State(state): State<Arc<AppState>>,
 ) -> Json<serde_json::Value> {
@@ -432,7 +522,22 @@ async fn citation_handler(
     let caller = projects.join(",");
     let store = state.store.lock().unwrap();
     match store.open_citation(&token, &caller) {
-        Ok(Some(open)) => Ok(Json(open)),
+        Ok(Some(open)) => {
+            let actor = key
+                .as_deref()
+                .and_then(|k| state.policy.keys.get(k))
+                .map(|e| {
+                    let t = e.installation.trim();
+                    if t.is_empty() { "agent".to_string() } else { t.to_string() }
+                })
+                .unwrap_or_else(|| "agent".to_string());
+            let home: String = store
+                .conn
+                .query_row("SELECT project FROM revisions WHERE revision = ?1", rusqlite::params![open.revision], |row| row.get(0))
+                .unwrap_or_default();
+            ganesh_core::brief::record_usage(&store, "citation_opened", &open.revision, &home, &actor, "");
+            Ok(Json(open))
+        }
         Ok(None) => Err((
             StatusCode::NOT_FOUND,
             Json(ErrorBody {

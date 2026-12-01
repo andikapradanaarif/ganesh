@@ -11,7 +11,7 @@ use crate::citation;
 use crate::store::{import_rows_tx, Store, StoreError};
 use crate::types::ManifestEntry;
 use rusqlite::params;
-use serde_json::{json, Value};
+use serde_json::json;
 
 #[derive(Debug)]
 pub enum Tier2Error {
@@ -690,10 +690,12 @@ mod tier2_tests {
     use crate::types::ManifestEntry;
 
     fn mem_store() -> Store {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "ganesh-t2test-{}-{}.db",
+            "ganesh-t2test-{}-{}-{}.db",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_file(&path);
         Store::open(&path).expect("mem")

@@ -1,0 +1,424 @@
+//! Compact startup brief / memory map: the push surface of the two-tier memory
+//! model. Pure SQLite eligibility + metadata projection — zero neural
+//! inference, deterministic, and bounded to 2 KB so a fresh agent can load it
+//! at session start. The same eligibility analysis that governs search and
+//! citation opening governs the brief: one access decision everywhere.
+
+use crate::citation;
+use crate::store::{eligibility_analysis, Store};
+use rusqlite::params;
+use serde_json::{json, Value};
+
+/// Hard response budget: the brief is a session-start push surface, not a
+/// document. 2,048 bytes of JSON, enforced by progressive shedding.
+pub const BRIEF_BUDGET: usize = 2048;
+
+/// Build the compact brief for one active project. `projects` is the caller's
+/// credential-resolved visibility set — never request-asserted. Returns the
+/// brief JSON plus the revisions it surfaced (the server records delivery
+/// telemetry for exactly those).
+pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Option<&str>, scope: &str) -> (Value, Vec<String>) {
+    let analysis = eligibility_analysis(store, projects, as_of, scope);
+    // Tier-2 rows joined with their revision metadata, restricted to records
+    // belonging in THIS project's brief: checkpoints are project-local by
+    // construction; lessons enter either as home records or as cross-project
+    // publications explicitly addressed to this project. A lesson visible
+    // only because the caller happens to hold the lesson's home project too
+    // is NOT part of this project's brief — publication is the explicit act.
+    let mut rows: Vec<(String, String, String, String, String, String)> = Vec::new(); // revision, kind, category, verification_status, payload, project
+    if let Ok(mut stmt) = store.conn.prepare(
+        "SELECT t.revision, t.record_kind, t.category, t.verification_status, t.payload_json, r.project, r.audience, r.scope, r.occurred_at, r.author, r.authority
+         FROM tier2_meta t JOIN revisions r ON t.revision = r.revision"
+    ) {
+        if let Ok(mapped) = stmt.query_map(params![], |row| {
+            Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get::<_, String>(8).unwrap_or_default(),
+                row.get::<_, String>(9)?, row.get::<_, i64>(10)?,
+            ))
+        }) {
+            for r in mapped.flatten() {
+                let (rev, kind, category, vstatus, payload, home, audience, rscope, _occ, _auth, _authz) = &r;
+                if !analysis.eligible.contains_key(rev) {
+                    continue;
+                }
+                let belongs = if kind == "checkpoint" {
+                    home == project
+                } else {
+                    home == project || audience.split(',').map(|s| s.trim()).any(|a| a == project)
+                };
+                if !belongs {
+                    continue;
+                }
+                // Scope filtering mirrors scoped reads: unscoped records serve
+                // every scope; scoped records serve only their own.
+                if !scope.is_empty() && !rscope.is_empty() && !rscope.eq_ignore_ascii_case(scope) {
+                    continue;
+                }
+                rows.push((rev.clone(), kind.clone(), category.clone(), vstatus.clone(), payload.clone(), home.clone()));
+            }
+        }
+    }
+    // Ordering: lessons and checkpoints both surface most-recent-first by
+    // occurred_at then revision for determinism.
+    let meta_of = |rev: &str| analysis.eligible.get(rev).cloned();
+    let mut checkpoints: Vec<Value> = Vec::new();
+    let mut lessons: Vec<Value> = Vec::new();
+    let mut surfaced: Vec<String> = Vec::new();
+    struct Row {
+        revision: String,
+        kind: String,
+        category: String,
+        vstatus: String,
+        payload: String,
+        occurred: String,
+    }
+    let mut ordered: Vec<Row> = rows
+        .iter()
+        .map(|(rev, kind, category, vstatus, payload, _home)| Row {
+            revision: rev.clone(),
+            kind: kind.clone(),
+            category: category.clone(),
+            vstatus: vstatus.clone(),
+            payload: payload.clone(),
+            occurred: meta_of(rev).and_then(|m| m.occurred_at).unwrap_or_default(),
+        })
+        .collect();
+    ordered.sort_by(|a, b| b.occurred.cmp(&a.occurred).then_with(|| a.revision.cmp(&b.revision)));
+    for row in &ordered {
+        let rev = &row.revision;
+        let meta = meta_of(rev);
+        let (author, authority, rscope) = meta
+            .as_ref()
+            .map(|m| (m.author.clone(), m.authority, m.scope.clone()))
+            .unwrap_or_default();
+        let provenance = if authority >= 1 {
+            format!("{author} (owner)")
+        } else {
+            format!("{author} (agent_reported)")
+        };
+        let cite = citation::token_for(&format!("{rev}#p1"));
+        surfaced.push(rev.clone());
+        if row.kind == "checkpoint" {
+            let payload_json: Value = serde_json::from_str(&row.payload).unwrap_or(json!({}));
+            let mut cp = json!({
+                "revision": rev,
+                "installation": author,
+                "occurred_at": row.occurred,
+                "verification_status": row.vstatus,
+                "citation": cite,
+            });
+            // Typed fields projected exactly as written — unknown fields are
+            // absent from the payload and therefore omitted, never invented.
+            if let Some(obj) = payload_json.as_object() {
+                for (k, v) in obj {
+                    cp[k] = v.clone();
+                }
+            }
+            checkpoints.push(cp);
+        } else {
+            let payload_json: Value = serde_json::from_str(&row.payload).unwrap_or(json!({}));
+            lessons.push(json!({
+                "revision": rev,
+                "category": row.category,
+                "use_when": payload_json.get("use_when").and_then(Value::as_str).unwrap_or(""),
+                "check_locally": payload_json.get("check_locally").and_then(Value::as_str).unwrap_or(""),
+                "scope": rscope,
+                "verification_status": row.vstatus,
+                "provenance": provenance,
+                "citation": cite,
+            }));
+        }
+    }
+
+    assemble_bounded(project, as_of, checkpoints, lessons, surfaced)
+}
+
+/// Progressive shedding to the hard budget: drop oldest lessons first (the
+/// trigger map is the compressible part), then oldest checkpoints — never
+/// silently dropping the newest checkpoint while any older content remains.
+/// `truncated` is explicit whenever shedding occurred.
+fn assemble_bounded(project: &str, as_of: Option<&str>, mut checkpoints: Vec<Value>, mut lessons: Vec<Value>, mut surfaced: Vec<String>) -> (Value, Vec<String>) {
+    let build = |cps: &[Value], lss: &[Value], truncated: bool| {
+        let mut v = json!({
+            "project": project,
+            "as_of": as_of.unwrap_or(""),
+            "checkpoints": cps,
+            "lessons": lss,
+        });
+        if truncated {
+            v["truncated"] = json!(true);
+        }
+        v
+    };
+    let mut truncated = false;
+    loop {
+        let v = build(&checkpoints, &lessons, truncated);
+        if serde_json::to_string(&v).unwrap().len() <= BRIEF_BUDGET {
+            // Surfaced revisions must reflect what actually shipped.
+            let kept: std::collections::HashSet<String> = checkpoints.iter().chain(lessons.iter())
+                .filter_map(|x| x.get("revision").and_then(Value::as_str).map(String::from))
+                .collect();
+            surfaced.retain(|r| kept.contains(r));
+            return (v, surfaced);
+        }
+        truncated = true;
+        if lessons.len() > 1 {
+            // rows are newest-first; drop the oldest lesson
+            lessons.pop();
+        } else if !lessons.is_empty() && checkpoints.len() > 1 {
+            lessons.pop();
+        } else if checkpoints.len() > 1 {
+            checkpoints.pop();
+        } else if !lessons.is_empty() {
+            lessons.pop();
+        } else if checkpoints.len() == 1 {
+            // Last resort: a single oversized checkpoint. Shed optional long
+            // fields (never objective/identity) until it fits.
+            let cp = &mut checkpoints[0];
+            let mut shrunk = false;
+            for field in ["completed_work", "blocker", "next_step", "last_verified_action"] {
+                if let Some(s) = cp.get(field).and_then(Value::as_str) {
+                    if s.len() > 240 {
+                        cp[field] = json!(format!("{}…", &s[..240]));
+                        shrunk = true;
+                    }
+                }
+            }
+            if !shrunk {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let v = build(&checkpoints, &lessons, true);
+    let kept: std::collections::HashSet<String> = checkpoints.iter().chain(lessons.iter())
+        .filter_map(|x| x.get("revision").and_then(Value::as_str).map(String::from))
+        .collect();
+    surfaced.retain(|r| kept.contains(r));
+    (v, surfaced)
+}
+
+/// Record delivery telemetry. Every surface that ships a revision to a caller
+/// appends exactly one event per revision: briefs, searches, citation opens
+/// and outcome reports share this single ledger, so the value view never has
+/// to reconstruct delivery from inference.
+pub fn record_usage(store: &Store, event_type: &str, revision: &str, project: &str, actor: &str, detail: &str) {
+    store
+        .conn
+        .execute(
+            "INSERT INTO usage_events (ts, event_type, revision, project, actor, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![crate::types::now_iso(), event_type, revision, project, actor, detail],
+        )
+        .ok();
+}
+
+#[cfg(test)]
+mod brief_tests {
+    use crate::brief::build_brief;
+    use crate::store::Store;
+    use crate::tier2::*;
+    use crate::types::ManifestEntry;
+
+    fn mem_store() -> Store {
+        // Uniqueness across parallel test threads: the macOS clock is
+        // microsecond-granular, so nanos alone collides when threads start in
+        // the same tick. The atomic sequence disambiguates.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ganesh-brieftest-{}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        Store::open(&path).expect("mem")
+    }
+
+    fn t1(store: &mut Store, revision: &str, project: &str, text: &str) {
+        let mut e = ManifestEntry {
+            article_id: format!("art-{revision}"), title: revision.into(), pageid: 0, revision: revision.into(),
+            revision_url: String::new(), publisher: "t".into(), url: String::new(), license: "CC0".into(),
+            license_url: String::new(), permission: "t".into(), retrieved: String::new(),
+            bytes: 0, sha256: String::new(), file: String::new(), family: String::new(),
+            effective_from: None, effective_until: None, occurred_at: Some("2026-01-01".into()),
+            author: "test".into(), source_type: "log".into(), project: project.into(),
+            scope: String::new(), authority: 0, supersedes: None,
+            supersede_mode: String::new(), claim_key: String::new(), audience: String::new(), supports: vec![],
+        };
+        e.sha256 = crate::citation::sha256_hex(text.as_bytes());
+        e.bytes = text.len() as u64;
+        store.import_snapshot(&e, text.as_bytes()).expect("import");
+    }
+
+    fn vis_a() -> Vec<String> { vec!["public".into(), "project-a".into()] }
+    fn vis_b() -> Vec<String> { vec!["public".into(), "project-b".into()] }
+    fn owned_a() -> Vec<String> { vec!["project-a".to_string()] }
+
+    fn write_cp(store: &mut Store, event: &str, objective: &str, actor: &str) -> String {
+        let spec = CheckpointSpec {
+            event_id: event.into(), project: "project-a".into(), scope: String::new(),
+            objective: objective.into(),
+            completed_work: Some("did things".into()),
+            last_verified_action: Some(format!("verified action {event}")),
+            blocker: Some("blocked on review".into()),
+            next_step: Some("fix the handler".into()),
+            workspace_rev: Some("rev-abc".into()),
+            verification_status: "proposed".into(),
+            supports: vec![], supersedes: None, inline_evidence: None,
+        };
+        write_checkpoint(store, &spec, actor, &owned_a(), &vis_a()).expect("checkpoint").revision
+    }
+
+    #[test]
+    fn brief_surfaces_checkpoint_fields_exactly() {
+        let mut store = mem_store();
+        let rev = write_cp(&mut store, "evt-b1", "ship feature x", "laptop-a");
+        let (brief, surfaced) = build_brief(&store, &vis_a(), "project-a", None, "");
+        assert_eq!(surfaced, vec![rev.clone()]);
+        let cps = brief["checkpoints"].as_array().unwrap();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0]["revision"], rev);
+        assert_eq!(cps[0]["objective"], "ship feature x");
+        assert_eq!(cps[0]["last_verified_action"], "verified action evt-b1");
+        assert_eq!(cps[0]["blocker"], "blocked on review");
+        assert_eq!(cps[0]["next_step"], "fix the handler");
+        assert_eq!(cps[0]["workspace_rev"], "rev-abc");
+        assert_eq!(cps[0]["installation"], "laptop-a");
+        assert!(cps[0]["citation"].as_str().unwrap().len() > 8);
+    }
+
+    #[test]
+    fn unknown_fields_omitted_never_invented() {
+        let mut store = mem_store();
+        let spec = CheckpointSpec {
+            event_id: "evt-sparse".into(), project: "project-a".into(), scope: String::new(),
+            objective: "minimal".into(),
+            completed_work: None, last_verified_action: None, blocker: None,
+            next_step: None, workspace_rev: None,
+            verification_status: "proposed".into(),
+            supports: vec![], supersedes: None, inline_evidence: None,
+        };
+        write_checkpoint(&mut store, &spec, "laptop-a", &owned_a(), &vis_a()).expect("cp");
+        let (brief, _) = build_brief(&store, &vis_a(), "project-a", None, "");
+        let cp = &brief["checkpoints"][0];
+        assert!(cp.get("blocker").is_none(), "unknown blocker must be absent, not empty or invented");
+        assert!(cp.get("workspace_rev").is_none());
+        assert!(cp.get("next_step").is_none());
+        assert_eq!(cp["objective"], "minimal");
+    }
+
+    #[test]
+    fn concurrent_incompatible_checkpoints_both_surface() {
+        let mut store = mem_store();
+        write_cp(&mut store, "evt-conc1", "objective from laptop", "laptop-a");
+        write_cp(&mut store, "evt-conc2", "objective from server", "server-a");
+        let (brief, surfaced) = build_brief(&store, &vis_a(), "project-a", None, "");
+        let cps = brief["checkpoints"].as_array().unwrap();
+        assert_eq!(cps.len(), 2, "both un-superseded incompatible checkpoints must surface");
+        assert_eq!(surfaced.len(), 2);
+        let installations: Vec<&str> = cps.iter().map(|c| c["installation"].as_str().unwrap()).collect();
+        assert!(installations.contains(&"laptop-a") && installations.contains(&"server-a"),
+            "distinct installations visible: {installations:?}");
+    }
+
+    #[test]
+    fn superseded_checkpoint_drops_out() {
+        let mut store = mem_store();
+        let old = write_cp(&mut store, "evt-old", "old objective", "laptop-a");
+        let mut spec = CheckpointSpec {
+            event_id: "evt-newer".into(), project: "project-a".into(), scope: String::new(),
+            objective: "new objective".into(),
+            completed_work: None, last_verified_action: None, blocker: None,
+            next_step: None, workspace_rev: None,
+            verification_status: "proposed".into(),
+            supports: vec![], supersedes: Some(old), inline_evidence: None,
+        };
+        write_checkpoint(&mut store, &spec, "laptop-a", &owned_a(), &vis_a()).expect("newer");
+        let (brief, _) = build_brief(&store, &vis_a(), "project-a", None, "");
+        let cps = brief["checkpoints"].as_array().unwrap();
+        assert_eq!(cps.len(), 1, "only the chain head survives");
+        assert_eq!(cps[0]["objective"], "new objective");
+        spec.event_id = "x".into(); // silence unused-mut style noise
+    }
+
+    #[test]
+    fn cross_project_lesson_in_brief_without_private_leakage() {
+        let mut store = mem_store();
+        t1(&mut store, "ev-hidden", "project-a", "private backing text");
+        let spec = LessonSpec {
+            event_id: "evt-xlesson".into(), project: "project-a".into(),
+            audience: vec!["project-b".into()], category: "task".into(), scope: "deploy".into(),
+            use_when: "Use when the generated client breaks".into(),
+            check_locally: "check schema version".into(),
+            what_was_tried: "regenerated".into(), outcome: "green".into(),
+            verification_status: "observed".into(),
+            supports: vec!["ev-hidden".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
+        };
+        write_lesson(&mut store, &spec, "server-a", &owned_a(), &vis_a()).expect("lesson");
+        let (brief_b, _) = build_brief(&store, &vis_b(), "project-b", None, "");
+        let lessons = brief_b["lessons"].as_array().unwrap();
+        assert_eq!(lessons.len(), 1, "published lesson appears in B's brief");
+        assert_eq!(lessons[0]["use_when"], "Use when the generated client breaks");
+        assert_eq!(lessons[0]["provenance"], "server-a (agent_reported)");
+        // zero leakage: no mention of the private evidence anywhere in the brief
+        let raw = serde_json::to_string(&brief_b).unwrap();
+        assert!(!raw.contains("ev-hidden"), "private support revision id must never leak: {raw}");
+        assert!(!raw.contains("private backing text"), "private content must never leak");
+        assert!(brief_b["checkpoints"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lessons_without_publication_stay_home() {
+        let mut store = mem_store();
+        let spec = LessonSpec {
+            event_id: "evt-homely".into(), project: "project-a".into(),
+            audience: vec![], category: "user".into(), scope: "reviews".into(),
+            use_when: "Use when reviewing rust code".into(),
+            check_locally: "check clippy".into(),
+            what_was_tried: "strict lint".into(), outcome: "fewer nits".into(),
+            verification_status: "proposed".into(),
+            supports: vec![], supersedes: None, claim_key: String::new(), inline_evidence: None,
+        };
+        write_lesson(&mut store, &spec, "laptop-a", &owned_a(), &vis_a()).expect("lesson");
+        let (brief_b, _) = build_brief(&store, &vis_b(), "project-b", None, "");
+        assert!(brief_b["lessons"].as_array().unwrap().is_empty(), "unpublished lesson must not travel");
+        let (brief_a, _) = build_brief(&store, &vis_a(), "project-a", None, "");
+        assert_eq!(brief_a["lessons"].as_array().unwrap().len(), 1, "home brief carries it");
+    }
+
+    #[test]
+    fn brief_stays_within_budget_under_shedding() {
+        let mut store = mem_store();
+        // Write many lessons to force shedding.
+        for i in 0..30 {
+            let spec = LessonSpec {
+                event_id: format!("evt-many-{i}"), project: "project-a".into(),
+                audience: vec![], category: "task".into(), scope: "s".into(),
+                use_when: format!("Use when situation number {i} arises in the workspace"),
+                check_locally: format!("check local condition {i} carefully"),
+                what_was_tried: format!("tried approach {i}"), outcome: format!("outcome {i}"),
+                verification_status: "proposed".into(),
+                supports: vec![], supersedes: None, claim_key: String::new(), inline_evidence: None,
+            };
+            write_lesson(&mut store, &spec, "laptop-a", &owned_a(), &vis_a()).expect("lesson");
+        }
+        let (brief, surfaced) = build_brief(&store, &vis_a(), "project-a", None, "");
+        let bytes = serde_json::to_string(&brief).unwrap().len();
+        assert!(bytes <= crate::brief::BRIEF_BUDGET, "brief {} bytes exceeds budget", bytes);
+        assert_eq!(brief["truncated"], true, "shedding must be explicit");
+        assert!(surfaced.len() < 30, "shedding reduces surfaced set");
+        assert!(!surfaced.is_empty(), "newest lessons still surface");
+    }
+
+    #[test]
+    fn empty_project_brief_is_empty_not_error() {
+        let store = mem_store();
+        let (brief, surfaced) = build_brief(&store, &vis_a(), "project-a", None, "");
+        assert!(brief["checkpoints"].as_array().unwrap().is_empty());
+        assert!(brief["lessons"].as_array().unwrap().is_empty());
+        assert!(surfaced.is_empty());
+    }
+}
