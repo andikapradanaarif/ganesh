@@ -639,3 +639,362 @@ fn startup_rebuilds_when_embedding_blob_malformed() {
     let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap();
     assert_eq!(emb, passages, "completeness restored alongside well-formedness");
 }
+
+#[test]
+fn deleted_revision_id_rejects_mismatched_reimport_but_permits_exact() {
+    // The review's reproduction: import r1, delete it, reimport the same id
+    // with DIFFERENT bytes. Pre-fix this succeeded — identity substitution
+    // that resurrection of deterministic citation tokens exploits. Post-fix:
+    // mismatched reuse is rejected forever; exact late-arrival reimport of
+    // the identical bytes is permitted.
+    let dir = tmpdir("tombstone");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("same-r1", "same-art", "alpha", "", ""), "original bytes of the revision");
+    }
+    {
+        let store = Store::open(&db).expect("open");
+        ganesh_core::store::delete_revision(&store, "same-r1").expect("delete");
+    }
+    // Mismatched reimport must fail.
+    {
+        let mut store = Store::open(&db).expect("open");
+        let mut e = entry("same-r1", "same-art", "alpha", "", "");
+        let different = "completely different replacement bytes";
+        e.sha256 = sha256_hex(different.as_bytes());
+        e.bytes = different.len() as u64;
+        let outcome = store.import_snapshot(&e, different.as_bytes());
+        assert!(outcome.is_err(), "mismatched reuse of a deleted revision id must be rejected forever");
+    }
+    // Exact reimport — the late-arrival use case — must succeed.
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("same-r1", "same-art", "alpha", "", ""), "original bytes of the revision");
+        let exists = ganesh_core::store::revision_exists(&store, "same-r1");
+        assert!(exists, "exact byte-for-byte reimport is the legitimate late-arrival path");
+    }
+}
+
+#[test]
+fn correction_inherits_support_links_and_head_metadata() {
+    // F3: correcting a supported claim must not convert it to self-grounded —
+    // the correction inherits the predecessor's support links, so revoking
+    // the evidence still invalidates the corrected claim. F4: metadata comes
+    // from the chain head, so correcting through an older revision preserves
+    // scope narrowings established by later corrections.
+    let dir = tmpdir("supports");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("evidence-r1", "ev-art", "alpha", "", ""), "violet thunder ember the underlying evidence fact");
+        let mut claim = entry("claim-r1", "claim-art", "alpha", "", "supclaim");
+        claim.supports = vec!["evidence-r1".into()];
+        imp(&mut store, claim, "violet thunder ember the supported operational guidance");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+
+    // Correct the claim through the owner API (no explicit supports field).
+    let (st, corrected) = post_key(&server.rest, "/v1/revisions/claim-r1/correct", "key-alpha", json!({
+        "new_text": "violet thunder ember the corrected supported operational guidance",
+        "expected_revision_id": "claim-r1",
+        "reason": "refine supported guidance",
+    }));
+    assert_eq!(st, 200, "correction succeeds: {corrected}");
+    let new_rev = corrected["revision"].as_str().expect("new revision id").to_string();
+
+    // The correction must carry the predecessor's support links.
+    let store = Store::open(&db).expect("open db");
+    let links: Vec<String> = {
+        let mut stmt = store.conn.prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1").expect("q");
+        stmt.query_map(rusqlite::params![new_rev], |r| r.get::<_, String>(0)).expect("rows").flatten().collect()
+    };
+    assert_eq!(links, vec!["evidence-r1".to_string()], "correction inherits predecessor support links");
+    drop(store);
+
+    // Revoke the evidence everywhere (withdrawal): the corrected claim —
+    // still support-linked — must become ineligible, exactly as its
+    // predecessor would have. If supports had been severed, the claim would
+    // survive as self-grounded: the fail-open shape the review flagged.
+    let (wst, _) = post_key(&server.rest, "/v1/revisions/evidence-r1/withdraw", "key-alpha", json!({
+        "reason": "evidence retracted",
+    }));
+    assert_eq!(wst, 200, "withdrawal succeeds");
+    let (_, s) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "violet thunder ember", "top_k": 3,
+    }));
+    let revs: Vec<String> = s["passages"].as_array().map(|a| a.iter().filter_map(|p| p["revision"].as_str().map(String::from)).collect()).unwrap_or_default();
+    assert!(!revs.iter().any(|r| *r == new_rev), "corrected claim must not survive its evidence: {s}");
+}
+
+#[test]
+fn correction_through_older_revision_copies_head_metadata() {
+    // F4's exact shape: r1 broad, r2 corrects and narrows scope to staging.
+    // Correcting through r1 must produce metadata from r2 (the head) — the
+    // narrowing must not be silently undone.
+    let dir = tmpdir("headmeta");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("hm-r1", "hm-art", "alpha", "", "hmclaim"), "coral zephyr lattice the broad original rule");
+        let mut r2 = entry("hm-r2", "hm-art", "alpha", "", "hmclaim");
+        r2.supersedes = Some("hm-r1".into());
+        r2.scope = "staging".into();
+        imp(&mut store, r2, "coral zephyr lattice the narrowed staging rule");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+
+    // Post the correction against r1 — the OLDER revision. The handler
+    // resolves the head (r2) and must copy metadata from it.
+    let (st, corrected) = post_key(&server.rest, "/v1/revisions/hm-r1/correct", "key-alpha", json!({
+        "new_text": "coral zephyr lattice the further refined rule",
+        "expected_revision_id": "hm-r2",
+        "reason": "refine through old link",
+    }));
+    assert_eq!(st, 200, "correction through older revision succeeds: {corrected}");
+    let new_rev = corrected["revision"].as_str().expect("new revision id").to_string();
+
+    let store = Store::open(&db).expect("open db");
+    let scope: String = store.conn.query_row(
+        "SELECT scope FROM revisions WHERE revision = ?1", rusqlite::params![new_rev], |r| r.get(0),
+    ).expect("scope row");
+    assert_eq!(scope, "staging", "the head's narrowed scope survives — correcting through r1 must not undo it");
+    let sup: String = store.conn.query_row(
+        "SELECT supersedes FROM revisions WHERE revision = ?1", rusqlite::params![new_rev], |r| r.get(0),
+    ).expect("supersedes row");
+    assert_eq!(sup, "hm-r2", "the correction chains onto the head");
+}
+
+#[test]
+fn branched_correction_history_is_ambiguous_conflict() {
+    // F5: two independent corrections of one root — an import-level branch.
+    // Correcting the root is ambiguous: 409 with every terminal head, never
+    // an arbitrary branch. Correcting a chosen branch head directly works.
+    let dir = tmpdir("branched");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("br-r1", "br-art", "alpha", "", "brclaim"), "ivory magnet hollow the root position");
+        let mut b1 = entry("br-b1", "br-art", "alpha", "", "brclaim");
+        b1.supersedes = Some("br-r1".into());
+        imp(&mut store, b1, "ivory magnet hollow the first branch position");
+        let mut b2 = entry("br-b2", "br-art", "alpha", "", "brclaim");
+        b2.supersedes = Some("br-r1".into());
+        imp(&mut store, b2, "ivory magnet hollow the second branch position");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+
+    let (st, conflict) = post_key(&server.rest, "/v1/revisions/br-r1/correct", "key-alpha", json!({
+        "new_text": "ivory magnet hollow reconciliation attempt",
+        "expected_revision_id": "br-r1",
+        "force": true,
+        "reason": "probe branch ambiguity",
+    }));
+    assert_eq!(st, 409, "branched root correction is a conflict, not an arbitrary pick: {conflict}");
+    assert_eq!(conflict["ambiguous"].as_bool(), Some(true), "ambiguity is explicit in the contract");
+    let heads: Vec<String> = conflict["current_heads"].as_array().expect("heads list").iter()
+        .filter_map(|h| h.as_str().map(String::from)).collect();
+    assert_eq!(heads, vec!["br-b1".to_string(), "br-b2".to_string()], "every terminal head represented");
+
+    // Correcting a chosen branch head directly is the unambiguous path.
+    let (st2, _) = post_key(&server.rest, "/v1/revisions/br-b1/correct", "key-alpha", json!({
+        "new_text": "ivory magnet hollow the first branch refined",
+        "expected_revision_id": "br-b1",
+        "reason": "chosen branch refinement",
+    }));
+    assert_eq!(st2, 200, "correcting the chosen branch head succeeds");
+}
+
+#[test]
+fn withdrawal_and_deletion_audit_carry_actor_and_reason() {
+    let (server, db) = boot("auditwho");
+    let (st, _) = post_key(&server.rest, "/v1/revisions/alpha-private-r1/withdraw", "key-alpha", json!({
+        "reason": "superseded by operational change",
+    }));
+    assert_eq!(st, 200, "withdrawal succeeds");
+    let store = Store::open(&db).expect("open db");
+    let detail: String = store.conn.query_row(
+        "SELECT detail FROM audit_events WHERE revision = 'alpha-private-r1' AND event = 'withdraw'", [], |r| r.get(0),
+    ).expect("withdraw audit row");
+    assert!(detail.contains("laptop-a"), "withdrawal audit carries the non-secret actor: {detail}");
+    assert!(detail.contains("superseded by operational change"), "withdrawal audit carries the reason: {detail}");
+
+    let (st2, _) = {
+        let mut req = ureq::delete(&format!("{}/v1/sources/alpha-shared", server.rest));
+        req = req.set("X-Ganesh-Key", "key-alpha");
+        match req.call() {
+            Ok(r) => (r.status(), r.into_json::<serde_json::Value>().unwrap_or(json!({}))),
+            Err(ureq::Error::Status(c, r)) => (c, r.into_json::<serde_json::Value>().unwrap_or(json!({}))),
+            Err(e) => (599, json!({"error": format!("{e}")})),
+        }
+    };
+    assert_eq!(st2, 200, "source deletion succeeds");
+    let detail2: String = store.conn.query_row(
+        "SELECT detail FROM audit_events WHERE revision = 'alpha-shared' AND event = 'delete-source'", [], |r| r.get(0),
+    ).expect("delete audit row");
+    assert!(detail2.contains("laptop-a"), "deletion audit carries the non-secret actor: {detail2}");
+}
+
+#[test]
+fn invalid_calendar_dates_rejected_everywhere() {
+    // F8: owner API rejects impossible dates; the import boundary rejects
+    // them too — lexicographic windows make malformed dates silently corrupt.
+    let dir = tmpdir("dates");
+    let db = dir.join("test.db");
+    seed(&db);
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+
+    let (st, body) = post_key(&server.rest, "/v1/revisions/alpha-shared-r1/correct", "key-alpha", json!({
+        "new_text": "zebra quasar lantern date probe correction",
+        "expected_revision_id": "alpha-shared-r1",
+        "effective_from": "2026-02-31",
+        "reason": "date probe",
+    }));
+    assert_eq!(st, 400, "2026-02-31 never occurs — owner API rejects it: {body}");
+
+    let mut store = Store::open(&db).expect("open db");
+    let mut e = entry("bad-date-r1", "bd-art", "alpha", "", "");
+    e.effective_from = Some("2026-02-31".into());
+    let text = "bad date import probe";
+    e.sha256 = sha256_hex(text.as_bytes());
+    e.bytes = text.len() as u64;
+    assert!(store.import_snapshot(&e, text.as_bytes()).is_err(), "import boundary rejects impossible dates");
+    let mut e2 = entry("feb29-r1", "bd-art", "alpha", "", "");
+    e2.effective_from = Some("2024-02-29".into());
+    e2.sha256 = sha256_hex(text.as_bytes());
+    e2.bytes = text.len() as u64;
+    assert!(store.import_snapshot(&e2, text.as_bytes()).is_ok(), "leap-day 2024-02-29 is a real date");
+}
+
+#[test]
+fn authority_loser_retirement_never_ships_ok_with_empty_or_unaccepted_evidence() {
+    // The review's exact envelope: low-authority passage selected, higher-
+    // authority revision of the same claim in the pool, top_k = 1. Pre-fix:
+    // the loser was retired post-acceptance, shipping status=ok passages=[].
+    // Post-fix: the winner is substituted before acceptance — the answer is
+    // either the winner's evidence or an honest insufficient_context, never
+    // a vacuous ok.
+    let dir = tmpdir("loserpipe");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        let mut low = entry("low-r1", "low-art", "alpha", "", "pipeclaim");
+        low.authority = 1;
+        imp(&mut store, low, "saffron orbit beacon the staging guidance position");
+        let mut high = entry("high-r1", "high-art", "alpha", "", "pipeclaim");
+        high.authority = 3;
+        imp(&mut store, high, "saffron orbit beacon the authoritative broad position");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+
+    let (_, s) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "saffron orbit beacon", "top_k": 1,
+    }));
+    let status = s["status"].as_str().unwrap_or("");
+    let passages = s["passages"].as_array().cloned().unwrap_or_default();
+    assert!( !(status == "ok" && passages.is_empty()), "ok with empty passages is structurally impossible: {s}");
+    if status == "ok" {
+        let revs: Vec<&str> = passages.iter().filter_map(|p| p["revision"].as_str()).collect();
+        assert!(revs.iter().any(|r| *r == "high-r1"), "the higher-authority winner is substituted, not the retired loser: {s}");
+        assert!(!revs.iter().any(|r| *r == "low-r1"), "the retired loser never ships: {s}");
+    }
+}
+
+#[test]
+fn chain_heads_traverse_tombstones_so_purged_intermediates_cannot_hide_heads() {
+    // The review's exact shape: r1 <- r2 <- r3 with intermediate r2 purged.
+    // Live-only traversal treats r1 as terminal — the owner could correct it
+    // as if current, branching against the lineage live r3 already continues.
+    let dir = tmpdir("tombheads");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("th-r1", "th-art", "alpha", "", "thclaim"), "linen quarry ember the root rule");
+        let mut r2 = entry("th-r2", "th-art", "alpha", "", "thclaim");
+        r2.supersedes = Some("th-r1".into());
+        imp(&mut store, r2, "linen quarry ember the intermediate rule");
+        let mut r3 = entry("th-r3", "th-art", "alpha", "", "thclaim");
+        r3.supersedes = Some("th-r2".into());
+        imp(&mut store, r3, "linen quarry ember the current head rule");
+    }
+    {
+        let store = Store::open(&db).expect("open");
+        ganesh_core::store::delete_revision(&store, "th-r2").expect("purge intermediate");
+        let heads = ganesh_core::store::chain_heads(&store, "th-r1");
+        assert!(heads.contains("th-r3"), "the live head is still reachable through the tombstone: {heads:?}");
+        assert!(!heads.contains("th-r2"), "a tombstoned terminal is never a correction target: {heads:?}");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+    // Correcting r1 with the stale expectation that r1 is terminal must 409:
+    // the chain advanced to r3 through the tombstone.
+    let (st, body) = post_key(&server.rest, "/v1/revisions/th-r1/correct", "key-alpha", json!({
+        "new_text": "linen quarry ember branch attempt",
+        "expected_revision_id": "th-r1",
+        "reason": "probe tombstone head resolution",
+    }));
+    assert_eq!(st, 409, "stale-terminal correction conflicts rather than branching: {body}");
+    assert_eq!(body["current_head"].as_str(), Some("th-r3"), "the conflict names the live head");
+}
+
+#[test]
+fn as_of_rejects_impossible_calendar_dates() {
+    let (server, _db) = boot("asofdate");
+    let (st, _) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "zebra quasar lantern", "top_k": 1, "as_of": "2026-02-31",
+    }));
+    assert_eq!(st, 400, "2026-02-31 never occurs — historical reads reject it everywhere");
+    let (st2, _) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "zebra quasar lantern", "top_k": 1, "as_of": "2024-02-29",
+    }));
+    assert_ne!(st2, 400, "leap-day 2024-02-29 is a real date");
+}
+
+#[test]
+fn fixed_point_authority_resolution_never_ships_any_loser() {
+    // Multi-claim fixed-point invariant: two independent claims, each with a
+    // low-authority and a high-authority revision, all lexically matching.
+    // Whatever selection order produces, the answer must never contain a
+    // retired loser of EITHER claim — including losers whose claim keys only
+    // enter the selection after reselection (the single-pass gap).
+    let dir = tmpdir("fixpoint");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        let mut a_low = entry("a-low", "a-art", "alpha", "", "claima");
+        a_low.authority = 1;
+        imp(&mut store, a_low, "topaz cinder violin the first staging position");
+        let mut a_high = entry("a-high", "a-art2", "alpha", "", "claima");
+        a_high.authority = 3;
+        imp(&mut store, a_high, "topaz cinder violin the first authoritative position");
+        let mut b_low = entry("b-low", "b-art", "alpha", "", "claimb");
+        b_low.authority = 1;
+        imp(&mut store, b_low, "topaz cinder violin the second staging position");
+        let mut b_high = entry("b-high", "b-art2", "alpha", "", "claimb");
+        b_high.authority = 3;
+        imp(&mut store, b_high, "topaz cinder violin the second authoritative position");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+    for top_k in [1usize, 2, 3] {
+        let (_, s) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+            "query": "topaz cinder violin", "top_k": top_k,
+        }));
+        let status = s["status"].as_str().unwrap_or("");
+        let passages = s["passages"].as_array().cloned().unwrap_or_default();
+        assert!(!(status == "ok" && passages.is_empty()), "ok+empty structurally impossible: {s}");
+        let revs: Vec<&str> = passages.iter().filter_map(|p| p["revision"].as_str()).collect();
+        assert!(!revs.iter().any(|r| *r == "a-low" || *r == "b-low"),
+            "no loser of any claim ships at top_k={top_k} — fixed point, not one pass: {s}");
+    }
+}

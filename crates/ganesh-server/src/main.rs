@@ -289,12 +289,10 @@ async fn search_handler(
     // Historical reads must be date-formatted; arbitrary strings would be
     // lexicographically compared with undefined boundary semantics.
     if let Some(a) = req.as_of.as_deref() {
-        let valid = a.len() == 10
-            && a.as_bytes()[4] == b'-'
-            && a.as_bytes()[7] == b'-'
-            && a.bytes().all(|c| c.is_ascii_digit() || c == b'-')
-            && a[5..7].parse::<u32>().map(|m| (1..=12).contains(&m)).unwrap_or(false)
-            && a[8..10].parse::<u32>().map(|d| (1..=31).contains(&d)).unwrap_or(false);
+        // Same real-calendar rule as owner corrections and the import
+        // boundary — 2026-02-31 satisfies shape plus broad ranges yet never
+        // occurs, and lexicographic windows silently mis-order it.
+        let valid = ganesh_core::types::valid_calendar_date(a);
         if !valid {
             return Err((
                 StatusCode::BAD_REQUEST,

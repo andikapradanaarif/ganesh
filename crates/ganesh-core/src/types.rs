@@ -209,3 +209,42 @@ pub struct CitationOpen {
 pub struct ErrorBody {
     pub error: String,
 }
+
+/// Real calendar-date validation for lifecycle windows. Effective windows are
+/// lexicographically compared strings, so a malformed date silently becomes
+/// never-visible, always-visible, or incorrectly ordered depending on shape —
+/// shape-checking alone is insufficient because 2026-02-31 satisfies every
+/// broad range yet never occurs. Owner API and import enforce this identically.
+pub fn valid_calendar_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if s.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !s.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
+        return false;
+    }
+    let year: u32 = match s[0..4].parse() {
+        Ok(y) => y,
+        Err(_) => return false,
+    };
+    let month: u32 = match s[5..7].parse() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let day: u32 = match s[8..10].parse() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+    if !(1..=12).contains(&month) || year == 0 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let dim = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=dim).contains(&day)
+}

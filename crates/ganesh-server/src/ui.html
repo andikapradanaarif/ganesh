@@ -173,8 +173,12 @@ async function saveCorrection() {
   });
   if (r.status === 409) {
     msg.className = "msg conflict";
-    msg.textContent = "409 conflict — this memory changed while open. Reloading the newer revision " + (r.body.current_head || "") + "…";
-    setTimeout(() => openRev(r.body.current_head), 1400);
+    if (r.body.ambiguous) {
+      msg.textContent = "409 conflict — correction history has branched: " + (r.body.current_heads || []).join(", ") + ". Open the chosen branch head and correct that branch.";
+    } else {
+      msg.textContent = "409 conflict — this memory changed while open. Reloading the newer revision " + (r.body.current_head || "") + "…";
+      setTimeout(() => openRev(r.body.current_head), 1400);
+    }
   } else if (r.status >= 400) {
     msg.className = "msg err"; msg.textContent = "error: " + (r.body.error || r.status);
   } else {
