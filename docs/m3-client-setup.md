@@ -154,3 +154,15 @@ delivered and ignored still counts as delivered.
 ## Chronology note
 
 The MCP write tools deliberately do not expose `occurred_at`: MCP-written records carry server-now chronology, which is correct for real-time agents. Honest historical chronology flows through `ganesh-capture` (offline capture stamps) or the REST write endpoints directly — use those when replaying offline batches where original ordering matters.
+
+## Sharing and authority notes for operators
+
+Cross-project lesson publication requires the writing key's policy entry to declare the target in `publish_targets` — a per-project key without it gets a 403/400 by design. Example policy entry:
+
+```json
+"keys": {
+  "gk-agent-a": { "installation": "laptop-a", "projects": ["project-a"], "publish_targets": ["project-b"] }
+}
+```
+
+Unattended supersession is deliberately open to agent keys for authority-0 evidence — that is what lets agents retire stale machine-generated claims without owner round-trips. Owner-seeded curated documents (runbooks, imported references) should be seed-imported at authority ≥ 1 so agent writes cannot supersede them; owner corrections automatically carry authority 1.

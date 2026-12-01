@@ -356,20 +356,38 @@ pub fn parse_temporal_query(query: &str) -> Option<TemporalWindow> {
 
 fn range_wrap(lower: &str, pos: usize, start: &str, end: &str, kind: &'static str) -> TemporalWindow {
     let head = lower[..pos].trim_end();
-    let before = head.ends_with("before") || head.ends_with("until");
-    let after = head.ends_with("after") || head.ends_with("since");
-    if before && !after {
-        // Month boundaries are exclusive: "before May 2023" means up through
-        // the last day of April — including any part of May would silently
-        // answer with evidence from inside the excluded month. Window end
-        // comparisons are inclusive, so the bound shifts one day back.
-        let bound = if kind == "month" { shift_iso(start, -1) } else { start.to_string() };
+    let before = head.ends_with("before");
+    let until = head.ends_with("until");
+    let after = head.ends_with("after");
+    let since = head.ends_with("since");
+    if before {
+        // Exclusive connective: "before May 2023" means up through the last
+        // day of April — including any part of May would silently answer
+        // with evidence from inside the excluded month. Window end
+        // comparisons are inclusive, so the bound shifts one day back. The
+        // year form shifts identically: "before 2023" ends 2022-12-31, not
+        // January first of the excluded year.
+        // Exact dates keep their legacy boundary: frozen corpora depend on
+        // the unshifted exact-day comparison, so only period kinds shift.
+        let bound = if kind == "exact" { start.to_string() } else { shift_iso(start, -1) };
         return TemporalWindow { start: String::new(), end: bound, kind: "before" };
     }
-    if after && !before {
-        // Symmetrically: "after May 2023" starts June 1, not May 31.
-        let bound = if kind == "month" { shift_iso(end, 1) } else { end.to_string() };
+    if until {
+        // Inclusive connective: "until May 2023" runs through the end of the
+        // named period — the user named May because May belongs inside.
+        return TemporalWindow { start: String::new(), end: end.to_string(), kind: "before" };
+    }
+    if after {
+        // Exclusive connective: "after May 2023" starts June 1; "after 2023"
+        // starts 2024-01-01, not December of the excluded year.
+        let bound = if kind == "exact" { end.to_string() } else { shift_iso(end, 1) };
         return TemporalWindow { start: bound, end: String::new(), kind: "after" };
+    }
+    if since {
+        // Inclusive connective: "since May 2023" starts May 1 — excluding
+        // the named month would silently drop exactly the evidence the user
+        // pointed at.
+        return TemporalWindow { start: start.to_string(), end: String::new(), kind: "after" };
     }
     TemporalWindow { start: start.to_string(), end: end.to_string(), kind }
 }

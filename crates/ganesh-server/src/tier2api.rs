@@ -46,7 +46,12 @@ fn map_err(e: Tier2Error) -> (StatusCode, Json<Value>) {
             // BYTES (permanent). Capture dead-letters only the latter, so the
             // distinction is contractual here, pinned by the same tests that
             // pin the oracle-free message templates.
-            let kind = if m.contains("not usable") || m.contains("grounding") { "grounding" } else { "validation" };
+            // World-state failures are exactly the bare opaque template —
+            // the target may simply not have been captured yet. Anything
+            // with a type or content suffix (including "grounding must
+            // bottom out in tier-1 evidence", a permanent byte-state type
+            // error despite its vocabulary) is validation.
+            let kind = if m.ends_with("is not usable") { "grounding" } else { "validation" };
             (StatusCode::BAD_REQUEST, Json(json!({"error": m, "error_kind": kind})))
         }
         Tier2Error::Ownership(m) => (StatusCode::FORBIDDEN, Json(json!({"error": m}))),

@@ -99,7 +99,7 @@ fn owner_correction_immediately_updates_brief() {
         "check_locally": "check the schema pin first",
         "what_was_tried": "regenerated without the pin update",
         "outcome": "the compile failed until the pin was updated",
-        "verification_status": "observed", "supports": ["ev-evt-corr-ev"],
+        "verification_status": "observed", "supports": ["ev-project-a-evt-corr-ev"],
     }));
     assert_eq!(ls, 200, "lesson accepted: {le}");
     let lesson_rev = le["revision"].as_str().expect("lesson revision").to_string();
@@ -163,7 +163,7 @@ fn owner_correction_with_tier2_update_replaces_typed_fields() {
         "check_locally": "check pin",
         "what_was_tried": "regenerated first",
         "outcome": "failed",
-        "verification_status": "observed", "supports": ["ev-evt-upd-ev"],
+        "verification_status": "observed", "supports": ["ev-project-a-evt-upd-ev"],
     }));
     assert_eq!(ls, 200);
     let lesson_rev = le["revision"].as_str().expect("revision").to_string();
@@ -261,7 +261,7 @@ fn tier2_update_only_correction_updates_brief_search_and_citation() {
         "check_locally": "check the zorblock pin",
         "what_was_tried": "regenerated without zorblock",
         "outcome": "failed until zorblock updated",
-        "verification_status": "proposed", "supports": ["ev-evt-rr-ev"],
+        "verification_status": "proposed", "supports": ["ev-project-a-evt-rr-ev"],
     }));
     assert_eq!(ls, 200);
     let lesson_rev = le["revision"].as_str().expect("revision").to_string();
@@ -326,7 +326,7 @@ fn publish_targets_enforced_on_audience() {
         "category": "task", "scope": "ops",
         "use_when": "Use when testing publish targets",
         "check_locally": "check", "what_was_tried": "tried", "outcome": "outcome",
-        "verification_status": "observed", "supports": ["ev-evt-pt-ev"],
+        "verification_status": "observed", "supports": ["ev-project-a-evt-pt-ev"],
     });
     // KEY_AONLY (no publish_targets): public and project-c both rejected
     let (s1, _) = post_key(&server.rest, "/v1/lessons", KEY_AONLY, lesson("evt-pt-pub", json!(["public"])));
@@ -396,7 +396,7 @@ fn seed_observed_lesson(rest: &str, tag: &str) -> String {
         "event_id": format!("evt-x{tag}-l"), "project": "project-a", "category": "task", "scope": "ops",
         "use_when": format!("Use when testing polish item {tag}"),
         "check_locally": "check", "what_was_tried": "tried", "outcome": "outcome",
-        "verification_status": "observed", "supports": [format!("ev-evt-x{tag}-ev")],
+        "verification_status": "observed", "supports": [format!("ev-project-a-evt-x{tag}-ev")],
     }));
     assert_eq!(ls, 200);
     le["revision"].as_str().expect("lesson revision").to_string()
@@ -438,7 +438,7 @@ fn correction_preserves_original_event_time() {
     assert_eq!(es, 200);
     let mkcp = |event: &str, obj: &str, occ: &str| json!({
         "event_id": event, "project": "project-a", "objective": obj,
-        "verification_status": "proposed", "supports": ["ev-evt-ct-ev"], "occurred_at": occ,
+        "verification_status": "proposed", "supports": ["ev-project-a-evt-ct-ev"], "occurred_at": occ,
     });
     let (s1, b1) = post_key(&server.rest, "/v1/checkpoints", KEY_AGENT, mkcp("evt-ct-old", "older work item", "2026-01-10T08:00:00Z"));
     assert_eq!(s1, 200);
@@ -456,7 +456,7 @@ fn correction_preserves_original_event_time() {
     let corrected = corr["revision"].as_str().expect("corrected").to_string();
     let (_, brief) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
     let cps = brief["checkpoints"].as_array().cloned().unwrap_or_default();
-    let pos_new = cps.iter().position(|c| c["revision"].as_str().unwrap_or("") == "cp-evt-ct-new");
+    let pos_new = cps.iter().position(|c| c["revision"].as_str().unwrap_or("") == "cp-project-a-evt-ct-new");
     let pos_corr = cps.iter().position(|c| c["revision"].as_str().unwrap_or("") == corrected);
     assert!(pos_new.is_some() && pos_corr.is_some(), "both in brief: {cps:?}");
     assert!(pos_new.unwrap() < pos_corr.unwrap(),
@@ -526,7 +526,7 @@ fn curation_rejects_dead_scope_nontier2_bad_category_passive_trigger_and_nonstri
     assert_eq!(s, 400, "hollowing-out still rejected even with nulls: {b}");
 
     // tier2_update against tier-1 evidence: 400, no silent no-op
-    let (s, b) = correct("ev-evt-xd4-ev", json!({"use_when": "Use when x"}));
+    let (s, b) = correct("ev-project-a-evt-xd4-ev", json!({"use_when": "Use when x"}));
     assert_eq!(s, 400, "tier2_update on tier-1 rejected: {b}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -544,5 +544,25 @@ fn non_object_tier2_update_rejected() {
         }));
         assert_eq!(s, 400, "non-object tier2_update rejected: {b}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oversized_correction_text_rejected_for_tier2() {
+    // Sixth-round MED: the correction path is a write boundary — caps that
+    // write time enforces must hold here, or oversized corrected memory
+    // silently vanishes from briefs while serving in search.
+    let dir = tmpdir("capcorr");
+    let server = spawn_three_key_server(&dir);
+    let lesson_rev = seed_observed_lesson(&server.rest, "cap");
+    let big = "word ".repeat(500); // 2500 bytes — over the 1200 body cap
+    let (s, b) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson_rev, "new_text": big, "reason": "oversized correction probe",
+    }));
+    assert_eq!(s, 400, "oversized tier-2 correction rejected: {b}");
+    let (s2, b2) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson_rev, "new_text": "concise corrected prose", "reason": "in-cap correction",
+    }));
+    assert_eq!(s2, 200, "in-cap correction accepted: {b2}");
     let _ = std::fs::remove_dir_all(&dir);
 }

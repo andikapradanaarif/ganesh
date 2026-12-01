@@ -161,9 +161,9 @@ Zero warnings · **169/169 release tests** · handoff **44/44 PASS** — the dea
 
 ## Fifth review round — 3 defects fixed
 
-1. **Flush dead-letter overreach** — grounding failures are world-state, not byte-state: a dependent captured before its evidence is *early*, never invalid, and intervening flushes must not kill it. The server now emits contractual  on 400s; capture dead-letters only validation failures while grounding failures retry forever (correct pre-fix semantics for early memory). The live-proven loss scenario — flush intervening before the dependency is even captured — is structurally closed.
-2. **Non-object ** — array/string shapes are 400 instead of a byte-identical correction with a success receipt; the silent-drop class is closed at every shape (HTTP-tested).
-3. **409 conflicts** — provably permanent (the ledger never changes), now dead-letter as  at convergence instead of retrying forever.
+1. **Flush dead-letter overreach** — grounding failures are world-state, not byte-state: a dependent captured before its evidence is *early*, never invalid, and intervening flushes must not kill it. The server now emits contractual `error_kind: grounding|validation` on 400s; capture dead-letters only validation failures while grounding failures retry forever (correct pre-fix semantics for early memory). The live-proven loss scenario — flush intervening before the dependency is even captured — is structurally closed.
+2. **Non-object `tier2_update`** — array/string shapes are 400 instead of a byte-identical correction with a success receipt; the silent-drop class is closed at every shape (HTTP-tested).
+3. **409 conflicts** — provably permanent (the ledger never changes), now dead-letter as `rejected_conflict` at convergence instead of retrying forever.
 
 Minors: stale eval header corrected; MCP occurred_at limitation documented in client setup; occurred_at storage trimmed. QA-env parallel-test race is pre-existing M2 and out of scope.
 

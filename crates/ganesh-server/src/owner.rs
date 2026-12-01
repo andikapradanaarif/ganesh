@@ -268,6 +268,20 @@ pub async fn correct_revision_handler(
     // (kind, category, payload_json, use_when_col, check_locally_col, vstatus_col)
     let mut tier2_carry: Option<(String, String, String, String, String, String)> = None;
     let mut rendered_replacement: Option<String> = None;
+    // The caps system exists because the brief budget is enforced at write
+    // time, not by read-path truncation of meaningful content — so the
+    // correction path is a write boundary too. Tier-2 corrected text carries
+    // the same body cap as the original write; tier-1 evidence corrections
+    // stay uncapped because verbatim evidence never enters the brief.
+    if predecessor_tier2.is_some() {
+        if let Some(t) = &body.new_text {
+            if t.len() > ganesh_core::tier2::LESSON_BODY_CAP {
+                return Err((StatusCode::BAD_REQUEST, Json(json!({
+                    "error": format!("new_text is {} bytes, exceeding the {}-byte body cap for tier-2 records — distill and link evidence for detail", t.len(), ganesh_core::tier2::LESSON_BODY_CAP)
+                }))));
+            }
+        }
+    }
     // Freeform text correction and typed curation are mutually exclusive
     // correction dimensions: combining them would let the prose contradict
     // the typed projection in one and the same revision.

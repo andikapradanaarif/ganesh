@@ -233,10 +233,12 @@ impl Store {
                deleted_at TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS idempotency_events (
-               event_id TEXT PRIMARY KEY,
+               project TEXT NOT NULL,
+               event_id TEXT NOT NULL,
                payload_hash TEXT NOT NULL,
                revision TEXT NOT NULL,
-               created_at TEXT NOT NULL
+               created_at TEXT NOT NULL,
+               PRIMARY KEY (project, event_id)
              );
              CREATE TABLE IF NOT EXISTS tier2_meta (
                revision TEXT PRIMARY KEY,

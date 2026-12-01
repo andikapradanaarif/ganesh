@@ -150,20 +150,6 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
     assemble_bounded(project, as_of, checkpoints, lessons, surfaced)
 }
 
-/// UTF-8-safe truncation: byte-index slicing panics on multi-byte
-/// characters straddling the cut. Returns the longest prefix of `s` within
-/// `max_bytes` ending on a char boundary.
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 /// Progressive shedding to the hard budget: drop oldest lessons first (the
 /// trigger map is the compressible part), then oldest checkpoints — never
 /// silently dropping the newest checkpoint while any older content remains.
@@ -181,96 +167,107 @@ fn assemble_bounded(project: &str, as_of: Option<&str>, mut checkpoints: Vec<Val
         }
         v
     };
+    let fits = |cps: &[Value], lss: &[Value], truncated: bool| {
+        serde_json::to_string(&build(cps, lss, truncated)).map(|s| s.len() <= BRIEF_BUDGET).unwrap_or(false)
+    };
+    let finish = |cps: &[Value], lss: &[Value], truncated: bool, surfaced: &mut Vec<String>| {
+        let v = build(cps, lss, truncated);
+        let kept: std::collections::HashSet<String> = cps.iter().chain(lss.iter())
+            .filter_map(|x| x.get("revision").and_then(Value::as_str).map(String::from))
+            .collect();
+        surfaced.retain(|r| kept.contains(r));
+        v
+    };
     let mut truncated = false;
+    // Truncation-first, drop-last — and all measurement in SERIALIZED bytes,
+    // because the budget invariant counts JSON-escaped length while raw
+    // content can amplify 2-6x through quoting and control characters. The
+    // longest serialized field shrinks first, so paste-heavy scratch fields
+    // yield before concise identity fields like objective/use_when, and no
+    // entry is ever dropped while truncation could still make room. This
+    // keeps the lesson layer present under concurrent meaty checkpoints —
+    // the designed multi-installation steady state.
     loop {
-        let v = build(&checkpoints, &lessons, truncated);
-        if serde_json::to_string(&v).unwrap().len() <= BRIEF_BUDGET {
-            // Surfaced revisions must reflect what actually shipped.
-            let kept: std::collections::HashSet<String> = checkpoints.iter().chain(lessons.iter())
-                .filter_map(|x| x.get("revision").and_then(Value::as_str).map(String::from))
-                .collect();
-            surfaced.retain(|r| kept.contains(r));
+        if fits(&checkpoints, &lessons, truncated) {
+            let v = finish(&checkpoints, &lessons, truncated, &mut surfaced);
             return (v, surfaced);
         }
         truncated = true;
-        if lessons.len() > 1 {
-            // rows are newest-first; drop the oldest lesson
-            lessons.pop();
-        } else if !lessons.is_empty() && checkpoints.len() > 1 {
-            lessons.pop();
-        } else if checkpoints.len() > 1 {
-            checkpoints.pop();
-        } else if !lessons.is_empty() {
-            lessons.pop();
-        } else if checkpoints.len() == 1 {
-            // Last resort: a single oversized checkpoint. Shed optional long
-            // fields (never objective/identity) until it fits.
-            let cp = &mut checkpoints[0];
-            let mut shrunk = false;
-            for field in ["completed_work", "blocker", "next_step", "last_verified_action"] {
-                if let Some(s) = cp.get(field).and_then(Value::as_str) {
-                    if s.len() > 240 {
-                        // 237 + 3-byte ellipsis <= 240: the result never
-                        // re-triggers this same truncation pass.
-                        cp[field] = json!(format!("{}…", truncate_utf8(s, 237)));
-                        shrunk = true;
-                    }
-                }
-            }
-            if !shrunk {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    // Hard invariant: the serialized brief NEVER exceeds BRIEF_BUDGET, for
-    // any combination of legacy or adversarial content. The shedding loop
-    // above handles the common shapes; whatever remains over budget is
-    // truncated field-by-field with char-boundary safety, and as a final
-    // resort entries are dropped entirely — an empty-but-valid brief is
-    // always preferable to an over-budget one.
-    loop {
-        let v = build(&checkpoints, &lessons, true);
-        if serde_json::to_string(&v).unwrap().len() <= BRIEF_BUDGET {
-            let kept: std::collections::HashSet<String> = checkpoints.iter().chain(lessons.iter())
-                .filter_map(|x| x.get("revision").and_then(Value::as_str).map(String::from))
-                .collect();
-            surfaced.retain(|r| kept.contains(r));
-            return (v, surfaced);
-        }
-        // Truncate every overlong string field in every remaining entry.
-        let mut shrank = false;
-        for entry in checkpoints.iter_mut().chain(lessons.iter_mut()) {
-            if let Some(obj) = entry.as_object_mut() {
-                let keys: Vec<String> = obj.keys().cloned().collect();
-                for k in keys {
-                    if let Some(s) = obj.get(&k).and_then(Value::as_str).map(String::from) {
-                        if s.len() > 120 {
-                            obj.insert(k, json!(format!("{}…", truncate_utf8(&s, 117))));
-                            shrank = true;
+        // Locate the longest serialized string field across all entries.
+        let mut longest: Option<(usize, bool, usize, String)> = None; // (ser_len, is_checkpoint, entry_idx, key)
+        for (is_cp, entries) in [(true, &checkpoints), (false, &lessons)] {
+            for (idx, entry) in entries.iter().enumerate() {
+                if let Some(obj) = entry.as_object() {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            let ser = serde_json::to_string(s).map(|x| x.len()).unwrap_or(0);
+                            if ser > 48 && longest.as_ref().map(|(l, _, _, _)| ser > *l).unwrap_or(true) {
+                                longest = Some((ser, is_cp, idx, k.clone()));
+                            }
                         }
                     }
                 }
             }
         }
-        if !shrank {
-            // Nothing left to shrink: drop entries until it fits. Lessons go
-            // first (compressible), then checkpoints — but even the last
-            // checkpoint is droppable: the budget invariant dominates.
-            if !lessons.is_empty() {
-                lessons.pop();
-            } else if !checkpoints.is_empty() {
-                checkpoints.pop();
-            } else {
-                // Structurally unreachable: an empty brief is far under
-                // budget — but return it rather than risk the invariant.
-                let v = build(&checkpoints, &lessons, true);
-                surfaced.clear();
-                return (v, surfaced);
+        if let Some((ser, is_cp, idx, key)) = longest {
+            // Halve the field's serialized footprint. Strictly decreasing
+            // with a floor, so the loop cannot spin.
+            let target = (ser / 2).max(24);
+            let entries = if is_cp { &mut checkpoints } else { &mut lessons };
+            if let Some(obj) = entries[idx].as_object_mut() {
+                if let Some(s) = obj.get(&key).and_then(Value::as_str).map(String::from) {
+                    obj.insert(key, json!(truncate_to_serialized(&s, target)));
+                }
             }
+            continue;
+        }
+        // Nothing left to shrink: now — and only now — entries drop. Oldest
+        // lessons first (rows are newest-first), then oldest checkpoints; the
+        // budget invariant dominates even the last checkpoint.
+        if lessons.len() > 1 {
+            lessons.pop();
+        } else if checkpoints.len() > 1 {
+            checkpoints.pop();
+        } else if !lessons.is_empty() {
+            lessons.pop();
+        } else if !checkpoints.is_empty() {
+            checkpoints.pop();
+        } else {
+            // Structurally unreachable: an empty brief is far under budget.
+            let v = build(&checkpoints, &lessons, true);
+            surfaced.clear();
+            return (v, surfaced);
         }
     }
+}
+
+/// Truncate a string so its JSON-SERIALIZED length (including the ellipsis
+/// overhead) fits `max_serialized` bytes. Escaping is monotonic in prefix
+/// length, so binary search over char-boundary-safe prefixes is exact —
+/// raw-byte measurement would let escape-heavy content sail past the budget
+/// even after "truncation".
+fn truncate_to_serialized(s: &str, max_serialized: usize) -> String {
+    let fits = |cand: &str| serde_json::to_string(cand).map(|x| x.len()).unwrap_or(usize::MAX) <= max_serialized;
+    if fits(s) {
+        return s.to_string();
+    }
+    let total_chars = s.chars().count();
+    let (mut lo, mut hi) = (0usize, total_chars);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let prefix: String = s.chars().take(mid).collect();
+        let cand = format!("{prefix}…");
+        if fits(&cand) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        return "…".to_string();
+    }
+    let prefix: String = s.chars().take(lo).collect();
+    format!("{prefix}…")
 }
 
 /// Record delivery telemetry. Every surface that ships a revision to a caller
@@ -289,6 +286,17 @@ pub fn record_usage(store: &Store, event_type: &str, revision: &str, project: &s
 
 #[cfg(test)]
 mod brief_tests {
+    fn truncate_utf8_test(s: &str, max_bytes: usize) -> &str {
+        if s.len() <= max_bytes {
+            return s;
+        }
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+
     use crate::brief::build_brief;
     use crate::store::Store;
     use crate::tier2::*;
@@ -505,13 +513,13 @@ mod brief_tests {
         // Multi-byte characters straddling the truncation byte must never
         // panic — byte-index slicing would. '…' is 3 bytes in UTF-8.
         let s: String = std::iter::repeat('…').take(200).collect();
-        let t = super::truncate_utf8(&s, 240);
+        let t = truncate_utf8_test(&s, 240);
         assert!(t.len() <= 240);
         assert!(t.is_char_boundary(t.len()));
         // exactly at a char boundary works too
-        let t2 = super::truncate_utf8(&s, 3);
+        let t2 = truncate_utf8_test(&s, 3);
         assert_eq!(t2.len(), 3);
-        let t0 = super::truncate_utf8(&s, 0);
+        let t0 = truncate_utf8_test(&s, 0);
         assert_eq!(t0, "");
     }
 
@@ -554,4 +562,47 @@ mod brief_tests {
         let len = serde_json::to_string(&brief).unwrap().len();
         assert!(len <= super::BRIEF_BUDGET, "brief {} bytes must never exceed {} — hard invariant", len, super::BRIEF_BUDGET);
     }
+
+    #[test]
+    fn escape_heavy_content_never_blanks_brief() {
+        // Sixth-round MED: NUL-heavy content serializes at 6x amplification.
+        // The budget invariant is serialized bytes, truncation is
+        // serialized-aware, and no entry drops while truncation can still
+        // make room — so one escape-heavy checkpoint must never blank the
+        // brief.
+        let project = "project-a";
+        let nulheavy: String = "obj ".repeat(3) + &"\u{0}".repeat(300);
+        let cps = vec![
+            serde_json::json!({"revision": "cp-project-a-x1", "objective": nulheavy, "installation": "a"}),
+            serde_json::json!({"revision": "cp-project-a-x2", "objective": "ordinary second checkpoint", "installation": "a"}),
+        ];
+        let lss = vec![serde_json::json!({"revision": "ls-project-a-y1", "use_when": "Use when testing", "category": "task"})];
+        let (v, surfaced) = super::assemble_bounded(project, Some("2026-12-01"), cps, lss, vec!["cp-project-a-x1".into(), "cp-project-a-x2".into(), "ls-project-a-y1".into()]);
+        let ser = serde_json::to_string(&v).unwrap();
+        assert!(ser.len() <= super::BRIEF_BUDGET, "serialized within budget: {}", ser.len());
+        let kept_cps = v["checkpoints"].as_array().unwrap().len();
+        let kept_lss = v["lessons"].as_array().unwrap().len();
+        assert!(kept_cps >= 1, "at least one checkpoint survives truncation-first shedding: {ser}");
+        assert!(kept_lss >= 1, "lesson layer must not starve while truncation can fit it: {ser}");
+        assert!(!surfaced.is_empty(), "surfaced tracks what shipped");
+    }
+
+    #[test]
+    fn concurrent_meaty_checkpoints_do_not_starve_lessons() {
+        // Two concurrent paste-heavy checkpoints — the designed
+        // multi-installation steady state — must not evict the lesson layer:
+        // truncation shrinks scratch fields before any entry drops.
+        let project = "project-a";
+        let meaty = format!("stack trace with \"quotes\" and paths {}", "x".repeat(300));
+        let cps = vec![
+            serde_json::json!({"revision": "cp-project-a-m1", "objective": "first concurrent work item", "completed_work": meaty.clone(), "blocker": meaty.clone(), "next_step": meaty.clone()}),
+            serde_json::json!({"revision": "cp-project-a-m2", "objective": "second concurrent work item", "completed_work": meaty.clone(), "blocker": meaty.clone(), "next_step": meaty}),
+        ];
+        let lss = vec![serde_json::json!({"revision": "ls-project-a-l1", "use_when": "Use when the pin is stale", "category": "task", "outcome": "green"})];
+        let (v, _) = super::assemble_bounded(project, Some("2026-12-01"), cps, lss, vec![]);
+        let ser = serde_json::to_string(&v).unwrap();
+        assert!(ser.len() <= super::BRIEF_BUDGET);
+        assert_eq!(v["lessons"].as_array().unwrap().len(), 1, "lessons preserved through truncation: {ser}");
+    }
+
 }

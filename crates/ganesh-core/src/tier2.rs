@@ -218,6 +218,39 @@ fn nonempty(v: &str) -> bool {
     !v.trim().is_empty()
 }
 
+/// Article-ID namespace enforcement. Source rows are shared by bare
+/// article_id, so a write in one project attaching to another project's
+/// article both leaks the first writer's source metadata into the second
+/// project's citations and deadlocks retention deletion (source deletion
+/// requires authority over EVERY revision of the source). Two rules close
+/// it: the service-composed cp-/ls- namespaces are reserved for the tier-2
+/// records they denote, and no write may attach to an article whose existing
+/// revisions belong to a different project. Same-project article reuse
+/// (several evidence pieces of one deploy log) stays legitimate.
+fn validate_article_namespace_tx(conn: &rusqlite::Connection, article_id: &str, project: &str) -> Result<(), Tier2Error> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT project FROM revisions WHERE article_id = ?1"
+    ).map_err(crate::store::StoreError::Sqlite).map_err(Tier2Error::Store)?;
+    let projects: Vec<String> = stmt.query_map(params![article_id], |r| r.get::<_, String>(0))
+        .map_err(crate::store::StoreError::Sqlite).map_err(Tier2Error::Store)?
+        .flatten().collect();
+    if projects.iter().any(|p| p != project) {
+        return Err(Tier2Error::Validation(format!(
+            "article_id {article_id:?} is not usable"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_article_namespace(store: &Store, article_id: &str, project: &str, reserved_ok: bool) -> Result<(), Tier2Error> {
+    if !reserved_ok && (article_id.starts_with("cp-") || article_id.starts_with("ls-")) {
+        return Err(Tier2Error::Validation(format!(
+            "article_id {article_id:?} uses the service-composed cp-/ls- namespace reserved for tier-2 records"
+        )));
+    }
+    validate_article_namespace_tx(&store.conn, article_id, project)
+}
+
 /// Days-from-civil conversion (Howard Hinnant's algorithm) so chronology
 /// comparisons need no external crates.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -287,14 +320,14 @@ fn resolve_occurred_at(specific: &Option<String>) -> Result<String, Tier2Error> 
 /// Idempotency check: same event + same payload → already accepted; same
 /// event + different payload → conflict. Returns the stored revision on
 /// replay so the receipt can echo it without a second write.
-fn idempotency_check(store: &Store, event_id: &str, payload_hash: &str) -> Result<Option<String>, Tier2Error> {
+fn idempotency_check(store: &Store, project: &str, event_id: &str, payload_hash: &str) -> Result<Option<String>, Tier2Error> {
     // Fail closed: only a clean no-rows result means "never seen". Any other
     // SQLite error (locked db, corrupt row, io) propagates — treating it as
     // not-found would double-accept a retried event and silently fork the
     // idempotency ledger.
     let row: Option<(String, String)> = match store.conn.query_row(
-        "SELECT payload_hash, revision FROM idempotency_events WHERE event_id = ?1",
-        params![event_id],
+        "SELECT payload_hash, revision FROM idempotency_events WHERE project = ?1 AND event_id = ?2",
+        params![project, event_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     ) {
         Ok(r) => Some(r),
@@ -320,15 +353,15 @@ fn idempotency_check(store: &Store, event_id: &str, payload_hash: &str) -> Resul
             Ok(Some(revision))
         }
         Some(_) => Err(Tier2Error::Conflict(format!(
-            "event {event_id} already accepted with different payload"
+            "event {event_id} already accepted with different payload in project {project}"
         ))),
     }
 }
 
-fn record_idempotency(tx: &rusqlite::Connection, event_id: &str, payload_hash: &str, revision: &str) -> Result<(), Tier2Error> {
+fn record_idempotency(tx: &rusqlite::Connection, project: &str, event_id: &str, payload_hash: &str, revision: &str) -> Result<(), Tier2Error> {
     tx.execute(
-        "INSERT INTO idempotency_events (event_id, payload_hash, revision, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![event_id, payload_hash, revision, crate::types::now_iso()],
+        "INSERT INTO idempotency_events (project, event_id, payload_hash, revision, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![project, event_id, payload_hash, revision, crate::types::now_iso()],
     )?;
     Ok(())
 }
@@ -466,7 +499,7 @@ fn write_inline_evidence_tx(
     if !nonempty(&ev.text) {
         return Err(Tier2Error::Validation("inline evidence text must be non-empty".into()));
     }
-    let revision = format!("ev-{event_id}");
+    let revision = format!("ev-{project}-{event_id}");
     let occurred = if nonempty(&ev.occurred_at) {
         ev.occurred_at.clone()
     } else {
@@ -475,8 +508,10 @@ fn write_inline_evidence_tx(
     let title = if nonempty(&ev.title) { ev.title.clone() } else { format!("inline evidence {event_id}") };
     let stype = if nonempty(&ev.source_type) { ev.source_type.clone() } else { "log".to_string() };
     let bytes = ev.text.as_bytes().to_vec();
+    let article = format!("inline-{event_id}");
+    validate_article_namespace_tx(tx, &article, project)?;
     let mut entry = base_entry(
-        &format!("inline-{event_id}"), &title, &revision, &bytes, project, "", &stype, &occurred, actor,
+        &article, &title, &revision, &bytes, project, "", &stype, &occurred, actor,
     );
     entry.supports = vec![];
     import_rows_tx(tx, &entry, &bytes, Some(("evidence", &format!("{actor}: inline evidence for {event_id}"))))?;
@@ -504,13 +539,14 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
     // far-future event times are semantically incoherent for evidence of
     // something that already happened.
     resolve_occurred_at(&Some(spec.occurred_at.clone()))?;
-    let revision = format!("ev-{}", spec.event_id);
+    validate_article_namespace(store, &spec.article_id, &spec.project, false)?;
+    let revision = format!("ev-{}-{}", spec.project, spec.event_id);
     let hash = hash_fields(&[
         "evidence", &spec.event_id, &spec.article_id, &spec.title, &spec.project, &spec.scope,
         &spec.source_type, &spec.occurred_at, &spec.text,
         spec.supersedes.as_deref().unwrap_or(""), &spec.supersede_mode, &spec.claim_key,
     ]);
-    if let Some(existing) = idempotency_check(store, &spec.event_id, &hash)? {
+    if let Some(existing) = idempotency_check(store, &spec.project, &spec.event_id, &hash)? {
         return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
     }
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
@@ -533,7 +569,7 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
     let detail = format!("{actor}: evidence event {}", spec.event_id);
     let tx = store.conn.transaction()?;
     import_rows_tx(&tx, &entry, &bytes, Some(("evidence", &detail)))?;
-    record_idempotency(&tx, &spec.event_id, &hash, &revision)?;
+    record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
     tx.commit()?;
     let _ = caller_projects;
     Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
@@ -578,6 +614,7 @@ fn validate_importable(store: &Store, entry: &ManifestEntry, bytes: &[u8]) -> Re
             entry.revision
         )));
     }
+    validate_article_namespace(store, &entry.article_id, &entry.project, true)?;
     let _ = bytes;
     Ok(())
 }
@@ -687,14 +724,21 @@ fn require_grounding(
     cross_project: bool,
     supports: &[String],
     inline: &Option<InlineEvidence>,
-    caller_projects: &[String],
+    home_project: &str,
 ) -> Result<(), Tier2Error> {
+    // Write-time visibility must match read-time semantics: home-grounding is
+    // computed in the home-project-only context, so a support the home
+    // project cannot see would produce a record that is accepted yet dead on
+    // arrival — never surfacing in any brief, search or citation. The
+    // audience-share mechanism exists for exactly the legitimate case: share
+    // the evidence to the home project first.
+    let home_context = [home_project.to_string()];
     let required = verification_status == "observed" || cross_project;
     if !required {
         // Even when optional, supplied supports are validated — a dangling or
         // invisible reference is never silently recorded.
         for sup in supports {
-            validate_support(store, sup, caller_projects)?;
+            validate_support(store, sup, &home_context)?;
         }
         return Ok(());
     }
@@ -705,7 +749,7 @@ fn require_grounding(
         )));
     }
     for sup in supports {
-        validate_support(store, sup, caller_projects)?;
+        validate_support(store, sup, &home_context)?;
     }
     Ok(())
 }
@@ -714,7 +758,7 @@ fn valid_status(s: &str) -> bool {
     VALID_STATUSES.contains(&s)
 }
 
-pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, owned: &[String], caller_projects: &[String]) -> Result<WriteReceipt, Tier2Error> {
+pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, owned: &[String], _caller_projects: &[String]) -> Result<WriteReceipt, Tier2Error> {
     if !valid_event_id(&spec.event_id) {
         return Err(Tier2Error::Validation("event_id must be non-empty, <= 200 chars, [A-Za-z0-9._-]".into()));
     }
@@ -750,7 +794,7 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
             "verification_status must be one of {}", VALID_STATUSES.join("|")
         )));
     }
-    let revision = format!("cp-{}", spec.event_id);
+    let revision = format!("cp-{}-{}", spec.project, spec.event_id);
     let hash = canonical_hash("checkpoint", serde_json::json!({
         "event_id": spec.event_id, "project": spec.project, "scope": spec.scope,
         "objective": spec.objective,
@@ -762,12 +806,12 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
         "supersedes": spec.supersedes,
         "inline_evidence": inline_evidence_json(&spec.inline_evidence),
     }));
-    if let Some(existing) = idempotency_check(store, &spec.event_id, &hash)? {
+    if let Some(existing) = idempotency_check(store, &spec.project, &spec.event_id, &hash)? {
         return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
     }
     // Checkpoints are project-local (no audience), so cross-project grounding
     // never applies; observed status does.
-    require_grounding(store, &spec.verification_status, false, &spec.supports, &spec.inline_evidence, caller_projects)?;
+    require_grounding(store, &spec.verification_status, false, &spec.supports, &spec.inline_evidence, &spec.project)?;
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
         validate_supersedes(store, target, true, owned, &spec.project)?;
     }
@@ -792,7 +836,7 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
     // Supports: validated external refs plus the inline evidence revision when present.
     let mut supports = spec.supports.clone();
     if spec.inline_evidence.is_some() {
-        supports.push(format!("ev-{}", spec.event_id));
+        supports.push(format!("ev-{}-{}", spec.project, spec.event_id));
     }
     entry.supports = supports;
     validate_importable(store, &entry, &bytes)?;
@@ -808,7 +852,7 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
         "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES (?1, 'checkpoint', 'checkpoint', '', '', ?2, ?3)",
         params![revision, spec.verification_status, payload],
     )?;
-    record_idempotency(&tx, &spec.event_id, &hash, &revision)?;
+    record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
     tx.commit()?;
     Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
 }
@@ -837,7 +881,7 @@ fn lesson_payload_json(spec: &LessonSpec) -> String {
     .unwrap()
 }
 
-pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[String], caller_projects: &[String]) -> Result<WriteReceipt, Tier2Error> {
+pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[String], _caller_projects: &[String]) -> Result<WriteReceipt, Tier2Error> {
     if !valid_event_id(&spec.event_id) {
         return Err(Tier2Error::Validation("event_id must be non-empty, <= 200 chars, [A-Za-z0-9._-]".into()));
     }
@@ -891,7 +935,7 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
             text.len(), LESSON_BODY_CAP
         )));
     }
-    let revision = format!("ls-{}", spec.event_id);
+    let revision = format!("ls-{}-{}", spec.project, spec.event_id);
     let hash = canonical_hash("lesson", serde_json::json!({
         "event_id": spec.event_id, "project": spec.project,
         "audience": sorted_copy(&spec.audience),
@@ -904,11 +948,11 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         "supersedes": spec.supersedes, "claim_key": spec.claim_key,
         "inline_evidence": inline_evidence_json(&spec.inline_evidence),
     }));
-    if let Some(existing) = idempotency_check(store, &spec.event_id, &hash)? {
+    if let Some(existing) = idempotency_check(store, &spec.project, &spec.event_id, &hash)? {
         return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
     }
     let cross_project = !spec.audience.is_empty();
-    require_grounding(store, &spec.verification_status, cross_project, &spec.supports, &spec.inline_evidence, caller_projects)?;
+    require_grounding(store, &spec.verification_status, cross_project, &spec.supports, &spec.inline_evidence, &spec.project)?;
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
         validate_supersedes(store, target, true, owned, &spec.project)?;
     }
@@ -926,7 +970,7 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
     entry.claim_key = spec.claim_key.clone();
     let mut supports = spec.supports.clone();
     if spec.inline_evidence.is_some() {
-        supports.push(format!("ev-{}", spec.event_id));
+        supports.push(format!("ev-{}-{}", spec.project, spec.event_id));
     }
     entry.supports = supports;
     validate_importable(store, &entry, &bytes)?;
@@ -942,7 +986,7 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES (?1, 'lesson', ?2, ?3, ?4, ?5, ?6)",
         params![revision, spec.category, spec.use_when.trim(), spec.check_locally.trim(), spec.verification_status, payload],
     )?;
-    record_idempotency(&tx, &spec.event_id, &hash, &revision)?;
+    record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
     tx.commit()?;
     Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
 }
@@ -1097,7 +1141,7 @@ mod tier2_tests {
         // a checkpoint is tier-2: it cannot ground anything
         let cp = checkpoint_spec("evt-t2sup", "project-a", "proposed", vec![]);
         write_checkpoint(&mut store, &cp, "agent-x", &owned_a(), &vis_a()).expect("checkpoint");
-        let spec = lesson_spec("evt-t2sup2", "project-a", vec![], "observed", vec!["cp-evt-t2sup"]);
+        let spec = lesson_spec("evt-t2sup2", "project-a", vec![], "observed", vec!["cp-project-a-evt-t2sup"]);
         let err = write_lesson(&mut store, &spec, "agent-x", &owned_a(), &vis_a()).unwrap_err();
         assert!(err.to_string().contains("tier-1 evidence"), "tier-2 support must be rejected: {err}");
         // nonexistent support
@@ -1182,8 +1226,8 @@ mod tier2_tests {
         let receipt = write_lesson(&mut store, &spec, "agent-x", &owned_a(), &vis_a()).expect("inline-grounded lesson");
         assert!(eligible_revisions(&store, &vis_b(), "", "").contains_key(&receipt.revision));
         // the inline evidence exists as tier-1 in project A and is not tier-2
-        assert!(crate::store::revision_exists(&store, "ev-evt-inline"));
-        assert!(!crate::store::is_tier2(&store, "ev-evt-inline"));
+        assert!(crate::store::revision_exists(&store, "ev-project-a-evt-inline"));
+        assert!(!crate::store::is_tier2(&store, "ev-project-a-evt-inline"));
     }
 
     #[test]
@@ -1218,7 +1262,7 @@ mod tier2_tests {
         let spec = evidence_spec("evt-ev1", "project-a", "the deploy finished at 14:00 UTC");
         let r = write_evidence(&mut store, &spec, "laptop-a", &owned_a(), &vis_a()).expect("evidence");
         assert_eq!(r.status, "accepted");
-        assert_eq!(r.revision, "ev-evt-ev1");
+        assert_eq!(r.revision, "ev-project-a-evt-ev1");
         assert!(crate::store::revision_exists(&store, &r.revision));
         // replay is idempotent
         let r2 = write_evidence(&mut store, &spec, "laptop-a", &owned_a(), &vis_a()).expect("replay");
@@ -1265,15 +1309,15 @@ mod tier2_tests {
             use_when: "Use when a generated API client fails to compile after a schema change".into(),
             check_locally: "check pin".into(), what_was_tried: "regenerated".into(),
             outcome: "green".into(), verification_status: "proposed".into(),
-            supports: vec!["ev-evp1".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
+            supports: vec!["ev-project-a-evp1".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
         };
         write_lesson(&mut store, &lspec, "test", &owned, &owned).expect("lesson");
         // audience-only caller: project-b only
         let bonly = vec!["project-b".to_string()];
         let elig = eligible_revisions(&store, &bonly, "2026-12-01", "");
         eprintln!("eligible for project-b-only: {:?}", elig.keys().collect::<Vec<_>>());
-        assert!(elig.contains_key("ls-lp1"), "published lesson must be eligible for audience-only caller");
-        assert!(!elig.contains_key("ev-evp1"), "private evidence must NOT be eligible");
+        assert!(elig.contains_key("ls-project-a-lp1"), "published lesson must be eligible for audience-only caller");
+        assert!(!elig.contains_key("ev-project-a-evp1"), "private evidence must NOT be eligible");
     }
 
     #[test]
@@ -1295,7 +1339,7 @@ mod tier2_tests {
             check_locally: "confirm the client is generated from the same schema package version".into(),
             what_was_tried: "regenerated the client instead of patching types by hand".into(),
             outcome: "confirmed: the compile passed and the integration suite went green after regeneration".into(), verification_status: "observed".into(),
-            supports: vec!["ev-evp2".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
+            supports: vec!["ev-project-a-evp2".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
         };
         write_lesson(&mut store, &lspec, "test", &owned, &owned).expect("lesson");
         store.rebuild_index().expect("rebuild");
@@ -1304,7 +1348,7 @@ mod tier2_tests {
         let resp = crate::search::search_full(&store, "generated API client compile schema change regeneration", &bonly, "2026-12-01", 3, "", &cfg);
         eprintln!("status={} npassages={}", resp.status, resp.passages.len());
         assert_eq!(resp.status, "ok", "topical query must surface the published lesson for the audience-only caller");
-        assert!(resp.passages.iter().any(|p| p.revision == "ls-lp2"));
+        assert!(resp.passages.iter().any(|p| p.revision == "ls-project-a-lp2"));
         eprintln!("revisions in hits: {:?}", resp.passages.iter().map(|p| p.revision.clone()).collect::<Vec<_>>());
     }
 
@@ -1328,7 +1372,7 @@ mod tier2_tests {
             use_when: "Use when testing cross-project mutation".into(),
             check_locally: "check".into(), what_was_tried: "tried".into(),
             outcome: "outcome".into(), verification_status: "proposed".into(),
-            supports: vec!["ev-evt-victim-ev".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
+            supports: vec!["ev-project-a-evt-victim-ev".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
         };
         write_lesson(&mut store, &lspec, "agent", &owned_a, &vis_a).expect("victim lesson");
         // attacker: project B writer (owns ONLY project-b) tries to supersede ls-evt-victim
@@ -1341,17 +1385,22 @@ mod tier2_tests {
             use_when: "Use when attacking".into(),
             check_locally: "check".into(), what_was_tried: "tried".into(),
             outcome: "outcome".into(), verification_status: "proposed".into(),
-            supports: vec![], supersedes: Some("ls-evt-victim".into()), claim_key: String::new(), inline_evidence: None,
+            supports: vec![], supersedes: Some("ls-project-a-evt-victim".into()), claim_key: String::new(), inline_evidence: None,
         };
         let err = write_lesson(&mut store, &attack, "attacker", &owned_b, &vis_both).unwrap_err();
         assert!(matches!(err, Tier2Error::Validation(_)),
             "cross-project supersession must be rejected with the uniform opaque error, got {err:?}");
-        // Oracle check: the message must not disclose the victim's project or existence.
-        assert!(!err.to_string().contains("project-a"), "error must not leak the victim's project: {err}");
+        // Oracle check: the message discloses nothing beyond what the caller
+        // themselves supplied — with project-namespaced revision ids the
+        // project is inherent in the caller-chosen target string, so the
+        // opaque template must add zero information about existence or
+        // ownership. The uniform template is exactly that echo.
+        assert_eq!(err.to_string(), "validation: supersedes target ls-project-a-evt-victim is not usable",
+            "error must be the bare opaque template echoing only caller input: {err}");
         // victim untouched: still present, not superseded
         let vis_a2 = vec!["project-a".to_string()];
         let elig = eligible_revisions(&store, &vis_a2, "2026-12-01", "");
-        assert!(elig.contains_key("ls-evt-victim"), "victim must remain eligible for project A");
+        assert!(elig.contains_key("ls-project-a-evt-victim"), "victim must remain eligible for project A");
         // Rejection before write is what matters: the attack revision was
         // never created, which the error path above already proves.
     }
@@ -1370,13 +1419,13 @@ mod tier2_tests {
             category: "task".into(), scope: "generated-clients".into(),
             use_when: "Use when same-project v1".into(),
             check_locally: "c".into(), what_was_tried: "t".into(), outcome: "o".into(),
-            verification_status: "proposed".into(), supports: vec!["ev-evt-sp-ev".into()],
+            verification_status: "proposed".into(), supports: vec!["ev-project-a-evt-sp-ev".into()],
             supersedes: None, claim_key: String::new(), inline_evidence: None,
         };
         write_lesson(&mut store, &l1, "agent", &owned, &vis).expect("v1");
         let mut l2 = l1.clone();
         l2.event_id = "evt-sp2".into();
-        l2.supersedes = Some("ls-evt-sp1".into());
+        l2.supersedes = Some("ls-project-a-evt-sp1".into());
         assert!(write_lesson(&mut store, &l2, "agent", &owned, &vis).is_ok(), "same-project supersession must pass");
     }
 
@@ -1426,7 +1475,7 @@ mod tier2_tests {
     }
 
     #[test]
-    fn future_dated_checkpoint_excluded_at_now_visible_in_future() {
+    fn effective_from_window_excludes_future_revision_until_horizon() {
         // Regression for the as_of default: omitted as_of means NOW, so a
         // future-effective checkpoint must not appear in current briefs.
         let mut store = mem_store();
@@ -1434,16 +1483,16 @@ mod tier2_tests {
         let vis = vec!["project-a".to_string()];
         let espec = evidence_spec("evt-fut-ev", "project-a", "backing evidence verbatim for future test");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
-        let spec = checkpoint_spec("evt-fut", "project-a", "proposed", vec!["ev-evt-fut-ev"]);
+        let spec = checkpoint_spec("evt-fut", "project-a", "proposed", vec!["ev-project-a-evt-fut-ev"]);
         write_checkpoint(&mut store, &spec, "agent", &owned, &vis).expect("checkpoint");
-        store.conn.execute("UPDATE revisions SET effective_from = '2999-01-01' WHERE revision = 'cp-evt-fut'", []).expect("future-date");
+        store.conn.execute("UPDATE revisions SET effective_from = '2999-01-01' WHERE revision = 'cp-project-a-evt-fut'", []).expect("future-date");
         store.conn.execute("UPDATE revisions SET effective_from = '2999-01-01' WHERE revision = 'ev-evt-fut-ev'", []).expect("future-date evidence");
         let now = crate::types::now_iso();
         let (brief_now, _) = crate::brief::build_brief(&store, &vis, "project-a", Some(&now), "");
         assert!(brief_now["checkpoints"].as_array().map(|c| c.is_empty()).unwrap_or(true),
             "future-dated checkpoint must be invisible at now: {brief_now}");
         let (brief_future, _) = crate::brief::build_brief(&store, &vis, "project-a", Some("2999-06-01"), "");
-        assert!(brief_future["checkpoints"].as_array().map(|c| c.iter().any(|x| x["revision"] == "cp-evt-fut")).unwrap_or(false),
+        assert!(brief_future["checkpoints"].as_array().map(|c| c.iter().any(|x| x["revision"] == "cp-project-a-evt-fut")).unwrap_or(false),
             "future-dated checkpoint must appear for a future as_of: {brief_future}");
     }
 
@@ -1492,7 +1541,7 @@ mod tier2_tests {
         let opened_after = store.open_citation(&token, "beta").expect("open after");
         assert!(opened_after.is_none(), "revoked support must kill the citation — no leak through home grounding");
         // and the tier-2 lesson citation still resolves for beta (home-grounded)
-        let lesson_token = crate::citation::token_for("ls-evt-sh#p1");
+        let lesson_token = crate::citation::token_for("ls-alpha-evt-sh#p1");
         let lesson_open = store.open_citation(&lesson_token, "beta").expect("open lesson");
         assert!(lesson_open.is_some(), "tier-2 publication citation must survive via home grounding");
     }
@@ -1510,20 +1559,20 @@ mod tier2_tests {
         let vis = vis_a();
         let espec = evidence_spec("evt-del-ev", "project-a", "the only backing evidence for the lesson, verbatim deploy record");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
-        let lspec = lesson_spec("evt-del-l", "project-a", vec!["project-b"], "observed", vec!["ev-evt-del-ev"]);
+        let lspec = lesson_spec("evt-del-l", "project-a", vec!["project-b"], "observed", vec!["ev-project-a-evt-del-ev"]);
         write_lesson(&mut store, &lspec, "agent", &owned, &vis).expect("lesson");
         // pre-deletion control: eligible for both projects, citation opens for B
         let vis_b = vec!["project-b".to_string()];
-        assert!(eligible_revisions(&store, &vis, "2026-12-01", "").contains_key("ls-evt-del-l"));
-        assert!(eligible_revisions(&store, &vis_b, "2026-12-01", "").contains_key("ls-evt-del-l"));
-        let token = crate::citation::token_for("ls-evt-del-l#p1");
+        assert!(eligible_revisions(&store, &vis, "2026-12-01", "").contains_key("ls-project-a-evt-del-l"));
+        assert!(eligible_revisions(&store, &vis_b, "2026-12-01", "").contains_key("ls-project-a-evt-del-l"));
+        let token = crate::citation::token_for("ls-project-a-evt-del-l#p1");
         assert!(store.open_citation(&token, "project-b").expect("open").is_some(), "control citation opens");
         // delete the evidence source — retention compliance
         crate::store::delete_source(&store, "art-evt-del-ev", "tester: retention").expect("delete source");
         // lesson withdrawn everywhere: home and recipient
-        assert!(!eligible_revisions(&store, &vis, "2026-12-01", "").contains_key("ls-evt-del-l"),
+        assert!(!eligible_revisions(&store, &vis, "2026-12-01", "").contains_key("ls-project-a-evt-del-l"),
             "lesson must withdraw for project A when its only backing evidence is deleted");
-        assert!(!eligible_revisions(&store, &vis_b, "2026-12-01", "").contains_key("ls-evt-del-l"),
+        assert!(!eligible_revisions(&store, &vis_b, "2026-12-01", "").contains_key("ls-project-a-evt-del-l"),
             "lesson must withdraw for project B when its only backing evidence is deleted");
         assert!(store.open_citation(&token, "project-b").expect("open after").is_none(),
             "citation must close once backing evidence is deleted");
@@ -1536,12 +1585,12 @@ mod tier2_tests {
         let vis = vis_a();
         let espec = evidence_spec("evt-purge-ev", "project-a", "backing evidence verbatim text for purge test");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
-        let cspec = checkpoint_spec("evt-purge-cp", "project-a", "proposed", vec!["ev-evt-purge-ev"]);
+        let cspec = checkpoint_spec("evt-purge-cp", "project-a", "proposed", vec!["ev-project-a-evt-purge-ev"]);
         write_checkpoint(&mut store, &cspec, "agent", &owned, &vis).expect("checkpoint");
-        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM tier2_meta WHERE revision = 'cp-evt-purge-cp'", [], |r| r.get(0)).unwrap();
+        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM tier2_meta WHERE revision = 'cp-project-a-evt-purge-cp'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "control: tier2 row exists before deletion");
-        crate::store::delete_revision(&store, "cp-evt-purge-cp").expect("delete");
-        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM tier2_meta WHERE revision = 'cp-evt-purge-cp'", [], |r| r.get(0)).unwrap();
+        crate::store::delete_revision(&store, "cp-project-a-evt-purge-cp").expect("delete");
+        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM tier2_meta WHERE revision = 'cp-project-a-evt-purge-cp'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0, "tier2_meta must be purged with the revision");
     }
 
@@ -1554,11 +1603,11 @@ mod tier2_tests {
         let vis = vis_a();
         let espec = evidence_spec("evt-ord-ev", "project-a", "backing evidence verbatim text for ordering test");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
-        let mut c1 = checkpoint_spec("evt-ord-001", "project-a", "proposed", vec!["ev-evt-ord-ev"]);
+        let mut c1 = checkpoint_spec("evt-ord-001", "project-a", "proposed", vec!["ev-project-a-evt-ord-ev"]);
         c1.objective = "first checkpoint objective".into();
         c1.occurred_at = Some("2026-01-15T08:00:00Z".into());
         write_checkpoint(&mut store, &c1, "agent", &owned, &vis).expect("cp1");
-        let mut c2 = checkpoint_spec("evt-ord-002", "project-a", "proposed", vec!["ev-evt-ord-ev"]);
+        let mut c2 = checkpoint_spec("evt-ord-002", "project-a", "proposed", vec!["ev-project-a-evt-ord-ev"]);
         c2.objective = "second checkpoint objective".into();
         c2.occurred_at = Some("2026-01-15T08:00:00Z".into()); // identical event time: insertion order decides
         write_checkpoint(&mut store, &c2, "agent", &owned, &vis).expect("cp2");
@@ -1566,8 +1615,8 @@ mod tier2_tests {
         let (brief, _) = crate::brief::build_brief(&store, &vis2, "project-a", Some("2026-12-01"), "");
         let cps = brief["checkpoints"].as_array().expect("checkpoints");
         assert!(cps.len() >= 2, "both checkpoints present: {brief}");
-        assert_eq!(cps[0]["revision"], "cp-evt-ord-002", "newest insertion first, not lexical id order: {cps:?}");
-        assert_eq!(cps[1]["revision"], "cp-evt-ord-001");
+        assert_eq!(cps[0]["revision"], "cp-project-a-evt-ord-002", "newest insertion first, not lexical id order: {cps:?}");
+        assert_eq!(cps[1]["revision"], "cp-project-a-evt-ord-001");
     }
 
     #[test]
@@ -1581,20 +1630,20 @@ mod tier2_tests {
         let espec = evidence_spec("evt-off-ev", "project-a", "backing evidence verbatim text for offline replay test");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
         // server checkpoint written first in insertion order but later in event time
-        let mut server_cp = checkpoint_spec("evt-off-srv", "project-a", "proposed", vec!["ev-evt-off-ev"]);
+        let mut server_cp = checkpoint_spec("evt-off-srv", "project-a", "proposed", vec!["ev-project-a-evt-off-ev"]);
         server_cp.objective = "server-side checkpoint".into();
         server_cp.occurred_at = Some("2026-01-15T09:00:00Z".into());
         write_checkpoint(&mut store, &server_cp, "agent", &owned, &vis).expect("server cp");
         // laptop checkpoint replayed later but captured earlier
-        let mut laptop_cp = checkpoint_spec("evt-off-lap", "project-a", "proposed", vec!["ev-evt-off-ev"]);
+        let mut laptop_cp = checkpoint_spec("evt-off-lap", "project-a", "proposed", vec!["ev-project-a-evt-off-ev"]);
         laptop_cp.objective = "offline laptop checkpoint".into();
         laptop_cp.occurred_at = Some("2026-01-15T08:00:00Z".into());
         write_checkpoint(&mut store, &laptop_cp, "agent", &owned, &vis).expect("laptop cp");
         let vis2 = vec!["project-a".to_string()];
         let (brief, _) = crate::brief::build_brief(&store, &vis2, "project-a", Some("2026-12-01"), "");
         let cps = brief["checkpoints"].as_array().expect("checkpoints");
-        assert_eq!(cps[0]["revision"], "cp-evt-off-srv", "later event time surfaces first even though inserted earlier: {cps:?}");
-        assert_eq!(cps[1]["revision"], "cp-evt-off-lap", "older offline capture orders behind despite later insertion");
+        assert_eq!(cps[0]["revision"], "cp-project-a-evt-off-srv", "later event time surfaces first even though inserted earlier: {cps:?}");
+        assert_eq!(cps[1]["revision"], "cp-project-a-evt-off-lap", "older offline capture orders behind despite later insertion");
     }
 
     #[test]
@@ -1612,13 +1661,13 @@ mod tier2_tests {
         write_lesson(&mut store, &l1, "agent", &owned, &vis_alpha).expect("v1");
         let mut l2 = l1.clone();
         l2.event_id = "evt-sc2".into();
-        l2.supersedes = Some("ls-evt-sc1".into());
+        l2.supersedes = Some("ls-alpha-evt-sc1".into());
         write_lesson(&mut store, &l2, "agent", &owned, &vis_alpha).expect("v2");
-        let token = crate::citation::token_for("ls-evt-sc1#p1");
+        let token = crate::citation::token_for("ls-alpha-evt-sc1#p1");
         let opened = store.open_citation(&token, "beta").expect("open").expect("v1 citation must resolve for beta");
         assert!(opened.superseded, "v1 citation must carry the superseded marker: {opened:?}");
         // and v2 resolves unmarked
-        let token2 = crate::citation::token_for("ls-evt-sc2#p1");
+        let token2 = crate::citation::token_for("ls-alpha-evt-sc2#p1");
         let opened2 = store.open_citation(&token2, "beta").expect("open v2").expect("v2 citation resolves");
         assert!(!opened2.superseded, "v2 is the live head: no superseded marker");
     }
@@ -1630,7 +1679,7 @@ mod tier2_tests {
         let vis = vis_a();
         let espec = evidence_spec("evt-lfc-ev", "project-a", "backing evidence verbatim text for field cap test");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
-        let mut spec = lesson_spec("evt-lfc", "project-a", vec![], "proposed", vec!["ev-evt-lfc-ev"]);
+        let mut spec = lesson_spec("evt-lfc", "project-a", vec![], "proposed", vec!["ev-project-a-evt-lfc-ev"]);
         spec.use_when = format!("Use when {}", "x".repeat(400));
         let err = write_lesson(&mut store, &spec, "agent", &owned, &vis).unwrap_err();
         assert!(matches!(err, Tier2Error::Validation(_)), "over-cap use_when must be rejected: {err}");
@@ -1643,7 +1692,7 @@ mod tier2_tests {
         let vis = vis_a();
         let espec = evidence_spec("evt-oat-ev", "project-a", "backing evidence verbatim text for occurred_at test");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
-        let mut spec = checkpoint_spec("evt-oat", "project-a", "proposed", vec!["ev-evt-oat-ev"]);
+        let mut spec = checkpoint_spec("evt-oat", "project-a", "proposed", vec!["ev-project-a-evt-oat-ev"]);
         spec.occurred_at = Some("not-a-date".into());
         assert!(write_checkpoint(&mut store, &spec, "agent", &owned, &vis).is_err(), "garbage occurred_at rejected");
         spec.occurred_at = Some("2026-02-30T10:00:00Z".into());
@@ -1661,7 +1710,7 @@ mod tier2_tests {
         let vis = vis_a();
         let espec = evidence_spec("evt-oai-ev", "project-a", "backing evidence verbatim text for occurred_at identity test");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
-        let mut c1 = checkpoint_spec("evt-oai-cp", "project-a", "proposed", vec!["ev-evt-oai-ev"]);
+        let mut c1 = checkpoint_spec("evt-oai-cp", "project-a", "proposed", vec!["ev-project-a-evt-oai-ev"]);
         c1.occurred_at = Some("2026-01-15T08:00:00Z".into());
         write_checkpoint(&mut store, &c1, "agent", &owned, &vis).expect("first write");
         // identical replay dedupes
@@ -1682,9 +1731,9 @@ mod tier2_tests {
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
         let espec2 = evidence_spec("evt-gone-ev2", "project-a", "backing evidence verbatim text for the dependent lesson test");
         write_evidence(&mut store, &espec2, "agent", &owned, &vis).expect("evidence2");
-        let cspec = checkpoint_spec("evt-gone-cp", "project-a", "proposed", vec!["ev-evt-gone-ev2"]);
+        let cspec = checkpoint_spec("evt-gone-cp", "project-a", "proposed", vec!["ev-project-a-evt-gone-ev2"]);
         write_checkpoint(&mut store, &cspec, "agent", &owned, &vis).expect("checkpoint");
-        crate::store::delete_revision(&store, "cp-evt-gone-cp").expect("delete");
+        crate::store::delete_revision(&store, "cp-project-a-evt-gone-cp").expect("delete");
         let err = write_checkpoint(&mut store, &cspec, "agent", &owned, &vis).unwrap_err();
         assert!(matches!(err, Tier2Error::Gone(_, _)), "replay after deletion must be Gone, got {err:?}");
     }
@@ -1696,7 +1745,7 @@ mod tier2_tests {
         let vis = vis_a();
         let espec = evidence_spec("evt-fut-ev", "project-a", "backing evidence verbatim text for future skew test");
         write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
-        let mut spec = checkpoint_spec("evt-fut-cp", "project-a", "proposed", vec!["ev-evt-fut-ev"]);
+        let mut spec = checkpoint_spec("evt-fut-cp", "project-a", "proposed", vec!["ev-project-a-evt-fut-ev"]);
         spec.occurred_at = Some("2099-01-01T00:00:00Z".into());
         let err = write_checkpoint(&mut store, &spec, "agent", &owned, &vis).unwrap_err();
         assert!(matches!(err, Tier2Error::Validation(_)), "far-future occurred_at rejected: {err}");
@@ -1718,5 +1767,80 @@ mod tier2_tests {
         assert!(write_evidence(&mut store, &espec, "agent", &owned, &vis).is_err(), "far-future occurred_at rejected");
         espec.occurred_at = "2026-01-01".into();
         assert!(write_evidence(&mut store, &espec, "agent", &owned, &vis).is_ok(), "valid date accepted");
+    }
+
+    #[test]
+    fn article_namespace_blocks_cross_project_squatting() {
+        // Sixth-round HIGH: one evidence write in any project must not
+        // deadlock another project's retention deletion nor leak source
+        // metadata into cross-project citations.
+        let mut store = mem_store();
+        let owned_a = owned_a();
+        let vis = vis_a();
+        let ev_a = evidence_spec("evt-nsq-a", "project-a", "project-alpha private deploy log verbatim text");
+        write_evidence(&mut store, &ev_a, "agent", &owned_a, &vis).expect("project-a evidence");
+        // project-b writer reusing the same article_id: rejected
+        let owned_b: Vec<String> = vec!["project-b".to_string()];
+        let vis_b = vec!["project-b".to_string()];
+        let mut squat = evidence_spec("evt-nsq-b", "project-b", "squatting attempt verbatim text body");
+        squat.article_id = ev_a.article_id.clone();
+        let err = write_evidence(&mut store, &squat, "agent-b", &owned_b, &vis_b).unwrap_err();
+        assert!(matches!(err, Tier2Error::Validation(_)), "cross-project article reuse rejected: {err}");
+        // service-composed namespaces are reserved for tier-2 records
+        let mut reserved = evidence_spec("evt-nsq-c", "project-b", "namespace probe verbatim text body");
+        reserved.article_id = "cp-project-a".into();
+        assert!(write_evidence(&mut store, &reserved, "agent-b", &owned_b, &vis_b).is_err(),
+            "cp- prefixed article reserved");
+        // same-project article reuse stays legitimate
+        let mut sameproj = evidence_spec("evt-nsq-d", "project-a", "second piece of the same deploy log verbatim");
+        sameproj.article_id = ev_a.article_id.clone();
+        assert!(write_evidence(&mut store, &sameproj, "agent", &owned_a, &vis).is_ok(),
+            "same-project article reuse accepted");
+    }
+
+    #[test]
+    fn home_invisible_support_rejected_at_write_time() {
+        // Sixth-round MED: write-time validation must match read-time
+        // home-grounding — a multi-project writer cannot cite evidence the
+        // home project cannot see, because the record would be dead on
+        // arrival in every brief, search and citation.
+        let mut store = mem_store();
+        let owned_both = vec!["project-a".to_string(), "project-b".to_string()];
+        let vis_both = vec!["project-a".to_string(), "project-b".to_string()];
+        // private evidence in project-b
+        let evb = evidence_spec("evt-doa-ev", "project-b", "private project-b evidence verbatim text");
+        write_evidence(&mut store, &evb, "agent", &owned_both, &vis_both).expect("project-b evidence");
+        // lesson in project-a supported only by the private project-b evidence:
+        // visible to the multi-project caller but invisible in home context
+        let spec = lesson_spec("evt-doa-l", "project-a", vec![], "observed", vec!["ev-project-b-evt-doa-ev"]);
+        let err = write_lesson(&mut store, &spec, "agent", &owned_both, &vis_both).unwrap_err();
+        assert!(matches!(err, Tier2Error::Validation(_)), "home-invisible support must be rejected: {err}");
+    }
+
+    #[test]
+    fn event_id_namespace_scoped_per_project() {
+        // Sixth-round MED: identical event ids in different projects no
+        // longer collide — distinct revisions, independent idempotency.
+        let mut store = mem_store();
+        let owned_both = vec!["project-a".to_string(), "project-b".to_string()];
+        let vis_both = vec!["project-a".to_string(), "project-b".to_string()];
+        let mut eva = evidence_spec("evt-victim", "project-a", "project-a verbatim evidence text body");
+        write_evidence(&mut store, &eva, "agent", &owned_both, &vis_both).expect("project-a write");
+        eva.event_id = "evt-victim".into();
+        let mut evb = eva.clone();
+        evb.project = "project-b".into();
+        evb.article_id = "art-evt-victim-b".into();
+        evb.text = "project-b different verbatim evidence text".into();
+        let r = write_evidence(&mut store, &evb, "agent", &owned_both, &vis_both).expect("project-b same event id must now succeed");
+        assert_eq!(r.status, "accepted");
+        assert_ne!(r.revision, "ev-project-a-evt-victim");
+        // identical replay in project-b dedupes per project-scoped ledger
+        let replay = write_evidence(&mut store, &evb, "agent", &owned_both, &vis_both).expect("identical replay");
+        assert_eq!(replay.status, "already_accepted");
+        // divergent payload in the same project still conflicts
+        let mut divergent = evb.clone();
+        divergent.text = "a materially different verbatim body".into();
+        let err = write_evidence(&mut store, &divergent, "agent", &owned_both, &vis_both).unwrap_err();
+        assert!(matches!(err, Tier2Error::Conflict(_)), "same-project divergence conflicts: {err}");
     }
 }

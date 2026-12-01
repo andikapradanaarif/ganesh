@@ -134,7 +134,12 @@ fn events_dir(spool: &Path) -> PathBuf {
 /// alphabet before any path is built. `/`, `..` and friends are rejected
 /// here rather than relying on the filesystem to fail safe.
 fn valid_event_id(id: &str) -> bool {
+    // Leading dots are excluded even though the character class permits
+    // them: read_events skips dot-prefixed names as temp-file hygiene, so a
+    // dot-prefixed id would capture successfully and then strand forever —
+    // the exact silent memory loss the spool exists to prevent.
     !id.is_empty()
+        && !id.starts_with('.')
         && id.len() <= 200
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
         && !id.contains("..")
@@ -221,6 +226,12 @@ fn read_events(spool: &Path) -> Vec<(String, Value)> {
 }
 
 fn capture_cmd(kind: &str, args: &[String]) -> i32 {
+    const COMMON: &[&str] = &["spool", "project", "event-id", "url"];
+    const KIND_FLAGS: &[(&str, &[&str])] = &[
+        ("checkpoint", &["scope", "completed-work", "last-verified-action", "blocker", "next-step", "workspace-rev", "supersedes", "supports", "occurred-at"]),
+        ("lesson", &["category", "scope", "use-when", "check-locally", "what-was-tried", "outcome", "verification-status", "audience", "supports", "supersedes", "claim-key", "occurred-at"]),
+        ("evidence", &["article-id", "title", "occurred-at", "text", "text-file", "scope", "source-type", "supersedes", "claim-key"]),
+    ];
     let parsed = match parse(args) {
         Ok(p) => p,
         Err(e) => {
@@ -228,6 +239,17 @@ fn capture_cmd(kind: &str, args: &[String]) -> i32 {
             return 2;
         }
     };
+    // Unknown flags are hard errors — a typo'd flag silently dropping
+    // intended content is exactly how capture loses memory while reporting
+    // success.
+    if let Some((_, allowed)) = KIND_FLAGS.iter().find(|(k, _)| *k == kind) {
+        for key in parsed.map.keys() {
+            if !COMMON.contains(&key.as_str()) && !allowed.contains(&key.as_str()) {
+                eprintln!("error: unknown flag --{key} for {kind} capture");
+                return 2;
+            }
+        }
+    }
     let spool = match parsed.need("spool") {
         Ok(s) => PathBuf::from(s),
         Err(e) => {
@@ -441,6 +463,11 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
                 Err(ureq::Error::Status(code, resp)) => {
                     let body = resp.into_json::<Value>().unwrap_or(json!({}));
                     let detail = body["error"].as_str().unwrap_or("").to_string();
+                    if let Some(kind) = body["error_kind"].as_str() {
+                        doc["last_error_kind"] = json!(kind);
+                    } else {
+                        doc.as_object_mut().map(|o| o.remove("last_error_kind"));
+                    }
                     if code == 410 && body["status"].as_str() == Some("deleted_by_retention") {
                         // Terminal: retention deletion is a deliberate
                         // lifecycle end, never retryable and never
@@ -482,16 +509,22 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
     // the same bytes forever on every future flush.
     let events = read_events(spool);
     for (_name, mut doc) in events {
-        // Grounding failures ("not usable" / "grounding") are world-state,
-        // not byte-state: the support may simply not have been captured yet,
-        // and a later capture makes the write valid. Only true validation
-        // failures dead-letter; grounding failures retry forever, which is
-        // the correct semantics for early-not-invalid memory.
+        // The server's structured error_kind is authoritative: grounding is
+        // world-state (the support may simply not have been captured yet —
+        // retry forever, the correct semantics for early-not-invalid
+        // memory), validation is byte-state (permanent — dead-letter).
+        // Substring matching on human error text is spoofable through
+        // user-controlled input echoed into messages, so it is only a
+        // fallback for servers older than the error_kind contract.
         let err = doc["last_error"].as_str().unwrap_or("");
+        let is400 = err.starts_with("http 400");
         let conflict = err.starts_with("http 409");
-        let permanent = (err.starts_with("http 400")
-            && !err.contains("not usable")
-            && !err.contains("grounding")) || conflict;
+        let validation400 = match doc["last_error_kind"].as_str() {
+            Some("validation") => is400,
+            Some("grounding") => false,
+            _ => is400 && !err.contains("not usable"),
+        };
+        let permanent = validation400 || conflict;
         if doc["state"].as_str() == Some("captured_locally") && permanent
         {
             doc["state"] = json!(if conflict { "rejected_conflict" } else { "rejected_invalid" });
