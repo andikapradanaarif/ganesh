@@ -169,6 +169,33 @@ Minors: stale eval header corrected; MCP occurred_at limitation documented in cl
 
 Verification: zero warnings, **170/170 tests**, handoff **44/44 PASS** on synchronized release binaries.
 
+## Sixth review round — 5 cross-project/budget defects + 7 hygiene items, all fixed
+
+1. **Article-ID squatting closed (high)** — evidence writes whose `article_id` collides with a source owned by another project's revisions are rejected with an opaque `article_id "<id>" is not usable` error, and the service-composed `cp-<project>`/`ls-<project>` source namespaces are reserved against evidence squatting. The retention-deletion deadlock (one cross-project write permanently blocking owner deletion) and the cross-project source-metadata leak (private titles/publishers surfacing in foreign citations) are structurally closed. Regression-tested: cross-project squatting rejected, same-project re-attachment still works.
+2. **Write/read support-visibility parity (medium)** — `validate_support` now validates in the home-project context, exactly matching read-time home-grounding. A multi-project caller can no longer write a record that can never surface in any brief, search or citation; the audience-share path remains the explicit cross-project mechanism. Regression-tested: home-invisible support rejected at write time, audience-shared support accepted.
+3. **Brief budget measured on serialized bytes, truncation strictly before dropping (medium)** — `assemble_bounded` now truncates against the true JSON-serialized budget (escape-heavy content amplifies 2–6×: NUL at 6×, quotes at 2×), sheds the longest field first, and only drops entries after truncation is exhausted. Live-proven before/after: one NUL-heavy checkpoint blanked the entire brief; now it truncates in place and both checkpoints and lessons survive. Two meaty concurrent checkpoints no longer starve the lesson layer. Unit-tested.
+4. **Owner corrections enforce the body cap (medium)** — tier-2 correction `new_text` over the 1,200-byte body cap is 400, closing the bypass where oversized corrected memory silently vanished from briefs while fully serving in search. HTTP-tested.
+5. **Project-namespaced revision ids and idempotency ledger (medium)** — revision ids are `cp-<project>-<event>` / `ls-<project>-<event>` / `ev-<project>-<event>-<n>` and the idempotency ledger keys on `(project, event_id)`. Cross-project event-id squatting is structurally impossible, the 409-vs-2xx existence oracle across projects is closed, and identical event ids in different projects are independent writes. Regression-tested: `event_id_namespace_scoped_per_project`.
+
+### Hygiene items
+
+6. **Capture rejects unknown flags** — strict per-kind whitelisting with exit 2; a typo'd `--nextstep` can no longer silently drop intended memory. The first whitelist version itself missed checkpoint-required `--objective`/`--verification-status` — caught by the handoff harness failing end-to-end, fixed, and pinned by a regression test asserting every required flag is whitelisted.
+7. **Leading-dot event ids rejected** — `read_events` skips dot-prefixed names as temp-file hygiene, so `.hidden` ids captured successfully and stranded forever; `valid_event_id` now rejects them at capture time. Tested.
+8. **Capture consumes the structured `error_kind`** — substring matching on human error text was spoofable through user-controlled input echoed into validation messages (an `occurred_at` value containing "not usable" misclassified world-state as permanent). The server's contractual field is now authoritative; substring matching survives only as a fallback for pre-contract servers. The eval holes where shell heredocs ate backtick-quoted terms in the fifth-round section are repaired.
+9. **Harness server leaks closed** — `Drop` impls on the lifecycle and web-acceptance server wrappers kill+wait post-restart children. 14 orphaned `ganesh-server` processes (PPID 1) from pre-fix runs were found on the verification machine and killed; the harnesses now leave zero.
+10. **Handoff assertions de-vacuumsed** — the historical `as_of` check queried a horizon where the correction is temporally invisible regardless of revocation; it now queries a far-future horizon where the revision is effective, so the check can genuinely fail. The private-citation refusal additionally asserts content absence so MCP decode garbage cannot pass. Revocation semantics documented: per-revision and non-retroactive by design.
+11. **`since`/`until` month inclusivity** — `since May 2023` now starts May 1 and `until May 2023` ends May 31 (inclusive of the named period), while `before`/`after` remain exclusive of it; exact-date legacy semantics frozen. Leap-year boundary tested. 9/9 temporal tests.
+12. **Honest test naming** — `future_dated_checkpoint_excluded_at_now_visible_in_future` renamed to `effective_from_window_excludes_future_revision_until_horizon`: it manipulates `effective_from` in SQL, a field no tier-2 write path sets, and what it proves is the effective-window machinery.
+
+### Design questions answered in documentation
+
+- `docs/m3-client-setup.md` now documents `publish_targets` with a policy example, and instructs operators to seed curated documents at authority ≥ 1 so agent writes cannot supersede them.
+- Concurrent-flush envelope races documented as self-healing under server idempotency (lock file deferred as low priority).
+
+### Sixth-round verification (synchronized release binaries)
+
+Zero warnings · **176/176 release tests** · handoff **44/44 PASS** · m2-lifecycle **37/37** exact · web-acceptance **21/21** exact · lifecheck xfer-v1 **14/14** / xfer-v2 **10/10** exact · v6-core **20/24+6/6**, adapter 30/30, citations 132/132 exact, zero provider calls.
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.

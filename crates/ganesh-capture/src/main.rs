@@ -225,13 +225,26 @@ fn read_events(spool: &Path) -> Vec<(String, Value)> {
     out
 }
 
+const COMMON_FLAGS: &[&str] = &["spool", "project", "event-id", "url"];
+const KIND_FLAGS: &[(&str, &[&str])] = &[
+    ("checkpoint", &["objective", "verification-status", "scope", "completed-work", "last-verified-action", "blocker", "next-step", "workspace-rev", "supersedes", "supports", "occurred-at"]),
+    ("lesson", &["category", "scope", "use-when", "check-locally", "what-was-tried", "outcome", "verification-status", "audience", "supports", "supersedes", "claim-key", "occurred-at"]),
+    ("evidence", &["article-id", "title", "occurred-at", "text", "text-file", "scope", "source-type", "supersedes", "claim-key"]),
+];
+
+/// Returns the first parsed flag that is neither common nor declared for
+/// the capture kind. Typo'd flags must be hard errors — a silently dropped
+/// flag is memory the agent believes it captured and didn't.
+fn unknown_flag(kind: &str, parsed: &Args) -> Option<String> {
+    let (_, allowed) = KIND_FLAGS.iter().find(|(k, _)| *k == kind)?;
+    parsed
+        .map
+        .keys()
+        .find(|key| !COMMON_FLAGS.contains(&key.as_str()) && !allowed.contains(&key.as_str()))
+        .cloned()
+}
+
 fn capture_cmd(kind: &str, args: &[String]) -> i32 {
-    const COMMON: &[&str] = &["spool", "project", "event-id", "url"];
-    const KIND_FLAGS: &[(&str, &[&str])] = &[
-        ("checkpoint", &["scope", "completed-work", "last-verified-action", "blocker", "next-step", "workspace-rev", "supersedes", "supports", "occurred-at"]),
-        ("lesson", &["category", "scope", "use-when", "check-locally", "what-was-tried", "outcome", "verification-status", "audience", "supports", "supersedes", "claim-key", "occurred-at"]),
-        ("evidence", &["article-id", "title", "occurred-at", "text", "text-file", "scope", "source-type", "supersedes", "claim-key"]),
-    ];
     let parsed = match parse(args) {
         Ok(p) => p,
         Err(e) => {
@@ -242,13 +255,9 @@ fn capture_cmd(kind: &str, args: &[String]) -> i32 {
     // Unknown flags are hard errors — a typo'd flag silently dropping
     // intended content is exactly how capture loses memory while reporting
     // success.
-    if let Some((_, allowed)) = KIND_FLAGS.iter().find(|(k, _)| *k == kind) {
-        for key in parsed.map.keys() {
-            if !COMMON.contains(&key.as_str()) && !allowed.contains(&key.as_str()) {
-                eprintln!("error: unknown flag --{key} for {kind} capture");
-                return 2;
-            }
-        }
+    if let Some(bad) = unknown_flag(kind, &parsed) {
+        eprintln!("error: unknown flag --{bad} for {kind} capture");
+        return 2;
     }
     let spool = match parsed.need("spool") {
         Ok(s) => PathBuf::from(s),
@@ -594,7 +603,7 @@ fn status_cmd(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_event_id, write_event_atomic};
+    use super::{parse, unknown_flag, valid_event_id, write_event_atomic};
     use serde_json::json;
 
     #[test]
@@ -632,5 +641,34 @@ mod tests {
         let updated = std::fs::read_to_string(dir.join("events").join("evt-x.json")).expect("spool file");
         assert!(updated.contains("accepted_by_service"), "state transition lands: {updated}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_required_flags_are_whitelisted_and_unknown_flags_rejected() {
+        // Sixth-round regression: strict validation must never reject a flag
+        // build_payload requires — the first version of the whitelist missed
+        // --objective and --verification-status, which would have made every
+        // checkpoint capture exit 2 forever while the handoff silently died.
+        let argv: Vec<String> = [
+            "--spool", "/tmp/x", "--project", "p", "--objective", "o", "--verification-status", "observed",
+            "--completed-work", "w", "--next-step", "n",
+        ].iter().map(|s| s.to_string()).collect();
+        let parsed = parse(&argv).expect("well-formed argv parses");
+        assert!(unknown_flag("checkpoint", &parsed).is_none(), "every checkpoint flag accepted");
+
+        let bad_argv: Vec<String> = ["--spool", "/tmp/x", "--project", "p", "--nextstep", "typo"]
+            .iter().map(|s| s.to_string()).collect();
+        let bad = parse(&bad_argv).expect("parses");
+        assert_eq!(unknown_flag("checkpoint", &bad).as_deref(), Some("nextstep"), "typo'd flag rejected");
+
+        let bad2: Vec<String> = ["--spool", "/tmp/x", "--project", "p", "--unknownflag", "foo"]
+            .iter().map(|s| s.to_string()).collect();
+        assert!(unknown_flag("lesson", &parse(&bad2).unwrap()).is_some(), "unknown flag rejected for all kinds");
+    }
+
+    #[test]
+    fn leading_dot_event_ids_rejected() {
+        assert!(!valid_event_id(".hidden-evil"), "dot-prefixed ids strand forever in the spool");
+        assert!(valid_event_id("evt.normal-id"));
     }
 }
