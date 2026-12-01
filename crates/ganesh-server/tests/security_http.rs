@@ -908,3 +908,93 @@ fn authority_loser_retirement_never_ships_ok_with_empty_or_unaccepted_evidence()
         assert!(!revs.iter().any(|r| *r == "low-r1"), "the retired loser never ships: {s}");
     }
 }
+
+#[test]
+fn chain_heads_traverse_tombstones_so_purged_intermediates_cannot_hide_heads() {
+    // The review's exact shape: r1 <- r2 <- r3 with intermediate r2 purged.
+    // Live-only traversal treats r1 as terminal — the owner could correct it
+    // as if current, branching against the lineage live r3 already continues.
+    let dir = tmpdir("tombheads");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("th-r1", "th-art", "alpha", "", "thclaim"), "linen quarry ember the root rule");
+        let mut r2 = entry("th-r2", "th-art", "alpha", "", "thclaim");
+        r2.supersedes = Some("th-r1".into());
+        imp(&mut store, r2, "linen quarry ember the intermediate rule");
+        let mut r3 = entry("th-r3", "th-art", "alpha", "", "thclaim");
+        r3.supersedes = Some("th-r2".into());
+        imp(&mut store, r3, "linen quarry ember the current head rule");
+    }
+    {
+        let store = Store::open(&db).expect("open");
+        ganesh_core::store::delete_revision(&store, "th-r2").expect("purge intermediate");
+        let heads = ganesh_core::store::chain_heads(&store, "th-r1");
+        assert!(heads.contains("th-r3"), "the live head is still reachable through the tombstone: {heads:?}");
+        assert!(!heads.contains("th-r2"), "a tombstoned terminal is never a correction target: {heads:?}");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+    // Correcting r1 with the stale expectation that r1 is terminal must 409:
+    // the chain advanced to r3 through the tombstone.
+    let (st, body) = post_key(&server.rest, "/v1/revisions/th-r1/correct", "key-alpha", json!({
+        "new_text": "linen quarry ember branch attempt",
+        "expected_revision_id": "th-r1",
+        "reason": "probe tombstone head resolution",
+    }));
+    assert_eq!(st, 409, "stale-terminal correction conflicts rather than branching: {body}");
+    assert_eq!(body["current_head"].as_str(), Some("th-r3"), "the conflict names the live head");
+}
+
+#[test]
+fn as_of_rejects_impossible_calendar_dates() {
+    let (server, _db) = boot("asofdate");
+    let (st, _) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "zebra quasar lantern", "top_k": 1, "as_of": "2026-02-31",
+    }));
+    assert_eq!(st, 400, "2026-02-31 never occurs — historical reads reject it everywhere");
+    let (st2, _) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "zebra quasar lantern", "top_k": 1, "as_of": "2024-02-29",
+    }));
+    assert_ne!(st2, 400, "leap-day 2024-02-29 is a real date");
+}
+
+#[test]
+fn fixed_point_authority_resolution_never_ships_any_loser() {
+    // Multi-claim fixed-point invariant: two independent claims, each with a
+    // low-authority and a high-authority revision, all lexically matching.
+    // Whatever selection order produces, the answer must never contain a
+    // retired loser of EITHER claim — including losers whose claim keys only
+    // enter the selection after reselection (the single-pass gap).
+    let dir = tmpdir("fixpoint");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        let mut a_low = entry("a-low", "a-art", "alpha", "", "claima");
+        a_low.authority = 1;
+        imp(&mut store, a_low, "topaz cinder violin the first staging position");
+        let mut a_high = entry("a-high", "a-art2", "alpha", "", "claima");
+        a_high.authority = 3;
+        imp(&mut store, a_high, "topaz cinder violin the first authoritative position");
+        let mut b_low = entry("b-low", "b-art", "alpha", "", "claimb");
+        b_low.authority = 1;
+        imp(&mut store, b_low, "topaz cinder violin the second staging position");
+        let mut b_high = entry("b-high", "b-art2", "alpha", "", "claimb");
+        b_high.authority = 3;
+        imp(&mut store, b_high, "topaz cinder violin the second authoritative position");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+    for top_k in [1usize, 2, 3] {
+        let (_, s) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+            "query": "topaz cinder violin", "top_k": top_k,
+        }));
+        let status = s["status"].as_str().unwrap_or("");
+        let passages = s["passages"].as_array().cloned().unwrap_or_default();
+        assert!(!(status == "ok" && passages.is_empty()), "ok+empty structurally impossible: {s}");
+        let revs: Vec<&str> = passages.iter().filter_map(|p| p["revision"].as_str()).collect();
+        assert!(!revs.iter().any(|r| *r == "a-low" || *r == "b-low"),
+            "no loser of any claim ships at top_k={top_k} — fixed point, not one pass: {s}");
+    }
+}

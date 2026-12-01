@@ -163,8 +163,13 @@ impl Store {
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default()
         };
+        // Each column independently: a crash or failure between the two ALTERs
+        // must not leave the second permanently skipped because the first
+        // already exists.
         if !tcols.is_empty() && !tcols.iter().any(|c| c == "digest") {
             conn.execute("ALTER TABLE revision_tombstones ADD COLUMN digest TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        if !tcols.is_empty() && !tcols.iter().any(|c| c == "bytes") {
             conn.execute("ALTER TABLE revision_tombstones ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0", [])?;
         }
         Ok(Store { conn })
@@ -1170,37 +1175,54 @@ pub fn current_successor(store: &Store, revision: &str) -> String {
     }
 }
 
-/// All terminal chain heads reachable from `revision` through live
-/// supersession successors, cycle-protected. Empty when the revision itself
-/// is terminal (or unknown). Branching correction histories legitimately
-/// produce several heads: they are independent positions (conflict detection
-/// treats them that way), so optimistic concurrency must represent them
-/// explicitly instead of picking one arbitrarily.
+/// All terminal chain heads reachable from `revision`, cycle-protected.
+/// Traversal uses the SAME live-plus-tombstone linkage model as
+/// chain_ancestors: a purged intermediate must not make the chain look
+/// terminal — after r1 <- r2 <- r3 with r2 deleted, live-only traversal would
+/// find r1 headless and let the owner correct it as if current, branching
+/// against the lineage live head r3 already continues. Terminal nodes are
+/// nevertheless correction targets, so only LIVE terminal heads are returned;
+/// tombstone-dead-ended lineages yield no head at all. Empty when the
+/// revision itself is terminal (or unknown).
 pub fn chain_heads(store: &Store, revision: &str) -> std::collections::BTreeSet<String> {
-    let mut heads = std::collections::BTreeSet::new();
+    // Backward links (child -> supersedes target) from live rows UNION
+    // deletion tombstones, inverted into forward adjacency (parent -> children).
+    let links = supersession_links(store);
+    let mut forward: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for (child, parent) in &links {
+        forward.entry(parent.clone()).or_default().push(child.clone());
+    }
+    let mut terminals: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stack = vec![revision.to_string()];
     while let Some(cur) = stack.pop() {
         if !seen.insert(cur.clone()) {
             continue;
         }
-        let mut succs: Vec<String> = Vec::new();
-        if let Ok(mut stmt) = store.conn.prepare("SELECT revision FROM revisions WHERE supersedes = ?1") {
-            if let Ok(rows) = stmt.query_map(params![cur], |row| row.get::<_, String>(0)) {
-                succs = rows.flatten().collect();
+        match forward.get(&cur) {
+            Some(succs) if !succs.is_empty() => {
+                for s in succs {
+                    stack.push(s.clone());
+                }
             }
-        }
-        if succs.is_empty() {
-            if cur != revision {
-                heads.insert(cur);
-            }
-        } else {
-            for s in succs {
-                stack.push(s);
+            _ => {
+                if cur != revision {
+                    terminals.insert(cur);
+                }
             }
         }
     }
-    heads
+    // Only live revisions are correction targets — a tombstoned terminal is
+    // a deliberately destroyed dead end, not a head the owner can build on.
+    terminals
+        .into_iter()
+        .filter(|t| {
+            store
+                .conn
+                .query_row("SELECT 1 FROM revisions WHERE revision = ?1", params![t], |_| Ok(()))
+                .is_ok()
+        })
+        .collect()
 }
 
 /// Lifecycle status of one revision for the owner view.
