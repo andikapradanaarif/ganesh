@@ -237,6 +237,7 @@ async fn main() {
         .route("/v1/citations/:token", get(citation_handler))
         .route("/v1/health", get(health_handler))
         .route("/v1/revisions", get(owner::list_revisions_handler))
+        .route("/v1/value", get(owner::value_handler))
         .route("/v1/revisions/:id", get(owner::revision_detail_handler))
         .route("/v1/revisions/:id/timeline", get(owner::revision_timeline_handler))
         .route("/v1/revisions/:id/correct", post(owner::correct_revision_handler))
