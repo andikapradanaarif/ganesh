@@ -1,6 +1,7 @@
 # EVALUATION — M3 Phase 1: Tier-2 Grounded Memory, Startup Brief, Local Capture & Automatic Handoff
 
 **Branch:** `feat/m3-phase1-handoff` · **Issue:** #220 · **PR:** #221
+**Final commit:** `bacb1c3` (+ evaluation-document commit on top; code final at `bacb1c3`)
 **Base:** `main` @ `f4cfb3a` (M2 correctness-final)
 **Verification:** synchronized `--release` binaries, `GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VERIFIER=1` throughout, serial matrix.
 
@@ -75,17 +76,19 @@ Unobserved deliveries count as `unknown` explicitly — never guessed.
 
 ### M2 regression parity (exact-baseline requirement)
 
-| suite | M2 correctness-final baseline | M3 Phase 1 | verdict |
+| suite | M2 correctness-final baseline | M3 Phase 1 (serial matrix) | verdict |
 |---|---|---|---|
-| v2 | 24/24+6/6, exit 0 | _matrix running_ | |
-| v4 | 24/24+5/6, exit 1 (frozen deviation) | _matrix running_ | |
-| v6-core | 20/24+6/6, exit 0 | _matrix running_ | |
-| v6-broad | 21/24+6/6, exit 0 | _matrix running_ | |
-| m2-xfer-v1 | 15/16+4/6 | _matrix running_ | |
-| m2-xfer-v2 | 11/16+4/6 | _matrix running_ | |
-| m2-lifecycle | 37/37, exit 0 | _matrix running_ | |
-| web-acceptance | 21/21, exit 0 | _matrix running_ | |
-| lifecheck xfer-v1 / xfer-v2 | 14/14 / 10/10 | _matrix running_ | |
+| v2 | 24/24+6/6, exit 0 | **24/24+6/6**, adapter 30/30, citations 144/144, exit 0 | exact ✅ |
+| v4 | 24/24+5/6, exit 1 (frozen deviation) | **24/24+5/6**, adapter 30/30, citations 150/150, exit 1 | exact ✅ |
+| v6-core | 20/24+6/6, exit 0 | **20/24+6/6**, adapter 30/30, citations 132/132, exit 0 | exact ✅ |
+| v6-broad | 21/24+6/6, exit 0 | **21/24+6/6**, adapter 30/30, citations 126/126, exit 0 | exact ✅ |
+| m2-xfer-v1 | 15/16+4/6 | **15/16+4/6**, adapter 22/22, citations 102/102 | exact ✅ |
+| m2-xfer-v2 | 11/16+4/6 | **11/16+4/6**, adapter 22/22, citations 72/72 | exact ✅ |
+| m2-lifecycle | 37/37, exit 0 | **37/37**, exit 0 | exact ✅ |
+| web-acceptance | 21/21, exit 0 | **21 PASS / 0 FAIL**, exit 0 | exact ✅ |
+| lifecheck xfer-v1 / xfer-v2 | 14/14 / 10/10 | **14/14 / 10/10**, exit 0 | exact ✅ |
+
+Zero regressions: every suite matches the frozen M2 correctness-final baseline exactly, including the documented frozen deviations (v4 5/6 abstention, xfer coverage). The matrix ran serially on synchronized release binaries; the final owner-correction refinement (`bacb1c3`) touches only code paths unreachable without a `tier2_update` field — a field no M2 fixture sends — and handoff plus the full release test suite were re-verified on the final synchronized build afterwards.
 
 ## Invariants held
 
