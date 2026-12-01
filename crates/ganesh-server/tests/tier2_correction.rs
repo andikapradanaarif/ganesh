@@ -168,9 +168,9 @@ fn owner_correction_with_tier2_update_replaces_typed_fields() {
     assert_eq!(ls, 200);
     let lesson_rev = le["revision"].as_str().expect("revision").to_string();
 
-    // Correction WITH tier2_update: typed fields are explicitly replaced.
+    // Correction with tier2_update only: typed fields are explicitly
+    // replaced (combining new_text with tier2_update is invalid input).
     let (cs, corr) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
-        "new_text": "Regeneration only works pin-first.",
         "expected_revision_id": lesson_rev,
         "reason": "correction with typed update",
         "tier2_update": { "use_when": "Use when regeneration corrupts the lockfile" }
@@ -382,5 +382,119 @@ fn write_validation_errors_are_oracle_free() {
     assert_eq!(st_non2, st_priv2, "supersedes oracle: identical status");
     assert!(body_non2["error"].as_str().unwrap_or("").starts_with("supersedes target cp-does-not-exist is not usable"), "opaque template: {:?}", body_non2["error"]);
     assert_eq!(body_priv2["error"].as_str().unwrap_or(""), format!("supersedes target {private_rev} is not usable"), "opaque template: {:?}", body_priv2["error"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn seed_observed_lesson(rest: &str, tag: &str) -> String {
+    let (es, _) = post_key(rest, "/v1/evidence", KEY_AGENT, json!({
+        "event_id": format!("evt-x{tag}-ev"), "article_id": format!("art-x{tag}"), "title": "deploy log",
+        "project": "project-a", "scope": "", "source_type": "log", "occurred_at": "2026-01-01",
+        "text": "The migration deploy ran in production. The integration suite went green after the pin update. Verbatim record."
+    }));
+    assert_eq!(es, 200);
+    let (ls, le) = post_key(rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": format!("evt-x{tag}-l"), "project": "project-a", "category": "task", "scope": "ops",
+        "use_when": format!("Use when testing polish item {tag}"),
+        "check_locally": "check", "what_was_tried": "tried", "outcome": "outcome",
+        "verification_status": "observed", "supports": [format!("ev-evt-x{tag}-ev")],
+    }));
+    assert_eq!(ls, 200);
+    le["revision"].as_str().expect("lesson revision").to_string()
+}
+
+#[test]
+fn text_only_correction_drops_verification_to_unverified() {
+    // Polish #3: rewriting freeform prose must never inherit the typed
+    // record's "observed" stamp — the new text is unverified until curated.
+    let dir = tmpdir("unverified");
+    let server = spawn_three_key_server(&dir);
+    let lesson_rev = seed_observed_lesson(&server.rest, "uv");
+    let (cs, corr) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson_rev,
+        "new_text": "Rewritten freeform guidance that has not been re-verified.",
+        "reason": "prose rewrite"
+    }));
+    assert_eq!(cs, 200, "correction accepted: {corr}");
+    let corrected = corr["revision"].as_str().expect("corrected revision").to_string();
+    let (_, brief) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
+    let lessons = brief["lessons"].as_array().cloned().unwrap_or_default();
+    let cur = lessons.iter().find(|l| l["revision"].as_str().unwrap_or("") == corrected)
+        .unwrap_or_else(|| panic!("corrected lesson in brief: {lessons:?}"));
+    assert_eq!(cur["verification_status"], "unverified", "text-only correction must not stamp observed: {}", cur);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn correction_preserves_original_event_time() {
+    // Polish #5: correcting an older checkpoint must not jump it ahead of
+    // today's active work — occurred_at carries through the correction.
+    let dir = tmpdir("carrytime");
+    let server = spawn_three_key_server(&dir);
+    let (es, _) = post_key(&server.rest, "/v1/evidence", KEY_AGENT, json!({
+        "event_id": "evt-ct-ev", "article_id": "art-ct", "title": "deploy log",
+        "project": "project-a", "scope": "", "source_type": "log", "occurred_at": "2026-01-01",
+        "text": "The migration deploy ran in production. The integration suite went green after the pin update. Verbatim record."
+    }));
+    assert_eq!(es, 200);
+    let mkcp = |event: &str, obj: &str, occ: &str| json!({
+        "event_id": event, "project": "project-a", "objective": obj,
+        "verification_status": "proposed", "supports": ["ev-evt-ct-ev"], "occurred_at": occ,
+    });
+    let (s1, b1) = post_key(&server.rest, "/v1/checkpoints", KEY_AGENT, mkcp("evt-ct-old", "older work item", "2026-01-10T08:00:00Z"));
+    assert_eq!(s1, 200);
+    let old_rev = b1["revision"].as_str().expect("rev").to_string();
+    // newer checkpoint written after — today's active work
+    let (s2, _) = post_key(&server.rest, "/v1/checkpoints", KEY_AGENT, mkcp("evt-ct-new", "todays active work", "2026-12-01T08:00:00Z"));
+    assert_eq!(s2, 200);
+    // owner corrects a typo in the OLD checkpoint
+    let (cs, corr) = post_key(&server.rest, &format!("/v1/revisions/{old_rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": old_rev,
+        "new_text": "objective: older work item (typo fixed)\nstatus: proposed",
+        "reason": "typo fix"
+    }));
+    assert_eq!(cs, 200, "correction accepted: {corr}");
+    let corrected = corr["revision"].as_str().expect("corrected").to_string();
+    let (_, brief) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
+    let cps = brief["checkpoints"].as_array().cloned().unwrap_or_default();
+    let pos_new = cps.iter().position(|c| c["revision"].as_str().unwrap_or("") == "cp-evt-ct-new");
+    let pos_corr = cps.iter().position(|c| c["revision"].as_str().unwrap_or("") == corrected);
+    assert!(pos_new.is_some() && pos_corr.is_some(), "both in brief: {cps:?}");
+    assert!(pos_new.unwrap() < pos_corr.unwrap(),
+        "corrected old checkpoint must keep its original chronology behind today's work: {cps:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn correction_rejects_mixed_and_unknown_update_shapes() {
+    // Polish #6: new_text + tier2_update together → 400; unknown curatable
+    // keys → 400.
+    let dir = tmpdir("updvalid");
+    let server = spawn_three_key_server(&dir);
+    let lesson_rev = seed_observed_lesson(&server.rest, "mx");
+    let (cs, body) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson_rev,
+        "new_text": "freeform rewrite",
+        "tier2_update": { "use_when": "Use when mixed" },
+        "reason": "mixed correction must fail"
+    }));
+    assert_eq!(cs, 400, "mixed correction rejected: {body}");
+    let (cs2, body2) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson_rev,
+        "tier2_update": { "no_such_field": "dead state" },
+        "reason": "unknown key must fail"
+    }));
+    assert_eq!(cs2, 400, "unknown curatable key rejected: {body2}");
+    // category curation is a known key and syncs to its column
+    let (cs3, corr3) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson_rev,
+        "tier2_update": { "category": "environment" },
+        "reason": "category curation"
+    }));
+    assert_eq!(cs3, 200, "category curation accepted: {corr3}");
+    let corrected = corr3["revision"].as_str().expect("rev").to_string();
+    let (_, brief) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
+    let lessons = brief["lessons"].as_array().cloned().unwrap_or_default();
+    let cur = lessons.iter().find(|l| l["revision"].as_str().unwrap_or("") == corrected).expect("in brief");
+    assert_eq!(cur["category"], "environment", "category column synced: {cur}");
     let _ = std::fs::remove_dir_all(&dir);
 }

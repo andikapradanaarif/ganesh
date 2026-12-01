@@ -43,6 +43,9 @@ fn map_err(e: Tier2Error) -> (StatusCode, Json<Value>) {
         Tier2Error::Validation(m) => (StatusCode::BAD_REQUEST, Json(json!({"error": m}))),
         Tier2Error::Ownership(m) => (StatusCode::FORBIDDEN, Json(json!({"error": m}))),
         Tier2Error::Conflict(m) => (StatusCode::CONFLICT, Json(json!({"error": m}))),
+        Tier2Error::Gone(event_id, revision) => (StatusCode::GONE, Json(json!({
+            "status": "deleted_by_retention", "event_id": event_id, "revision": revision,
+        }))),
         Tier2Error::Store(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e}")}))),
     }
 }

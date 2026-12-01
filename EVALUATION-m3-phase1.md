@@ -114,6 +114,17 @@ Zero regressions: every suite matches the frozen M2 correctness-final baseline e
 | v6-core | **20/24+6/6**, adapter 30/30, citations 132/132 exact |
 | v6-broad | **21/24+6/6**, adapter 30/30, citations 126/126 exact |
 
+## Final polish — 6 residual items closed
+
+1. `occurred_at` is part of the canonical idempotency identity for checkpoints and lessons (evidence already carried it): same event id at 08:00 vs 09:00 conflicts 409 (unit-tested).
+2. Replay-after-deletion is terminal: the ledger match whose revision no longer exists returns **410 Gone** (`{"status":"deleted_by_retention", ...}`) — never `already_accepted`, never silent resurrection; `ganesh-capture flush` records the distinct terminal state `rejected_deleted` and surfaces it in `status` (unit-tested write → delete → replay → Gone).
+3. Text-only corrections drop typed serving columns entirely and stamp `verification_status = "unverified"` — rewritten freeform prose never inherits an `"observed"` it did not earn (HTTP-tested through `/v1/brief`).
+4. `occurred_at` more than one calendar day in the future is rejected 400 (24h clock-skew tolerance), so nothing can pin itself to the top of briefs forever (unit-tested).
+5. Owner corrections carry the chain head's `occurred_at` — a typo fix on last week's checkpoint keeps its original chronology behind today's active work (HTTP-tested through brief ordering).
+6. `new_text` + `tier2_update` together are now invalid input (400 — pick one correction dimension); `tier2_update` keys validate against the curatable field set per record kind (unknown dead keys 400), and `category` curations sync to their serving column (HTTP-tested).
+
+**Retention note:** deleting a Tier-2 lesson revision purges its `tier2_meta` and scrubs its usage detail, but the separate immutable Tier-1 `inline-<event>` evidence source — when the lesson carried inline evidence — is an independent revision and survives until explicitly deleted itself. This is deliberate: other claims may cite the same evidence, and retention deletion must never cascade-destroy Tier-1 sources the owner did not name. Deleting the source requires its own `DELETE /v1/sources/<article>` call, after which dependent claims fail closed per item 1.
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.

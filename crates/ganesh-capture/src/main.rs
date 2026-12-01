@@ -439,8 +439,20 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
                     }
                 }
                 Err(ureq::Error::Status(code, resp)) => {
-                    let detail = resp.into_json::<Value>().ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default();
-                    doc["last_error"] = json!(format!("http {code}: {detail}"));
+                    let body = resp.into_json::<Value>().unwrap_or(json!({}));
+                    let detail = body["error"].as_str().unwrap_or("").to_string();
+                    if code == 410 && body["status"].as_str() == Some("deleted_by_retention") {
+                        // Terminal: retention deletion is a deliberate
+                        // lifecycle end, never retryable and never
+                        // re-acceptable. Distinct state so `status` surfaces
+                        // it instead of silently retrying forever.
+                        doc["state"] = json!("rejected_deleted");
+                        doc["receipt"] = body.clone();
+                        progress = true;
+                        println!("rejected_deleted {event_id} — service reports the revision was deleted by retention");
+                    } else {
+                        doc["last_error"] = json!(format!("http {code}: {detail}"));
+                    }
                 }
                 Err(e) => {
                     doc["last_error"] = json!(format!("transport: {e}"));
@@ -496,15 +508,18 @@ fn status_cmd(args: &[String]) -> i32 {
     let events = read_events(&spool);
     let mut captured = 0usize;
     let mut accepted = 0usize;
+    let mut rejected = 0usize;
     for (_name, doc) in &events {
         match doc["state"].as_str() {
             Some("accepted_by_service") => accepted += 1,
+            Some("rejected_deleted") => rejected += 1,
             Some("captured_locally") => captured += 1,
             _ => {}
         }
     }
     println!("captured_locally: {captured}");
     println!("accepted_by_service: {accepted}");
+    println!("rejected_deleted: {rejected}");
     println!("total: {}", events.len());
     for (_name, doc) in events {
         let state = doc["state"].as_str().unwrap_or("?");

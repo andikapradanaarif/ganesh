@@ -268,6 +268,14 @@ pub async fn correct_revision_handler(
     // (kind, category, payload_json, use_when_col, check_locally_col, vstatus_col)
     let mut tier2_carry: Option<(String, String, String, String, String, String)> = None;
     let mut rendered_replacement: Option<String> = None;
+    // Freeform text correction and typed curation are mutually exclusive
+    // correction dimensions: combining them would let the prose contradict
+    // the typed projection in one and the same revision.
+    if body.new_text.is_some() && body.tier2_update.is_some() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({
+            "error": "pass either new_text (freeform correction) or tier2_update (typed curation), not both"
+        }))));
+    }
     if let Some((kind, category, pred_uw, pred_cl, pred_vs, payload)) = predecessor_tier2 {
         let mut obj: serde_json::Map<String, Value> = serde_json::from_str(&payload).ok().and_then(|v| match v {
             Value::Object(m) => Some(m),
@@ -283,6 +291,22 @@ pub async fn correct_revision_handler(
                 obj.remove("corrected_text");
                 obj.remove("typed_fields_stale");
                 if let Value::Object(u) = update {
+                    // Unknown keys are dead state — the renderer would never
+                    // project them, so accepting them would silently drop
+                    // owner intent. Validate against the curatable field set
+                    // for the record kind before merging anything.
+                    let curatable: &[&str] = if kind == "lesson" {
+                        &["use_when", "check_locally", "what_was_tried", "outcome", "verification_status", "category", "scope"]
+                    } else {
+                        &["objective", "completed_work", "last_verified_action", "blocker", "next_step", "workspace_rev", "verification_status", "scope"]
+                    };
+                    for k in u.keys() {
+                        if !curatable.contains(&k.as_str()) {
+                            return Err((StatusCode::BAD_REQUEST, Json(json!({
+                                "error": format!("tier2_update key {k:?} is not a curatable {kind} field")
+                            }))));
+                        }
+                    }
                     for (k, v) in u {
                         if v.is_null() {
                             obj.remove(k);
@@ -339,10 +363,19 @@ pub async fn correct_revision_handler(
         // Serving columns sync FROM THE MERGED PAYLOAD — never blindly
         // carried. Whatever briefs project, searches match and citations
         // open, all three read the same typed state.
-        let col_uw = obj.get("use_when").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_uw);
-        let col_cl = obj.get("check_locally").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_cl);
-        let col_vs = obj.get("verification_status").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_vs);
-        tier2_carry = Some((kind, category, payload_out, col_uw, col_cl, col_vs));
+        if obj.get("typed_fields_stale").and_then(Value::as_bool).unwrap_or(false) {
+            // Text-only correction: the typed fields no longer describe the
+            // authoritative prose, so nothing typed may serve — and the
+            // rewritten freeform text must never inherit a stale
+            // "observed"/"verified" stamp it did not earn.
+            tier2_carry = Some((kind, category, payload_out, String::new(), String::new(), "unverified".to_string()));
+        } else {
+            let col_uw = obj.get("use_when").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_uw);
+            let col_cl = obj.get("check_locally").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_cl);
+            let col_vs = obj.get("verification_status").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_vs);
+            let col_cat = obj.get("category").and_then(Value::as_str).map(str::to_string).unwrap_or(category);
+            tier2_carry = Some((kind, col_cat, payload_out, col_uw, col_cl, col_vs));
+        }
     }
 
     // Compose the correction text: replacement, narrowed applicability note,
@@ -377,6 +410,11 @@ pub async fn correct_revision_handler(
     // scope narrowings, audience changes or authority evolution that later
     // corrections established. orig keys existence and ownership only.
     let head_row = rows.iter().find(|r| r.revision == head).cloned().unwrap_or_else(|| orig.clone());
+    let head_occurred_at: Option<String> = guard.conn.query_row(
+        "SELECT occurred_at FROM revisions WHERE revision = ?1",
+        rusqlite::params![head],
+        |r| r.get::<_, Option<String>>(0),
+    ).ok().flatten().filter(|s| !s.trim().is_empty());
     // Support links are part of the claim's evidence contract: silently
     // dropping them converts a multi-source-supported claim into a
     // self-grounded one, so later revocation of its evidence no longer
@@ -430,7 +468,11 @@ pub async fn correct_revision_handler(
             _ => ganesh_core::types::now_iso()[..10].to_string(),
         }),
         effective_until: None,
-        occurred_at: Some(ganesh_core::types::now_iso()),
+        // Corrections keep the original event time: fixing a typo in last
+        // week's checkpoint must not jump it ahead of today's active work.
+        // Only if the chain head somehow carries no event time does the
+        // correction stamp its own.
+        occurred_at: Some(head_occurred_at.clone().unwrap_or_else(ganesh_core::types::now_rfc3339)),
         author: auth.actor.clone(),
         source_type: head_row.source_type.clone(),
         project: head_row.project.clone(),

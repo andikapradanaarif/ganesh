@@ -22,6 +22,9 @@ pub enum Tier2Error {
     Ownership(String),
     /// 409 — idempotency payload mismatch or forbidden supersession target.
     Conflict(String),
+    /// 410 — the event was accepted once, but its revision no longer exists:
+    /// retention deletion is terminal, never silent-replayable.
+    Gone(String, String),
     /// 500 — store failure.
     Store(StoreError),
 }
@@ -32,6 +35,7 @@ impl std::fmt::Display for Tier2Error {
             Tier2Error::Validation(m) => write!(f, "validation: {m}"),
             Tier2Error::Ownership(m) => write!(f, "ownership: {m}"),
             Tier2Error::Conflict(m) => write!(f, "conflict: {m}"),
+            Tier2Error::Gone(e, r) => write!(f, "event {e} was deleted by retention (revision {r} no longer exists)"),
             Tier2Error::Store(e) => write!(f, "store: {e}"),
         }
     }
@@ -214,6 +218,42 @@ fn nonempty(v: &str) -> bool {
     !v.trim().is_empty()
 }
 
+/// Days-from-civil conversion (Howard Hinnant's algorithm) so chronology
+/// comparisons need no external crates.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_digits(s: &str, a: usize, b: usize) -> Option<i64> {
+    s.as_bytes().get(a..b).and_then(|w| std::str::from_utf8(w).ok())?.parse().ok()
+}
+
+/// Parse a validated RFC3339-UTC or calendar-date chronology string into
+/// unix seconds. Date-only values resolve to end-of-day UTC — generous for
+/// the skew bound, never premature for rejection.
+fn unix_from_chronology(s: &str) -> Option<i64> {
+    let (y, mo, d) = (parse_digits(s, 0, 4)?, parse_digits(s, 5, 7)?, parse_digits(s, 8, 10)?);
+    let days = days_from_civil(y, mo, d);
+    if s.len() == 10 {
+        return Some(days * 86400 + 86399);
+    }
+    let (h, mi, sec) = (parse_digits(s, 11, 13)?, parse_digits(s, 14, 16)?, parse_digits(s, 17, 19)?);
+    Some(days * 86400 + h * 3600 + mi * 60 + sec)
+}
+
+fn current_unix() -> Option<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
 /// Event-time resolution shared by checkpoints and lessons: a caller
 /// supplied occurred_at must be valid chronology (RFC3339 UTC or calendar
 /// date); omitted means the service clock at acceptance time. Offline
@@ -226,6 +266,17 @@ fn resolve_occurred_at(specific: &Option<String>) -> Result<String, Tier2Error> 
                 return Err(Tier2Error::Validation(format!(
                     "occurred_at must be RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or YYYY-MM-DD, got {s:?}"
                 )));
+            }
+            // Future-skew bound: event time may not sit more than one
+            // calendar day ahead of the service clock (24h tolerance absorbs
+            // clock skew across machines). Without the bound a writer could
+            // pin a far-future timestamp to the top of every brief forever.
+            if let (Some(evt), Some(now)) = (unix_from_chronology(s), current_unix()) {
+                if evt > now + 86400 {
+                    return Err(Tier2Error::Validation(format!(
+                        "occurred_at {s:?} is more than one day in the future"
+                    )));
+                }
             }
             Ok(s.to_string())
         }
@@ -252,7 +303,22 @@ fn idempotency_check(store: &Store, event_id: &str, payload_hash: &str) -> Resul
     };
     match row {
         None => Ok(None),
-        Some((hash, revision)) if hash == payload_hash => Ok(Some(revision)),
+        Some((hash, revision)) if hash == payload_hash => {
+            // A matching ledger entry means the service accepted this exact
+            // write — but only if the revision still exists. After retention
+            // deletion the correct answer is 410 Gone: never "already
+            // accepted" (nothing is there) and never a silent re-accept
+            // (purged data must not resurrect through replay).
+            let alive: i64 = store.conn.query_row(
+                "SELECT COUNT(*) FROM revisions WHERE revision = ?1",
+                params![revision],
+                |r| r.get(0),
+            ).map_err(crate::store::StoreError::Sqlite).map_err(Tier2Error::Store)?;
+            if alive == 0 {
+                return Err(Tier2Error::Gone(event_id.to_string(), revision));
+            }
+            Ok(Some(revision))
+        }
         Some(_) => Err(Tier2Error::Conflict(format!(
             "event {event_id} already accepted with different payload"
         ))),
@@ -682,6 +748,7 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
         "completed_work": spec.completed_work, "last_verified_action": spec.last_verified_action,
         "blocker": spec.blocker, "next_step": spec.next_step, "workspace_rev": spec.workspace_rev,
         "verification_status": spec.verification_status,
+        "occurred_at": spec.occurred_at,
         "supports": sorted_copy(&spec.supports),
         "supersedes": spec.supersedes,
         "inline_evidence": inline_evidence_json(&spec.inline_evidence),
@@ -823,6 +890,7 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         "use_when": spec.use_when, "check_locally": spec.check_locally,
         "what_was_tried": spec.what_was_tried, "outcome": spec.outcome,
         "verification_status": spec.verification_status,
+        "occurred_at": spec.occurred_at,
         "supports": sorted_copy(&spec.supports),
         "supersedes": spec.supersedes, "claim_key": spec.claim_key,
         "inline_evidence": inline_evidence_json(&spec.inline_evidence),
@@ -1575,5 +1643,57 @@ mod tier2_tests {
         assert!(write_checkpoint(&mut store, &spec, "agent", &owned, &vis).is_err(), "impossible hour rejected");
         spec.occurred_at = Some("2026-01-15".into());
         assert!(write_checkpoint(&mut store, &spec, "agent", &owned, &vis).is_ok(), "bare date accepted");
+    }
+
+    #[test]
+    fn occurred_at_is_part_of_idempotency_identity() {
+        let mut store = mem_store();
+        let owned = owned_a();
+        let vis = vis_a();
+        let espec = evidence_spec("evt-oai-ev", "project-a", "backing evidence verbatim text for occurred_at identity test");
+        write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
+        let mut c1 = checkpoint_spec("evt-oai-cp", "project-a", "proposed", vec!["ev-evt-oai-ev"]);
+        c1.occurred_at = Some("2026-01-15T08:00:00Z".into());
+        write_checkpoint(&mut store, &c1, "agent", &owned, &vis).expect("first write");
+        // identical replay dedupes
+        let r = write_checkpoint(&mut store, &c1, "agent", &owned, &vis).expect("identical replay");
+        assert_eq!(r.status, "already_accepted");
+        // same event id, different occurred_at: a different write — conflict
+        c1.occurred_at = Some("2026-01-15T09:00:00Z".into());
+        let err = write_checkpoint(&mut store, &c1, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err, Tier2Error::Conflict(_)), "distinct occurred_at must conflict: {err}");
+    }
+
+    #[test]
+    fn replay_after_deletion_is_gone_not_already_accepted() {
+        let mut store = mem_store();
+        let owned = owned_a();
+        let vis = vis_a();
+        let espec = evidence_spec("evt-gone-ev", "project-a", "backing evidence verbatim text for gone replay test");
+        write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
+        let espec2 = evidence_spec("evt-gone-ev2", "project-a", "backing evidence verbatim text for the dependent lesson test");
+        write_evidence(&mut store, &espec2, "agent", &owned, &vis).expect("evidence2");
+        let cspec = checkpoint_spec("evt-gone-cp", "project-a", "proposed", vec!["ev-evt-gone-ev2"]);
+        write_checkpoint(&mut store, &cspec, "agent", &owned, &vis).expect("checkpoint");
+        crate::store::delete_revision(&store, "cp-evt-gone-cp").expect("delete");
+        let err = write_checkpoint(&mut store, &cspec, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err, Tier2Error::Gone(_, _)), "replay after deletion must be Gone, got {err:?}");
+    }
+
+    #[test]
+    fn future_occurred_at_beyond_skew_bound_rejected() {
+        let mut store = mem_store();
+        let owned = owned_a();
+        let vis = vis_a();
+        let espec = evidence_spec("evt-fut-ev", "project-a", "backing evidence verbatim text for future skew test");
+        write_evidence(&mut store, &espec, "agent", &owned, &vis).expect("evidence");
+        let mut spec = checkpoint_spec("evt-fut-cp", "project-a", "proposed", vec!["ev-evt-fut-ev"]);
+        spec.occurred_at = Some("2099-01-01T00:00:00Z".into());
+        let err = write_checkpoint(&mut store, &spec, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err, Tier2Error::Validation(_)), "far-future occurred_at rejected: {err}");
+        assert!(err.to_string().contains("future"), "error names the bound: {err}");
+        // one day ahead is inside the tolerance
+        spec.occurred_at = Some("2099-01-01".into());
+        assert!(write_checkpoint(&mut store, &spec, "agent", &owned, &vis).is_err(), "far-future date-only also rejected");
     }
 }
