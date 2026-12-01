@@ -155,6 +155,10 @@ corrected to honest replay semantics.
 - **Fixed**: capture flush dead-letters deterministic 400s as terminal `rejected_invalid` instead of retrying forever; KEY_B added to the step-8 secret scan; the tautological `|| true` assertion removed; `docs/m3-client-setup.md` body-key overclaim corrected (header-only claim dropped, matching the M2 body-key seam).
 - **Documented, deliberate**: year-precision `"before 2023"` boundary — single-day edge, unfrozen either way, not worth churning query parsing. Value-view `outcomes_unknown` counts bare `used` events as observed-use evidence — all raw counts are displayed so the owner reads through any understatement; tightening the semantic is a product decision, not a defect fix. `capture --url` exit 1 on undelivered immediate flush is deliberate scripting semantics (capture is durable; delivery is best-effort) — the git-hook example documents `|| true`. Value-view example chains include pre-delivery same-actor events — the chain is an audit view, not a causal proof. Keyless outcome reporting for `public`-project revisions is telemetry-only within the localhost threat model. Full FTS rebuild per tier-2 write is O(corpus) but correct at personal-memory scale; embeddings are incremental, and the rebuild cost curve is a documented scaling consideration for a later milestone.
 
+### Fourth-round verification (synchronized release binaries)
+
+Zero warnings · **169/169 release tests** · handoff **44/44 PASS** — the dead-letter design itself was corrected mid-round: 400s are only permanent after multi-pass convergence, because dependency-ordering failures are 400-shaped and transient within passes.
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.

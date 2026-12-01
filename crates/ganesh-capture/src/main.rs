@@ -441,16 +441,7 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
                 Err(ureq::Error::Status(code, resp)) => {
                     let body = resp.into_json::<Value>().unwrap_or(json!({}));
                     let detail = body["error"].as_str().unwrap_or("").to_string();
-                    if code == 400 {
-                        // Deterministic validation failures are permanent —
-                        // retrying the same bytes forever keeps flush at
-                        // exit 1 with zero chance of progress. Dead-letter
-                        // the event; the operator edits or re-captures.
-                        doc["state"] = json!("rejected_invalid");
-                        doc["receipt"] = body.clone();
-                        progress = true;
-                        println!("rejected_invalid {event_id} — service validation failed permanently: {detail}");
-                    } else if code == 410 && body["status"].as_str() == Some("deleted_by_retention") {
+                    if code == 410 && body["status"].as_str() == Some("deleted_by_retention") {
                         // Terminal: retention deletion is a deliberate
                         // lifecycle end, never retryable and never
                         // re-acceptable. Distinct state so `status` surfaces
@@ -482,6 +473,25 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
         }
         if unreachable || !progress {
             break;
+        }
+    }
+    // Multi-pass has converged: no pass can make further progress. A pending
+    // event whose last error is a deterministic 400 will never succeed —
+    // its dependencies have either all landed (so the 400 is true validation
+    // failure) or never will. Dead-letter those events instead of retrying
+    // the same bytes forever on every future flush.
+    let events = read_events(spool);
+    for (_name, mut doc) in events {
+        if doc["state"].as_str() == Some("captured_locally")
+            && doc["last_error"].as_str().unwrap_or("").starts_with("http 400")
+        {
+            doc["state"] = json!("rejected_invalid");
+            let id = doc["event_id"].as_str().unwrap_or("").to_string();
+            if let Err(e) = write_event_atomic(spool, &id, &doc) {
+                eprintln!("error: spool update for {id} not durable: {e}");
+                return 1;
+            }
+            println!("rejected_invalid {id} — permanent validation failure: {}", doc["last_error"].as_str().unwrap_or(""));
         }
     }
     let events = read_events(spool);
