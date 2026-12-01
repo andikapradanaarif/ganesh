@@ -192,7 +192,14 @@ pub fn run_handoff() -> i32 {
     );
 
     // Idempotency is proven at the service: re-deliver the same checkpoint
-    // body with the same event identity and expect already_accepted + no dup.
+    // body with the same event identity and expect already_accepted + no
+    // dup. occurred_at is part of the payload identity, so the honest replay
+    // carries the exact capture-time timestamp from the spool — re-posting
+    // without it is a genuinely different write and correctly conflicts.
+    let spooled: Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{spool_s}/events/evt-a-cp1.json")).expect("spooled checkpoint"),
+    ).expect("spool json");
+    let captured_occ = spooled["payload"]["occurred_at"].clone();
     let (c1, dup) = post(&server.rest, KEY_LAPTOP, "/v1/checkpoints", json!({
         "event_id": "evt-a-cp1", "project": "project-a",
         "objective": "implement the client regeneration runbook",
@@ -200,6 +207,7 @@ pub fn run_handoff() -> i32 {
         "blocker": "integration harness times out on the CI runner",
         "next_step": "reproduce the timeout locally with --nocapture",
         "workspace_rev": "c0ffee1",
+        "occurred_at": captured_occ,
         "verification_status": "observed", "supports": ["ev-evt-a-ev1"],
     }));
     cx.record(&dup);

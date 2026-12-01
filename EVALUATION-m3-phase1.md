@@ -125,6 +125,23 @@ Zero regressions: every suite matches the frozen M2 correctness-final baseline e
 
 **Retention note:** deleting a Tier-2 lesson revision purges its `tier2_meta` and scrubs its usage detail, but the separate immutable Tier-1 `inline-<event>` evidence source — when the lesson carried inline evidence — is an independent revision and survives until explicitly deleted itself. This is deliberate: other claims may cite the same evidence, and retention deletion must never cascade-destroy Tier-1 sources the owner did not name. Deleting the source requires its own `DELETE /v1/sources/<article>` call, after which dependent claims fail closed per item 1.
 
+### Final-polish verification (synchronized release binaries, b02cf85+)
+
+| check | result |
+|---|---|
+| cargo build/test --release --workspace | zero warnings, **167/167 passed** |
+| ganesh-bench handoff | **44/44 PASS** |
+| m2-lifecycle | **37/37** exact |
+| web-acceptance | **21/21** exact |
+| lifecheck xfer-v1 / xfer-v2 | **14/14 / 10/10** exact |
+| v6-core | **20/24+6/6**, adapter 30/30, citations 132/132 exact |
+
+Harness note: the redelivery check now replays the exact captured payload
+(including capture-stamped `occurred_at`) — re-posting without it is a
+genuinely different write under the completed idempotency identity and
+correctly conflicts, which the harness briefly demonstrated before being
+corrected to honest replay semantics.
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.
