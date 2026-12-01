@@ -345,12 +345,27 @@ pub async fn correct_revision_handler(
     };
     match outcome {
         Ok(_) => {
-            guard.rebuild_index().ok();
+            // Rebuild failures must never vanish into `.ok()`: the correction
+            // is durably committed but search would serve a stale index with
+            // no signal anywhere. Log the error, record the degradation for
+            // /v1/health, and tell the caller exactly what state they are in.
+            let index_status = match guard.rebuild_index() {
+                Ok(_) => {
+                    state.index_degraded.store(false, std::sync::atomic::Ordering::Relaxed);
+                    "rebuilt"
+                }
+                Err(e) => {
+                    eprintln!("index rebuild after correction of {head} failed: {e}");
+                    state.index_degraded.store(true, std::sync::atomic::Ordering::Relaxed);
+                    "degraded"
+                }
+            };
             Ok(Json(json!({
                 "status": "corrected",
                 "revision": new_revision,
                 "supersedes": head,
                 "scope": entry.scope,
+                "index_status": index_status,
             })))
         }
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),

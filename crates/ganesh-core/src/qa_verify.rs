@@ -50,6 +50,13 @@ fn model_dir() -> String {
 
 pub(crate) fn load() -> Option<QaModel> {
     let dir = model_dir();
+    load_from(&dir)
+}
+
+/// Directory-explicit load, separated from environment resolution so tests
+/// can exercise the missing-model failure path without mutating
+/// process-global env state (which races with parallel QA tests).
+pub(crate) fn load_from(dir: &str) -> Option<QaModel> {
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/model-int8.onnx");
     if !std::path::Path::new(&weights).exists() {
@@ -255,8 +262,10 @@ mod tests {
     }
     #[test]
     fn fail_loud_missing_model() {
-        std::env::set_var("GANESH_QA_VERIFIER_MODEL_DIR", "/nonexistent-qa-dir");
-        assert!(crate::qa_verify::load().is_none());
+        // No env mutation: process-global env writes race with the parallel
+        // QA tests that legitimately resolve the real model directory. The
+        // failure path is exercised directly against an explicit directory.
+        assert!(crate::qa_verify::load_from("/nonexistent-qa-dir").is_none());
     }
     #[test]
     fn smoke_margins() {

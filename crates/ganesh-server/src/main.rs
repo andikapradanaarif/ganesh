@@ -66,6 +66,11 @@ pub struct AppState {
     pub store: Mutex<Store>,
     config: RetrievalConfig,
     pub policy: Policy,
+    /// Sticky degradation flag: set when a post-mutation index rebuild fails
+    /// (the error is also logged to stderr at failure time), cleared when a
+    /// rebuild succeeds. Surfaced on /v1/health so operators can see degraded
+    /// search freshness instead of the failure vanishing into a `.ok()`.
+    pub index_degraded: std::sync::atomic::AtomicBool,
 }
 
 #[tokio::main]
@@ -218,12 +223,13 @@ async fn main() {
         store: Mutex::new(store),
         config: RetrievalConfig::default(),
         policy,
+        index_degraded: std::sync::atomic::AtomicBool::new(false),
     });
 
     let app = Router::new()
         .route("/v1/search", post(search_handler))
         .route("/v1/citations/:token", get(citation_handler))
-        .route("/v1/health", get(|| async { "ok" }))
+        .route("/v1/health", get(health_handler))
         .route("/v1/revisions", get(owner::list_revisions_handler))
         .route("/v1/revisions/:id", get(owner::revision_detail_handler))
         .route("/v1/revisions/:id/timeline", get(owner::revision_timeline_handler))
@@ -264,13 +270,23 @@ fn query_scope_of(query: &str, known_scopes: &[String]) -> String {
             recognized.push(w.to_string());
         }
     }
+    // Multi-scope ambiguity is broad, not arbitrary: a query mentioning two
+    // distinct recognized scopes ("compare staging and production") is a
+    // cross-scope read. Picking whichever scope happened to be recognized
+    // first silently applies one scope's supersession semantics to a question
+    // about both — exactly the arbitrary-choice defect branched correction
+    // heads exposed in the concurrency layer.
+    let mut matched: Vec<String> = Vec::new();
     for scope in &recognized {
-        if words.contains(scope) {
-            return scope.clone();
+        if words.contains(scope) && !matched.iter().any(|m| m == scope) {
+            matched.push(scope.clone());
         }
     }
-    if words.contains("prod") {
-        return "production".to_string();
+    if words.contains("prod") && !matched.iter().any(|m| m == "production") {
+        matched.push("production".to_string());
+    }
+    if matched.len() == 1 {
+        return matched.into_iter().next().unwrap_or_default();
     }
     String::new()
 }
@@ -391,6 +407,16 @@ pub(crate) fn key_from_headers(headers: &axum::http::HeaderMap, query_key: Optio
     query_key.map(|s| s.to_string())
 }
 
+async fn health_handler(
+    State(state): State<Arc<AppState>>,
+) -> Json<serde_json::Value> {
+    let degraded = state.index_degraded.load(std::sync::atomic::Ordering::Relaxed);
+    Json(serde_json::json!({
+        "status": "ok",
+        "index_status": if degraded { "degraded" } else { "rebuilt" },
+    }))
+}
+
 async fn citation_handler(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
@@ -444,6 +470,22 @@ mod tests {
     fn prod_alias_maps_to_production() {
         assert_eq!(query_scope_of("prod deployment rule", &scopes(&["production"])), "production");
         assert_eq!(query_scope_of("prod deployment rule", &scopes(&["staging"])), "production");
+    }
+
+    #[test]
+    fn multi_scope_queries_are_broad_not_arbitrary() {
+        // "compare staging and production" mentions two distinct recognized
+        // scopes: the derivation must abstain to broad rather than picking
+        // whichever scope the corpus ordering happened to return first.
+        let known = scopes(&["staging", "production"]);
+        assert_eq!(query_scope_of("compare staging and production deploy rules", &known), "");
+        assert_eq!(query_scope_of("diff production vs staging", &known), "");
+        // repeating ONE scope is still that scope — distinctness, not mention count
+        assert_eq!(query_scope_of("staging staging staging", &known), "staging");
+        // the prod alias participates in ambiguity: prod + staging = two scopes
+        assert_eq!(query_scope_of("compare prod and staging", &known), "");
+        // prod alone still aliases to production
+        assert_eq!(query_scope_of("prod deployment rule", &known), "production");
     }
 
     #[test]

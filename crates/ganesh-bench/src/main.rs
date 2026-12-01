@@ -331,19 +331,22 @@ pub struct McpClient {
 
 impl McpClient {
     pub fn spawn_with_key(rest_url: &str, key: Option<&str>) -> McpClient {
-        if let Some(k) = key {
-            std::env::set_var("GANESH_API_KEY", k);
-        }
-        Self::spawn(rest_url)
+        Self::spawn(rest_url, key)
     }
-    fn spawn(rest_url: &str) -> McpClient {
+    fn spawn(rest_url: &str, key: Option<&str>) -> McpClient {
         let bin = sibling_binary("ganesh-mcp");
-        let mut child = Command::new(bin)
-            .env("GANESH_REST_URL", rest_url)
+        // Credentials pass through the CHILD environment only: mutating the
+        // bench process's own environment is process-global state that leaks
+        // across subcommand modules and test threads.
+        let mut cmd = Command::new(bin);
+        cmd.env("GANESH_REST_URL", rest_url)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        if let Some(k) = key {
+            cmd.env("GANESH_API_KEY", k);
+        }
+        let mut child = cmd.spawn()
             .expect("spawn ganesh-mcp");
         let stdin = child.stdin.take().unwrap();
         let stdout: ChildStdout = child.stdout.take().unwrap();

@@ -359,12 +359,29 @@ fn range_wrap(lower: &str, pos: usize, start: &str, end: &str, kind: &'static st
     let before = head.ends_with("before") || head.ends_with("until");
     let after = head.ends_with("after") || head.ends_with("since");
     if before && !after {
-        return TemporalWindow { start: String::new(), end: start.to_string(), kind: "before" };
+        // Month boundaries are exclusive: "before May 2023" means up through
+        // the last day of April — including any part of May would silently
+        // answer with evidence from inside the excluded month. Window end
+        // comparisons are inclusive, so the bound shifts one day back.
+        let bound = if kind == "month" { shift_iso(start, -1) } else { start.to_string() };
+        return TemporalWindow { start: String::new(), end: bound, kind: "before" };
     }
     if after && !before {
-        return TemporalWindow { start: end.to_string(), end: String::new(), kind: "after" };
+        // Symmetrically: "after May 2023" starts June 1, not May 31.
+        let bound = if kind == "month" { shift_iso(end, 1) } else { end.to_string() };
+        return TemporalWindow { start: bound, end: String::new(), kind: "after" };
     }
     TemporalWindow { start: start.to_string(), end: end.to_string(), kind }
+}
+
+/// Shift an ISO YYYY-MM-DD date by `delta` days (civil arithmetic).
+fn shift_iso(iso: &str, delta: i64) -> String {
+    let y: i64 = iso[0..4].parse().unwrap_or(0);
+    let m: i64 = iso[5..7].parse().unwrap_or(1);
+    let d: i64 = iso[8..10].parse().unwrap_or(1);
+    let days = days_from_civil(y, m, d) + delta;
+    let (ny, nm, nd) = civil_from_days(days);
+    format!("{ny:04}-{nm:02}-{nd:02}")
 }
 
 fn find_iso_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
@@ -437,7 +454,14 @@ mod tests {
         assert_eq!((w.start.as_str(), w.end.as_str(), w.kind), ("2023-01-01", "2023-12-31", "year"));
         let w = parse_temporal_query("what happened before May 2023?").unwrap();
         assert_eq!(w.kind, "before");
-        assert!(w.start.is_empty() && w.end == "2023-05-01");
+        // exclusive month boundary: before May = through the end of April
+        assert!(w.start.is_empty() && w.end == "2023-04-30");
+        let w = parse_temporal_query("what changed after May 2023?").unwrap();
+        assert_eq!(w.kind, "after");
+        // exclusive month boundary: after May = from June 1
+        assert!(w.end.is_empty() && w.start == "2023-06-01");
+        let w = parse_temporal_query("what happened before February 2024?").unwrap();
+        assert_eq!(w.end, "2024-01-31", "leap-year month shift stays inside January");
         let w = parse_temporal_query("what changed after 2023-05-08?").unwrap();
         assert_eq!(w.kind, "after");
         assert!(w.end.is_empty() && w.start == "2023-05-08");
