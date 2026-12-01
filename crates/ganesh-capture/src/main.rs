@@ -106,6 +106,12 @@ fn now_iso() -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, (secs % 86400) / 3600, (secs % 3600) / 60, secs % 60)
 }
 
+/// Capture-time chronology stamp — the crate's now_iso already emits
+/// RFC3339 UTC; the alias keeps the tier-2 payload contract explicit.
+fn now_rfc3339() -> String {
+    now_iso()
+}
+
 /// Stable event identity: timestamp + pid + process-local sequence, unique
 /// across captures on one installation and collision-free across machines.
 fn fresh_event_id(kind: &str) -> String {
@@ -143,12 +149,33 @@ fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> Result<(), S
     let tmp = dir.join(format!(".{event_id}.tmp"));
     let fin = dir.join(format!("{event_id}.json"));
     let text = serde_json::to_string_pretty(doc).map_err(|e| format!("encode: {e}"))?;
+    // Idempotency is byte-exact: the service dedupes by payload hash, so the
+    // spool dedupes by canonical payload bytes. Same event id with identical
+    // content is a silent no-op (crash between write and acknowledgment);
+    // same id with DIFFERENT content is a conflict — never a silent
+    // overwrite, because overwriting would rewrite history the service may
+    // already have accepted under the original payload.
+    if let Ok(existing) = std::fs::read_to_string(&fin) {
+        if existing == text {
+            return Ok(());
+        }
+        return Err(format!(
+            "event id {event_id:?} already captured with different payload — choose a fresh event id instead of overwriting local history"
+        ));
+    }
     std::fs::write(&tmp, &text).map_err(|e| format!("write tmp: {e}"))?;
-    // fsync the file before rename for crash durability.
-    if let Ok(f) = std::fs::File::open(&tmp) {
-        f.sync_all().ok();
+    // fsync the file before rename, and propagate failure: a capture that
+    // cannot survive a crash must not report itself durable.
+    {
+        let f = std::fs::File::open(&tmp).map_err(|e| format!("open tmp for sync: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync tmp: {e}"))?;
     }
     std::fs::rename(&tmp, &fin).map_err(|e| format!("rename: {e}"))?;
+    // fsync the parent directory so the rename itself is durable — file
+    // content sync alone does not guarantee the directory entry survives.
+    if let Ok(d) = std::fs::File::open(&dir) {
+        d.sync_all().map_err(|e| format!("sync spool directory: {e}"))?;
+    }
     Ok(())
 }
 
@@ -242,6 +269,10 @@ fn build_payload(kind: &str, a: &Args) -> Result<Value, String> {
                 "project": a.need("project")?,
                 "objective": a.need("objective")?,
                 "verification_status": a.need("verification-status")?,
+                // Capture-time chronology: offline replay must preserve when
+                // the checkpoint actually happened, not when the flush
+                // eventually reached the service. --occurred-at overrides.
+                "occurred_at": a.get("occurred-at").map(String::from).unwrap_or_else(now_rfc3339),
             });
             for (flag, field) in [
                 ("scope", "scope"), ("completed-work", "completed_work"), ("last-verified-action", "last_verified_action"),
@@ -268,6 +299,7 @@ fn build_payload(kind: &str, a: &Args) -> Result<Value, String> {
                 "what_was_tried": a.need("what-was-tried")?,
                 "outcome": a.need("outcome")?,
                 "verification_status": a.need("verification-status")?,
+                "occurred_at": a.get("occurred-at").map(String::from).unwrap_or_else(now_rfc3339),
             });
             let audience = a.csv("audience");
             if !audience.is_empty() {
@@ -475,7 +507,8 @@ fn status_cmd(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_event_id;
+    use super::{valid_event_id, write_event_atomic};
+    use serde_json::json;
 
     #[test]
     fn event_id_rejects_path_traversal() {
@@ -485,5 +518,26 @@ mod tests {
         assert!(!valid_event_id(""));
         assert!(valid_event_id("evt-a-cp1"));
         assert!(valid_event_id("checkpoint_2026.01.15-x"));
+    }
+
+    #[test]
+    fn reused_event_id_with_different_payload_conflicts_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!(
+            "ganesh-capture-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let doc1 = json!({"event_id": "evt-x", "payload": {"objective": "original"}});
+        write_event_atomic(&dir, "evt-x", &doc1).expect("first write durable");
+        // Identical rewrite is idempotent (crash-between-write-and-ack replay).
+        write_event_atomic(&dir, "evt-x", &doc1).expect("identical rewrite is a no-op");
+        // Different payload must conflict AND leave the original bytes intact.
+        let doc2 = json!({"event_id": "evt-x", "payload": {"objective": "changed"}});
+        let err = write_event_atomic(&dir, "evt-x", &doc2).unwrap_err();
+        assert!(err.contains("different payload"), "explicit conflict error: {err}");
+        let on_disk = std::fs::read_to_string(dir.join("events").join("evt-x.json")).expect("spool file survives");
+        assert!(on_disk.contains("original"), "original payload must not be clobbered");
+        assert!(!on_disk.contains("changed"), "conflicting payload must never land");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

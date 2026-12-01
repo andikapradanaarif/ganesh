@@ -57,6 +57,19 @@ fn post_key(rest: &str, path: &str, key: &str, body: Value) -> (u16, Value) {
     }
 }
 
+
+fn get_key(rest: &str, path: &str, key: &str) -> (u16, Value) {
+    let mut req = ureq::get(&format!("{rest}{path}"));
+    if !key.is_empty() {
+        req = req.set("X-Ganesh-Key", key);
+    }
+    match req.call() {
+        Ok(r) => (r.status(), r.into_json::<Value>().unwrap_or(json!({}))),
+        Err(ureq::Error::Status(code, r)) => (code, r.into_json::<Value>().unwrap_or(json!({}))),
+        Err(e) => (599, json!({"error": format!("{e}")})),
+    }
+}
+
 const KEY_AGENT: &str = "gk-t2corr-agent-secret";
 const KEY_OWNER: &str = "gk-t2corr-owner-secret";
 
@@ -183,10 +196,24 @@ fn owner_correction_with_tier2_update_replaces_typed_fields() {
     let (_, mid) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
     assert!(serde_json::to_string(&mid).unwrap().contains("typed_fields_stale"),
         "text-only correction engages the fallback: {}", serde_json::to_string(&mid).unwrap());
+    // A hollowing-out curation is refused: after a text-only round cleared
+    // typed state, partial restoration would produce a malformed lesson.
+    let (cs_bad, _) = post_key(&server.rest, &format!("/v1/revisions/{rev_third_base}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": rev_third_base,
+        "reason": "incomplete curation must fail",
+        "tier2_update": { "use_when": "Use when typed curation is restored" }
+    }));
+    assert_eq!(cs_bad, 400, "partial curation of a cleared record must be rejected");
+    // Complete typed restoration is accepted — the honest owner workflow.
     let (cs3, corr3) = post_key(&server.rest, &format!("/v1/revisions/{rev_third_base}/correct"), KEY_OWNER, json!({
         "expected_revision_id": rev_third_base,
         "reason": "typed curation after text-only round",
-        "tier2_update": { "use_when": "Use when typed curation is restored" }
+        "tier2_update": {
+            "use_when": "Use when typed curation is restored",
+            "check_locally": "check restored condition",
+            "what_was_tried": "restored attempt",
+            "outcome": "restored outcome"
+        }
     }));
     assert_eq!(cs3, 200, "third correction accepted: {corr3}");
     let (_, fin) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
@@ -195,5 +222,165 @@ fn owner_correction_with_tier2_update_replaces_typed_fields() {
         "typed curation must win over the stale corrected-text fallback: {fin_txt}");
     assert!(!fin_txt.contains("typed_fields_stale"),
         "fallback marker must clear once typed state is curated: {fin_txt}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const KEY_AONLY: &str = "gk-t2corr-aonly-secret";
+const KEY_BONLY: &str = "gk-t2corr-bonly-secret";
+
+fn spawn_three_key_server(dir: &std::path::Path) -> Server {
+    let policy = dir.join("policy.json");
+    std::fs::write(&policy, serde_json::to_string_pretty(&json!({
+        "keys": {
+            KEY_AGENT: { "installation": "agent-a", "projects": ["project-a"], "publish_targets": ["project-b"] },
+            KEY_AONLY: { "installation": "agent-aonly", "projects": ["project-a"] },
+            KEY_BONLY: { "installation": "agent-bonly", "projects": ["project-b"] },
+            KEY_OWNER: { "installation": "owner", "projects": ["project-a", "project-b"], "owner": true }
+        }
+    })).unwrap()).unwrap();
+    let db = dir.join("t.db");
+    spawn_server(&db, &policy)
+}
+
+#[test]
+fn tier2_update_only_correction_updates_brief_search_and_citation() {
+    // HIGH #3 regression: typed-metadata curation must re-render the passage
+    // text so brief, search and citation all project the same typed state —
+    // including verification_status column sync.
+    let dir = tmpdir("rerender");
+    let server = spawn_three_key_server(&dir);
+    let (es, _) = post_key(&server.rest, "/v1/evidence", KEY_AGENT, json!({
+        "event_id": "evt-rr-ev", "article_id": "art-rr-ev", "title": "deploy log",
+        "project": "project-a", "scope": "", "source_type": "log", "occurred_at": "2026-01-01",
+        "text": "The migration deploy ran in production. The integration suite went green after the pin update. Verbatim record."
+    }));
+    assert_eq!(es, 200);
+    let (ls, le) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-rr-l1", "project": "project-a", "category": "task", "scope": "ops",
+        "use_when": "Use when the zorblock ordering is unclear",
+        "check_locally": "check the zorblock pin",
+        "what_was_tried": "regenerated without zorblock",
+        "outcome": "failed until zorblock updated",
+        "verification_status": "proposed", "supports": ["ev-evt-rr-ev"],
+    }));
+    assert_eq!(ls, 200);
+    let lesson_rev = le["revision"].as_str().expect("revision").to_string();
+
+    // typed curation: new use_when with distinctive token, no new_text,
+    // plus verification_status update.
+    let (cs, corr) = post_key(&server.rest, &format!("/v1/revisions/{lesson_rev}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson_rev,
+        "reason": "typed curation",
+        "tier2_update": {
+            "use_when": "Use when quazzleplex compilation fails after schema change",
+            "verification_status": "observed"
+        }
+    }));
+    assert_eq!(cs, 200, "curation accepted: {corr}");
+    let corrected_rev = corr["revision"].as_str().expect("corrected revision").to_string();
+
+    // brief: updated use_when AND synced verification_status
+    let (_, brief) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
+    let btxt = serde_json::to_string(&brief).unwrap();
+    assert!(btxt.contains("quazzleplex"), "brief must carry the curated trigger: {btxt}");
+    let lessons = brief["lessons"].as_array().cloned().unwrap_or_default();
+    let cur = lessons.iter().find(|l| l["revision"].as_str().unwrap_or("") == corrected_rev);
+    assert!(cur.is_some(), "corrected lesson in brief: {btxt}");
+    assert_eq!(cur.unwrap()["verification_status"], "observed", "verification_status column synced: {}", cur.unwrap());
+
+    // search: the re-rendered passage text must be what search indexes —
+    // the curated token is findable, the stale one is gone from the live head.
+    let (_, search) = post_key(&server.rest, "/v1/search", KEY_OWNER, json!({
+        "query": "quazzleplex compilation schema change", "project": "project-a", "include_debug": true
+    }));
+    let stxt = serde_json::to_string(&search).unwrap();
+    assert!(stxt.contains(&corrected_rev), "corrected revision must be retrievable by curated content: {stxt}");
+
+    // citation: opening the corrected revision's citation shows re-rendered text
+    let cit = {
+        let token = ganesh_core::citation::token_for(&format!("{corrected_rev}#p1"));
+        let (st, body) = get_key(&server.rest, &format!("/v1/citations/{token}"), KEY_OWNER);
+        assert_eq!(st, 200, "citation opens: {st} {body}");
+        serde_json::to_string(&body).unwrap()
+    };
+    assert!(cit.contains("quazzleplex"), "citation must carry re-rendered text: {cit}");
+    assert!(!cit.contains("zorblock ordering is unclear"), "stale typed text must not survive in citation: {cit}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn publish_targets_enforced_on_audience() {
+    // HIGH #5 regression: a project-a-only key without publish_targets cannot
+    // publish to public or an unapproved project; the key WITH publish_targets
+    // can publish to the approved target.
+    let dir = tmpdir("pubtargets");
+    let server = spawn_three_key_server(&dir);
+    let (es, _) = post_key(&server.rest, "/v1/evidence", KEY_AGENT, json!({
+        "event_id": "evt-pt-ev", "article_id": "art-pt-ev", "title": "deploy log",
+        "project": "project-a", "scope": "", "source_type": "log", "occurred_at": "2026-01-01",
+        "text": "The migration deploy ran in production. The integration suite went green after the pin update. Verbatim record."
+    }));
+    assert_eq!(es, 200);
+    let lesson = |event: &str, audience: Value| json!({
+        "event_id": event, "project": "project-a", "audience": audience,
+        "category": "task", "scope": "ops",
+        "use_when": "Use when testing publish targets",
+        "check_locally": "check", "what_was_tried": "tried", "outcome": "outcome",
+        "verification_status": "observed", "supports": ["ev-evt-pt-ev"],
+    });
+    // KEY_AONLY (no publish_targets): public and project-c both rejected
+    let (s1, _) = post_key(&server.rest, "/v1/lessons", KEY_AONLY, lesson("evt-pt-pub", json!(["public"])));
+    assert!(s1 == 403 || s1 == 400, "publish to public rejected for unapproved key: {s1}");
+    let (s2, _) = post_key(&server.rest, "/v1/lessons", KEY_AONLY, lesson("evt-pt-pc", json!(["project-c"])));
+    assert!(s2 == 403 || s2 == 400, "publish to project-c rejected for unapproved key: {s2}");
+    // KEY_AGENT has publish_targets ["project-b"]: approved target passes,
+    // unapproved target still fails.
+    let (s3, _) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, lesson("evt-pt-pb", json!(["project-b"])));
+    assert_eq!(s3, 200, "approved publish target accepted");
+    let (s4, _) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, lesson("evt-pt-pc2", json!(["project-c"])));
+    assert!(s4 == 403 || s4 == 400, "unapproved target rejected even for key with publish_targets: {s4}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_validation_errors_are_oracle_free() {
+    // HIGH/MED #6 regression: nonexistent revision vs private cross-project
+    // revision produce IDENTICAL status and message.
+    let dir = tmpdir("oracle");
+    let server = spawn_three_key_server(&dir);
+    // private evidence in project-a (invisible to KEY_BONLY)
+    let (es, ev) = post_key(&server.rest, "/v1/evidence", KEY_AGENT, json!({
+        "event_id": "evt-or-ev", "article_id": "art-or-ev", "title": "private deploy log",
+        "project": "project-a", "scope": "", "source_type": "log", "occurred_at": "2026-01-01",
+        "text": "Private project-a deploy record. The integration suite went green after the pin update. Verbatim."
+    }));
+    assert_eq!(es, 200);
+    let private_rev = ev["revision"].as_str().expect("evidence revision").to_string();
+    // project-b writer references (a) nonexistent support, (b) private project-a support
+    let lesson = |event: &str, sup: &str| json!({
+        "event_id": event, "project": "project-b", "category": "task", "scope": "ops",
+        "use_when": "Use when testing oracle freedom", "check_locally": "check",
+        "what_was_tried": "tried", "outcome": "outcome",
+        "verification_status": "observed", "supports": [sup],
+    });
+    let (st_non, body_non) = post_key(&server.rest, "/v1/lessons", KEY_BONLY, lesson("evt-or-non", "ev-does-not-exist"));
+    let (st_priv, body_priv) = post_key(&server.rest, "/v1/lessons", KEY_BONLY, lesson("evt-or-priv", &private_rev));
+    assert_eq!(st_non, st_priv, "identical status for nonexistent vs private: {st_non} vs {st_priv}");
+    // The uniform opaque template embeds only the caller-supplied id itself —
+    // nothing about existence, visibility or ownership. Both cases produce
+    // exactly that template, so the response cannot distinguish why the
+    // target is unusable.
+    assert_eq!(body_non["error"].as_str().unwrap_or(""), "support ev-does-not-exist is not usable", "opaque template: {:?}", body_non["error"]);
+    assert_eq!(body_priv["error"].as_str().unwrap_or(""), format!("support {private_rev} is not usable"), "opaque template: {:?}", body_priv["error"]);
+    // same for supersedes targets
+    let cp = |event: &str, target: &str| json!({
+        "event_id": event, "project": "project-b", "objective": "test",
+        "verification_status": "proposed", "supports": [], "supersedes": target,
+    });
+    let (st_non2, body_non2) = post_key(&server.rest, "/v1/checkpoints", KEY_BONLY, cp("evt-or-cpn", "cp-does-not-exist"));
+    let (st_priv2, body_priv2) = post_key(&server.rest, "/v1/checkpoints", KEY_BONLY, cp("evt-or-cpp", &private_rev));
+    assert_eq!(st_non2, st_priv2, "supersedes oracle: identical status");
+    assert!(body_non2["error"].as_str().unwrap_or("").starts_with("supersedes target cp-does-not-exist is not usable"), "opaque template: {:?}", body_non2["error"]);
+    assert_eq!(body_priv2["error"].as_str().unwrap_or(""), format!("supersedes target {private_rev} is not usable"), "opaque template: {:?}", body_priv2["error"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

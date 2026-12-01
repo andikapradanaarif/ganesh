@@ -131,6 +131,21 @@ pub async fn lesson_handler(
     let auth = authorize_writer(&state, key.as_deref());
     let spec: tier2::LessonSpec = serde_json::from_value(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("malformed lesson spec: {e}")}))))?;
+    // Standing sharing policy: publishing is disclosure, so every audience
+    // target must be explicitly authorized — owned (same-project writes are
+    // already authority-checked downstream) or listed in the key's
+    // publish_targets. "public" is never implicit in either set.
+    if !spec.audience.is_empty() {
+        let permitted = state.policy.publish_permitted(key.as_deref());
+        for target in &spec.audience {
+            let t = target.trim();
+            if !t.is_empty() && !permitted.iter().any(|p| p == t) {
+                return Err((StatusCode::FORBIDDEN, Json(json!({
+                    "error": format!("audience target {t:?} is not in this key's owned projects or publish_targets")
+                }))));
+            }
+        }
+    }
     let mut guard = state.store.lock().unwrap();
     match tier2::write_lesson(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {

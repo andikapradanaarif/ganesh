@@ -246,24 +246,131 @@ pub async fn correct_revision_handler(
         }
     }
 
+    // Tier-2 metadata carry-over, computed BEFORE the correction text so a
+    // typed-metadata curation can re-render what the record says. Three
+    // cases: (a) the owner supplies updated typed fields — merge, present
+    // keys replace and null deletes, validate write-time caps and required
+    // fields, sync the serving columns and re-render the passage text from
+    // the merged payload; (b) the owner rewrites content with new_text but
+    // supplies no typed update — the typed fields may now contradict the
+    // authoritative prose, so the payload surfaces the corrected text and
+    // marks the typed fields stale instead of serving contradictions;
+    // (c) scope-only correction — the typed payload carries unchanged
+    // because nothing it says was contradicted.
+    let predecessor_tier2: Option<(String, String, String, String, String, String)> = guard
+        .conn
+        .query_row(
+            "SELECT record_kind, category, use_when, check_locally, verification_status, payload_json FROM tier2_meta WHERE revision = ?1",
+            rusqlite::params![head],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )
+        .ok();
+    // (kind, category, payload_json, use_when_col, check_locally_col, vstatus_col)
+    let mut tier2_carry: Option<(String, String, String, String, String, String)> = None;
+    let mut rendered_replacement: Option<String> = None;
+    if let Some((kind, category, pred_uw, pred_cl, pred_vs, payload)) = predecessor_tier2 {
+        let mut obj: serde_json::Map<String, Value> = serde_json::from_str(&payload).ok().and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }).unwrap_or_default();
+        let type_edited = body.new_text.is_some();
+        match (&body.tier2_update, type_edited) {
+            (Some(update), _) => {
+                // The owner is explicitly curating typed state: any earlier
+                // corrected-text fallback (from a text-only correction up the
+                // lineage) is superseded by the typed projection, exactly as
+                // a first correction with typed updates never sets it.
+                obj.remove("corrected_text");
+                obj.remove("typed_fields_stale");
+                if let Value::Object(u) = update {
+                    for (k, v) in u {
+                        if v.is_null() {
+                            obj.remove(k);
+                        } else {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                // Validate the merged payload exactly as write time would:
+                // the same per-field byte caps, the same body cap on the
+                // re-rendered text, required fields present, and a valid
+                // verification status. A correction must never produce a
+                // record the write path itself would have rejected.
+                for (k, v) in obj.iter() {
+                    if let Some(s) = v.as_str() {
+                        if s.len() > ganesh_core::tier2::TIER2_FIELD_CAP {
+                            return Err((StatusCode::BAD_REQUEST, Json(json!({
+                                "error": format!("tier2_update field {k} is {} bytes, exceeding the {}-byte field cap", s.len(), ganesh_core::tier2::TIER2_FIELD_CAP)
+                            }))));
+                        }
+                    }
+                }
+                if let Some(vs) = obj.get("verification_status").and_then(Value::as_str) {
+                    if !ganesh_core::tier2::VALID_STATUSES.contains(&vs) {
+                        return Err((StatusCode::BAD_REQUEST, Json(json!({
+                            "error": format!("verification_status must be one of {}", ganesh_core::tier2::VALID_STATUSES.join("|"))
+                        }))));
+                    }
+                }
+                let rendered = match kind.as_str() {
+                    "lesson" => ganesh_core::tier2::render_lesson_payload(&obj),
+                    _ => ganesh_core::tier2::render_checkpoint_payload(&obj),
+                };
+                let Some(rendered) = rendered else {
+                    return Err((StatusCode::BAD_REQUEST, Json(json!({
+                        "error": "tier2_update would hollow out required typed fields — the record must keep its mandatory content"
+                    }))));
+                };
+                if rendered.len() > ganesh_core::tier2::LESSON_BODY_CAP {
+                    return Err((StatusCode::BAD_REQUEST, Json(json!({
+                        "error": format!("re-rendered body {} bytes exceeds the {}-byte cap", rendered.len(), ganesh_core::tier2::LESSON_BODY_CAP)
+                    }))));
+                }
+                rendered_replacement = Some(rendered);
+            }
+            (None, true) => {
+                obj.clear();
+                obj.insert("corrected_text".to_string(), json!(body.new_text.clone().unwrap_or_default()));
+                obj.insert("typed_fields_stale".to_string(), json!(true));
+            }
+            (None, false) => {}
+        }
+        let payload_out = serde_json::to_string(&Value::Object(obj.clone())).unwrap_or_else(|_| "{}".to_string());
+        // Serving columns sync FROM THE MERGED PAYLOAD — never blindly
+        // carried. Whatever briefs project, searches match and citations
+        // open, all three read the same typed state.
+        let col_uw = obj.get("use_when").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_uw);
+        let col_cl = obj.get("check_locally").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_cl);
+        let col_vs = obj.get("verification_status").and_then(Value::as_str).map(str::to_string).unwrap_or(pred_vs);
+        tier2_carry = Some((kind, category, payload_out, col_uw, col_cl, col_vs));
+    }
+
     // Compose the correction text: replacement, narrowed applicability note,
-    // or verbatim carry-over when only scope narrows.
+    // re-rendered typed payload for metadata curations, or verbatim
+    // carry-over when only scope narrows.
     let original_text: String = store::revision_passages(&guard, &head)
         .iter()
         .map(|(_, _, t)| t.clone())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let new_text = match (&body.new_text, &body.narrow_scope) {
+    let mut new_text = match (&body.new_text, &body.narrow_scope) {
         (Some(t), _) if !t.trim().is_empty() => t.clone(),
         (None, Some(scope)) if !scope.trim().is_empty() => original_text.clone(),
         // Typed-metadata curation is itself a correction dimension since the
-        // tier-2 payload carries served state: verbatim text carry-over, same
-        // as scope-only corrections.
+        // tier-2 payload carries served state.
         (None, _) if body.tier2_update.is_some() => original_text.clone(),
         _ => {
             return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "new_text, narrow_scope or tier2_update required"}))));
         }
     };
+    // Metadata curations re-render the searchable/citable passage text from
+    // the merged typed payload with the canonical formatter: /v1/brief,
+    // /v1/search and open_citation all project one and the same record.
+    if body.new_text.is_none() {
+        if let Some(rendered) = rendered_replacement {
+            new_text = rendered;
+        }
+    }
 
     // Lifecycle metadata comes from the chain HEAD, not the URL-named
     // revision: correcting through an older revision must not silently undo
@@ -348,56 +455,6 @@ pub async fn correct_revision_handler(
         auth.actor,
         body.reason.as_deref().unwrap_or("")
     );
-    // Tier-2 metadata carry-over, computed BEFORE the import so it commits in
-    // the same transaction. Three cases: (a) the owner supplies updated typed
-    // fields — merge, present keys replace and null deletes; (b) the owner
-    // rewrites content with new_text but supplies no typed update — the typed
-    // fields may now contradict the authoritative prose, so the payload
-    // surfaces the corrected text and marks the typed fields stale instead
-    // of serving contradictions; (c) scope-only correction — the typed
-    // payload carries unchanged because nothing it says was contradicted.
-    let predecessor_tier2: Option<(String, String, String, String, String, String)> = guard
-        .conn
-        .query_row(
-            "SELECT record_kind, category, use_when, check_locally, verification_status, payload_json FROM tier2_meta WHERE revision = ?1",
-            rusqlite::params![head],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-        )
-        .ok();
-    let tier2_carry: Option<(String, String, String)> = predecessor_tier2.and_then(|(kind, category, _uw, _cl, _vs, payload)| {
-        let mut obj: serde_json::Map<String, Value> = serde_json::from_str(&payload).ok().and_then(|v| match v {
-            Value::Object(m) => Some(m),
-            _ => None,
-        })?;
-        let type_edited = body.new_text.is_some();
-        match (&body.tier2_update, type_edited) {
-            (Some(update), _) => {
-                // The owner is explicitly curating typed state: any earlier
-                // corrected-text fallback (from a text-only correction up the
-                // lineage) is superseded by the typed projection, exactly as
-                // a first correction with typed updates never sets it.
-                obj.remove("corrected_text");
-                obj.remove("typed_fields_stale");
-                if let Value::Object(u) = update {
-                    for (k, v) in u {
-                        if v.is_null() {
-                            obj.remove(k);
-                        } else {
-                            obj.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-            }
-            (None, true) => {
-                obj.clear();
-                obj.insert("corrected_text".to_string(), json!(new_text));
-                obj.insert("typed_fields_stale".to_string(), json!(true));
-            }
-            (None, false) => {}
-        }
-        let payload_out = serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
-        Some((kind, category, payload_out))
-    });
     let outcome = {
         let store_ref: &mut Store = &mut guard;
         // Correction import, its audit record AND the tier-2 metadata
@@ -405,17 +462,11 @@ pub async fn correct_revision_handler(
         // unaudited correction or a corrected revision without its metadata.
         let carry = tier2_carry.clone();
         let new_rev = new_revision.clone();
-        let head_for_hook = head.clone();
         store_ref.import_snapshot_with_event_hook(&entry, &bytes, Some(("correct", &detail)), move |tx| {
-            if let Some((kind, category, payload)) = carry {
-                // use_when/check_locally/verification_status carry from the
-                // predecessor row; the payload reflects the merge or the
-                // corrected-text replacement computed above.
-                let (use_when, check_locally, vstatus): (String, String, String) = tx.query_row(
-                    "SELECT use_when, check_locally, verification_status FROM tier2_meta WHERE revision = ?1",
-                    rusqlite::params![head_for_hook],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                ).unwrap_or_default();
+            if let Some((kind, category, payload, use_when, check_locally, vstatus)) = carry {
+                // Columns were synced from the merged payload at composition
+                // time — the serving columns, the payload projection and the
+                // re-rendered passage text are one consistent typed state.
                 tx.execute(
                     "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     rusqlite::params![new_rev, kind, category, use_when, check_locally, vstatus, payload],
@@ -582,9 +633,24 @@ pub struct ValueQuery {
 
 /// Owner value view: deliveries, citation opens, reported uses and observed
 /// outcomes per revision, with unknown outcomes counted as unknown — never
-/// guessed. Visibility follows the one-access-decision rule: events for
-/// revisions this owner cannot see are excluded entirely, so restricted
-/// memory cannot leak even its existence through aggregate counts.
+/// guessed.
+///
+/// Visibility contract (the one-access-decision rule, strictly scoped to the
+/// caller's authorized projects):
+/// - Events attach to revisions visible to this caller. Revisions in
+///   unowned, unshared or revoked projects are excluded entirely — restricted
+///   memory cannot leak even its existence through aggregate counts.
+/// - HISTORICAL and SUPERSEDED revisions remain visible for owner value
+///   auditing on purpose: supersession retires a revision from current reads,
+///   not from the record of what was delivered and used. The revision rows
+///   still exist and remain visible, so their usage history stays auditable.
+/// - DELETED revisions are filtered out cleanly: deletion purges the
+///   revision row (retention compliance), and since visibility can no longer
+///   be established, their usage events drop out of the view entirely.
+///   Free-text notes on surviving rows are scrubbed to '[purged]' at
+///   deletion time.
+/// - A `project` filter outside the caller's authorized projects yields a
+///   clean empty result — never cross-project activity metadata.
 pub async fn value_handler(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -634,9 +700,14 @@ pub async fn value_handler(
         }
     }
     // Visibility + optional project filter. The project filter matches the
-    // activity context recorded on the event.
+    // activity context recorded on the event — and a filter outside the
+    // caller's authorized projects matches nothing, cleanly: auditing
+    // activity in a project the caller cannot read would leak cross-project
+    // activity metadata even when every revision rows is individually
+    // visible.
     let project_filter = q.project.as_deref().unwrap_or("").trim().to_string();
-    events.retain(|e| visible.contains(&e.2) && (project_filter.is_empty() || e.3 == project_filter));
+    let filter_permitted = project_filter.is_empty() || auth.projects.iter().any(|p| *p == project_filter);
+    events.retain(|e| visible.contains(&e.2) && filter_permitted && (project_filter.is_empty() || e.3 == project_filter));
 
     // Per-revision rollup.
     let mut per_rev: std::collections::BTreeMap<String, serde_json::Map<String, Value>> = std::collections::BTreeMap::new();

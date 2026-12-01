@@ -25,9 +25,9 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
     // publications explicitly addressed to this project. A lesson visible
     // only because the caller happens to hold the lesson's home project too
     // is NOT part of this project's brief — publication is the explicit act.
-    let mut rows: Vec<(String, String, String, String, String, String)> = Vec::new(); // revision, kind, category, verification_status, payload, project
+    let mut rows: Vec<(String, String, String, String, String, String, i64)> = Vec::new(); // revision, kind, category, verification_status, payload, project, rowid
     if let Ok(mut stmt) = store.conn.prepare(
-        "SELECT t.revision, t.record_kind, t.category, t.verification_status, t.payload_json, r.project, r.audience, r.scope, r.occurred_at, r.author, r.authority
+        "SELECT t.revision, t.record_kind, t.category, t.verification_status, t.payload_json, r.project, r.audience, r.scope, r.occurred_at, r.author, r.authority, r.rowid
          FROM tier2_meta t JOIN revisions r ON t.revision = r.revision"
     ) {
         if let Ok(mapped) = stmt.query_map(params![], |row| {
@@ -35,11 +35,12 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
                 row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get::<_, String>(8).unwrap_or_default(),
-                row.get::<_, String>(9)?, row.get::<_, i64>(10)?,
+                row.get::<_, String>(9)?, row.get::<_, i64>(10)?, row.get::<_, i64>(11)?,
             ))
         }) {
             for r in mapped.flatten() {
-                let (rev, kind, category, vstatus, payload, home, audience, rscope, _occ, _auth, _authz) = &r;
+                let (rev, kind, category, vstatus, payload, home, audience, rscope, _occ, _auth, _authz, rowid) = &r;
+                let rowid = *rowid;
                 if !analysis.eligible.contains_key(rev) {
                     continue;
                 }
@@ -56,12 +57,14 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
                 if !scope.is_empty() && !rscope.is_empty() && !rscope.eq_ignore_ascii_case(scope) {
                     continue;
                 }
-                rows.push((rev.clone(), kind.clone(), category.clone(), vstatus.clone(), payload.clone(), home.clone()));
+                rows.push((rev.clone(), kind.clone(), category.clone(), vstatus.clone(), payload.clone(), home.clone(), rowid));
             }
         }
     }
-    // Ordering: lessons and checkpoints both surface most-recent-first by
-    // occurred_at then revision for determinism.
+    // Ordering: newest-first by event time, ties broken by MONOTONIC
+    // insertion order (rowid) — never ascending lexical revision id, which
+    // inverts chronology for same-day checkpoints (cp-001 before cp-002
+    // would surface the stale one first).
     let meta_of = |rev: &str| analysis.eligible.get(rev).cloned();
     let mut checkpoints: Vec<Value> = Vec::new();
     let mut lessons: Vec<Value> = Vec::new();
@@ -73,19 +76,21 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
         vstatus: String,
         payload: String,
         occurred: String,
+        rowid: i64,
     }
     let mut ordered: Vec<Row> = rows
         .iter()
-        .map(|(rev, kind, category, vstatus, payload, _home)| Row {
+        .map(|(rev, kind, category, vstatus, payload, _home, rowid)| Row {
             revision: rev.clone(),
             kind: kind.clone(),
             category: category.clone(),
             vstatus: vstatus.clone(),
             payload: payload.clone(),
             occurred: meta_of(rev).and_then(|m| m.occurred_at).unwrap_or_default(),
+            rowid: *rowid,
         })
         .collect();
-    ordered.sort_by(|a, b| b.occurred.cmp(&a.occurred).then_with(|| a.revision.cmp(&b.revision)));
+    ordered.sort_by(|a, b| b.occurred.cmp(&a.occurred).then_with(|| b.rowid.cmp(&a.rowid)));
     for row in &ordered {
         let rev = &row.revision;
         let meta = meta_of(rev);
@@ -326,6 +331,7 @@ mod brief_tests {
 
     fn write_cp(store: &mut Store, event: &str, objective: &str, actor: &str) -> String {
         let spec = CheckpointSpec {
+            occurred_at: None,
             event_id: event.into(), project: "project-a".into(), scope: String::new(),
             objective: objective.into(),
             completed_work: Some("did things".into()),
@@ -361,6 +367,7 @@ mod brief_tests {
     fn unknown_fields_omitted_never_invented() {
         let mut store = mem_store();
         let spec = CheckpointSpec {
+            occurred_at: None,
             event_id: "evt-sparse".into(), project: "project-a".into(), scope: String::new(),
             objective: "minimal".into(),
             completed_work: None, last_verified_action: None, blocker: None,
@@ -396,6 +403,7 @@ mod brief_tests {
         let mut store = mem_store();
         let old = write_cp(&mut store, "evt-old", "old objective", "laptop-a");
         let mut spec = CheckpointSpec {
+            occurred_at: None,
             event_id: "evt-newer".into(), project: "project-a".into(), scope: String::new(),
             objective: "new objective".into(),
             completed_work: None, last_verified_action: None, blocker: None,
@@ -417,6 +425,7 @@ mod brief_tests {
         t1(&mut store, "ev-hidden", "project-a", "private backing text");
         let spec = LessonSpec {
             event_id: "evt-xlesson".into(), project: "project-a".into(),
+            occurred_at: None,
             audience: vec!["project-b".into()], category: "task".into(), scope: "deploy".into(),
             use_when: "Use when the generated client breaks".into(),
             check_locally: "check schema version".into(),
@@ -442,6 +451,7 @@ mod brief_tests {
         let mut store = mem_store();
         let spec = LessonSpec {
             event_id: "evt-homely".into(), project: "project-a".into(),
+            occurred_at: None,
             audience: vec![], category: "user".into(), scope: "reviews".into(),
             use_when: "Use when reviewing rust code".into(),
             check_locally: "check clippy".into(),
@@ -462,6 +472,7 @@ mod brief_tests {
         // Write many lessons to force shedding.
         for i in 0..30 {
             let spec = LessonSpec {
+                occurred_at: None,
                 event_id: format!("evt-many-{i}"), project: "project-a".into(),
                 audience: vec![], category: "task".into(), scope: "s".into(),
                 use_when: format!("Use when situation number {i} arises in the workspace"),

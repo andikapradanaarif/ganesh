@@ -36,6 +36,12 @@ pub struct KeyEntry {
     /// Owner keys may use the owner inspection/correction/deletion API and UI.
     #[serde(default)]
     pub owner: bool,
+    /// The owner's standing sharing rule: projects this key may publish
+    /// tier-2 lessons TO. Publishing is disclosure — an audience target
+    /// outside owned_projects ∪ publish_targets is rejected, so writing in
+    /// one project can never leak distilled memory into an unapproved one.
+    #[serde(default)]
+    pub publish_targets: Vec<String>,
 }
 
 impl Policy {
@@ -60,6 +66,23 @@ impl Policy {
     /// legitimately administers public content must list "public" explicitly.
     pub fn owned_projects(&self, key: Option<&str>) -> Vec<String> {
         key.and_then(|k| self.keys.get(k)).map(|e| e.projects.clone()).unwrap_or_default()
+    }
+
+    /// Standing sharing authority: owned projects plus the owner's explicit
+    /// publish targets. Every lesson audience entry must be in this set —
+    /// "public" is never implicit here either.
+    pub fn publish_permitted(&self, key: Option<&str>) -> Vec<String> {
+        key.and_then(|k| self.keys.get(k))
+            .map(|e| {
+                let mut v = e.projects.clone();
+                for t in &e.publish_targets {
+                    if !v.contains(t) {
+                        v.push(t.clone());
+                    }
+                }
+                v
+            })
+            .unwrap_or_default()
     }
 }
 

@@ -125,7 +125,7 @@ pub fn run_handoff() -> i32 {
     std::fs::write(&policy_path, serde_json::to_string_pretty(&json!({
         "keys": {
             KEY_LAPTOP: { "installation": "laptop-a", "projects": ["project-a"] },
-            KEY_SERVER: { "installation": "server-a", "projects": ["project-a", "project-b"] },
+            KEY_SERVER: { "installation": "server-a", "projects": ["project-a", "project-b"], "publish_targets": ["project-b"] },
             KEY_B:      { "installation": "server-b", "projects": ["project-b"] },
             KEY_OWNER:  { "installation": "owner", "projects": ["project-a", "project-b"], "owner": true }
         }

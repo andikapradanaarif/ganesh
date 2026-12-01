@@ -1096,7 +1096,13 @@ fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&
     // and only when a support-linked tier-2 record is even present in base.
     let mut home_grounded: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
     if depth == 0 {
-        let homes_needed: std::collections::HashSet<String> = base
+        // Homes are needed for every visible+temporal tier-2 revision with
+        // support links — INCLUDING superseded ones. A recipient must be
+        // able to open the historical citation to a superseded publication
+        // (marked superseded) exactly while its backing evidence remains
+        // valid in the home project; dropping superseded revisions here
+        // would kill those citations outright.
+        let homes_needed: std::collections::HashSet<String> = unfiltered
             .keys()
             .filter(|rev| tier2_home.contains_key(*rev))
             .filter(|rev| support_links.get(*rev).map_or(false, |s| !s.is_empty()))
@@ -1133,6 +1139,34 @@ fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&
             _ => true,
         }
     });
+    // Superseded tier-2 publications never reached the retain loop above
+    // (superseded revisions leave base before support validation), but their
+    // historical citations must keep resolving while their backing evidence
+    // remains valid in the home project. Validate them against the same
+    // reader-relative-or-home-grounded support rule; revoked, deleted and
+    // unsupported ones fail here exactly as live revisions do.
+    if depth == 0 {
+        for rev in unfiltered.keys() {
+            if base.contains_key(rev) || !tier2_home.contains_key(rev) {
+                continue;
+            }
+            let sups = match support_links.get(rev) {
+                Some(s) if !s.is_empty() => s,
+                _ => continue,
+            };
+            if sups.iter().any(|sup| grounded.contains(sup)) {
+                tier2_home_supported.insert(rev.clone());
+                continue;
+            }
+            if let Some(home) = tier2_home.get(rev) {
+                if let Some(hg) = home_grounded.get(home) {
+                    if sups.iter().any(|sup| hg.contains(sup)) {
+                        tier2_home_supported.insert(rev.clone());
+                    }
+                }
+            }
+        }
+    }
     // Grounded stays strictly reader-relative. Home-grounded private support
     // revisions are NOT unioned in: the union would let an unrelated revoked
     // non-tier-2 claim in the home project pass citation support-validation
@@ -1282,7 +1316,21 @@ fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<usize, Stor
         params![revision, crate::types::now_iso()],
     )?;
     conn.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
-    conn.execute("DELETE FROM supports WHERE claim_revision = ?1 OR support_revision = ?1", params![revision])?;
+    // Outgoing support links (this revision's own claims) die with it, but
+    // INCOMING links — dependents naming this revision as their support —
+    // must survive as dangling references. The support they required no
+    // longer exists in revisions/grounded, so every dependent fails closed:
+    // a lesson whose last backing evidence is deleted withdraws everywhere
+    // instead of silently losing its grounding requirement.
+    conn.execute("DELETE FROM supports WHERE claim_revision = ?1", params![revision])?;
+    // Tier-2 typed metadata is content: purged with the revision, same
+    // transaction — a deleted lesson must leave no typed residue behind.
+    conn.execute("DELETE FROM tier2_meta WHERE revision = ?1", params![revision])?;
+    // Usage-ledger rows keep their shape (deliveries and outcomes are
+    // historical fact needed for honest value auditing) but user-supplied
+    // free-text notes are content and purged with the source — same
+    // retention contract as tombstones: linkage survives, content does not.
+    conn.execute("UPDATE usage_events SET detail = '[purged]' WHERE revision = ?1 AND detail != ''", params![revision])?;
     conn.execute("DELETE FROM revisions WHERE revision = ?1", params![revision])?;
     conn.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'delete', ?2, ?3)",
