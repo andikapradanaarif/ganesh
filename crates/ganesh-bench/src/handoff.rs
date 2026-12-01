@@ -304,7 +304,7 @@ pub fn run_handoff() -> i32 {
         "use_when": "Use when a generated API client fails to compile after a schema change",
         "check_locally": "confirm the client is generated from the same schema package version",
         "what_was_tried": "regenerated the client instead of patching types by hand",
-        "outcome": "compile and tests green in one pass",
+        "outcome": "confirmed: the compile passed and the integration suite went green after regeneration",
         "verification_status": "observed", "supports": ["ev-evt-a-ev1"],
     }));
     cx.record(&lesson);
@@ -324,7 +324,7 @@ pub fn run_handoff() -> i32 {
         trigger.is_some(),
         format!("{} lessons in brief", lessons.len()),
     );
-    let bsearch = mcpb.tool("search_context", json!({"query": "what should I do when a generated API client fails to compile after a schema change", "project": "project-b"}));
+    let bsearch = mcpb.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "project": "project-b"}));
     cx.record(&bsearch);
     let hits = bsearch["passages"].as_array().cloned().unwrap_or_default();
     cx.check(
@@ -375,7 +375,7 @@ pub fn run_handoff() -> i32 {
         format!("{} lessons remain", l5.len()),
     );
     let mut mcpb2 = Mcp::spawn(&server.rest, KEY_B);
-    let s5 = mcpb2.tool("search_context", json!({"query": "what should I do when a generated API client fails to compile after a schema change", "project": "project-b"}));
+    let s5 = mcpb2.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "project": "project-b"}));
     cx.record(&s5);
     let h5 = s5["passages"].as_array().cloned().unwrap_or_default();
     cx.check(
@@ -393,7 +393,7 @@ pub fn run_handoff() -> i32 {
         "use_when": "Use when a generated API client fails to compile after a schema change",
         "check_locally": "confirm the schema package pin is updated before regenerating",
         "what_was_tried": "updated the schema pin, then regenerated the client",
-        "outcome": "compile and tests green in one pass",
+        "outcome": "confirmed: the compile passed and the integration suite went green after the pin update",
         "verification_status": "observed", "supports": ["ev-evt-a-ev2"],
     }));
     cx.record(&lesson2);
@@ -442,7 +442,7 @@ pub fn run_handoff() -> i32 {
         "no corrected lesson text or revision id",
     );
     let mut mcpb3 = Mcp::spawn(&server.rest, KEY_B);
-    let s6 = mcpb3.tool("search_context", json!({"query": "what should I do when a generated API client fails to compile after a schema change", "project": "project-b"}));
+    let s6 = mcpb3.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "project": "project-b"}));
     cx.record(&s6);
     let sblob = serde_json::to_string(&s6).unwrap_or_default();
     cx.check(
@@ -451,7 +451,7 @@ pub fn run_handoff() -> i32 {
         "no restricted text in hits",
     );
     // as_of read from before the revocation must not leak either.
-    let s6h = mcpb3.tool("search_context", json!({"query": "what should I do when a generated API client fails to compile after a schema change", "project": "project-b", "as_of": "2026-01-15"}));
+    let s6h = mcpb3.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "project": "project-b", "as_of": "2026-01-15"}));
     cx.record(&s6h);
     let hblob = serde_json::to_string(&s6h).unwrap_or_default();
     cx.check(

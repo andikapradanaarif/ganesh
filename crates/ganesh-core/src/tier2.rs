@@ -979,4 +979,65 @@ mod tier2_tests {
         let elig_a = eligible_revisions(&store, &vis_a(), "", "");
         assert!(elig_a.contains_key("m2-claim"), "home reader still grounded");
     }
+
+    #[test]
+    fn audience_only_eligibility_includes_published_lesson() {
+        let mut store = mem_store();
+        // tier-1 evidence in project-a (private)
+        let spec = EvidenceSpec {
+            event_id: "evp1".into(), article_id: "artp1".into(), title: "t".into(),
+            project: "project-a".into(), scope: String::new(), source_type: "log".into(),
+            occurred_at: "2026-01-15".into(), text: "the generated client failed to compile after the schema change and regeneration fixed it".into(),
+            supersedes: None, supersede_mode: String::new(), claim_key: String::new(),
+        };
+        let owned = vec!["project-a".to_string(), "project-b".to_string()];
+        write_evidence(&mut store, &spec, "test", &owned, &owned).expect("evidence");
+        // lesson in project-a, audience project-b, backed by the private evidence
+        let lspec = LessonSpec {
+            event_id: "lp1".into(), project: "project-a".into(), audience: vec!["project-b".into()],
+            category: "task".into(), scope: "generated-clients".into(),
+            use_when: "Use when a generated API client fails to compile after a schema change".into(),
+            check_locally: "check pin".into(), what_was_tried: "regenerated".into(),
+            outcome: "green".into(), verification_status: "proposed".into(),
+            supports: vec!["ev-evp1".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
+        };
+        write_lesson(&mut store, &lspec, "test", &owned, &owned).expect("lesson");
+        // audience-only caller: project-b only
+        let bonly = vec!["project-b".to_string()];
+        let elig = eligible_revisions(&store, &bonly, "2026-12-01", "");
+        eprintln!("eligible for project-b-only: {:?}", elig.keys().collect::<Vec<_>>());
+        assert!(elig.contains_key("ls-lp1"), "published lesson must be eligible for audience-only caller");
+        assert!(!elig.contains_key("ev-evp1"), "private evidence must NOT be eligible");
+    }
+
+    #[test]
+    fn audience_only_search_surfaces_published_lesson() {
+        let mut store = mem_store();
+        let spec = EvidenceSpec {
+            event_id: "evp2".into(), article_id: "artp2".into(), title: "deploy log".into(),
+            project: "project-a".into(), scope: String::new(), source_type: "log".into(),
+            occurred_at: "2026-01-15".into(), text: "Deploy log. The generated client failed to compile after the schema change. We regenerated the client from the updated schema package instead of patching types by hand. After regeneration the compile passed and the integration suite went green in one pass.".into(),
+            supersedes: None, supersede_mode: String::new(), claim_key: String::new(),
+        };
+        let owned = vec!["project-a".to_string(), "project-b".to_string()];
+        write_evidence(&mut store, &spec, "test", &owned, &owned).expect("evidence");
+        let lspec = LessonSpec {
+            event_id: "lp2".into(), project: "project-a".into(), audience: vec!["project-b".into()],
+            category: "task".into(), scope: "generated-clients".into(),
+            use_when: "Use when a generated API client fails to compile after a schema change".into(),
+            check_locally: "confirm the client is generated from the same schema package version".into(),
+            what_was_tried: "regenerated the client instead of patching types by hand".into(),
+            outcome: "confirmed: the compile passed and the integration suite went green after regeneration".into(), verification_status: "observed".into(),
+            supports: vec!["ev-evp2".into()], supersedes: None, claim_key: String::new(), inline_evidence: None,
+        };
+        write_lesson(&mut store, &lspec, "test", &owned, &owned).expect("lesson");
+        store.rebuild_index().expect("rebuild");
+        let bonly = vec!["project-b".to_string()];
+        let cfg = crate::search::RetrievalConfig::default();
+        let resp = crate::search::search_full(&store, "generated API client compile schema change regeneration", &bonly, "2026-12-01", 3, "", &cfg);
+        eprintln!("status={} npassages={}", resp.status, resp.passages.len());
+        assert_eq!(resp.status, "ok", "topical query must surface the published lesson for the audience-only caller");
+        assert!(resp.passages.iter().any(|p| p.revision == "ls-lp2"));
+        eprintln!("revisions in hits: {:?}", resp.passages.iter().map(|p| p.revision.clone()).collect::<Vec<_>>());
+    }
 }
