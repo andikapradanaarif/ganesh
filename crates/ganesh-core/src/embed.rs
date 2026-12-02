@@ -96,6 +96,9 @@ fn encode_text(tok: &Tokenizer, text: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
 /// Returns one L2-normalized 384-dim vector per input (CLS pooling).
 /// None when the model is unavailable.
 pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    if let Some(backend) = crate::models::embedder_override() {
+        return backend.embed_batch(texts);
+    }
     crate::models::Embedder::embed_batch(MODEL.get_or_init(load).as_ref()?, texts)
 }
 
@@ -186,6 +189,9 @@ impl crate::models::Embedder for LocalEmbedder {
 /// prefixed while passages stay unprefixed. The prefix is env-configurable so
 /// model swaps stay clean (set GANESH_EMBED_QUERY_PREFIX="" to disable).
 pub fn embed_query(query: &str) -> Option<Vec<f32>> {
+    if let Some(backend) = crate::models::embedder_override() {
+        return backend.embed_query(query);
+    }
     crate::models::Embedder::embed_query(MODEL.get_or_init(load).as_ref()?, query)
 }
 

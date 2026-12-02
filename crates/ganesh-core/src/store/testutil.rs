@@ -16,7 +16,7 @@ pub fn test_inject_audit_row(store: &Store, rowid: Option<i64>, ts: &str, event:
                     "INSERT INTO audit_events (rowid, ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![id, ts, event, revision, detail],
                 )
-                .ok();
+                .expect("fixture audit row injection must succeed");
         }
         None => {
             store
@@ -25,7 +25,7 @@ pub fn test_inject_audit_row(store: &Store, rowid: Option<i64>, ts: &str, event:
                     "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
                     params![ts, event, revision, detail],
                 )
-                .ok();
+                .expect("fixture audit row injection must succeed");
         }
     }
 }
@@ -33,7 +33,7 @@ pub fn test_inject_audit_row(store: &Store, rowid: Option<i64>, ts: &str, event:
 /// Simulate total embedding loss (crash before batch completion).
 #[doc(hidden)]
 pub fn test_delete_all_embeddings(store: &Store) {
-    store.conn.execute("DELETE FROM embeddings", []).ok();
+    store.conn.execute("DELETE FROM embeddings", []).expect("fixture embedding deletion must succeed");
 }
 
 /// Simulate partial embedding loss of the first `limit` rows.
@@ -42,7 +42,7 @@ pub fn test_delete_some_embeddings(store: &Store, limit: i64) {
     store
         .conn
         .execute("DELETE FROM embeddings WHERE rowid IN (SELECT rowid FROM embeddings LIMIT ?1)", params![limit])
-        .ok();
+        .expect("fixture partial embedding deletion must succeed");
 }
 
 /// Simulate watermark loss (store indexed before watermark bookkeeping).
@@ -51,19 +51,20 @@ pub fn test_clear_embedding_watermarks(store: &Store) {
     store
         .conn
         .execute("DELETE FROM kv_meta WHERE key IN ('embed_dim', 'embed_model')", [])
-        .ok();
+        .expect("fixture watermark deletion must succeed");
 }
 
 /// Simulate a truncated embedding blob in the first row.
 #[doc(hidden)]
 pub fn test_truncate_first_embedding(store: &Store) {
-    store
+    let affected = store
         .conn
         .execute(
             "UPDATE embeddings SET vector = substr(vector, 1, length(vector) - 4) WHERE rowid IN (SELECT rowid FROM embeddings LIMIT 1)",
             [],
         )
-        .ok();
+        .expect("fixture embedding truncation must succeed");
+    assert_eq!(affected, 1, "fixture corruption must not no-op — the test is vacuous otherwise");
 }
 
 /// Simulate a pre-fix row written with raw key material in the author column.
@@ -72,5 +73,5 @@ pub fn test_set_revision_author(store: &Store, revision: &str, author: &str) {
     store
         .conn
         .execute("UPDATE revisions SET author = ?1 WHERE revision = ?2", params![author, revision])
-        .ok();
+        .expect("fixture author rewrite must succeed");
 }

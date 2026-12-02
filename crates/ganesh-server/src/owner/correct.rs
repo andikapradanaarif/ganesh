@@ -488,20 +488,18 @@ pub async fn correct_revision_handler(
         // Correction import, its audit record AND the tier-2 metadata
         // carry-over commit in one transaction — a crash can never leave an
         // unaudited correction or a corrected revision without its metadata.
-        let carry = tier2_carry.clone();
-        let new_rev = new_revision.clone();
-        store_ref.import_snapshot_with_event_hook(&entry, &bytes, Some(("correct", &detail)), move |tx| {
-            if let Some((kind, category, payload, use_when, check_locally, vstatus)) = carry {
-                // Columns were synced from the merged payload at composition
-                // time — the serving columns, the payload projection and the
-                // re-rendered passage text are one consistent typed state.
-                tx.execute(
-                    "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![new_rev, kind, category, use_when, check_locally, vstatus, payload],
-                ).map_err(ganesh_core::store::StoreError::Sqlite)?;
+        let meta = tier2_carry.clone().map(|(kind, category, payload, use_when, check_locally, vstatus)| {
+            ganesh_core::store::Tier2MetaWrite {
+                revision: new_revision.clone(),
+                record_kind: kind,
+                category,
+                use_when,
+                check_locally,
+                verification_status: vstatus,
+                payload_json: payload,
             }
-            Ok(())
-        })
+        });
+        store_ref.import_snapshot_with_tier2_meta(&entry, &bytes, Some(("correct", &detail)), meta)
     };
     match outcome {
         Ok(_) => {

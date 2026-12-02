@@ -242,9 +242,9 @@ fn composed_id(kind: &str, project: &str, event_id: &str) -> String {
 fn validate_article_namespace_tx(conn: &rusqlite::Connection, article_id: &str, project: &str) -> Result<(), Tier2Error> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT project FROM revisions WHERE article_id = ?1"
-    ).map_err(crate::store::StoreError::Sqlite).map_err(Tier2Error::Store)?;
+    ).map_err(crate::store::StoreError::from).map_err(Tier2Error::Store)?;
     let projects: Vec<String> = stmt.query_map(params![article_id], |r| r.get::<_, String>(0))
-        .map_err(crate::store::StoreError::Sqlite).map_err(Tier2Error::Store)?
+        .map_err(crate::store::StoreError::from).map_err(Tier2Error::Store)?
         .flatten().collect();
     if projects.iter().any(|p| p != project) {
         return Err(Tier2Error::Validation(format!(
@@ -351,7 +351,7 @@ fn idempotency_check(store: &Store, project: &str, event_id: &str, payload_hash:
     ) {
         Ok(r) => Some(r),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => return Err(Tier2Error::Store(crate::store::StoreError::Sqlite(e))),
+        Err(e) => return Err(Tier2Error::Store(crate::store::StoreError::from(e))),
     };
     match row {
         None => Ok(None),
@@ -365,7 +365,7 @@ fn idempotency_check(store: &Store, project: &str, event_id: &str, payload_hash:
                 "SELECT COUNT(*) FROM revisions WHERE revision = ?1",
                 params![revision],
                 |r| r.get(0),
-            ).map_err(crate::store::StoreError::Sqlite).map_err(Tier2Error::Store)?;
+            ).map_err(crate::store::StoreError::from).map_err(Tier2Error::Store)?;
             if alive == 0 {
                 return Err(Tier2Error::Gone(event_id.to_string(), revision));
             }
@@ -504,7 +504,7 @@ impl std::fmt::Display for Tier2Error {
 
 impl From<rusqlite::Error> for Tier2Error {
     fn from(e: rusqlite::Error) -> Self {
-        Tier2Error::Store(StoreError::Sqlite(e))
+        Tier2Error::Store(StoreError::from(e))
     }
 }
 

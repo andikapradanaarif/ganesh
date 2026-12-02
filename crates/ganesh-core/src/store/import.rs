@@ -99,6 +99,20 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
     Ok(())
 }
 
+/// Typed tier-2 metadata carried into a correction import. Owner corrections
+/// pass this so the corrected revision and its metadata row commit in the
+/// same transaction — the public API exposes typed data only, never the raw
+/// connection.
+pub struct Tier2MetaWrite {
+    pub revision: String,
+    pub record_kind: String,
+    pub category: String,
+    pub use_when: String,
+    pub check_locally: String,
+    pub verification_status: String,
+    pub payload_json: String,
+}
+
 impl Store {
     /// Import one snapshot. Verifies the manifest digest, segments the bytes and
     /// records revision, passages and citations in one transaction. Reimporting the
@@ -113,20 +127,21 @@ impl Store {
     /// this so the correction and its audit record commit or roll back
     /// together. `extra` is (event, detail).
     pub fn import_snapshot_with_event(&mut self, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportOutcome, StoreError> {
-        self.import_snapshot_with_event_hook(entry, bytes, extra, |_| Ok(()))
+        self.import_snapshot_with_tier2_meta(entry, bytes, extra, None)
     }
 
-    /// Import exactly like `import_snapshot_with_event`, additionally running
-    /// `hook` INSIDE the same transaction — owner corrections use this to
-    /// carry tier-2 typed metadata atomically, so a crash can never commit
-    /// the corrected revision without its metadata row (or vice versa).
-    /// Hook errors abort the transaction; nothing is discarded.
-    pub fn import_snapshot_with_event_hook(
+    /// Import exactly like `import_snapshot_with_event`, additionally writing
+    /// the tier-2 metadata row INSIDE the same transaction — owner corrections
+    /// use this to carry typed metadata atomically, so a crash can never commit
+    /// the corrected revision without its metadata row (or vice versa). The
+    /// operation is typed data in, typed result out: the raw connection never
+    /// crosses the core boundary.
+    pub fn import_snapshot_with_tier2_meta(
         &mut self,
         entry: &ManifestEntry,
         bytes: &[u8],
         extra: Option<(&str, &str)>,
-        hook: impl FnOnce(&Connection) -> Result<(), StoreError>,
+        tier2_meta: Option<Tier2MetaWrite>,
     ) -> Result<ImportOutcome, StoreError> {
         let actual = citation::sha256_hex(bytes);
         if actual != entry.sha256 {
@@ -220,7 +235,15 @@ impl Store {
         };
         let tx = self.conn.transaction()?;
         import_rows_tx(&tx, entry, bytes, extra)?;
-        hook(&tx)?;
+        if let Some(m) = tier2_meta {
+            // Columns were synced from the merged payload at composition time
+            // — the serving columns, the payload projection and the re-rendered
+            // passage text are one consistent typed state.
+            tx.execute(
+                "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![m.revision, m.record_kind, m.category, m.use_when, m.check_locally, m.verification_status, m.payload_json],
+            )?;
+        }
         tx.commit()?;
         Ok(ImportOutcome::Imported { passages: n })
     }

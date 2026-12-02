@@ -6,6 +6,7 @@ pub mod import;
 pub mod eligibility;
 pub mod delete;
 pub mod owner_queries;
+#[cfg(feature = "testutil")]
 pub mod testutil;
 #[cfg(test)]
 mod tests;
@@ -14,12 +15,33 @@ pub use import::*;
 pub use eligibility::*;
 pub use delete::*;
 pub use owner_queries::*;
+#[cfg(feature = "testutil")]
 pub use testutil::*;
 
 
+/// Opaque SQLite driver error. The encapsulation boundary is real: the type
+/// deliberately hides the rusqlite representation so the persistence engine
+/// is not part of the core crate's public API — downstream consumers can
+/// display or propagate it, never destructure or construct it.
+pub struct SqliteError(pub(crate) rusqlite::Error);
+
+impl fmt::Debug for SqliteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for SqliteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SqliteError {}
+
 #[derive(Debug)]
 pub enum StoreError {
-    Sqlite(rusqlite::Error),
+    Sqlite(SqliteError),
     /// Lifecycle window dates must be real calendar dates — malformed strings
     /// silently corrupt visibility ordering because windows compare lexicographically.
     InvalidLifecycleDate { revision: String, field: String, value: String },
@@ -37,7 +59,7 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
+            StoreError::Sqlite(e) => write!(f, "sqlite: {}", e.0),
             StoreError::InvalidLifecycleDate { revision, field, value } => {
                 write!(f, "invalid lifecycle date for {revision}: {field} = {value:?} is not a real calendar date")
             }
@@ -59,7 +81,7 @@ impl std::error::Error for StoreError {}
 
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
-        StoreError::Sqlite(e)
+        StoreError::Sqlite(SqliteError(e))
     }
 }
 

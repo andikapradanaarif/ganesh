@@ -94,6 +94,9 @@ fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &
 /// Score a batch of (question, passage) pairs sharing one question in a
 /// single padded forward pass. None when the model is unavailable.
 pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    if let Some(backend) = crate::models::reranker_override() {
+        return backend.score_batch(question, passages);
+    }
     crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages)
 }
 

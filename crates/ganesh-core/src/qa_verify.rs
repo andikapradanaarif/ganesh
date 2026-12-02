@@ -78,6 +78,9 @@ pub struct QaVerdict {
 
 /// Verify one (question, passage) pair. None when the model is unavailable.
 pub fn verify_pair(question: &str, passage: &str) -> Option<QaVerdict> {
+    if let Some(backend) = crate::models::verifier_override() {
+        return backend.verify_pair(question, passage);
+    }
     crate::models::QaVerifier::verify_pair(MODEL.get_or_init(load).as_ref()?, question, passage)
 }
 

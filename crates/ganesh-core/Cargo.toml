@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Corruption-injection helpers for integration tests in downstream
+# crates. Never enabled in production builds: downstream crates turn it on
+# through dev-dependencies only.
+testutil = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

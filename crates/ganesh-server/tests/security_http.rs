@@ -603,6 +603,11 @@ fn startup_rebuilds_when_embedding_blob_malformed() {
         let passages: i64 = store.passage_count().unwrap();
         assert_eq!(emb_before, passages, "first boot establishes completeness");
         ganesh_core::store::test_truncate_first_embedding(&store);
+        // Precondition proof: the corruption really exists before restart —
+        // without this the post-restart assertions cannot distinguish repair
+        // from a fixture that never corrupted anything.
+        let dim_pre: usize = ganesh_core::store::kv_meta_get(&store, "embed_dim").and_then(|v| v.parse().ok()).expect("watermark");
+        assert_eq!(ganesh_core::store::malformed_embedding_count(&store, (dim_pre * 4) as i64), 1, "exactly one malformed row must exist pre-restart");
     }
     let _server = spawn_server(&db, &policy);
 
