@@ -91,13 +91,16 @@ ganesh-capture checkpoint \
   --next-step "reproduce locally with --nocapture" \
   --workspace-rev "ca6bc53" \
   --verification-status observed \
-  --supports ev-project-a-evt-deploy-log-1 \
+  --supports ev-9-project-a-evt-deploy-log-1 \
   --url http://127.0.0.1:4315
 ```
 
 Support references use the project-namespaced revision shape
-`<kind>-<project>-<event-id>` — an evidence write with `--event-id
-evt-deploy-log-1` in `project-a` is cited as `ev-project-a-evt-deploy-log-1`.
+`<kind>-<len>-<project>-<event-id>`, where `<len>` is the project's byte
+length — the length prefix keeps the composition injective for hyphenated
+segments (project `service` + event `api-deploy` can never collide with
+project `service-api` + event `deploy`). An evidence write with `--event-id
+evt-deploy-log-1` in `project-a` is cited as `ev-9-project-a-evt-deploy-log-1`.
 
 `--url` attempts an immediate flush; without it (or when offline) the event
 stays `captured_locally` until the next flush. Capture is safe to script into
@@ -139,7 +142,7 @@ ganesh-capture lesson \
   --what-was-tried "regenerated the client instead of patching types by hand" \
   --outcome "compile and tests green in one pass" \
   --verification-status observed \
-  --supports ev-project-a-evt-schema-break-1
+  --supports ev-9-project-a-evt-schema-break-1
 ```
 
 The recipient in `project-b` sees the lesson text and its citation — never
@@ -158,6 +161,10 @@ delivered and ignored still counts as delivered.
 ## Chronology note
 
 The MCP write tools deliberately do not expose `occurred_at`: MCP-written records carry server-now chronology, which is correct for real-time agents. Honest historical chronology flows through `ganesh-capture` (offline capture stamps) or the REST write endpoints directly — use those when replaying offline batches where original ordering matters.
+
+## Telemetry attribution for multi-project keys
+
+Delivery and citation telemetry attribute to the project the agent is acting for. Single-project credentials are unambiguous and need nothing. A credential holding **multiple projects** should pass `active_project` on `search_context` and `open_citation` — without it, deliveries record an honest `"unknown"` recipient rather than a guessed project, and the owner's per-project value view cannot count the handoff. `active_project` is telemetry-only: it never widens or narrows what the caller can read, and it must be a project the credential owns (400 otherwise).
 
 ## Sharing and authority notes for operators
 

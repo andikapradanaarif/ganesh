@@ -332,6 +332,13 @@ async fn search_handler(
     // fallback. No request field can widen the project set.
     let key = key_from_headers(&headers, req.key.as_deref());
     let projects = state.policy.resolve(key.as_deref());
+    // active_project attestation is validated before ANY search work: the
+    // check is independent of results, and an invalid attestation is a
+    // client bug that must fail loudly even when the query would have
+    // returned insufficient_context or zero hits.
+    if req.active_project.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref())?;
+    }
     // Historical reads must be date-formatted; arbitrary strings would be
     // lexicographically compared with undefined boundary semantics.
     if let Some(a) = req.as_of.as_deref() {
@@ -416,21 +423,11 @@ async fn search_handler(
                         if t.is_empty() { "agent".to_string() } else { t.to_string() }
                     })
                     .unwrap_or_else(|| "agent".to_string());
-                // Validate the attestation once, upfront — the check is
-                // independent of any hit, and an invalid active_project is a
-                // client bug that must fail loudly even on empty results.
-                if req.active_project.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
-                    recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref(), "")?;
-                }
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                 let guard = state.store.lock().unwrap();
                 for hit in &r.passages {
                     if seen.insert(hit.revision.clone()) {
-                        let home: String = guard
-                            .conn
-                            .query_row("SELECT project FROM revisions WHERE revision = ?1", rusqlite::params![hit.revision], |row| row.get(0))
-                            .unwrap_or_default();
-                        let recipient = recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref(), &home)?;
+                        let recipient = recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref())?;
                         ganesh_core::brief::record_usage(&guard, "delivered", &hit.revision, &recipient, &actor, "search");
                     }
                 }
@@ -465,7 +462,6 @@ fn recipient_project(
     policy: &Policy,
     key: Option<&str>,
     active_project: Option<&str>,
-    home: &str,
 ) -> Result<String, (StatusCode, Json<ErrorBody>)> {
     if let Some(ap) = active_project.map(str::trim).filter(|s| !s.is_empty()) {
         let owned = policy.owned_projects(key);
@@ -481,7 +477,12 @@ fn recipient_project(
     if owned.len() == 1 {
         return Ok(owned[0].clone());
     }
-    Ok(home.to_string())
+    // Multi-project callers without an explicit attestation are genuinely
+    // ambiguous: attributing the delivery to the memory's home project
+    // would FABRICATE a recipient the telemetry cannot know — exactly the
+    // misattribution this mechanism exists to correct. Honest unknowns,
+    // never guesses.
+    Ok("unknown".to_string())
 }
 
 /// Credential resolution: prefer `X-Ganesh-Key` or `Authorization: Bearer`
@@ -668,6 +669,11 @@ async fn citation_handler(
 ) -> Result<Json<ganesh_core::types::CitationOpen>, (StatusCode, Json<ErrorBody>)> {
     let key = key_from_headers(&headers, q.key.as_deref());
     let projects = state.policy.resolve(key.as_deref());
+    // Same upfront rule as search: an invalid attestation fails loudly even
+    // when the citation itself would have been a 404.
+    if q.active_project.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        recipient_project(&state.policy, key.as_deref(), q.active_project.as_deref())?;
+    }
     let caller = projects.join(",");
     let store = state.store.lock().unwrap();
     match store.open_citation(&token, &caller) {
@@ -680,11 +686,7 @@ async fn citation_handler(
                     if t.is_empty() { "agent".to_string() } else { t.to_string() }
                 })
                 .unwrap_or_else(|| "agent".to_string());
-            let home: String = store
-                .conn
-                .query_row("SELECT project FROM revisions WHERE revision = ?1", rusqlite::params![open.revision], |row| row.get(0))
-                .unwrap_or_default();
-            let recipient = recipient_project(&state.policy, key.as_deref(), q.active_project.as_deref(), &home)?;
+            let recipient = recipient_project(&state.policy, key.as_deref(), q.active_project.as_deref())?;
             ganesh_core::brief::record_usage(&store, "citation_opened", &open.revision, &recipient, &actor, "");
             Ok(Json(open))
         }

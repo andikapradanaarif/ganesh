@@ -583,11 +583,11 @@ mod brief_tests {
         let project = "project-a";
         let nulheavy: String = "obj ".repeat(3) + &"\u{0}".repeat(300);
         let cps = vec![
-            serde_json::json!({"revision": "cp-project-a-x1", "objective": nulheavy, "installation": "a"}),
-            serde_json::json!({"revision": "cp-project-a-x2", "objective": "ordinary second checkpoint", "installation": "a"}),
+            serde_json::json!({"revision": "cp-9-project-a-x1", "objective": nulheavy, "installation": "a"}),
+            serde_json::json!({"revision": "cp-9-project-a-x2", "objective": "ordinary second checkpoint", "installation": "a"}),
         ];
-        let lss = vec![serde_json::json!({"revision": "ls-project-a-y1", "use_when": "Use when testing", "category": "task"})];
-        let (v, surfaced) = super::assemble_bounded(project, Some("2026-12-01"), cps, lss, vec!["cp-project-a-x1".into(), "cp-project-a-x2".into(), "ls-project-a-y1".into()]);
+        let lss = vec![serde_json::json!({"revision": "ls-9-project-a-y1", "use_when": "Use when testing", "category": "task"})];
+        let (v, surfaced) = super::assemble_bounded(project, Some("2026-12-01"), cps, lss, vec!["cp-9-project-a-x1".into(), "cp-9-project-a-x2".into(), "ls-9-project-a-y1".into()]);
         let ser = serde_json::to_string(&v).unwrap();
         assert!(ser.len() <= super::BRIEF_BUDGET, "serialized within budget: {}", ser.len());
         let kept_cps = v["checkpoints"].as_array().unwrap().len();
@@ -606,23 +606,23 @@ mod brief_tests {
         // or the entry must drop whole; truncation applies to content only.
         let project = "project-a";
         let long_event = "e".repeat(190);
-        let long_rev = format!("cp-project-a-{long_event}");
+        let long_rev = format!("cp-9-project-a-{long_event}");
         let cps = vec![serde_json::json!({
             "revision": long_rev.clone(),
             "objective": format!("paste-heavy scratch {}", "x".repeat(400)),
             "installation": "laptop-a",
             "citation": "citation-token-value",
         })];
-        let lss = vec![serde_json::json!({"revision": "ls-project-a-y1", "use_when": "Use when testing", "category": "task"})];
+        let lss = vec![serde_json::json!({"revision": "ls-9-project-a-y1", "use_when": "Use when testing", "category": "task"})];
         let (v, surfaced) = super::assemble_bounded(
-            project, Some("2026-12-01"), cps, lss, vec![long_rev.clone(), "ls-project-a-y1".into()],
+            project, Some("2026-12-01"), cps, lss, vec![long_rev.clone(), "ls-9-project-a-y1".into()],
         );
         let ser = serde_json::to_string(&v).unwrap();
         assert!(ser.len() <= super::BRIEF_BUDGET, "within budget");
         for entry in v["checkpoints"].as_array().unwrap().iter().chain(v["lessons"].as_array().unwrap().iter()) {
             let rev = entry["revision"].as_str().unwrap();
             assert!(!rev.ends_with('…'), "revision never truncated: {rev}");
-            assert!(rev == long_rev || rev == "ls-project-a-y1", "revision intact or absent: {rev}");
+            assert!(rev == long_rev || rev == "ls-9-project-a-y1", "revision intact or absent: {rev}");
             if let Some(inst) = entry.get("installation") {
                 assert_eq!(inst.as_str().unwrap(), "laptop-a", "installation identity intact");
             }
@@ -648,7 +648,7 @@ mod brief_tests {
         let mut cps = vec![];
         let mut revs = vec![];
         for i in 0..4 {
-            let rev = format!("cp-project-a-{prefix}{i:010}");
+            let rev = format!("cp-9-project-a-{prefix}{i:010}");
             revs.push(rev.clone());
             cps.push(serde_json::json!({
                 "revision": rev,
@@ -685,10 +685,10 @@ mod brief_tests {
         let project = "project-a";
         let meaty = format!("stack trace with \"quotes\" and paths {}", "x".repeat(300));
         let cps = vec![
-            serde_json::json!({"revision": "cp-project-a-m1", "objective": "first concurrent work item", "completed_work": meaty.clone(), "blocker": meaty.clone(), "next_step": meaty.clone()}),
-            serde_json::json!({"revision": "cp-project-a-m2", "objective": "second concurrent work item", "completed_work": meaty.clone(), "blocker": meaty.clone(), "next_step": meaty}),
+            serde_json::json!({"revision": "cp-9-project-a-m1", "objective": "first concurrent work item", "completed_work": meaty.clone(), "blocker": meaty.clone(), "next_step": meaty.clone()}),
+            serde_json::json!({"revision": "cp-9-project-a-m2", "objective": "second concurrent work item", "completed_work": meaty.clone(), "blocker": meaty.clone(), "next_step": meaty}),
         ];
-        let lss = vec![serde_json::json!({"revision": "ls-project-a-l1", "use_when": "Use when the pin is stale", "category": "task", "outcome": "green"})];
+        let lss = vec![serde_json::json!({"revision": "ls-9-project-a-l1", "use_when": "Use when the pin is stale", "category": "task", "outcome": "green"})];
         let (v, _) = super::assemble_bounded(project, Some("2026-12-01"), cps, lss, vec![]);
         let ser = serde_json::to_string(&v).unwrap();
         assert!(ser.len() <= super::BRIEF_BUDGET);

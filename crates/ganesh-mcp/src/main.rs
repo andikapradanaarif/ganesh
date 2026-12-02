@@ -194,23 +194,39 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// Pure search-request construction — extracted so forwarding fidelity is
+/// unit-testable without a live server.
+fn search_body(args: &Value) -> Value {
+    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+    let mut body = json!({ "query": query });
+    if let Some(as_of) = args.get("as_of").and_then(Value::as_str) {
+        body["as_of"] = json!(as_of);
+    }
+    if let Some(scope) = args.get("scope").and_then(Value::as_str) {
+        body["scope"] = json!(scope);
+    }
+    if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
+        body["top_k"] = json!(top_k);
+    }
+    if let Some(ap) = args.get("active_project").and_then(Value::as_str) {
+        body["active_project"] = json!(ap);
+    }
+    body
+}
+
+/// Citation-open URL with the telemetry attestation — percent-encoded so
+/// caller-controlled values can never inject extra query parameters.
+fn citation_url(base: &str, token: &str, args: &Value) -> String {
+    match args.get("active_project").and_then(Value::as_str) {
+        Some(ap) if !ap.is_empty() => format!("{base}/v1/citations/{token}?active_project={}", url_encode(ap)),
+        _ => format!("{base}/v1/citations/{token}"),
+    }
+}
+
 fn call_tool(base: &str, name: &str, args: &Value) -> Value {
     match name {
         "search_context" => {
-            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            let mut body = json!({ "query": query });
-            if let Some(as_of) = args.get("as_of").and_then(Value::as_str) {
-                body["as_of"] = json!(as_of);
-            }
-            if let Some(scope) = args.get("scope").and_then(Value::as_str) {
-                body["scope"] = json!(scope);
-            }
-            if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
-                body["top_k"] = json!(top_k);
-            }
-            if let Some(ap) = args.get("active_project").and_then(Value::as_str) {
-                body["active_project"] = json!(ap);
-            }
+            let body = search_body(args);
             // Credentials travel in the header, never in the JSON body:
             // request bodies are logged, cached and forwarded far more
             // casually than headers, and a key in a body field is a key at rest.
@@ -230,12 +246,7 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
         }
         "open_citation" => {
             let token = args.get("citation").and_then(Value::as_str).unwrap_or("");
-            let url = match args.get("active_project").and_then(Value::as_str) {
-                // Percent-encode: an unencoded value could inject additional
-                // query parameters into the URL.
-                Some(ap) if !ap.is_empty() => format!("{base}/v1/citations/{token}?active_project={}", url_encode(ap)),
-                _ => format!("{base}/v1/citations/{token}"),
-            };
+            let url = citation_url(base, token, args);
             // Credentials travel in the header, never in the URL query string
             // (URLs end up in proxy/server logs; keys must not).
             let mut req = ureq::get(&url);
@@ -339,4 +350,33 @@ fn respond_error(out: &mut impl Write, id: Value, code: i64, message: &str) {
     });
     writeln!(out, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
     out.flush().unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{citation_url, search_body};
+    use serde_json::json;
+
+    #[test]
+    fn active_project_forwarded_in_search_body() {
+        // MED #2 regression: multi-project agents disambiguate their
+        // recipient context through active_project — dropping it in the
+        // bridge would silently misattribute every cross-project delivery.
+        let body = search_body(&json!({"query": "q", "active_project": "project-b", "top_k": 5}));
+        assert_eq!(body["active_project"], json!("project-b"));
+        assert_eq!(body["top_k"], json!(5));
+        // absent when not supplied — never invented
+        let bare = search_body(&json!({"query": "q"}));
+        assert!(bare.get("active_project").is_none());
+    }
+
+    #[test]
+    fn citation_url_encodes_active_project() {
+        let url = citation_url("http://x", "tok", &json!({"active_project": "project-b"}));
+        assert!(url.contains("active_project=project-b"), "{url}");
+        // injection resistance: a crafted value cannot smuggle extra params
+        let evil = citation_url("http://x", "tok", &json!({"active_project": "a&key=secret"}));
+        assert!(evil.contains("a%26key%3Dsecret"), "{evil}");
+        assert!(!evil.contains("&key="), "{evil}");
+    }
 }

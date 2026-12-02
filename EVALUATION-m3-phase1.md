@@ -224,6 +224,18 @@ Specification inconsistencies resolved: the value-view eligibility language is n
 
 Zero warnings · **186/186 release tests** · handoff **46/46 PASS** (the two new cross-project attribution assertions included) · lifecycle **37/37** exact · web-acceptance **21/21** exact · lifecheck xfer-v1 **14/14** / xfer-v2 **10/10** exact · v6-core **20/24+6/6**, adapter 30/30, citations 132/132, zero provider calls.
 
+## Eighth review round — injective ids, honest unknowns, upfront validation
+
+**Owner signoff recorded:** the owner explicitly sanctions `GET /v1/value` showing historical/superseded deliveries within the caller's authorized projects for auditability, while project isolation remains strictly enforced — current-eligibility rules govern content surfacing, and historical audit visibility governs telemetry that was legitimately delivered while eligible. (Recorded here per the owner's instruction; mirrored on PR #221.)
+
+1. **HIGH — mathematically injective revision and inline-article ids** — service-composed ids now length-prefix the project component: `ev-9-project-a-evt-x`, `cp-…`, `ls-…`, `inline-…`. Bare concatenation was silently lossy for hyphenated segments: project `service` + event `api-deploy-2026` and project `service-api` + event `deploy-2026` composed the SAME revision id, so two genuinely different writes collided and the second permanently conflicted. Digit-run-plus-dash segmentation is exact for any hyphenated strings at +2–3 bytes. Regression-proven across evidence, checkpoints, lessons and inline evidence: both halves of the ambiguity pair succeed independently and produce distinct existing revisions. The per-project source article singletons (`cp-<project>`) are single-component and already injective — unchanged. Docs updated.
+2. **MED — no fabricated home attribution** — multi-project credentials omitting `active_project` now record telemetry under the honest `"unknown"` recipient rather than the memory's home project, which was a guess the telemetry could not know. Single-project credentials still infer their sole owned project cleanly. Handoff MCP search calls corrected to pass `active_project` (the silently-ignored `project` argument was doing nothing), MCP forwarding is unit-tested including query-injection resistance, and `docs/m3-client-setup.md` documents the field for multi-project keys.
+3. **LOW — upfront active_project validation** — attestation validation now precedes search execution and citation resolution entirely, so an invalid `active_project` always 400s — even when the query would have returned `insufficient_context` or the citation a 404. Covered by the HTTP regression's zero-hit case.
+
+### Eighth-round verification (synchronized release binaries)
+
+Zero warnings · **189/189 release tests** · handoff **46/46 PASS** · lifecycle **37/37** exact · web-acceptance **21/21** exact · lifecheck xfer-v1 **14/14** / xfer-v2 **10/10** exact · v6-core **20/24+6/6**, adapter 30/30, citations 132/132, zero provider calls.
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.

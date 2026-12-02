@@ -162,7 +162,7 @@ pub fn run_handoff() -> i32 {
         "--next-step", "reproduce the timeout locally with --nocapture",
         "--workspace-rev", "c0ffee1",
         "--verification-status", "observed",
-        "--supports", "ev-project-a-evt-a-ev1",
+        "--supports", "ev-9-project-a-evt-a-ev1",
     ], None);
     cx.check("offline checkpoint capture", ok2 && out2.contains("captured_locally"), out2.trim());
 
@@ -208,7 +208,7 @@ pub fn run_handoff() -> i32 {
         "next_step": "reproduce the timeout locally with --nocapture",
         "workspace_rev": "c0ffee1",
         "occurred_at": captured_occ,
-        "verification_status": "observed", "supports": ["ev-project-a-evt-a-ev1"],
+        "verification_status": "observed", "supports": ["ev-9-project-a-evt-a-ev1"],
     }));
     cx.record(&dup);
     cx.check(
@@ -251,13 +251,13 @@ pub fn run_handoff() -> i32 {
     let brief_len = serde_json::to_string(&brief).unwrap_or_default().len();
     cx.check("brief within compact budget", brief_len <= 2048, format!("{brief_len} bytes"));
 
-    let search = mcp.tool("search_context", json!({"query": "what happened when the generated client failed to compile after the schema change", "project": "project-a"}));
+    let search = mcp.tool("search_context", json!({"query": "what happened when the generated client failed to compile after the schema change", "active_project": "project-a"}));
     cx.record(&search);
     let hit0 = &search["passages"][0];
     let ev_citation = hit0["citation"].as_str().unwrap_or("").to_string();
     cx.check(
         "search resolves tier-1 evidence",
-        hit0["revision"].as_str().unwrap_or("") == "ev-project-a-evt-a-ev1",
+        hit0["revision"].as_str().unwrap_or("") == "ev-9-project-a-evt-a-ev1",
         format!("top hit {:?} status {:?}", hit0["revision"], search["status"]),
     );
     let opened = mcp.tool("open_citation", json!({"citation": ev_citation}));
@@ -268,7 +268,7 @@ pub fn run_handoff() -> i32 {
         format!("open status {:?}", opened.get("status")),
     );
     let outcome = mcp.tool("report_outcome", json!({
-        "revision": cp["revision"].as_str().unwrap_or("cp-project-a-evt-a-cp1"),
+        "revision": cp["revision"].as_str().unwrap_or("cp-9-project-a-evt-a-cp1"),
         "project": "project-a", "outcome": "helpful",
         "note": "resumed without re-investigating the blocker",
     }));
@@ -313,12 +313,12 @@ pub fn run_handoff() -> i32 {
         "check_locally": "confirm the client is generated from the same schema package version",
         "what_was_tried": "regenerated the client instead of patching types by hand",
         "outcome": "confirmed: the compile passed and the integration suite went green after regeneration",
-        "verification_status": "observed", "supports": ["ev-project-a-evt-a-ev1"],
+        "verification_status": "observed", "supports": ["ev-9-project-a-evt-a-ev1"],
     }));
     cx.record(&lesson);
     cx.check("lesson published", lc == 200 && lesson["status"] == "accepted",
         format!("http {lc} {:?}", lesson.get("status")));
-    let lesson_rev = lesson["revision"].as_str().unwrap_or("ls-project-a-evt-a-l1").to_string();
+    let lesson_rev = lesson["revision"].as_str().unwrap_or("ls-9-project-a-evt-a-l1").to_string();
     let lesson_cit = lesson["citation"].as_str().unwrap_or("").to_string();
 
     // Fresh agent on project B: brief carries the lesson trigger map.
@@ -332,7 +332,7 @@ pub fn run_handoff() -> i32 {
         trigger.is_some(),
         format!("{} lessons in brief", lessons.len()),
     );
-    let bsearch = mcpb.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "project": "project-b"}));
+    let bsearch = mcpb.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "active_project": "project-b"}));
     cx.record(&bsearch);
     let hits = bsearch["passages"].as_array().cloned().unwrap_or_default();
     cx.check(
@@ -360,7 +360,7 @@ pub fn run_handoff() -> i32 {
     let blob = serde_json::to_string(&bbrief).unwrap_or_default() + &serde_json::to_string(&bsearch).unwrap_or_default();
     cx.check(
         "zero private leakage in brief+search",
-        !blob.contains("private-deploy-scripts") && !blob.contains("schema-migration deploy log") && !blob.contains("ev-project-a-evt-a-ev1"),
+        !blob.contains("private-deploy-scripts") && !blob.contains("schema-migration deploy log") && !blob.contains("ev-9-project-a-evt-a-ev1"),
         "private title, path marker and revision id all absent",
     );
     drop(mcpb);
@@ -372,7 +372,7 @@ pub fn run_handoff() -> i32 {
         "title": "corrected migration deploy log", "project": "project-a",
         "occurred_at": "2026-01-16",
         "text": "Corrected deploy log for the schema migration rollout. The initial report was wrong about the sequence: regeneration only worked because the schema package pin was updated first. Patching generated types by hand had silently corrupted the lockfile, and the green integration run came only after the pin update and full regeneration. The corrected runbook step is pin-first, then regenerate.",
-        "supersedes": "ev-project-a-evt-a-ev1",
+        "supersedes": "ev-9-project-a-evt-a-ev1",
     }));
     cx.record(&ev2);
     cx.check("superseding evidence accepted", es == 200, format!("http {es}"));
@@ -385,7 +385,7 @@ pub fn run_handoff() -> i32 {
         format!("{} lessons remain", l5.len()),
     );
     let mut mcpb2 = Mcp::spawn(&server.rest, KEY_B);
-    let s5 = mcpb2.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "project": "project-b"}));
+    let s5 = mcpb2.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "active_project": "project-b"}));
     cx.record(&s5);
     let h5 = s5["passages"].as_array().cloned().unwrap_or_default();
     cx.check(
@@ -404,10 +404,10 @@ pub fn run_handoff() -> i32 {
         "check_locally": "confirm the schema package pin is updated before regenerating",
         "what_was_tried": "updated the schema pin, then regenerated the client",
         "outcome": "confirmed: the compile passed and the integration suite went green after the pin update",
-        "verification_status": "observed", "supports": ["ev-project-a-evt-a-ev2"],
+        "verification_status": "observed", "supports": ["ev-9-project-a-evt-a-ev2"],
     }));
     cx.record(&lesson2);
-    let lesson2_rev = lesson2["revision"].as_str().unwrap_or("ls-project-a-evt-a-l2").to_string();
+    let lesson2_rev = lesson2["revision"].as_str().unwrap_or("ls-9-project-a-evt-a-l2").to_string();
     cx.check("lesson v2 re-linked to superseding evidence", l2c == 200, format!("http {l2c}"));
     let (_, b6pre) = post(&server.rest, KEY_B, "/v1/brief", json!({"project": "project-b"}));
     cx.record(&b6pre);
@@ -458,7 +458,7 @@ pub fn run_handoff() -> i32 {
         "no corrected lesson text or revision id",
     );
     let mut mcpb3 = Mcp::spawn(&server.rest, KEY_B);
-    let s6 = mcpb3.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "project": "project-b"}));
+    let s6 = mcpb3.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "active_project": "project-b"}));
     cx.record(&s6);
     let sblob = serde_json::to_string(&s6).unwrap_or_default();
     cx.check(
@@ -472,7 +472,7 @@ pub fn run_handoff() -> i32 {
     // content would surface here. (Revocation is per-revision and
     // non-retroactive by design: the never-revoked predecessor chain can
     // remain visible at historical horizons — documented product semantics.)
-    let s6h = mcpb3.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "project": "project-b", "as_of": "2999-01-01"}));
+    let s6h = mcpb3.tool("search_context", json!({"query": "generated API client compile schema change regeneration", "active_project": "project-b", "as_of": "2999-01-01"}));
     cx.record(&s6h);
     let hblob = serde_json::to_string(&s6h).unwrap_or_default();
     cx.check(
@@ -509,7 +509,7 @@ pub fn run_handoff() -> i32 {
     let (vc, val) = get(&server.rest, KEY_OWNER, "/v1/value?project=project-a");
     cx.record(&val);
     let revs = val["revisions"].as_array().cloned().unwrap_or_default();
-    let cp_row = revs.iter().find(|r| r["revision"] == json!("cp-project-a-evt-a-cp1"));
+    let cp_row = revs.iter().find(|r| r["revision"] == json!("cp-9-project-a-evt-a-cp1"));
     let cp_helpful = cp_row.map(|r| r["outcomes_helpful"].as_i64().unwrap_or(0)).unwrap_or(0);
     let cp_delivered = cp_row.map(|r| r["deliveries"].as_i64().unwrap_or(0)).unwrap_or(0);
     cx.check(
@@ -531,7 +531,7 @@ pub fn run_handoff() -> i32 {
     let examples = val["examples"].as_array().cloned().unwrap_or_default();
     cx.check(
         "traceable examples link delivery to actor",
-        examples.iter().any(|e| e["actor"] == json!("server-a") && e["revision"] == json!("cp-project-a-evt-a-cp1")),
+        examples.iter().any(|e| e["actor"] == json!("server-a") && e["revision"] == json!("cp-9-project-a-evt-a-cp1")),
         format!("{} examples", examples.len()),
     );
 

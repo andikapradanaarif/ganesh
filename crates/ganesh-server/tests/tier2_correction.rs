@@ -99,7 +99,7 @@ fn owner_correction_immediately_updates_brief() {
         "check_locally": "check the schema pin first",
         "what_was_tried": "regenerated without the pin update",
         "outcome": "the compile failed until the pin was updated",
-        "verification_status": "observed", "supports": ["ev-project-a-evt-corr-ev"],
+        "verification_status": "observed", "supports": ["ev-9-project-a-evt-corr-ev"],
     }));
     assert_eq!(ls, 200, "lesson accepted: {le}");
     let lesson_rev = le["revision"].as_str().expect("lesson revision").to_string();
@@ -163,7 +163,7 @@ fn owner_correction_with_tier2_update_replaces_typed_fields() {
         "check_locally": "check pin",
         "what_was_tried": "regenerated first",
         "outcome": "failed",
-        "verification_status": "observed", "supports": ["ev-project-a-evt-upd-ev"],
+        "verification_status": "observed", "supports": ["ev-9-project-a-evt-upd-ev"],
     }));
     assert_eq!(ls, 200);
     let lesson_rev = le["revision"].as_str().expect("revision").to_string();
@@ -261,7 +261,7 @@ fn tier2_update_only_correction_updates_brief_search_and_citation() {
         "check_locally": "check the zorblock pin",
         "what_was_tried": "regenerated without zorblock",
         "outcome": "failed until zorblock updated",
-        "verification_status": "proposed", "supports": ["ev-project-a-evt-rr-ev"],
+        "verification_status": "proposed", "supports": ["ev-9-project-a-evt-rr-ev"],
     }));
     assert_eq!(ls, 200);
     let lesson_rev = le["revision"].as_str().expect("revision").to_string();
@@ -326,7 +326,7 @@ fn publish_targets_enforced_on_audience() {
         "category": "task", "scope": "ops",
         "use_when": "Use when testing publish targets",
         "check_locally": "check", "what_was_tried": "tried", "outcome": "outcome",
-        "verification_status": "observed", "supports": ["ev-project-a-evt-pt-ev"],
+        "verification_status": "observed", "supports": ["ev-9-project-a-evt-pt-ev"],
     });
     // KEY_AONLY (no publish_targets): public and project-c both rejected
     let (s1, _) = post_key(&server.rest, "/v1/lessons", KEY_AONLY, lesson("evt-pt-pub", json!(["public"])));
@@ -396,7 +396,7 @@ fn seed_observed_lesson(rest: &str, tag: &str) -> String {
         "event_id": format!("evt-x{tag}-l"), "project": "project-a", "category": "task", "scope": "ops",
         "use_when": format!("Use when testing polish item {tag}"),
         "check_locally": "check", "what_was_tried": "tried", "outcome": "outcome",
-        "verification_status": "observed", "supports": [format!("ev-project-a-evt-x{tag}-ev")],
+        "verification_status": "observed", "supports": [format!("ev-9-project-a-evt-x{tag}-ev")],
     }));
     assert_eq!(ls, 200);
     le["revision"].as_str().expect("lesson revision").to_string()
@@ -438,7 +438,7 @@ fn correction_preserves_original_event_time() {
     assert_eq!(es, 200);
     let mkcp = |event: &str, obj: &str, occ: &str| json!({
         "event_id": event, "project": "project-a", "objective": obj,
-        "verification_status": "proposed", "supports": ["ev-project-a-evt-ct-ev"], "occurred_at": occ,
+        "verification_status": "proposed", "supports": ["ev-9-project-a-evt-ct-ev"], "occurred_at": occ,
     });
     let (s1, b1) = post_key(&server.rest, "/v1/checkpoints", KEY_AGENT, mkcp("evt-ct-old", "older work item", "2026-01-10T08:00:00Z"));
     assert_eq!(s1, 200);
@@ -456,7 +456,7 @@ fn correction_preserves_original_event_time() {
     let corrected = corr["revision"].as_str().expect("corrected").to_string();
     let (_, brief) = post_key(&server.rest, "/v1/brief", KEY_OWNER, json!({"project": "project-a"}));
     let cps = brief["checkpoints"].as_array().cloned().unwrap_or_default();
-    let pos_new = cps.iter().position(|c| c["revision"].as_str().unwrap_or("") == "cp-project-a-evt-ct-new");
+    let pos_new = cps.iter().position(|c| c["revision"].as_str().unwrap_or("") == "cp-9-project-a-evt-ct-new");
     let pos_corr = cps.iter().position(|c| c["revision"].as_str().unwrap_or("") == corrected);
     assert!(pos_new.is_some() && pos_corr.is_some(), "both in brief: {cps:?}");
     assert!(pos_new.unwrap() < pos_corr.unwrap(),
@@ -526,7 +526,7 @@ fn curation_rejects_dead_scope_nontier2_bad_category_passive_trigger_and_nonstri
     assert_eq!(s, 400, "hollowing-out still rejected even with nulls: {b}");
 
     // tier2_update against tier-1 evidence: 400, no silent no-op
-    let (s, b) = correct("ev-project-a-evt-xd4-ev", json!({"use_when": "Use when x"}));
+    let (s, b) = correct("ev-9-project-a-evt-xd4-ev", json!({"use_when": "Use when x"}));
     assert_eq!(s, 400, "tier2_update on tier-1 rejected: {b}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -580,7 +580,7 @@ fn error_kind_classification_distinguishes_transient_from_permanent() {
         "event_id": "evt-ek-l", "project": "project-a", "category": "task", "scope": "probe",
         "use_when": "Use when probing", "check_locally": "probe", "what_was_tried": "probe",
         "outcome": "probe", "verification_status": "observed",
-        "supports": ["ev-project-a-evt-absent"]
+        "supports": ["ev-9-project-a-evt-absent"]
     }));
     assert_eq!(s, 400);
     assert_eq!(b["error_kind"].as_str().unwrap_or(""), "grounding", "missing support is ordering-transient: {b}");
@@ -628,7 +628,7 @@ fn cross_project_delivery_attributes_to_recipient_project() {
         "query": "attribution probes", "active_project": "project-b"
     }));
     assert_eq!(ss, 200, "search: {sb}");
-    assert!(serde_json::to_string(&sb).unwrap().contains("ls-project-a-evt-at-l"), "lesson delivered");
+    assert!(serde_json::to_string(&sb).unwrap().contains("ls-9-project-a-evt-at-l"), "lesson delivered");
     // active_project outside the credential's owned projects is a loud 400
     let (bs, _) = post_key(&server.rest, "/v1/search", KEY_BONLY, json!({
         "query": "attribution probes", "active_project": "project-a"
@@ -636,11 +636,11 @@ fn cross_project_delivery_attributes_to_recipient_project() {
     assert_eq!(bs, 400, "unowned active_project rejected");
     // owner value view: the delivery counts under project-b, not project-a
     let (_, vb) = get_key(&server.rest, "/v1/value?project=project-b", KEY_OWNER);
-    assert!(serde_json::to_string(&vb).unwrap().contains("ls-project-a-evt-at-l"),
+    assert!(serde_json::to_string(&vb).unwrap().contains("ls-9-project-a-evt-at-l"),
         "project-b value view counts the handoff: {vb}");
     let (_, va) = get_key(&server.rest, "/v1/value?project=project-a", KEY_OWNER);
     let va_s = serde_json::to_string(&va).unwrap();
-    assert!(!va_s.contains("ls-project-a-evt-at-l"),
+    assert!(!va_s.contains("ls-9-project-a-evt-at-l"),
         "project-a never received this delivery: {va_s}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -669,7 +669,7 @@ fn correction_cannot_strip_mandatory_grounding() {
     assert_eq!(cs, 400, "ungrounding correction rejected: {cb}");
     // replacement with a dangling reference: rejected
     let (cs2, _) = post_key(&server.rest, &format!("/v1/revisions/{lesson}/correct"), KEY_OWNER, json!({
-        "expected_revision_id": lesson, "new_text": "corrected prose", "supports": ["ev-project-a-evt-nonexistent"],
+        "expected_revision_id": lesson, "new_text": "corrected prose", "supports": ["ev-9-project-a-evt-nonexistent"],
         "reason": "dangling support probe",
     }));
     assert_eq!(cs2, 400, "dangling replacement rejected");
