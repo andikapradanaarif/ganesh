@@ -119,6 +119,7 @@ async function loadList() {
   const { status, body } = await api("/v1/revisions?" + qs(p));
   const rows = document.getElementById("rows");
   if (status === 403) { rows.innerHTML = '<div class="empty">403 — owner credential required</div>'; return; }
+  if (status !== 200) { rows.innerHTML = '<div class="empty">' + (body.error || ("error " + status)) + '</div>'; return; }
   const list = (body.revisions || []);
   rows.innerHTML = list.length ? "" : '<div class="empty">no revisions match</div>';
   for (const r of list) {
@@ -149,6 +150,7 @@ async function loadValue() {
   const examples = document.getElementById("v-examples");
   const summary = document.getElementById("v-summary");
   if (status === 403) { rows.innerHTML = '<div class="empty">403 — owner credential required</div>'; return; }
+  if (status !== 200) { rows.innerHTML = '<div class="empty">' + (body.error || ("error " + status)) + '</div>'; return; }
   const t = body.totals || {};
   summary.innerHTML = `<div class="kv" style="margin-bottom:8px">
     <dt>deliveries</dt><dd>${t.deliveries ?? 0}</dd>

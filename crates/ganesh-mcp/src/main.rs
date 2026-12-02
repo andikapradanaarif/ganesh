@@ -217,6 +217,11 @@ fn search_body(args: &Value) -> Value {
 /// Citation-open URL with the telemetry attestation — percent-encoded so
 /// caller-controlled values can never inject extra query parameters.
 fn citation_url(base: &str, token: &str, args: &Value) -> String {
+    // The token is caller-supplied MCP input exactly like active_project:
+    // interpolated raw, a crafted value containing ?, # or ../ could smuggle
+    // query parameters or traverse paths on an authenticated request.
+    // Percent-encoding is a no-op for valid 24-char hex tokens.
+    let token = url_encode(token);
     match args.get("active_project").and_then(Value::as_str) {
         Some(ap) if !ap.is_empty() => format!("{base}/v1/citations/{token}?active_project={}", url_encode(ap)),
         _ => format!("{base}/v1/citations/{token}"),
@@ -371,6 +376,14 @@ mod tests {
     }
 
     #[test]
+    fn citation_url_encodes_token() {
+        let url = citation_url("http://x", "abc?active_project=evil#frag", &json!({}));
+        assert!(!url.contains('?'), "smuggled query separator encoded: {url}");
+        assert!(!url.contains('#'), "fragment separator encoded: {url}");
+        let plain = citation_url("http://x", "0123456789abcdef01234567", &json!({}));
+        assert!(plain.ends_with("/v1/citations/0123456789abcdef01234567"), "hex tokens unchanged: {plain}");
+    }
+
     fn citation_url_encodes_active_project() {
         let url = citation_url("http://x", "tok", &json!({"active_project": "project-b"}));
         assert!(url.contains("active_project=project-b"), "{url}");

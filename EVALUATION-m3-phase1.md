@@ -1,7 +1,7 @@
 # EVALUATION — M3 Phase 1: Tier-2 Grounded Memory, Startup Brief, Local Capture & Automatic Handoff
 
 **Branch:** `feat/m3-phase1-handoff` · **Issue:** #220 · **PR:** #221
-**Final commit:** `bacb1c3` (+ evaluation-document commit on top; code final at the head of `feat/m3-phase1-handoff` — see the round sections below for per-round verification commits
+**Final commit:** head of `feat/m3-phase1-handoff` — see the round sections below for per-round verification commits.
 **Base:** `main` @ `f4cfb3a` (M2 correctness-final)
 **Verification:** synchronized `--release` binaries, `GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VERIFIER=1` throughout, serial matrix.
 
@@ -246,6 +246,20 @@ Zero warnings · **189/189 release tests** · handoff **46/46 PASS** · lifecycl
 ### Ninth-round verification (synchronized release binaries)
 
 Zero warnings · **194/194 tests** (release) · handoff **46/46** · lifecycle **37/37** · web-acceptance **21/21** · lifecheck **14/14 + 10/10** · v6-core verdict PASS: evidence coverage **20/24** answerable, insufficient-evidence abstention **6/6**, adapter agreement **30/30**, citation integrity **132/132**, zero provider calls — every value exact against the frozen fixtures. Zero orphaned server processes after all runs.
+
+## Tenth review round — value-view unknowns, kind-continuity, capture durability honesty
+
+1. **HIGH #1 — main claim STALE, residual nuance fixed** — the reviewer's quoted value-view code predates the ninth round (`068296c` already enforces activity-project authorization unconditionally, with regression test). The parenthetical nuance was however real: `"unknown"`-attributed rows bypassed project authorization while still carrying actor installation names, free-text detail and timing of activity in a project the viewer may not own. Unknown rows now roll up only for viewers whose authorized projects cover EVERY project of the acting installation's keys — unattributable activity can never cross an owner boundary in either direction.
+2. **MED — supersession kind continuity** — `validate_supersedes` now rejects cross-kind targets: a checkpoint can never retire a lesson nor a lesson a checkpoint. Beyond lineage coherence, this closes a cross-project corruption vector — checkpoints have no audience, so a checkpoint retiring a shared lesson would retire it at home while it stayed live in every recipient brief. Regression-tested both directions plus same-kind control.
+3. **MED — citation token percent-encoded** — the MCP citation URL builder encoded `active_project` but interpolated the caller-supplied token raw, permitting query-smuggling/path-traversal on authenticated requests. Encoding is a no-op for valid hex tokens; unit-tested.
+4. **MED — capture durability honesty** — three fixes: (a) re-capturing an already-accepted/dead-lettered event id with identical payload is now a no-op that never regresses the terminal envelope (previously hook retries rewound `accepted_by_service` to `captured_locally`, dropping the receipt); (b) flushes that dead-letter events now exit nonzero — 2 for flush, 4 for capture `--url` — because permanent rejection is memory loss, strictly worse than pending, and automation must never read it as success; (c) per-state labels corrected (`rejected_invalid` vs `rejected_conflict` printed accurately; status no longer mislabels the combined rejected count as `rejected_deleted`).
+5. **LOW — value-chain attribution exactness** — example chains now match same revision + actor + ACTIVITY project at-or-after the specific delivery, so outcomes from earlier deliveries or other projects no longer attach to newer rows; citation-only chains render as `unknown` consistent with `outcomes_unknown` semantics (citations stay in the chain when real outcomes exist); ui.html renders error bodies for non-200 value responses instead of silent zeros.
+6. **LOW — correction curation parity** — whitespace-only optional fields trim to absent (write-time parity — previously stored verbatim, splitting renderer and brief projections); explicit null on non-nullable columns (`verification_status`, `category`) now 400s instead of silently falling back to predecessor values.
+7. **LOW — document hygiene** — eval header commit reference and parenthesis fixed; PR metadata refreshed.
+
+### Tenth-round verification (synchronized release binaries)
+
+Zero warnings · **195/195 tests** (release) · handoff **46/46** · lifecycle **37/37** · web-acceptance **21/21** · lifecheck **14/14 + 10/10** · v6-core verdict PASS (coverage 20/24, insufficient 6/6, adapter 30/30, citations 132/132, zero provider calls) — all values exact against frozen fixtures.
 
 ## Invariants held
 

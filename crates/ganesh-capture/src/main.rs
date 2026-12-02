@@ -171,8 +171,26 @@ fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> Result<(), S
                 .unwrap_or_else(|| text.to_string())
         };
         if payload_of(&existing) == payload_of(&text) {
-            // Same event payload: legitimate state transition or idempotent
-            // rewrite — the write proceeds and replaces the envelope.
+            // Same event payload — but a fresh capture must never regress
+            // the envelope: an event the service already accepted (or
+            // dead-lettered) stays in that terminal state with its receipt,
+            // or flush delivery progress would silently rewind to
+            // captured_locally on every hook retry. Only the flush path
+            // itself may rewrite terminal/accepted envelopes, and it always
+            // preserves or advances state — so detect a state regression and
+            // make the rewrite a no-op.
+            if let Ok(ev) = serde_json::from_str::<Value>(&existing) {
+                if let Ok(nv) = serde_json::from_str::<Value>(&text) {
+                    let terminal = |s: Option<&str>| matches!(s, Some("accepted_by_service") | Some("rejected_deleted") | Some("rejected_invalid") | Some("rejected_conflict"));
+                    let old_s = ev["state"].as_str();
+                    let new_s = nv["state"].as_str();
+                    let regressing = (terminal(old_s) && new_s == Some("captured_locally"))
+                        || (old_s != new_s && new_s == Some("captured_locally") && ev.get("revision").is_some());
+                    if regressing {
+                        return Ok(());
+                    }
+                }
+            }
         } else {
             return Err(format!(
                 "event id {event_id:?} already captured with different payload — choose a fresh event id instead of overwriting local history"
@@ -321,6 +339,10 @@ fn capture_cmd(kind: &str, args: &[String]) -> i32 {
     // fresh generated id once both events flush.
     if let Some(url) = parsed.get("url") {
         let code = flush_spool(Path::new(&spool), url);
+        if code == 2 {
+            eprintln!("capture durable, but the service permanently rejected the event — exit 4");
+            return 4;
+        }
         if code != 0 {
             eprintln!("capture durable, delivery pending — a later flush will deliver; exit 3");
             return 3;
@@ -543,6 +565,7 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
     // failure) or never will. Dead-letter those events instead of retrying
     // the same bytes forever on every future flush.
     let events = read_events(spool);
+    let mut dead_lettered = 0usize;
     for (_name, mut doc) in events {
         // The server's structured error_kind is authoritative: grounding is
         // world-state (the support may simply not have been captured yet —
@@ -557,13 +580,15 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
         );
         if doc["state"].as_str() == Some("captured_locally") && permanent
         {
-            doc["state"] = json!(if doc["last_error"].as_str().unwrap_or("").starts_with("http 409") { "rejected_conflict" } else { "rejected_invalid" });
+            let state = if doc["last_error"].as_str().unwrap_or("").starts_with("http 409") { "rejected_conflict" } else { "rejected_invalid" };
+            doc["state"] = json!(state);
             let id = doc["event_id"].as_str().unwrap_or("").to_string();
             if let Err(e) = write_event_atomic(spool, &id, &doc) {
                 eprintln!("error: spool update for {id} not durable: {e}");
                 return 1;
             }
-            println!("rejected_invalid {id} — permanent validation failure: {}", doc["last_error"].as_str().unwrap_or(""));
+            dead_lettered += 1;
+            println!("{state} {id} — permanent failure: {}", doc["last_error"].as_str().unwrap_or(""));
         }
     }
     let events = read_events(spool);
@@ -577,8 +602,11 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
             }
         }
     }
-    println!("flush: {accepted} accepted, {already} already_accepted, {pending} still captured_locally, {failed} delivery errors");
-    if pending > 0 { 1 } else { 0 }
+    println!("flush: {accepted} accepted, {already} already_accepted, {pending} still captured_locally, {failed} delivery errors, {dead_lettered} newly dead-lettered");
+    // Exit semantics: 2 = permanently rejected this flush (memory lost —
+    // worse than pending, and automation must never read it as success);
+    // 1 = deliveries still pending; 0 = fully converged.
+    if dead_lettered > 0 { 2 } else if pending > 0 { 1 } else { 0 }
 }
 
 fn status_cmd(args: &[String]) -> i32 {
@@ -610,7 +638,7 @@ fn status_cmd(args: &[String]) -> i32 {
     }
     println!("captured_locally: {captured}");
     println!("accepted_by_service: {accepted}");
-    println!("rejected_deleted: {rejected}");
+    println!("rejected (deleted+invalid+conflict): {rejected}");
     println!("total: {}", events.len());
     for (_name, doc) in events {
         let state = doc["state"].as_str().unwrap_or("?");

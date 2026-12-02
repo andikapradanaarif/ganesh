@@ -428,7 +428,7 @@ pub fn validate_support(store: &Store, sup: &str, caller_projects: &[String]) ->
 /// writes never mutate tier-1 and never overwrite owner corrections
 /// (authority >= 1). `require_tier2` restricts checkpoint/lesson supersession
 /// to same-tier targets; evidence supersedes tier-1 only.
-fn validate_supersedes(store: &Store, target: &str, require_tier2: bool, owned: &[String], req_project: &str) -> Result<(), Tier2Error> {
+fn validate_supersedes(store: &Store, target: &str, require_tier2: bool, owned: &[String], req_project: &str, expected_kind: Option<&str>) -> Result<(), Tier2Error> {
     let metas = crate::store::all_revision_meta(store);
     // Same anti-oracle contract as validate_support: nonexistent, invisible,
     // cross-project and unowned targets are ONE opaque failure. Mutation
@@ -474,6 +474,20 @@ fn validate_supersedes(store: &Store, target: &str, require_tier2: bool, owned: 
         return Err(Tier2Error::Conflict(format!(
             "supersedes target {target} is a tier-2 record: evidence corrects tier-1 only"
         )));
+    }
+    // Kind continuity: supersession rewrites the history of one memory, so
+    // a checkpoint can never retire a lesson nor a lesson a checkpoint.
+    // Cross-kind supersession would also corrupt cross-project delivery:
+    // checkpoints have no audience, so a checkpoint retiring a shared lesson
+    // would retire it at home while it stayed live in every recipient brief.
+    if let Some(kind) = expected_kind {
+        if let Some((target_kind, _, _, _, _, _)) = crate::store::tier2_meta_row(store, target) {
+            if target_kind != kind {
+                return Err(Tier2Error::Conflict(format!(
+                    "supersedes target {target} is a {target_kind}: {kind} writes correct {kind} lineage only"
+                )));
+            }
+        }
     }
     if meta.authority >= 1 {
         return Err(Tier2Error::Conflict(format!(
@@ -598,7 +612,7 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
         return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
     }
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
-        validate_supersedes(store, target, false, owned, &spec.project)?;
+        validate_supersedes(store, target, false, owned, &spec.project, None)?;
     }
     let bytes = spec.text.as_bytes().to_vec();
     let stype = if nonempty(&spec.source_type) { spec.source_type.clone() } else { "log".to_string() };
@@ -861,7 +875,7 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
     // never applies; observed status does.
     require_grounding(store, &spec.verification_status, false, &spec.supports, &spec.inline_evidence, &spec.project)?;
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
-        validate_supersedes(store, target, true, owned, &spec.project)?;
+        validate_supersedes(store, target, true, owned, &spec.project, Some("checkpoint"))?;
     }
 
     let text = render_checkpoint(spec);
@@ -1002,7 +1016,7 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
     let cross_project = !spec.audience.is_empty();
     require_grounding(store, &spec.verification_status, cross_project, &spec.supports, &spec.inline_evidence, &spec.project)?;
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
-        validate_supersedes(store, target, true, owned, &spec.project)?;
+        validate_supersedes(store, target, true, owned, &spec.project, Some("lesson"))?;
     }
 
     let occurred = resolve_occurred_at(&spec.occurred_at)?;
@@ -2003,6 +2017,36 @@ mod tier2_tests {
         let ck: Vec<&serde_json::Value> = lessons.iter().filter(|l| l["claim_key"] == "deploy-policy").collect();
         assert_eq!(ck.len(), 2, "tied independent positions both surface");
         assert!(ck.iter().all(|l| l["authority_conflict"] == true), "both carry the conflict marker: {ck:?}");
+    }
+
+    #[test]
+    fn cross_kind_supersession_rejected() {
+        // A checkpoint can never retire a lesson nor a lesson a checkpoint:
+        // supersession rewrites ONE memory's lineage, and cross-kind mutation
+        // corrupts cross-project delivery (checkpoints have no audience, so
+        // a checkpoint retiring a shared lesson would retire it at home
+        // while recipients keep seeing it live).
+        let mut store = mem_store();
+        let owned = owned_a();
+        let vis = vis_a();
+        let cp = checkpoint_spec("evt-ck-cp1", "project-a", "proposed", vec![]);
+        write_checkpoint(&mut store, &cp, "agent", &owned, &vis).expect("cp");
+        let ls = lesson_spec("evt-ck-l1", "project-a", vec![], "proposed", vec![]);
+        write_lesson(&mut store, &ls, "agent", &owned, &vis).expect("ls");
+        // lesson superseding the checkpoint: rejected
+        let mut ls2 = lesson_spec("evt-ck-l2", "project-a", vec![], "proposed", vec![]);
+        ls2.supersedes = Some("cp-9-project-a-evt-ck-cp1".into());
+        let err = write_lesson(&mut store, &ls2, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err, Tier2Error::Conflict(_)), "lesson->checkpoint rejected: {err}");
+        // checkpoint superseding the lesson: rejected
+        let mut cp2 = checkpoint_spec("evt-ck-cp2", "project-a", "proposed", vec![]);
+        cp2.supersedes = Some("ls-9-project-a-evt-ck-l1".into());
+        let err2 = write_checkpoint(&mut store, &cp2, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err2, Tier2Error::Conflict(_)), "checkpoint->lesson rejected: {err2}");
+        // same-kind control: checkpoint superseding the checkpoint succeeds
+        let mut cp3 = checkpoint_spec("evt-ck-cp3", "project-a", "proposed", vec![]);
+        cp3.supersedes = Some("cp-9-project-a-evt-ck-cp1".into());
+        assert!(write_checkpoint(&mut store, &cp3, "agent", &owned, &vis).is_ok(), "same-kind control");
     }
 
     #[test]

@@ -337,6 +337,25 @@ pub async fn correct_revision_handler(
                         }
                     }
                     for (k, v) in u {
+                        // Non-nullable metadata columns: null here does not
+                        // mean "delete" — verification_status and category
+                        // are columns with no empty state, and silently
+                        // falling back to the predecessor's value would
+                        // misrepresent the owner's intent. Reject explicitly.
+                        if v.is_null() && matches!(k.as_str(), "verification_status" | "category") {
+                            return Err((StatusCode::BAD_REQUEST, Json(json!({
+                                "error": format!("tier2_update field {k} is not nullable — supply a valid value or omit the key")
+                            }))));
+                        }
+                        // Whitespace parity with write time: blank-curated
+                        // optional fields trim to absent rather than storing
+                        // whitespace the renderer drops but the brief shows.
+                        if let Value::String(s) = v {
+                            if s.trim().is_empty() {
+                                obj.remove(k);
+                                continue;
+                            }
+                        }
                         if v.is_null() {
                             obj.remove(k);
                         } else {
@@ -847,8 +866,22 @@ pub async fn value_handler(
     // construction, so they may appear in unfiltered rollups (never in
     // project-filtered ones) — they cannot identify unauthorized recipient
     // activity because they do not identify any recipient at all.
+    // "unknown" rows are not a free pass: they still carry the actor
+    // installation name, free-text detail and timing of activity in SOME
+    // project the viewer may not be authorized for. They roll up only for a
+    // viewer whose authorized projects cover EVERY project of the acting
+    // installation's keys — so no matter which project the unattributed
+    // activity actually occurred in, the viewer is authorized for it.
+    let mut install_projects: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
+    for entry in state.policy.keys.values() {
+        install_projects.entry(entry.installation.clone()).or_default().extend(entry.projects.iter().cloned());
+    }
     events.retain(|e| {
-        let activity_permitted = e.3 == "unknown" || auth.projects.iter().any(|p| *p == e.3);
+        let activity_permitted = if e.3 == "unknown" {
+            install_projects.get(&e.4).map(|acting| acting.iter().all(|p| auth.projects.iter().any(|ap| ap == p))).unwrap_or(false)
+        } else {
+            auth.projects.iter().any(|p| *p == e.3)
+        };
         visible.contains(&e.2)
             && filter_permitted
             && activity_permitted
@@ -910,19 +943,26 @@ pub async fn value_handler(
     let deliveries: Vec<&(String, String, String, String, String, String)> = events.iter().filter(|e| e.1 == "delivered").collect();
     for d in deliveries.iter().rev().take(20) {
         let (ts, _, rev, project, actor, detail) = d;
-        let mut chain = Vec::new();
-        for e in events.iter().filter(|e| e.2 == *rev && e.4 == *actor && e.1 != "delivered") {
-            chain.push(json!({
-                "ts": e.0, "event": e.1, "detail": e.5,
-            }));
-        }
+        // Chain attribution must be exact: same revision, same actor, same
+        // ACTIVITY project, and at-or-after this delivery — otherwise an
+        // outcome from an earlier delivery or another project silently
+        // attaches to a newer delivery row.
+        let chain: Vec<Value> = events.iter()
+            .filter(|e| e.2 == *rev && e.4 == *actor && e.3 == *project && e.1 != "delivered" && e.0.as_str() >= ts.as_str())
+            .map(|e| json!({ "ts": e.0, "event": e.1, "detail": e.5 }))
+            .collect();
+        // Unknown means no outcome REPORT — consistent with outcomes_unknown,
+        // which counts citation_opened as not-an-outcome. Citation opens stay
+        // in the chain for traceability when real outcomes exist, but a
+        // citation-only chain is still an unknown outcome.
+        let has_outcome = chain.iter().any(|c| matches!(c["event"].as_str(), Some("used") | Some("helpful") | Some("unhelpful") | Some("declined")));
         examples.push(json!({
             "revision": rev,
             "delivered_at": ts,
             "project": project,
             "actor": actor,
             "via": detail,
-            "outcome": if chain.is_empty() { json!("unknown") } else { json!(chain) },
+            "outcome": if has_outcome { json!(chain) } else { json!("unknown") },
         }));
     }
 
