@@ -105,9 +105,9 @@ on; serial execution; full methodology and per-question rows in
 | lifecheck REST+MCP parity | 14/14 · 10/10 | — |
 | web-acceptance | 21/21 | — |
 
-### LoCoMo — full 10-conversation corpus (1,986 QA, top_k=10, zero-LLM Mode-1)
+### LoCoMo — full 10-conversation corpus (1,986 QA, top_k=10)
 
-| category | evidence-turn / session-locality recall (R@10) |
+| category | R@10 |
 |---|---|
 | cat1 multi-hop | 34.0% |
 | cat2 temporal | 72.9% |
@@ -115,9 +115,9 @@ on; serial execution; full methodology and per-question rows in
 | cat4 single-hop | 79.2% |
 | **cat5 adversarial caught** | **88.1%** (strict 33.9% / uncertain 54.3% / confident leaks 11.9%) |
 
-### LongMemEval-S — 128-question deterministic strata (top_k=10, zero-LLM Mode-1)
+### LongMemEval-S — 128-question deterministic strata (top_k=10)
 
-| question type | evidence-turn / session-locality recall (R@10) |
+| question type | R@10 |
 |---|---|
 | knowledge-update | 16/17 (94%) |
 | single-session-user | 16/18 (89%) |

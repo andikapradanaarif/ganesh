@@ -68,7 +68,6 @@ struct StructuralFinding {
     problem: String,
 }
 
-mod handoff;
 mod lifecycle;
 mod lifecheck;
 mod locomo;
@@ -81,9 +80,6 @@ fn main() {
     ganesh_core::embed::enforce_requirement("ganesh-bench");
     ganesh_core::qa_verify::enforce_requirement("ganesh-bench");
     let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 2 && args[1] == "handoff" {
-        std::process::exit(handoff::run_handoff());
-    }
     if args.len() >= 2 && args[1] == "lifecycle" {
         // ganesh-bench lifecycle --corpus fixtures/m2-lifecycle
         // M2 lifecycle replay gate (roadmap section 7): drives a live server
@@ -335,22 +331,19 @@ pub struct McpClient {
 
 impl McpClient {
     pub fn spawn_with_key(rest_url: &str, key: Option<&str>) -> McpClient {
-        Self::spawn(rest_url, key)
+        if let Some(k) = key {
+            std::env::set_var("GANESH_API_KEY", k);
+        }
+        Self::spawn(rest_url)
     }
-    fn spawn(rest_url: &str, key: Option<&str>) -> McpClient {
+    fn spawn(rest_url: &str) -> McpClient {
         let bin = sibling_binary("ganesh-mcp");
-        // Credentials pass through the CHILD environment only: mutating the
-        // bench process's own environment is process-global state that leaks
-        // across subcommand modules and test threads.
-        let mut cmd = Command::new(bin);
-        cmd.env("GANESH_REST_URL", rest_url)
+        let mut child = Command::new(bin)
+            .env("GANESH_REST_URL", rest_url)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Some(k) = key {
-            cmd.env("GANESH_API_KEY", k);
-        }
-        let mut child = cmd.spawn()
+            .stderr(Stdio::null())
+            .spawn()
             .expect("spawn ganesh-mcp");
         let stdin = child.stdin.take().unwrap();
         let stdout: ChildStdout = child.stdout.take().unwrap();

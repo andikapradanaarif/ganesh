@@ -54,12 +54,8 @@
   <input id="key" type="password" placeholder="owner credential key" autocomplete="off">
   <button onclick="setKey()">Connect</button>
   <span id="connmsg" style="font-size:12px;color:#98a2b3"></span>
-  <span style="margin-left:auto">
-    <button id="tab-memory" onclick="showTab('memory')" style="background:#344054;margin-right:6px">Memory</button>
-    <button id="tab-value" onclick="showTab('value')" style="background:#1d2939">Value</button>
-  </span>
 </header>
-<main id="view-memory">
+<main>
   <div id="list">
     <div class="filters">
       <input id="f-project" placeholder="project" onchange="loadList()">
@@ -74,21 +70,6 @@
     <div id="rows"><div class="empty">connect with the owner key</div></div>
   </div>
   <div id="detail"><div class="empty">select a revision to inspect it</div></div>
-</main>
-<main id="view-value" style="display:none;grid-template-columns:1fr">
-  <div style="overflow-y:auto;padding:20px 24px">
-    <div class="filters" style="position:static;border:0;padding:0 0 10px">
-      <input id="v-project" placeholder="project" style="font-size:13px;padding:5px 8px;border:1px solid var(--line);border-radius:6px">
-      <input id="v-from" placeholder="from YYYY-MM-DD" style="font-size:13px;padding:5px 8px;border:1px solid var(--line);border-radius:6px">
-      <input id="v-to" placeholder="to YYYY-MM-DD" style="font-size:13px;padding:5px 8px;border:1px solid var(--line);border-radius:6px">
-      <button class="act primary" onclick="loadValue()">Refresh</button>
-    </div>
-    <div id="v-summary"></div>
-    <h2>Per-revision metrics</h2>
-    <div id="v-rows"><div class="empty">connect with the owner key</div></div>
-    <h2>Recent traceable examples</h2>
-    <div id="v-examples"></div>
-  </div>
 </main>
 <script>
 let KEY = "";
@@ -119,7 +100,6 @@ async function loadList() {
   const { status, body } = await api("/v1/revisions?" + qs(p));
   const rows = document.getElementById("rows");
   if (status === 403) { rows.innerHTML = '<div class="empty">403 — owner credential required</div>'; return; }
-  if (status !== 200) { rows.innerHTML = '<div class="empty">' + (body.error || ("error " + status)) + '</div>'; return; }
   const list = (body.revisions || []);
   rows.innerHTML = list.length ? "" : '<div class="empty">no revisions match</div>';
   for (const r of list) {
@@ -132,60 +112,6 @@ async function loadList() {
   }
 }
 function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
-function showTab(name) {
-  document.getElementById("view-memory").style.display = name === "memory" ? "grid" : "none";
-  document.getElementById("view-value").style.display = name === "value" ? "grid" : "none";
-  document.getElementById("tab-memory").style.background = name === "memory" ? "#344054" : "#1d2939";
-  document.getElementById("tab-value").style.background = name === "value" ? "#344054" : "#1d2939";
-  if (name === "value") loadValue();
-}
-async function loadValue() {
-  if (!KEY) return;
-  const p = {};
-  for (const [id, k] of [["v-project","project"],["v-from","from"],["v-to","to"]]) {
-    const v = document.getElementById(id).value.trim(); if (v) p[k] = v;
-  }
-  const { status, body } = await api("/v1/value?" + qs(p));
-  const rows = document.getElementById("v-rows");
-  const examples = document.getElementById("v-examples");
-  const summary = document.getElementById("v-summary");
-  if (status === 403) { rows.innerHTML = '<div class="empty">403 — owner credential required</div>'; return; }
-  if (status !== 200) { rows.innerHTML = '<div class="empty">' + (body.error || ("error " + status)) + '</div>'; return; }
-  const t = body.totals || {};
-  summary.innerHTML = `<div class="kv" style="margin-bottom:8px">
-    <dt>deliveries</dt><dd>${t.deliveries ?? 0}</dd>
-    <dt>citations opened</dt><dd>${t.citations_opened ?? 0}</dd>
-    <dt>reported uses</dt><dd>${t.reported_uses ?? 0}</dd>
-    <dt>helpful / unhelpful</dt><dd>${t.outcomes_helpful ?? 0} / ${t.outcomes_unhelpful ?? 0}</dd>
-    <dt>unknown outcomes</dt><dd>${t.outcomes_unknown ?? 0} (deliveries with no observed outcome — never guessed)</dd>
-  </div>`;
-  const list = body.revisions || [];
-  rows.innerHTML = list.length ? "" : '<div class="empty">no usage events in window</div>';
-  for (const r of list) {
-    const d = document.createElement("div");
-    d.className = "rev";
-    d.innerHTML = `<div class="rid">${esc(r.revision)}</div>
-      <div class="meta">${esc(r.home_project)} · deliveries ${r.deliveries} · opened ${r.citations_opened} · uses ${r.reported_uses} · helpful ${r.outcomes_helpful} · unhelpful ${r.outcomes_unhelpful} · unknown ${r.outcomes_unknown}</div>`;
-    d.onclick = () => { showTab("memory"); openRev(r.revision); };
-    rows.appendChild(d);
-  }
-  const ex = body.examples || [];
-  examples.innerHTML = ex.length ? "" : '<div class="empty">no deliveries in window</div>';
-  for (const e of ex) {
-    const d = document.createElement("div");
-    d.className = "passage";
-    let chain = "";
-    if (e.outcome === "unknown") {
-      chain = '<span class="meta">outcome: <b>unknown</b></span>';
-    } else if (Array.isArray(e.outcome)) {
-      chain = e.outcome.map(c => `<div class="meta">→ ${esc(c.event)} at ${esc(c.ts)}${c.detail ? " — " + esc(c.detail) : ""}</div>`).join("");
-    }
-    d.innerHTML = `<div class="pid">${esc(e.revision)} · delivered ${esc(e.delivered_at)} · ${esc(e.actor)} via ${esc(e.via || "")} · project ${esc(e.project)}</div>${chain}`;
-    d.style.cursor = "pointer";
-    d.onclick = () => { showTab("memory"); openRev(e.revision); };
-    examples.appendChild(d);
-  }
-}
 async function openRev(id) {
   CUR = id;
   const { body } = await api("/v1/revisions/" + encodeURIComponent(id) + "?" + qs({}));

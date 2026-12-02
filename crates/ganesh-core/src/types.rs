@@ -95,13 +95,6 @@ pub struct SearchRequest {
     /// "canary", "eu"). Takes precedence over query-text scope derivation.
     #[serde(default)]
     pub scope: Option<String>,
-    /// Telemetry-only recipient context: the project the caller is acting
-    /// for in this interaction. Never affects read visibility — it exists so
-    /// cross-project deliveries attribute to the project that actually
-    /// received the memory, not the memory's home project. Validated against
-    /// the credential's owned projects.
-    #[serde(default)]
-    pub active_project: Option<String>,
     /// Passages to return (default 3, up to 15 for multi-hop synthesis).
     #[serde(default)]
     pub top_k: Option<usize>,
@@ -169,51 +162,6 @@ pub fn now_iso() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     iso_from_unix(secs)
-}
-
-/// Current UTC timestamp in RFC3339 form (YYYY-MM-DDTHH:MM:SSZ).
-pub fn now_rfc3339() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let date = iso_from_unix(secs);
-    let day_secs = secs % 86400;
-    format!("{date}T{:02}:{:02}:{:02}Z", day_secs / 3600, (day_secs % 3600) / 60, day_secs % 60)
-}
-
-/// Event-time validation for caller-supplied chronology: accepts RFC3339 UTC
-/// (YYYY-MM-DDTHH:MM:SSZ) or a bare calendar date (YYYY-MM-DD). Both forms
-/// compare lexicographically in the same ordering space, which is what the
-/// brief's chronology relies on.
-pub fn valid_occurred_at(s: &str) -> bool {
-    if valid_calendar_date(s) {
-        return true;
-    }
-    // YYYY-MM-DDTHH:MM:SSZ — strict shape plus real calendar date and
-    // in-range clock fields.
-    let b = s.as_bytes();
-    if b.len() != 20 || b[10] != b'T' || b[19] != b'Z' {
-        return false;
-    }
-    if !valid_calendar_date(&s[..10]) {
-        return false;
-    }
-    let num = |i: usize| -> Option<u32> {
-        let p = &b[i..i + 2];
-        if p.iter().all(|c| c.is_ascii_digit()) {
-            Some((p[0] - b'0') as u32 * 10 + (p[1] - b'0') as u32)
-        } else {
-            None
-        }
-    };
-    if b[13] != b':' || b[16] != b':' {
-        return false;
-    }
-    match (num(11), num(14), num(17)) {
-        (Some(h), Some(m), Some(sec)) => h < 24 && m < 60 && sec < 60,
-        _ => false,
-    }
 }
 
 pub fn iso_from_unix(secs: u64) -> String {

@@ -1,5 +1,4 @@
 mod owner;
-mod tier2api;
 
 use axum::{
     extract::{Path, Query, State},
@@ -36,12 +35,6 @@ pub struct KeyEntry {
     /// Owner keys may use the owner inspection/correction/deletion API and UI.
     #[serde(default)]
     pub owner: bool,
-    /// The owner's standing sharing rule: projects this key may publish
-    /// tier-2 lessons TO. Publishing is disclosure — an audience target
-    /// outside owned_projects ∪ publish_targets is rejected, so writing in
-    /// one project can never leak distilled memory into an unapproved one.
-    #[serde(default)]
-    pub publish_targets: Vec<String>,
 }
 
 impl Policy {
@@ -67,34 +60,12 @@ impl Policy {
     pub fn owned_projects(&self, key: Option<&str>) -> Vec<String> {
         key.and_then(|k| self.keys.get(k)).map(|e| e.projects.clone()).unwrap_or_default()
     }
-
-    /// Standing sharing authority: owned projects plus the owner's explicit
-    /// publish targets. Every lesson audience entry must be in this set —
-    /// "public" is never implicit here either.
-    pub fn publish_permitted(&self, key: Option<&str>) -> Vec<String> {
-        key.and_then(|k| self.keys.get(k))
-            .map(|e| {
-                let mut v = e.projects.clone();
-                for t in &e.publish_targets {
-                    if !v.contains(t) {
-                        v.push(t.clone());
-                    }
-                }
-                v
-            })
-            .unwrap_or_default()
-    }
 }
 
 pub struct AppState {
     pub store: Mutex<Store>,
     config: RetrievalConfig,
     pub policy: Policy,
-    /// Sticky degradation flag: set when a post-mutation index rebuild fails
-    /// (the error is also logged to stderr at failure time), cleared when a
-    /// rebuild succeeds. Surfaced on /v1/health so operators can see degraded
-    /// search freshness instead of the failure vanishing into a `.ok()`.
-    pub index_degraded: std::sync::atomic::AtomicBool,
 }
 
 #[tokio::main]
@@ -247,20 +218,13 @@ async fn main() {
         store: Mutex::new(store),
         config: RetrievalConfig::default(),
         policy,
-        index_degraded: std::sync::atomic::AtomicBool::new(false),
     });
 
     let app = Router::new()
         .route("/v1/search", post(search_handler))
-        .route("/v1/brief", post(brief_handler))
-        .route("/v1/events/use", post(use_event_handler))
-        .route("/v1/evidence", post(tier2api::evidence_handler))
-        .route("/v1/checkpoints", post(tier2api::checkpoint_handler))
-        .route("/v1/lessons", post(tier2api::lesson_handler))
         .route("/v1/citations/:token", get(citation_handler))
-        .route("/v1/health", get(health_handler))
+        .route("/v1/health", get(|| async { "ok" }))
         .route("/v1/revisions", get(owner::list_revisions_handler))
-        .route("/v1/value", get(owner::value_handler))
         .route("/v1/revisions/:id", get(owner::revision_detail_handler))
         .route("/v1/revisions/:id/timeline", get(owner::revision_timeline_handler))
         .route("/v1/revisions/:id/correct", post(owner::correct_revision_handler))
@@ -300,23 +264,13 @@ fn query_scope_of(query: &str, known_scopes: &[String]) -> String {
             recognized.push(w.to_string());
         }
     }
-    // Multi-scope ambiguity is broad, not arbitrary: a query mentioning two
-    // distinct recognized scopes ("compare staging and production") is a
-    // cross-scope read. Picking whichever scope happened to be recognized
-    // first silently applies one scope's supersession semantics to a question
-    // about both — exactly the arbitrary-choice defect branched correction
-    // heads exposed in the concurrency layer.
-    let mut matched: Vec<String> = Vec::new();
     for scope in &recognized {
-        if words.contains(scope) && !matched.iter().any(|m| m == scope) {
-            matched.push(scope.clone());
+        if words.contains(scope) {
+            return scope.clone();
         }
     }
-    if words.contains("prod") && !matched.iter().any(|m| m == "production") {
-        matched.push("production".to_string());
-    }
-    if matched.len() == 1 {
-        return matched.into_iter().next().unwrap_or_default();
+    if words.contains("prod") {
+        return "production".to_string();
     }
     String::new()
 }
@@ -332,13 +286,6 @@ async fn search_handler(
     // fallback. No request field can widen the project set.
     let key = key_from_headers(&headers, req.key.as_deref());
     let projects = state.policy.resolve(key.as_deref());
-    // active_project attestation is validated before ANY search work: the
-    // check is independent of results, and an invalid attestation is a
-    // client bug that must fail loudly even when the query would have
-    // returned insufficient_context or zero hits.
-    if req.active_project.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
-        recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref())?;
-    }
     // Historical reads must be date-formatted; arbitrary strings would be
     // lexicographically compared with undefined boundary semantics.
     if let Some(a) = req.as_of.as_deref() {
@@ -410,30 +357,7 @@ async fn search_handler(
     // semantic verdict about evidence, not a disposition for operational
     // failure.
     match response {
-        Ok(r) => {
-            // Delivery telemetry: one event per distinct revision shipped in
-            // this response, attributed to the memory's home project with the
-            // non-secret installation actor.
-            if !r.passages.is_empty() {
-                let actor = key
-                    .as_deref()
-                    .and_then(|k| state.policy.keys.get(k))
-                    .map(|e| {
-                        let t = e.installation.trim();
-                        if t.is_empty() { "agent".to_string() } else { t.to_string() }
-                    })
-                    .unwrap_or_else(|| "agent".to_string());
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let guard = state.store.lock().unwrap();
-                for hit in &r.passages {
-                    if seen.insert(hit.revision.clone()) {
-                        let recipient = recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref())?;
-                        ganesh_core::brief::record_usage(&guard, "delivered", &hit.revision, &recipient, &actor, "search");
-                    }
-                }
-            }
-            Ok(Json(r))
-        }
+        Ok(r) => Ok(Json(r)),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
@@ -446,43 +370,6 @@ async fn search_handler(
 #[derive(serde::Deserialize)]
 struct CitationQuery {
     key: Option<String>,
-    active_project: Option<String>,
-}
-
-/// Recipient-project attribution for delivery telemetry. The explicit
-/// active_project is validated against the credential's OWNED projects —
-/// the caller attests the project context they are acting in, and a
-/// credential can only attest what it owns (anonymous callers may attest
-/// only "public"). When unspecified, a single-project credential is
-/// unambiguous — it IS that project's agent — while multi-project callers
-/// fall back to the memory's home project, the legacy approximation.
-/// Validation failure is a loud 400: attribution is a contract, and silent
-/// correction would hide client bugs.
-fn recipient_project(
-    policy: &Policy,
-    key: Option<&str>,
-    active_project: Option<&str>,
-) -> Result<String, (StatusCode, Json<ErrorBody>)> {
-    if let Some(ap) = active_project.map(str::trim).filter(|s| !s.is_empty()) {
-        let owned = policy.owned_projects(key);
-        let permitted = owned.iter().any(|p| p == ap) || (key.is_none() && ap == "public");
-        if !permitted {
-            return Err((StatusCode::BAD_REQUEST, Json(ErrorBody {
-                error: "active_project must be a project this credential owns".into(),
-            })));
-        }
-        return Ok(ap.to_string());
-    }
-    let owned = policy.owned_projects(key);
-    if owned.len() == 1 {
-        return Ok(owned[0].clone());
-    }
-    // Multi-project callers without an explicit attestation are genuinely
-    // ambiguous: attributing the delivery to the memory's home project
-    // would FABRICATE a recipient the telemetry cannot know — exactly the
-    // misattribution this mechanism exists to correct. Honest unknowns,
-    // never guesses.
-    Ok("unknown".to_string())
 }
 
 /// Credential resolution: prefer `X-Ganesh-Key` or `Authorization: Bearer`
@@ -504,163 +391,6 @@ pub(crate) fn key_from_headers(headers: &axum::http::HeaderMap, query_key: Optio
     query_key.map(|s| s.to_string())
 }
 
-#[derive(serde::Deserialize)]
-struct BriefRequest {
-    project: String,
-    #[serde(default)]
-    as_of: Option<String>,
-    #[serde(default)]
-    scope: Option<String>,
-    #[serde(default)]
-    key: Option<String>,
-}
-
-/// Compact startup brief: pure-SQL eligibility + metadata projection. The
-/// caller must hold the requested project in their credential-resolved set —
-/// no request parameter can widen access, and a project the caller cannot see
-/// yields 403 rather than a uselessly empty brief.
-async fn brief_handler(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<BriefRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
-    let key = key_from_headers(&headers, req.key.as_deref());
-    let projects = state.policy.resolve(key.as_deref());
-    let project = req.project.trim().to_string();
-    if project.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, Json(ErrorBody { error: "project required".into() })));
-    }
-    if !projects.iter().any(|p| *p == project) {
-        return Err((StatusCode::FORBIDDEN, Json(ErrorBody {
-            error: "project not permitted for this credential".into(),
-        })));
-    }
-    if let Some(a) = req.as_of.as_deref() {
-        if !ganesh_core::types::valid_calendar_date(a) {
-            return Err((StatusCode::BAD_REQUEST, Json(ErrorBody {
-                error: "invalid as_of: expected YYYY-MM-DD".into(),
-            })));
-        }
-    }
-    let actor = key
-        .as_deref()
-        .and_then(|k| state.policy.keys.get(k))
-        .map(|e| {
-            let t = e.installation.trim();
-            if t.is_empty() { "agent".to_string() } else { t.to_string() }
-        })
-        .unwrap_or_else(|| "agent".to_string());
-    let scope = req.scope.clone().unwrap_or_default();
-    let guard = state.store.lock().unwrap();
-    // Same temporal contract as /v1/search: an omitted as_of means NOW, so
-    // future-dated records stay invisible to current briefs. Explicit
-    // historical or future as_of values still answer exactly as requested.
-    let as_of = req.as_of.clone().unwrap_or_else(ganesh_core::types::now_iso);
-    let (brief, surfaced) = ganesh_core::brief::build_brief(&guard, &projects, &project, Some(&as_of), &scope);
-    // Delivery telemetry: exactly one event per surfaced revision. The ledger
-    // records the memory's home project so cross-project publications count
-    // toward the project whose memory traveled, and the actor is the
-    // non-secret installation label.
-    // The ledger's project column is the ACTIVITY CONTEXT — the project whose
-    // handoff received the memory — so a cross-project lesson delivered in B's
-    // brief counts toward B's handoffs while its revision linkage still ties
-    // it home. Search/citation events fall back to the memory's home project
-    // because reads carry no active-project context.
-    for rev in &surfaced {
-        ganesh_core::brief::record_usage(&guard, "delivered", rev, &project, &actor, "brief");
-    }
-    Ok(Json(brief))
-}
-
-#[derive(serde::Deserialize)]
-struct UseEventRequest {
-    revision: String,
-    project: String,
-    outcome: String,
-    #[serde(default)]
-    note: Option<String>,
-    #[serde(default)]
-    key: Option<String>,
-}
-
-/// Outcome reporting: the caller records evidence of use (or unuse) for a
-/// revision they could actually have received. Existence and permission
-/// collapse into one uniform 404 — probing revision ids must not distinguish
-/// "does not exist" from "not permitted".
-async fn use_event_handler(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<UseEventRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
-    let key = key_from_headers(&headers, req.key.as_deref());
-    // Outcome reporting is a telemetry MUTATION, so it keys on ownership,
-    // not read visibility: a recognized credential is required, and the
-    // project being recorded must be one the caller owns. Visibility of the
-    // revision remains a separate anti-oracle check below — a recipient in
-    // project B can still report use of a lesson shared from project A,
-    // because what they record is THEIR project's outcome, not the memory's
-    // home project. Anonymous keyless writes would let anyone fabricate
-    // unlimited outcome rows against public revisions and corrupt the
-    // owner's value view.
-    let recognized = key.as_deref().map(|k| state.policy.keys.contains_key(k)).unwrap_or(false);
-    if !recognized {
-        return Err((StatusCode::UNAUTHORIZED, Json(ErrorBody {
-            error: "outcome reporting requires a recognized credential".into(),
-        })));
-    }
-    let projects = state.policy.resolve(key.as_deref());
-    let owned = state.policy.owned_projects(key.as_deref());
-    let outcome = req.outcome.trim().to_string();
-    if !["used", "helpful", "unhelpful", "declined"].contains(&outcome.as_str()) {
-        return Err((StatusCode::BAD_REQUEST, Json(ErrorBody {
-            error: "outcome must be one of used|helpful|unhelpful|declined".into(),
-        })));
-    }
-    let project = req.project.trim().to_string();
-    if project.is_empty() || !owned.iter().any(|p| *p == project) {
-        return Err((StatusCode::FORBIDDEN, Json(ErrorBody {
-            error: "project not owned by this credential".into(),
-        })));
-    }
-    let actor = key
-        .as_deref()
-        .and_then(|k| state.policy.keys.get(k))
-        .map(|e| {
-            let t = e.installation.trim();
-            if t.is_empty() { "agent".to_string() } else { t.to_string() }
-        })
-        .unwrap_or_else(|| "agent".to_string());
-    let guard = state.store.lock().unwrap();
-    // The report is accepted only for revisions visible to this caller —
-    // outcome evidence attaches to what the caller could have received.
-    let metas = ganesh_core::store::all_revision_meta(&guard);
-    let visible = metas
-        .iter()
-        .any(|m| m.revision == req.revision && ganesh_core::store::visible_to(&guard, m, &projects));
-    if !visible {
-        return Err((StatusCode::NOT_FOUND, Json(ErrorBody {
-            error: "revision not found or not permitted".into(),
-        })));
-    }
-    let detail = req.note.clone().unwrap_or_default();
-    ganesh_core::brief::record_usage(&guard, &outcome, &req.revision, &project, &actor, &detail);
-    Ok(Json(serde_json::json!({
-        "status": "recorded",
-        "revision": req.revision,
-        "outcome": outcome,
-    })))
-}
-
-async fn health_handler(
-    State(state): State<Arc<AppState>>,
-) -> Json<serde_json::Value> {
-    let degraded = state.index_degraded.load(std::sync::atomic::Ordering::Relaxed);
-    Json(serde_json::json!({
-        "status": "ok",
-        "index_status": if degraded { "degraded" } else { "rebuilt" },
-    }))
-}
-
 async fn citation_handler(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
@@ -669,27 +399,10 @@ async fn citation_handler(
 ) -> Result<Json<ganesh_core::types::CitationOpen>, (StatusCode, Json<ErrorBody>)> {
     let key = key_from_headers(&headers, q.key.as_deref());
     let projects = state.policy.resolve(key.as_deref());
-    // Same upfront rule as search: an invalid attestation fails loudly even
-    // when the citation itself would have been a 404.
-    if q.active_project.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
-        recipient_project(&state.policy, key.as_deref(), q.active_project.as_deref())?;
-    }
     let caller = projects.join(",");
     let store = state.store.lock().unwrap();
     match store.open_citation(&token, &caller) {
-        Ok(Some(open)) => {
-            let actor = key
-                .as_deref()
-                .and_then(|k| state.policy.keys.get(k))
-                .map(|e| {
-                    let t = e.installation.trim();
-                    if t.is_empty() { "agent".to_string() } else { t.to_string() }
-                })
-                .unwrap_or_else(|| "agent".to_string());
-            let recipient = recipient_project(&state.policy, key.as_deref(), q.active_project.as_deref())?;
-            ganesh_core::brief::record_usage(&store, "citation_opened", &open.revision, &recipient, &actor, "");
-            Ok(Json(open))
-        }
+        Ok(Some(open)) => Ok(Json(open)),
         Ok(None) => Err((
             StatusCode::NOT_FOUND,
             Json(ErrorBody {
@@ -731,22 +444,6 @@ mod tests {
     fn prod_alias_maps_to_production() {
         assert_eq!(query_scope_of("prod deployment rule", &scopes(&["production"])), "production");
         assert_eq!(query_scope_of("prod deployment rule", &scopes(&["staging"])), "production");
-    }
-
-    #[test]
-    fn multi_scope_queries_are_broad_not_arbitrary() {
-        // "compare staging and production" mentions two distinct recognized
-        // scopes: the derivation must abstain to broad rather than picking
-        // whichever scope the corpus ordering happened to return first.
-        let known = scopes(&["staging", "production"]);
-        assert_eq!(query_scope_of("compare staging and production deploy rules", &known), "");
-        assert_eq!(query_scope_of("diff production vs staging", &known), "");
-        // repeating ONE scope is still that scope — distinctness, not mention count
-        assert_eq!(query_scope_of("staging staging staging", &known), "staging");
-        // the prod alias participates in ambiguity: prod + staging = two scopes
-        assert_eq!(query_scope_of("compare prod and staging", &known), "");
-        // prod alone still aliases to production
-        assert_eq!(query_scope_of("prod deployment rule", &known), "production");
     }
 
     #[test]

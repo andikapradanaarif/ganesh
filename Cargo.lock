@@ -497,15 +497,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ganesh-capture"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "ureq 2.12.1",
-]
-
-[[package]]
 name = "ganesh-core"
 version = "0.1.0"
 dependencies = [
