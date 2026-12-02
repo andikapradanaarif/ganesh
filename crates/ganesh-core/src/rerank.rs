@@ -17,7 +17,7 @@ use ort::value::Tensor;
 use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
-struct CrossEncoder {
+pub struct LocalReranker {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
     /// Whether the ONNX graph takes token_type_ids (MiniLM yes; Jina/RoBERTa/
@@ -27,7 +27,7 @@ struct CrossEncoder {
     max_positions: usize,
 }
 
-static MODEL: OnceLock<Option<CrossEncoder>> = OnceLock::new();
+static MODEL: OnceLock<Option<LocalReranker>> = OnceLock::new();
 
 /// The reranker batches the whole candidate pool in one padded forward
 /// pass; larger batches favor more intra-op threads. Overridable for
@@ -39,7 +39,7 @@ fn model_dir() -> String {
         .unwrap_or_else(|_| "fixtures/reranker-model".to_string())
 }
 
-fn load() -> Option<CrossEncoder> {
+fn load() -> Option<LocalReranker> {
     let dir = model_dir();
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/model-int8.onnx");
@@ -61,7 +61,7 @@ fn load() -> Option<CrossEncoder> {
         .and_then(|v| v["max_position_embeddings"].as_u64())
         .map(|n| n as usize)
         .unwrap_or(512);
-    Some(CrossEncoder { session: Mutex::new(session), tokenizer, has_types, max_positions })
+    Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions })
 }
 
 fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
@@ -94,7 +94,12 @@ fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &
 /// Score a batch of (question, passage) pairs sharing one question in a
 /// single padded forward pass. None when the model is unavailable.
 pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
-    let enc = MODEL.get_or_init(load).as_ref()?;
+    crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages)
+}
+
+impl crate::models::Reranker for LocalReranker {
+    fn score_batch(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    let enc = self;
     if passages.is_empty() {
         return Some(Vec::new());
     }
@@ -187,6 +192,7 @@ pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
         out[orig] = data.get(pos).cloned().unwrap_or(0.0);
     }
     Some(out)
+    }
 }
 
 /// Score one (question, passage) pair. Returns None if the model is

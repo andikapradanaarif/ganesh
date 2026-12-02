@@ -16,7 +16,7 @@ use ort::value::Tensor;
 use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
-struct BiEncoder {
+pub struct LocalEmbedder {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
     /// Whether the ONNX graph takes token_type_ids as a third input
@@ -27,7 +27,7 @@ struct BiEncoder {
     dim: usize,
 }
 
-static MODEL: OnceLock<Option<BiEncoder>> = OnceLock::new();
+static MODEL: OnceLock<Option<LocalEmbedder>> = OnceLock::new();
 
 const DEFAULT_THREADS: usize = 6;
 pub const DIM: usize = 384;
@@ -37,7 +37,7 @@ fn model_dir() -> String {
         .unwrap_or_else(|_| "fixtures/embedder-model".to_string())
 }
 
-fn load() -> Option<BiEncoder> {
+fn load() -> Option<LocalEmbedder> {
     let dir = model_dir();
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/model-int8.onnx");
@@ -55,7 +55,7 @@ fn load() -> Option<BiEncoder> {
         .and_then(|v| v["hidden_size"].as_u64())
         .map(|d| d as usize)
         .unwrap_or(DIM);
-    Some(BiEncoder { session: Mutex::new(session), tokenizer, has_types, dim })
+    Some(LocalEmbedder { session: Mutex::new(session), tokenizer, has_types, dim })
 }
 
 /// Truncate encoded sequences to `cap`, preserving the template's terminal
@@ -96,14 +96,23 @@ fn encode_text(tok: &Tokenizer, text: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
 /// Returns one L2-normalized 384-dim vector per input (CLS pooling).
 /// None when the model is unavailable.
 pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    crate::models::Embedder::embed_batch(MODEL.get_or_init(load).as_ref()?, texts)
+}
+
+impl crate::models::Embedder for LocalEmbedder {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
     if texts.len() > 32 {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(32) {
-            out.extend(embed_batch(chunk)?);
+            out.extend(crate::models::Embedder::embed_batch(self, chunk)?);
         }
         return Some(out);
     }
-    let enc = MODEL.get_or_init(load).as_ref()?;
+    let enc = self;
     if texts.is_empty() {
         return Some(vec![]);
     }
@@ -161,18 +170,23 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
         out.push(v);
     }
     Some(out)
+    }
+
+    fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
+    // A/B verdict (v4 + 2-conv LoCoMo dev, commit-line 2e76b55): the BGE
+    // asymmetric prefix REGRESSED v4 24/24 -> 23/24 (w12 miss) against this
+    // engine's heavily formatted conversational passages, so it is OFF by
+    // default; set GANESH_EMBED_QUERY_PREFIX to re-enable for model swaps.
+    let prefix = std::env::var("GANESH_EMBED_QUERY_PREFIX").unwrap_or_default();
+    crate::models::Embedder::embed_batch(self, &[format!("{prefix}{query}")]).and_then(|v| v.into_iter().next())
+    }
 }
 
 /// Embed a raw query for asymmetric retrieval: BGE-v1.5 expects the query
 /// prefixed while passages stay unprefixed. The prefix is env-configurable so
 /// model swaps stay clean (set GANESH_EMBED_QUERY_PREFIX="" to disable).
 pub fn embed_query(query: &str) -> Option<Vec<f32>> {
-    // A/B verdict (v4 + 2-conv LoCoMo dev, commit-line 2e76b55): the BGE
-    // asymmetric prefix REGRESSED v4 24/24 -> 23/24 (w12 miss) against this
-    // engine's heavily formatted conversational passages, so it is OFF by
-    // default; set GANESH_EMBED_QUERY_PREFIX to re-enable for model swaps.
-    let prefix = std::env::var("GANESH_EMBED_QUERY_PREFIX").unwrap_or_default();
-    embed_one(&format!("{prefix}{query}"))
+    crate::models::Embedder::embed_query(MODEL.get_or_init(load).as_ref()?, query)
 }
 
 pub fn embed_one(text: &str) -> Option<Vec<f32>> {
