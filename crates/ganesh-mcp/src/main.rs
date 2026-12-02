@@ -42,7 +42,7 @@ fn main() {
                         "protocolVersion": PROTOCOL_VERSION,
                         "capabilities": { "tools": {} },
                         "serverInfo": { "name": "ganesh-mcp", "version": "0.1.0" }
-                    }));
+                    })).ok();
                 }
             }
             "notifications/initialized" => {}
@@ -50,7 +50,7 @@ fn main() {
                 // JSON-RPC ping is a request, not a notification: when it
                 // carries an id the client expects an (empty) result.
                 if let Some(id) = id {
-                    respond(&mut out, id, json!({}));
+                    respond(&mut out, id, json!({})).ok();
                 }
             }
             "tools/list" => {
@@ -159,7 +159,7 @@ fn main() {
                                 }
                             }
                         ]
-                    }));
+                    })).ok();
                 }
             }
             "tools/call" => {
@@ -167,12 +167,12 @@ fn main() {
                     let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
                     let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
                     let result = call_tool(&base, name, &args);
-                    respond(&mut out, id, result);
+                    respond(&mut out, id, result).ok();
                 }
             }
             _ => {
                 if let Some(id) = id {
-                    respond_error(&mut out, id, -32601, "method not found");
+                    respond_error(&mut out, id, -32601, "method not found").ok();
                 }
             }
         }
@@ -243,7 +243,7 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
             }
             match req.send_json(body) {
                 Ok(resp) => match resp.into_json::<Value>() {
-                    Ok(v) => tool_text(&serde_json::to_string(&v).unwrap()),
+                    Ok(v) => tool_text(&serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string())),
                     Err(e) => tool_error(&format!("decode: {e}")),
                 },
                 Err(e) => tool_error(&format!("rest: {e}")),
@@ -262,7 +262,7 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
             }
             match req.call() {
                 Ok(resp) => match resp.into_json::<Value>() {
-                    Ok(v) => tool_text(&serde_json::to_string(&v).unwrap()),
+                    Ok(v) => tool_text(&serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string())),
                     Err(e) => tool_error(&format!("decode: {e}")),
                 },
                 Err(ureq::Error::Status(404, _)) => tool_error("citation not found or not permitted"),
@@ -323,7 +323,7 @@ fn post_json(base: &str, path: &str, body: Value) -> Value {
     }
     match req.send_json(body) {
         Ok(resp) => match resp.into_json::<Value>() {
-            Ok(v) => tool_text(&serde_json::to_string(&v).unwrap()),
+            Ok(v) => tool_text(&serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string())),
             Err(e) => tool_error(&format!("decode: {e}")),
         },
         Err(ureq::Error::Status(code, resp)) => {
@@ -342,19 +342,21 @@ fn tool_error(msg: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
 }
 
-fn respond(out: &mut impl Write, id: Value, result: Value) {
+fn respond(out: &mut impl Write, id: Value, result: Value) -> std::io::Result<()> {
     let msg = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-    writeln!(out, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
-    out.flush().unwrap();
+    let line = serde_json::to_string(&msg).unwrap_or_else(|_| "{}".to_string());
+    writeln!(out, "{line}")?;
+    out.flush()
 }
 
-fn respond_error(out: &mut impl Write, id: Value, code: i64, message: &str) {
+fn respond_error(out: &mut impl Write, id: Value, code: i64, message: &str) -> std::io::Result<()> {
     let msg = json!({
         "jsonrpc": "2.0", "id": id,
         "error": { "code": code, "message": message }
     });
-    writeln!(out, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
-    out.flush().unwrap();
+    let line = serde_json::to_string(&msg).unwrap_or_else(|_| "{}".to_string());
+    writeln!(out, "{line}")?;
+    out.flush()
 }
 
 #[cfg(test)]

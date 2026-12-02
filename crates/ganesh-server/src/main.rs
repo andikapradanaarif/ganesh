@@ -1,4 +1,28 @@
 mod owner;
+
+/// Poisoned-mutex handling for every HTTP handler: a poisoned store mutex
+/// means a previous request panicked mid-write, so the correct response is a
+/// clean 500 — never a second panic inside the handler. The LockErr newtype
+/// converts into both handler error shapes, so `lock_store(&state)?` works
+/// uniformly across the JSON-error and ErrorBody-error handlers.
+pub(crate) struct LockErr;
+
+impl From<LockErr> for (StatusCode, Json<serde_json::Value>) {
+    fn from(_: LockErr) -> Self {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "internal_error"})))
+    }
+}
+
+impl From<LockErr> for (StatusCode, Json<ganesh_core::types::ErrorBody>) {
+    fn from(_: LockErr) -> Self {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ganesh_core::types::ErrorBody { error: "internal_error".to_string() }))
+    }
+}
+
+pub(crate) fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, Store>, LockErr> {
+    state.store.lock().map_err(|_| LockErr)
+}
+
 mod tier2api;
 
 use axum::{
@@ -311,7 +335,7 @@ async fn search_handler(
     let as_of2 = as_of.clone();
     let cfg = state.config.clone();
     let state2 = Arc::clone(&state);
-    let response = tokio::task::spawn_blocking(move || {
+    let response = tokio::task::spawn_blocking(move || -> Result<ganesh_core::types::SearchResponse, LockErr> {
         // Lock only for the store-backed candidate fetch; neural inference
         // (dense scan already inside fetch is the exception — it is one pass
         // over SQLite-blob embeddings) — reranking and QA verification run
@@ -339,17 +363,17 @@ async fn search_handler(
         // of the fetch phase and must not serialize against other readers.
         let qvec = ganesh_core::embed::embed_query(&query);
         let view = {
-            let guard = state2.store.lock().unwrap();
+            let guard = lock_store(&state2)?;
             let scope = match &explicit_scope {
                 Some(s) => s.clone(),
                 None => query_scope_of(&query, &ganesh_core::store::distinct_scopes(&guard)),
             };
             ganesh_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &scope, &cfg)
         };
-        match view.0 {
+        Ok(match view.0 {
             Some(v) => ganesh_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
             None => insufficient(&query, &as_of2),
-        }
+        })
     })
     .await;
     // Internal failure (panic, poisoned store mutex, cancelled blocking task)
@@ -357,7 +381,13 @@ async fn search_handler(
     // semantic verdict about evidence, not a disposition for operational
     // failure.
     match response {
-        Ok(r) => {
+        Ok(Err(_)) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: "internal_error".to_string(),
+            }),
+        )),
+        Ok(Ok(r)) => {
             // Delivery telemetry: one event per distinct revision shipped in
             // this response, attributed to the memory's home project with the
             // non-secret installation actor.
@@ -371,7 +401,7 @@ async fn search_handler(
                     })
                     .unwrap_or_else(|| "agent".to_string());
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let guard = state.store.lock().unwrap();
+                let guard = lock_store(&state)?;
                 for hit in &r.passages {
                     if seen.insert(hit.revision.clone()) {
                         let recipient = recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref())?;
@@ -498,7 +528,7 @@ async fn brief_handler(
         })
         .unwrap_or_else(|| "agent".to_string());
     let scope = req.scope.clone().unwrap_or_default();
-    let guard = state.store.lock().unwrap();
+    let guard = lock_store(&state)?;
     // Same temporal contract as /v1/search: an omitted as_of means NOW, so
     // future-dated records stay invisible to current briefs. Explicit
     // historical or future as_of values still answer exactly as requested.
@@ -577,7 +607,7 @@ async fn use_event_handler(
             if t.is_empty() { "agent".to_string() } else { t.to_string() }
         })
         .unwrap_or_else(|| "agent".to_string());
-    let guard = state.store.lock().unwrap();
+    let guard = lock_store(&state)?;
     // The report is accepted only for revisions visible to this caller —
     // outcome evidence attaches to what the caller could have received.
     let metas = ganesh_core::store::all_revision_meta(&guard);
@@ -622,7 +652,7 @@ async fn citation_handler(
         recipient_project(&state.policy, key.as_deref(), q.active_project.as_deref())?;
     }
     let caller = projects.join(",");
-    let store = state.store.lock().unwrap();
+    let store = lock_store(&state)?;
     match store.open_citation(&token, &caller) {
         Ok(Some(open)) => {
             let actor = key

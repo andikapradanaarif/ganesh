@@ -79,7 +79,7 @@ pub async fn list_revisions_handler(
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    let guard = state.store.lock().unwrap();
+    let guard = crate::lock_store(&state)?;
     let rows = store::list_revisions(
         &guard,
         &auth.projects,
@@ -99,7 +99,7 @@ pub async fn revision_detail_handler(
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    let guard = state.store.lock().unwrap();
+    let guard = crate::lock_store(&state)?;
     let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
     let Some(row) = rows.iter().find(|r| r.revision == id) else {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
@@ -121,7 +121,7 @@ pub async fn revision_timeline_handler(
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    let guard = state.store.lock().unwrap();
+    let guard = crate::lock_store(&state)?;
     // Access rule: the timeline is visible only when the revision itself is
     // visible to this caller (or was before deletion — deleted revisions show
     // their purge events to the owner who is inspecting history).
@@ -159,7 +159,7 @@ pub async fn withdraw_revision_handler(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let key = crate::key_from_headers(&headers, body.key.as_deref());
     let auth = authorize(&state, key.as_deref())?;
-    let guard = state.store.lock().unwrap();
+    let guard = crate::lock_store(&state)?;
     let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
     let orig = rows.iter().find(|r| r.revision == id);
     // Ownership-keyed mutation authority, same rule as correct/delete:
@@ -206,7 +206,7 @@ pub async fn revoke_revision_handler(
     let Some(target) = target else {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "project required: the project whose access is revoked"}))));
     };
-    let guard = state.store.lock().unwrap();
+    let guard = crate::lock_store(&state)?;
     let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
     let orig = rows.iter().find(|r| r.revision == id);
     match orig {
@@ -239,7 +239,7 @@ pub async fn delete_source_handler(
     Query(q): Query<DeleteQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    let guard = state.store.lock().unwrap();
+    let guard = crate::lock_store(&state)?;
     // Deletion authority keys on OWNERSHIP, not visibility: every revision
     // of the source must belong to a project in the caller's key. Read-grant
     // visibility is wrong in both directions — it would let anyone a public

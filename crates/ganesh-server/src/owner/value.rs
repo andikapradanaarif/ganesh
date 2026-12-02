@@ -58,7 +58,7 @@ pub async fn value_handler(
             }
         }
     }
-    let guard = state.store.lock().unwrap();
+    let guard = crate::lock_store(&state)?;
     let metas = store::all_revision_meta(&guard);
     let visible: std::collections::HashSet<String> = metas
         .iter()

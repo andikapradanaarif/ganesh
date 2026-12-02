@@ -86,7 +86,7 @@ pub async fn correct_revision_handler(
             return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid effective_from: expected YYYY-MM-DD"}))));
         }
     }
-    let mut guard = state.store.lock().unwrap();
+    let mut guard = crate::lock_store(&state)?;
 
     let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
     let Some(orig) = rows.iter().find(|r| r.revision == id).cloned() else {

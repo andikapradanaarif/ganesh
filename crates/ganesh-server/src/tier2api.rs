@@ -120,7 +120,7 @@ pub async fn evidence_handler(
     let auth = authorize_writer(&state, key.as_deref());
     let spec: tier2::EvidenceSpec = serde_json::from_value(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("malformed evidence spec: {e}")}))))?;
-    let mut guard = state.store.lock().unwrap();
+    let mut guard = crate::lock_store(&state)?;
     match tier2::write_evidence(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
             let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
@@ -139,7 +139,7 @@ pub async fn checkpoint_handler(
     let auth = authorize_writer(&state, key.as_deref());
     let spec: tier2::CheckpointSpec = serde_json::from_value(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("malformed checkpoint spec: {e}")}))))?;
-    let mut guard = state.store.lock().unwrap();
+    let mut guard = crate::lock_store(&state)?;
     match tier2::write_checkpoint(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
             let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
@@ -173,7 +173,7 @@ pub async fn lesson_handler(
             }
         }
     }
-    let mut guard = state.store.lock().unwrap();
+    let mut guard = crate::lock_store(&state)?;
     match tier2::write_lesson(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
             let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
