@@ -157,9 +157,9 @@ impl crate::models::Embedder for LocalEmbedder {
         // Panic-free slicing: an unexpected tensor shape must yield no
         // embedding rather than panic inside the locked inference region
         // (a poisoned mutex would abort every subsequent search/open).
-        let mut v: Vec<f32> = match data.get(base..base + dim) {
-            Some(slice) => slice.to_vec(),
-            None => return None,
+        let mut v: Vec<f32> = {
+            let slice = data.get(base..base + dim)?;
+            slice.to_vec()
         };
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         if norm > 0.0 {

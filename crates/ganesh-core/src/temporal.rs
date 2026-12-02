@@ -435,12 +435,12 @@ fn find_textual_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
         while search_from < lower.len() {
             let Some(rel) = lower[search_from..].find(&format!("{name} ")) else { break };
             let pos = search_from + rel;
-            let tail = lower[pos + name.len() + 1..].trim_start_matches(|c: char| c == ' ');
+            let tail = lower[pos + name.len() + 1..].trim_start_matches(' ');
             let daystr: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !daystr.is_empty() {
                 if let Ok(d) = daystr.parse::<u32>() {
                     if (1..=31).contains(&d) {
-                        let rest = tail[daystr.len()..].trim_start_matches(|c: char| c == ',' || c == ' ');
+                        let rest = tail[daystr.len()..].trim_start_matches([',', ' ']);
                         let yearstr: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                         if yearstr.len() == 4 {
                             if let Ok(y) = yearstr.parse::<i64>() {

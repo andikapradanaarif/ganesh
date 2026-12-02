@@ -3,7 +3,7 @@
 /// Entity-binding protection for the semantic coverage override. Extractive
 /// QA cannot represent entity binding: asked "In what year did Yang Zhifa
 /// discover the tomb of Tutankhamun?", the Carter passage yields a confident
-
+///
 /// Dialogue-turn parse for conversational passages shaped
 /// `[D2:1] [2023-05-25] Melanie: utterance`. Returns (speaker, turn-text)
 /// pairs in order. Hand-rolled scan: a turn marker is a `]` followed by

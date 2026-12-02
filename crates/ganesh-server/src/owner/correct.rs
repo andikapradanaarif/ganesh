@@ -96,7 +96,7 @@ pub async fn correct_revision_handler(
     // audience share) must never confer the right to alter another owner's
     // revision. 404 rather than 403 — existence of the revision is itself
     // not revealed beyond what reads already disclose.
-    if !auth.owned.iter().any(|p| *p == orig.project) {
+    if !auth.owned.contains(&orig.project) {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
     }
 

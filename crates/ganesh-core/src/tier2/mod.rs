@@ -394,6 +394,7 @@ fn first_citation(revision: &str) -> String {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 fn base_entry(
     article_id: &str,
     title: &str,

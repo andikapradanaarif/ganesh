@@ -670,10 +670,7 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
         let wh_extractive = qa_extractive_question(input.query);
         let activation_terms: Vec<String> = input
             .terms
-            .to_vec()
-            .into_iter()
-            .filter(|t| t != "occur" && t != "happen")
-            .filter(|t| {
+            .iter().filter(|&t| t != "occur" && t != "happen").filter(|&t| {
                 if !wh_extractive {
                     return true;
                 }
@@ -682,7 +679,7 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
                 // dropped so they cannot manufacture a verify requirement.
                 !matches!(t.as_str(), "begin" | "began" | "start" | "open" | "perform" | "take" | "reach" | "continu" | "underway" | "run" | "succeed")
                     || STRICT_STATE_CUES.contains(&t.as_str())
-            })
+            }).cloned()
             .collect();
         if let Some(required) = cue_class_of(&activation_terms) {
             let q_env = {
@@ -808,7 +805,7 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
                     // the asked action or a justified equivalent — class
                     // membership alone never suffices.
                     let action_ok = if input.action_check {
-                        question_predicate(&input.terms.to_vec()).map(|qp| {
+                        question_predicate(input.terms).map(|qp| {
                             // Clause-level event identity: when the sentence
                             // separates activities into clauses, the queried
                             // activity's object terms must share the clause
@@ -866,7 +863,7 @@ pub fn decide(input: &DecideInput) -> AcceptanceTrace {
                             // completion, never the integrity check passing.
                             // The un-prefixed forms pair with their positive
                             // stem (unverified/verified); nothing broader.
-                            let q_pred = question_predicate(&input.terms.to_vec());
+                            let q_pred = question_predicate(input.terms);
                             let pred_match = q_pred.as_ref().map(|qp| {
                                 own_stemmed.iter().any(|t| {
                                     t == qp

@@ -213,7 +213,7 @@ pub(crate) fn eligibility_compute(store: &Store, projects: &[String], as_of: Opt
 /// in home context is the same thing. One level suffices because tier-2 write
 /// guards require direct supports to be tier-1 revisions.
 pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str, depth: usize) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
-    let temporal = |m: &RevisionMeta| as_of.map_or(true, |a| temporal_ok(m, a));
+    let temporal = |m: &RevisionMeta| as_of.is_none_or(|a| temporal_ok(m, a));
     let all = all_revision_meta(store);
     let mut base: std::collections::HashMap<String, RevisionMeta> = std::collections::HashMap::new();
     for m in &all {
@@ -301,8 +301,7 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
     for s in unfiltered.values() {
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut link_author = s.clone();
-        loop {
-            let Some(target) = link_author.supersedes.clone() else { break };
+        while let Some(target) = link_author.supersedes.clone() {
             // The link propagates whenever the link-authoring revision's
             // supersession applies in this query scope. The author's liveness
             // is NOT required for intermediate links: revocation of an
@@ -423,7 +422,7 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
         let homes_needed: std::collections::HashSet<String> = unfiltered
             .keys()
             .filter(|rev| tier2_home.contains_key(*rev))
-            .filter(|rev| support_links.get(*rev).map_or(false, |s| !s.is_empty()))
+            .filter(|rev| support_links.get(*rev).is_some_and(|s| !s.is_empty()))
             .map(|rev| tier2_home[rev].clone())
             .collect();
         for home in homes_needed {

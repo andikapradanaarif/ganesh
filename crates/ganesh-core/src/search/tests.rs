@@ -1,4 +1,4 @@
-mod tests {
+mod search_tests {
     use crate::search::{conflicting_revisions, CandidateRow};
 
     fn cand(pid: &str, rev: &str, claim: &str, auth: i64) -> CandidateRow {

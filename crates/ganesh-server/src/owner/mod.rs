@@ -165,7 +165,7 @@ pub async fn withdraw_revision_handler(
     // Ownership-keyed mutation authority, same rule as correct/delete:
     // a share recipient must never withdraw the owner's revision.
     match orig {
-        Some(row) if auth.owned.iter().any(|p| *p == row.project) => {}
+        Some(row) if auth.owned.contains(&row.project) => {}
         _ => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"})))),
     }
     let actor_detail = format!(
@@ -210,7 +210,7 @@ pub async fn revoke_revision_handler(
     let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
     let orig = rows.iter().find(|r| r.revision == id);
     match orig {
-        Some(row) if auth.owned.iter().any(|p| *p == row.project) => {}
+        Some(row) if auth.owned.contains(&row.project) => {}
         _ => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"})))),
     }
     let actor_detail = format!(

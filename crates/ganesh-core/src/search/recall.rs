@@ -1,6 +1,8 @@
 use crate::store::Store;
 use super::*;
 
+type PassageRow = (String, String, String, String, String, String, String, String, String, String, String, String);
+
 
 /// Everything the retrieval pipeline reads from SQLite for one query,
 /// materialized up front. The server holds its store mutex only while this
@@ -96,7 +98,7 @@ pub fn salient_entities(text: &str, query_tokens: &std::collections::HashSet<Str
         if query_tokens.contains(&lower) {
             continue;
         }
-        let is_year = tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) && tok.starts_with(|c| c == '1' || c == '2');
+        let is_year = tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) && tok.starts_with(['1', '2']);
         let is_capital = tok.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) && pos > 0;
         if (is_year || is_capital) && !out.contains(&lower) {
             out.push(lower);
@@ -181,10 +183,10 @@ impl CorpusView {
                                 continue;
                             }
                             let vec: Vec<f32> = blob
-                                .chunks_exact(4)
+                                .as_chunks::<4>().0.iter()
                                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                                 .collect();
-                            scored.push((pid, crate::embed::dot(&qvec, &vec)));
+                            scored.push((pid, crate::embed::dot(qvec, &vec)));
                         }
                     }
                 }
@@ -335,7 +337,7 @@ impl CorpusView {
                                 cross.push(pid);
                             }
                         }
-                        for pid in cross.into_iter().chain(same.into_iter()) {
+                        for pid in cross.into_iter().chain(same) {
                             if graph_pids.len() >= 10 {
                                 break;
                             }
@@ -427,7 +429,7 @@ impl CorpusView {
         let chain_ancestors = crate::store::chain_ancestors(store);
         let mut candidates = Vec::new();
         for (passage_id, _rrf_score, _bm_rank, dense_rank, bm25_score) in fused {
-            let row: Option<(String, String, String, String, String, String, String, String, String, String, String, String)> = store
+            let row: Option<PassageRow> = store
                 .conn
                 .query_row(
                     "SELECT f.index_text, p.revision, p.section, p.text, r.article_id, s.title,

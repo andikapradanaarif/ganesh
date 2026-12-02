@@ -73,7 +73,7 @@ pub(crate) fn has_adjacent_month_day(low: &str) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     for (i, t) in toks.iter().enumerate() {
-        let tcore = t.trim_end_matches(|c| c == 's' || c == 't' || c == 'r' || c == 'd' || c == 'h' || c == 'n');
+        let tcore = t.trim_end_matches(['s', 't', 'r', 'd', 'h', 'n']);
         let _ = tcore;
         if MONTHS.contains(t) {
             if i + 1 < toks.len() {
@@ -111,7 +111,7 @@ pub fn date_tier(sentence: &str) -> f64 {
     let low = sentence.to_lowercase();
     let has_year = low
         .split(|c: char| !c.is_ascii_digit())
-        .any(|w| w.len() == 4 && w >= "1000" && w <= "2099");
+        .any(|w| w.len() == 4 && ("1000"..="2099").contains(&w));
     let has_month = MONTHS.iter().any(|m| low.contains(m));
     // ISO calendar dates (2026-11-08) are day-precise with an explicit year —
     // the same precision class as an adjacent textual month-day-year, so
@@ -198,7 +198,7 @@ pub fn passage_date_score(
     subject_tokens: &[String],
     weight_of: &dyn Fn(&str) -> f64,
 ) -> f64 {
-    body.split(|c| c == '.' || c == '\n')
+    body.split(['.', '\n'])
         .map(|sent| sentence_date_score(sent, precision, event_terms, subject_tokens, weight_of))
         .fold(0.0, f64::max)
 }

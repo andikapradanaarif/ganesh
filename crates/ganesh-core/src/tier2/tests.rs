@@ -925,7 +925,7 @@ mod tier2_tests {
         let ev1 = evidence_spec("evt-ss-ev1", "project-a", "original evidence verbatim text body");
         write_evidence(&mut store, &ev1, "agent", &owned, &vis).expect("ev1");
         let mut ev2 = evidence_spec("evt-ss-ev2", "project-a", "corrected evidence verbatim text body");
-        ev2.supersedes = Some(format!("ev-9-project-a-evt-ss-ev1"));
+        ev2.supersedes = Some("ev-9-project-a-evt-ss-ev1".to_string());
         write_evidence(&mut store, &ev2, "agent", &owned, &vis).expect("ev2 supersedes ev1");
         // observed write whose only support is the superseded ev1: rejected
         let spec = lesson_spec("evt-ss-l", "project-a", vec![], "observed", vec!["ev-9-project-a-evt-ss-ev1"]);

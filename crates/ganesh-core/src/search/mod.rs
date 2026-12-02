@@ -89,6 +89,7 @@ pub fn search(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -
 /// store. Pair with [`evaluate_phase`] so callers (the server) can drop the
 /// store lock before neural inference. Returns the view and the effective
 /// config (top_k clamped), or None when no candidates survive eligibility.
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_phase(
     store: &Store,
     query: &str,

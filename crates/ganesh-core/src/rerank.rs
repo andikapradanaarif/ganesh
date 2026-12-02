@@ -136,9 +136,9 @@ impl crate::models::Reranker for LocalReranker {
             let mut mask_flat: Vec<i64> = Vec::new();
             for (ids, types, mask) in chunk_items.into_iter() {
                 let pad = maxlen - ids.len();
-                ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat(0).take(pad)));
-                types_flat.extend(types.iter().cloned().chain(std::iter::repeat(0).take(pad)));
-                mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat(0).take(pad)));
+                ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+                types_flat.extend(types.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+                mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat_n(0, pad)));
             }
             let shape = vec![end - start, maxlen];
             let ids_t = Tensor::from_array((shape.clone(), ids_flat)).ok()?;
@@ -169,9 +169,9 @@ impl crate::models::Reranker for LocalReranker {
     let mut mask_flat: Vec<i64> = Vec::with_capacity(batch * maxlen);
     for (ids, types, mask) in items.drain(..) {
         let pad = maxlen - ids.len();
-        ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat(0).take(pad)));
-        types_flat.extend(types.iter().cloned().chain(std::iter::repeat(0).take(pad)));
-        mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat(0).take(pad)));
+        ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+        types_flat.extend(types.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+        mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat_n(0, pad)));
     }
     let shape = vec![batch, maxlen];
     let ids_t = Tensor::from_array((shape.clone(), ids_flat)).ok()?;

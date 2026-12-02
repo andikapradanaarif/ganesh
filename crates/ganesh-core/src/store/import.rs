@@ -196,14 +196,13 @@ impl Store {
         // to different bytes — and is rejected forever. Legacy pre-hardening
         // tombstones carry no identity, exactness is unverifiable, and those
         // ids stay burned (fail-closed).
-        if let Some((tdigest, tbytes)) = self
+        if let Ok((tdigest, tbytes)) = self
             .conn
             .query_row(
                 "SELECT digest, bytes FROM revision_tombstones WHERE revision = ?1",
                 params![entry.revision],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
             )
-            .ok()
         {
             let exact = !tdigest.is_empty() && tdigest == actual && tbytes == bytes.len() as i64;
             if !exact {

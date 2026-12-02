@@ -519,9 +519,9 @@ pub fn redact_token(text: &str, key: &str, label: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find(key) {
-        let before_ok = rest[..pos].chars().last().map_or(true, |c| !token_char(c));
+        let before_ok = rest[..pos].chars().last().is_none_or(|c| !token_char(c));
         let after = &rest[pos + key.len()..];
-        let after_ok = after.chars().next().map_or(true, |c| !token_char(c));
+        let after_ok = after.chars().next().is_none_or(|c| !token_char(c));
         if before_ok && after_ok {
             out.push_str(&rest[..pos]);
             out.push_str(label);

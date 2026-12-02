@@ -163,7 +163,7 @@ mod isolation_tests {
         let anc = chain_ancestors(&store);
         assert!(anc["chain-r3"].contains("chain-r2") && anc["chain-r3"].contains("chain-r1"), "transitive closure reaches the root");
         assert!(anc["chain-r2"].contains("chain-r1") && !anc["chain-r2"].contains("chain-r3"), "ancestry is directional");
-        assert!(anc.get("chain-r1").is_none(), "the root itself has no ancestors");
+        assert!(!anc.contains_key("chain-r1"), "the root itself has no ancestors");
 
         // Deleting the intermediate must not break lineage — tombstones carry it.
         delete_revision(&store, "chain-r2").expect("delete intermediate");
@@ -174,7 +174,7 @@ mod isolation_tests {
         // Unchained revisions simply have no entry — callers default to empty.
         imp(&mut store, entry("solo-r1", "b", "alpha", None), "solo");
         let anc = chain_ancestors(&store);
-        assert!(anc.get("solo-r1").is_none(), "unchained revisions have no lineage");
+        assert!(!anc.contains_key("solo-r1"), "unchained revisions have no lineage");
     }
 
     #[test]

@@ -507,7 +507,7 @@ async fn brief_handler(
     if project.is_empty() {
         return Err((StatusCode::BAD_REQUEST, Json(ErrorBody { error: "project required".into() })));
     }
-    if !projects.iter().any(|p| *p == project) {
+    if !projects.contains(&project) {
         return Err((StatusCode::FORBIDDEN, Json(ErrorBody {
             error: "project not permitted for this credential".into(),
         })));
@@ -594,7 +594,7 @@ async fn use_event_handler(
         })));
     }
     let project = req.project.trim().to_string();
-    if project.is_empty() || !owned.iter().any(|p| *p == project) {
+    if project.is_empty() || !owned.contains(&project) {
         return Err((StatusCode::FORBIDDEN, Json(ErrorBody {
             error: "project not owned by this credential".into(),
         })));

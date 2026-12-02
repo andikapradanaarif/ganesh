@@ -475,11 +475,11 @@ pub fn quantifying_window(sentence: &str, literal: &str, targets: &[String], win
         }
         let lo = i.saturating_sub(window);
         let hi = (i + window + 1).min(toks.len());
-        for j in lo..hi {
+        for (j, stems) in stemmed.iter().enumerate().take(hi).skip(lo) {
             if j == i {
                 continue;
             }
-            if stemmed[j].iter().any(|st| targets.contains(st)) {
+            if stems.iter().any(|st| targets.contains(st)) {
                 return true;
             }
         }

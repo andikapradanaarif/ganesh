@@ -91,7 +91,7 @@ pub async fn value_handler(
     // activity metadata even when every revision rows is individually
     // visible.
     let project_filter = q.project.as_deref().unwrap_or("").trim().to_string();
-    let filter_permitted = project_filter.is_empty() || auth.projects.iter().any(|p| *p == project_filter);
+    let filter_permitted = project_filter.is_empty() || auth.projects.contains(&project_filter);
     // Activity-project authorization applies to EVERY event, not only when
     // an explicit filter is present: an event recorded against recipient
     // project B discloses recipient identity, installation actor, timing and
@@ -115,7 +115,7 @@ pub async fn value_handler(
         let activity_permitted = if e.3 == "unknown" {
             install_projects.get(&e.4).map(|acting| acting.iter().all(|p| auth.projects.iter().any(|ap| ap == p))).unwrap_or(false)
         } else {
-            auth.projects.iter().any(|p| *p == e.3)
+            auth.projects.contains(&e.3)
         };
         visible.contains(&e.2)
             && filter_permitted
@@ -159,7 +159,7 @@ pub async fn value_handler(
     // revision — explicitly counted, never guessed. Declined IS an observed
     // outcome (the agent actively refused), so it is not unknown.
     let mut unknown_total = 0i64;
-    for (_, m) in per_rev.iter_mut() {
+    for m in per_rev.values_mut() {
         let d = m.get("deliveries").and_then(Value::as_i64).unwrap_or(0);
         // reported_uses counts exactly the used+helpful+unhelpful events
         // (one bump per event); declined is tracked separately. Observed
