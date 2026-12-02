@@ -85,14 +85,8 @@ fn rest_open(rest: &str, key: &str, token: &str) -> Result<Value, u16> {
 /// segmentation numbering details.
 fn first_passage_token(db: &std::path::Path, revision: &str) -> String {
     let store = Store::open(db).expect("open");
-    let pid: String = store
-        .conn
-        .query_row(
-            "SELECT id FROM passages WHERE revision = ?1 ORDER BY seq ASC LIMIT 1",
-            rusqlite::params![revision],
-            |row| row.get(0),
-        )
-        .unwrap_or_else(|_| format!("{revision}#p1"));
+    let pid: String = ganesh_core::store::first_passage_id(&store, revision)
+        .unwrap_or_else(|| format!("{revision}#p1"));
     ganesh_core::citation::token_for(&pid)
 }
 
@@ -320,8 +314,8 @@ pub fn run_lifecycle(corpus_dir: &str) -> i32 {
     // audit trail present
     {
         let store = Store::open(&db_path).expect("open");
-        let count: i64 = store.conn.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0)).unwrap_or(0);
-        let revoked: i64 = store.conn.query_row("SELECT COUNT(*) FROM audit_events WHERE event = 'revoke'", [], |r| r.get(0)).unwrap_or(0);
+        let count: i64 = ganesh_core::store::audit_counts(&store).0;
+        let revoked: i64 = ganesh_core::store::audit_counts(&store).1;
         cx.check("s5.audit-trail", count >= 12 && revoked >= 3, format!("{count} events, {revoked} revocations"));
     }
 

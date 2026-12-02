@@ -4,9 +4,8 @@
 //! ganesh-core store service used by REST search and MCP.
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
-    response::Html,
     Json,
 };
 use ganesh_core::store::{self, Store};
@@ -15,121 +14,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::AppState;
+use super::*;
 
-/// Owner authorization result: read visibility, mutation authority, and the
-/// non-secret actor label are deliberately distinct. `projects` carries the
-/// implicit public sphere for read filtering; `owned` does not — mutation
-/// authority over a revision requires its project in `owned`. `actor` is the
-/// installation label recorded in authorship/audit, NEVER the bearer key.
-pub struct OwnerAuth {
-    pub projects: Vec<String>,
-    pub owned: Vec<String>,
-    pub actor: String,
-}
-
-/// Owner authorization: the resolved key must carry `owner: true` in policy.
-fn authorize(state: &AppState, key: Option<&str>) -> Result<OwnerAuth, (StatusCode, Json<Value>)> {
-    let Some(k) = key else {
-        return Err((StatusCode::FORBIDDEN, Json(json!({"error": "owner credential required"}))));
-    };
-    let entry = state.policy.keys.get(k);
-    match entry {
-        Some(e) if e.owner => {
-            let actor = {
-                let label = e.installation.trim();
-                if label.is_empty() { "owner".to_string() } else { label.to_string() }
-            };
-            Ok(OwnerAuth {
-                projects: state.policy.resolve(Some(k)),
-                owned: state.policy.owned_projects(Some(k)),
-                actor,
-            })
-        }
-        _ => Err((StatusCode::FORBIDDEN, Json(json!({"error": "owner credential required"})))),
-    }
-}
-
-#[derive(serde::Deserialize)]
-pub struct KeyQuery {
-    key: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-pub struct ListQuery {
-    key: Option<String>,
-    project: Option<String>,
-    scope: Option<String>,
-    status: Option<String>,
-    source_type: Option<String>,
-}
-
-pub async fn list_revisions_handler(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    let guard = state.store.lock().unwrap();
-    let rows = store::list_revisions(
-        &guard,
-        &auth.projects,
-        q.project.as_deref().unwrap_or(""),
-        q.scope.as_deref().unwrap_or(""),
-        q.status.as_deref().unwrap_or(""),
-        q.source_type.as_deref().unwrap_or(""),
-    );
-    Ok(Json(json!({ "revisions": rows })))
-}
-
-pub async fn revision_detail_handler(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<KeyQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    let guard = state.store.lock().unwrap();
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
-    let Some(row) = rows.iter().find(|r| r.revision == id) else {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
-    };
-    let passages = store::revision_passages(&guard, &id);
-    Ok(Json(json!({
-        "revision": row,
-        "passages": passages.iter().map(|(pid, section, text)| json!({
-            "passage_id": pid, "section": section, "text": text,
-        })).collect::<Vec<_>>(),
-    })))
-}
-
-pub async fn revision_timeline_handler(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<KeyQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    let guard = state.store.lock().unwrap();
-    // Access rule: the timeline is visible only when the revision itself is
-    // visible to this caller (or was before deletion — deleted revisions show
-    // their purge events to the owner who is inspecting history).
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
-    let visible = rows.iter().any(|r| r.revision == id);
-    let timeline = store::revision_timeline(&guard, &id);
-    // Audit history uses the same access rules as the underlying material:
-    // an invisible revision's timeline must not reveal existence, title or
-    // path to owners of other projects — regardless of whether events exist.
-    if !visible {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
-    }
-    Ok(Json(json!({
-        "revision": id,
-        "visible_now": visible,
-        "events": timeline.iter().map(|(ts, event, detail)| json!({
-            "ts": ts, "event": event, "detail": detail,
-        })).collect::<Vec<_>>(),
-    })))
-}
 
 #[derive(serde::Deserialize)]
 pub struct CorrectBody {
@@ -167,6 +53,7 @@ pub struct CorrectBody {
     #[serde(default)]
     tier2_update: Option<serde_json::Value>,
 }
+
 
 pub async fn correct_revision_handler(
     State(state): State<Arc<AppState>>,
@@ -257,14 +144,7 @@ pub async fn correct_revision_handler(
     // marks the typed fields stale instead of serving contradictions;
     // (c) scope-only correction — the typed payload carries unchanged
     // because nothing it says was contradicted.
-    let predecessor_tier2: Option<(String, String, String, String, String, String)> = guard
-        .conn
-        .query_row(
-            "SELECT record_kind, category, use_when, check_locally, verification_status, payload_json FROM tier2_meta WHERE revision = ?1",
-            rusqlite::params![head],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-        )
-        .ok();
+    let predecessor_tier2: Option<(String, String, String, String, String, String)> = store::tier2_meta_row(&guard, &head);
     // (kind, category, payload_json, use_when_col, check_locally_col, vstatus_col)
     let mut tier2_carry: Option<(String, String, String, String, String, String)> = None;
     let mut rendered_replacement: Option<String> = None;
@@ -498,24 +378,14 @@ pub async fn correct_revision_handler(
     // scope narrowings, audience changes or authority evolution that later
     // corrections established. orig keys existence and ownership only.
     let head_row = rows.iter().find(|r| r.revision == head).cloned().unwrap_or_else(|| orig.clone());
-    let head_occurred_at: Option<String> = guard.conn.query_row(
-        "SELECT occurred_at FROM revisions WHERE revision = ?1",
-        rusqlite::params![head],
-        |r| r.get::<_, Option<String>>(0),
-    ).ok().flatten().filter(|s| !s.trim().is_empty());
+    let head_occurred_at: Option<String> = store::revision_occurred_at(&guard, &head);
     // Support links are part of the claim's evidence contract: silently
     // dropping them converts a multi-source-supported claim into a
     // self-grounded one, so later revocation of its evidence no longer
     // invalidates it. Corrections inherit the predecessor's links by default;
     // an explicit `supports` array in the request is the informed owner
     // decision to replace (or deliberately clear) them.
-    let inherited_supports: Vec<String> = {
-        let mut stmt = guard.conn.prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1")
-            .expect("supports query");
-        stmt.query_map(rusqlite::params![head], |r| r.get::<_, String>(0))
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default()
-    };
+    let inherited_supports: Vec<String> = store::supports_for(&guard, &head);
     let supports = match &body.supports {
         Some(explicit) => explicit.clone(),
         None => inherited_supports,
@@ -660,331 +530,4 @@ pub async fn correct_revision_handler(
         }
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
     }
-}
-
-#[derive(serde::Deserialize)]
-pub struct WithdrawBody {
-    key: Option<String>,
-    reason: Option<String>,
-}
-
-pub async fn withdraw_revision_handler(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-    Json(body): Json<WithdrawBody>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let key = crate::key_from_headers(&headers, body.key.as_deref());
-    let auth = authorize(&state, key.as_deref())?;
-    let guard = state.store.lock().unwrap();
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
-    let orig = rows.iter().find(|r| r.revision == id);
-    // Ownership-keyed mutation authority, same rule as correct/delete:
-    // a share recipient must never withdraw the owner's revision.
-    match orig {
-        Some(row) if auth.owned.iter().any(|p| *p == row.project) => {}
-        _ => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"})))),
-    }
-    let actor_detail = format!(
-        "{}: {}",
-        auth.actor,
-        body.reason.as_deref().unwrap_or("")
-    );
-    match store::withdraw_revision(&guard, &id, &actor_detail) {
-        Ok(()) => Ok(Json(json!({"status": "withdrawn", "revision": id}))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
-    }
-}
-
-#[derive(serde::Deserialize)]
-pub struct RevokeBody {
-    key: Option<String>,
-    /// Target project whose access is revoked — selective revocation, the
-    /// per-project primitive withdrawal generalizes. Required.
-    project: Option<String>,
-    reason: Option<String>,
-}
-
-/// Selective revocation: remove one project's access to a revision while
-/// other projects retain it. Owner-authenticated, ownership-checked on the
-/// revision's owning project — a share recipient can never revoke access to
-/// someone else's material.
-pub async fn revoke_revision_handler(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-    Json(body): Json<RevokeBody>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let key = crate::key_from_headers(&headers, body.key.as_deref());
-    let auth = authorize(&state, key.as_deref())?;
-    let target = body.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
-    let Some(target) = target else {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "project required: the project whose access is revoked"}))));
-    };
-    let guard = state.store.lock().unwrap();
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
-    let orig = rows.iter().find(|r| r.revision == id);
-    match orig {
-        Some(row) if auth.owned.iter().any(|p| *p == row.project) => {}
-        _ => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"})))),
-    }
-    let actor_detail = format!(
-        "{}: {}",
-        auth.actor,
-        body.reason.as_deref().unwrap_or("")
-    );
-    match store::revoke_with_actor(&guard, &id, target, &actor_detail) {
-        Ok(()) => Ok(Json(json!({"status": "revoked", "revision": id, "project": target}))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
-    }
-}
-
-#[derive(serde::Deserialize)]
-pub struct DeleteQuery {
-    key: Option<String>,
-    reason: Option<String>,
-}
-
-pub async fn delete_source_handler(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<DeleteQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    let guard = state.store.lock().unwrap();
-    // Deletion authority keys on OWNERSHIP, not visibility: every revision
-    // of the source must belong to a project in the caller's key. Read-grant
-    // visibility is wrong in both directions — it would let anyone a public
-    // or audience-shared source was shared WITH destroy the owner's data,
-    // and it would deadlock retention compliance because withdrawal makes a
-    // revision invisible to its own owner. 404 keeps existence hidden.
-    // Note: `owned` excludes the implicit public sphere — a key administers
-    // public content only when "public" is explicitly in its project list.
-    let (total, non_owned) = store::source_deletion_authority(&guard, &id, &auth.owned);
-    if total == 0 || non_owned > 0 {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "source not found or not visible"}))));
-    }
-    let actor_detail = format!(
-        "{}: {}",
-        auth.actor,
-        q.reason.as_deref().unwrap_or("")
-    );
-    match store::delete_source(&guard, &id, &actor_detail) {
-        Ok((revs, passages)) => Ok(Json(json!({
-            "status": "deleted",
-            "source": id,
-            "revisions_removed": revs,
-            "passages_purged": passages,
-        }))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
-    }
-}
-
-#[derive(serde::Deserialize)]
-pub struct ValueQuery {
-    key: Option<String>,
-    project: Option<String>,
-    from: Option<String>,
-    to: Option<String>,
-}
-
-/// Owner value view: deliveries, citation opens, reported uses and observed
-/// outcomes per revision, with unknown outcomes counted as unknown — never
-/// guessed.
-///
-/// Visibility contract (the one-access-decision rule, strictly scoped to the
-/// caller's authorized projects):
-/// - Events attach to revisions visible to this caller. Revisions in
-///   unowned, unshared or revoked projects are excluded entirely — restricted
-///   memory cannot leak even its existence through aggregate counts.
-/// - HISTORICAL and SUPERSEDED revisions remain visible for owner value
-///   auditing on purpose: supersession retires a revision from current reads,
-///   not from the record of what was delivered and used. The revision rows
-///   still exist and remain visible, so their usage history stays auditable.
-/// - DELETED revisions are filtered out cleanly: deletion purges the
-///   revision row (retention compliance), and since visibility can no longer
-///   be established, their usage events drop out of the view entirely.
-///   Free-text notes on surviving rows are scrubbed to '[purged]' at
-///   deletion time.
-/// - A `project` filter outside the caller's authorized projects yields a
-///   clean empty result — never cross-project activity metadata.
-pub async fn value_handler(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<ValueQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
-    for (field, v) in [("from", &q.from), ("to", &q.to)] {
-        if let Some(d) = v.as_deref().filter(|d| !d.is_empty()) {
-            if !ganesh_core::types::valid_calendar_date(d) {
-                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid {field}: expected YYYY-MM-DD")}))));
-            }
-        }
-    }
-    let guard = state.store.lock().unwrap();
-    let metas = store::all_revision_meta(&guard);
-    let visible: std::collections::HashSet<String> = metas
-        .iter()
-        .filter(|m| store::visible_to(&guard, m, &auth.projects))
-        .map(|m| m.revision.clone())
-        .collect();
-    let home_of: std::collections::HashMap<String, String> = metas
-        .iter()
-        .map(|m| (m.revision.clone(), m.project.clone()))
-        .collect();
-
-    // Event scan within the optional window. ts is ISO; date filters compare
-    // the first 10 chars lexicographically — valid calendar dates order
-    // correctly.
-    let mut events: Vec<(String, String, String, String, String, String)> = Vec::new();
-    if let Ok(mut stmt) = guard.conn.prepare(
-        "SELECT ts, event_type, revision, project, actor, detail FROM usage_events ORDER BY id"
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?))
-        }) {
-            for r in rows.flatten() {
-                let day = r.0.get(..10).unwrap_or("").to_string();
-                if let Some(f) = q.from.as_deref().filter(|f| !f.is_empty()) {
-                    if day.as_str() < f { continue; }
-                }
-                if let Some(t) = q.to.as_deref().filter(|t| !t.is_empty()) {
-                    if day.as_str() > t { continue; }
-                }
-                events.push(r);
-            }
-        }
-    }
-    // Visibility + optional project filter. The project filter matches the
-    // activity context recorded on the event — and a filter outside the
-    // caller's authorized projects matches nothing, cleanly: auditing
-    // activity in a project the caller cannot read would leak cross-project
-    // activity metadata even when every revision rows is individually
-    // visible.
-    let project_filter = q.project.as_deref().unwrap_or("").trim().to_string();
-    let filter_permitted = project_filter.is_empty() || auth.projects.iter().any(|p| *p == project_filter);
-    // Activity-project authorization applies to EVERY event, not only when
-    // an explicit filter is present: an event recorded against recipient
-    // project B discloses recipient identity, installation actor, timing and
-    // outcome-chain metadata of project-B activity, so a caller authorized
-    // only for project A must never roll it up — filtered or not. Events
-    // whose recipient is honestly "unknown" carry no project attribution by
-    // construction, so they may appear in unfiltered rollups (never in
-    // project-filtered ones) — they cannot identify unauthorized recipient
-    // activity because they do not identify any recipient at all.
-    // "unknown" rows are not a free pass: they still carry the actor
-    // installation name, free-text detail and timing of activity in SOME
-    // project the viewer may not be authorized for. They roll up only for a
-    // viewer whose authorized projects cover EVERY project of the acting
-    // installation's keys — so no matter which project the unattributed
-    // activity actually occurred in, the viewer is authorized for it.
-    let mut install_projects: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
-    for entry in state.policy.keys.values() {
-        install_projects.entry(entry.installation.clone()).or_default().extend(entry.projects.iter().cloned());
-    }
-    events.retain(|e| {
-        let activity_permitted = if e.3 == "unknown" {
-            install_projects.get(&e.4).map(|acting| acting.iter().all(|p| auth.projects.iter().any(|ap| ap == p))).unwrap_or(false)
-        } else {
-            auth.projects.iter().any(|p| *p == e.3)
-        };
-        visible.contains(&e.2)
-            && filter_permitted
-            && activity_permitted
-            && (project_filter.is_empty() || e.3 == project_filter)
-    });
-
-    // Per-revision rollup.
-    let mut per_rev: std::collections::BTreeMap<String, serde_json::Map<String, Value>> = std::collections::BTreeMap::new();
-    let mut totals = serde_json::Map::new();
-    for key in ["deliveries", "citations_opened", "reported_uses", "outcomes_helpful", "outcomes_unhelpful", "outcomes_declined"] {
-        totals.insert(key.to_string(), json!(0));
-    }
-    let mut bump = |rev: &str, field: &str| {
-        let entry = per_rev.entry(rev.to_string()).or_insert_with(|| {
-            let mut m = serde_json::Map::new();
-            m.insert("revision".into(), json!(rev));
-            m.insert("home_project".into(), json!(home_of.get(rev).cloned().unwrap_or_default()));
-            for k in ["deliveries", "citations_opened", "reported_uses", "outcomes_helpful", "outcomes_unhelpful", "outcomes_declined"] {
-                m.insert(k.into(), json!(0));
-            }
-            m
-        });
-        let cur = entry.get(field).and_then(Value::as_i64).unwrap_or(0);
-        entry.insert(field.to_string(), json!(cur + 1));
-        let tcur = totals.get(field).and_then(Value::as_i64).unwrap_or(0);
-        totals.insert(field.to_string(), json!(tcur + 1));
-    };
-    for (_, etype, rev, _, _, _) in &events {
-        match etype.as_str() {
-            "delivered" => bump(rev, "deliveries"),
-            "citation_opened" => bump(rev, "citations_opened"),
-            "used" => bump(rev, "reported_uses"),
-            "helpful" => { bump(rev, "reported_uses"); bump(rev, "outcomes_helpful"); }
-            "unhelpful" => { bump(rev, "reported_uses"); bump(rev, "outcomes_unhelpful"); }
-            "declined" => bump(rev, "outcomes_declined"),
-            _ => {}
-        }
-    }
-    // Unknown outcomes: deliveries lacking any observed outcome report, per
-    // revision — explicitly counted, never guessed. Declined IS an observed
-    // outcome (the agent actively refused), so it is not unknown.
-    let mut unknown_total = 0i64;
-    for (_, m) in per_rev.iter_mut() {
-        let d = m.get("deliveries").and_then(Value::as_i64).unwrap_or(0);
-        // reported_uses counts exactly the used+helpful+unhelpful events
-        // (one bump per event); declined is tracked separately. Observed
-        // outcomes are their sum — everything else delivered is unknown.
-        let observed = m.get("reported_uses").and_then(Value::as_i64).unwrap_or(0)
-            + m.get("outcomes_declined").and_then(Value::as_i64).unwrap_or(0);
-        let unknown = (d - observed).max(0);
-        m.insert("outcomes_unknown".into(), json!(unknown));
-        unknown_total += unknown;
-    }
-    totals.insert("outcomes_unknown".into(), json!(unknown_total));
-
-    // Traceable examples: recent deliveries with their same-actor downstream
-    // chain (citation opens and outcomes), newest first, bounded.
-    let mut examples = Vec::new();
-    let deliveries: Vec<&(String, String, String, String, String, String)> = events.iter().filter(|e| e.1 == "delivered").collect();
-    for d in deliveries.iter().rev().take(20) {
-        let (ts, _, rev, project, actor, detail) = d;
-        // Chain attribution must be exact: same revision, same actor, same
-        // ACTIVITY project, and at-or-after this delivery — otherwise an
-        // outcome from an earlier delivery or another project silently
-        // attaches to a newer delivery row.
-        let chain: Vec<Value> = events.iter()
-            .filter(|e| e.2 == *rev && e.4 == *actor && e.3 == *project && e.1 != "delivered" && e.0.as_str() >= ts.as_str())
-            .map(|e| json!({ "ts": e.0, "event": e.1, "detail": e.5 }))
-            .collect();
-        // Unknown means no outcome REPORT — consistent with outcomes_unknown,
-        // which counts citation_opened as not-an-outcome. Citation opens stay
-        // in the chain for traceability when real outcomes exist, but a
-        // citation-only chain is still an unknown outcome.
-        let has_outcome = chain.iter().any(|c| matches!(c["event"].as_str(), Some("used") | Some("helpful") | Some("unhelpful") | Some("declined")));
-        examples.push(json!({
-            "revision": rev,
-            "delivered_at": ts,
-            "project": project,
-            "actor": actor,
-            "via": detail,
-            "outcome": if has_outcome { json!(chain) } else { json!("unknown") },
-        }));
-    }
-
-    Ok(Json(json!({
-        "project_filter": project_filter,
-        "from": q.from.as_deref().unwrap_or(""),
-        "to": q.to.as_deref().unwrap_or(""),
-        "totals": Value::Object(totals),
-        "revisions": per_rev.into_values().collect::<Vec<_>>(),
-        "examples": examples,
-    })))
-}
-
-/// Embedded owner UI: zero external dependencies, vanilla JS against the API.
-pub async fn ui_handler() -> Html<&'static str> {
-    Html(include_str!("ui.html"))
 }

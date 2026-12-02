@@ -6,6 +6,7 @@ pub mod import;
 pub mod eligibility;
 pub mod delete;
 pub mod owner_queries;
+pub mod testutil;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ pub use import::*;
 pub use eligibility::*;
 pub use delete::*;
 pub use owner_queries::*;
+pub use testutil::*;
 
 
 #[derive(Debug)]
@@ -71,5 +73,5 @@ pub enum ImportOutcome {
 
 
 pub struct Store {
-    pub conn: Connection,
+    pub(crate) conn: Connection,
 }

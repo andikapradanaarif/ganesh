@@ -421,3 +421,265 @@ impl Store {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0))?)
     }
 }
+
+/// occurred_at of one revision — corrections read lifecycle metadata from
+/// the chain head.
+pub fn revision_occurred_at(store: &Store, revision: &str) -> Option<String> {
+    store
+        .conn
+        .query_row(
+            "SELECT occurred_at FROM revisions WHERE revision = ?1",
+            params![revision],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Support links of one claim revision — corrections inherit these by
+/// default so the evidence contract survives curation.
+pub fn supports_for(store: &Store, claim_revision: &str) -> Vec<String> {
+    let mut stmt = match store.conn.prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1") {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    stmt.query_map(params![claim_revision], |r| r.get::<_, String>(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+/// All usage events in insertion order — the value view's single scan.
+pub fn usage_event_rows(store: &Store) -> Vec<(String, String, String, String, String, String)> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = store.conn.prepare(
+        "SELECT ts, event_type, revision, project, actor, detail FROM usage_events ORDER BY id"
+    ) {
+        if let Ok(rows) = stmt.query_map(params![], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?))
+        }) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+/// FTS index row count — divergence from passage_count means a stale index.
+/// Returns -1 when the FTS table does not exist.
+pub fn fts_passage_count(store: &Store) -> i64 {
+    store
+        .conn
+        .query_row("SELECT COUNT(*) FROM passages_fts", [], |r| r.get(0))
+        .unwrap_or(-1)
+}
+
+/// kv_meta lookup — embedding watermarks and small persistent metadata.
+pub fn kv_meta_get(store: &Store, key: &str) -> Option<String> {
+    store
+        .conn
+        .query_row("SELECT value FROM kv_meta WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
+        .ok()
+}
+
+/// Embedding integrity counts: passages missing any embedding row, and rows
+/// whose blob width is not exactly dim*4 bytes. Correct watermarks over
+/// partial embeddings is exactly what a crash mid-batch leaves behind.
+pub fn embedding_integrity_counts(store: &Store, active_dim: usize) -> (i64, i64) {
+    let missing: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM passages p LEFT JOIN embeddings e ON e.passage_id = p.id WHERE e.passage_id IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let malformed: i64 = if active_dim > 0 {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
+                params![(active_dim * 4) as i64],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (missing, malformed)
+}
+
+/// Token-boundary exact replacement: only occurrences delimited by
+/// non-token characters count, so key-alpha does not rewrite inside
+/// key-alphabet or xkey-alpha.
+pub fn redact_token(text: &str, key: &str, label: &str) -> String {
+    fn token_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '-' || c == '_'
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(key) {
+        let before_ok = rest[..pos].chars().last().map_or(true, |c| !token_char(c));
+        let after = &rest[pos + key.len()..];
+        let after_ok = after.chars().next().map_or(true, |c| !token_char(c));
+        if before_ok && after_ok {
+            out.push_str(&rest[..pos]);
+            out.push_str(label);
+        } else {
+            out.push_str(&rest[..pos + key.len()]);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One-shot startup credential remediation: redact exact configured keys
+/// from revisions.author and audit detail prose. Returns rows redacted.
+pub fn redact_leaked_keys(store: &Store, key_labels: &[(String, String)]) -> usize {
+    let mut redacted = 0usize;
+    for (key, label) in key_labels {
+        redacted += store
+            .conn
+            .execute("UPDATE revisions SET author = ?1 WHERE author = ?2", params![label, key])
+            .unwrap_or(0);
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = match store.conn.prepare("SELECT rowid, detail FROM audit_events WHERE instr(detail, ?1) > 0") {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            stmt.query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+        };
+        for (rowid, detail) in rows {
+            let redacted_detail = redact_token(&detail, key, label);
+            if redacted_detail != detail {
+                redacted += store
+                    .conn
+                    .execute("UPDATE audit_events SET detail = ?1 WHERE rowid = ?2", params![redacted_detail, rowid])
+                    .unwrap_or(0);
+            }
+        }
+    }
+    redacted
+}
+
+/// Total embedding rows — integrity verification.
+pub fn embedding_row_count(store: &Store) -> i64 {
+    store.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap_or(0)
+}
+
+/// Embedding rows whose blob width differs from the expected byte width.
+pub fn malformed_embedding_count(store: &Store, width_bytes: i64) -> i64 {
+    store
+        .conn
+        .query_row("SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1", params![width_bytes], |r| r.get(0))
+        .unwrap_or(0)
+}
+
+/// Author column of one revision.
+pub fn revision_author(store: &Store, revision: &str) -> Option<String> {
+    store
+        .conn
+        .query_row("SELECT author FROM revisions WHERE revision = ?1", params![revision], |r| r.get(0))
+        .ok()
+}
+
+/// (revision, author) rows for every revision — credential-hygiene audit.
+pub fn revision_author_rows(store: &Store) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = store.conn.prepare("SELECT revision, author FROM revisions") {
+        if let Ok(rows) = stmt.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+/// Audit detail for one (revision, event) pair, most recent first.
+pub fn audit_detail_for(store: &Store, revision: &str, event: &str) -> Option<String> {
+    store
+        .conn
+        .query_row(
+            "SELECT detail FROM audit_events WHERE revision = ?1 AND event = ?2",
+            params![revision, event],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+/// Audit detail by rowid.
+pub fn audit_detail_by_rowid(store: &Store, rowid: i64) -> Option<String> {
+    store
+        .conn
+        .query_row("SELECT detail FROM audit_events WHERE rowid = ?1", params![rowid], |r| r.get(0))
+        .ok()
+}
+
+/// All (event, detail) audit rows.
+pub fn audit_event_rows(store: &Store) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = store.conn.prepare("SELECT event, detail FROM audit_events") {
+        if let Ok(rows) = stmt.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+/// Raw scope column of one revision.
+pub fn revision_scope_raw(store: &Store, revision: &str) -> Option<String> {
+    store
+        .conn
+        .query_row("SELECT scope FROM revisions WHERE revision = ?1", params![revision], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+}
+
+/// Raw supersedes column of one revision.
+pub fn revision_supersedes_raw(store: &Store, revision: &str) -> Option<String> {
+    store
+        .conn
+        .query_row("SELECT supersedes FROM revisions WHERE revision = ?1", params![revision], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+}
+
+/// First passage id of a revision in sequence order — citation token base.
+pub fn first_passage_id(store: &Store, revision: &str) -> Option<String> {
+    store
+        .conn
+        .query_row(
+            "SELECT id FROM passages WHERE revision = ?1 ORDER BY seq ASC LIMIT 1",
+            params![revision],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+/// Audit event counts: total and per-event-type, for harness verification.
+pub fn audit_counts(store: &Store) -> (i64, i64) {
+    let total: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))
+        .unwrap_or(0);
+    let revoked: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM audit_events WHERE event = 'revoke'", [], |r| r.get(0))
+        .unwrap_or(0);
+    (total, revoked)
+}
+
+/// Citation token bound to any passage of a revision — import creates them
+/// per passage; tests and harnesses resolve through this rather than SQL.
+pub fn citation_token_for_revision(store: &Store, revision: &str) -> Option<String> {
+    store
+        .conn
+        .query_row(
+            "SELECT c.token FROM citations c JOIN passages p ON c.passage_id = p.id WHERE p.revision = ?1 LIMIT 1",
+            params![revision],
+            |r| r.get(0),
+        )
+        .ok()
+}

@@ -130,43 +130,15 @@ async fn main() {
     // rather than operator-manual. Keys are installation-scoped secrets, so
     // exact-match replacement cannot collide with legitimate content.
     {
-        let mut redacted = 0usize;
-        for (key, entry) in &policy.keys {
-            let label = {
+        let key_labels: Vec<(String, String)> = policy
+            .keys
+            .iter()
+            .map(|(key, entry)| {
                 let t = entry.installation.trim();
-                if t.is_empty() { "owner".to_string() } else { t.to_string() }
-            };
-            redacted += store
-                .conn
-                .execute("UPDATE revisions SET author = ?1 WHERE author = ?2", rusqlite::params![label, key])
-                .unwrap_or(0);
-            // Audit detail is prose, not a column exact-match — but naive
-            // substring REPLACE would also rewrite the key when it appears
-            // inside a LONGER token (key-alpha inside key-alphabet), altering
-            // unrelated audit text. Token-boundary replacement: only exact
-            // key occurrences delimited by non-token characters count.
-            let mut stmt = store
-                .conn
-                .prepare("SELECT rowid, detail FROM audit_events WHERE instr(detail, ?1) > 0")
-                .expect("audit scan");
-            let rows: Vec<(i64, String)> = stmt
-                .query_map(rusqlite::params![key], |r| Ok((r.get(0)?, r.get(1)?)))
-                .expect("audit rows")
-                .flatten()
-                .collect();
-            for (rowid, detail) in rows {
-                let redacted_detail = redact_token(&detail, key, &label);
-                if redacted_detail != detail {
-                    redacted += store
-                        .conn
-                        .execute(
-                            "UPDATE audit_events SET detail = ?1 WHERE rowid = ?2",
-                            rusqlite::params![redacted_detail, rowid],
-                        )
-                        .unwrap_or(0);
-                }
-            }
-        }
+                (key.clone(), if t.is_empty() { "owner".to_string() } else { t.to_string() })
+            })
+            .collect();
+        let redacted = ganesh_core::store::redact_leaked_keys(&store, &key_labels);
         if redacted > 0 {
             eprintln!("credential remediation: redacted {redacted} pre-fix row(s) bearing raw key material");
         }
@@ -177,8 +149,8 @@ async fn main() {
     // FTS index diverges (including a missing table after a failed DROP), the
     // index is rebuilt once at startup. Steady state costs one count query.
     {
-        let passages: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap_or(0);
-        let fts: i64 = store.conn.query_row("SELECT COUNT(*) FROM passages_fts", [], |r| r.get(0)).unwrap_or(-1);
+        let passages: i64 = store.passage_count().unwrap_or(0);
+        let fts: i64 = ganesh_core::store::fts_passage_count(&store);
         if passages > 0 && fts != passages {
             eprintln!("index stale (passages {passages}, fts {fts}) — rebuilding");
             store.rebuild_index().expect("startup index rebuild");
@@ -193,15 +165,9 @@ async fn main() {
         // it. Validity is the pair (width, model identity) — dimension alone
         // cannot detect a same-dimension model swap.
         if passages > 0 && ganesh_core::embed::available() {
-            let stored_dim: Option<usize> = store
-                .conn
-                .query_row("SELECT value FROM kv_meta WHERE key = 'embed_dim'", [], |r| r.get::<_, String>(0))
-                .ok()
+            let stored_dim: Option<usize> = ganesh_core::store::kv_meta_get(&store, "embed_dim")
                 .and_then(|v| v.parse().ok());
-            let stored_model: Option<String> = store
-                .conn
-                .query_row("SELECT value FROM kv_meta WHERE key = 'embed_model'", [], |r| r.get::<_, String>(0))
-                .ok();
+            let stored_model: Option<String> = ganesh_core::store::kv_meta_get(&store, "embed_model");
             let active_dim = ganesh_core::embed::model_dim();
             let active_model = ganesh_core::embed::model_hash();
             // Completeness is part of validity: correct watermarks over
@@ -210,26 +176,7 @@ async fn main() {
             // never see it. Every passage must carry an embedding row, and
             // every row must be exactly dim*4 bytes (f32 width) — a truncated
             // or foreign-width blob is silently wrong recall.
-            let missing: i64 = store
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM passages p LEFT JOIN embeddings e ON e.passage_id = p.id WHERE e.passage_id IS NULL",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let malformed: i64 = if active_dim > 0 {
-                store
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
-                        rusqlite::params![(active_dim * 4) as i64],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+            let (missing, malformed) = ganesh_core::store::embedding_integrity_counts(&store, active_dim);
             let invalid = active_dim > 0
                 && (stored_dim != Some(active_dim)
                     || stored_model.as_deref() != Some(active_model.as_str())
@@ -758,31 +705,4 @@ mod tests {
         assert_eq!(query_scope_of("what happened in production", &staging_only), "production");
         assert_eq!(query_scope_of("staging deployment rule", &[]), "staging");
     }
-}
-
-/// Replace occurrences of `key` in `text` with `label`, but only where the
-/// key appears as a whole token — bounded on both sides by start/end of
-/// string or a character outside the bearer-token alphabet. Substring
-/// matches inside longer tokens (key-alpha inside key-alphabet2) are left
-/// untouched: they are not the configured key.
-fn redact_token(text: &str, key: &str, label: &str) -> String {
-    fn token_char(c: char) -> bool {
-        c.is_ascii_alphanumeric() || c == '-' || c == '_'
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(key) {
-        let before_ok = rest[..pos].chars().last().map_or(true, |c| !token_char(c));
-        let after = &rest[pos + key.len()..];
-        let after_ok = after.chars().next().map_or(true, |c| !token_char(c));
-        if before_ok && after_ok {
-            out.push_str(&rest[..pos]);
-            out.push_str(label);
-        } else {
-            out.push_str(&rest[..pos + key.len()]);
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
 }
