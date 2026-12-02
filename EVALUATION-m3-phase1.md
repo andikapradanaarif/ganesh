@@ -196,6 +196,15 @@ Verification: zero warnings, **170/170 tests**, handoff **44/44 PASS** on synchr
 
 Zero warnings · **176/176 release tests** · handoff **44/44 PASS** · m2-lifecycle **37/37** exact · web-acceptance **21/21** exact · lifecheck xfer-v1 **14/14** / xfer-v2 **10/10** exact · v6-core **20/24+6/6**, adapter 30/30, citations 132/132 exact, zero provider calls.
 
+## Residual round — R1/R2 closed, nitpicks triaged
+
+1. **R1 — `inline-` composed namespace reserved AND project-namespaced** — the reservation now covers the third service-composed article shape, and the composition itself is `inline-<project>-<event_id>`: the reserved prefix alone could not close the collision, because identical event ids in two projects (legitimate since round 6) would still have composed one global article id through the service path itself. Regression-tested: cross-project squatting of either inline shape rejected, same event id with inline evidence succeeds independently in two projects. On the `error_kind` question: cross-project article conflicts remain classified `grounding` deliberately — the failure is world-state (retention deletion of the conflicting revisions resolves it), capture keeps the memory durable rather than dead-lettering valid content, and the operator can intervene; post-reservation the class is reachable only through genuine accidental non-service article collisions, not adversarial squatting.
+2. **R2 — identity fields never truncate** — `revision`/`citation`/`installation`/`occurred_at`/`verification_status`/`category`/`scope`/`provenance` are excluded from brief truncation candidates; content fields alone shrink, and an entry whose identity cannot fit drops whole (honest) rather than shipping a mangled revision that uselessly breaks corrections/outcome reporting AND silently unmatches the surfaced-telemetry kept-set. Regression-tested with a 190-char event id under budget pressure.
+
+Nitpicks: doc sweep completed — `docs/m3-client-setup.md` examples updated to the namespaced `ev-<project>-<event-id>` shape with an explanatory note, and the MCP tool schema descriptions carry the shape hint. **Schema-migration caveat, documented not fixed**: the round-6 `(project, event_id)` idempotency ledger and `inline-<project>-` article composition have no migration for stores created by round 1–5 builds — such stores fail writes with a 500. Irrelevant post-merge because M3 never shipped to any durable installation, recorded here for completeness.
+
+Verification: zero warnings, **180/180 workspace tests** (incl. the R1/R2 regressions), handoff **44/44 PASS** on synchronized release binaries.
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.

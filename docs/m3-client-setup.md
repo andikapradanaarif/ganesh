@@ -91,9 +91,13 @@ ganesh-capture checkpoint \
   --next-step "reproduce locally with --nocapture" \
   --workspace-rev "ca6bc53" \
   --verification-status observed \
-  --supports ev-evt-deploy-log-1 \
+  --supports ev-project-a-evt-deploy-log-1 \
   --url http://127.0.0.1:4315
 ```
+
+Support references use the project-namespaced revision shape
+`<kind>-<project>-<event-id>` — an evidence write with `--event-id
+evt-deploy-log-1` in `project-a` is cited as `ev-project-a-evt-deploy-log-1`.
 
 `--url` attempts an immediate flush; without it (or when offline) the event
 stays `captured_locally` until the next flush. Capture is safe to script into
@@ -135,7 +139,7 @@ ganesh-capture lesson \
   --what-was-tried "regenerated the client instead of patching types by hand" \
   --outcome "compile and tests green in one pass" \
   --verification-status observed \
-  --supports ev-evt-schema-break-1
+  --supports ev-project-a-evt-schema-break-1
 ```
 
 The recipient in `project-b` sees the lesson text and its citation — never

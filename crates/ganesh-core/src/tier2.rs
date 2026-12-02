@@ -243,9 +243,9 @@ fn validate_article_namespace_tx(conn: &rusqlite::Connection, article_id: &str, 
 }
 
 fn validate_article_namespace(store: &Store, article_id: &str, project: &str, reserved_ok: bool) -> Result<(), Tier2Error> {
-    if !reserved_ok && (article_id.starts_with("cp-") || article_id.starts_with("ls-")) {
+    if !reserved_ok && (article_id.starts_with("cp-") || article_id.starts_with("ls-") || article_id.starts_with("inline-")) {
         return Err(Tier2Error::Validation(format!(
-            "article_id {article_id:?} uses the service-composed cp-/ls- namespace reserved for tier-2 records"
+            "article_id {article_id:?} uses the service-composed cp-/ls-/inline- namespace reserved for tier-2 records"
         )));
     }
     validate_article_namespace_tx(&store.conn, article_id, project)
@@ -508,7 +508,11 @@ fn write_inline_evidence_tx(
     let title = if nonempty(&ev.title) { ev.title.clone() } else { format!("inline evidence {event_id}") };
     let stype = if nonempty(&ev.source_type) { ev.source_type.clone() } else { "log".to_string() };
     let bytes = ev.text.as_bytes().to_vec();
-    let article = format!("inline-{event_id}");
+    // Project-namespaced like the revision ids: event ids are unique only
+    // per project, so a bare inline-<event> article would still collide
+    // cross-project through service composition itself — the reserved
+    // prefix alone cannot close that, only namespacing can.
+    let article = format!("inline-{project}-{event_id}");
     validate_article_namespace_tx(tx, &article, project)?;
     let mut entry = base_entry(
         &article, &title, &revision, &bytes, project, "", &stype, &occurred, actor,
@@ -1791,6 +1795,16 @@ mod tier2_tests {
         reserved.article_id = "cp-project-a".into();
         assert!(write_evidence(&mut store, &reserved, "agent-b", &owned_b, &vis_b).is_err(),
             "cp- prefixed article reserved");
+        // R1: the inline- composed shape is equally reserved — squatting a
+        // predictable inline-evidence article id must not block victim
+        // checkpoint writes.
+        reserved.article_id = "inline-project-a-evt-victim".into();
+        assert!(write_evidence(&mut store, &reserved, "agent-b", &owned_b, &vis_b).is_err(),
+            "inline- prefixed article reserved");
+        reserved.event_id = "evt-nsq-c2".into();
+        reserved.article_id = "inline-evt-victim".into();
+        assert!(write_evidence(&mut store, &reserved, "agent-b", &owned_b, &vis_b).is_err(),
+            "bare inline- prefixed article reserved");
         // same-project article reuse stays legitimate
         let mut sameproj = evidence_spec("evt-nsq-d", "project-a", "second piece of the same deploy log verbatim");
         sameproj.article_id = ev_a.article_id.clone();
@@ -1815,6 +1829,29 @@ mod tier2_tests {
         let spec = lesson_spec("evt-doa-l", "project-a", vec![], "observed", vec!["ev-project-b-evt-doa-ev"]);
         let err = write_lesson(&mut store, &spec, "agent", &owned_both, &vis_both).unwrap_err();
         assert!(matches!(err, Tier2Error::Validation(_)), "home-invisible support must be rejected: {err}");
+    }
+
+    #[test]
+    fn inline_evidence_articles_are_project_namespaced() {
+        // R1 residual: event ids are unique only per project, so inline
+        // evidence articles must compose as inline-<project>-<event> —
+        // otherwise the same event id in two projects (legitimate since
+        // round 6) collides on one global article id and the second write
+        // permanently fails cross-project validation.
+        let mut store = mem_store();
+        let owned_both = vec!["project-a".to_string(), "project-b".to_string()];
+        let vis_both = vec!["project-a".to_string(), "project-b".to_string()];
+        for project in ["project-a", "project-b"] {
+            let mut spec = lesson_spec("evt-same", project, vec![], "observed", vec![]);
+            spec.inline_evidence = Some(InlineEvidence {
+                title: "run output".into(),
+                text: "verbatim probe output".into(),
+                occurred_at: "2026-01-01".into(),
+                source_type: "log".into(),
+            });
+            write_lesson(&mut store, &spec, "agent", &owned_both, &vis_both)
+                .unwrap_or_else(|e| panic!("inline lesson in {project} must succeed: {e}"));
+        }
     }
 
     #[test]

@@ -199,6 +199,16 @@ fn assemble_bounded(project: &str, as_of: Option<&str>, mut checkpoints: Vec<Val
             for (idx, entry) in entries.iter().enumerate() {
                 if let Some(obj) = entry.as_object() {
                     for (k, v) in obj {
+                        // Identity fields are never truncation candidates:
+                        // a halved revision is useless for corrections and
+                        // outcome reporting AND silently unmatches the
+                        // surfaced-telemetry kept-set — hidden data loss of
+                        // exactly the shape the kept-set exists to prevent.
+                        // If identity alone cannot fit, the entry drops
+                        // whole, which is honest.
+                        if matches!(k.as_str(), "revision" | "citation" | "installation" | "occurred_at" | "verification_status" | "category" | "scope" | "provenance") {
+                            continue;
+                        }
                         if let Some(s) = v.as_str() {
                             let ser = serde_json::to_string(s).map(|x| x.len()).unwrap_or(0);
                             if ser > 48 && longest.as_ref().map(|(l, _, _, _)| ser > *l).unwrap_or(true) {
@@ -585,6 +595,46 @@ mod brief_tests {
         assert!(kept_cps >= 1, "at least one checkpoint survives truncation-first shedding: {ser}");
         assert!(kept_lss >= 1, "lesson layer must not starve while truncation can fit it: {ser}");
         assert!(!surfaced.is_empty(), "surfaced tracks what shipped");
+    }
+
+    #[test]
+    fn identity_fields_never_truncate() {
+        // R2 residual: caller-chosen event ids run to 200 chars, so revision
+        // can be the longest serialized field — but a halved revision is
+        // useless for corrections/outcomes AND silently unmatches the
+        // surfaced-telemetry kept-set. Identity fields must survive intact
+        // or the entry must drop whole; truncation applies to content only.
+        let project = "project-a";
+        let long_event = "e".repeat(190);
+        let long_rev = format!("cp-project-a-{long_event}");
+        let cps = vec![serde_json::json!({
+            "revision": long_rev.clone(),
+            "objective": format!("paste-heavy scratch {}", "x".repeat(400)),
+            "installation": "laptop-a",
+            "citation": "citation-token-value",
+        })];
+        let lss = vec![serde_json::json!({"revision": "ls-project-a-y1", "use_when": "Use when testing", "category": "task"})];
+        let (v, surfaced) = super::assemble_bounded(
+            project, Some("2026-12-01"), cps, lss, vec![long_rev.clone(), "ls-project-a-y1".into()],
+        );
+        let ser = serde_json::to_string(&v).unwrap();
+        assert!(ser.len() <= super::BRIEF_BUDGET, "within budget");
+        for entry in v["checkpoints"].as_array().unwrap().iter().chain(v["lessons"].as_array().unwrap().iter()) {
+            let rev = entry["revision"].as_str().unwrap();
+            assert!(!rev.ends_with('…'), "revision never truncated: {rev}");
+            assert!(rev == long_rev || rev == "ls-project-a-y1", "revision intact or absent: {rev}");
+            if let Some(inst) = entry.get("installation") {
+                assert_eq!(inst.as_str().unwrap(), "laptop-a", "installation identity intact");
+            }
+        }
+        // surfaced telemetry must exactly mirror kept revisions — no silent
+        // mismatch from a mangled identity.
+        let kept: std::collections::HashSet<&str> = v["checkpoints"].as_array().unwrap().iter()
+            .chain(v["lessons"].as_array().unwrap().iter())
+            .filter_map(|e| e["revision"].as_str()).collect();
+        for r in &surfaced {
+            assert!(kept.contains(r.as_str()), "surfaced {r} must be a kept revision");
+        }
     }
 
     #[test]

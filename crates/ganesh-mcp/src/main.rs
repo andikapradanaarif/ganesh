@@ -109,7 +109,7 @@ fn main() {
                                         "next_step": { "type": "string" },
                                         "workspace_rev": { "type": "string" },
                                         "verification_status": { "type": "string", "enum": ["observed", "proposed", "unverified"] },
-                                        "supports": { "type": "array", "items": { "type": "string" }, "description": "Tier-1 evidence revision ids grounding this checkpoint." },
+                                        "supports": { "type": "array", "items": { "type": "string" }, "description": "Tier-1 evidence revision ids grounding this checkpoint, in the project-namespaced shape ev-<project>-<event-id>." },
                                         "supersedes": { "type": "string", "description": "Checkpoint revision this one replaces." },
                                         "inline_evidence": { "type": "object", "description": "Optional verbatim evidence excerpt imported atomically as tier-1 support." }
                                     },
