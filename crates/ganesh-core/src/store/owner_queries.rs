@@ -496,21 +496,24 @@ pub fn redact_token(text: &str, key: &str, label: &str) -> String {
 
 /// One-shot startup credential remediation: redact exact configured keys
 /// from revisions.author and audit detail prose. Returns rows redacted.
-pub fn redact_leaked_keys(store: &Store, key_labels: &[(String, String)]) -> usize {
+pub fn redact_leaked_keys(store: &Store, key_labels: &[(String, String)]) -> Result<usize, StoreError> {
     let mut redacted = 0usize;
     for (key, label) in key_labels {
         redacted += store
             .conn
             .execute("UPDATE revisions SET author = ?1 WHERE author = ?2", params![label, key])
             .unwrap_or(0);
+        // The audit scan MUST fail loudly: this migration exists to clean
+        // credential-bearing rows out of exactly the malformed legacy
+        // databases that would error here — a swallowed failure boots the
+        // server with raw bearer keys still sitting in audit_events.detail.
+        // (The UPDATE row counts keep the original best-effort unwrap_or(0)
+        // semantics; individual row-decode errors are flattened away exactly
+        // as in the pre-refactor startup code.)
         let rows: Vec<(i64, String)> = {
-            let mut stmt = match store.conn.prepare("SELECT rowid, detail FROM audit_events WHERE instr(detail, ?1) > 0") {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            stmt.query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map(|rows| rows.flatten().collect())
-                .unwrap_or_default()
+            let mut stmt = store.conn.prepare("SELECT rowid, detail FROM audit_events WHERE instr(detail, ?1) > 0")?;
+            let mapped = stmt.query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.flatten().collect()
         };
         for (rowid, detail) in rows {
             let redacted_detail = redact_token(&detail, key, label);
@@ -522,7 +525,7 @@ pub fn redact_leaked_keys(store: &Store, key_labels: &[(String, String)]) -> usi
             }
         }
     }
-    redacted
+    Ok(redacted)
 }
 
 /// Total embedding rows — integrity verification.

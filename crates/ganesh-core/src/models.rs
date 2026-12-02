@@ -16,8 +16,9 @@
 //! owns its latency budget, batching, authentication and transient-retry
 //! policy inside its implementation. Backend identity/dimension consistency
 //! with the store watermark (`embed_dim`/`embed_model`) is a deployment
-//! concern the M4 design must address explicitly; the status/certification
-//! functions report the local model and are unaffected by overrides.
+//! concern the M4 design must address explicitly. Status/certification
+//! functions describe the ACTIVE backend: with an override installed they
+//! report the override's identity, never the local artifact.
 
 /// Dense bi-encoder: batch embedding plus query embedding with the model's
 /// hidden width. `None` means the backend is unavailable — callers treat it
@@ -42,12 +43,17 @@ pub trait Embedder: Send + Sync {
 pub trait Reranker: Send + Sync {
     /// Batch scoring, or None when the backend is unavailable.
     fn score_batch(&self, query: &str, passages: &[String]) -> Option<Vec<f32>>;
+    /// Stable backend identity for report certification — the status line must
+    /// never certify a local artifact while inference routes elsewhere.
+    fn identity(&self) -> String;
 }
 
 /// Extractive QA verifier: span-and-margin verdict for a question/passage
 /// pair, or None when the backend is unavailable.
 pub trait QaVerifier: Send + Sync {
     fn verify_pair(&self, question: &str, passage: &str) -> Option<crate::qa_verify::QaVerdict>;
+    /// Stable backend identity for report certification.
+    fn identity(&self) -> String;
 }
 
 use std::sync::{Arc, RwLock};

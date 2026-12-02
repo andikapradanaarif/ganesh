@@ -33,6 +33,9 @@ impl ganesh_core::models::Reranker for MockReranker {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Some(vec![42.0; passages.len()])
     }
+    fn identity(&self) -> String {
+        "mock-reranker-v1".to_string()
+    }
 }
 
 fn entry(revision: &str, text: &str) -> ManifestEntry {

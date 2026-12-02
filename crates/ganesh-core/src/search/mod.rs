@@ -5,14 +5,14 @@ use crate::types::SearchResponse;
 pub mod tokenize;
 pub mod recall;
 pub mod select;
-pub mod conflict;
+mod conflict;
 #[cfg(test)]
 mod tests;
 
 pub use tokenize::*;
 pub use recall::*;
 pub use select::*;
-pub use conflict::*;
+pub(crate) use conflict::conflicting_revisions;
 
 
 /// Retrieval and abstention parameters. Calibrated on the development

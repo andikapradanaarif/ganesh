@@ -162,7 +162,7 @@ async fn main() {
                 (key.clone(), if t.is_empty() { "owner".to_string() } else { t.to_string() })
             })
             .collect();
-        let redacted = ganesh_core::store::redact_leaked_keys(&store, &key_labels);
+        let redacted = ganesh_core::store::redact_leaked_keys(&store, &key_labels).expect("credential remediation audit scan");
         if redacted > 0 {
             eprintln!("credential remediation: redacted {redacted} pre-fix row(s) bearing raw key material");
         }

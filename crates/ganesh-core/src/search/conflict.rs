@@ -19,7 +19,7 @@ use super::*;
 ///
 /// Returns (any_conflict, loser_revision_ids) — losers are the strictly
 /// lower-authority revisions retired when a unique winner exists.
-pub fn conflicting_revisions(
+pub(crate) fn conflicting_revisions(
     hit_passage_ids: &[String],
     candidates: &[CandidateRow],
 ) -> (bool, std::collections::HashSet<String>) {

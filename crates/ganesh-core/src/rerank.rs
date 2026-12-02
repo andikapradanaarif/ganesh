@@ -196,6 +196,10 @@ impl crate::models::Reranker for LocalReranker {
     }
     Some(out)
     }
+    fn identity(&self) -> String {
+        sha256_prefix(&format!("{}/model-int8.onnx", model_dir()))
+    }
+
 }
 
 /// Score one (question, passage) pair. Returns None if the model is
@@ -213,6 +217,9 @@ pub fn available() -> bool {
 
 /// Status line for report certification, reusing the OnceLock.
 pub fn status_summary() -> String {
+    if let Some(backend) = crate::models::reranker_override() {
+        return format!("reranker: active (override backend, identity {})", backend.identity());
+    }
     let dir = model_dir();
     let weights = format!("{dir}/model-int8.onnx");
     if std::path::Path::new(&weights).exists() && available() {

@@ -29,6 +29,9 @@ impl ganesh_core::models::Reranker for MockReranker {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Some(vec![42.0; passages.len()])
     }
+    fn identity(&self) -> String {
+        "mock-reranker-v1".to_string()
+    }
 }
 
 struct MockVerifier;
@@ -39,6 +42,9 @@ impl ganesh_core::models::QaVerifier for MockVerifier {
         // is bypassed. With the mock installed the result must be the mock's
         // None even where the local backend would produce Some.
         None
+    }
+    fn identity(&self) -> String {
+        "mock-verifier-v1".to_string()
     }
 }
 

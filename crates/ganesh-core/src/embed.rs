@@ -97,7 +97,21 @@ fn encode_text(tok: &Tokenizer, text: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
 /// None when the model is unavailable.
 pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
     if let Some(backend) = crate::models::embedder_override() {
-        return backend.embed_batch(texts);
+        // Override output validation: a buggy remote backend must degrade to
+        // the well-understood unavailable state (None), never write malformed
+        // rows that trigger endless validity rebuilds. Cardinality is exact;
+        // width is checked whenever the backend reports a nonzero dimension.
+        let vectors = backend.embed_batch(texts)?;
+        if vectors.len() != texts.len() {
+            eprintln!("embedder override returned {} vectors for {} texts — treating as unavailable", vectors.len(), texts.len());
+            return None;
+        }
+        let dim = backend.dim();
+        if dim > 0 && vectors.iter().any(|v| v.len() != dim) {
+            eprintln!("embedder override returned vectors of width != dim {dim} — treating as unavailable");
+            return None;
+        }
+        return Some(vectors);
     }
     crate::models::Embedder::embed_batch(MODEL.get_or_init(load).as_ref()?, texts)
 }
@@ -194,7 +208,13 @@ impl crate::models::Embedder for LocalEmbedder {
 /// model swaps stay clean (set GANESH_EMBED_QUERY_PREFIX="" to disable).
 pub fn embed_query(query: &str) -> Option<Vec<f32>> {
     if let Some(backend) = crate::models::embedder_override() {
-        return backend.embed_query(query);
+        let vector = backend.embed_query(query)?;
+        let dim = backend.dim();
+        if dim > 0 && vector.len() != dim {
+            eprintln!("embedder override query vector width != dim {dim} — treating as unavailable");
+            return None;
+        }
+        return Some(vector);
     }
     crate::models::Embedder::embed_query(MODEL.get_or_init(load).as_ref()?, query)
 }

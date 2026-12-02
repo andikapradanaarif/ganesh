@@ -88,6 +88,10 @@ impl crate::models::QaVerifier for LocalQaVerifier {
     fn verify_pair(&self, question: &str, passage: &str) -> Option<QaVerdict> {
         score_with(self, question, passage).ok()
     }
+    fn identity(&self) -> String {
+        sha256_prefix(&format!("{}/model-int8.onnx", model_dir()))
+    }
+
 }
 
 /// SQuAD 2.0 sliding-window scoring: passages of at most 300 whitespace words
@@ -224,6 +228,9 @@ pub fn available() -> bool {
 
 /// Status line for report certification, reusing the OnceLock.
 pub fn status_summary() -> String {
+    if let Some(backend) = crate::models::verifier_override() {
+        return format!("qa-verifier: active (override backend, identity {})", backend.identity());
+    }
     let dir = model_dir();
     let weights = format!("{dir}/model-int8.onnx");
     if std::path::Path::new(&weights).exists() && available() {
