@@ -244,6 +244,23 @@ fn unknown_flag(kind: &str, parsed: &Args) -> Option<String> {
         .cloned()
 }
 
+/// Dead-letter classification: true when the failure is provably permanent
+/// and retrying can never deliver the event. The server's structured
+/// error_kind is authoritative — validation is byte-state (permanent),
+/// grounding is world-state ordering-transience (retry). Substring matching
+/// on human error text is spoofable through user-controlled input echoed
+/// into messages, so it survives only as a fallback for pre-contract servers.
+fn permanent_failure(last_error: &str, error_kind: Option<&str>) -> bool {
+    let is400 = last_error.starts_with("http 400");
+    let conflict = last_error.starts_with("http 409");
+    let validation400 = match error_kind {
+        Some("validation") => is400,
+        Some("grounding") => false,
+        _ => is400 && !last_error.contains("not usable"),
+    };
+    validation400 || conflict
+}
+
 fn capture_cmd(kind: &str, args: &[String]) -> i32 {
     let parsed = match parse(args) {
         Ok(p) => p,
@@ -525,18 +542,13 @@ fn flush_spool(spool: &Path, url: &str) -> i32 {
         // Substring matching on human error text is spoofable through
         // user-controlled input echoed into messages, so it is only a
         // fallback for servers older than the error_kind contract.
-        let err = doc["last_error"].as_str().unwrap_or("");
-        let is400 = err.starts_with("http 400");
-        let conflict = err.starts_with("http 409");
-        let validation400 = match doc["last_error_kind"].as_str() {
-            Some("validation") => is400,
-            Some("grounding") => false,
-            _ => is400 && !err.contains("not usable"),
-        };
-        let permanent = validation400 || conflict;
+        let permanent = permanent_failure(
+            doc["last_error"].as_str().unwrap_or(""),
+            doc["last_error_kind"].as_str(),
+        );
         if doc["state"].as_str() == Some("captured_locally") && permanent
         {
-            doc["state"] = json!(if conflict { "rejected_conflict" } else { "rejected_invalid" });
+            doc["state"] = json!(if doc["last_error"].as_str().unwrap_or("").starts_with("http 409") { "rejected_conflict" } else { "rejected_invalid" });
             let id = doc["event_id"].as_str().unwrap_or("").to_string();
             if let Err(e) = write_event_atomic(spool, &id, &doc) {
                 eprintln!("error: spool update for {id} not durable: {e}");
@@ -603,7 +615,7 @@ fn status_cmd(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, unknown_flag, valid_event_id, write_event_atomic};
+    use super::{parse, permanent_failure, unknown_flag, valid_event_id, write_event_atomic};
     use serde_json::json;
 
     #[test]
@@ -670,5 +682,26 @@ mod tests {
     fn leading_dot_event_ids_rejected() {
         assert!(!valid_event_id(".hidden-evil"), "dot-prefixed ids strand forever in the spool");
         assert!(valid_event_id("evt.normal-id"));
+    }
+
+    #[test]
+    fn permanent_failure_classification_uses_structured_kind() {
+        // F1 residual: article namespace conflicts carry error_kind
+        // validation — they dead-letter instead of retrying forever, because
+        // no flush ordering can resolve a cross-project collision.
+        assert!(permanent_failure("http 400: article_id \"deploy-log\" is not usable", Some("validation")));
+        // Genuine ordering-transient grounding retries forever.
+        assert!(!permanent_failure("http 400: support ev-x is not usable", Some("grounding")));
+        // 409 conflicts are provably permanent.
+        assert!(permanent_failure("http 409: event already accepted with different payload", None));
+        // Transient server failures never dead-letter.
+        assert!(!permanent_failure("http 500: internal", None));
+        assert!(!permanent_failure("transport: connection refused", None));
+        // Legacy fallback for pre-contract servers: bare 400 without the
+        // grounding vocabulary dead-letters; echoed user input containing
+        // the vocabulary can no longer spoof the class when the structured
+        // kind is present.
+        assert!(permanent_failure("http 400: occurred_at invalid", None));
+        assert!(permanent_failure("http 400: occurred_at invalid grounding-x", Some("validation")));
     }
 }

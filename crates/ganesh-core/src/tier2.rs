@@ -376,7 +376,7 @@ fn first_citation(revision: &str) -> String {
 /// must exist, be tier-1 (compiled records never ground other records — the
 /// chain must bottom out in immutable evidence), and be visible to the
 /// writing caller.
-fn validate_support(store: &Store, sup: &str, caller_projects: &[String]) -> Result<(), Tier2Error> {
+pub fn validate_support(store: &Store, sup: &str, caller_projects: &[String]) -> Result<(), Tier2Error> {
     let metas = crate::store::all_revision_meta(store);
     // Existence oracle elimination: nonexistent, invisible and unowned
     // targets collapse into ONE opaque error — the response must never

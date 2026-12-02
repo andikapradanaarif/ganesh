@@ -66,7 +66,8 @@ fn main() {
                                         "query": { "type": "string" },
                                         "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for a historical read." },
                                         "top_k": { "type": "integer", "description": "Passages to return (default 3, up to 15)." },
-                                        "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." }
+                                        "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." },
+                                        "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only, never affects visibility. Required for correct cross-project attribution when your credential holds multiple projects." }
                                     },
                                     "required": ["query"]
                                 }
@@ -76,7 +77,10 @@ fn main() {
                                 "description": "Open a citation token returned by search_context. Resolves to the passage at the exact source revision, permission re-checked.",
                                 "inputSchema": {
                                     "type": "object",
-                                    "properties": { "citation": { "type": "string" } },
+                                    "properties": {
+                                        "citation": { "type": "string" },
+                                        "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only attribution, as in search_context." }
+                                    },
                                     "required": ["citation"]
                                 }
                             },
@@ -175,6 +179,21 @@ fn main() {
     }
 }
 
+/// Minimal percent-encoding for query-parameter values: everything outside
+/// the unreserved set is hex-encoded, so caller-controlled values can never
+/// inject additional parameters.
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn call_tool(base: &str, name: &str, args: &Value) -> Value {
     match name {
         "search_context" => {
@@ -188,6 +207,9 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
             }
             if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
                 body["top_k"] = json!(top_k);
+            }
+            if let Some(ap) = args.get("active_project").and_then(Value::as_str) {
+                body["active_project"] = json!(ap);
             }
             // Credentials travel in the header, never in the JSON body:
             // request bodies are logged, cached and forwarded far more
@@ -208,7 +230,12 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
         }
         "open_citation" => {
             let token = args.get("citation").and_then(Value::as_str).unwrap_or("");
-            let url = format!("{base}/v1/citations/{token}");
+            let url = match args.get("active_project").and_then(Value::as_str) {
+                // Percent-encode: an unencoded value could inject additional
+                // query parameters into the URL.
+                Some(ap) if !ap.is_empty() => format!("{base}/v1/citations/{token}?active_project={}", url_encode(ap)),
+                _ => format!("{base}/v1/citations/{token}"),
+            };
             // Credentials travel in the header, never in the URL query string
             // (URLs end up in proxy/server logs; keys must not).
             let mut req = ureq::get(&url);

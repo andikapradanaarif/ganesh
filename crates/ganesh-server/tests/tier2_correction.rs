@@ -566,3 +566,147 @@ fn oversized_correction_text_rejected_for_tier2() {
     assert_eq!(s2, 200, "in-cap correction accepted: {b2}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn error_kind_classification_distinguishes_transient_from_permanent() {
+    // Contractual classification: ordering-transient failures (support or
+    // supersede target not yet captured) are grounding and retry forever;
+    // byte-state failures — including cross-project article conflicts, which
+    // no flush ordering can resolve — are validation and dead-letter.
+    let dir = tmpdir("errkind");
+    let server = spawn_three_key_server(&dir);
+    // support not yet captured: grounding
+    let (s, b) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-ek-l", "project": "project-a", "category": "task", "scope": "probe",
+        "use_when": "Use when probing", "check_locally": "probe", "what_was_tried": "probe",
+        "outcome": "probe", "verification_status": "observed",
+        "supports": ["ev-project-a-evt-absent"]
+    }));
+    assert_eq!(s, 400);
+    assert_eq!(b["error_kind"].as_str().unwrap_or(""), "grounding", "missing support is ordering-transient: {b}");
+    // cross-project article conflict: validation (permanent, dead-letters)
+    post_key(&server.rest, "/v1/evidence", KEY_AGENT, json!({
+        "event_id": "evt-ek-e1", "project": "project-a", "article_id": "art-ek-shared",
+        "title": "t", "occurred_at": "2026-01-01", "text": "verbatim probe text"
+    }));
+    let (s2, b2) = post_key(&server.rest, "/v1/evidence", KEY_BONLY, json!({
+        "event_id": "evt-ek-e2", "project": "project-b", "article_id": "art-ek-shared",
+        "title": "t", "occurred_at": "2026-01-01", "text": "cross-project squat probe"
+    }));
+    assert_eq!(s2, 400);
+    assert_eq!(b2["error_kind"].as_str().unwrap_or(""), "validation", "article conflict is permanent byte-state: {b2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Seed observed tier-1 evidence and return its revision.
+fn seed_evidence(rest: &str, key: &str, event: &str, project: &str, text: &str) -> String {
+    let (s, b) = post_key(rest, "/v1/evidence", key, json!({
+        "event_id": event, "project": project, "article_id": format!("art-{project}-{event}"),
+        "title": "seed evidence", "occurred_at": "2026-01-01", "text": text,
+    }));
+    assert_eq!(s, 200, "evidence seed: {b}");
+    b["revision"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn cross_project_delivery_attributes_to_recipient_project() {
+    // F3: a project-a lesson delivered to a project-b agent must count as a
+    // project-b handoff in the value view — never as a delivery project-a
+    // "received" (it didn't).
+    let dir = tmpdir("attrib");
+    let server = spawn_three_key_server(&dir);
+    let ev = seed_evidence(&server.rest, KEY_AGENT, "evt-at-ev", "project-a", "backing evidence verbatim text");
+    let (s, b) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-at-l", "project": "project-a", "audience": ["project-b"],
+        "category": "task", "scope": "probe", "use_when": "Use when attribution probes run", "check_locally": "probe",
+        "what_was_tried": "probe", "outcome": "probe", "verification_status": "observed",
+        "supports": [ev]
+    }));
+    assert_eq!(s, 200, "cross-project lesson: {b}");
+    // project-b agent searches, attesting their active context
+    let (ss, sb) = post_key(&server.rest, "/v1/search", KEY_BONLY, json!({
+        "query": "attribution probes", "active_project": "project-b"
+    }));
+    assert_eq!(ss, 200, "search: {sb}");
+    assert!(serde_json::to_string(&sb).unwrap().contains("ls-project-a-evt-at-l"), "lesson delivered");
+    // active_project outside the credential's owned projects is a loud 400
+    let (bs, _) = post_key(&server.rest, "/v1/search", KEY_BONLY, json!({
+        "query": "attribution probes", "active_project": "project-a"
+    }));
+    assert_eq!(bs, 400, "unowned active_project rejected");
+    // owner value view: the delivery counts under project-b, not project-a
+    let (_, vb) = get_key(&server.rest, "/v1/value?project=project-b", KEY_OWNER);
+    assert!(serde_json::to_string(&vb).unwrap().contains("ls-project-a-evt-at-l"),
+        "project-b value view counts the handoff: {vb}");
+    let (_, va) = get_key(&server.rest, "/v1/value?project=project-a", KEY_OWNER);
+    let va_s = serde_json::to_string(&va).unwrap();
+    assert!(!va_s.contains("ls-project-a-evt-at-l"),
+        "project-a never received this delivery: {va_s}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn correction_cannot_strip_mandatory_grounding() {
+    // F4: owner corrections re-prove the write-time grounding invariant —
+    // clearing supports on an observed or cross-project record is rejected,
+    // and replacement links must exist, be tier-1 and home-visible.
+    let dir = tmpdir("groundcorr");
+    let server = spawn_three_key_server(&dir);
+    let ev = seed_evidence(&server.rest, KEY_AGENT, "evt-gc-ev", "project-a", "private backing evidence verbatim");
+    let (s, b) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-gc-l", "project": "project-a", "audience": ["project-b"],
+        "category": "task", "scope": "probe", "use_when": "Use when grounding probes run", "check_locally": "probe",
+        "what_was_tried": "probe", "outcome": "probe", "verification_status": "observed",
+        "supports": [ev]
+    }));
+    assert_eq!(s, 200);
+    let lesson = b["revision"].as_str().unwrap().to_string();
+    // clearing supports on a cross-project record: rejected
+    let (cs, cb) = post_key(&server.rest, &format!("/v1/revisions/{lesson}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson, "new_text": "corrected prose", "supports": [],
+        "reason": "strip grounding probe",
+    }));
+    assert_eq!(cs, 400, "ungrounding correction rejected: {cb}");
+    // replacement with a dangling reference: rejected
+    let (cs2, _) = post_key(&server.rest, &format!("/v1/revisions/{lesson}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson, "new_text": "corrected prose", "supports": ["ev-project-a-evt-nonexistent"],
+        "reason": "dangling support probe",
+    }));
+    assert_eq!(cs2, 400, "dangling replacement rejected");
+    // legitimate correction with inherited supports: accepted
+    let (cs3, _) = post_key(&server.rest, &format!("/v1/revisions/{lesson}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": lesson, "new_text": "corrected prose", "reason": "honest correction",
+    }));
+    assert_eq!(cs3, 200, "correction with inherited supports accepted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn outcome_reporting_requires_recognized_credential_and_ownership() {
+    // F5: outcome reporting is a telemetry mutation — anonymous writes are
+    // rejected, and the recorded project must be owned by the credential.
+    let dir = tmpdir("outc");
+    let server = spawn_three_key_server(&dir);
+    let ev = seed_evidence(&server.rest, KEY_AGENT, "evt-oc-ev", "project-a", "outcome probe evidence verbatim");
+    // anonymous: 401
+    let (as_, _) = post_key(&server.rest, "/v1/events/use", "", json!({
+        "revision": ev, "project": "project-a", "outcome": "helpful",
+    }));
+    assert_eq!(as_, 401, "anonymous outcome rejected");
+    // unrecognized key: 401
+    let (us, _) = post_key(&server.rest, "/v1/events/use", "gk-nonexistent-key", json!({
+        "revision": ev, "project": "project-a", "outcome": "helpful",
+    }));
+    assert_eq!(us, 401, "unrecognized credential rejected");
+    // project the credential does not own: 403
+    let (ns, _) = post_key(&server.rest, "/v1/events/use", KEY_BONLY, json!({
+        "revision": ev, "project": "project-a", "outcome": "helpful",
+    }));
+    assert_eq!(ns, 403, "non-owned project rejected");
+    // legitimate: owned project + visible revision → 200
+    let (gs, gb) = post_key(&server.rest, "/v1/events/use", KEY_AGENT, json!({
+        "revision": ev, "project": "project-a", "outcome": "helpful",
+    }));
+    assert_eq!(gs, 200, "legitimate outcome recorded: {gb}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -416,6 +416,12 @@ async fn search_handler(
                         if t.is_empty() { "agent".to_string() } else { t.to_string() }
                     })
                     .unwrap_or_else(|| "agent".to_string());
+                // Validate the attestation once, upfront — the check is
+                // independent of any hit, and an invalid active_project is a
+                // client bug that must fail loudly even on empty results.
+                if req.active_project.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+                    recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref(), "")?;
+                }
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                 let guard = state.store.lock().unwrap();
                 for hit in &r.passages {
@@ -424,7 +430,8 @@ async fn search_handler(
                             .conn
                             .query_row("SELECT project FROM revisions WHERE revision = ?1", rusqlite::params![hit.revision], |row| row.get(0))
                             .unwrap_or_default();
-                        ganesh_core::brief::record_usage(&guard, "delivered", &hit.revision, &home, &actor, "search");
+                        let recipient = recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref(), &home)?;
+                        ganesh_core::brief::record_usage(&guard, "delivered", &hit.revision, &recipient, &actor, "search");
                     }
                 }
             }
@@ -442,6 +449,39 @@ async fn search_handler(
 #[derive(serde::Deserialize)]
 struct CitationQuery {
     key: Option<String>,
+    active_project: Option<String>,
+}
+
+/// Recipient-project attribution for delivery telemetry. The explicit
+/// active_project is validated against the credential's OWNED projects —
+/// the caller attests the project context they are acting in, and a
+/// credential can only attest what it owns (anonymous callers may attest
+/// only "public"). When unspecified, a single-project credential is
+/// unambiguous — it IS that project's agent — while multi-project callers
+/// fall back to the memory's home project, the legacy approximation.
+/// Validation failure is a loud 400: attribution is a contract, and silent
+/// correction would hide client bugs.
+fn recipient_project(
+    policy: &Policy,
+    key: Option<&str>,
+    active_project: Option<&str>,
+    home: &str,
+) -> Result<String, (StatusCode, Json<ErrorBody>)> {
+    if let Some(ap) = active_project.map(str::trim).filter(|s| !s.is_empty()) {
+        let owned = policy.owned_projects(key);
+        let permitted = owned.iter().any(|p| p == ap) || (key.is_none() && ap == "public");
+        if !permitted {
+            return Err((StatusCode::BAD_REQUEST, Json(ErrorBody {
+                error: "active_project must be a project this credential owns".into(),
+            })));
+        }
+        return Ok(ap.to_string());
+    }
+    let owned = policy.owned_projects(key);
+    if owned.len() == 1 {
+        return Ok(owned[0].clone());
+    }
+    Ok(home.to_string())
 }
 
 /// Credential resolution: prefer `X-Ganesh-Key` or `Authorization: Bearer`
@@ -552,7 +592,23 @@ async fn use_event_handler(
     Json(req): Json<UseEventRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
     let key = key_from_headers(&headers, req.key.as_deref());
+    // Outcome reporting is a telemetry MUTATION, so it keys on ownership,
+    // not read visibility: a recognized credential is required, and the
+    // project being recorded must be one the caller owns. Visibility of the
+    // revision remains a separate anti-oracle check below — a recipient in
+    // project B can still report use of a lesson shared from project A,
+    // because what they record is THEIR project's outcome, not the memory's
+    // home project. Anonymous keyless writes would let anyone fabricate
+    // unlimited outcome rows against public revisions and corrupt the
+    // owner's value view.
+    let recognized = key.as_deref().map(|k| state.policy.keys.contains_key(k)).unwrap_or(false);
+    if !recognized {
+        return Err((StatusCode::UNAUTHORIZED, Json(ErrorBody {
+            error: "outcome reporting requires a recognized credential".into(),
+        })));
+    }
     let projects = state.policy.resolve(key.as_deref());
+    let owned = state.policy.owned_projects(key.as_deref());
     let outcome = req.outcome.trim().to_string();
     if !["used", "helpful", "unhelpful", "declined"].contains(&outcome.as_str()) {
         return Err((StatusCode::BAD_REQUEST, Json(ErrorBody {
@@ -560,9 +616,9 @@ async fn use_event_handler(
         })));
     }
     let project = req.project.trim().to_string();
-    if project.is_empty() || !projects.iter().any(|p| *p == project) {
+    if project.is_empty() || !owned.iter().any(|p| *p == project) {
         return Err((StatusCode::FORBIDDEN, Json(ErrorBody {
-            error: "project not permitted for this credential".into(),
+            error: "project not owned by this credential".into(),
         })));
     }
     let actor = key
@@ -628,7 +684,8 @@ async fn citation_handler(
                 .conn
                 .query_row("SELECT project FROM revisions WHERE revision = ?1", rusqlite::params![open.revision], |row| row.get(0))
                 .unwrap_or_default();
-            ganesh_core::brief::record_usage(&store, "citation_opened", &open.revision, &home, &actor, "");
+            let recipient = recipient_project(&state.policy, key.as_deref(), q.active_project.as_deref(), &home)?;
+            ganesh_core::brief::record_usage(&store, "citation_opened", &open.revision, &recipient, &actor, "");
             Ok(Json(open))
         }
         Ok(None) => Err((

@@ -638,6 +638,46 @@ mod brief_tests {
     }
 
     #[test]
+    fn long_identities_never_collapse_distinct_entries() {
+        // The reviewer's exact scenario: legal maximum-size checkpoints with
+        // 180-char event ids sharing a generated prefix. Truncated to a
+        // common ellipsized prefix they would be indistinguishable — the
+        // brief must carry exact identities or drop entries whole.
+        let project = "project-a";
+        let prefix = "e".repeat(170);
+        let mut cps = vec![];
+        let mut revs = vec![];
+        for i in 0..4 {
+            let rev = format!("cp-project-a-{prefix}{i:010}");
+            revs.push(rev.clone());
+            cps.push(serde_json::json!({
+                "revision": rev,
+                "objective": format!("paste-heavy scratch volume {i} {}", "x".repeat(350)),
+                "completed_work": format!("narrative detail {i} {}", "y".repeat(300)),
+                "installation": "laptop-a",
+                "citation": format!("cite{i}"),
+            }));
+        }
+        let (v, surfaced) = super::assemble_bounded(project, Some("2026-12-01"), cps, vec![], revs.clone());
+        let ser = serde_json::to_string(&v).unwrap();
+        assert!(ser.len() <= super::BRIEF_BUDGET, "within budget: {}", ser.len());
+        let kept: Vec<&str> = v["checkpoints"].as_array().unwrap().iter()
+            .filter_map(|e| e["revision"].as_str()).collect();
+        // every surviving revision is exact — no ellipsis, full length
+        for rev in &kept {
+            assert!(!rev.ends_with('…'), "no truncated identity: {rev}");
+            assert!(revs.iter().any(|r| r == rev), "exact original revision: {rev}");
+        }
+        // no two entries collapse to the same identity
+        let unique: std::collections::HashSet<&&str> = kept.iter().collect();
+        assert_eq!(unique.len(), kept.len(), "surviving identities distinct");
+        // telemetry covers exactly the surviving untruncated revisions
+        let kept_set: std::collections::HashSet<&str> = kept.iter().copied().collect();
+        let surf_set: std::collections::HashSet<&str> = surfaced.iter().map(String::as_str).collect();
+        assert_eq!(kept_set, surf_set, "surfaced exactly mirrors kept revisions");
+    }
+
+    #[test]
     fn concurrent_meaty_checkpoints_do_not_starve_lessons() {
         // Two concurrent paste-heavy checkpoints — the designed
         // multi-installation steady state — must not evict the lesson layer:

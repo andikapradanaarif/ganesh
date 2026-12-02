@@ -535,6 +535,29 @@ pub fn run_handoff() -> i32 {
         format!("{} examples", examples.len()),
     );
 
+    // Cross-project attribution: the project-a lesson was delivered to a
+    // project-b agent in step 4 — the handoff counts under the RECIPIENT
+    // project, never the memory's home project. (KEY_B owns exactly one
+    // project, so recipient inference is unambiguous even without an
+    // explicit active_project.)
+    let (_, valb) = get(&server.rest, KEY_OWNER, "/v1/value?project=project-b");
+    cx.record(&valb);
+    let revsb = valb["revisions"].as_array().cloned().unwrap_or_default();
+    let lesson_row_b = revsb.iter().find(|r| r["revision"] == json!(lesson_rev));
+    let b_deliveries = lesson_row_b.map(|r| r["deliveries"].as_i64().unwrap_or(0)).unwrap_or(0);
+    cx.check(
+        "cross-project delivery counts under recipient project",
+        b_deliveries >= 1,
+        format!("project-b deliveries for {lesson_rev}: {b_deliveries}"),
+    );
+    let lesson_row_a = revs.iter().find(|r| r["revision"] == json!(lesson_rev));
+    let a_deliveries = lesson_row_a.map(|r| r["deliveries"].as_i64().unwrap_or(0)).unwrap_or(0);
+    cx.check(
+        "home project not credited with deliveries it never received",
+        a_deliveries == 0,
+        format!("project-a deliveries for {lesson_rev}: {a_deliveries}"),
+    );
+
     // ============ Step 8: zero secret leakage ==============================
     println!("\n== Step 8: zero secret leakage across surfaces ==");
     // Spool receipts: recursively scan every file in the spool tree —

@@ -51,7 +51,18 @@ fn map_err(e: Tier2Error) -> (StatusCode, Json<Value>) {
             // with a type or content suffix (including "grounding must
             // bottom out in tier-1 evidence", a permanent byte-state type
             // error despite its vocabulary) is validation.
-            let kind = if m.ends_with("is not usable") { "grounding" } else { "validation" };
+            // Grounding is exactly the ordering-transient templates: a
+            // support or supersede target that has not been captured yet
+            // can arrive on a later flush, so retrying is correct. Article
+            // namespace conflicts are NOT ordering-transient — the
+            // conflicting revisions belong to another project's writers,
+            // whoever writes second fails regardless of flush order, and no
+            // amount of retrying resolves it in normal operation. Retrying
+            // forever would be false hope; dead-lettering surfaces the
+            // failure explicitly for operator resolution.
+            let bare = m.ends_with("is not usable");
+            let ordering_transient = m.starts_with("support ") || m.starts_with("supersedes target ");
+            let kind = if bare && ordering_transient { "grounding" } else { "validation" };
             (StatusCode::BAD_REQUEST, Json(json!({"error": m, "error_kind": kind})))
         }
         Tier2Error::Ownership(m) => (StatusCode::FORBIDDEN, Json(json!({"error": m}))),

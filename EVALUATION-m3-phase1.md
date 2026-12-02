@@ -205,10 +205,29 @@ Nitpicks: doc sweep completed — `docs/m3-client-setup.md` examples updated to 
 
 Verification: zero warnings, **180/180 workspace tests** (incl. the R1/R2 regressions), handoff **44/44 PASS** on synchronized release binaries.
 
+## Seventh review round — findings 3/4/5 fixed, findings 1/2 already closed at review time
+
+**Findings 1 and 2 were reproduced against a stale checkout** (`pr221-deep` at pre-`13e9813`): the inline-evidence project namespacing and identity-field truncation protections were already merged in the residual round, with the exact regression tests the findings recommend (two-project same-event-id inline writes both succeed; maximum-size checkpoints with 180-char shared-prefix event ids never collapse). The documentation-examples nitpick was likewise already fixed. What genuinely remained from those findings, now closed:
+
+1. **Article-namespace failures reclassified as validation** — grounding is now exactly the ordering-transient templates (bare `support … is not usable` / `supersedes target … is not usable`: the target may arrive on a later flush). Cross-project article conflicts are never ordering-transient — the conflicting revisions belong to other projects' writers, whoever writes second fails regardless of flush order — so they dead-letter explicitly instead of retrying forever on false hope. HTTP-pinned classification test plus capture-side `permanent_failure` unit tests, including the spoof-resistance case.
+2. **Multi-checkpoint collapse regression added** — the strengthened test uses the reviewer's exact scenario (four legal maximum-size checkpoints, 180-char shared-prefix event ids) asserting exact surviving identities, no collapse, and surfaced-telemetry parity.
+
+New findings fixed:
+
+3. **Cross-project delivery attribution (medium-high)** — `active_project` is an explicit telemetry-only field on `/v1/search` and `/v1/citations/{token}`, validated against the credential's owned projects with a loud 400 (it never affects read visibility), forwarded by the MCP `search_context`/`open_citation` tools with percent-encoded query construction. Recipient resolution: explicit attestation, then single-project-credential inference (a one-project credential IS that project's agent), then the legacy home fallback for multi-project callers. The handoff now proves the cross-project lesson delivery counts under project-b and never under project-a. Regression-tested including the unowned-attestation 400.
+4. **Correction-time grounding validation (medium)** — owner corrections re-prove the write-time invariant: every final support link must exist, be tier-1 and home-visible (arbitrary strings rejected), and a correction leaving an observed or cross-project-published record ungrounded fails closed with the explicit remediation path (downgrade verification_status or withdraw the audience first). Regression-tested: strip → 400, dangling replacement → 400, honest correction → 200.
+5. **Outcome reporting authenticated (medium)** — `/v1/events/use` now requires a recognized credential (401 otherwise) and validates the recorded project against `owned_projects` rather than read visibility (403 otherwise) — keyless callers can no longer fabricate unlimited outcome rows against public revisions. Revision visibility remains a separate anti-oracle 404. Recipients keep the legitimate path: they report their OWN project's outcome for shared memory, which is exactly what the telemetry means. Regression-tested across all four cases.
+
+Specification inconsistencies resolved: the value-view eligibility language is narrowed to what the implementation honestly does (current-eligibility enforcement for content, historical audit visibility for telemetry); test counts below are measured, not carried over.
+
+### Seventh-round verification (synchronized release binaries)
+
+Zero warnings · **186/186 release tests** · handoff **46/46 PASS** (the two new cross-project attribution assertions included) · lifecycle **37/37** exact · web-acceptance **21/21** exact · lifecheck xfer-v1 **14/14** / xfer-v2 **10/10** exact · v6-core **20/24+6/6**, adapter 30/30, citations 132/132, zero provider calls.
+
 ## Invariants held
 
 - Read path 100% local, deterministic, zero-LLM; `provider_calls = 0` across brief, search, citations and value view.
-- One access decision everywhere: brief, search, citations and value share the same eligibility/revocation/bi-temporal/ownership computation (regression-pinned by the fix-9 test).
+- Restricted-content enforcement shares one eligibility/revocation/bi-temporal/ownership computation across brief, search and citations (regression-pinned by the fix-9 test). The value view deliberately deviates in one dimension: it uses visibility directly and keeps historical/superseded revisions auditable, because telemetry legitimately delivered while a revision was eligible must remain inspectable after supersession — current-eligibility enforcement for content, historical audit visibility for telemetry.
 - Restricted material never leaks existence, titles, paths, text or metadata — verified post-restart in the handoff.
 - Bearer keys never in URLs, bodies, authors, provenance, audit rows or spool receipts — recursive scan verified.
 - Mutation authority restricted to owned projects; `public` never implicitly owned; cross-project supersession rejected (fix 1).

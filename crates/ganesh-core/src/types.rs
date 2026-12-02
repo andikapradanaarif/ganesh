@@ -95,6 +95,13 @@ pub struct SearchRequest {
     /// "canary", "eu"). Takes precedence over query-text scope derivation.
     #[serde(default)]
     pub scope: Option<String>,
+    /// Telemetry-only recipient context: the project the caller is acting
+    /// for in this interaction. Never affects read visibility — it exists so
+    /// cross-project deliveries attribute to the project that actually
+    /// received the memory, not the memory's home project. Validated against
+    /// the credential's owned projects.
+    #[serde(default)]
+    pub active_project: Option<String>,
     /// Passages to return (default 3, up to 15 for multi-hop synthesis).
     #[serde(default)]
     pub top_k: Option<usize>,

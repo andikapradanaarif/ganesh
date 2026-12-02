@@ -558,6 +558,34 @@ pub async fn correct_revision_handler(
         auth.actor,
         body.reason.as_deref().unwrap_or("")
     );
+    // Mandatory grounding is a write-time invariant the correction path
+    // must re-prove: the explicit supports array is the owner's informed
+    // replacement, not a bypass. Every final link must exist, be tier-1 and
+    // be home-visible exactly as at write time — arbitrary strings are
+    // rejected, not recorded — and a correction that would leave an
+    // observed or cross-project-published record ungrounded fails closed.
+    // The owner's legitimate levers are explicit: downgrade
+    // verification_status or withdraw the audience first, then clear.
+    if let Some((_, _, _, _, _, final_vs)) = &tier2_carry {
+        let home_context = [entry.project.clone()];
+        for sup in &entry.supports {
+            if let Err(e) = ganesh_core::tier2::validate_support(&guard, sup, &home_context) {
+                return Err((StatusCode::BAD_REQUEST, Json(json!({
+                    "error": format!("corrected support links must satisfy write-time grounding rules: {e}")
+                }))));
+            }
+        }
+        let cross_project = !entry.audience.is_empty();
+        if entry.supports.is_empty() && (final_vs == "observed" || cross_project) {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({
+                "error": format!(
+                    "correction would leave the record ungrounded: verification_status={final_vs}{} requires at least one tier-1 support — downgrade verification_status or withdraw the audience before clearing supports",
+                    if cross_project { " with cross-project audience" } else { "" }
+                )
+            }))));
+        }
+    }
+
     let outcome = {
         let store_ref: &mut Store = &mut guard;
         // Correction import, its audit record AND the tier-2 metadata
