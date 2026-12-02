@@ -1,0 +1,230 @@
+use crate::accept::AcceptanceTrace;
+use crate::store::{permitted, Store};
+use crate::types::SearchResponse;
+
+pub mod tokenize;
+pub mod recall;
+pub mod select;
+pub mod conflict;
+#[cfg(test)]
+mod tests;
+
+pub use tokenize::*;
+pub use recall::*;
+pub use select::*;
+pub use conflict::*;
+
+
+/// Retrieval and abstention parameters. Calibrated on the development
+/// question set only; see fixtures/questions/FREEZE.md section 7.
+#[derive(Debug, Clone)]
+pub struct RetrievalConfig {
+    /// Maximum passages returned per the evidence contract.
+    pub top_k: usize,
+    /// Minimum IDF-weighted fraction of distinct content query terms that must
+    /// appear in at least one of the top-k passages (union coverage) for the
+    /// system not to abstain. Rare terms weigh more; terms absent from the
+    /// corpus weigh the most and can never be covered.
+    pub min_idf_union_coverage: f64,
+    /// Minimum unweighted union coverage, as a backstop.
+    pub min_union_coverage: f64,
+    /// Minimum fraction of distinct content query terms that must appear in
+    /// the single best passage for the system not to abstain.
+    pub min_top_coverage: f64,
+    /// Number of rows pulled from the FTS index before abstention analysis.
+    pub candidate_limit: usize,
+    /// Experiment A (issue #163): quantity evidence must bind a digit literal
+    /// or number word to a measured-property term in the same sentence.
+    /// Default off reproduces the revised v2 reference behavior.
+    pub quantity_binding: bool,
+    /// Experiment B (issue #163): state/transition questions need cue-class,
+    /// polarity and environment compatible evidence in one sentence.
+    pub transition_check: bool,
+    /// Experiment C (issue #165): proposition verdicts — explicit contradiction
+    /// of the asked predicate also settles yes/no questions.
+    pub proposition_check: bool,
+    /// Experiment D (issue #167): dated-entry context — section headings and
+    /// unambiguous single-subject antecedents augment continuation sentences.
+    pub context_chain: bool,
+    /// Experiment E (issue #169): action-aware positive support.
+    pub action_check: bool,
+}
+
+
+struct Candidate {
+    passage_id: String,
+    score: f64,
+}
+
+
+#[derive(Debug, Clone)]
+pub struct SearchDebug {
+    pub union_coverage: f64,
+    pub top_coverage: f64,
+    pub idf_union_coverage: f64,
+    pub idf_top_coverage: f64,
+    pub idf2_union_coverage: f64,
+    pub terms: Vec<String>,
+    pub unmatched_terms: Vec<String>,
+    pub candidates: Vec<(String, f64)>,
+    pub selected: Vec<String>,
+    pub trace: AcceptanceTrace,
+    pub rerank_scores: Vec<(String, f32)>,
+}
+
+
+/// Evaluate a query against a pre-fetched corpus view. Pure compute: no
+/// SQLite access, safe to run outside any store lock.
+pub fn evaluate_view(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig) -> (SearchResponse, SearchDebug) {
+    evaluate(view, query, caller, cfg)
+}
+
+
+pub fn search(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -> SearchResponse {
+    search_debug(store, query, caller, cfg).0
+}
+
+
+/// Fetch phase of the full M2 read path — the ONLY phase that needs the
+/// store. Pair with [`evaluate_phase`] so callers (the server) can drop the
+/// store lock before neural inference. Returns the view and the effective
+/// config (top_k clamped), or None when no candidates survive eligibility.
+pub fn fetch_phase(
+    store: &Store,
+    query: &str,
+    qvec: Option<&[f32]>,
+    projects: &[String],
+    as_of: &str,
+    top_k: usize,
+    query_scope: &str,
+    cfg: &RetrievalConfig,
+) -> (Option<CorpusView>, RetrievalConfig) {
+    let mut cfg2 = cfg.clone();
+    cfg2.top_k = top_k.clamp(1, 15);
+    let terms = query_terms(query);
+    if terms.is_empty() {
+        return (None, cfg2);
+    }
+    // The query embedding is computed by the caller BEFORE the store lock is
+    // taken (ONNX inference under the lock would serialize every search
+    // against citation opens and defeat the concurrency split). fetch_phase
+    // only consumes the vector.
+    (
+        CorpusView::fetch(store, &terms, qvec, &cfg2, projects, as_of, query_scope),
+        cfg2,
+    )
+}
+
+
+/// Evaluate phase of the full M2 read path — pure computation on the fetched
+/// view, no store access: reranking, QA verification and acceptance run
+/// lock-free.
+pub fn evaluate_phase(view: &CorpusView, query: &str, as_of: &str, cfg: &RetrievalConfig) -> SearchResponse {
+    let (mut resp, _dbg) = evaluate(view, query, "", cfg);
+    resp.effective_time = as_of.to_string();
+    resp
+}
+
+
+/// Full M2 read path: explicit permitted projects (resolved from credentials
+/// upstream), effective time and per-request top_k.
+pub fn search_full(
+    store: &Store,
+    query: &str,
+    projects: &[String],
+    as_of: &str,
+    top_k: usize,
+    query_scope: &str,
+    cfg: &RetrievalConfig,
+) -> SearchResponse {
+    let mut cfg2 = cfg.clone();
+    cfg2.top_k = top_k.clamp(1, 15);
+    let terms = query_terms(query);
+    if terms.is_empty() {
+        return SearchResponse {
+            status: "insufficient_context".to_string(),
+            query: query.to_string(),
+            passages: vec![],
+            confidence: "insufficient_context".to_string(),
+            top_margin: None,
+            effective_time: as_of.to_string(),
+            qa_margin: None,
+            idf_union_coverage: None,
+            qa_passages: None,
+        };
+    }
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
+        Some(view) => evaluate_phase(&view, query, as_of, &cfg2),
+        None => SearchResponse {
+            status: "insufficient_context".to_string(),
+            query: query.to_string(),
+            passages: vec![],
+            confidence: "insufficient_context".to_string(),
+            top_margin: None,
+            effective_time: as_of.to_string(),
+            qa_margin: None,
+            idf_union_coverage: None,
+            qa_passages: None,
+        },
+    }
+}
+
+
+pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -> (SearchResponse, SearchDebug) {
+    let terms = query_terms(query);
+    let empty_debug = |terms: &[String]| SearchDebug {
+        union_coverage: 0.0,
+        top_coverage: 0.0,
+        idf_union_coverage: 0.0,
+        idf_top_coverage: 0.0,
+        idf2_union_coverage: 0.0,
+        terms: terms.to_vec(),
+        unmatched_terms: vec![],
+        candidates: vec![],
+        selected: vec![],
+        trace: AcceptanceTrace::default(),
+        rerank_scores: vec![],
+    };
+    let empty = SearchResponse {
+        status: "insufficient_context".to_string(),
+        query: query.to_string(),
+        passages: vec![],
+        confidence: "insufficient_context".to_string(),
+        top_margin: None,
+        effective_time: crate::types::now_iso(),
+        qa_margin: None,
+        idf_union_coverage: None,
+            qa_passages: None,
+    };
+    if terms.is_empty() || !permitted(caller, "public") {
+        return (empty, empty_debug(&terms));
+    }
+    let projects = vec!["public".to_string()];
+    let now = crate::types::now_iso();
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "") {
+        Some(view) => {
+            let (mut r, d) = evaluate(&view, query, caller, cfg);
+            r.effective_time = now;
+            (r, d)
+        }
+        None => (empty, empty_debug(&terms)),
+    }
+}
+
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        RetrievalConfig {
+            top_k: 3,
+            min_idf_union_coverage: 0.75,
+            min_union_coverage: 0.0,
+            min_top_coverage: 0.0,
+            candidate_limit: std::env::var("GANESH_RERANK_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
+            quantity_binding: std::env::var("GANESH_QUANTITY_BINDING").map(|v| v != "0").unwrap_or(true),
+            transition_check: std::env::var("GANESH_TRANSITION_CHECK").map(|v| v != "0").unwrap_or(true),
+            proposition_check: std::env::var("GANESH_PROPOSITION_CHECK").map(|v| v != "0").unwrap_or(true),
+            context_chain: std::env::var("GANESH_CONTEXT_CHAIN").map(|v| v != "0").unwrap_or(true),
+            action_check: std::env::var("GANESH_ACTION_CHECK").map(|v| v != "0").unwrap_or(true),
+        }
+    }
+}
