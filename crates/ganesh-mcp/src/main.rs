@@ -1,7 +1,11 @@
 //! Thin local MCP bridge: stdio JSON-RPC server forwarding to the REST service.
-//! Implements initialize, tools/list and tools/call with two tools:
+//! Implements initialize, tools/list and tools/call with six tools:
 //!   search_context {query}  -> POST /v1/search
 //!   open_citation {citation} -> GET /v1/citations/{token}
+//!   get_brief {project} -> POST /v1/brief
+//!   save_checkpoint -> POST /v1/checkpoints
+//!   publish_lesson -> POST /v1/lessons
+//!   report_outcome -> POST /v1/events/use
 //! The bridge adds no retrieval logic of its own; the service makes the one
 //! access decision for both adapters.
 //!
@@ -62,7 +66,8 @@ fn main() {
                                         "query": { "type": "string" },
                                         "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for a historical read." },
                                         "top_k": { "type": "integer", "description": "Passages to return (default 3, up to 15)." },
-                                        "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." }
+                                        "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." },
+                                        "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only, never affects visibility. Required for correct cross-project attribution when your credential holds multiple projects." }
                                     },
                                     "required": ["query"]
                                 }
@@ -72,8 +77,85 @@ fn main() {
                                 "description": "Open a citation token returned by search_context. Resolves to the passage at the exact source revision, permission re-checked.",
                                 "inputSchema": {
                                     "type": "object",
-                                    "properties": { "citation": { "type": "string" } },
+                                    "properties": {
+                                        "citation": { "type": "string" },
+                                        "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only attribution, as in search_context." }
+                                    },
                                     "required": ["citation"]
+                                }
+                            },
+                            {
+                                "name": "get_brief",
+                                "description": "Compact startup brief for the active project: latest checkpoint(s) with objective/last verified action/blocker/next step, plus the permitted lesson trigger map. Call at session start before exploring.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "project": { "type": "string" },
+                                        "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for a historical read." },
+                                        "scope": { "type": "string", "description": "Optional applicability scope filter." }
+                                    },
+                                    "required": ["project"]
+                                }
+                            },
+                            {
+                                "name": "save_checkpoint",
+                                "description": "Save a working-memory checkpoint at a meaningful work boundary. Supply a stable event_id so retries are safe. Observed-status checkpoints require tier-1 support references or inline evidence.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "event_id": { "type": "string", "description": "Stable event identity, e.g. evt-<timestamp>-<n>." },
+                                        "project": { "type": "string" },
+                                        "scope": { "type": "string" },
+                                        "objective": { "type": "string" },
+                                        "completed_work": { "type": "string" },
+                                        "last_verified_action": { "type": "string" },
+                                        "blocker": { "type": "string" },
+                                        "next_step": { "type": "string" },
+                                        "workspace_rev": { "type": "string" },
+                                        "verification_status": { "type": "string", "enum": ["observed", "proposed", "unverified"] },
+                                        "supports": { "type": "array", "items": { "type": "string" }, "description": "Tier-1 evidence revision ids grounding this checkpoint, in the project-namespaced shape ev-<project>-<event-id>." },
+                                        "supersedes": { "type": "string", "description": "Checkpoint revision this one replaces." },
+                                        "inline_evidence": { "type": "object", "description": "Optional verbatim evidence excerpt imported atomically as tier-1 support." }
+                                    },
+                                    "required": ["event_id", "project", "objective", "verification_status"]
+                                }
+                            },
+                            {
+                                "name": "publish_lesson",
+                                "description": "Publish a reusable lesson: imperative 'Use when...' trigger, local check, what was tried and outcome. Cross-project audience requires tier-1 grounding. Body cap 1200 bytes.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "event_id": { "type": "string" },
+                                        "project": { "type": "string" },
+                                        "audience": { "type": "array", "items": { "type": "string" }, "description": "Additional projects permitted to read the published lesson." },
+                                        "category": { "type": "string", "enum": ["task", "user", "environment"] },
+                                        "scope": { "type": "string" },
+                                        "use_when": { "type": "string", "description": "Imperative trigger of the form 'Use when...'." },
+                                        "check_locally": { "type": "string", "description": "What the receiving agent must verify locally before applying." },
+                                        "what_was_tried": { "type": "string" },
+                                        "outcome": { "type": "string" },
+                                        "verification_status": { "type": "string", "enum": ["observed", "proposed", "unverified"] },
+                                        "supports": { "type": "array", "items": { "type": "string" } },
+                                        "supersedes": { "type": "string" },
+                                        "claim_key": { "type": "string" },
+                                        "inline_evidence": { "type": "object" }
+                                    },
+                                    "required": ["event_id", "project", "category", "use_when", "check_locally", "what_was_tried", "outcome", "verification_status"]
+                                }
+                            },
+                            {
+                                "name": "report_outcome",
+                                "description": "Report evidence of use for a delivered memory: helpful, unhelpful, declined, or used without valence. Optional note. Feedback is optional but never invented.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "revision": { "type": "string" },
+                                        "project": { "type": "string" },
+                                        "outcome": { "type": "string", "enum": ["used", "helpful", "unhelpful", "declined"] },
+                                        "note": { "type": "string" }
+                                    },
+                                    "required": ["revision", "project", "outcome"]
                                 }
                             }
                         ]
@@ -97,20 +179,59 @@ fn main() {
     }
 }
 
+/// Minimal percent-encoding for query-parameter values: everything outside
+/// the unreserved set is hex-encoded, so caller-controlled values can never
+/// inject additional parameters.
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Pure search-request construction — extracted so forwarding fidelity is
+/// unit-testable without a live server.
+fn search_body(args: &Value) -> Value {
+    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+    let mut body = json!({ "query": query });
+    if let Some(as_of) = args.get("as_of").and_then(Value::as_str) {
+        body["as_of"] = json!(as_of);
+    }
+    if let Some(scope) = args.get("scope").and_then(Value::as_str) {
+        body["scope"] = json!(scope);
+    }
+    if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
+        body["top_k"] = json!(top_k);
+    }
+    if let Some(ap) = args.get("active_project").and_then(Value::as_str) {
+        body["active_project"] = json!(ap);
+    }
+    body
+}
+
+/// Citation-open URL with the telemetry attestation — percent-encoded so
+/// caller-controlled values can never inject extra query parameters.
+fn citation_url(base: &str, token: &str, args: &Value) -> String {
+    // The token is caller-supplied MCP input exactly like active_project:
+    // interpolated raw, a crafted value containing ?, # or ../ could smuggle
+    // query parameters or traverse paths on an authenticated request.
+    // Percent-encoding is a no-op for valid 24-char hex tokens.
+    let token = url_encode(token);
+    match args.get("active_project").and_then(Value::as_str) {
+        Some(ap) if !ap.is_empty() => format!("{base}/v1/citations/{token}?active_project={}", url_encode(ap)),
+        _ => format!("{base}/v1/citations/{token}"),
+    }
+}
+
 fn call_tool(base: &str, name: &str, args: &Value) -> Value {
     match name {
         "search_context" => {
-            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            let mut body = json!({ "query": query });
-            if let Some(as_of) = args.get("as_of").and_then(Value::as_str) {
-                body["as_of"] = json!(as_of);
-            }
-            if let Some(scope) = args.get("scope").and_then(Value::as_str) {
-                body["scope"] = json!(scope);
-            }
-            if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
-                body["top_k"] = json!(top_k);
-            }
+            let body = search_body(args);
             // Credentials travel in the header, never in the JSON body:
             // request bodies are logged, cached and forwarded far more
             // casually than headers, and a key in a body field is a key at rest.
@@ -130,7 +251,7 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
         }
         "open_citation" => {
             let token = args.get("citation").and_then(Value::as_str).unwrap_or("");
-            let url = format!("{base}/v1/citations/{token}");
+            let url = citation_url(base, token, args);
             // Credentials travel in the header, never in the URL query string
             // (URLs end up in proxy/server logs; keys must not).
             let mut req = ureq::get(&url);
@@ -148,7 +269,68 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
                 Err(e) => tool_error(&format!("rest: {e}")),
             }
         }
+        "get_brief" => {
+            let mut body = json!({});
+            for f in ["project", "as_of", "scope"] {
+                if let Some(v) = args.get(f).and_then(Value::as_str) {
+                    body[f] = json!(v);
+                }
+            }
+            post_json(base, "/v1/brief", body)
+        }
+        "save_checkpoint" => {
+            post_json(base, "/v1/checkpoints", forward_body(args, &[
+                "event_id", "project", "scope", "objective", "completed_work", "last_verified_action",
+                "blocker", "next_step", "workspace_rev", "verification_status", "supports", "supersedes",
+                "inline_evidence",
+            ]))
+        }
+        "publish_lesson" => {
+            post_json(base, "/v1/lessons", forward_body(args, &[
+                "event_id", "project", "audience", "category", "scope", "use_when", "check_locally",
+                "what_was_tried", "outcome", "verification_status", "supports", "supersedes", "claim_key",
+                "inline_evidence",
+            ]))
+        }
+        "report_outcome" => {
+            post_json(base, "/v1/events/use", forward_body(args, &["revision", "project", "outcome", "note"]))
+        }
         _ => tool_error(&format!("unknown tool: {name}")),
+    }
+}
+
+/// Copy the named fields verbatim from the MCP arguments into the REST body —
+/// the bridge forwards, the service validates.
+fn forward_body(args: &Value, fields: &[&str]) -> Value {
+    let mut body = json!({});
+    for f in fields {
+        if let Some(v) = args.get(*f) {
+            body[*f] = v.clone();
+        }
+    }
+    body
+}
+
+/// POST one JSON body with header credentials and decode the response. The
+/// service receipt/error payload passes through unchanged — the bridge adds
+/// no logic of its own.
+fn post_json(base: &str, path: &str, body: Value) -> Value {
+    let mut req = ureq::post(&format!("{base}{path}"));
+    if let Ok(key) = std::env::var("GANESH_API_KEY") {
+        if !key.is_empty() {
+            req = req.set("X-Ganesh-Key", &key);
+        }
+    }
+    match req.send_json(body) {
+        Ok(resp) => match resp.into_json::<Value>() {
+            Ok(v) => tool_text(&serde_json::to_string(&v).unwrap()),
+            Err(e) => tool_error(&format!("decode: {e}")),
+        },
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_json::<Value>().ok().and_then(|v| v.get("error").and_then(Value::as_str).map(String::from)).unwrap_or_default();
+            tool_error(&format!("rest {code}: {detail}"))
+        }
+        Err(e) => tool_error(&format!("rest: {e}")),
     }
 }
 
@@ -173,4 +355,42 @@ fn respond_error(out: &mut impl Write, id: Value, code: i64, message: &str) {
     });
     writeln!(out, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
     out.flush().unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{citation_url, search_body};
+    use serde_json::json;
+
+    #[test]
+    fn active_project_forwarded_in_search_body() {
+        // MED #2 regression: multi-project agents disambiguate their
+        // recipient context through active_project — dropping it in the
+        // bridge would silently misattribute every cross-project delivery.
+        let body = search_body(&json!({"query": "q", "active_project": "project-b", "top_k": 5}));
+        assert_eq!(body["active_project"], json!("project-b"));
+        assert_eq!(body["top_k"], json!(5));
+        // absent when not supplied — never invented
+        let bare = search_body(&json!({"query": "q"}));
+        assert!(bare.get("active_project").is_none());
+    }
+
+    #[test]
+    fn citation_url_encodes_token() {
+        let url = citation_url("http://x", "abc?active_project=evil#frag", &json!({}));
+        assert!(!url.contains('?'), "smuggled query separator encoded: {url}");
+        assert!(!url.contains('#'), "fragment separator encoded: {url}");
+        let plain = citation_url("http://x", "0123456789abcdef01234567", &json!({}));
+        assert!(plain.ends_with("/v1/citations/0123456789abcdef01234567"), "hex tokens unchanged: {plain}");
+    }
+
+    #[test]
+    fn citation_url_encodes_active_project() {
+        let url = citation_url("http://x", "tok", &json!({"active_project": "project-b"}));
+        assert!(url.contains("active_project=project-b"), "{url}");
+        // injection resistance: a crafted value cannot smuggle extra params
+        let evil = citation_url("http://x", "tok", &json!({"active_project": "a&key=secret"}));
+        assert!(evil.contains("a%26key%3Dsecret"), "{evil}");
+        assert!(!evil.contains("&key="), "{evil}");
+    }
 }

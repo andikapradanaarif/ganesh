@@ -19,6 +19,15 @@ struct Server {
     rest: String,
 }
 
+impl Drop for Server {
+    fn drop(&mut self) {
+        // std::process::Child does NOT kill on drop — without this every
+        // pre-restart server leaks as an orphan sharing the SQLite file.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn spawn_server(db: &std::path::Path, policy: &std::path::Path) -> Server {
     let mut child = Command::new(sibling_binary("ganesh-server"))
         .arg("--db").arg(db)

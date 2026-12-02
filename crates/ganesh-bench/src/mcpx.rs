@@ -83,6 +83,23 @@ impl Mcp {
             None => json!({"status":"mcp_error"}),
         }
     }
+    /// Generic tool invocation — used by the handoff gate for the M3 tool set.
+    /// Returns the decoded JSON payload, or an error-shaped value.
+    pub fn tool(&mut self, name: &str, args: Value) -> Value {
+        let res = self.call("tools/call", json!({"name":name,"arguments":args}));
+        match res {
+            Some(r) => {
+                let text = r.pointer("/content/0/text").and_then(Value::as_str).unwrap_or("").to_string();
+                let err = r.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                if err {
+                    json!({"status":"error","raw":text})
+                } else {
+                    serde_json::from_str(&text).unwrap_or(json!({"status":"mcp_decode_error","raw":text}))
+                }
+            }
+            None => json!({"status":"mcp_error"}),
+        }
+    }
     pub fn open(&mut self, token: &str) -> Value {
         let res = self.call("tools/call", json!({"name":"open_citation","arguments":{"citation":token}}));
         match res {

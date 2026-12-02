@@ -53,6 +53,101 @@ pub enum ImportOutcome {
     AlreadyPresent { passages: usize },
 }
 
+/// Transaction-scoped insertion core shared by `import_snapshot` and composed
+/// writes (inline evidence + tier-2 record committing atomically). Validation
+/// is the caller's responsibility — see `validate_import`.
+pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<(), StoreError> {
+    let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
+    let passages = segment::segment(text);
+    let actual = citation::sha256_hex(bytes);
+        tx.execute(
+            "INSERT INTO sources (article_id, title, publisher, url, revision_url, license, retrieved, family)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(article_id) DO NOTHING",
+            params![
+                entry.article_id, entry.title, entry.publisher, entry.url,
+                entry.revision_url, entry.license, entry.retrieved, entry.family
+            ],
+        )?;
+        let now = crate::types::now_iso();
+        // A (re)imported revision supersedes any deletion tombstone of the
+        // same id: the live row is the linkage authority again. Reaching this
+        // line means exactness was proven above.
+        tx.execute("DELETE FROM revision_tombstones WHERE revision = ?1", params![entry.revision])?;
+        tx.execute(
+            "INSERT INTO revisions (revision, article_id, digest, bytes, effective_from, effective_until, occurred_at, ingested_at, author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                entry.revision, entry.article_id, actual, bytes.len() as i64,
+                entry.effective_from, entry.effective_until, entry.occurred_at, now,
+                entry.author, entry.source_type, entry.project, entry.scope, entry.authority,
+                entry.supersedes, entry.supersede_mode, entry.claim_key, entry.audience,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'import', ?2, ?3)",
+            params![now, entry.revision, format!("article {} digest {}", entry.article_id, &actual[..12])],
+        )?;
+        if let Some((event, detail)) = extra {
+            tx.execute(
+                "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
+                params![now, event, entry.revision, detail],
+            )?;
+        }
+        for sup in &entry.supports {
+            tx.execute(
+                "INSERT OR IGNORE INTO supports (claim_revision, support_revision) VALUES (?1, ?2)",
+                params![entry.revision, sup],
+            )?;
+        }
+        for p in &passages {
+            let id = format!("{}#p{}", entry.revision, p.seq);
+            let section = if p.section.is_empty() {
+                "(lead)".to_string()
+            } else {
+                p.section.join(" > ")
+            };
+            tx.execute(
+                "INSERT INTO passages (id, revision, seq, section, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, entry.revision, p.seq, section, p.text],
+            )?;
+            tx.execute(
+                "INSERT INTO citations (token, passage_id) VALUES (?1, ?2)",
+                params![citation::token_for(&id), id],
+            )?;
+        }
+        // Dense embeddings for hybrid recall: embedded view carries the
+        // metadata context header; stored verbatim text stays untouched.
+        if crate::embed::available() {
+            let rendered: Vec<String> = passages
+                .iter()
+                .map(|p| {
+                    let section = if p.section.is_empty() { "(lead)".to_string() } else { p.section.join(" > ") };
+                    crate::search::rendered_context_text(
+                        entry.occurred_at.as_deref().unwrap_or(""),
+                        &entry.source_type,
+                        &entry.author,
+                        &entry.title,
+                        &section,
+                        &p.text,
+                    )
+                })
+                .collect();
+            if let Some(vectors) = crate::embed::embed_batch(&rendered) {
+                for (p, v) in passages.iter().zip(vectors.iter()) {
+                    let id = format!("{}#p{}", entry.revision, p.seq);
+                    let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    tx.execute(
+                        "INSERT OR REPLACE INTO embeddings (passage_id, vector) VALUES (?1, ?2)",
+                        params![id, blob],
+                    )?;
+                }
+            }
+        }
+    Ok(())
+}
+
+
 pub struct Store {
     pub conn: Connection,
 }
@@ -136,6 +231,32 @@ impl Store {
                digest TEXT NOT NULL DEFAULT '',
                bytes INTEGER NOT NULL DEFAULT 0,
                deleted_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS idempotency_events (
+               project TEXT NOT NULL,
+               event_id TEXT NOT NULL,
+               payload_hash TEXT NOT NULL,
+               revision TEXT NOT NULL,
+               created_at TEXT NOT NULL,
+               PRIMARY KEY (project, event_id)
+             );
+             CREATE TABLE IF NOT EXISTS tier2_meta (
+               revision TEXT PRIMARY KEY,
+               record_kind TEXT NOT NULL,
+               category TEXT NOT NULL,
+               use_when TEXT NOT NULL,
+               check_locally TEXT NOT NULL,
+               verification_status TEXT NOT NULL,
+               payload_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS usage_events (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               ts TEXT NOT NULL,
+               event_type TEXT NOT NULL,
+               revision TEXT NOT NULL,
+               project TEXT NOT NULL,
+               actor TEXT NOT NULL,
+               detail TEXT NOT NULL DEFAULT ''
              );",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
@@ -188,6 +309,21 @@ impl Store {
     /// this so the correction and its audit record commit or roll back
     /// together. `extra` is (event, detail).
     pub fn import_snapshot_with_event(&mut self, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportOutcome, StoreError> {
+        self.import_snapshot_with_event_hook(entry, bytes, extra, |_| Ok(()))
+    }
+
+    /// Import exactly like `import_snapshot_with_event`, additionally running
+    /// `hook` INSIDE the same transaction — owner corrections use this to
+    /// carry tier-2 typed metadata atomically, so a crash can never commit
+    /// the corrected revision without its metadata row (or vice versa).
+    /// Hook errors abort the transaction; nothing is discarded.
+    pub fn import_snapshot_with_event_hook(
+        &mut self,
+        entry: &ManifestEntry,
+        bytes: &[u8],
+        extra: Option<(&str, &str)>,
+        hook: impl FnOnce(&Connection) -> Result<(), StoreError>,
+    ) -> Result<ImportOutcome, StoreError> {
         let actual = citation::sha256_hex(bytes);
         if actual != entry.sha256 {
             return Err(StoreError::DigestMismatch {
@@ -273,95 +409,15 @@ impl Store {
             }
         }
 
-        let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
-        let passages = segment::segment(text);
-        let n = passages.len();
-
+        // Validation and idempotency live in the wrapper; insertion is the
+        // transaction-scoped core shared with composed writes.
+        let n = {
+            let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
+            segment::segment(text).len()
+        };
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO sources (article_id, title, publisher, url, revision_url, license, retrieved, family)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(article_id) DO NOTHING",
-            params![
-                entry.article_id, entry.title, entry.publisher, entry.url,
-                entry.revision_url, entry.license, entry.retrieved, entry.family
-            ],
-        )?;
-        let now = crate::types::now_iso();
-        // A (re)imported revision supersedes any deletion tombstone of the
-        // same id: the live row is the linkage authority again. Reaching this
-        // line means exactness was proven above.
-        tx.execute("DELETE FROM revision_tombstones WHERE revision = ?1", params![entry.revision])?;
-        tx.execute(
-            "INSERT INTO revisions (revision, article_id, digest, bytes, effective_from, effective_until, occurred_at, ingested_at, author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-            params![
-                entry.revision, entry.article_id, actual, bytes.len() as i64,
-                entry.effective_from, entry.effective_until, entry.occurred_at, now,
-                entry.author, entry.source_type, entry.project, entry.scope, entry.authority,
-                entry.supersedes, entry.supersede_mode, entry.claim_key, entry.audience,
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'import', ?2, ?3)",
-            params![now, entry.revision, format!("article {} digest {}", entry.article_id, &actual[..12])],
-        )?;
-        if let Some((event, detail)) = extra {
-            tx.execute(
-                "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
-                params![now, event, entry.revision, detail],
-            )?;
-        }
-        for sup in &entry.supports {
-            tx.execute(
-                "INSERT OR IGNORE INTO supports (claim_revision, support_revision) VALUES (?1, ?2)",
-                params![entry.revision, sup],
-            )?;
-        }
-        for p in &passages {
-            let id = format!("{}#p{}", entry.revision, p.seq);
-            let section = if p.section.is_empty() {
-                "(lead)".to_string()
-            } else {
-                p.section.join(" > ")
-            };
-            tx.execute(
-                "INSERT INTO passages (id, revision, seq, section, text) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, entry.revision, p.seq, section, p.text],
-            )?;
-            tx.execute(
-                "INSERT INTO citations (token, passage_id) VALUES (?1, ?2)",
-                params![citation::token_for(&id), id],
-            )?;
-        }
-        // Dense embeddings for hybrid recall: embedded view carries the
-        // metadata context header; stored verbatim text stays untouched.
-        if crate::embed::available() {
-            let rendered: Vec<String> = passages
-                .iter()
-                .map(|p| {
-                    let section = if p.section.is_empty() { "(lead)".to_string() } else { p.section.join(" > ") };
-                    crate::search::rendered_context_text(
-                        entry.occurred_at.as_deref().unwrap_or(""),
-                        &entry.source_type,
-                        &entry.author,
-                        &entry.title,
-                        &section,
-                        &p.text,
-                    )
-                })
-                .collect();
-            if let Some(vectors) = crate::embed::embed_batch(&rendered) {
-                for (p, v) in passages.iter().zip(vectors.iter()) {
-                    let id = format!("{}#p{}", entry.revision, p.seq);
-                    let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    tx.execute(
-                        "INSERT OR REPLACE INTO embeddings (passage_id, vector) VALUES (?1, ?2)",
-                        params![id, blob],
-                    )?;
-                }
-            }
-        }
+        import_rows_tx(&tx, entry, bytes, extra)?;
+        hook(&tx)?;
         tx.commit()?;
         Ok(ImportOutcome::Imported { passages: n })
     }
@@ -603,8 +659,19 @@ impl Store {
                         .map(|rows| rows.filter_map(|x| x.ok()).collect())
                 })
                 .unwrap_or_default();
+            // Support validation shares the read path's ONE decision: a
+            // support link is valid when reader-relative grounded, exactly
+            // as in search and briefs. Tier-2 publications additionally
+            // validate when the publication itself is home-grounded — keyed
+            // on the tier-2 revision's membership in that set, so no private
+            // home-project revision ever becomes citation-validating support
+            // for an unrelated claim (the confused-deputy shape the old
+            // unioned grounded set permitted).
+            let tier2_backed = analysis.tier2_home_supported.contains(&revision)
+                && crate::store::is_tier2(self, &revision);
             let support_valid = links.is_empty()
-                || links.iter().any(|sup| analysis.grounded.contains(sup));
+                || links.iter().any(|sup| analysis.grounded.contains(sup))
+                || tier2_backed;
             if !support_valid {
                 return Ok(None);
             }
@@ -802,11 +869,16 @@ pub struct EligibilityAnalysis {
     pub eligible: std::collections::HashMap<String, RevisionMeta>,
     pub superseded: std::collections::HashSet<String>,
     pub grounded: std::collections::HashSet<String>,
+    /// Tier-2 publication revisions whose support validated through
+    /// home-project grounding rather than reader-relative grounding.
+    /// Citation support-validation keys on membership here — never on the
+    /// private support revisions themselves, which stay invisible.
+    pub tier2_home_supported: std::collections::HashSet<String>,
 }
 
 pub fn eligibility_analysis(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> EligibilityAnalysis {
-    let (eligible, superseded, grounded) = eligibility_compute(store, projects, as_of, query_scope);
-    EligibilityAnalysis { eligible, superseded, grounded }
+    let (eligible, superseded, grounded, tier2_home_supported) = eligibility_compute(store, projects, as_of, query_scope);
+    EligibilityAnalysis { eligible, superseded, grounded, tier2_home_supported }
 }
 
 /// `as_of` of `None` skips the temporal window checks entirely (citation
@@ -815,7 +887,16 @@ fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&s
     eligibility_compute(store, projects, as_of, query_scope).0
 }
 
-fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
+fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    eligibility_compute_depth(store, projects, as_of, query_scope, 0)
+}
+
+/// Depth guard: tier-2 home-grounding nests one home-project analysis per
+/// distinct home project. The nested evaluation IS the home-relative view, so
+/// it must not nest again — depth 1 uses reader-relative grounding only, which
+/// in home context is the same thing. One level suffices because tier-2 write
+/// guards require direct supports to be tier-1 revisions.
+fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str, depth: usize) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
     let temporal = |m: &RevisionMeta| as_of.map_or(true, |a| temporal_ok(m, a));
     let all = all_revision_meta(store);
     let mut base: std::collections::HashMap<String, RevisionMeta> = std::collections::HashMap::new();
@@ -983,13 +1064,140 @@ fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, 
             break;
         }
     }
+    // Tier-2 cross-project publication grounding. A published lesson lives in
+    // its home project with an audience grant; its tier-1 backing evidence
+    // deliberately stays private to the home project — the recipient never
+    // sees the evidence, its title or its existence. Reader-relative
+    // grounding would therefore invalidate every cross-project publication
+    // for exactly the recipients it was published to. Instead, tier-2 records
+    // ground in their HOME project context: the publication survives while
+    // its backing support remains valid (visible, unrevoked, un-superseded,
+    // undeleted) in the home project, and disappears everywhere — including
+    // for the home reader — the moment that backing fails, because the
+    // publication's evidential basis is gone. Ordinary (non-tier-2) revisions
+    // keep strictly reader-relative grounding: M2 lifecycle semantics are
+    // unchanged because tier2_meta is empty for every pre-M3 store.
+    let tier2_home: std::collections::HashMap<String, String> = {
+        let mut map = std::collections::HashMap::new();
+        if depth == 0 {
+            if let Ok(mut stmt) = store.conn.prepare(
+                "SELECT t.revision, r.project FROM tier2_meta t JOIN revisions r ON t.revision = r.revision"
+            ) {
+                if let Ok(rows) = stmt.query_map(params![], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for (rev, proj) in rows.flatten() {
+                        map.insert(rev, proj);
+                    }
+                }
+            }
+        }
+        map
+    };
+    // Home-grounded support sets per distinct home project, computed lazily
+    // and only when a support-linked tier-2 record is even present in base.
+    let mut home_grounded: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
+    if depth == 0 {
+        // Homes are needed for every visible+temporal tier-2 revision with
+        // support links — INCLUDING superseded ones. A recipient must be
+        // able to open the historical citation to a superseded publication
+        // (marked superseded) exactly while its backing evidence remains
+        // valid in the home project; dropping superseded revisions here
+        // would kill those citations outright.
+        let homes_needed: std::collections::HashSet<String> = unfiltered
+            .keys()
+            .filter(|rev| tier2_home.contains_key(*rev))
+            .filter(|rev| support_links.get(*rev).map_or(false, |s| !s.is_empty()))
+            .map(|rev| tier2_home[rev].clone())
+            .collect();
+        for home in homes_needed {
+            let home_projects = vec![home.clone()];
+            let (_, _, hg, _) = eligibility_compute_depth(store, &home_projects, as_of, query_scope, 1);
+            home_grounded.insert(home, hg);
+        }
+    }
+    let mut tier2_home_supported: std::collections::HashSet<String> = std::collections::HashSet::new();
     base.retain(|rev, _| {
         match support_links.get(rev) {
-            Some(sups) if !sups.is_empty() => sups.iter().any(|sup| grounded.contains(sup)),
+            Some(sups) if !sups.is_empty() => {
+                if sups.iter().any(|sup| grounded.contains(sup)) {
+                    return true;
+                }
+                // Home-project grounding for tier-2 publications only.
+                match tier2_home.get(rev) {
+                    Some(home) => match home_grounded.get(home) {
+                        Some(hg) => {
+                            let ok = sups.iter().any(|sup| hg.contains(sup));
+                            if ok {
+                                tier2_home_supported.insert(rev.clone());
+                            }
+                            ok
+                        }
+                        None => false,
+                    },
+                    None => false,
+                }
+            }
             _ => true,
         }
     });
-    (base, superseded, grounded)
+    // Superseded tier-2 publications never reached the retain loop above
+    // (superseded revisions leave base before support validation), but their
+    // historical citations must keep resolving while their backing evidence
+    // remains valid in the home project. Validate them against the same
+    // reader-relative-or-home-grounded support rule; revoked, deleted and
+    // unsupported ones fail here exactly as live revisions do.
+    if depth == 0 {
+        for rev in unfiltered.keys() {
+            if base.contains_key(rev) || !tier2_home.contains_key(rev) {
+                continue;
+            }
+            let sups = match support_links.get(rev) {
+                Some(s) if !s.is_empty() => s,
+                _ => continue,
+            };
+            if sups.iter().any(|sup| grounded.contains(sup)) {
+                tier2_home_supported.insert(rev.clone());
+                continue;
+            }
+            if let Some(home) = tier2_home.get(rev) {
+                if let Some(hg) = home_grounded.get(home) {
+                    if sups.iter().any(|sup| hg.contains(sup)) {
+                        tier2_home_supported.insert(rev.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Grounded stays strictly reader-relative. Home-grounded private support
+    // revisions are NOT unioned in: the union would let an unrelated revoked
+    // non-tier-2 claim in the home project pass citation support-validation
+    // for the recipient — a confused-deputy leak through the support graph.
+    // Tier-2 publications validated via home-grounding are returned as their
+    // own set; citation support-validation keys on the tier-2 revision's
+    // membership in exactly that set, never on the private support's.
+    (base, superseded, grounded, tier2_home_supported)
+}
+
+/// Whether a revision carries tier-2 metadata (checkpoint or lesson).
+pub fn is_tier2(store: &Store, revision: &str) -> bool {
+    store
+        .conn
+        .query_row("SELECT 1 FROM tier2_meta WHERE revision = ?1", params![revision], |_| Ok(()))
+        .is_ok()
+}
+
+/// The tier-2 metadata row for one revision, when present.
+/// (record_kind, category, use_when, check_locally, verification_status, payload_json)
+pub fn tier2_meta_row(store: &Store, revision: &str) -> Option<(String, String, String, String, String, String)> {
+    store
+        .conn
+        .query_row(
+            "SELECT record_kind, category, use_when, check_locally, verification_status, payload_json FROM tier2_meta WHERE revision = ?1",
+            params![revision],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )
+        .ok()
 }
 
 /// Deletion authority keyed on OWNERSHIP, not visibility: count the
@@ -1110,7 +1318,21 @@ fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<usize, Stor
         params![revision, crate::types::now_iso()],
     )?;
     conn.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
-    conn.execute("DELETE FROM supports WHERE claim_revision = ?1 OR support_revision = ?1", params![revision])?;
+    // Outgoing support links (this revision's own claims) die with it, but
+    // INCOMING links — dependents naming this revision as their support —
+    // must survive as dangling references. The support they required no
+    // longer exists in revisions/grounded, so every dependent fails closed:
+    // a lesson whose last backing evidence is deleted withdraws everywhere
+    // instead of silently losing its grounding requirement.
+    conn.execute("DELETE FROM supports WHERE claim_revision = ?1", params![revision])?;
+    // Tier-2 typed metadata is content: purged with the revision, same
+    // transaction — a deleted lesson must leave no typed residue behind.
+    conn.execute("DELETE FROM tier2_meta WHERE revision = ?1", params![revision])?;
+    // Usage-ledger rows keep their shape (deliveries and outcomes are
+    // historical fact needed for honest value auditing) but user-supplied
+    // free-text notes are content and purged with the source — same
+    // retention contract as tombstones: linkage survives, content does not.
+    conn.execute("UPDATE usage_events SET detail = '[purged]' WHERE revision = ?1 AND detail != ''", params![revision])?;
     conn.execute("DELETE FROM revisions WHERE revision = ?1", params![revision])?;
     conn.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'delete', ?2, ?3)",
