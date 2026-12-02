@@ -481,9 +481,12 @@ mod m2p2_guard_tests {
 
 #[test]
     fn m2p2_real_text_xi02() {
-        let text = std::fs::read_to_string("/tmp/xferdbg/passages/ops-chat.json").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let verbatim = parsed["passages"][0]["text"].as_str().unwrap().to_string();
+        // Derived from the versioned fixture snapshot — the original read a
+        // volatile /tmp debug artifact that cannot exist in CI or a fresh
+        // checkout. Same content path: first segment of the ops-chat snapshot.
+        let snap = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/m2-xfer-v1/snapshots/ops_chat.txt")).unwrap();
+        let verbatim = crate::segment::segment(&snap).into_iter().next().map(|p| p.text).unwrap_or_default();
+        assert!(!verbatim.is_empty(), "fixture snapshot must segment to at least one passage");
         let q = "What time was the backup window moved to?";
         let terms = crate::search::stemmed_tokens(q);
         eprintln!("REAL terms xi02: {:?}", terms);

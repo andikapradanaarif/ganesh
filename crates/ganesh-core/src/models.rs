@@ -29,6 +29,13 @@ pub trait Embedder: Send + Sync {
     fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>>;
     /// Query embedding under the backend's asymmetric-retrieval convention.
     fn embed_query(&self, query: &str) -> Option<Vec<f32>>;
+    /// Stable backend identity for watermarking and certification. The store
+    /// keys embedding validity on (width, identity): dimension alone cannot
+    /// detect a same-dimension backend swap into a different vector space.
+    /// The local model hashes its input-affecting bundle (config, weights,
+    /// tokenizer); a remote backend must supply an identity that changes
+    /// whenever its vector space changes (model version, endpoint build).
+    fn identity(&self) -> String;
 }
 
 /// Cross-encoder reranker: one relevance score per (query, passage) pair.

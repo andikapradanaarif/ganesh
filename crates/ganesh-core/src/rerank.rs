@@ -205,6 +205,9 @@ pub fn score_pair(question: &str, passage: &str) -> Option<f32> {
 }
 
 pub fn available() -> bool {
+    if crate::models::reranker_override().is_some() {
+        return true;
+    }
     MODEL.get_or_init(load).is_some()
 }
 

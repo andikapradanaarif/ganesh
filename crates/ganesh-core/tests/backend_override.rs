@@ -16,6 +16,9 @@ impl ganesh_core::models::Embedder for MockEmbedder {
     fn embed_query(&self, _query: &str) -> Option<Vec<f32>> {
         Some(vec![7.0, 7.0, 7.0])
     }
+    fn identity(&self) -> String {
+        "mock-embedder-v1".to_string()
+    }
 }
 
 struct MockReranker {

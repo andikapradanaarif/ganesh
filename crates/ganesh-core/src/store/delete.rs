@@ -124,15 +124,3 @@ pub fn source_deletion_authority(store: &Store, article_id: &str, projects: &[St
 }
 
 
-/// Count revisions belonging to one source article (authorization use:
-/// deletion requires the caller-visible subset to cover all of them).
-pub fn count_source_revisions(store: &Store, article_id: &str) -> usize {
-    store
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM revisions WHERE article_id = ?1",
-            params![article_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0) as usize
-}

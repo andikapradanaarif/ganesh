@@ -236,6 +236,40 @@ impl Store {
         let tx = self.conn.transaction()?;
         import_rows_tx(&tx, entry, bytes, extra)?;
         if let Some(m) = tier2_meta {
+            // Typed-boundary invariant enforcement: this API is the boundary
+            // future consumers use, so the metadata must be internally
+            // consistent before it can atomically commit with the revision.
+            if m.revision != entry.revision {
+                return Err(StoreError::InvalidTier2Meta {
+                    detail: format!("metadata revision {:?} does not match the imported revision {:?}", m.revision, entry.revision),
+                });
+            }
+            if !matches!(m.record_kind.as_str(), "checkpoint" | "lesson") {
+                return Err(StoreError::InvalidTier2Meta {
+                    detail: format!("unsupported record_kind {:?}", m.record_kind),
+                });
+            }
+            let payload: serde_json::Value = serde_json::from_str(&m.payload_json).map_err(|e| StoreError::InvalidTier2Meta {
+                detail: format!("payload_json is not valid JSON: {e}"),
+            })?;
+            // Serving columns mirror the payload projection: whenever the
+            // payload carries a top-level string for a serving key, the column
+            // must equal it exactly. (Keys absent from the payload inherit
+            // predecessor state at composition time — no constraint.)
+            for (key, column) in [
+                ("category", &m.category),
+                ("use_when", &m.use_when),
+                ("check_locally", &m.check_locally),
+                ("verification_status", &m.verification_status),
+            ] {
+                if let Some(projected) = payload.get(key).and_then(|v| v.as_str()) {
+                    if projected != column {
+                        return Err(StoreError::InvalidTier2Meta {
+                            detail: format!("serving column {key} {column:?} disagrees with payload projection {projected:?}"),
+                        });
+                    }
+                }
+            }
             // Columns were synced from the merged payload at composition time
             // — the serving columns, the payload projection and the re-rendered
             // passage text are one consistent typed state.

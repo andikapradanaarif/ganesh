@@ -107,6 +107,10 @@ impl crate::models::Embedder for LocalEmbedder {
         self.dim
     }
 
+    fn identity(&self) -> String {
+        local_model_hash()
+    }
+
     fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
     if texts.len() > 32 {
         let mut out = Vec::with_capacity(texts.len());
@@ -213,13 +217,18 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// Hidden width of the active embedder (0 when unavailable) — the store
 /// keys its embedding table validity on this.
 pub fn model_dim() -> usize {
+    if let Some(backend) = crate::models::embedder_override() {
+        return backend.dim();
+    }
     MODEL.get_or_init(load).as_ref().map(|e| e.dim).unwrap_or(0)
 }
 
 /// sha256 prefix of the active embedder weights — the model-identity half of
 /// embedding validity. Dimension alone cannot detect a same-dimension model
 /// swap; the hash can. "missing"/empty when unavailable.
-pub fn model_hash() -> String {
+/// sha256 bundle identity of the LOCAL model — the fallback when no override
+/// is installed, and the identity implementation of LocalEmbedder itself.
+fn local_model_hash() -> String {
     // Model identity is the input-affecting BUNDLE, not the weights alone:
     // a tokenizer or config change alters embedding inputs just as surely as
     // a weights swap, so all three feed the hash in fixed order, each framed
@@ -252,7 +261,26 @@ pub fn model_hash() -> String {
     format!("{:x}", h.finalize())[..12].to_string()
 }
 
+/// Identity of the ACTIVE embedder — the override backend when one is
+/// installed, otherwise the local model bundle hash. Watermarking, startup
+/// validation and rebuild bookkeeping all key on the active backend so rows
+/// written by a remote backend are validated against that backend's width and
+/// identity, never the local model's.
+pub fn model_hash() -> String {
+    if let Some(backend) = crate::models::embedder_override() {
+        return backend.identity();
+    }
+    local_model_hash()
+}
+
 pub fn available() -> bool {
+    // Availability describes the ACTIVE production path: an installed override
+    // backend means embedding can happen even with no local weights — exactly
+    // the remote-only deployment shape. Per-call failure still degrades
+    // gracefully through the Option contract.
+    if crate::models::embedder_override().is_some() {
+        return true;
+    }
     MODEL.get_or_init(load).is_some()
 }
 
@@ -260,6 +288,9 @@ pub fn status_summary() -> String {
     let dir = model_dir();
     let weights = format!("{dir}/model-int8.onnx");
     let digest = sha256_prefix(&weights);
+    if let Some(backend) = crate::models::embedder_override() {
+        return format!("embedder: active (override backend, identity {}, dim {})", backend.identity(), backend.dim());
+    }
     match available() {
         true => format!("embedder: active (model {weights} int8-onnx, sha256 {digest})"),
         false => format!("embedder: unavailable (model {weights})"),

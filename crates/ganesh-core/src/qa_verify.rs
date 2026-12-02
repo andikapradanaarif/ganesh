@@ -216,6 +216,9 @@ fn score_window(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Resu
 }
 
 pub fn available() -> bool {
+    if crate::models::verifier_override().is_some() {
+        return true;
+    }
     MODEL.get_or_init(load).is_some()
 }
 

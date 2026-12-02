@@ -70,19 +70,6 @@ pub fn revoke_with_actor(store: &Store, revision: &str, project: &str, actor_det
 }
 
 
-/// The revision visibility scope label used by citations. Passages inherit
-/// the project of their revision.
-pub fn revision_project(store: &Store, revision: &str) -> String {
-    store
-        .conn
-        .query_row(
-            "SELECT project FROM revisions WHERE revision = ?1",
-            params![revision],
-            |row| row.get(0),
-        )
-        .unwrap_or_else(|_| "public".to_string())
-}
-
 
 // ---------------------------------------------------------------------------
 // M2 phase 2 — owner inspection, correction, withdrawal and source deletion
@@ -111,22 +98,6 @@ pub struct OwnerRevisionRow {
     pub claim_key: String,
 }
 
-
-/// Compute the current successor of a revision chain: the revision that
-/// transitively supersedes `revision`, or empty when `revision` is current.
-pub fn current_successor(store: &Store, revision: &str) -> String {
-    // Linear fast path: exactly one reachable head means no branching. When
-    // branches exist this returns EMPTY rather than an arbitrary branch —
-    // callers must use chain_heads and require the owner to choose. The prior
-    // single-row query hid whichever branch SQLite didn't happen to return
-    // first, in exactly the cases where conflict resolution matters most.
-    let heads = chain_heads(store, revision);
-    if heads.len() == 1 {
-        heads.into_iter().next().unwrap_or_default()
-    } else {
-        String::new()
-    }
-}
 
 
 /// All terminal chain heads reachable from `revision`, cycle-protected.
@@ -404,17 +375,6 @@ pub fn revision_exists(store: &Store, revision: &str) -> bool {
         .is_ok()
 }
 
-
-/// Append one audit event (owner API corrections/annotations).
-pub fn insert_audit(store: &Store, event: &str, revision: &str, detail: &str) {
-    store
-        .conn
-        .execute(
-            "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
-            params![crate::types::now_iso(), event, revision, detail],
-        )
-        .ok();
-}
 
 impl Store {
     pub fn passage_count(&self) -> Result<i64, StoreError> {
