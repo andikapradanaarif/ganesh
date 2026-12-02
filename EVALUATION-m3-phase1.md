@@ -123,7 +123,7 @@ Zero regressions: every suite matches the frozen M2 correctness-final baseline e
 5. Owner corrections carry the chain head's `occurred_at` — a typo fix on last week's checkpoint keeps its original chronology behind today's active work (HTTP-tested through brief ordering).
 6. `new_text` + `tier2_update` together are now invalid input (400 — pick one correction dimension); `tier2_update` keys validate against the curatable field set per record kind (unknown dead keys 400), and `category` curations sync to their serving column (HTTP-tested).
 
-**Retention note:** deleting a Tier-2 lesson revision purges its `tier2_meta` and scrubs its usage detail, but the separate immutable Tier-1 `inline-<event>` evidence source — when the lesson carried inline evidence — is an independent revision and survives until explicitly deleted itself. This is deliberate: other claims may cite the same evidence, and retention deletion must never cascade-destroy Tier-1 sources the owner did not name. Deleting the source requires its own `DELETE /v1/sources/<article>` call, after which dependent claims fail closed per item 1.
+**Retention note:** deleting a project Tier-2 lesson stream (the exposed granularity — see the eleventh-round open decision) purges its `tier2_meta` and scrubs its usage detail, but the separate immutable Tier-1 `inline-<event>` evidence source — when the lesson carried inline evidence — is an independent revision and survives until explicitly deleted itself. This is deliberate: other claims may cite the same evidence, and retention deletion must never cascade-destroy Tier-1 sources the owner did not name. Deleting the source requires its own `DELETE /v1/sources/<article>` call, after which dependent claims fail closed per item 1.
 
 ### Final-polish verification (synchronized release binaries, b02cf85+)
 
@@ -260,6 +260,19 @@ Zero warnings · **194/194 tests** (release) · handoff **46/46** · lifecycle *
 ### Tenth-round verification (synchronized release binaries)
 
 Zero warnings · **195/195 tests** (release) · handoff **46/46** · lifecycle **37/37** · web-acceptance **21/21** · lifecheck **14/14 + 10/10** · v6-core verdict PASS (coverage 20/24, insufficient 6/6, adapter 30/30, citations 132/132, zero provider calls) — all values exact against frozen fixtures.
+
+## Eleventh review round — scope-aware grounding, per-target capture honesty, telemetry precision
+
+1. **MED — grounding validation is now scope-aware** — `validate_support_in_scope` requires eligibility in every read where the dependent can surface: the broad read plus its declared scope. Broad-only validation missed partial scoped supersession, which applies only in matching-scope reads — a staging-scoped lesson grounded on staging-superseded evidence was accepted yet dead in its declared scope. Regression-tested with the exact repro plus the unscoped control. The ninth-round claim that validation "includes scope" is now true.
+2. **MED — retention granularity is an OPEN OWNER DECISION, documented honestly** — every checkpoint/lesson attaches to per-project singleton source articles, and owner deletion is source-scoped, so the only purge operation deletes the project's entire checkpoint or lesson stream. Selective per-memory deletion requires either lineage-scoped articles or a new revision-lineage deletion endpoint with derived-copy purging — an architectural change affecting article composition, existing data and the retention contract, which this evaluation declines to make unilaterally. The misleading "deleting a Tier-2 lesson revision" language is corrected: the exposed operation is whole-stream deletion.
+3. **MED — capture exit codes report the target event, not the spool** — capture now re-reads the just-captured envelope after the flush: accepted → 0, rejected → 4, pending → 3. Both reproduced failure shapes close: re-capturing an already-dead-lettered event no longer exits 0 on the aggregate-empty flush, and an accepted capture no longer exits 4 because an unrelated spool event dead-lettered in the same flush.
+4. **MED — usage telemetry timestamps are RFC3339** — date-only timestamps made every same-day event simultaneously-ordered, defeating the at-or-after-delivery chain attribution: pre-delivery outcomes attached to later deliveries. Full-precision timestamps restore the ordering protection; date filtering (first 10 characters) is unaffected.
+5. **LOW — blank strings on non-nullable columns rejected** — the whitespace trim-to-absent rule no longer applies to `verification_status`/`category`: blank explicit values 400 exactly like null, instead of silently inheriting the predecessor value.
+6. **LOW — dead MCP test revived** — `citation_url_encodes_active_project` regained its `#[test]` attribute; the zero-warnings claim is accurate again.
+
+### Eleventh-round verification (synchronized release binaries)
+
+Zero warnings · release workspace tests green including security_http 21/21 · handoff **46/46** · regression tests: scoped-supersession rejection + unscoped control, cross-kind supersession, capture terminal-state honesty. Note: full matrix (lifecycle/webaccept/lifecheck/v6) not re-run this round — unchanged read-path fixtures; handoff and full workspace suite cover the changed surfaces.
 
 ## Invariants held
 

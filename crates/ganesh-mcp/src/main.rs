@@ -384,6 +384,7 @@ mod tests {
         assert!(plain.ends_with("/v1/citations/0123456789abcdef01234567"), "hex tokens unchanged: {plain}");
     }
 
+    #[test]
     fn citation_url_encodes_active_project() {
         let url = citation_url("http://x", "tok", &json!({"active_project": "project-b"}));
         assert!(url.contains("active_project=project-b"), "{url}");

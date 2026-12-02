@@ -104,12 +104,14 @@ evt-deploy-log-1` in `project-a` is cited as `ev-9-project-a-evt-deploy-log-1`.
 
 `--url` attempts an immediate flush; without it (or when offline) the event
 stays `captured_locally` until the next flush. Exit codes are honest about
-the two distinct outcomes: 0 means captured (and delivered, when `--url`
-flushed successfully), **3 means durably captured but delivery pending** —
-never a memory-loss signal, simply a later flush's work — **4 means durably
-captured but permanently rejected by the service** (dead-lettered: the bytes
-can never be accepted, operator attention required), 1 means the capture
-itself was not durable, 2 usage errors. `ganesh-capture flush` mirrors this:
+the state of the event just captured — never aggregate spool work: 0 means
+captured and the service accepted THIS event, **3 means durably captured but
+THIS event's delivery is pending** — never a memory-loss signal, simply a
+later flush's work — **4 means durably captured but permanently rejected**
+(dead-lettered: the bytes can never be accepted, operator attention
+required), 1 means the capture itself was not durable, 2 usage errors.
+Unrelated spool events pending or dead-lettering in the same flush never
+produce false failure or false success for the capture at hand. `ganesh-capture flush` mirrors this:
 0 fully converged, 1 deliveries pending, 2 events newly dead-lettered.
 Re-capturing an already-accepted event id with the same payload is a no-op
 that never regresses the accepted state. Automation keying retries on exit

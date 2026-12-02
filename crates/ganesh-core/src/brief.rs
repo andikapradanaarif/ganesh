@@ -362,7 +362,7 @@ pub fn record_usage(store: &Store, event_type: &str, revision: &str, project: &s
         .conn
         .execute(
             "INSERT INTO usage_events (ts, event_type, revision, project, actor, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![crate::types::now_iso(), event_type, revision, project, actor, detail],
+            params![crate::types::now_rfc3339(), event_type, revision, project, actor, detail],
         )
         .ok();
 }

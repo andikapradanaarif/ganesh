@@ -338,16 +338,32 @@ fn capture_cmd(kind: &str, args: &[String]) -> i32 {
     // a stable --event-id the retry duplicates the logical memory under a
     // fresh generated id once both events flush.
     if let Some(url) = parsed.get("url") {
-        let code = flush_spool(Path::new(&spool), url);
-        if code == 2 {
-            eprintln!("capture durable, but the service permanently rejected the event — exit 4");
-            return 4;
+        flush_spool(Path::new(&spool), url);
+    }
+    // The exit code reports the state of THE EVENT JUST CAPTURED, never the
+    // aggregate spool: unrelated spool work (other events pending or
+    // dead-lettered in the same flush) must produce neither false success
+    // nor false failure for this capture. Re-reading the envelope after the
+    // flush is authoritative: accepted → 0, permanently rejected → 4,
+    // still pending → 3.
+    if parsed.get("url").is_some() {
+        if let Ok(text) = std::fs::read_to_string(Path::new(&spool).join("events").join(format!("{event_id}.json"))) {
+            if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                match doc["state"].as_str() {
+                    Some("accepted_by_service") | Some("already_accepted") => return 0,
+                    Some(s) if s.starts_with("rejected") => {
+                        eprintln!("capture durable, but the service permanently rejected this event — exit 4");
+                        return 4;
+                    }
+                    _ => {
+                        eprintln!("capture durable, delivery pending — a later flush will deliver; exit 3");
+                        return 3;
+                    }
+                }
+            }
         }
-        if code != 0 {
-            eprintln!("capture durable, delivery pending — a later flush will deliver; exit 3");
-            return 3;
-        }
-        return 0;
+        eprintln!("capture durable, delivery pending — a later flush will deliver; exit 3");
+        return 3;
     }
     0
 }

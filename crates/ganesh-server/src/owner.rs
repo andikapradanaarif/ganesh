@@ -352,6 +352,14 @@ pub async fn correct_revision_handler(
                         // whitespace the renderer drops but the brief shows.
                         if let Value::String(s) = v {
                             if s.trim().is_empty() {
+                                // Non-nullable columns have no empty state:
+                                // a blank explicit value is as invalid as
+                                // null, never a silent predecessor fallback.
+                                if matches!(k.as_str(), "verification_status" | "category") {
+                                    return Err((StatusCode::BAD_REQUEST, Json(json!({
+                                        "error": format!("tier2_update field {k} is not nullable — blank values are rejected, not inherited")
+                                    }))));
+                                }
                                 obj.remove(k);
                                 continue;
                             }

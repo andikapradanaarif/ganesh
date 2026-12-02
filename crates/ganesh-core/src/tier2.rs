@@ -388,6 +388,15 @@ fn first_citation(revision: &str) -> String {
 /// chain must bottom out in immutable evidence), and be visible to the
 /// writing caller.
 pub fn validate_support(store: &Store, sup: &str, caller_projects: &[String]) -> Result<(), Tier2Error> {
+    validate_support_in_scope(store, sup, caller_projects, "")
+}
+
+/// Scope-aware variant: partial scoped supersession applies only when the
+/// read scope matches, so validating only in the broad read misses support
+/// dead in exactly the scope the dependent declares. Parity requires
+/// eligibility in every read where the dependent can surface — the broad
+/// read plus its declared scope.
+pub fn validate_support_in_scope(store: &Store, sup: &str, caller_projects: &[String], dep_scope: &str) -> Result<(), Tier2Error> {
     let metas = crate::store::all_revision_meta(store);
     // Existence oracle elimination: nonexistent, invisible and unowned
     // targets collapse into ONE opaque error — the response must never
@@ -417,9 +426,15 @@ pub fn validate_support(store: &Store, sup: &str, caller_projects: &[String]) ->
     // project at both call sites, so the eligibility computation is exactly
     // the read context the dependent will be evaluated in.
     let as_of = crate::types::now_iso();
-    let eligible = crate::store::eligible_revisions(store, caller_projects, &as_of, "");
-    if !eligible.contains_key(sup) {
-        return Err(unusable());
+    let mut scopes = vec![""];
+    if !dep_scope.is_empty() {
+        scopes.push(dep_scope);
+    }
+    for read_scope in scopes {
+        let eligible = crate::store::eligible_revisions(store, caller_projects, &as_of, read_scope);
+        if !eligible.contains_key(sup) {
+            return Err(unusable());
+        }
     }
     Ok(())
 }
@@ -787,6 +802,7 @@ fn require_grounding(
     supports: &[String],
     inline: &Option<InlineEvidence>,
     home_project: &str,
+    dep_scope: &str,
 ) -> Result<(), Tier2Error> {
     // Write-time visibility must match read-time semantics: home-grounding is
     // computed in the home-project-only context, so a support the home
@@ -800,7 +816,7 @@ fn require_grounding(
         // Even when optional, supplied supports are validated — a dangling or
         // invisible reference is never silently recorded.
         for sup in supports {
-            validate_support(store, sup, &home_context)?;
+            validate_support_in_scope(store, sup, &home_context, dep_scope)?;
         }
         return Ok(());
     }
@@ -811,7 +827,7 @@ fn require_grounding(
         )));
     }
     for sup in supports {
-        validate_support(store, sup, &home_context)?;
+        validate_support_in_scope(store, sup, &home_context, dep_scope)?;
     }
     Ok(())
 }
@@ -873,7 +889,7 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
     }
     // Checkpoints are project-local (no audience), so cross-project grounding
     // never applies; observed status does.
-    require_grounding(store, &spec.verification_status, false, &spec.supports, &spec.inline_evidence, &spec.project)?;
+    require_grounding(store, &spec.verification_status, false, &spec.supports, &spec.inline_evidence, &spec.project, &spec.scope)?;
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
         validate_supersedes(store, target, true, owned, &spec.project, Some("checkpoint"))?;
     }
@@ -1014,7 +1030,7 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
     }
     let cross_project = !spec.audience.is_empty();
-    require_grounding(store, &spec.verification_status, cross_project, &spec.supports, &spec.inline_evidence, &spec.project)?;
+    require_grounding(store, &spec.verification_status, cross_project, &spec.supports, &spec.inline_evidence, &spec.project, &spec.scope)?;
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
         validate_supersedes(store, target, true, owned, &spec.project, Some("lesson"))?;
     }
@@ -2047,6 +2063,34 @@ mod tier2_tests {
         let mut cp3 = checkpoint_spec("evt-ck-cp3", "project-a", "proposed", vec![]);
         cp3.supersedes = Some("cp-9-project-a-evt-ck-cp1".into());
         assert!(write_checkpoint(&mut store, &cp3, "agent", &owned, &vis).is_ok(), "same-kind control");
+    }
+
+    #[test]
+    fn write_against_partial_scoped_superseded_support_rejected_in_scope() {
+        // Partial scoped supersession applies only in matching-scope reads —
+        // so broad-read-only validation misses support dead in exactly the
+        // scope the dependent declares. ev3 superseded partially in
+        // "staging": a staging-scoped dependent grounded only on ev3 is dead
+        // in its declared scope and must be rejected, even though it would
+        // still surface (grounded) in broad reads.
+        let mut store = mem_store();
+        let owned = owned_a();
+        let vis = vis_a();
+        let ev3 = evidence_spec("evt-ps-ev3", "project-a", "broad evidence verbatim text body");
+        write_evidence(&mut store, &ev3, "agent", &owned, &vis).expect("ev3");
+        let mut ev4 = evidence_spec("evt-ps-ev4", "project-a", "staging-scoped correction verbatim body");
+        ev4.supersedes = Some("ev-9-project-a-evt-ps-ev3".into());
+        ev4.scope = "staging".into();
+        ev4.supersede_mode = "partial".into();
+        write_evidence(&mut store, &ev4, "agent", &owned, &vis).expect("ev4 partial in staging");
+        let mut spec = lesson_spec("evt-ps-l", "project-a", vec![], "observed", vec!["ev-9-project-a-evt-ps-ev3"]);
+        spec.scope = "staging".into();
+        let err = write_lesson(&mut store, &spec, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err, Tier2Error::Validation(_)), "dead-in-declared-scope write rejected: {err}");
+        // control: unscoped dependent on the same support is fine — broad
+        // reads ground it (partial supersession does not apply there)
+        let spec2 = lesson_spec("evt-ps-l2", "project-a", vec![], "observed", vec!["ev-9-project-a-evt-ps-ev3"]);
+        assert!(write_lesson(&mut store, &spec2, "agent", &owned, &vis).is_ok(), "unscoped control accepted");
     }
 
     #[test]
