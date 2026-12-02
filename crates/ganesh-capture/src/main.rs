@@ -311,12 +311,21 @@ fn capture_cmd(kind: &str, args: &[String]) -> i32 {
         return 1;
     }
     println!("captured_locally {event_id}");
-    // Best-effort immediate flush when a service URL is configured: the
-    // durable record already exists, so failure here only means a later
-    // flush has work to do.
+    // Best-effort immediate flush when a service URL is configured. The
+    // durable record already exists, so delivery failure here only means a
+    // later flush has work to do — and the exit code must say exactly that:
+    // exit 3 is CAPTURED-BUT-NOT-FLUSHED, distinct from both full success
+    // (0) and capture failure (1). Without the distinction, hooks and
+    // automation retrying on nonzero exit invoke capture again, and without
+    // a stable --event-id the retry duplicates the logical memory under a
+    // fresh generated id once both events flush.
     if let Some(url) = parsed.get("url") {
         let code = flush_spool(Path::new(&spool), url);
-        return code;
+        if code != 0 {
+            eprintln!("capture durable, delivery pending — a later flush will deliver; exit 3");
+            return 3;
+        }
+        return 0;
     }
     0
 }

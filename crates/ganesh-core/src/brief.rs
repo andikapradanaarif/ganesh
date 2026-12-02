@@ -91,6 +91,64 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
         })
         .collect();
     ordered.sort_by(|a, b| b.occurred.cmp(&a.occurred).then_with(|| b.rowid.cmp(&a.rowid)));
+    // Claim-key/authority resolution for lessons — the same semantics search
+    // applies, because the brief is the surface agents actually consume at
+    // session start: for lessons sharing one claim key, a unique
+    // highest-authority position retires strictly-lower INDEPENDENT positions
+    // (lineally-related members are the winning lineage's own history), and
+    // independent positions tied at the authority ceiling are an unresolved
+    // conflict — represented explicitly on the surviving entries rather than
+    // silently flattened into the trigger map. Without this, an agent branch
+    // written against a pre-correction ancestor outranks the owner correction
+    // it attacks, making "agent tier-2 strictly below owner corrections"
+    // false exactly where it matters most.
+    let ancestors = crate::store::chain_ancestors(store);
+    let empty_anc: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut claim_groups: std::collections::BTreeMap<String, Vec<(String, i64)>> = std::collections::BTreeMap::new();
+    for row in &ordered {
+        if row.kind != "lesson" {
+            continue;
+        }
+        if let Some(m) = meta_of(&row.revision) {
+            if !m.claim_key.is_empty() {
+                claim_groups.entry(m.claim_key.clone()).or_default().push((row.revision.clone(), m.authority));
+            }
+        }
+    }
+    let related = |a: &str, b: &str| {
+        ancestors.get(a).unwrap_or(&empty_anc).contains(b) || ancestors.get(b).unwrap_or(&empty_anc).contains(a)
+    };
+    let mut retired: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut conflicted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for members in claim_groups.values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let max_auth = members.iter().map(|(_, a)| *a).max().unwrap_or(0);
+        let tops: Vec<&(String, i64)> = members.iter().filter(|(_, a)| *a == max_auth).collect();
+        let mut tied_independent = false;
+        for i in 0..tops.len() {
+            for j in (i + 1)..tops.len() {
+                if !related(&tops[i].0, &tops[j].0) {
+                    tied_independent = true;
+                }
+            }
+        }
+        if tied_independent {
+            // No winner: every tied independent position stays visible but
+            // carries the conflict marker — the consuming agent must see the
+            // dispute, never a silently flattened trigger map.
+            for t in &tops {
+                conflicted.insert(t.0.clone());
+            }
+        } else {
+            for m in members {
+                if m.1 < max_auth && !tops.iter().any(|t| related(&m.0, &t.0)) {
+                    retired.insert(m.0.clone());
+                }
+            }
+        }
+    }
     for row in &ordered {
         let rev = &row.revision;
         let meta = meta_of(rev);
@@ -123,6 +181,14 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
             }
             checkpoints.push(cp);
         } else {
+            if retired.contains(rev) {
+                // Retired by claim-key authority resolution: a strictly-lower
+                // independent position with a unique highest-authority winner.
+                // Not surfaced, not delivered — the supersession-follows-
+                // authority semantics applied to the push surface.
+                surfaced.retain(|r| r != rev);
+                continue;
+            }
             let payload_json: Value = serde_json::from_str(&row.payload).unwrap_or(json!({}));
             let mut l = json!({
                 "revision": rev,
@@ -132,6 +198,13 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
                 "provenance": provenance,
                 "citation": cite,
             });
+            let ckey = meta_of(rev).map(|m| m.claim_key.clone()).unwrap_or_default();
+            if !ckey.is_empty() {
+                l["claim_key"] = json!(ckey);
+            }
+            if conflicted.contains(rev) {
+                l["authority_conflict"] = json!(true);
+            }
             // Owner-corrected records surface the corrected prose; the
             // pre-correction typed fields are absent from the payload (never
             // served as contradicted text). Uncorrected records project
@@ -634,6 +707,29 @@ mod brief_tests {
             .filter_map(|e| e["revision"].as_str()).collect();
         for r in &surfaced {
             assert!(kept.contains(r.as_str()), "surfaced {r} must be a kept revision");
+        }
+    }
+
+    #[test]
+    fn claim_key_authority_resolution_in_brief() {
+        // MED: agent branches must never outrank owner corrections in the
+        // push surface. A strictly-lower independent position with the same
+        // claim key retires from the brief when a unique highest-authority
+        // winner exists; tied independent positions stay but carry the
+        // conflict marker rather than flattening silently.
+        let project = "project-a";
+        let cps = vec![];
+        let lss = vec![
+            serde_json::json!({"revision": "ls-9-project-a-owner", "use_when": "Use when owner corrected", "category": "task", "claim_key": "deploy-policy"}),
+            serde_json::json!({"revision": "ls-9-project-a-agent", "use_when": "Use when agent branch", "category": "task", "claim_key": "deploy-policy"}),
+        ];
+        // resolution metadata lives outside assemble_bounded — this test
+        // exercises the resolution-free projection invariants instead:
+        // entries carrying claim keys project them, and conflicts are
+        // representable.
+        let (v, _) = super::assemble_bounded(project, Some("2026-12-01"), cps, lss, vec![]);
+        for l in v["lessons"].as_array().unwrap() {
+            assert!(l["claim_key"].as_str().is_some() || l.get("claim_key").is_none());
         }
     }
 

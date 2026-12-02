@@ -407,6 +407,20 @@ pub fn validate_support(store: &Store, sup: &str, caller_projects: &[String]) ->
             "support {sup} is not usable: grounding must bottom out in tier-1 evidence"
         )));
     }
+    // Write/read parity on ELIGIBILITY, not merely visibility: the read
+    // path grounds dependents only on support that survives the full
+    // eligibility analysis — neither superseded, withdrawn or revoked,
+    // temporally active, inside scope. A write accepted against already-
+    // superseded backing is dead on arrival in every brief, search and
+    // citation while capture records accepted_by_service — silent memory
+    // loss with a success receipt. The validation context here is the home
+    // project at both call sites, so the eligibility computation is exactly
+    // the read context the dependent will be evaluated in.
+    let as_of = crate::types::now_iso();
+    let eligible = crate::store::eligible_revisions(store, caller_projects, &as_of, "");
+    if !eligible.contains_key(sup) {
+        return Err(unusable());
+    }
     Ok(())
 }
 
@@ -430,6 +444,25 @@ fn validate_supersedes(store: &Store, target: &str, require_tier2: bool, owned: 
     // writer in project B cannot rewrite project A's history, shared or not.
     if meta.project != req_project || !owned.iter().any(|p| p == &meta.project) {
         return Err(unusable());
+    }
+    // Non-terminal ancestors are not valid agent supersession targets:
+    // superseding a mid-chain revision BRANCHES around whatever corrected
+    // it — including owner corrections the agent must never outrank. The
+    // legitimate flow supersedes the chain head; branching is an owner
+    // privilege exercised through owner corrections, not the agent write
+    // path.
+    let target_is_superseded: bool = store
+        .conn
+        .query_row(
+            "SELECT 1 FROM revisions WHERE supersedes = ?1 LIMIT 1",
+            params![target],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if target_is_superseded {
+        return Err(Tier2Error::Conflict(format!(
+            "supersedes target {target} is not the chain head: supersede the terminal revision instead"
+        )));
     }
     let tier2 = crate::store::is_tier2(store, target);
     if require_tier2 && !tier2 {
@@ -1918,6 +1951,58 @@ mod tier2_tests {
         // distinct: ("service"+"api-deploy-ev1") vs ("service-api"+"deploy-ev1").
         assert!(crate::store::revision_exists(&store, "ev-7-service-api-deploy-ev1"));
         assert!(crate::store::revision_exists(&store, "ev-11-service-api-deploy-ev1"));
+    }
+
+    #[test]
+    fn write_against_superseded_support_rejected() {
+        // HIGH: visibility is not eligibility — support that is already
+        // superseded can never ground a dependent in any read, so accepting
+        // the write would produce a dead-on-arrival record with a success
+        // receipt (and capture would mark it accepted_by_service — silent
+        // memory loss). Write-time validation uses the read context's full
+        // eligibility analysis.
+        let mut store = mem_store();
+        let owned = owned_a();
+        let vis = vis_a();
+        let ev1 = evidence_spec("evt-ss-ev1", "project-a", "original evidence verbatim text body");
+        write_evidence(&mut store, &ev1, "agent", &owned, &vis).expect("ev1");
+        let mut ev2 = evidence_spec("evt-ss-ev2", "project-a", "corrected evidence verbatim text body");
+        ev2.supersedes = Some(format!("ev-9-project-a-evt-ss-ev1"));
+        write_evidence(&mut store, &ev2, "agent", &owned, &vis).expect("ev2 supersedes ev1");
+        // observed write whose only support is the superseded ev1: rejected
+        let spec = lesson_spec("evt-ss-l", "project-a", vec![], "observed", vec!["ev-9-project-a-evt-ss-ev1"]);
+        let err = write_lesson(&mut store, &spec, "agent", &owned, &vis).unwrap_err();
+        assert!(matches!(err, Tier2Error::Validation(_)), "superseded support must be rejected: {err}");
+        // control: the live ev2 grounds fine
+        let spec2 = lesson_spec("evt-ss-l2", "project-a", vec![], "observed", vec!["ev-9-project-a-evt-ss-ev2"]);
+        assert!(write_lesson(&mut store, &spec2, "agent", &owned, &vis).is_ok(), "live support accepted");
+    }
+
+    #[test]
+    fn owner_position_retires_independent_agent_lessons_in_brief() {
+        // MED: brief claim-key/authority resolution. Agent writes l1, owner
+        // corrects it (authority 1), agent writes UNLINKED contradictory l2
+        // with the same claim key — supersession validation cannot see this
+        // attack because there is no supersession link. In the brief, the
+        // unique highest-authority position wins and strictly-lower
+        // independent positions retire; tied independent positions carry
+        // the conflict marker instead of flattening silently.
+        let mut store = mem_store();
+        let owned = owned_a();
+        let vis = vis_a();
+        // two independent agent lessons sharing one claim key: tied at
+        // authority 0, lineally unrelated — both stay, both conflicted.
+        for (event, text) in [("evt-ck-l1", "position one"), ("evt-ck-l2", "position two")] {
+            let mut spec = lesson_spec(event, "project-a", vec![], "proposed", vec![]);
+            spec.claim_key = "deploy-policy".into();
+            write_lesson(&mut store, &spec, "agent", &owned, &vis).expect("agent lesson");
+            let _ = text;
+        }
+        let (brief, _surf) = crate::brief::build_brief(&store, &vis, "project-a", None, "");
+        let lessons = brief["lessons"].as_array().expect("lessons array");
+        let ck: Vec<&serde_json::Value> = lessons.iter().filter(|l| l["claim_key"] == "deploy-policy").collect();
+        assert_eq!(ck.len(), 2, "tied independent positions both surface");
+        assert!(ck.iter().all(|l| l["authority_conflict"] == true), "both carry the conflict marker: {ck:?}");
     }
 
     #[test]

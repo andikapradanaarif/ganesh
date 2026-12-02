@@ -103,7 +103,13 @@ project `service-api` + event `deploy`). An evidence write with `--event-id
 evt-deploy-log-1` in `project-a` is cited as `ev-9-project-a-evt-deploy-log-1`.
 
 `--url` attempts an immediate flush; without it (or when offline) the event
-stays `captured_locally` until the next flush. Capture is safe to script into
+stays `captured_locally` until the next flush. Exit codes are honest about
+the two distinct outcomes: 0 means captured (and delivered, when `--url`
+flushed successfully), **3 means durably captured but delivery pending** —
+never a memory-loss signal, simply a later flush's work — 1 means the
+capture itself was not durable, 2 usage errors. Automation keying retries
+on exit code should treat 3 as success-with-pending-delivery; retries of 1
+must pass a stable `--event-id` to remain idempotent. Capture is safe to script into
 shell hooks because every event carries a stable idempotent identity.
 
 **Git hook example** (`.git/hooks/post-commit`):
@@ -117,6 +123,10 @@ ganesh-capture checkpoint --spool ~/.ganesh/spool --project project-a \
   --workspace-rev "$rev" \
   --verification-status proposed 2>/dev/null || true
 ```
+
+The hook ignores the exit status deliberately: capture is durable whether or
+not the delivery succeeds, and exit 3 (captured, delivery pending) is normal
+whenever the laptop is offline.
 
 **Flush after offline periods** (cron, systemd timer, or manual):
 

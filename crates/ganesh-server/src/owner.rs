@@ -838,7 +838,22 @@ pub async fn value_handler(
     // visible.
     let project_filter = q.project.as_deref().unwrap_or("").trim().to_string();
     let filter_permitted = project_filter.is_empty() || auth.projects.iter().any(|p| *p == project_filter);
-    events.retain(|e| visible.contains(&e.2) && filter_permitted && (project_filter.is_empty() || e.3 == project_filter));
+    // Activity-project authorization applies to EVERY event, not only when
+    // an explicit filter is present: an event recorded against recipient
+    // project B discloses recipient identity, installation actor, timing and
+    // outcome-chain metadata of project-B activity, so a caller authorized
+    // only for project A must never roll it up — filtered or not. Events
+    // whose recipient is honestly "unknown" carry no project attribution by
+    // construction, so they may appear in unfiltered rollups (never in
+    // project-filtered ones) — they cannot identify unauthorized recipient
+    // activity because they do not identify any recipient at all.
+    events.retain(|e| {
+        let activity_permitted = e.3 == "unknown" || auth.projects.iter().any(|p| *p == e.3);
+        visible.contains(&e.2)
+            && filter_permitted
+            && activity_permitted
+            && (project_filter.is_empty() || e.3 == project_filter)
+    });
 
     // Per-revision rollup.
     let mut per_rev: std::collections::BTreeMap<String, serde_json::Map<String, Value>> = std::collections::BTreeMap::new();

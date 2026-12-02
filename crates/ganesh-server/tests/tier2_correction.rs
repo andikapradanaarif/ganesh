@@ -710,3 +710,84 @@ fn outcome_reporting_requires_recognized_credential_and_ownership() {
     assert_eq!(gs, 200, "legitimate outcome recorded: {gb}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn owner_correction_retires_independent_agent_positions_in_brief() {
+    // MED end-to-end: agent lesson, owner correction (authority 1), then an
+    // UNLINKED contradictory agent lesson with the same claim key. The brief
+    // must surface the owner's position alone — strictly-lower independent
+    // positions retire.
+    let dir = tmpdir("claimres");
+    let server = spawn_three_key_server(&dir);
+    let (s, b) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-cr-l1", "project": "project-a", "category": "task", "scope": "ops",
+        "use_when": "Use when deploying — agent position", "check_locally": "probe",
+        "what_was_tried": "probe", "outcome": "probe", "verification_status": "proposed",
+        "claim_key": "deploy-policy",
+    }));
+    assert_eq!(s, 200, "l1: {b}");
+    let l1 = b["revision"].as_str().unwrap().to_string();
+    let (cs, cb) = post_key(&server.rest, &format!("/v1/revisions/{l1}/correct"), KEY_OWNER, json!({
+        "expected_revision_id": l1, "new_text": "owner-corrected deploy policy", "reason": "authoritative correction",
+    }));
+    assert_eq!(cs, 200, "correction: {cb}");
+    // unlinked contradictory agent lesson, same claim key — no supersession
+    // link, so supersession validation cannot see the attack
+    let (s2, b2) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-cr-l2", "project": "project-a", "category": "task", "scope": "ops",
+        "use_when": "Use when deploying — contradictory agent position", "check_locally": "probe",
+        "what_was_tried": "probe", "outcome": "probe", "verification_status": "proposed",
+        "claim_key": "deploy-policy",
+    }));
+    assert_eq!(s2, 200, "l2 accepted (it is not invalid per se): {b2}");
+    let (bs, bb) = post_key(&server.rest, "/v1/brief", KEY_AGENT, json!({"project": "project-a"}));
+    assert_eq!(bs, 200);
+    let lessons = bb["lessons"].as_array().cloned().unwrap_or_default();
+    let ck: Vec<&Value> = lessons.iter().filter(|l| l["claim_key"] == json!("deploy-policy")).collect();
+    assert_eq!(ck.len(), 1, "only the winning position surfaces: {ck:?}");
+    let winner_text = serde_json::to_string(&ck[0]).unwrap();
+    assert!(winner_text.contains("owner-corrected") || winner_text.contains("owner"),
+        "the owner position wins: {winner_text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unfiltered_value_view_excludes_unauthorized_activity_projects() {
+    // HIGH #2: an owner authorized only for project-a must never see
+    // project-b recipient activity — recipient identity, installation actor,
+    // timing — in the UNFILTERED rollup, exactly as the filtered view
+    // already enforced.
+    let dir = tmpdir("valuemis");
+    let policy = dir.join("policy.json");
+    std::fs::write(&policy, serde_json::to_string_pretty(&json!({
+        "keys": {
+            KEY_AGENT: { "installation": "agent-a", "projects": ["project-a"], "publish_targets": ["project-b"] },
+            KEY_BONLY: { "installation": "laptop-b", "projects": ["project-b"] },
+            KEY_OWNER: { "installation": "owner", "projects": ["project-a", "project-b"], "owner": true },
+            "gk-owner-aonly-secret": { "installation": "owner-a", "projects": ["project-a"], "owner": true }
+        }
+    })).unwrap()).unwrap();
+    let db = dir.join("t.db");
+    let server = spawn_server(&db, &policy);
+    let ev = seed_evidence(&server.rest, KEY_AGENT, "evt-vm-ev", "project-a", "backing evidence verbatim text");
+    let (s, b) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-vm-l", "project": "project-a", "audience": ["project-b"],
+        "category": "task", "scope": "probe", "use_when": "Use when value-leak probes run",
+        "check_locally": "probe", "what_was_tried": "probe", "outcome": "probe",
+        "verification_status": "observed", "supports": [ev]
+    }));
+    assert_eq!(s, 200, "lesson: {b}");
+    // project-b agent searches with explicit attestation → delivery recorded under project-b
+    let (ss, _) = post_key(&server.rest, "/v1/search", KEY_BONLY, json!({
+        "query": "value-leak probes", "active_project": "project-b"
+    }));
+    assert_eq!(ss, 200);
+    // owner-a (project-a only) unfiltered rollup: no project-b activity
+    let (_, va) = get_key(&server.rest, "/v1/value", "gk-owner-aonly-secret");
+    let va_s = serde_json::to_string(&va).unwrap();
+    assert!(!va_s.contains("laptop-b"), "recipient installation must not leak: {va_s}");
+    // the dual owner sees it — control proving the event exists
+    let (_, vb) = get_key(&server.rest, "/v1/value?project=project-b", KEY_OWNER);
+    assert!(serde_json::to_string(&vb).unwrap().contains("laptop-b"), "control: authorized owner sees the activity");
+    let _ = std::fs::remove_dir_all(&dir);
+}
