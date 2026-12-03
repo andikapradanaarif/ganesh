@@ -72,6 +72,56 @@ pub enum ImportEmbedding {
     Failed,
 }
 
+/// Transaction-end watermark certification (PR #229 review): the embed_dim /
+/// embed_model watermarks certify the WHOLE embedding table, so they may only
+/// be initialized when the transaction can prove whole-table completeness —
+/// zero canonical passages missing rows and zero rows of foreign width.
+/// Mid-transaction initialization is inherently unsound: a composed write
+/// (inline evidence + checkpoint) imports several revisions into one commit,
+/// and the first import cannot know whether a later import's embedding will
+/// fail. Callers invoke this once, immediately before commit, after ALL of
+/// the transaction's imports — at that point every revision of the composed
+/// write is visible in the table and the count is truthful. When completeness
+/// does not hold, the watermark is simply never initialized here: establishment
+/// falls to validated rebuild / startup validation, exactly as documented.
+pub fn certify_embedding_watermark_tx(tx: &Connection) -> Result<(), StoreError> {
+    let dim = crate::embed::model_dim();
+    if dim == 0 {
+        return Ok(());
+    }
+    let has_dim = tx
+        .query_row("SELECT 1 FROM kv_meta WHERE key = 'embed_dim'", [], |_| Ok(()))
+        .is_ok();
+    if has_dim {
+        return Ok(());
+    }
+    let missing: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM passages p LEFT JOIN embeddings e ON e.passage_id = p.id WHERE e.passage_id IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    if missing > 0 {
+        return Ok(());
+    }
+    let malformed: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
+        params![(dim * 4) as i64],
+        |r| r.get(0),
+    )?;
+    if malformed > 0 {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
+        params![dim.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
+        params![crate::embed::model_hash()],
+    )?;
+    Ok(())
+}
+
 pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportEmbedding, StoreError> {
     let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
     let passages = segment::segment(text);
@@ -189,53 +239,6 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                         "INSERT OR REPLACE INTO embeddings (passage_id, vector) VALUES (?1, ?2)",
                         params![id, blob],
                     )?;
-                }
-                // Watermark initialization (issue #228): embeddings written
-                // here are the active embedder's output by construction, so
-                // when the validity watermarks are absent AND no foreign rows
-                // predate this transaction, the transaction initializes them —
-                // an absent watermark is treated as invalid at startup, and
-                // without initialization every import-only write path would
-                // force a spurious full embedding rebuild on the next boot.
-                // The foreign-row guard is load-bearing: rows written before
-                // watermarks existed carry no provenance, and initializing
-                // over them would falsely certify a possibly mixed-width
-                // table — exactly the state startup validation exists to
-                // rebuild. Present-but-mismatched watermarks are likewise
-                // left untouched: that state means a model swap, healed by
-                // full rebuild.
-                let dim_now = crate::embed::model_dim();
-                if dim_now > 0 {
-                    let has_dim = tx
-                        .query_row("SELECT 1 FROM kv_meta WHERE key = 'embed_dim'", [], |_| Ok(()))
-                        .is_ok();
-                    // Completeness-provable initialization (PR #229 review):
-                    // counting foreign embedding ROWS proves nothing — a store
-                    // whose earlier writes committed while the embedder was
-                    // down has canonical passages with no rows at all, and
-                    // foreign_rows == 0 vacuously. Watermarks certify the
-                    // WHOLE table, so initialization is sound only when the
-                    // transaction can prove completeness: no pre-existing
-                    // passages outside this revision at all (fresh-store
-                    // first write). Anything else is left to validated
-                    // rebuild / startup validation, never certified here.
-                    let foreign_passages: i64 = tx
-                        .query_row(
-                            "SELECT COUNT(*) FROM passages WHERE revision != ?1",
-                            params![entry.revision],
-                            |row| row.get(0),
-                        )
-                        .unwrap_or(1);
-                    if !has_dim && foreign_passages == 0 {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
-                            params![dim_now.to_string()],
-                        )?;
-                        tx.execute(
-                            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
-                            params![crate::embed::model_hash()],
-                        )?;
-                    }
                 }
                 embedding_outcome = ImportEmbedding::Written;
             } else {
@@ -441,6 +444,7 @@ impl Store {
                 params![m.revision, m.record_kind, m.category, m.use_when, m.check_locally, m.verification_status, m.payload_json],
             )?;
         }
+        certify_embedding_watermark_tx(&tx)?;
         tx.commit()?;
         self.note_content_mutation();
         Ok(ImportOutcome::Imported { passages: n })

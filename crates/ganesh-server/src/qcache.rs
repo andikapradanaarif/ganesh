@@ -98,6 +98,18 @@ pub struct QueryCache {
 }
 
 impl QueryCache {
+    /// Drop every entry immediately (PR #229 review): mutation endpoints call
+    /// this after a successful write so verbatim deleted or revoked passage
+    /// text is not retained in memory awaiting a later search to trigger the
+    /// lazy purge. Generation monotonicity means every entry is dead the
+    /// moment the mutation commits — clearing loses only cache warmth, never
+    /// correctness.
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.clear();
+        guard.1.clear();
+    }
+
     pub(crate) fn new() -> Self {
         QueryCache {
             inner: Mutex::new((HashMap::new(), VecDeque::new())),

@@ -508,6 +508,7 @@ dependencies = [
 name = "ganesh-core"
 version = "0.1.0"
 dependencies = [
+ "ganesh-core",
  "ort",
  "rusqlite",
  "rust-stemmers",

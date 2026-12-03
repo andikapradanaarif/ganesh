@@ -516,13 +516,22 @@ pub async fn correct_revision_handler(
             } else {
                 let gap = guard.revision_embedding_gap(&new_revision);
                 if ganesh_core::embed::available() {
-                    if gap { "degraded-embedding-incomplete" } else { "incremental" }
+                    if gap {
+                        // Sticky (PR #229 review): the gap does not self-heal,
+                        // so /v1/health must reflect it until rebuild clears —
+                        // same semantics as the tier-2 write path.
+                        state.index_degraded.store(true, std::sync::atomic::Ordering::Relaxed);
+                        "degraded-embedding-incomplete"
+                    } else {
+                        "incremental"
+                    }
                 } else if gap {
                     "lexical-only-no-embedder"
                 } else {
                     "incremental"
                 }
             };
+            state.qcache.clear();
             Ok(Json(json!({
                 "status": "corrected",
                 "revision": new_revision,

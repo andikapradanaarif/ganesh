@@ -38,7 +38,7 @@ fn tmpdb(tag: &str) -> std::path::PathBuf {
 }
 
 /// Snapshot every retrieval-observable surface the derived indexes feed.
-fn observe(store: &Store, projects: &[String]) -> serde_json::Value {
+fn observe(store: &Store, projects: &[String]) -> (serde_json::Value, std::collections::BTreeMap<String, Vec<f32>>) {
     let cfg = ganesh_core::search::RetrievalConfig::default();
     let mut out = serde_json::json!({});
     for q in [
@@ -72,8 +72,44 @@ fn observe(store: &Store, projects: &[String]) -> serde_json::Value {
     // divergence in either index.
     out["fts_count"] = serde_json::json!(ganesh_core::store::fts_passage_count(store));
     out["entity_hash"] = serde_json::json!(ganesh_core::store::Store::entity_index_hash(store));
-    out["embedding_hash"] = serde_json::json!(ganesh_core::store::Store::embedding_index_hash(store));
-    out
+    (out, embedding_vectors(store))
+}
+
+/// Per-row embedding vectors for the noise-bounded comparison. Row bytes
+/// CANNOT be compared exactly across the rebuild boundary (PR #229 review
+/// round-5 probe): the int8-quantized embedder's output depends on batch
+/// composition — inputs pad to the batch-wide max token length, and
+/// quantization thresholds amplify the padding effect to cosine ~0.997 for
+/// the SAME text embedded alone vs in a batch. That dependence is a
+/// pre-existing property of every embedding this system has ever written
+/// (rebuild batches always varied with corpus size), not an incremental-
+/// indexing divergence — so the honest proof is: exact row presence and
+/// width, plus a noise-bounded cosine that wrong embedding CONTEXT (the bug
+/// class this test exists for — wrong title/section/text inputs produce
+/// wholly different token sequences and far larger divergence) still fails.
+fn embedding_vectors(store: &Store) -> std::collections::BTreeMap<String, Vec<f32>> {
+    ganesh_core::store::test_embedding_vectors(store)
+}
+
+/// Exact row-set and width, then per-row cosine bounded against the measured
+/// batch-composition noise floor (0.997 observed; wrong-context divergence is
+/// orders of magnitude larger). Model-less runs have empty maps on both
+/// sides — the comparison degrades to exactness trivially.
+fn assert_embedding_parity(before: &std::collections::BTreeMap<String, Vec<f32>>, after: &std::collections::BTreeMap<String, Vec<f32>>) {
+    assert_eq!(before.len(), after.len(), "embedding row cardinality must match exactly");
+    for (id, bv) in before {
+        let av = after.get(id).unwrap_or_else(|| panic!("embedding row {id} missing after rebuild"));
+        assert_eq!(bv.len(), av.len(), "embedding width mismatch on {id}");
+        if bv.is_empty() { continue; }
+        let dot: f32 = bv.iter().zip(av.iter()).map(|(x, y)| x * y).sum();
+        let nb: f32 = bv.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let na: f32 = av.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let cosine = dot / (nb * na);
+        assert!(
+            cosine > 0.99,
+            "embedding divergence beyond batch-composition noise on {id}: cosine {cosine} — wrong incremental embedding context"
+        );
+    }
 }
 
 #[test]
@@ -107,14 +143,22 @@ fn incremental_writes_match_full_rebuild() {
     // Now run the full rebuild and observe again — must be identical.
     let after = {
         let store = Store::open(&dir).expect("reopen");
+        // Force genuine recomputation (PR #229 review): rebuild does not
+        // re-embed rows it already considers valid, so with rows intact the
+        // embedding-hash comparison only proves presence, not content.
+        // Deleting every row makes the rebuild regenerate each vector
+        // through the canonical rebuild context — wrong incremental
+        // embedding context or content now diverges and fails the hash.
+        ganesh_core::store::test_delete_all_embeddings(&store);
         store.rebuild_index().expect("full rebuild");
         observe(&store, &projects)
     };
     assert_eq!(
-        serde_json::to_string_pretty(&before).unwrap(),
-        serde_json::to_string_pretty(&after).unwrap(),
+        serde_json::to_string_pretty(&before.0).unwrap(),
+        serde_json::to_string_pretty(&after.0).unwrap(),
         "incremental write-time indexing must converge exactly with a full rebuild"
     );
+    assert_embedding_parity(&before.1, &after.1);
     let _ = std::fs::remove_file(&dir);
 }
 
@@ -141,10 +185,18 @@ fn incremental_indexing_uses_canonical_source_title() {
     };
     let after = {
         let store = Store::open(&dir).expect("reopen");
+        // Force genuine recomputation (PR #229 review): rebuild does not
+        // re-embed rows it already considers valid, so with rows intact the
+        // embedding-hash comparison only proves presence, not content.
+        // Deleting every row makes the rebuild regenerate each vector
+        // through the canonical rebuild context — wrong incremental
+        // embedding context or content now diverges and fails the hash.
+        ganesh_core::store::test_delete_all_embeddings(&store);
         store.rebuild_index().expect("full rebuild");
         observe(&store, &projects)
     };
-    assert_eq!(before, after, "incremental state must be bit-identical to rebuild state even with divergent titles");
+    assert_eq!(before.0, after.0, "incremental state must be bit-identical to rebuild state even with divergent titles");
+    assert_embedding_parity(&before.1, &after.1);
     // Direct semantic probe beyond the parity harness: "applese" is the
     // NON-canonical title — it must never surface in FTS-derived results,
     // before or after rebuild. "zebrase" is canonical and must surface rows
@@ -166,4 +218,46 @@ fn incremental_indexing_uses_canonical_source_title() {
     // the non-canonical title string).
     assert!(probe("zebrase") > 0, "canonical title token must be indexed for both revisions");
     assert_eq!(probe("applese"), 0, "non-canonical divergent title must never be indexed");
+}
+
+#[test]
+fn watermark_certification_requires_whole_table_completeness() {
+    // PR #229 review round 5: mid-transaction watermark initialization was
+    // unsound for composed writes — certification now evaluates the whole
+    // table at transaction end. With any canonical passage missing embedding
+    // rows, the watermark must NOT initialize; establishment falls to
+    // validated rebuild/startup. Model-less runs never certify either way —
+    // the assertions hold trivially (no watermark without an embedder).
+    let dir = tmpdb("wm");
+    let mut store = Store::open(&dir).expect("open");
+    imp(&mut store, entry("wm-r1", "wm-a", "alpha", None), "watermark completeness body text one");
+    let certified_after_clean_write = ganesh_core::store::kv_meta_get(&store, "embed_dim").is_some();
+    // Punch a gap: remove rows and clear the watermark, then write again.
+    // The write's own passages embed cleanly, but table-wide completeness
+    // does not hold — certification must refuse.
+    ganesh_core::store::test_delete_some_embeddings(&store, 1);
+    ganesh_core::store::test_clear_embedding_watermarks(&store);
+    imp(&mut store, entry("wm-r2", "wm-b", "alpha", None), "watermark completeness body text two");
+    let certified_with_gap = ganesh_core::store::kv_meta_get(&store, "embed_dim").is_some();
+    assert!(
+        !certified_with_gap,
+        "watermark must never certify over an incomplete embedding table"
+    );
+    // Repair through validated rebuild: the watermark may now establish
+    // (the rebuild path is the legitimate certifier) — and regardless, a
+    // subsequent clean write on a now-complete table certifies.
+    store.rebuild_index().expect("rebuild repair");
+    imp(&mut store, entry("wm-r3", "wm-c", "alpha", None), "watermark completeness body text three");
+    let embedder_active = ganesh_core::embed::available();
+    if embedder_active {
+        assert!(
+            ganesh_core::store::kv_meta_get(&store, "embed_dim").is_some(),
+            "complete table must certify after repair"
+        );
+    }
+    // And the first-write observation: with embedder active, the clean write
+    // certified; without one it never does — either is correct, but the
+    // gap case above is the load-bearing invariant in both configurations.
+    let _ = certified_after_clean_write;
+    let _ = std::fs::remove_file(&dir);
 }

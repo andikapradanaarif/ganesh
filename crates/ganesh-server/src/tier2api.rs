@@ -81,11 +81,16 @@ fn map_err(e: Tier2Error) -> (StatusCode, Json<Value>) {
 /// revision, not propagation trust: embedding rows either exist or they do
 /// not. In require-mode a transient inference failure fails the write itself;
 /// in model-tolerant deployments the receipt must say what it is.
-fn index_status_for(state: &AppState, store: &ganesh_core::store::Store, revision: &str) -> &'static str {
+fn index_status_for(state: &AppState, store: &ganesh_core::store::Store, revision: &str, evidence_revision: Option<&str>) -> &'static str {
     if state.index_degraded.load(std::sync::atomic::Ordering::Relaxed) {
         return "degraded";
     }
-    let gap = store.revision_embedding_gap(revision);
+    // Transaction-wide accounting (PR #229 review): a composed write commits
+    // the inline-evidence revision AND the main revision in one transaction —
+    // the gap check must cover every one of them, or evidence can be
+    // dense-invisible while the receipt claims incremental health.
+    let gap = store.revision_embedding_gap(revision)
+        || evidence_revision.map(|ev| store.revision_embedding_gap(ev)).unwrap_or(false);
     if ganesh_core::embed::available() {
         if gap {
             // Embedder loaded yet rows missing: transient inference failure —
@@ -129,7 +134,11 @@ pub async fn evidence_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_evidence(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = index_status_for(&state, &guard, &r.revision);
+            let index_status = index_status_for(&state, &guard, &r.revision, r.evidence_revision.as_deref());
+            // Eager retention (PR #229 review): do not wait for a later
+            // search to lazily purge verbatim cached content that this
+            // mutation just superseded.
+            state.qcache.clear();
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),
@@ -148,7 +157,11 @@ pub async fn checkpoint_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_checkpoint(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = index_status_for(&state, &guard, &r.revision);
+            let index_status = index_status_for(&state, &guard, &r.revision, r.evidence_revision.as_deref());
+            // Eager retention (PR #229 review): do not wait for a later
+            // search to lazily purge verbatim cached content that this
+            // mutation just superseded.
+            state.qcache.clear();
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),
@@ -182,7 +195,11 @@ pub async fn lesson_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_lesson(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = index_status_for(&state, &guard, &r.revision);
+            let index_status = index_status_for(&state, &guard, &r.revision, r.evidence_revision.as_deref());
+            // Eager retention (PR #229 review): do not wait for a later
+            // search to lazily purge verbatim cached content that this
+            // mutation just superseded.
+            state.qcache.clear();
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),

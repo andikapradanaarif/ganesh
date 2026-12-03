@@ -707,7 +707,7 @@ async fn health_handler(
     let (hits, misses) = state.qcache.stats();
     Json(serde_json::json!({
         "status": "ok",
-        "index_status": if degraded { "degraded" } else { "rebuilt" },
+        "index_status": if degraded { "degraded" } else { "indexed" },
         "search_cache": {"hits": hits, "misses": misses},
     }))
 }
