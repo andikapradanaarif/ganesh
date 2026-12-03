@@ -11,16 +11,26 @@ use super::*;
 /// bulk rebuild and incremental import-time indexing (issue #228) so the two
 /// paths cannot drift: same `stemmed_index_text_meta` inputs, same salient
 /// entity extraction over text plus author.
+/// Passage context feeding the derived indexer: the same metadata inputs
+/// both indexing paths assemble — grouped because the parameter list would
+/// otherwise invite argument-order drift between the two call sites.
+pub(crate) struct DerivedPassage<'a> {
+    pub passage_id: &'a str,
+    pub title: &'a str,
+    pub section: &'a str,
+    pub text: &'a str,
+    pub occurred: &'a str,
+    pub source_type: &'a str,
+    pub author: &'a str,
+}
+
 pub(crate) fn index_passage_derived(
     conn: &Connection,
-    passage_id: &str,
-    title: &str,
-    section: &str,
-    text: &str,
-    occurred: &str,
-    source_type: &str,
-    author: &str,
+    p: &DerivedPassage<'_>,
 ) -> Result<(), StoreError> {
+    let passage_id = p.passage_id;
+    let (title, section, text, occurred, source_type, author) =
+        (p.title, p.section, p.text, p.occurred, p.source_type, p.author);
     let index_text = crate::search::stemmed_index_text_meta(title, section, text, occurred, source_type, author);
     conn.execute(
         "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
@@ -116,13 +126,15 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
             // query applies to the nullable column.
             index_passage_derived(
                 tx,
-                &id,
-                &entry.title,
-                &section,
-                &p.text,
-                entry.occurred_at.as_deref().unwrap_or(""),
-                &entry.source_type,
-                &entry.author,
+                &DerivedPassage {
+                    passage_id: &id,
+                    title: &entry.title,
+                    section: &section,
+                    text: &p.text,
+                    occurred: entry.occurred_at.as_deref().unwrap_or(""),
+                    source_type: &entry.source_type,
+                    author: &entry.author,
+                },
             )?;
         }
         // Dense embeddings for hybrid recall: embedded view carries the
@@ -425,7 +437,18 @@ impl Store {
             let (id, text, section, title, occurred, stype, author) = row?;
             // Same single-passage derived indexer the incremental write path
             // uses — one implementation, zero drift.
-            index_passage_derived(&self.conn, &id, &title, &section, &text, &occurred, &stype, &author)?;
+            index_passage_derived(
+                &self.conn,
+                &DerivedPassage {
+                    passage_id: &id,
+                    title: &title,
+                    section: &section,
+                    text: &text,
+                    occurred: &occurred,
+                    source_type: &stype,
+                    author: &author,
+                },
+            )?;
             count += 1;
         }
         // Rebuild dense embeddings alongside FTS so the two stay in sync.
