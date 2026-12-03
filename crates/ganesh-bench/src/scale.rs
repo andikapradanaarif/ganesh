@@ -76,7 +76,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn summarize_ms(label: &str, samples: &mut Vec<f64>, out: &mut Value) {
+fn summarize_ms(label: &str, samples: &mut [f64], out: &mut Value) {
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p50 = percentile(samples, 0.50);
     let p95 = percentile(samples, 0.95);
