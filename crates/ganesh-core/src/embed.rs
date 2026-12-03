@@ -219,10 +219,6 @@ pub fn embed_query(query: &str) -> Option<Vec<f32>> {
     crate::models::Embedder::embed_query(MODEL.get_or_init(load).as_ref()?, query)
 }
 
-pub fn embed_one(text: &str) -> Option<Vec<f32>> {
-    embed_batch(&[text.to_string()]).and_then(|v| v.into_iter().next())
-}
-
 /// Cosine similarity of L2-normalized vectors = dot product.
 /// Mismatched lengths return 0.0 rather than silently computing a truncated
 /// dot: a truncated comparison of different-width vectors is not a cosine

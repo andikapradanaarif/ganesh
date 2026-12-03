@@ -373,7 +373,6 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
     // Pool, eligibility, acceptance, and the three-passage limit are
     // unchanged. Ties keep better bm25 rank via stable sort over eligible order.
     let mut rerank_order: Option<Vec<usize>> = None;
-    let mut rerank_inputs: Vec<String> = Vec::new();
     if crate::rerank::available() {
         let mut scored: Vec<(usize, f32)> = Vec::new();
         let mut contexts: Vec<(usize, String)> = Vec::new();
@@ -389,10 +388,6 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
                 &section,
                 &text,
             );
-            if rerank_inputs.len() <= i {
-                rerank_inputs.resize(i + 1, String::new());
-            }
-            rerank_inputs[i] = ctx.clone();
             contexts.push((i, ctx));
         }
         // Batched INT8 ONNX inference: the whole eligible pool in one padded

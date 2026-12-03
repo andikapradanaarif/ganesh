@@ -19,7 +19,7 @@ mod tests;
 pub use import::Tier2MetaWrite;
 pub use eligibility::{
     all_revision_meta, chain_ancestors, eligibility_analysis, eligible_revisions, permitted, visible_to,
-    AccessCtx, EligibilityAnalysis, RevisionMeta,
+    EligibilityAnalysis, RevisionMeta,
 };
 pub use delete::{
     delete_revision, delete_revision_with_actor, delete_source, revision_owner_project,

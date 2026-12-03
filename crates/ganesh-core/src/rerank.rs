@@ -202,12 +202,6 @@ impl crate::models::Reranker for LocalReranker {
 
 }
 
-/// Score one (question, passage) pair. Returns None if the model is
-/// unavailable or inference fails; callers treat None as "reranker absent".
-pub fn score_pair(question: &str, passage: &str) -> Option<f32> {
-    score_batch(question, &[passage.to_string()]).and_then(|v| v.first().cloned())
-}
-
 pub fn available() -> bool {
     if crate::models::reranker_override().is_some() {
         return true;
