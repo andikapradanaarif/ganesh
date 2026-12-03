@@ -8,17 +8,22 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn flush_cmd(args: &[String]) -> i32 {
-    let parsed = match parse(args) {
+    let parsed = match parse(args, &[]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
             return 2;
         }
     };
-    let (spool, url) = match (parsed.need("spool"), parsed.need("url")) {
-        (Ok(s), Ok(u)) => (PathBuf::from(s), u.to_string()),
+    // Daily-driver contract: init writes GANESH_SPOOL_DIR/GANESH_REST_URL
+    // into agent.env precisely so routine flush needs no flags. Explicit
+    // flags still win over the environment.
+    let spool = parsed.get("spool").map(str::to_string).or_else(|| std::env::var("GANESH_SPOOL_DIR").ok());
+    let url = parsed.get("url").map(str::to_string).or_else(|| std::env::var("GANESH_REST_URL").ok());
+    let (spool, url) = match (spool, url) {
+        (Some(s), Some(u)) => (PathBuf::from(s), u),
         _ => {
-            eprintln!("error: --spool and --url are required");
+            eprintln!("error: --spool and --url are required (or GANESH_SPOOL_DIR/GANESH_REST_URL in the environment)");
             return 2;
         }
     };
@@ -176,17 +181,18 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
 }
 
 pub(crate) fn status_cmd(args: &[String]) -> i32 {
-    let parsed = match parse(args) {
+    let parsed = match parse(args, &[]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
             return 2;
         }
     };
-    let spool = match parsed.need("spool") {
-        Ok(s) => PathBuf::from(s),
-        Err(e) => {
-            eprintln!("error: {e}");
+    let spool = parsed.get("spool").map(str::to_string).or_else(|| std::env::var("GANESH_SPOOL_DIR").ok());
+    let spool = match spool {
+        Some(s) => PathBuf::from(s),
+        None => {
+            eprintln!("error: --spool is required (or GANESH_SPOOL_DIR in the environment)");
             return 2;
         }
     };
@@ -269,17 +275,17 @@ mod tests {
             "--spool", "/tmp/x", "--project", "p", "--objective", "o", "--verification-status", "observed",
             "--completed-work", "w", "--next-step", "n",
         ].iter().map(|s| s.to_string()).collect();
-        let parsed = parse(&argv).expect("well-formed argv parses");
+        let parsed = parse(&argv, &[]).expect("well-formed argv parses");
         assert!(unknown_flag("checkpoint", &parsed).is_none(), "every checkpoint flag accepted");
 
         let bad_argv: Vec<String> = ["--spool", "/tmp/x", "--project", "p", "--nextstep", "typo"]
             .iter().map(|s| s.to_string()).collect();
-        let bad = parse(&bad_argv).expect("parses");
+        let bad = parse(&bad_argv, &[]).expect("parses");
         assert_eq!(unknown_flag("checkpoint", &bad).as_deref(), Some("nextstep"), "typo'd flag rejected");
 
         let bad2: Vec<String> = ["--spool", "/tmp/x", "--project", "p", "--unknownflag", "foo"]
             .iter().map(|s| s.to_string()).collect();
-        assert!(unknown_flag("lesson", &parse(&bad2).unwrap()).is_some(), "unknown flag rejected for all kinds");
+        assert!(unknown_flag("lesson", &parse(&bad2, &[]).unwrap()).is_some(), "unknown flag rejected for all kinds");
     }
 
     #[test]

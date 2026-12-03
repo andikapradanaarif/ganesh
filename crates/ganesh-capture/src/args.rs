@@ -7,7 +7,12 @@ pub(crate) struct Args {
     pub(crate) map: std::collections::HashMap<String, String>,
 }
 
-pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
+/// Strict parsing: every flag requires a value UNLESS it is declared
+/// boolean. A value flag followed by another flag or end-of-input is a hard
+/// error — the pre-split parser rejected these as malformed, and silently
+/// substituting a value ("true" or the next flag's name) writes meaningless
+/// memory durably, the exact failure capture exists to prevent.
+pub(crate) fn parse(args: &[String], booleans: &[&str]) -> Result<Args, String> {
     let mut map = std::collections::HashMap::new();
     let mut i = 0;
     while i < args.len() {
@@ -16,13 +21,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             return Err(format!("unexpected positional argument: {a}"));
         }
         let key = a.trim_start_matches('-').to_string();
-        // Presence flags: a flag followed by another --flag (or end of input)
-        // is boolean-true. Misused value flags surface downstream through
-        // need() validation, still fail-closed with exit 2.
-        if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+        if booleans.contains(&key.as_str()) {
             map.insert(key, "true".to_string());
             i += 1;
         } else {
+            if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+                return Err(format!("flag --{key} requires a value"));
+            }
             map.insert(key, args[i + 1].clone());
             i += 2;
         }

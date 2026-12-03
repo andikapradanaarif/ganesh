@@ -306,6 +306,193 @@ fn consolidate_deterministic_ids_regenerate_for_same_input() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+// ---------- round-1 review regression tests ----------
+
+#[test]
+fn consolidate_rejects_evidence_missing_or_malformed_occurred_at() {
+    // Review finding 1: EvidenceSpec.occurred_at is a required non-default
+    // field server-side — a proposal omitting it must be rejected LOCALLY,
+    // never validated-then-server-rejected.
+    let dir = tmpdir("occ");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let missing = write_mock_processor(&dir, "miss.sh", r#"{
+      "evidence": [{"title": "t", "text": "x", "scope": ""}],
+      "lessons": []
+    }"#);
+    let (_, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", missing.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert!(out.contains("occurred_at is required"), "missing occurred_at rejected locally: {out}");
+    assert!(!spool.exists(), "rejected evidence never spooled");
+
+    // Shape mirror: local validation must reject exactly what the server's
+    // strict RFC3339/calendar validation rejects — offset forms, impossible
+    // dates, non-zero-padded shapes.
+    for bad in ["2026-01-01T10:00:00+07:00", "2026-02-31", "not-a-date", "2026-1-1"] {
+        let badshape = write_mock_processor(&dir, "shape.sh", &format!(
+            r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{bad}"}}], "lessons": []}}"#
+        ));
+        let (_, out2, _) = capture(&dir, &[
+            "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+            "--processor-cmd", badshape.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+        ]);
+        assert!(out2.contains("occurred_at must be RFC3339 UTC"), "{bad} rejected locally: {out2}");
+        assert!(!spool.exists(), "invalid evidence never spooled for {bad}");
+    }
+
+    // Control: valid forms pass shape validation.
+    for good in ["2026-01-01", "2026-01-01T10:00:00Z"] {
+        let ok = write_mock_processor(&dir, "ok.sh", &format!(
+            r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{good}"}}], "lessons": []}}"#
+        ));
+        let (code, out3, _) = capture(&dir, &[
+            "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+            "--processor-cmd", ok.to_str().unwrap(), "--spool", spool.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 0);
+        assert!(out3.contains("\"validated\": 1"), "{good} validates: {out3}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parser_rejects_value_flags_missing_values() {
+    // Review finding 2: a value flag followed by another flag must be a hard
+    // error — the presence-flag refactor silently captured "objective":
+    // "true" durably, meaningless memory with a success exit.
+    let dir = tmpdir("parse");
+    let spool = dir.join("spool");
+    let (code, _, err) = capture(&dir, &[
+        "checkpoint", "--spool", spool.to_str().unwrap(), "--project", "p",
+        "--objective", "--verification-status", "observed",
+    ]);
+    assert_eq!(code, 2, "missing value exit 2, got {code}");
+    assert!(err.contains("requires a value"), "clear diagnostic: {err}");
+    assert!(!spool.exists(), "nothing captured on malformed argv");
+
+    // Control: declared booleans still work as presence flags.
+    let (code2, _, _) = capture(&dir, &["consolidate", "--apply"]);
+    assert_eq!(code2, 2, "consolidate still fails closed on missing project, not on --apply parsing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dependent_of_locally_rejected_evidence_is_rejected_too() {
+    // Review finding 3: evidence rejected locally means its dependents can
+    // never ground — spooling them strands flush in forever-retries of
+    // ordering-transient grounding failures.
+    let dir = tmpdir("dep");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let bad_evidence = write_mock_processor(&dir, "bad.sh", r#"{
+      "evidence": [{"title": "", "text": "x", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [{"objective": "o", "verification_status": "proposed", "supports_evidence_indices": [0]}],
+      "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}]
+    }"#);
+    let (code, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", bad_evidence.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(out.contains("itself rejected"), "dependent rejection reason: {out}");
+    assert!(out.contains("\"validated\": 0"), "zero records validate: {out}");
+    assert!(!spool.exists(), "nothing spooled — no stranded grounding retries");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_half_state_fails_closed() {
+    // Review finding 4: policy present but agent.env missing (or reverse)
+    // must not produce a working-looking unauthorized credential pair.
+    let dir = tmpdir("half");
+    let target = dir.join("g");
+    let (c, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap()]);
+    assert_eq!(c, 0);
+    let policy_before = std::fs::read_to_string(target.join("policy.json")).unwrap();
+
+    // Half-state 1: remove agent.env — init must fail closed, mutate nothing.
+    std::fs::remove_file(target.join("agent.env")).unwrap();
+    let (c2, _, err2) = capture(&dir, &["init", "--dir", target.to_str().unwrap()]);
+    assert_eq!(c2, 1, "half-state exit 1: {err2}");
+    assert!(err2.contains("half-configured"), "clear diagnostic: {err2}");
+    assert!(!target.join("agent.env").exists(), "no desynchronized env written");
+    assert_eq!(std::fs::read_to_string(target.join("policy.json")).unwrap(), policy_before, "policy untouched");
+
+    // --force repairs the pair atomically: agent key IS in the policy.
+    let (c3, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap(), "--force"]);
+    assert_eq!(c3, 0, "force repair succeeds");
+    let policy: Value = serde_json::from_str(&std::fs::read_to_string(target.join("policy.json")).unwrap()).unwrap();
+    let env_text = std::fs::read_to_string(target.join("agent.env")).unwrap();
+    let env_key = env_text.lines().find_map(|l| l.strip_prefix("export GANESH_API_KEY=")).expect("env key line");
+    assert!(policy["keys"].as_object().unwrap().contains_key(env_key), "env key authorized in policy after repair");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hook_captures_same_commit_independently_per_project() {
+    // Review finding 5: bare git-<short-sha> collided across projects — the
+    // second project's capture was silently dropped as already_captured.
+    let dir = tmpdir("hookproj");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("f.txt"), "content").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "shared commit"]);
+
+    let spool = dir.join("spool");
+    for project in ["proj-a", "proj-b"] {
+        let (code, out, err) = capture(&repo, &["hook", "git-commit", "--project", project, "--spool", spool.to_str().unwrap()]);
+        assert_eq!(code, 0, "hook succeeds for {project}: {err}");
+        assert!(out.starts_with("captured_locally"), "{project} capture is NOT a false already_captured: {out}");
+    }
+    let count = std::fs::read_dir(spool.join("events")).unwrap().count();
+    assert_eq!(count, 2, "both projects carry independent evidence");
+    // Ids embed project + full hash: unique per project, stable per commit.
+    let mut proj_b_found = false;
+    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
+        if doc["payload"]["project"] == "proj-b" {
+            proj_b_found = true;
+            assert!(doc["event_id"].as_str().unwrap().starts_with("git-proj-b-"), "project-scoped id");
+            assert!(doc["event_id"].as_str().unwrap().len() > 20, "full hash in id");
+        }
+    }
+    assert!(proj_b_found, "proj-b evidence exists");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_and_status_honor_agent_env() {
+    // Review finding 6: init writes GANESH_SPOOL_DIR/GANESH_REST_URL so the
+    // daily-driver flow needs no flags — flush/status must honor them.
+    let dir = tmpdir("envflush");
+    let spool = dir.join("spool");
+    std::fs::create_dir_all(&spool).unwrap();
+    // No flags at all — env only. An unreachable URL exercises the parse
+    // path without needing a server: success is NOT exiting 2.
+    let (code, _, err) = capture_env(&dir, &["flush"], &[
+        ("GANESH_SPOOL_DIR", spool.to_str().unwrap()),
+        ("GANESH_REST_URL", "http://127.0.0.1:1"),
+    ]);
+    assert_ne!(code, 2, "env vars satisfy required configuration: {err}");
+    assert!(!err.contains("required"), "no missing-flag error: {err}");
+    let (code2, _, err2) = capture_env(&dir, &["status"], &[("GANESH_SPOOL_DIR", spool.to_str().unwrap())]);
+    assert_eq!(code2, 0, "status works env-only: {err2}");
+    // Explicit flags still win over env.
+    let other = dir.join("other-spool");
+    std::fs::create_dir_all(&other).unwrap();
+    let (code3, out3, _) = capture_env(&dir, &["status", "--spool", other.to_str().unwrap()], &[("GANESH_SPOOL_DIR", spool.to_str().unwrap())]);
+    assert_eq!(code3, 0);
+    let _ = out3;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- end-to-end with a real server ----------
 
 struct Server {

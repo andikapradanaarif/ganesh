@@ -122,7 +122,7 @@ Wire it into a git `post-commit` hook:
 ```
 cat > .git/hooks/post-commit <<'EOF'
 #!/bin/sh
-source ~/.ganesh/agent.env
+. ~/.ganesh/agent.env
 ganesh-capture hook git-commit --project personal 2>/dev/null || true
 EOF
 chmod +x .git/hooks/post-commit
@@ -148,7 +148,7 @@ ganesh-capture consolidate --project personal \
   --input ~/.ganesh/transcripts/2026-01-15.md \
   --processor-cmd /path/to/your/distill-script \
   --apply
-source ~/.ganesh/agent.env && ganesh-capture flush
+. ~/.ganesh/agent.env && ganesh-capture flush
 ```
 
 - `--processor-cmd` is any local stdin→stdout JSON script — ideal for
@@ -184,7 +184,7 @@ source ~/.ganesh/agent.env && ganesh-capture flush
 Nightly consolidation example (cron):
 
 ```
-15 3 * * * source ~/.ganesh/agent.env && ganesh-capture consolidate --project personal --source-dir ~/.ganesh/transcripts --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd ~/bin/distill --apply && ganesh-capture flush
+15 3 * * * . ~/.ganesh/agent.env && ganesh-capture consolidate --project personal --source-dir ~/.ganesh/transcripts --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd ~/bin/distill --apply && ganesh-capture flush
 ```
 
 Review what consolidation wrote in the owner UI at

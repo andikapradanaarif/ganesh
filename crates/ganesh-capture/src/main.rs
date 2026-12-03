@@ -51,8 +51,8 @@ pub(crate) fn usage(code: i32) -> ! {
       [--audience p1,p2] [--supports id1,id2] [--supersedes rev] [--claim-key k] [--event-id id] [--url <rest>]
   ganesh-capture evidence --spool <dir> --project <p> --article-id <a> --title <t> --occurred-at <iso>
       (--text <t> | --text-file <path>) [--scope s] [--source-type st] [--supersedes rev] [--claim-key k] [--event-id id] [--url <rest>]
-  ganesh-capture flush --spool <dir> --url <rest>     (reads GANESH_API_KEY from env)
-  ganesh-capture status --spool <dir>
+  ganesh-capture flush [--spool <dir>] [--url <rest>]   (env GANESH_SPOOL_DIR/GANESH_REST_URL/GANESH_API_KEY)
+  ganesh-capture status [--spool <dir>]                 (or GANESH_SPOOL_DIR)
   ganesh-capture init [--dir <path>] [--project <p>] [--installation <label>] [--bind <addr>] [--force]
   ganesh-capture hook git-commit --project <p> [--spool <dir>]
   ganesh-capture consolidate --project <p> (--input <file> | --source-dir <dir>)

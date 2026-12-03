@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn capture_cmd(kind: &str, args: &[String]) -> i32 {
-    let parsed = match parse(args) {
+    let parsed = match parse(args, &[]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");

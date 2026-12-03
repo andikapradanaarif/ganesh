@@ -19,7 +19,7 @@ const VALID_STATUSES: [&str; 3] = ["observed", "proposed", "unverified"];
 const VALID_CATEGORIES: [&str; 3] = ["task", "user", "environment"];
 
 pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
-    let parsed = match parse(args) {
+    let parsed = match parse(args, &["apply", "allow-cross-project"]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -206,6 +206,13 @@ fn read_inputs(parsed: &crate::args::Args) -> Result<String, String> {
     Ok(out)
 }
 
+fn current_unix() -> Option<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
 fn parse_date_unix(s: &str) -> Option<i64> {
     let parts: Vec<i64> = s.split('-').filter_map(|p| p.parse().ok()).collect();
     if parts.len() != 3 {
@@ -223,6 +230,107 @@ fn parse_date_unix(s: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some((era * 146097 + doe - 719468) * 86400)
+}
+
+
+/// Exact mirror of the server's valid_calendar_date (types.rs): real
+/// calendar semantics — 2026-02-31 satisfies broad ranges yet never occurs.
+fn valid_calendar_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if s.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !s.bytes().all(|ch| ch.is_ascii_digit() || ch == b'-') {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (s[0..4].parse::<u32>(), s[5..7].parse::<u32>(), s[8..10].parse::<u32>()) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || year == 0 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let dim = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=dim).contains(&day)
+}
+
+/// Exact mirror of the server's valid_occurred_at: YYYY-MM-DD calendar date
+/// or strict 20-byte RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) with real date and
+/// in-range clock fields. Local validation must never accept what the
+/// service would reject — accepted-locally/rejected-remotely is exactly the
+/// desynchronization the consolidator exists to prevent.
+fn valid_occurred_at(s: &str) -> bool {
+    if valid_calendar_date(s) {
+        return true;
+    }
+    let b = s.as_bytes();
+    if b.len() != 20 || b[10] != b'T' || b[19] != b'Z' {
+        return false;
+    }
+    if !valid_calendar_date(&s[..10]) {
+        return false;
+    }
+    let num = |i: usize| -> Option<u32> {
+        let p = &b[i..i + 2];
+        if p.iter().all(|ch| ch.is_ascii_digit()) {
+            Some((p[0] - b'0') as u32 * 10 + (p[1] - b'0') as u32)
+        } else {
+            None
+        }
+    };
+    if b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    match (num(11), num(14), num(17)) {
+        (Some(h), Some(m), Some(sec)) => h < 24 && m < 60 && sec < 60,
+        _ => false,
+    }
+}
+
+fn occurred_unix(s: &str) -> Option<i64> {
+    if valid_calendar_date(s) {
+        return parse_date_unix(s);
+    }
+    if valid_occurred_at(s) && s.len() == 20 {
+        let base = parse_date_unix(&s[..10])?;
+        let hms = s[11..13].parse::<i64>().ok()? * 3600 + s[14..16].parse::<i64>().ok()? * 60 + s[17..19].parse::<i64>().ok()?;
+        return Some(base + hms);
+    }
+    None
+}
+
+/// Rendered-body mirror: the server caps the RENDERED text at 1200 bytes
+/// (render.rs), label overhead included — raw field sums undercount.
+fn render_checkpoint_body(fields: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (i, (label, v)) in fields.iter().enumerate() {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        if i == 0 {
+            out.push_str(&format!("Objective: {v}"));
+        } else {
+            out.push_str(&format!("\n{label}: {v}"));
+        }
+    }
+    out
+}
+
+fn render_lesson_body(use_when: &str, check_locally: &str, what_was_tried: &str, outcome: &str) -> String {
+    format!(
+        "{}\nCheck locally: {}\nWhat was tried: {}\nOutcome: {}",
+        use_when.trim(),
+        check_locally.trim(),
+        what_was_tried.trim(),
+        outcome.trim()
+    )
 }
 
 fn run_processor(
@@ -320,6 +428,7 @@ fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross:
     let mut out = Vec::new();
     let ev_count = proposal["evidence"].as_array().map(|a| a.len()).unwrap_or(0);
     let mut ev_ids: Vec<String> = Vec::new();
+    let mut ev_valid: Vec<bool> = Vec::new();
 
     for (i, ev) in proposal["evidence"].as_array().cloned().unwrap_or_default().iter().enumerate() {
         let event_id = derive_id(project, input_digest, "evidence", i);
@@ -331,14 +440,21 @@ fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross:
         if text.trim().is_empty() {
             reasons.push("text must be non-empty".into());
         }
-        let occurred = ev["occurred_at"].as_str().unwrap_or("").to_string();
-        if !occurred.is_empty() && parse_date_unix(&occurred[..10.min(occurred.len())]).is_none() {
-            reasons.push(format!("occurred_at must be YYYY-MM-DD or RFC3339, got {occurred:?}"));
+        // occurred_at is a REQUIRED non-default field of EvidenceSpec —
+        // omitting it produces a payload the service always rejects with
+        // "malformed evidence spec". Local validation must reject first.
+        let occurred = ev["occurred_at"].as_str().unwrap_or("").trim().to_string();
+        if occurred.is_empty() {
+            reasons.push("occurred_at is required for evidence (YYYY-MM-DD or RFC3339 UTC)".into());
+        } else if !valid_occurred_at(&occurred) {
+            reasons.push(format!("occurred_at must be RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or YYYY-MM-DD, got {occurred:?}"));
+        } else if let (Some(evt), Some(now)) = (occurred_unix(&occurred), current_unix()) {
+            // Same future-skew bound as the service: event time may not sit
+            // more than one calendar day ahead of the clock.
+            if evt > now + 86400 {
+                reasons.push(format!("occurred_at {occurred:?} is more than one day in the future"));
+            }
         }
-        // occurred_at is omitted when the processor does not supply one —
-        // the service stamps acceptance time. A wall-clock here would make
-        // re-runs on later days byte-different payloads, turning the
-        // idempotent replay into a spurious conflict.
         let mut ev_payload = json!({
             "project": project,
             "article_id": format!("consol-{project}-{}", &input_digest[..8]),
@@ -347,9 +463,7 @@ fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross:
             "scope": ev["scope"].as_str().unwrap_or(""),
             "text": text,
         });
-        if !occurred.is_empty() {
-            ev_payload["occurred_at"] = json!(occurred);
-        }
+        ev_payload["occurred_at"] = json!(occurred);
         let doc = json!({
             "event_id": event_id,
             "kind": "evidence",
@@ -358,6 +472,7 @@ fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross:
             "captured_at": now_iso(),
             "attempts": 0,
         });
+        ev_valid.push(reasons.is_empty());
         out.push(Record { kind: "evidence".into(), index: i, event_id, doc, rejection: if reasons.is_empty() { None } else { Some(reasons) } });
     }
 
@@ -378,6 +493,13 @@ fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross:
             for ix in &idxs {
                 if *ix >= ev_count {
                     reasons.push(format!("supports_evidence_indices references missing evidence index {ix}"));
+                } else if !ev_valid.get(*ix).copied().unwrap_or(false) {
+                    // A dependent on locally-rejected evidence can never
+                    // become usable: the support revision will never exist,
+                    // so the service classifies the failure as ordering-
+                    // transient grounding and flush retries it FOREVER.
+                    // Rejecting here is the only honest outcome.
+                    reasons.push(format!("supporting evidence index {ix} was itself rejected — dependent cannot ground"));
                 }
             }
             let supports: Vec<String> = idxs.iter().filter(|ix| **ix < ev_count).map(|ix| evidence_revision(project, &ev_ids[*ix])).collect();
@@ -403,6 +525,18 @@ fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross:
                         payload[f] = json!(v);
                     }
                 }
+                // Rendered body cap mirrors render_checkpoint exactly:
+                // "Objective: " prefix, per-field labels, trimmed values.
+                let rendered = render_checkpoint_body(&[
+                    ("", r["objective"].as_str().unwrap_or("")),
+                    ("Completed work", r["completed_work"].as_str().unwrap_or("")),
+                    ("Last verified action", r["last_verified_action"].as_str().unwrap_or("")),
+                    ("Blocker", r["blocker"].as_str().unwrap_or("")),
+                    ("Next step", r["next_step"].as_str().unwrap_or("")),
+                ]);
+                if rendered.len() > BODY_CAP {
+                    reasons.push(format!("checkpoint body {} bytes exceeds {BODY_CAP}-byte cap", rendered.len()));
+                }
             } else {
                 let category = r["category"].as_str().unwrap_or("");
                 if !VALID_CATEGORIES.contains(&category) {
@@ -418,9 +552,20 @@ fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross:
                 for f in ["use_when", "check_locally", "what_was_tried", "outcome"] {
                     validate_len(f, r[f].as_str().unwrap_or(""), FIELD_CAP, &mut reasons);
                 }
-                let body_len: usize = ["use_when", "check_locally", "what_was_tried", "outcome"].iter().map(|f| r[f].as_str().unwrap_or("").len()).sum();
-                if body_len > BODY_CAP {
-                    reasons.push(format!("lesson body {body_len} bytes exceeds {BODY_CAP}-byte cap"));
+                if r["scope"].as_str().unwrap_or("").trim().is_empty() {
+                    reasons.push("scope must be non-empty (use a project or applicability label)".into());
+                }
+                // The server caps the RENDERED body (label overhead and
+                // trimming included), not the raw field sum — mirroring the
+                // raw sum would accept payloads the service rejects.
+                let rendered = render_lesson_body(
+                    r["use_when"].as_str().unwrap_or(""),
+                    r["check_locally"].as_str().unwrap_or(""),
+                    r["what_was_tried"].as_str().unwrap_or(""),
+                    r["outcome"].as_str().unwrap_or(""),
+                );
+                if rendered.len() > BODY_CAP {
+                    reasons.push(format!("lesson body {} bytes exceeds {BODY_CAP}-byte cap", rendered.len()));
                 }
                 // Cross-project exfiltration guard: unless the operator
                 // explicitly passed --allow-cross-project, any processor-

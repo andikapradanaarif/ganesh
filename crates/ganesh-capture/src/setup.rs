@@ -50,7 +50,7 @@ fn hostname() -> String {
 }
 
 pub(crate) fn init_cmd(args: &[String]) -> i32 {
-    let parsed = match parse(args) {
+    let parsed = match parse(args, &["force"]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -93,15 +93,28 @@ pub(crate) fn init_cmd(args: &[String]) -> i32 {
     // Idempotent bootstrap: existing files are never clobbered without
     // --force. Regenerating policy keys for an already-configured
     // installation would silently invalidate every agent.env in the field.
-    if policy_path.exists() && !force {
+    let policy_exists = policy_path.exists();
+    let env_exists = env_path.exists();
+    if policy_exists && env_exists && !force {
         println!("kept existing {} (use --force to regenerate)", policy_path.display());
-    }
-    if env_path.exists() && !force {
         println!("kept existing {} (use --force to regenerate)", env_path.display());
-    }
-    if (policy_path.exists() && env_path.exists()) && !force {
         print_next_steps(&dir, &bind, &policy_path, &env_path);
         return 0;
+    }
+    // Half-state fails closed: exactly one file present means any fresh
+    // keypair would desynchronize policy and env — the agent key in a new
+    // agent.env would be unauthorized under the kept policy, a working-
+    // looking but broken credential pair. Repair is an explicit operator
+    // decision (--force regenerates both atomically).
+    if policy_exists != env_exists && !force {
+        let (present, missing) = if policy_exists {
+            (policy_path.display().to_string(), env_path.display().to_string())
+        } else {
+            (env_path.display().to_string(), policy_path.display().to_string())
+        };
+        eprintln!("error: half-configured installation: {present} exists but {missing} is missing");
+        eprintln!("refusing to generate desynchronized credentials — restore the missing file, remove both, or re-run with --force to regenerate the pair atomically");
+        return 1;
     }
 
     let owner_key = match fresh_key() {
@@ -169,7 +182,7 @@ fn print_next_steps(dir: &Path, bind: &str, policy_path: &Path, env_path: &Path)
     println!("  1. place the certified models: embedder-model/ reranker-model/ qa-verifier-model/ (see docs/personal-setup.md)");
     println!("  2. start the server:");
     println!("       ganesh-server --db {}/ganesh.db --policy {} --bind {}", dir.display(), policy_path.display(), bind);
-    println!("  3. in the agent shell:  source {}", env_path.display());
+    println!("  3. in the agent shell:  . {}", env_path.display());
     println!("  4. verify:              curl -s http://{}/v1/health", bind);
     println!("  5. owner UI:            http://{}/ui (enter the owner key from policy.json)", bind);
 }
@@ -189,7 +202,7 @@ pub(crate) fn hook_cmd(args: &[String]) -> i32 {
 }
 
 fn hook_git_commit(args: &[String]) -> i32 {
-    let parsed = match parse(args) {
+    let parsed = match parse(args, &[]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -253,7 +266,12 @@ fn hook_git_commit(args: &[String]) -> i32 {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    let event_id = format!("git-{short_sha}");
+    // Identity must be unique across projects AND repositories: the bare
+    // short-sha form silently dropped the second project capturing the same
+    // commit (and forks share commit hashes wholesale). The full hash keeps
+    // collisions cryptographically negligible within a project; the project
+    // prefix keeps cross-project captures independent.
+    let event_id = format!("git-{project}-{full_sha}");
     if !valid_event_id(&event_id) {
         eprintln!("error: derived event id {event_id:?} is invalid");
         return 1;
@@ -273,17 +291,18 @@ fn hook_git_commit(args: &[String]) -> i32 {
         "captured_at": crate::spool::now_iso(),
         "attempts": 0,
     });
-    let path = crate::spool::events_dir(&spool).join(format!("{event_id}.json"));
-    if path.exists() {
-        // Deterministic idempotency: the same commit captured twice is a
-        // safe no-op — never a duplicate, never an error.
-        println!("already_captured {event_id}");
-        return 0;
-    }
+    // Idempotency keys on the canonical payload, never mere file existence:
+    // a same-named event with DIFFERENT content is a conflict the operator
+    // must see, not a silent skip.
+    let existed = crate::spool::events_dir(&spool).join(format!("{event_id}.json")).exists();
     if let Err(e) = write_event_atomic(&spool, &event_id, &doc) {
         eprintln!("error: capture not durable: {e}");
         return 1;
     }
-    println!("captured_locally {event_id}");
+    if existed {
+        println!("already_captured {event_id}");
+    } else {
+        println!("captured_locally {event_id}");
+    }
     0
 }
