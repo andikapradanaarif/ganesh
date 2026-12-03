@@ -36,7 +36,7 @@ pub(crate) struct QueryKey {
     gen: u64,
     data_version: i64,
     query: String,
-    projects: String,
+    projects: Vec<String>,
     as_of: String,
     scope: String,
     top_k: usize,
@@ -60,7 +60,12 @@ impl QueryKey {
             gen: token.0,
             data_version: token.1,
             query: query.to_string(),
-            projects: sorted.join(","),
+            // Injective key material (PR #229 review): the project list is
+            // hashed as a sequence, never joined — a join separator that can
+            // also appear inside a project name would collide distinct
+            // visibility sets (["a,b"] vs ["a","b"]) and leak cached private
+            // results across credentials.
+            projects: sorted,
             as_of: as_of.to_string(),
             scope: scope.to_string(),
             top_k,

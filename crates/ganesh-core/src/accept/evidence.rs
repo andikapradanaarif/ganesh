@@ -64,15 +64,25 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
         // margin (0.5) and the unanswerable threshold, or the exit could
         // suppress a margin raise that downstream confidence capping would
         // have observed — a misconfigured floor disables the exit entirely.
+        // The floor must clear EVERY downstream consumer of the max margin
+        // (PR #229 review): the semantic coverage override activates at
+        // GANESH_SEMANTIC_OVERRIDE_MARGIN (default 1.0), so a floor below it
+        // could stop verification before a later passage's higher margin
+        // activated the override — skipped passes would change acceptance.
+        let semantic_override_margin: f32 = std::env::var("GANESH_SEMANTIC_OVERRIDE_MARGIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0);
         let early_exit_margin: Option<f32> = if std::env::var("GANESH_QA_EARLY_EXIT").ok().as_deref() == Some("1") {
             let m: f32 = std::env::var("GANESH_QA_EARLY_EXIT_MARGIN")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0);
-            if m > 0.5_f32.max(unanswerable_threshold) {
+            let floor_min = 0.5_f32.max(unanswerable_threshold).max(semantic_override_margin);
+            if m > floor_min {
                 Some(m)
             } else {
-                eprintln!("GANESH_QA_EARLY_EXIT_MARGIN {m} is not strictly above the supported/unanswerable margins — early exit disabled");
+                eprintln!("GANESH_QA_EARLY_EXIT_MARGIN {m} is not strictly above the supported/unanswerable/semantic-override margins ({floor_min}) — early exit disabled");
                 None
             }
         } else {

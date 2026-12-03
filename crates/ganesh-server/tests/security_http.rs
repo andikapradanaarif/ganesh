@@ -1301,3 +1301,51 @@ fn query_cache_invalidates_immediately_on_mutation() {
     let (h7, _) = cache_stats(&rest);
     assert_eq!(h7, h6, "the post-deletion read must MISS — deletion invalidates instantly");
 }
+
+#[test]
+fn query_cache_key_is_injective_over_project_sets() {
+    // PR #229 review: the pre-fix key joined projects with "," — the distinct
+    // visibility sets ["public","a,b"] and ["public","a","b"] both serialized
+    // to "a,b,public", letting the second credential read the first's cached
+    // private passages. This test uses exactly that colliding pair.
+    let dir = tmpdir("qcache-injective");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open seed db");
+        imp(&mut store, entry("comma-secret-r1", "comma-art", "a,b", "", ""),
+            "mercury vortex cipher the comma project confidential operations secret");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = json!({
+        "keys": {
+            "key-comma": { "installation": "inst-comma", "projects": ["public", "a,b"], "owner": true },
+            "key-split": { "installation": "inst-split", "projects": ["public", "a", "b"], "owner": true }
+        }
+    });
+    let policy_path = dir.join("policy.json");
+    std::fs::write(&policy_path, serde_json::to_string_pretty(&policy).unwrap()).expect("write policy");
+    let server = spawn_server(&db, &policy_path);
+    let rest = server.rest.clone();
+
+    let body = json!({"query": "mercury vortex cipher", "as_of": "2026-01-02"});
+    // key-comma legitimately sees its own project's secret and populates the cache.
+    let (sa, ra) = post_key(&rest, "/v1/search", "key-comma", body.clone());
+    assert_eq!(sa, 200);
+    let comma_revs: Vec<String> = ra["passages"].as_array().map(|ps| {
+        ps.iter().filter_map(|p| p["revision"].as_str().map(String::from)).collect()
+    }).unwrap_or_default();
+    assert!(comma_revs.iter().any(|r| r == "comma-secret-r1"),
+        "control: key-comma must see its own project revision, got {comma_revs:?}");
+    let (_, _) = post_key(&rest, "/v1/search", "key-comma", body.clone());
+    let (h0, _) = cache_stats(&rest);
+    assert!(h0 > 0, "control: repeat read hits the cache");
+
+    // key-split's visibility set differs — a hit here is the confused-deputy leak.
+    let (sb, rb) = post_key(&rest, "/v1/search", "key-split", body);
+    let (h1, _) = cache_stats(&rest);
+    assert_eq!(sb, 200);
+    assert_eq!(h1, h0, "key-split must NEVER hit key-comma's entry despite the colliding join serialization (hits {h0} -> {h1})");
+    let split_body = serde_json::to_string(&rb).unwrap();
+    assert!(!split_body.contains("comma-secret-r1"),
+        "key-split has no visibility into project 'a,b' — the secret must never leak, cached or otherwise");
+}

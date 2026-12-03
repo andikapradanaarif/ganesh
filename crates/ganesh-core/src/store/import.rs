@@ -72,6 +72,19 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                 entry.revision_url, entry.license, entry.retrieved, entry.family
             ],
         )?;
+        // Canonical source metadata (PR #229 review): the sources upsert is
+        // first-write-wins (ON CONFLICT DO NOTHING), so entry.title is NOT
+        // necessarily the canonical title when revisions of one article carry
+        // differing manifest titles. The full rebuild joins sources.title —
+        // read it back inside this transaction and use it for every derived
+        // input (FTS, entities, embedding context), or incremental state and
+        // rebuild state diverge and search behavior would change merely
+        // because a repair/startup rebuild ran.
+        let canonical_title: String = tx.query_row(
+            "SELECT title FROM sources WHERE article_id = ?1",
+            params![entry.article_id],
+            |r| r.get(0),
+        )?;
         let now = crate::types::now_iso();
         // A (re)imported revision supersedes any deletion tombstone of the
         // same id: the live row is the linkage authority again. Reaching this
@@ -128,7 +141,7 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                 tx,
                 &DerivedPassage {
                     passage_id: &id,
-                    title: &entry.title,
+                    title: &canonical_title,
                     section: &section,
                     text: &p.text,
                     occurred: entry.occurred_at.as_deref().unwrap_or(""),
@@ -148,7 +161,7 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                         entry.occurred_at.as_deref().unwrap_or(""),
                         &entry.source_type,
                         &entry.author,
-                        &entry.title,
+                        &canonical_title,
                         &section,
                         &p.text,
                     )

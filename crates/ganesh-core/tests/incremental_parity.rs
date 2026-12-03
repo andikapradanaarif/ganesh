@@ -113,3 +113,48 @@ fn incremental_writes_match_full_rebuild() {
     );
     let _ = std::fs::remove_file(&dir);
 }
+
+#[test]
+fn incremental_indexing_uses_canonical_source_title() {
+    // PR #229 review: sources metadata is first-write-wins (ON CONFLICT DO
+    // NOTHING), so when two revisions of one article carry DIFFERENT manifest
+    // titles, the canonical title is the first revision's. The incremental
+    // path must index/embed with that canonical title — not the importing
+    // revision's — or its state diverges from a full rebuild and search
+    // behavior changes merely because a repair rebuild ran.
+    let dir = tmpdb("title-diverge");
+    let projects = vec!["alpha".to_string()];
+    let before = {
+        let mut store = Store::open(&dir).expect("open");
+        let mut e1 = entry("td-r1", "td-art", "alpha", None);
+        e1.title = "zebrase canonical first".into();
+        imp(&mut store, e1, "sourc lead body text of the first revision");
+        let mut e2 = entry("td-r2", "td-art", "alpha", None);
+        e2.title = "applese divergent second".into();
+        imp(&mut store, e2, "sourc lead body text of the second revision");
+        // NO rebuild — purely incremental state.
+        observe(&store, &projects)
+    };
+    let after = {
+        let store = Store::open(&dir).expect("reopen");
+        store.rebuild_index().expect("full rebuild");
+        observe(&store, &projects)
+    };
+    assert_eq!(before, after, "incremental state must be bit-identical to rebuild state even with divergent titles");
+    // Direct semantic probe beyond the parity harness: "applese" is the
+    // NON-canonical title — it must never surface in FTS-derived results,
+    // before or after rebuild. "zebrase" is canonical and must surface rows
+    // for BOTH revisions' passages.
+    let store = Store::open(&dir).expect("reopen");
+    let cfg = ganesh_core::search::RetrievalConfig::default();
+    let probe = |q: &str| -> usize {
+        let qvec = ganesh_core::embed::embed_query(q);
+        let view = ganesh_core::search::fetch_phase(&store, q, qvec.as_deref(), &projects, "2026-01-02", 10, "", &cfg);
+        view.0.map(|v| v.candidates.len()).unwrap_or(0)
+    };
+    // The candidate pool for the canonical title token must be nonempty; the
+    // divergent token must match nothing (its only possible source would be
+    // the non-canonical title string).
+    assert!(probe("zebrase") > 0, "canonical title token must be indexed for both revisions");
+    assert_eq!(probe("applese"), 0, "non-canonical divergent title must never be indexed");
+}

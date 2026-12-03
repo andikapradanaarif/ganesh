@@ -86,22 +86,34 @@ fn summarize_ms(label: &str, samples: &mut [f64], out: &mut Value) {
 
 /// Peak-RSS sampler: `ps` snapshots in a background thread, max wins. Not a
 /// hardware counter — a bounded approximation that is honest about what it
-/// measures (sampled peak, not instantaneous peak).
-fn sample_rss_peak(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<f64> {
+/// measures (sampled peak, not instantaneous peak). Samples the bench process
+/// AND any registered child pids separately (PR #229 review): the end-to-end
+/// search phase runs in a ganesh-server child owning its own inference
+/// sessions and caches, so bench-only RSS is not the system's footprint.
+/// Returns (bench_peak_mb, children_peak_mb) — independent per-process peaks;
+/// their sum is an upper bound since the peaks need not coincide.
+fn sample_rss_peak(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    children: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+) -> std::thread::JoinHandle<(f64, f64)> {
     let pid = std::process::id();
     std::thread::spawn(move || {
-        let mut peak = 0f64;
+        let rss_of = |p: u32| -> f64 {
+            Command::new("ps").args(["-o", "rss=", "-p", &p.to_string()]).output().ok()
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .and_then(|text| text.trim().parse::<f64>().ok())
+                .unwrap_or(0.0) / 1024.0
+        };
+        let (mut bench_peak, mut child_peak) = (0f64, 0f64);
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Ok(out) = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output() {
-                if let Ok(text) = String::from_utf8(out.stdout) {
-                    if let Ok(kb) = text.trim().parse::<f64>() {
-                        peak = peak.max(kb / 1024.0);
-                    }
-                }
+            bench_peak = bench_peak.max(rss_of(pid));
+            let extra: Vec<u32> = children.lock().map(|g| g.clone()).unwrap_or_default();
+            for c in extra {
+                child_peak = child_peak.max(rss_of(c));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        peak
+        (bench_peak, child_peak)
     })
 }
 
@@ -159,7 +171,8 @@ fn entry_for(rev: &str, article: &str, project: &str, text: &str, supersedes: Op
 pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
     let mut report = json!({"kind": "bench-scale.v1", "passages_target": passages});
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let rss_handle = sample_rss_peak(stop.clone());
+    let child_pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rss_handle = sample_rss_peak(stop.clone(), child_pids.clone());
     let tmp = tempfile::tempdir().expect("tmpdir");
     let db_path = tmp.path().join("scale.db");
 
@@ -334,6 +347,9 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
         std::fs::write(&policy_path, serde_json::to_string_pretty(&json!({"keys": keys})).unwrap()).expect("policy");
     }
     let server = spawn_server(&db_path, &policy_path);
+    if let Ok(mut g) = child_pids.lock() {
+        g.push(server.child.id());
+    }
     let mut cold_samples: Vec<f64> = Vec::new();
     let mut warm_samples: Vec<f64> = Vec::new();
     let mut cache_hits_seen = false;
@@ -384,9 +400,12 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
 
     // ---- peak RSS -------------------------------------------------------------
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let peak = rss_handle.join().unwrap_or(0.0);
-    println!("peak RSS (sampled): {peak:.0} MB");
-    report["peak_rss_mb"] = json!(peak);
+    let (bench_peak, server_peak) = rss_handle.join().unwrap_or((0.0, 0.0));
+    println!("peak RSS (sampled): bench {bench_peak:.0} MB, server {server_peak:.0} MB, combined upper bound {:.0} MB", bench_peak + server_peak);
+    report["peak_rss_bench_mb"] = json!(bench_peak);
+    report["peak_rss_server_mb"] = json!(server_peak);
+    // Upper bound: independent per-process peaks need not coincide in time.
+    report["peak_rss_mb"] = json!(bench_peak + server_peak);
     report["with_models"] = json!(ganesh_core::embed::available());
 
     println!("\nscale bench JSON:");

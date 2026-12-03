@@ -25,6 +25,10 @@ pub struct LocalReranker {
     has_types: bool,
     /// Positional embedding ceiling from config.json (512 MiniLM, 8192 jina).
     max_positions: usize,
+    /// Artifact identity of the directory THIS instance loaded from (PR #229
+    /// review): hashing the process-default directory instead certifies the
+    /// wrong weights for cascade stages loaded via load_reranker_from.
+    artifact_hash: String,
 }
 
 static MODEL: OnceLock<Option<LocalReranker>> = OnceLock::new();
@@ -80,7 +84,8 @@ fn load_from_dir(dir: &str) -> Option<LocalReranker> {
         .and_then(|v| v["max_position_embeddings"].as_u64())
         .map(|n| n as usize)
         .unwrap_or(512);
-    Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions })
+    let artifact_hash = sha256_prefix(&format!("{dir}/model-int8.onnx"));
+    Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash })
 }
 
 fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
@@ -216,7 +221,7 @@ impl crate::models::Reranker for LocalReranker {
     Some(out)
     }
     fn identity(&self) -> String {
-        sha256_prefix(&format!("{}/model-int8.onnx", model_dir()))
+        self.artifact_hash.clone()
     }
 
 }
@@ -268,3 +273,41 @@ pub fn enforce_requirement(caller: &str) {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Reranker as _;
+
+    /// PR #229 review regression: identity() must certify the artifact THIS
+    /// instance loaded from — hashing the process-default directory instead
+    /// certifies the wrong weights for cascade stages loaded via
+    /// load_reranker_from. Skips on no-model CI where the artifacts are absent.
+    #[test]
+    fn identity_reflects_loaded_artifact_not_process_default() {
+        let default_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/reranker-model");
+        let alt_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/qa-verifier-model");
+        if !std::path::Path::new(&format!("{default_dir}/model-int8.onnx")).exists()
+            || !std::path::Path::new(&format!("{alt_dir}/model-int8.onnx")).exists()
+        {
+            return;
+        }
+        let a = load_reranker_from(default_dir).expect("default artifact loads");
+        let b = load_reranker_from(alt_dir).expect("alternate artifact loads");
+        assert_ne!(
+            a.identity(),
+            b.identity(),
+            "two different valid artifacts must certify different identities"
+        );
+        assert_eq!(
+            a.identity(),
+            sha256_prefix(&format!("{default_dir}/model-int8.onnx")),
+            "default-loaded instance certifies the default artifact"
+        );
+        assert_eq!(
+            b.identity(),
+            sha256_prefix(&format!("{alt_dir}/model-int8.onnx")),
+            "explicitly-loaded instance must certify ITS artifact, not the process default"
+        );
+    }
+}
