@@ -220,7 +220,7 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
                 supersede_mode: String::new(),
                 claim_key: String::new(),
             };
-            let _ = tier2::write_evidence(&mut store, &spec, "scale-bench", &owned, &owned);
+            tier2::write_evidence(&mut store, &spec, "scale-bench", &owned, &owned).expect("evidence write must land: silent rejection would corrupt measurements");
         }
         // Tier-2 checkpoints and lessons: unverified status needs no support
         // grounding, keeping the synthetic builder simple while still mixing
@@ -235,7 +235,7 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
                 "verification_status": "unverified",
             }))
             .expect("checkpoint spec");
-            let _ = tier2::write_checkpoint(&mut store, &cp, "scale-bench", &owned, &owned);
+            tier2::write_checkpoint(&mut store, &cp, "scale-bench", &owned, &owned).expect("checkpoint write must land");
             let ls: tier2::LessonSpec = serde_json::from_value(json!({
                 "event_id": format!("scale-ls-{i}"),
                 "project": project,
@@ -247,7 +247,7 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
                 "verification_status": "unverified",
             }))
             .expect("lesson spec");
-            let _ = tier2::write_lesson(&mut store, &ls, "scale-bench", &owned, &owned);
+            tier2::write_lesson(&mut store, &ls, "scale-bench", &owned, &owned).expect("lesson write must land");
         }
         println!("  store built: {total_passages} passages across {n_revisions} revisions in {:.1?}", build_start.elapsed());
         report["build"] = json!({"passages": total_passages, "revisions": n_revisions, "seconds": build_start.elapsed().as_secs_f64()});
