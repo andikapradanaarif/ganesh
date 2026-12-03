@@ -61,7 +61,7 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
         // raise the max margin (a traced, response-visible value), so the
         // frozen traces stay bit-identical unless the operator opts in. The
         // margin floor must sit strictly above BOTH the supported-confidence
-        // margin (0.5) and the unanswerable threshold, or the exit could
+        // margin (configurable) and the unanswerable threshold, or the exit could
         // suppress a margin raise that downstream confidence capping would
         // have observed — a misconfigured floor disables the exit entirely.
         // The floor must clear EVERY downstream consumer of the max margin
@@ -78,7 +78,16 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0);
-            let floor_min = 0.5_f32.max(unanswerable_threshold).max(semantic_override_margin);
+            // The supported-confidence margin is itself configurable
+            // (GANESH_SUPPORTED_MARGIN, consumed in search/select.rs) — the
+            // floor must clear the CONFIGURED value, not the default, or a
+            // skipped verifier pass can suppress a margin raise that would
+            // have lifted confidence from uncertain to supported.
+            let supported_margin: f32 = std::env::var("GANESH_SUPPORTED_MARGIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.5);
+            let floor_min = supported_margin.max(unanswerable_threshold).max(semantic_override_margin);
             if m > floor_min {
                 Some(m)
             } else {

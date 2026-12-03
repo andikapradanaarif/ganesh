@@ -164,6 +164,51 @@ impl Store {
     /// cover same-connection writes (generation) and external writes (data
     /// version) — a hit on a matching token is always fresh. The data-version
     /// read failing closed yields a never-matching token, not a stale hit.
+    /// Content hash of every passage_entities row in scan order (PR #229
+    /// review): the incremental-parity proof must snapshot the entity index
+    /// itself — counting FTS rows says nothing about entity content.
+    pub fn entity_index_hash(&self) -> String {
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT entity, passage_id FROM passage_entities ORDER BY entity, passage_id")
+        {
+            Ok(s) => s,
+            Err(_) => return "error".to_string(),
+        };
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)));
+        let mut acc = String::new();
+        if let Ok(rows) = rows {
+            for r in rows.flatten() {
+                acc.push_str(&r.0);
+                acc.push('|');
+                acc.push_str(&r.1);
+                acc.push('\n');
+            }
+        }
+        crate::citation::sha256_hex(acc.as_bytes())
+    }
+
+    /// Content hash of all embedding blobs keyed by passage id (PR #229
+    /// review): dense parity must compare actual vector bytes — row counts
+    /// cannot catch wrong incremental embedding context or width divergence.
+    pub fn embedding_index_hash(&self) -> String {
+        let mut stmt = match self.conn.prepare("SELECT passage_id, vector FROM embeddings ORDER BY passage_id") {
+            Ok(s) => s,
+            Err(_) => return "error".to_string(),
+        };
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)));
+        let mut acc: Vec<u8> = Vec::new();
+        if let Ok(rows) = rows {
+            for r in rows.flatten() {
+                acc.extend_from_slice(r.0.as_bytes());
+                acc.push(b'|');
+                acc.extend_from_slice(&r.1);
+                acc.push(b'\n');
+            }
+        }
+        crate::citation::sha256_hex(&acc)
+    }
+
     /// True when any passage of the revision lacks an embedding row (PR #229
     /// review): post-write truthfulness for receipts — actual committed state,
     /// not propagation trust. In intentionally model-less deployments every

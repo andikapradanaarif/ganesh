@@ -65,10 +65,14 @@ fn observe(store: &Store, projects: &[String]) -> serde_json::Value {
         };
         out[q] = serde_json::to_value(&resp).expect("serialize");
     }
-    // Derived-index counts: FTS and entity rows are part of the parity
-    // surface — divergence here is invisible corruption even when a small
-    // fixture's search results happen to match.
+    // Derived-index CONTENT parity (PR #229 review): row counts are
+    // insufficient — passage_entities contents and the actual embedding
+    // vector bytes must be byte-identical between incremental and rebuild
+    // state, or the proof cannot catch wrong context/width/content
+    // divergence in either index.
     out["fts_count"] = serde_json::json!(ganesh_core::store::fts_passage_count(store));
+    out["entity_hash"] = serde_json::json!(ganesh_core::store::Store::entity_index_hash(store));
+    out["embedding_hash"] = serde_json::json!(ganesh_core::store::Store::embedding_index_hash(store));
     out
 }
 

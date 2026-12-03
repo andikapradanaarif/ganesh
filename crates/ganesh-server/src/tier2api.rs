@@ -90,7 +90,10 @@ fn index_status_for(state: &AppState, store: &ganesh_core::store::Store, revisio
         if gap {
             // Embedder loaded yet rows missing: transient inference failure —
             // dense recall is silently incomplete for this revision until a
-            // Store::rebuild_index() repair. Never claim health here.
+            // Store::rebuild_index() repair. Never claim health here — and
+            // because the gap does not self-heal (PR #229 review), the
+            // degradation is sticky on /v1/health until a rebuild clears it.
+            state.index_degraded.store(true, std::sync::atomic::Ordering::Relaxed);
             "degraded-embedding-incomplete"
         } else {
             "incremental"

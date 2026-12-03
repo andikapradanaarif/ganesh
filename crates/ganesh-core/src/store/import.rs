@@ -209,14 +209,24 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                     let has_dim = tx
                         .query_row("SELECT 1 FROM kv_meta WHERE key = 'embed_dim'", [], |_| Ok(()))
                         .is_ok();
-                    let foreign_rows: i64 = tx
+                    // Completeness-provable initialization (PR #229 review):
+                    // counting foreign embedding ROWS proves nothing — a store
+                    // whose earlier writes committed while the embedder was
+                    // down has canonical passages with no rows at all, and
+                    // foreign_rows == 0 vacuously. Watermarks certify the
+                    // WHOLE table, so initialization is sound only when the
+                    // transaction can prove completeness: no pre-existing
+                    // passages outside this revision at all (fresh-store
+                    // first write). Anything else is left to validated
+                    // rebuild / startup validation, never certified here.
+                    let foreign_passages: i64 = tx
                         .query_row(
-                            "SELECT COUNT(*) FROM embeddings WHERE passage_id NOT IN (SELECT id FROM passages WHERE revision = ?1)",
+                            "SELECT COUNT(*) FROM passages WHERE revision != ?1",
                             params![entry.revision],
                             |row| row.get(0),
                         )
                         .unwrap_or(1);
-                    if !has_dim && foreign_rows == 0 {
+                    if !has_dim && foreign_passages == 0 {
                         tx.execute(
                             "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
                             params![dim_now.to_string()],
@@ -445,20 +455,33 @@ impl Store {
         // consistent index instead of leaving half-empty search state. The
         // embedding recompute below stays outside — it is long-running ONNX
         // work, independently derived, and idempotent.
+        // Failure-atomic cache invalidation (PR #229 review): the embedding
+        // rebuild writes rows outside an encompassing transaction, so a
+        // partial failure mutates retrieval-relevant derived state. Same-
+        // connection writes do not advance PRAGMA data_version, hence the
+        // local generation is the only invalidation signal — bump it BEFORE
+        // the attempt (a crash/failure mid-rebuild can never leave caches
+        // falsely valid) and AGAIN after completion either way (a concurrent
+        // dense-cache fill mid-rebuild must not certify partial state under
+        // the pre-rebuild token).
+        self.note_content_mutation();
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let populate = self.rebuild_index_populate();
-        match populate {
+        let result = match populate {
             Ok(count) => {
                 self.conn.execute_batch("COMMIT")?;
-                self.rebuild_embeddings()?;
-                self.note_content_mutation();
-                Ok(count)
+                match self.rebuild_embeddings() {
+                    Ok(()) => Ok(count),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 Err(e)
             }
-        }
+        };
+        self.note_content_mutation();
+        result
     }
 
     pub(crate) fn rebuild_index_populate(&self) -> Result<usize, StoreError> {

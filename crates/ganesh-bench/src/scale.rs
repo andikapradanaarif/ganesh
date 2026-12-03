@@ -194,15 +194,29 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
     let mut total_passages = 0usize;
     {
         let mut store = Store::open(&db_path).expect("open store");
-        let mut chain_targets: Vec<String> = Vec::new();
+        let mut chain_state: std::collections::HashMap<usize, (String, usize)> = std::collections::HashMap::new();
         for i in 0..n_revisions {
             let project = PROJECTS[i % PROJECTS.len()];
             let rev = format!("scale-r{i}");
             let article = format!("scale-a{}", i % 200);
-            // Chain structure: every 25th revision supersedes the revision 20
-            // back, so eligibility walks real chains at scale.
-            let supersedes = if i % 25 == 24 && i >= 20 {
-                Some(format!("scale-r{}", i - 20))
+            // Chain structure (PR #229 review): depth-1 chains cannot measure
+            // chain-walk cost — eligibility walks each hop independently, so
+            // total work is proportional to the SUM of chain depths. Seven
+            // independent chains of depth up to 6 exercise the deep-chain
+            // worst case without degenerating the visible-corpus composition.
+            let supersedes = if i % 25 == 24 && i >= 25 {
+                let key = i % 7;
+                let prior = chain_state.get(&key).cloned();
+                match prior {
+                    Some((prev, depth)) if depth < 6 => {
+                        chain_state.insert(key, (rev.clone(), depth + 1));
+                        Some(prev)
+                    }
+                    _ => {
+                        chain_state.insert(key, (rev.clone(), 1));
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -213,7 +227,6 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
             }
             let entry = entry_for(&rev, &article, project, &body, supersedes);
             store.import_snapshot(&entry, body.as_bytes()).expect("import");
-            chain_targets.push(rev);
             total_passages += per_rev;
         }
         // Revocations: ~1% of revisions revoked in their home project, so
@@ -226,11 +239,12 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
         // production write path, including the incremental indexing they now
         // carry.
         let owned: Vec<String> = PROJECTS.iter().map(|s| s.to_string()).collect();
+        let mut evidence_revs: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
         for i in 0..20 {
             let project = PROJECTS[i % PROJECTS.len()];
             let spec = EvidenceSpec {
                 event_id: format!("scale-ev-{i}"),
-                article_id: format!("ev-{project}"),
+                article_id: format!("ev-{project}-{i}"),
                 title: format!("Evidence {project}"),
                 project: project.to_string(),
                 scope: String::new(),
@@ -241,19 +255,31 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
                 supersede_mode: String::new(),
                 claim_key: String::new(),
             };
-            tier2::write_evidence(&mut store, &spec, "scale-bench", &owned, &owned).expect("evidence write must land: silent rejection would corrupt measurements");
+            let receipt = tier2::write_evidence(&mut store, &spec, "scale-bench", &owned, &owned).expect("evidence write must land: silent rejection would corrupt measurements");
+            evidence_revs.entry(project.to_string()).or_default().push(receipt.revision);
         }
         // Tier-2 checkpoints and lessons: unverified status needs no support
         // grounding, keeping the synthetic builder simple while still mixing
         // tier-2 metadata rows into the eligibility and recall measurements.
         for i in 0..10 {
             let project = PROJECTS[i % PROJECTS.len()];
+            // Half observed+supported (PR #229 review): unsupported unverified
+            // records skip the recursive home-grounding validation path —
+            // supported writes exercise it at scale. Supports reference the
+            // evidence revisions written above, satisfying write-time
+            // grounding in the home-project context.
+            let (vstatus, supports): (&str, Vec<String>) = if i % 2 == 0 {
+                ("observed", evidence_revs.get(project).cloned().unwrap_or_default().into_iter().take(1).collect())
+            } else {
+                ("unverified", vec![])
+            };
             let cp: tier2::CheckpointSpec = serde_json::from_value(json!({
                 "event_id": format!("scale-cp-{i}"),
                 "project": project,
                 "objective": format!("scale checkpoint objective {i}"),
                 "completed_work": cap_field(&synth_text(&mut rng, 50)),
-                "verification_status": "unverified",
+                "verification_status": vstatus,
+                "supports": supports,
             }))
             .expect("checkpoint spec");
             tier2::write_checkpoint(&mut store, &cp, "scale-bench", &owned, &owned).expect("checkpoint write must land");
