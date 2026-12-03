@@ -5,6 +5,47 @@ use rusqlite::{params, Connection};
 use super::*;
 
 
+
+/// Single-passage derived-index insertion — the ONE source of truth for how a
+/// passage enters `passages_fts` and `passage_entities`. Shared verbatim by
+/// bulk rebuild and incremental import-time indexing (issue #228) so the two
+/// paths cannot drift: same `stemmed_index_text_meta` inputs, same salient
+/// entity extraction over text plus author.
+pub(crate) fn index_passage_derived(
+    conn: &Connection,
+    passage_id: &str,
+    title: &str,
+    section: &str,
+    text: &str,
+    occurred: &str,
+    source_type: &str,
+    author: &str,
+) -> Result<(), StoreError> {
+    let index_text = crate::search::stemmed_index_text_meta(title, section, text, occurred, source_type, author);
+    conn.execute(
+        "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
+        params![passage_id, index_text],
+    )?;
+    // Derived entity-passage graph (zero-LLM, deterministic): salient
+    // proper nouns/years extracted from the passage text plus the
+    // speaker/author metadata power cross-session evidence linking at
+    // query time.
+    let empty_q: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ents = crate::search::salient_entities(text, &empty_q);
+    for extra in crate::search::salient_entities(author, &empty_q) {
+        if !ents.contains(&extra) {
+            ents.push(extra);
+        }
+    }
+    for ent in ents {
+        conn.execute(
+            "INSERT INTO passage_entities (entity, passage_id) VALUES (?1, ?2)",
+            params![ent, passage_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Transaction-scoped insertion core shared by `import_snapshot` and composed
 /// writes (inline evidence + tier-2 record committing atomically). Validation
 /// is the caller's responsibility — see `validate_import`.
@@ -67,6 +108,22 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                 "INSERT INTO citations (token, passage_id) VALUES (?1, ?2)",
                 params![citation::token_for(&id), id],
             )?;
+            // Incremental derived indexing (issue #228): the FTS and entity
+            // rows commit atomically with the passage itself, so single-record
+            // writes never need the whole-database rebuild that used to stall
+            // every write at scale. Same helper, same inputs as the bulk
+            // rebuild — occurred_at matches the COALESCE('') the rebuild
+            // query applies to the nullable column.
+            index_passage_derived(
+                tx,
+                &id,
+                &entry.title,
+                &section,
+                &p.text,
+                entry.occurred_at.as_deref().unwrap_or(""),
+                &entry.source_type,
+                &entry.author,
+            )?;
         }
         // Dense embeddings for hybrid recall: embedded view carries the
         // metadata context header; stored verbatim text stays untouched.
@@ -93,6 +150,43 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                         "INSERT OR REPLACE INTO embeddings (passage_id, vector) VALUES (?1, ?2)",
                         params![id, blob],
                     )?;
+                }
+                // Watermark initialization (issue #228): embeddings written
+                // here are the active embedder's output by construction, so
+                // when the validity watermarks are absent AND no foreign rows
+                // predate this transaction, the transaction initializes them —
+                // an absent watermark is treated as invalid at startup, and
+                // without initialization every import-only write path would
+                // force a spurious full embedding rebuild on the next boot.
+                // The foreign-row guard is load-bearing: rows written before
+                // watermarks existed carry no provenance, and initializing
+                // over them would falsely certify a possibly mixed-width
+                // table — exactly the state startup validation exists to
+                // rebuild. Present-but-mismatched watermarks are likewise
+                // left untouched: that state means a model swap, healed by
+                // full rebuild.
+                let dim_now = crate::embed::model_dim();
+                if dim_now > 0 {
+                    let has_dim = tx
+                        .query_row("SELECT 1 FROM kv_meta WHERE key = 'embed_dim'", [], |_| Ok(()))
+                        .is_ok();
+                    let foreign_rows: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM embeddings WHERE passage_id NOT IN (SELECT id FROM passages WHERE revision = ?1)",
+                            params![entry.revision],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(1);
+                    if !has_dim && foreign_rows == 0 {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
+                            params![dim_now.to_string()],
+                        )?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
+                            params![crate::embed::model_hash()],
+                        )?;
+                    }
                 }
             }
         }
@@ -279,6 +373,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.note_content_mutation();
         Ok(ImportOutcome::Imported { passages: n })
     }
 
@@ -297,6 +392,7 @@ impl Store {
             Ok(count) => {
                 self.conn.execute_batch("COMMIT")?;
                 self.rebuild_embeddings()?;
+                self.note_content_mutation();
                 Ok(count)
             }
             Err(e) => {
@@ -327,29 +423,9 @@ impl Store {
         let mut count = 0usize;
         for row in rows {
             let (id, text, section, title, occurred, stype, author) = row?;
-            let index_text = crate::search::stemmed_index_text_meta(&title, &section, &text, &occurred, &stype, &author);
-            self.conn.execute(
-                "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
-                params![id, index_text],
-            )?;
-
-            // Derived entity-passage graph (zero-LLM, deterministic): salient
-            // proper nouns/years extracted from the passage text plus the
-            // speaker/author metadata power cross-session evidence linking at
-            // query time. Derived state only — rebuilt wholesale here.
-            let empty_q: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut ents = crate::search::salient_entities(&text, &empty_q);
-            for extra in crate::search::salient_entities(&author, &empty_q) {
-                if !ents.contains(&extra) {
-                    ents.push(extra);
-                }
-            }
-            for ent in ents {
-                self.conn.execute(
-                    "INSERT INTO passage_entities (entity, passage_id) VALUES (?1, ?2)",
-                    params![ent, id],
-                )?;
-            }
+            // Same single-passage derived indexer the incremental write path
+            // uses — one implementation, zero drift.
+            index_passage_derived(&self.conn, &id, &title, &section, &text, &occurred, &stype, &author)?;
             count += 1;
         }
         // Rebuild dense embeddings alongside FTS so the two stay in sync.

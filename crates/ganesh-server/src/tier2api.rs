@@ -74,25 +74,12 @@ fn map_err(e: Tier2Error) -> (StatusCode, Json<Value>) {
     }
 }
 
-/// Post-write index maintenance, same contract as owner corrections: failures
-/// are logged and surfaced, never swallowed.
-fn rebuild_and_status(state: &AppState, guard: &ganesh_core::store::Store) -> &'static str {
-    match guard.rebuild_index() {
-        Ok(_) => {
-            state.index_degraded.store(false, std::sync::atomic::Ordering::Relaxed);
-            "rebuilt"
-        }
-        Err(e) => {
-            eprintln!("index rebuild after tier-2 write failed: {e}");
-            state.index_degraded.store(true, std::sync::atomic::Ordering::Relaxed);
-            "degraded"
-        }
-    }
-}
-
-/// Honest index health for idempotent replays: no rebuild is needed because
-/// nothing changed, but the receipt must not claim a healthy index when the
-/// service is actually degraded — the caller uses this signal operationally.
+/// Honest index health for write receipts: since issue #228 the FTS, entity
+/// and embedding rows commit atomically inside the write transaction itself
+/// — a committed write is indexed by construction, and a failed one never
+/// commits — so the post-write whole-database rebuild is gone (at 50k
+/// passages it stalled every write for seconds). The receipt's index_status
+/// keeps its contract: healthy unless some earlier degradation is sticky.
 fn current_index_status(state: &AppState) -> &'static str {
     if state.index_degraded.load(std::sync::atomic::Ordering::Relaxed) {
         "degraded"
@@ -123,7 +110,7 @@ pub async fn evidence_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_evidence(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
+            let index_status = current_index_status(&state);
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),
@@ -142,7 +129,7 @@ pub async fn checkpoint_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_checkpoint(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
+            let index_status = current_index_status(&state);
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),
@@ -176,7 +163,7 @@ pub async fn lesson_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_lesson(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = if r.status == "accepted" { rebuild_and_status(&state, &guard) } else { current_index_status(&state) };
+            let index_status = current_index_status(&state);
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),

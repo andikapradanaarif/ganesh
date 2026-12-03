@@ -75,12 +75,15 @@ mod mcpx;
 mod webaccept;
 mod probe;
 mod run;
+mod scale;
 
 
 fn main() {
     ganesh_core::rerank::enforce_requirement("ganesh-bench");
     ganesh_core::embed::enforce_requirement("ganesh-bench");
     ganesh_core::qa_verify::enforce_requirement("ganesh-bench");
+    // Opt-in cascade reranker (issue #228), same contract as the server.
+    ganesh_core::cascade::install_from_env();
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "handoff" {
         std::process::exit(handoff::run_handoff());
@@ -98,6 +101,27 @@ fn main() {
             }
         }
         std::process::exit(lifecycle::run_lifecycle(&cdir));
+    }
+    if args.len() >= 2 && args[1] == "scale" {
+        // ganesh-bench scale --passages N --queries Q --writes W
+        // 50k-passage speed & scale proof (issue #228): incremental write,
+        // eligibility, recall, cold/warm search latency and peak RSS.
+        let mut passages = 50000usize;
+        let mut queries = 20usize;
+        let mut writes = 50usize;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--passages" => { passages = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(50000); j += 2; }
+                "--queries" => { queries = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(20); j += 2; }
+                "--writes" => { writes = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(50); j += 2; }
+                // Accepted for interface symmetry with other subcommands; the
+                // run already honors model availability and GANESH_REQUIRE_*.
+                "--with-models" => { j += 1; }
+                other => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
+            }
+        }
+        std::process::exit(scale::run_scale(passages, queries, writes));
     }
     if args.len() >= 2 && args[1] == "longmemeval" {
         // ganesh-bench longmemeval --data <longmemeval_s_cleaned.json> [--top-k 10] [--max-questions N] [--out report.json]

@@ -193,3 +193,96 @@ mod isolation_tests {
         assert!(!anc["branch-r3"].contains("branch-r2"), "branches are NOT lineally related — r3 does not descend from r2");
     }
 }
+
+// ---- generation-keyed dense cache invalidation (issue #228) ----------------
+#[cfg(test)]
+mod dense_cache_tests {
+    use crate::store::Store;
+
+    fn mem_store() -> Store {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("ganesh-dcachetest-{}-{nanos}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Store::open(&path).expect("mem")
+    }
+
+    fn cache_fresh_token(store: &Store) -> (u64, i64) {
+        // Force a (re)build and return the token the cache committed to.
+        let m = store.dense_matrix();
+        m.as_ref().map(|x| x.token).expect("dense matrix builds even with zero rows")
+    }
+
+    #[test]
+    fn dense_cache_invalidates_on_every_content_mutation() {
+        let mut store = mem_store();
+        let entry = |rev: &str, art: &str, proj: &str| crate::types::ManifestEntry {
+            article_id: art.into(), title: format!("{art} t"), pageid: 0, revision: rev.into(),
+            revision_url: String::new(), publisher: "t".into(), url: String::new(), license: "CC0".into(),
+            license_url: String::new(), permission: "t".into(), retrieved: String::new(),
+            bytes: 0, sha256: String::new(), file: String::new(), family: String::new(),
+            effective_from: None, effective_until: None, occurred_at: Some("2026-01-01".into()),
+            author: "a".into(), source_type: "rfc".into(), project: proj.into(),
+            scope: String::new(), authority: 1, supersedes: None, supersede_mode: String::new(),
+            claim_key: String::new(), audience: String::new(), supports: vec![],
+        };
+        let imp = |store: &mut Store, rev: &str, art: &str, proj: &str, text: &str| {
+            let mut e = entry(rev, art, proj);
+            e.sha256 = crate::citation::sha256_hex(text.as_bytes());
+            e.bytes = text.len() as u64;
+            store.import_snapshot(&e, text.as_bytes()).expect("import");
+        };
+
+        // Baseline: the cache builds and commits to a token.
+        let t0 = cache_fresh_token(&store);
+        // A second read is a hit: same token, no rebuild.
+        assert_eq!(cache_fresh_token(&store), t0, "unmutated reads must hit the cache");
+
+        // 1. import invalidates.
+        imp(&mut store, "dc-r1", "dc-a", "alpha", "dense cache alpha body text");
+        let t1 = cache_fresh_token(&store);
+        assert_ne!(t1, t0, "import must invalidate the dense cache");
+        assert!(t1.0 > t0.0, "mutation generation must advance");
+        assert_eq!(cache_fresh_token(&store), t1, "post-import steady state hits again");
+
+        // 2. owner-correction-shaped import (superseding write) invalidates.
+        imp(&mut store, "dc-r1c", "dc-a", "alpha", "corrected dense cache alpha body text");
+        assert_ne!(cache_fresh_token(&store), t1, "correction import must invalidate");
+        let t2 = cache_fresh_token(&store);
+
+        // 3. revoke invalidates.
+        crate::store::revoke(&store, "dc-r1c", "alpha").expect("revoke");
+        assert_ne!(cache_fresh_token(&store), t2, "revoke must invalidate");
+        let t3 = cache_fresh_token(&store);
+
+        // 4. delete_revision invalidates.
+        crate::store::delete_revision(&store, "dc-r1c").expect("delete revision");
+        assert_ne!(cache_fresh_token(&store), t3, "delete_revision must invalidate");
+        let t4 = cache_fresh_token(&store);
+
+        // 5. delete_source invalidates.
+        crate::store::delete_source(&store, "dc-a", "tester").expect("delete source");
+        assert_ne!(cache_fresh_token(&store), t4, "delete_source must invalidate");
+        let t5 = cache_fresh_token(&store);
+
+        // 6. rebuild_index invalidates.
+        imp(&mut store, "dc-r2", "dc-b", "public", "public dense cache body text");
+        let t6pre = cache_fresh_token(&store);
+        store.rebuild_index().expect("rebuild");
+        let t6 = cache_fresh_token(&store);
+        assert_ne!(t6, t6pre, "rebuild_index must invalidate");
+        assert_ne!(t6, t5);
+
+        // Deleted content must never surface in the cached matrix: after purging
+        // dc-c's only revision, no cached row may reference it.
+        imp(&mut store, "dc-r3", "dc-c", "alpha", "third revision alpha body text");
+        crate::store::delete_revision(&store, "dc-r3").expect("purge");
+        let rows: Vec<String> = {
+            let m = store.dense_matrix();
+            m.as_ref().map(|x| x.rows.iter().map(|(pid, _, _, _)| pid.clone()).collect()).unwrap_or_default()
+        };
+        assert!(
+            !rows.iter().any(|pid| pid.starts_with("dc-r3#")),
+            "purged revision passages must never appear in the cached matrix: {rows:?}"
+        );
+    }
+}

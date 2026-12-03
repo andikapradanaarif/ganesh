@@ -6,6 +6,7 @@ use std::fmt;
 // raw transaction plumbing) can never leak into the crate boundary by
 // accident. SQLite is an implementation detail of this module tree.
 mod schema;
+mod dense_cache;
 mod import;
 mod eligibility;
 mod delete;
@@ -135,4 +136,39 @@ pub enum ImportOutcome {
 
 pub struct Store {
     pub(crate) conn: Connection,
+    /// Content-mutation generation (issue #228): bumped by every write that
+    /// alters retrieval-relevant state — imports, tier-2 writes, corrections,
+    /// deletions, revocations, withdrawals, rebuilds. Delivery telemetry
+    /// (`usage_events`) and pure audit rows deliberately do NOT bump it: they
+    /// cannot affect any query result, and counting them would invalidate
+    /// derived caches on every search delivery. The generation is the
+    /// same-connection half of cache validity; `PRAGMA data_version` covers
+    /// mutations committed through OTHER connections.
+    pub(crate) mutation_gen: std::cell::Cell<u64>,
+    /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
+    pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,
+}
+
+impl Store {
+    /// Record a content mutation: every store write path that changes
+    /// retrieval-relevant state must call this exactly once after its commit.
+    /// The call sites are the closed mutation surface of this module tree —
+    /// rusqlite is encapsulated here, so no write can bypass them.
+    pub(crate) fn note_content_mutation(&self) {
+        self.mutation_gen.set(self.mutation_gen.get() + 1);
+    }
+
+    /// Cache-validity token for derived read caches: the local mutation
+    /// generation plus SQLite's `PRAGMA data_version`, which advances when
+    /// ANY other connection commits to this database file. Together they
+    /// cover same-connection writes (generation) and external writes (data
+    /// version) — a hit on a matching token is always fresh. The data-version
+    /// read failing closed yields a never-matching token, not a stale hit.
+    pub fn storage_version_token(&self) -> (u64, i64) {
+        let dv: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap_or(-1);
+        (self.mutation_gen.get(), dv)
+    }
 }

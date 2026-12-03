@@ -503,20 +503,16 @@ pub async fn correct_revision_handler(
     };
     match outcome {
         Ok(_) => {
-            // Rebuild failures must never vanish into `.ok()`: the correction
-            // is durably committed but search would serve a stale index with
-            // no signal anywhere. Log the error, record the degradation for
-            // /v1/health, and tell the caller exactly what state they are in.
-            let index_status = match guard.rebuild_index() {
-                Ok(_) => {
-                    state.index_degraded.store(false, std::sync::atomic::Ordering::Relaxed);
-                    "rebuilt"
-                }
-                Err(e) => {
-                    eprintln!("index rebuild after correction of {head} failed: {e}");
-                    state.index_degraded.store(true, std::sync::atomic::Ordering::Relaxed);
-                    "degraded"
-                }
+            // Since issue #228 the corrected revision's FTS, entity and
+            // embedding rows commit atomically inside the same transaction as
+            // the correction itself — there is no post-commit rebuild that
+            // can fail, so the degraded-window the old whole-database rebuild
+            // opened is closed by construction. The receipt still reports the
+            // sticky degradation flag honestly for unrelated failures.
+            let index_status = if state.index_degraded.load(std::sync::atomic::Ordering::Relaxed) {
+                "degraded"
+            } else {
+                "rebuilt"
             };
             Ok(Json(json!({
                 "status": "corrected",

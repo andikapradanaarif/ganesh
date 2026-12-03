@@ -23,6 +23,7 @@ pub(crate) fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, S
     state.store.lock().map_err(|_| LockErr)
 }
 
+mod qcache;
 mod tier2api;
 
 use axum::{
@@ -114,6 +115,12 @@ pub struct AppState {
     pub store: Mutex<Store>,
     config: RetrievalConfig,
     pub policy: Policy,
+    /// Generation-keyed search response cache (issue #228) — see qcache.rs.
+    pub qcache: qcache::QueryCache,
+    /// Active backend identities captured once at startup, after any cascade
+    /// installation: process-fixed thereafter, so they cost nothing per query
+    /// while still keying the cache on the true inference path.
+    pub model_identities: String,
     /// Sticky degradation flag: set when a post-mutation index rebuild fails
     /// (the error is also logged to stderr at failure time), cleared when a
     /// rebuild succeeds. Surfaced on /v1/health so operators can see degraded
@@ -214,10 +221,22 @@ async fn main() {
             }
         }
     }
+    // Opt-in cascade reranker (issue #228): no-op unless
+    // GANESH_RERANK_FAST_MODEL_DIR is set; default single-reranker behavior
+    // is bit-identical either way.
+    ganesh_core::cascade::install_from_env();
+    let model_identities = format!(
+        "{}|{}|{}",
+        ganesh_core::embed::model_hash(),
+        ganesh_core::rerank::status_summary(),
+        ganesh_core::qa_verify::status_summary()
+    );
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         config: RetrievalConfig::default(),
         policy,
+        qcache: qcache::QueryCache::new(),
+        model_identities,
         index_degraded: std::sync::atomic::AtomicBool::new(false),
     });
 
@@ -360,21 +379,46 @@ async fn search_handler(
             idf_union_coverage: None,
             qa_passages: None,
         };
-        // Embed OUTSIDE the store lock: ONNX inference is the expensive part
-        // of the fetch phase and must not serialize against other readers.
-        let qvec = ganesh_core::embed::embed_query(&query);
-        let view = {
+        // Scope resolution and the cache validity token share one short
+        // lock: the token must describe exactly the store state the scope
+        // derivation saw.
+        let (scope, token) = {
             let guard = lock_store(&state2)?;
             let scope = match &explicit_scope {
                 Some(s) => s.clone(),
                 None => query_scope_of(&query, &ganesh_core::store::distinct_scopes(&guard)),
             };
+            (scope, guard.storage_version_token())
+        };
+        // Generation-keyed query cache (issue #228): a hit is bit-identical
+        // to recomputation by key construction — store generation, data
+        // version, query, sorted resolved projects, as_of, scope, top_k and
+        // active model identities. Delivery telemetry is outside this
+        // boundary (the handler records it identically for hits and misses).
+        let cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, &state2.model_identities);
+        if let Some(cached) = state2.qcache.get(&cache_key) {
+            return Ok(cached);
+        }
+        // Embed OUTSIDE the store lock: ONNX inference is the expensive part
+        // of the fetch phase and must not serialize against other readers.
+        let qvec = ganesh_core::embed::embed_query(&query);
+        let view = {
+            let guard = lock_store(&state2)?;
             ganesh_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &scope, &cfg)
         };
-        Ok(match view.0 {
+        let out = match view.0 {
             Some(v) => ganesh_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
             None => insufficient(&query, &as_of2),
-        })
+        };
+        // Cache only when the store did not mutate across the unlocked
+        // compute: a response assembled over a mutation boundary belongs to
+        // no single generation and must not be cached under either one.
+        if let Ok(guard) = lock_store(&state2) {
+            if guard.storage_version_token() == token {
+                state2.qcache.insert(cache_key, out.clone());
+            }
+        }
+        Ok(out)
     })
     .await;
     // Internal failure (panic, poisoned store mutex, cancelled blocking task)
@@ -633,9 +677,11 @@ async fn health_handler(
     State(state): State<Arc<AppState>>,
 ) -> Json<serde_json::Value> {
     let degraded = state.index_degraded.load(std::sync::atomic::Ordering::Relaxed);
+    let (hits, misses) = state.qcache.stats();
     Json(serde_json::json!({
         "status": "ok",
         "index_status": if degraded { "degraded" } else { "rebuilt" },
+        "search_cache": {"hits": hits, "misses": misses},
     }))
 }
 

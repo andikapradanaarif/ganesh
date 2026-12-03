@@ -39,8 +39,27 @@ fn model_dir() -> String {
         .unwrap_or_else(|_| "fixtures/reranker-model".to_string())
 }
 
+/// The default model directory resolution, exposed for cascade assembly
+/// (issue #228): the precise stage is exactly the model the single-reranker
+/// path would load.
+pub fn default_model_dir() -> String {
+    model_dir()
+}
+
+/// Load a reranker backend from an explicit directory. Outside the OnceLock
+/// singleton: cascade stages are independent instances, so opting into the
+/// cascade never disturbs the certified default path's lazily-initialized
+/// model.
+pub fn load_reranker_from(dir: &str) -> Option<LocalReranker> {
+    load_from_dir(dir)
+}
+
 fn load() -> Option<LocalReranker> {
-    let dir = model_dir();
+    load_from_dir(&model_dir())
+}
+
+fn load_from_dir(dir: &str) -> Option<LocalReranker> {
+    let dir = dir.to_string();
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/model-int8.onnx");
     if !std::path::Path::new(&weights).exists() {

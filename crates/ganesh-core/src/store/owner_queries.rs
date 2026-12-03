@@ -66,6 +66,7 @@ pub fn revoke_with_actor(store: &Store, revision: &str, project: &str, actor_det
         params![crate::types::now_iso(), revision, detail],
     )?;
     tx.commit()?;
+    store.note_content_mutation();
     Ok(())
 }
 
@@ -363,6 +364,7 @@ pub fn withdraw_revision(store: &Store, revision: &str, actor_detail: &str) -> R
         ],
     )?;
     tx.commit()?;
+    store.note_content_mutation();
     Ok(())
 }
 
@@ -524,6 +526,9 @@ pub fn redact_leaked_keys(store: &Store, key_labels: &[(String, String)]) -> Res
                     .unwrap_or(0);
             }
         }
+    }
+    if redacted > 0 {
+        store.note_content_mutation();
     }
     Ok(redacted)
 }

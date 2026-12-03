@@ -51,6 +51,33 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.0);
+        // Opt-in early exit (issue #228): once a non-binding-violated passage
+        // extracts a span with a margin confidently above the supported
+        // threshold, the remaining sequential cross-encoder passes cannot
+        // change the acceptance outcome — the aggregate keys on the MAX
+        // margin, and a margin this strong already clears every downstream
+        // use of it — so they are skipped, saving 1-2 verifier invocations
+        // on confident answers. Default OFF: the skipped calls could still
+        // raise the max margin (a traced, response-visible value), so the
+        // frozen traces stay bit-identical unless the operator opts in. The
+        // margin floor must sit strictly above BOTH the supported-confidence
+        // margin (0.5) and the unanswerable threshold, or the exit could
+        // suppress a margin raise that downstream confidence capping would
+        // have observed — a misconfigured floor disables the exit entirely.
+        let early_exit_margin: Option<f32> = if std::env::var("GANESH_QA_EARLY_EXIT").ok().as_deref() == Some("1") {
+            let m: f32 = std::env::var("GANESH_QA_EARLY_EXIT_MARGIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2.0);
+            if m > 0.5_f32.max(unanswerable_threshold) {
+                Some(m)
+            } else {
+                eprintln!("GANESH_QA_EARLY_EXIT_MARGIN {m} is not strictly above the supported/unanswerable margins — early exit disabled");
+                None
+            }
+        } else {
+            None
+        };
         // QA verification is a sequential cross-encoder pass per passage;
         // capping at the top-3 keeps top_k > 3 retrieval (multi-hop evidence
         // recall) from multiplying latency, and is bit-identical whenever the
@@ -102,6 +129,15 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
                 if v.margin > max_margin {
                     max_margin = v.margin;
                     best_span = v.span.clone();
+                }
+                // Confident extraction reached: the remaining verifier passes
+                // cannot change the outcome this run. Binding-violated
+                // verdicts never trigger the exit — they are excluded from
+                // aggregation above and prove nothing about answerability.
+                if let Some(floor) = early_exit_margin {
+                    if v.margin >= floor {
+                        break;
+                    }
                 }
             }
         }

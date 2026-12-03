@@ -286,7 +286,13 @@ pub fn model_hash() -> String {
     if let Some(backend) = crate::models::embedder_override() {
         return backend.identity();
     }
-    local_model_hash()
+    // Memoized (issue #228): the dense matrix cache's validity token reads
+    // this per query, and the uncached computation re-hashes ~100MB of model
+    // bundle files. Process-lifetime memoization is sound because the local
+    // model itself is a OnceLock — the weights this hash describes can never
+    // be reloaded within the process, so the identity cannot go stale.
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(local_model_hash).clone()
 }
 
 pub fn available() -> bool {

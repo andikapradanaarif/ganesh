@@ -238,6 +238,7 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
     import_rows_tx(&tx, &entry, &bytes, Some(("evidence", &detail)))?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
     tx.commit()?;
+    store.note_content_mutation();
     let _ = caller_projects;
     Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
 }
@@ -339,6 +340,7 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
     )?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
     tx.commit()?;
+    store.note_content_mutation();
     Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
 }
 
@@ -450,6 +452,7 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
     )?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
     tx.commit()?;
+    store.note_content_mutation();
     Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
 }
 
