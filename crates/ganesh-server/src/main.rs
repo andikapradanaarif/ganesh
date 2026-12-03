@@ -29,7 +29,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::Json,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use ganesh_core::search::RetrievalConfig;
@@ -233,6 +233,7 @@ async fn main() {
         .route("/v1/revisions", get(owner::list_revisions_handler))
         .route("/v1/value", get(owner::value_handler))
         .route("/v1/revisions/:id", get(owner::revision_detail_handler))
+        .route("/v1/revisions/:id", delete(owner::delete_revision_handler))
         .route("/v1/revisions/:id/timeline", get(owner::revision_timeline_handler))
         .route("/v1/revisions/:id/correct", post(owner::correct_revision_handler))
         .route("/v1/revisions/:id/withdraw", post(owner::withdraw_revision_handler))

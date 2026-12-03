@@ -21,7 +21,10 @@ pub use eligibility::{
     all_revision_meta, chain_ancestors, eligibility_analysis, eligible_revisions, permitted, visible_to,
     AccessCtx, EligibilityAnalysis, RevisionMeta,
 };
-pub use delete::{delete_revision, delete_source, source_deletion_authority};
+pub use delete::{
+    delete_revision, delete_revision_with_actor, delete_source, revision_owner_project,
+    source_deletion_authority,
+};
 pub use owner_queries::{
     audit_counts, audit_detail_by_rowid, audit_detail_for, audit_event_rows, chain_heads,
     citation_token_for_revision, distinct_scopes, embedding_integrity_counts, embedding_row_count,

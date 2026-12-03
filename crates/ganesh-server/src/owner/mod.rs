@@ -269,6 +269,49 @@ pub async fn delete_source_handler(
 }
 
 
+/// Selective per-revision purge — the retention-granularity primitive the
+/// source-level delete cannot express: one lesson out of an `ls-<project>`
+/// stream, one backing evidence revision, exactly one revision row.
+///
+/// Authority keys on OWNERSHIP, never visibility. `list_revisions` is the
+/// wrong oracle here in both directions: it would let share recipients probe
+/// or destroy owner content, and because withdrawal hides a revision from
+/// every listing it would deadlock retention compliance — an owner who
+/// withdraws first could never purge afterward. `revision_owner_project`
+/// reads pure existence instead. The 404 is deliberately oracle-free:
+/// cross-project owners and share recipients cannot distinguish "does not
+/// exist" from "not yours".
+pub async fn delete_revision_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
+    let guard = crate::lock_store(&state)?;
+    match store::revision_owner_project(&guard, &id) {
+        Some(project) if auth.owned.contains(&project) => {}
+        _ => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"})))),
+    }
+    // The audit trail records the policy identity plus optional owner-supplied
+    // reason — never the raw bearer key, which is a credential and must not
+    // persist in cleartext anywhere in the database.
+    let actor_detail = format!(
+        "{}: {}",
+        auth.actor,
+        q.reason.as_deref().unwrap_or("")
+    );
+    match store::delete_revision_with_actor(&guard, &id, &actor_detail) {
+        Ok(n) => Ok(Json(json!({
+            "status": "deleted",
+            "revision": id,
+            "passages_purged": n,
+        }))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
+    }
+}
+
+
 /// Embedded owner UI: zero external dependencies, vanilla JS against the API.
 pub async fn ui_handler() -> Html<&'static str> {
     Html(include_str!("ui.html"))
