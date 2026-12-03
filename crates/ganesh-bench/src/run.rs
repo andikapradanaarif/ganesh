@@ -2,14 +2,13 @@
 //! report emission. Extracted from main.rs under the A+ modularity standard —
 //! pure move, zero behavioral change; main.rs is now only the CLI dispatcher.
 
-use crate::{KeyFact, KeyFile, KeyQuestion, McpClient, Mode, ScoringSpec, StructuralFinding, sibling_binary};
+use crate::{KeyFact, KeyFile, McpClient, Mode, ScoringSpec, StructuralFinding, sibling_binary};
 use ganesh_core::store::{ImportOutcome, Store};
 use ganesh_core::types::Manifest;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::time::Instant;
 
 fn default_scoring_spec_path(questions_path: &str) -> std::path::PathBuf {
     std::path::Path::new(questions_path)
@@ -664,11 +663,10 @@ fn hardware() -> String {
 
 
 mod tests {
-    use super::*;
 
     #[test]
     fn citation_accounting_counts_a_missing_citation_as_a_failed_opening() {
-        let response = json!({
+        let response = serde_json::json!({
             "status": "ok",
             "passages": [
                 { "passage_id": "1#p1", "revision": "1", "citation": "good-1" },
@@ -676,9 +674,9 @@ mod tests {
                 { "passage_id": "1#p3", "revision": "1", "citation": "good-3" }
             ]
         });
-        let (checked, ok) = citation_openings(&response, |token| match token {
-            "good-1" => Some(json!({ "passage_id": "1#p1", "revision": "1" })),
-            "good-3" => Some(json!({ "passage_id": "1#p3", "revision": "1" })),
+        let (checked, ok) = super::citation_openings(&response, |token| match token {
+            "good-1" => Some(serde_json::json!({ "passage_id": "1#p1", "revision": "1" })),
+            "good-3" => Some(serde_json::json!({ "passage_id": "1#p3", "revision": "1" })),
             _ => None,
         });
         assert_eq!((checked, ok), (3, 2));
@@ -686,7 +684,7 @@ mod tests {
 
     #[test]
     fn citation_accounting_counts_malformed_and_unresolvable_citations() {
-        let response = json!({
+        let response = serde_json::json!({
             "status": "ok",
             "passages": [
                 { "passage_id": "1#p1", "revision": "1", "citation": "" },
@@ -694,8 +692,8 @@ mod tests {
                 { "passage_id": "1#p3", "revision": "1", "citation": "wrong-passage" }
             ]
         });
-        let (checked, ok) = citation_openings(&response, |token| match token {
-            "wrong-passage" => Some(json!({ "passage_id": "1#pX", "revision": "1" })),
+        let (checked, ok) = super::citation_openings(&response, |token| match token {
+            "wrong-passage" => Some(serde_json::json!({ "passage_id": "1#pX", "revision": "1" })),
             _ => None,
         });
         assert_eq!((checked, ok), (3, 0));

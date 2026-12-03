@@ -1046,6 +1046,8 @@ fn selective_revision_purge_leaves_sibling_lessons_intact() {
     let post_txt = serde_json::to_string(&post).unwrap();
     assert!(!post_txt.contains("alpha one"), "purged lesson stays purged across restart: {post_txt}");
     assert!(post_txt.contains("alpha two"), "sibling lesson survives selective purge intact: {post_txt}");
+    let store = Store::open(&db).expect("open db post-restart");
+    assert!(ganesh_core::store::revision_exists(&store, &l2), "sibling revision row intact after restart");
 }
 
 #[test]

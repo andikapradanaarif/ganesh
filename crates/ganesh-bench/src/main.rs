@@ -3,14 +3,12 @@
 //! execution through both adapters, citation opening through both adapters,
 //! scoring against the frozen key, markdown report.
 
-use ganesh_core::store::{ImportOutcome, Store};
-use ganesh_core::types::Manifest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct KeyFile {

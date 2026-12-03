@@ -4,7 +4,6 @@
 use crate::KeyFile;
 use ganesh_core::store::Store;
 use ganesh_core::types::Manifest;
-use serde_json::Value;
 
 pub(crate) fn probe(questions_path: &str, corpus_dir: &str) {
     use ganesh_core::search::{search_debug, RetrievalConfig};
