@@ -84,15 +84,30 @@ const CAPACITY: usize = 256;
 /// search passes through get() with the current token, the first read after
 /// any mutation physically drops the stale copies rather than merely
 /// ceasing to serve them.
-fn purge_stale(guard: &mut (HashMap<QueryKey, ganesh_core::types::SearchResponse>, VecDeque<QueryKey>), current: &QueryKey) {
+fn approx_bytes(resp: &ganesh_core::types::SearchResponse) -> usize {
+    // Verbatim passage text dominates; fields/citations/ids are small constant
+    // overhead per row. 1 KiB per response plus 256 B per passage covers the
+    // structured envelope generously.
+    1024 + resp.passages.iter().map(|p| p.text.len() + 256).sum::<usize>()
+}
+
+const BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+fn purge_stale(guard: &mut (HashMap<QueryKey, ganesh_core::types::SearchResponse>, VecDeque<QueryKey>, usize), current: &QueryKey) {
     if guard.0.keys().any(|k| k.gen != current.gen || k.data_version != current.data_version) {
         guard.0.retain(|k, _| k.gen == current.gen && k.data_version == current.data_version);
         guard.1.retain(|k| k.gen == current.gen && k.data_version == current.data_version);
+        guard.2 = guard.0.values().map(approx_bytes).sum();
     }
 }
 
 pub struct QueryCache {
-    inner: Mutex<(HashMap<QueryKey, ganesh_core::types::SearchResponse>, VecDeque<QueryKey>)>,
+    /// (entries, eviction order, approximate resident bytes). Byte accounting
+    /// (PR #229 review round 6): an entry-count bound alone is meaningless
+    /// when entries carry up to 15 verbatim passages of unbounded size —
+    /// unique queries could accumulate hundreds of megabytes. Responses are
+    /// evicted against a byte budget, entry count second.
+    inner: Mutex<(HashMap<QueryKey, ganesh_core::types::SearchResponse>, VecDeque<QueryKey>, usize)>,
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
 }
@@ -108,11 +123,12 @@ impl QueryCache {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.0.clear();
         guard.1.clear();
+        guard.2 = 0;
     }
 
     pub(crate) fn new() -> Self {
         QueryCache {
-            inner: Mutex::new((HashMap::new(), VecDeque::new())),
+            inner: Mutex::new((HashMap::new(), VecDeque::new(), 0)),
             hits: std::sync::atomic::AtomicU64::new(0),
             misses: std::sync::atomic::AtomicU64::new(0),
         }
@@ -135,18 +151,26 @@ impl QueryCache {
     pub(crate) fn insert(&self, key: QueryKey, response: ganesh_core::types::SearchResponse) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         purge_stale(&mut guard, &key);
-        let (map, order) = &mut *guard;
+        let (map, order, bytes) = &mut *guard;
         if map.contains_key(&key) {
             return;
         }
-        while map.len() >= CAPACITY {
+        let entry_bytes = approx_bytes(&response);
+        // Byte budget first (verbatim passage text dominates memory), entry
+        // count second. An entry larger than the whole budget is still
+        // cached alone — correctness of recall matters more than the bound,
+        // and the next insertion evicts it.
+        while (map.len() >= CAPACITY || *bytes + entry_bytes > BYTE_BUDGET) && !map.is_empty() {
             if let Some(oldest) = order.pop_front() {
-                map.remove(&oldest);
+                if let Some(evicted) = map.remove(&oldest) {
+                    *bytes = bytes.saturating_sub(approx_bytes(&evicted));
+                }
             } else {
                 break;
             }
         }
         order.push_back(key.clone());
+        *bytes += entry_bytes;
         map.insert(key, response);
     }
 

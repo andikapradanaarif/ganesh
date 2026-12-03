@@ -62,8 +62,21 @@ impl Reranker for CascadeReranker {
         // preserves their relative stage-1 order. An un-rescored passage can
         // never jump ahead of a rescored one regardless of how extreme its
         // stage-1 score was.
+        // The floor must clear the maximum ADDITIVE adjustment the pipeline
+        // applies downstream (PR #229 review round 6): the temporal boost is
+        // added to rescored and un-rescored candidates alike in select.rs, so
+        // a floor only 1.0 below the minimum stage-2 score let a temporally
+        // matching un-rescored candidate (boost 1.5 > margin 1.0) jump above
+        // precisely rescored ones — breaking the monotonicity guarantee and
+        // letting synthetic floor values influence ordering as though they
+        // were model scores. Reading the same env var keeps the guarantee
+        // under configuration.
+        let temporal_boost: f32 = std::env::var("GANESH_TEMPORAL_BOOST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.5);
         let min_s2 = s2.iter().cloned().fold(f32::INFINITY, f32::min);
-        let floor = min_s2 - 1.0;
+        let floor = min_s2 - 1.0 - temporal_boost.max(0.0);
         let mut out = vec![0f32; passages.len()];
         for (rank, &idx) in top.iter().enumerate() {
             out[idx] = s2[rank];

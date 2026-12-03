@@ -237,7 +237,7 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
     let tx = store.conn.transaction()?;
     import_rows_tx(&tx, &entry, &bytes, Some(("evidence", &detail)))?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
-    certify_embedding_watermark_tx(&tx)?;
+    certify_embedding_watermark_tx(&tx, &[&revision])?;
     tx.commit()?;
     store.note_content_mutation();
     let _ = caller_projects;
@@ -340,7 +340,14 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
         params![revision, spec.verification_status, payload],
     )?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
-    certify_embedding_watermark_tx(&tx)?;
+    {
+        let ev_rev = spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id));
+        let mut tx_revs: Vec<&str> = vec![revision.as_str()];
+        if let Some(ev) = &ev_rev {
+            tx_revs.push(ev.as_str());
+        }
+        certify_embedding_watermark_tx(&tx, &tx_revs)?;
+    }
     tx.commit()?;
     store.note_content_mutation();
     Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) , evidence_revision: spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id)) })
@@ -453,7 +460,14 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         params![revision, spec.category, spec.use_when.trim(), spec.check_locally.trim(), spec.verification_status, payload],
     )?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
-    certify_embedding_watermark_tx(&tx)?;
+    {
+        let ev_rev = spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id));
+        let mut tx_revs: Vec<&str> = vec![revision.as_str()];
+        if let Some(ev) = &ev_rev {
+            tx_revs.push(ev.as_str());
+        }
+        certify_embedding_watermark_tx(&tx, &tx_revs)?;
+    }
     tx.commit()?;
     store.note_content_mutation();
     Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) , evidence_revision: spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id)) })

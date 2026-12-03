@@ -399,25 +399,50 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
     // cycles (including self-support) never enter the grounded set, so a
     // claim leaning only on cyclic support fails closed. Computed as a
     // forward fixed point over the surviving base.
+    // Worklist algorithm over reverse dependency edges (PR #229 review
+    // round 6): the naive fixed point re-scans every revision per pass, so
+    // a linear dependent-support chain in adverse hash order grounded one
+    // revision per pass — O(N²). Reverse edges make each grounding propagate
+    // directly to its dependents: every edge is examined at most once,
+    // O(V + E). Semantics are unchanged: grounded means no support links or
+    // at least one support itself grounded; cycles never enter the set.
     let mut grounded: std::collections::HashSet<String> = std::collections::HashSet::new();
-    loop {
-        let mut progress = false;
-        for rev in base.keys() {
-            if grounded.contains(rev) {
-                continue;
-            }
-            let ok = match support_links.get(rev) {
-                None => true,
-                Some(sups) if sups.is_empty() => true,
-                Some(sups) => sups.iter().any(|sup| *sup != *rev && grounded.contains(sup)),
-            };
-            if ok {
+    let mut dependents: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut worklist: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    for rev in base.keys() {
+        match support_links.get(rev) {
+            None => {
                 grounded.insert(rev.clone());
-                progress = true;
+                worklist.push_back(rev.clone());
+            }
+            Some(sups) if sups.is_empty() => {
+                grounded.insert(rev.clone());
+                worklist.push_back(rev.clone());
+            }
+            Some(sups) => {
+                for sup in sups {
+                    if *sup != *rev {
+                        dependents.entry(sup.clone()).or_default().push(rev.clone());
+                    }
+                }
             }
         }
-        if !progress {
-            break;
+    }
+    while let Some(rev) = worklist.pop_front() {
+        if let Some(deps) = dependents.get(&rev) {
+            for dep in deps.clone() {
+                if grounded.contains(&dep) {
+                    continue;
+                }
+                let ok = match support_links.get(&dep) {
+                    Some(sups) => sups.iter().any(|sup| *sup != dep && grounded.contains(sup)),
+                    _ => true,
+                };
+                if ok {
+                    grounded.insert(dep.clone());
+                    worklist.push_back(dep);
+                }
+            }
         }
     }
     // Tier-2 cross-project publication grounding. A published lesson lives in

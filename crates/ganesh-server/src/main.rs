@@ -172,6 +172,14 @@ async fn main() {
         let redacted = ganesh_core::store::redact_leaked_keys(&store, &key_labels).expect("credential remediation audit scan");
         if redacted > 0 {
             eprintln!("credential remediation: redacted {redacted} pre-fix row(s) bearing raw key material");
+            // The redaction mutates revisions.author, which is an INPUT to
+            // the derived FTS/entity/embedding indexes (PR #229 review round
+            // 6). With hot-path rebuilds removed, stale credential-bearing
+            // derived rows would persist indefinitely — the bearer material
+            // would remain searchable even though canonical rows are clean.
+            // Rebuild before serving: remediation is not complete until the
+            // derived copies are regenerated from redacted inputs.
+            store.rebuild_index().expect("post-redaction derived-index rebuild");
         }
     }
     // Stale-index recovery: the post-correction rebuild is best-effort, so a

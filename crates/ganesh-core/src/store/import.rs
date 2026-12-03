@@ -84,7 +84,7 @@ pub enum ImportEmbedding {
 /// write is visible in the table and the count is truthful. When completeness
 /// does not hold, the watermark is simply never initialized here: establishment
 /// falls to validated rebuild / startup validation, exactly as documented.
-pub fn certify_embedding_watermark_tx(tx: &Connection) -> Result<(), StoreError> {
+pub fn certify_embedding_watermark_tx(tx: &Connection, tx_revisions: &[&str]) -> Result<(), StoreError> {
     let dim = crate::embed::model_dim();
     if dim == 0 {
         return Ok(());
@@ -93,6 +93,26 @@ pub fn certify_embedding_watermark_tx(tx: &Connection) -> Result<(), StoreError>
         .query_row("SELECT 1 FROM kv_meta WHERE key = 'embed_dim'", [], |_| Ok(()))
         .is_ok();
     if has_dim {
+        return Ok(());
+    }
+    // Provenance proof (PR #229 review round 6): width and completeness can
+    // never establish that pre-existing rows belong to the ACTIVE vector
+    // space — a same-dimension model swap is exactly the case the watermark
+    // exists to detect, and byte width is blind to it. Certification is
+    // sound only when every passage in the table was written inside THIS
+    // transaction by the active backend — in practice the fresh-store first
+    // write. Anything with pre-existing rows of unknown provenance is left
+    // to validated rebuild, never certified here.
+    let placeholders = tx_revisions.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let foreign: i64 = if tx_revisions.is_empty() {
+        1
+    } else {
+        let sql = format!("SELECT COUNT(*) FROM passages WHERE revision NOT IN ({placeholders})");
+        let mut stmt = tx.prepare(&sql)?;
+        let count: i64 = stmt.query_row(rusqlite::params_from_iter(tx_revisions.iter()), |r| r.get(0))?;
+        count
+    };
+    if foreign > 0 {
         return Ok(());
     }
     let missing: i64 = tx.query_row(
@@ -444,7 +464,7 @@ impl Store {
                 params![m.revision, m.record_kind, m.category, m.use_when, m.check_locally, m.verification_status, m.payload_json],
             )?;
         }
-        certify_embedding_watermark_tx(&tx)?;
+        certify_embedding_watermark_tx(&tx, &[entry.revision.as_str()])?;
         tx.commit()?;
         self.note_content_mutation();
         Ok(ImportOutcome::Imported { passages: n })
@@ -593,13 +613,31 @@ impl Store {
             }
             let missing: Vec<(String, String)> = embed_rows.into_iter().filter(|(id, _)| !have.contains(id)).collect();
             let rendered: Vec<String> = missing.iter().map(|(_, r)| r.clone()).collect();
-            if let Some(vectors) = crate::embed::embed_batch(&rendered) {
-                for ((id, _), v) in missing.iter().zip(vectors.iter()) {
-                    let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    self.conn.execute(
-                        "INSERT OR REPLACE INTO embeddings (passage_id, vector) VALUES (?1, ?2)",
-                        params![id, blob],
-                    )?;
+            if !rendered.is_empty() {
+                match crate::embed::embed_batch(&rendered) {
+                    Some(vectors) => {
+                        for ((id, _), v) in missing.iter().zip(vectors.iter()) {
+                            let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                            self.conn.execute(
+                                "INSERT OR REPLACE INTO embeddings (passage_id, vector) VALUES (?1, ?2)",
+                                params![id, blob],
+                            )?;
+                        }
+                    }
+                    None => {
+                        // Inference failure with the embedder LOADED is a loud
+                        // error (PR #229 review round 6): treating it as a
+                        // no-op let rebuild_index report Ok over a still-
+                        // incomplete table — and worse, write validity
+                        // watermarks over rows that were never embedded.
+                        // Model-less deployments (embedder never loaded) are
+                        // the intentional-absence case and stay silent.
+                        if crate::embed::available() {
+                            return Err(StoreError::EmbeddingInferenceFailed {
+                                detail: format!("embedder loaded but inference returned nothing for {} passage(s)", rendered.len()),
+                            });
+                        }
+                    }
                 }
             }
             // Rows whose passage no longer exists are debris from purged
@@ -610,17 +648,28 @@ impl Store {
                 [],
             )?;
             if stale && dim_now > 0 {
-                // Validity is asserted only now, with every row the batch
-                // could produce present: correct watermarks over partial
-                // embeddings must never be a state this store can represent.
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
-                    params![dim_now.to_string()],
-                )?;
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
-                    params![model_now],
-                )?;
+                // Validity is asserted only with verified completeness
+                // (PR #229 review round 6): re-count after the batch — rows
+                // actually present, width actually correct — never trust the
+                // insertion loop's intent.
+                let still_missing: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM passages p LEFT JOIN embeddings e ON e.passage_id = p.id WHERE e.passage_id IS NULL",
+                    [], |r| r.get(0),
+                ).unwrap_or(1);
+                let still_malformed: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
+                    params![(dim_now * 4) as i64], |r| r.get(0),
+                ).unwrap_or(1);
+                if still_missing == 0 && still_malformed == 0 {
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
+                        params![dim_now.to_string()],
+                    )?;
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
+                        params![model_now],
+                    )?;
+                }
             }
         }
         Ok(())

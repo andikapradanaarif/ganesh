@@ -83,6 +83,9 @@ pub enum StoreError {
     /// unknown record kind, malformed payload, or serving columns disagreeing
     /// with the payload projection they must mirror.
     InvalidTier2Meta { detail: String },
+    /// Embedder loaded but inference returned nothing during rebuild — the
+    /// table stays incomplete and the caller must not treat repair as done.
+    EmbeddingInferenceFailed { detail: String },
     Utf8(std::str::Utf8Error),
 }
 
@@ -102,6 +105,7 @@ impl fmt::Display for StoreError {
                 write!(f, "revision {revision} already imported with different bytes")
             }
             StoreError::InvalidTier2Meta { detail } => write!(f, "invalid tier2 metadata: {detail}"),
+            StoreError::EmbeddingInferenceFailed { detail } => write!(f, "embedding inference failed: {detail}"),
             StoreError::Utf8(e) => write!(f, "utf8: {e}"),
         }
     }
