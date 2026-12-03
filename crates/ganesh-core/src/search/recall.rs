@@ -1,0 +1,528 @@
+use crate::store::Store;
+use super::*;
+
+type PassageRow = (String, String, String, String, String, String, String, String, String, String, String, String);
+
+
+/// Everything the retrieval pipeline reads from SQLite for one query,
+/// materialized up front. The server holds its store mutex only while this
+/// snapshot is built; cross-encoder reranking, acceptance, and QA verification
+/// then run lock-free on plain memory. All field values are byte-identical to
+/// what the interleaved implementation read: the same queries, the same
+/// `unwrap_or_default` semantics for missing rows.
+pub struct CorpusView {
+    /// FTS-matched candidates in bm25 rank order.
+    pub candidates: Vec<CandidateRow>,
+    /// (article_id, title) rows of the sources table.
+    pub sources: Vec<(String, String)>,
+    /// Document frequency per stemmed token over the whole corpus.
+    pub df: std::collections::HashMap<String, usize>,
+    /// Total passage count backing `df`.
+    pub npass: usize,
+}
+
+
+pub struct CandidateRow {
+    pub passage_id: String,
+    pub score: f64,
+    pub index_text: String,
+    pub article_id: String,
+    pub revision: String,
+    pub section: String,
+    pub text: String,
+    pub title: String,
+    /// Rank in the dense cosine list when this candidate came in through or
+    /// was also seen by the embedding retriever (None = pure BM25 hit).
+    pub dense_rank: Option<usize>,
+    pub occurred_at: String,
+    pub source_type: String,
+    pub author: String,
+    pub claim_key: String,
+    pub authority: i64,
+    /// Transitive supersession ancestors, computed from FULL revision
+    /// metadata (live rows union deletion tombstones) — never from the
+    /// truncated retrieval pool, which often lacks the intermediate links
+    /// needed to prove ancestry. Lineal relatives (one revision descending
+    /// from the other) are resolved evolution, not independent contradictory
+    /// evidence — but branches sharing an ancestor remain independent, since
+    /// neither descends from the other.
+    pub ancestors: std::collections::HashSet<String>,
+    /// True when this candidate genuinely lexically matched the query (came
+    /// through the bm25 scan), as opposed to dense-floor/hop-2/graph pool
+    /// entry. Explicit provenance — deliberately not inferred from the
+    /// floating-point score, because high-df terms legitimately score
+    /// near-zero.
+    pub lexically_matched: bool,
+    pub scope: String,
+    pub effective_from: String,
+    pub effective_until: String,
+}
+
+
+
+
+/// Revision component of a passage id (`revision#pN`); used by diversity
+/// capping so overlapping windows from one session cannot fill every slot.
+pub(crate) fn revision_of(passage_id: &str) -> &str {
+    passage_id.split('#').next().unwrap_or(passage_id)
+}
+
+
+/// Per-revision admission decision for diversity-capped selection: true when
+/// the revision still has budget and the admission is recorded. Purely a
+/// function of the revision count map so the capping rule is unit-testable
+/// independent of the retrieval pipeline.
+pub(crate) fn rev_cap_admits(counts: &mut std::collections::HashMap<String, usize>, passage_id: &str, max_per_rev: usize) -> bool {
+    let rev = revision_of(passage_id).to_string();
+    let n = counts.entry(rev).or_insert(0);
+    if *n >= max_per_rev {
+        return false;
+    }
+    *n += 1;
+    true
+}
+
+
+/// Deterministic salient-entity extraction for hop-2 expansion: capitalized
+/// mid-sentence tokens (skipping sentence-initial position heuristically),
+/// 4-digit years, and ISO dates, minus anything already in the query. Purely
+/// lexical, zero LLM.
+pub fn salient_entities(text: &str, query_tokens: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (pos, raw) in text.split_whitespace().enumerate() {
+        let tok = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        if tok.len() < 2 {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if query_tokens.contains(&lower) {
+            continue;
+        }
+        let is_year = tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) && tok.starts_with(['1', '2']);
+        let is_capital = tok.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) && pos > 0;
+        if (is_year || is_capital) && !out.contains(&lower) {
+            out.push(lower);
+        }
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+
+impl CorpusView {
+    /// Runs every SQLite read the pipeline needs. `terms` are the already-
+    /// normalized query terms (the FTS MATCH expression derives from them).
+    /// Eligibility (M2): only passages whose revision is visible to the
+    /// caller's projects, inside its effective window at `as_of`, and not
+    /// superseded in scope enter EITHER retriever — lexical or dense — so no
+    /// restricted or retired candidate can ever reach the reranker.
+    pub fn fetch(
+        store: &Store,
+        terms: &[String],
+        qvec: Option<&[f32]>,
+        cfg: &RetrievalConfig,
+        projects: &[String],
+        as_of: &str,
+        query_scope: &str,
+    ) -> Option<CorpusView> {
+        let eligible_revs = crate::store::eligible_revisions(store, projects, as_of, query_scope);
+        if eligible_revs.is_empty() {
+            return None;
+        }
+
+        // ---- lexical recall: BM25 over FTS5, overfetched then filtered ----
+        // Access-correct scanning: the FTS scan is NOT capped before
+        // eligibility filtering. A fixed overfetch let ineligible (hidden,
+        // revoked, superseded) hits crowd out permitted evidence — at
+        // personal-memory scale the correct strategy is to scan every match
+        // in bm25 order, drop ineligible rows, and only then truncate to the
+        // candidate budget. Cost is bounded by the match count of the query,
+        // which is small at this scale.
+        let q = fts_query(terms);
+        let mut stmt = store.conn.prepare(
+            "SELECT passage_id, bm25(passages_fts) AS score FROM passages_fts
+             WHERE passages_fts MATCH ?1
+             ORDER BY score ASC, passage_id ASC",
+        ).ok()?;
+        let rows = stmt
+            .query_map(rusqlite::params![q], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })
+            .map(|r| r.filter_map(|x| x.ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
+
+        let rev_of = |pid: &str| -> String {
+            pid.split('#').next().unwrap_or("").to_string()
+        };
+        let bm25_hits: Vec<(String, f64)> = rows
+            .into_iter()
+            .filter(|(pid, _)| eligible_revs.contains_key(&rev_of(pid)))
+            .take(cfg.candidate_limit)
+            .collect();
+
+        // ---- dense recall: cosine over eligible embeddings only ----
+        let mut dense_order: Vec<String> = Vec::new();
+        if crate::embed::available() {
+            // Dense recall uses the RAW query embedded by the caller BEFORE
+            // the store lock is taken: bge-small expects natural text with
+            // question structure and word order intact, matching how passages
+            // are embedded. Stemmed/alphabetized term-soup destroys both.
+            if let Some(qvec) = qvec {
+                let mut scored: Vec<(String, f32)> = Vec::new();
+                if let Ok(mut estmt) = store.conn.prepare(
+                    "SELECT e.passage_id, e.vector, p.revision FROM embeddings e JOIN passages p ON e.passage_id = p.id",
+                ) {
+                    if let Ok(erows) = estmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?))
+                    }) {
+                        for row in erows.flatten() {
+                            let (pid, blob, rev) = row;
+                            if !eligible_revs.contains_key(&rev) {
+                                continue;
+                            }
+                            let vec: Vec<f32> = blob
+                                .as_chunks::<4>().0.iter()
+                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                            scored.push((pid, crate::embed::dot(qvec, &vec)));
+                        }
+                    }
+                }
+                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                dense_order = scored.into_iter().take(cfg.candidate_limit).map(|(p, _)| p).collect();
+            }
+        }
+
+        // ---- lightweight local 2-hop entity expansion (workstream 2D) ----
+        // Conversational/multi-hop mode only (top_k > 3, so strict top_k = 3
+        // factual gates stay bit-identical): extract salient non-query entity
+        // terms from the hop-1 top-3 lexical passages, run ONE local lexical
+        // expansion query, and admit up to 10 connected eligible passages
+        // into the fusion pool at a floor rank — the cross-encoder decides
+        // whether they matter, recall is what improves.
+        let mut hop2_pids: Vec<String> = Vec::new();
+        // Measured on 2-conv LoCoMo dev (dev2.json): cat1 R@10 flat at 27.9%
+        // with expansion active — the dominant cat1 failure mode is upstream
+        // (wh-form past-tense aggregation queries die in retrieval/acceptance
+        // before expansion can matter), so the expansion pass is opt-in via
+        // GANESH_HOP2=1 rather than default: no recall lift, real latency cost.
+        let hop2_enabled = std::env::var("GANESH_HOP2").ok().as_deref() == Some("1");
+        if hop2_enabled && cfg.top_k > 3 && !bm25_hits.is_empty() {
+            let top3: Vec<String> = bm25_hits.iter().take(3).map(|(p, _)| p.clone()).collect();
+            let mut entity_terms: Vec<String> = Vec::new();
+            if !top3.is_empty() {
+                let marks = top3.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT p.id, p.text FROM passages p WHERE p.id IN ({marks})"
+                );
+                if let Ok(mut estmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = top3.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(erows) = estmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    }) {
+                        let query_tokens: std::collections::HashSet<String> = terms.iter().cloned().collect();
+                        for row in erows.flatten() {
+                            for ent in salient_entities(&row.1, &query_tokens) {
+                                if !entity_terms.contains(&ent) {
+                                    entity_terms.push(ent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            entity_terms.truncate(6);
+            if !entity_terms.is_empty() {
+                let eq = entity_terms
+                    .iter()
+                    .map(|t| format!("\"{t}\""))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                if let Ok(mut xstmt) = store.conn.prepare(
+                    "SELECT passage_id, bm25(passages_fts) AS score FROM passages_fts
+                     WHERE passages_fts MATCH ?1
+                     ORDER BY score ASC, passage_id ASC
+                     LIMIT 40",
+                ) {
+                    if let Ok(xrows) = xstmt.query_map(rusqlite::params![eq], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                    }) {
+                        let direct: std::collections::HashSet<String> =
+                            bm25_hits.iter().map(|(p, _)| p.clone()).collect();
+                        for row in xrows.flatten() {
+                            if hop2_pids.len() >= 10 {
+                                break;
+                            }
+                            if eligible_revs.contains_key(&rev_of(&row.0)) && !direct.contains(&row.0) {
+                                hop2_pids.push(row.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- SQLite entity-passage graph expansion (borrow-3, zero-LLM) ----
+        // Conversational/multi-hop mode only (top_k > 3 — strict top_k = 3
+        // factual gates stay bit-identical). Salient entities of the query
+        // plus hop-1 top-3 passages select passages from DIFFERENT revisions
+        // sharing at least one entity — structured cross-session evidence
+        // linking rather than full-text expansion. Injected at fusion floor
+        // like hop-2: recall material for the cross-encoder, never outranking
+        // direct evidence on fusion score alone.
+        let mut graph_pids: Vec<String> = Vec::new();
+        // Env-gated off pending dev measurement (borrow-3 acceptance rule:
+        // default-on only if multi-hop/multi-session recall improves without
+        // hurting single-hop, cat-5 abstention, or latency).
+        let graph_enabled = std::env::var("GANESH_ENTITY_GRAPH").ok().as_deref() == Some("1");
+        if graph_enabled && cfg.top_k > 3 && !bm25_hits.is_empty() {
+            // Seed entities come from hop-1 top passages only: the raw query
+            // string is not in scope here (fetch sees stemmed terms), and
+            // query-entity matches are already direct retrieval hits — the
+            // graph's value is the second hop.
+            let query_tokens: std::collections::HashSet<String> = terms.iter().cloned().collect();
+            let mut seed_ents: Vec<String> = Vec::new();
+            let top3: Vec<String> = bm25_hits.iter().take(3).map(|(p, _)| p.clone()).collect();
+            if !top3.is_empty() {
+                let marks = top3.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT p.id, p.text FROM passages p WHERE p.id IN ({marks})");
+                if let Ok(mut estmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = top3.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(erows) = estmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    }) {
+                        for row in erows.flatten() {
+                            for ent in salient_entities(&row.1, &query_tokens) {
+                                if !seed_ents.contains(&ent) {
+                                    seed_ents.push(ent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            seed_ents.truncate(8);
+            if !seed_ents.is_empty() {
+                let marks = seed_ents.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                // Count shared entities per candidate passage; require >= 2
+                // shared entities when the seed set is large enough to mean
+                // something, else 1. Prefer passages from revisions not already
+                // in the direct hit set — cross-session links are the point.
+                let sql = format!(
+                    "SELECT passage_id, COUNT(DISTINCT entity) AS shared FROM passage_entities
+                     WHERE entity IN ({marks}) GROUP BY passage_id ORDER BY shared DESC, passage_id ASC LIMIT 60"
+                );
+                if let Ok(mut gstmt) = store.conn.prepare(&sql) {
+                    let params: Vec<&dyn rusqlite::types::ToSql> = seed_ents.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
+                    if let Ok(grows) = gstmt.query_map(params.as_slice(), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    }) {
+                        let direct: std::collections::HashSet<String> = bm25_hits.iter().map(|(p, _)| p.clone()).collect();
+                        let direct_revs: std::collections::HashSet<String> = bm25_hits.iter().take(5).map(|(p, _)| rev_of(p).to_string()).collect();
+                        let min_shared: i64 = if seed_ents.len() >= 3 { 2 } else { 1 };
+                        let mut cross: Vec<String> = Vec::new();
+                        let mut same: Vec<String> = Vec::new();
+                        for (pid, shared) in grows.flatten() {
+                            if shared < min_shared || direct.contains(&pid) {
+                                continue;
+                            }
+                            if !eligible_revs.contains_key(&rev_of(&pid)) {
+                                continue;
+                            }
+                            if direct_revs.contains(&rev_of(&pid).to_string()) {
+                                same.push(pid);
+                            } else {
+                                cross.push(pid);
+                            }
+                        }
+                        for pid in cross.into_iter().chain(same) {
+                            if graph_pids.len() >= 10 {
+                                break;
+                            }
+                            graph_pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- reciprocal rank fusion of the two recall lists ----
+        const RRF_K: f64 = 60.0;
+        let mut rrf: std::collections::HashMap<String, (f64, usize, Option<usize>, f64)> = std::collections::HashMap::new();
+        for (rank, (pid, score)) in bm25_hits.iter().enumerate() {
+            rrf.insert(pid.clone(), (1.0 / (RRF_K + rank as f64 + 1.0), rank, None, *score));
+        }
+        for (rank, pid) in dense_order.iter().enumerate() {
+            rrf.entry(pid.clone())
+                .and_modify(|e| {
+                    e.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
+                    e.2 = Some(rank);
+                })
+                .or_insert((1.0 / (RRF_K + rank as f64 + 1.0), usize::MAX, Some(rank), 0.0));
+        }
+        // Hop-2 expansion passages enter fusion at the floor: present in the
+        // pool for the cross-encoder, never outranking direct lexical/dense
+        // evidence on fusion score alone.
+        for pid in &hop2_pids {
+            rrf.entry(pid.clone()).or_insert((1.0 / (RRF_K + 500.0), usize::MAX, None, 0.0));
+        }
+        for pid in &graph_pids {
+            rrf.entry(pid.clone()).or_insert((1.0 / (RRF_K + 500.0), usize::MAX, None, 0.0));
+        }
+        let mut fused: Vec<(String, f64, usize, Option<usize>, f64)> = rrf
+            .into_iter()
+            .map(|(pid, (s, brank, drank, bm))| (pid, s, brank, drank, bm))
+            .collect();
+        fused.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.2.cmp(&b.2))
+                .then(a.0.cmp(&b.0))
+        });
+        // Quota-protected hybrid recall: pure RRF truncation lets dense
+        // semantic neighbors evict strong BM25 exact-fact hits when the query
+        // is topically narrow (the v4 pool-25 regression). Guarantee a
+        // protected floor of the top-15 BM25 and top-15 dense candidates
+        // (deduplicated), then fill any remaining capacity in fused RRF
+        // order. Retriever-independent exact evidence can never be crowded
+        // out by semantic similarity alone.
+        const PROTECT: usize = 15;
+        let mut protected: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (pid, _) in bm25_hits.iter().take(PROTECT) {
+            protected.insert(pid.clone());
+        }
+        for pid in dense_order.iter().take(PROTECT) {
+            protected.insert(pid.clone());
+        }
+        // Hop-2 expansion passages carry a small reserved quota of their own:
+        // entering fusion at the floor rank otherwise leaves them permanently
+        // crowded out of the rerank pool in lexically dense conversational
+        // corpora, which is exactly where multi-hop evidence lives. The
+        // cross-encoder still decides whether they matter — recall is what
+        // the quota protects.
+        const HOP2_RESERVE: usize = 6;
+        let hop2_set: std::collections::HashSet<String> = hop2_pids.iter().cloned().collect();
+        let mut quota: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        let mut hop2q: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        let mut rest: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        for item in fused.into_iter() {
+            if protected.contains(&item.0) {
+                quota.push(item);
+            } else if hop2_set.contains(&item.0) && hop2q.len() < HOP2_RESERVE {
+                hop2q.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        let mut fused = quota;
+        fused.extend(hop2q);
+        fused.extend(rest);
+        fused.truncate(cfg.candidate_limit);
+        if fused.is_empty() {
+            return None;
+        }
+
+        // Chain lineage from the store's full revision metadata — the
+        // truncated pool can never prove ancestry on its own.
+        let chain_ancestors = crate::store::chain_ancestors(store);
+        let mut candidates = Vec::new();
+        for (passage_id, _rrf_score, _bm_rank, dense_rank, bm25_score) in fused {
+            let row: Option<PassageRow> = store
+                .conn
+                .query_row(
+                    "SELECT f.index_text, p.revision, p.section, p.text, r.article_id, s.title,
+                            COALESCE(r.occurred_at,''), r.source_type, r.author,
+                            COALESCE(r.scope,''), COALESCE(r.effective_from,''), COALESCE(r.effective_until,'')
+                     FROM passages p
+                     JOIN revisions r ON p.revision = r.revision
+                     JOIN sources s ON r.article_id = s.article_id
+                     JOIN passages_fts f ON f.passage_id = p.id
+                     WHERE p.id = ?1",
+                    rusqlite::params![passage_id],
+                    |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?))
+                    },
+                )
+                .ok();
+            let Some((index_text, revision, section, text, article_id, title, occurred, stype, author, scope, eff_from, eff_until)) = row else {
+                continue;
+            };
+            let (claim_key, authority) = eligible_revs
+                .get(&revision)
+                .map(|m| (m.claim_key.clone(), m.authority))
+                .unwrap_or_default();
+            let ancestors = chain_ancestors.get(&revision).cloned().unwrap_or_default();
+            candidates.push(CandidateRow {
+                passage_id,
+                score: bm25_score,
+                index_text,
+                article_id,
+                revision,
+                section,
+                text,
+                title,
+                dense_rank,
+                occurred_at: occurred,
+                source_type: stype,
+                author,
+                claim_key,
+                authority,
+                ancestors,
+                lexically_matched: _bm_rank != usize::MAX,
+                scope,
+                effective_from: eff_from,
+                effective_until: eff_until,
+            });
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        // One-access-decision statistics: corpus statistics (document
+        // frequencies, source title inventory) are computed over the
+        // caller-ELIGIBLE rows only. Global statistics would let hidden
+        // corpus composition shift IDF-weighted acceptance — a behavioral
+        // side channel even though no restricted text is returned.
+        // Source inventory keyed on ELIGIBILITY, not candidate membership:
+        // titles drive subject detection in acceptance, and making that
+        // vocabulary rank-dependent would let acceptance behavior flip based
+        // on which articles happened to make the candidate cut. Still a
+        // caller-visible subset — never the whole corpus.
+        let eligible_articles: std::collections::HashSet<String> = eligible_revs
+            .values()
+            .map(|m| m.article_id.clone())
+            .collect();
+        let mut sources = Vec::new();
+        if let Ok(mut stmt) = store.conn.prepare("SELECT article_id, title FROM sources") {
+            if let Ok(source_rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+                for row in source_rows.flatten() {
+                    if eligible_articles.contains(&row.0) {
+                        sources.push(row);
+                    }
+                }
+            }
+        }
+        let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut npass = 0usize;
+        if let Ok(mut stmt) = store.conn.prepare(
+            "SELECT f.index_text, p.revision FROM passages_fts f JOIN passages p ON f.passage_id = p.id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    if !eligible_revs.contains_key(&row.1) {
+                        continue;
+                    }
+                    npass += 1;
+                    let mut seen = std::collections::BTreeSet::new();
+                    for t in row.0.split_whitespace() {
+                        if seen.insert(t.to_string()) {
+                            *df.entry(t.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Some(CorpusView { candidates, sources, df, npass })
+    }
+}

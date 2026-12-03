@@ -48,19 +48,13 @@ fn rest_search(rest: &str, key: &str, query: &str, as_of: Option<&str>) -> Value
 }
 
 fn rest_open(rest: &str, key: &str, token: &str) -> bool {
-    matches!(ureq::get(&format!("{rest}/v1/citations/{token}")).set("X-Ganesh-Key", key).call(), Ok(_))
+    ureq::get(&format!("{rest}/v1/citations/{token}")).set("X-Ganesh-Key", key).call().is_ok()
 }
 
 fn first_passage_token(db: &std::path::Path, revision: &str) -> String {
     let store = Store::open(db).expect("open");
-    let pid: String = store
-        .conn
-        .query_row(
-            "SELECT id FROM passages WHERE revision = ?1 ORDER BY seq ASC LIMIT 1",
-            rusqlite::params![revision],
-            |row| row.get(0),
-        )
-        .unwrap_or_else(|_| format!("{revision}#p1"));
+    let pid: String = ganesh_core::store::first_passage_id(&store, revision)
+        .unwrap_or_else(|| format!("{revision}#p1"));
     ganesh_core::citation::token_for(&pid)
 }
 

@@ -192,7 +192,7 @@ pub fn run_web_acceptance(corpus_dir: &str) -> i32 {
     check("w21.correction-effective-at-creation", now_revs.iter().any(|r| r == &correction_rev) && !now_revs.iter().any(|r| r == "deployrules-r1"), &format!("now revs {now_revs:?}"));
 
     println!("STEP 3 — optimistic concurrency conflict");
-    let (st, body) = post(&rest, format!("/v1/revisions/deployrules-r1/correct").as_str(), json!({
+    let (st, body) = post(&rest, "/v1/revisions/deployrules-r1/correct".to_string().as_str(), json!({
         "key": "key-alpha",
         "new_text": "stale edit attempt",
         "expected_revision_id": "deployrules-r1",

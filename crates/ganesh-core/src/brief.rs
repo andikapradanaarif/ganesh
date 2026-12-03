@@ -337,7 +337,7 @@ fn truncate_to_serialized(s: &str, max_serialized: usize) -> String {
     let total_chars = s.chars().count();
     let (mut lo, mut hi) = (0usize, total_chars);
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let prefix: String = s.chars().take(mid).collect();
         let cand = format!("{prefix}…");
         if fits(&cand) {
@@ -595,7 +595,7 @@ mod brief_tests {
     fn utf8_truncation_never_panics_on_multibyte_boundary() {
         // Multi-byte characters straddling the truncation byte must never
         // panic — byte-index slicing would. '…' is 3 bytes in UTF-8.
-        let s: String = std::iter::repeat('…').take(200).collect();
+        let s: String = std::iter::repeat_n('…', 200).collect();
         let t = truncate_utf8_test(&s, 240);
         assert!(t.len() <= 240);
         assert!(t.is_char_boundary(t.len()));
@@ -615,7 +615,7 @@ mod brief_tests {
         t1(&mut store, "cp-ev", "proj", "verbatim evidence text backing the checkpoint, deploy record");
         // adversarial checkpoint with multi-byte oversized fields inserted
         // directly, simulating pre-cap legacy rows
-        let big: String = std::iter::repeat('…').take(900).collect(); // 2700 bytes
+        let big: String = std::iter::repeat_n('…', 900).collect(); // 2700 bytes
         let payload = serde_json::json!({
             "objective": big,
             "completed_work": big,

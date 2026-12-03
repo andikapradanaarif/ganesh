@@ -17,12 +17,12 @@ use ort::value::Tensor;
 use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
-pub struct QaModel {
+pub struct LocalQaVerifier {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
 }
 
-static MODEL: OnceLock<Option<QaModel>> = OnceLock::new();
+static MODEL: OnceLock<Option<LocalQaVerifier>> = OnceLock::new();
 
 /// QA verifier runs single-pass scoring on at most 3 passages per query;
 /// small batches favor fewer threads. Overridable for calibration.
@@ -48,7 +48,7 @@ fn model_dir() -> String {
     cwd_rel
 }
 
-pub(crate) fn load() -> Option<QaModel> {
+pub(crate) fn load() -> Option<LocalQaVerifier> {
     let dir = model_dir();
     load_from(&dir)
 }
@@ -56,7 +56,7 @@ pub(crate) fn load() -> Option<QaModel> {
 /// Directory-explicit load, separated from environment resolution so tests
 /// can exercise the missing-model failure path without mutating
 /// process-global env state (which races with parallel QA tests).
-pub(crate) fn load_from(dir: &str) -> Option<QaModel> {
+pub(crate) fn load_from(dir: &str) -> Option<LocalQaVerifier> {
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/model-int8.onnx");
     if !std::path::Path::new(&weights).exists() {
@@ -66,7 +66,7 @@ pub(crate) fn load_from(dir: &str) -> Option<QaModel> {
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(std::env::var("GANESH_ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
         .commit_from_file(weights).ok()?;
-    Some(QaModel { session: Mutex::new(session), tokenizer })
+    Some(LocalQaVerifier { session: Mutex::new(session), tokenizer })
 }
 
 pub struct QaVerdict {
@@ -78,8 +78,20 @@ pub struct QaVerdict {
 
 /// Verify one (question, passage) pair. None when the model is unavailable.
 pub fn verify_pair(question: &str, passage: &str) -> Option<QaVerdict> {
-    let m = MODEL.get_or_init(load).as_ref()?;
-    score_with(m, question, passage).ok()
+    if let Some(backend) = crate::models::verifier_override() {
+        return backend.verify_pair(question, passage);
+    }
+    crate::models::QaVerifier::verify_pair(MODEL.get_or_init(load).as_ref()?, question, passage)
+}
+
+impl crate::models::QaVerifier for LocalQaVerifier {
+    fn verify_pair(&self, question: &str, passage: &str) -> Option<QaVerdict> {
+        score_with(self, question, passage).ok()
+    }
+    fn identity(&self) -> String {
+        sha256_prefix(&format!("{}/model-int8.onnx", model_dir()))
+    }
+
 }
 
 /// SQuAD 2.0 sliding-window scoring: passages of at most 300 whitespace words
@@ -143,7 +155,7 @@ fn windows_for(question: &str, passage: &str) -> Vec<String> {
         .collect()
 }
 
-fn score_with(m: &QaModel, question: &str, passage: &str) -> ort::Result<QaVerdict> {
+fn score_with(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Result<QaVerdict> {
     let mut best: Option<QaVerdict> = None;
     for window_text in windows_for(question, passage) {
         let v = score_window(m, question, &window_text)?;
@@ -155,7 +167,7 @@ fn score_with(m: &QaModel, question: &str, passage: &str) -> ort::Result<QaVerdi
     Ok(best.expect("at least one window"))
 }
 
-fn score_window(m: &QaModel, question: &str, passage: &str) -> ort::Result<QaVerdict> {
+fn score_window(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Result<QaVerdict> {
     let q_trunc: String = question.split_whitespace().take(64).collect::<Vec<_>>().join(" ");
     let p_trunc: String = passage.split_whitespace().take(384).collect::<Vec<_>>().join(" ");
     let encoding = m
@@ -208,11 +220,17 @@ fn score_window(m: &QaModel, question: &str, passage: &str) -> ort::Result<QaVer
 }
 
 pub fn available() -> bool {
+    if crate::models::verifier_override().is_some() {
+        return true;
+    }
     MODEL.get_or_init(load).is_some()
 }
 
 /// Status line for report certification, reusing the OnceLock.
 pub fn status_summary() -> String {
+    if let Some(backend) = crate::models::verifier_override() {
+        return format!("qa-verifier: active (override backend, identity {})", backend.identity());
+    }
     let dir = model_dir();
     let weights = format!("{dir}/model-int8.onnx");
     if std::path::Path::new(&weights).exists() && available() {

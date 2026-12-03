@@ -2,6 +2,7 @@ pub mod accept;
 pub mod brief;
 pub mod citation;
 pub mod embed;
+pub mod models;
 pub mod qa_verify;
 pub mod rerank;
 pub mod search;

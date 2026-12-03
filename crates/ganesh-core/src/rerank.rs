@@ -17,7 +17,7 @@ use ort::value::Tensor;
 use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
-struct CrossEncoder {
+pub struct LocalReranker {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
     /// Whether the ONNX graph takes token_type_ids (MiniLM yes; Jina/RoBERTa/
@@ -27,7 +27,7 @@ struct CrossEncoder {
     max_positions: usize,
 }
 
-static MODEL: OnceLock<Option<CrossEncoder>> = OnceLock::new();
+static MODEL: OnceLock<Option<LocalReranker>> = OnceLock::new();
 
 /// The reranker batches the whole candidate pool in one padded forward
 /// pass; larger batches favor more intra-op threads. Overridable for
@@ -39,7 +39,7 @@ fn model_dir() -> String {
         .unwrap_or_else(|_| "fixtures/reranker-model".to_string())
 }
 
-fn load() -> Option<CrossEncoder> {
+fn load() -> Option<LocalReranker> {
     let dir = model_dir();
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/model-int8.onnx");
@@ -61,7 +61,7 @@ fn load() -> Option<CrossEncoder> {
         .and_then(|v| v["max_position_embeddings"].as_u64())
         .map(|n| n as usize)
         .unwrap_or(512);
-    Some(CrossEncoder { session: Mutex::new(session), tokenizer, has_types, max_positions })
+    Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions })
 }
 
 fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
@@ -94,7 +94,15 @@ fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &
 /// Score a batch of (question, passage) pairs sharing one question in a
 /// single padded forward pass. None when the model is unavailable.
 pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
-    let enc = MODEL.get_or_init(load).as_ref()?;
+    if let Some(backend) = crate::models::reranker_override() {
+        return backend.score_batch(question, passages);
+    }
+    crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages)
+}
+
+impl crate::models::Reranker for LocalReranker {
+    fn score_batch(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    let enc = self;
     if passages.is_empty() {
         return Some(Vec::new());
     }
@@ -131,9 +139,9 @@ pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
             let mut mask_flat: Vec<i64> = Vec::new();
             for (ids, types, mask) in chunk_items.into_iter() {
                 let pad = maxlen - ids.len();
-                ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat(0).take(pad)));
-                types_flat.extend(types.iter().cloned().chain(std::iter::repeat(0).take(pad)));
-                mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat(0).take(pad)));
+                ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+                types_flat.extend(types.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+                mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat_n(0, pad)));
             }
             let shape = vec![end - start, maxlen];
             let ids_t = Tensor::from_array((shape.clone(), ids_flat)).ok()?;
@@ -164,9 +172,9 @@ pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
     let mut mask_flat: Vec<i64> = Vec::with_capacity(batch * maxlen);
     for (ids, types, mask) in items.drain(..) {
         let pad = maxlen - ids.len();
-        ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat(0).take(pad)));
-        types_flat.extend(types.iter().cloned().chain(std::iter::repeat(0).take(pad)));
-        mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat(0).take(pad)));
+        ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+        types_flat.extend(types.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+        mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat_n(0, pad)));
     }
     let shape = vec![batch, maxlen];
     let ids_t = Tensor::from_array((shape.clone(), ids_flat)).ok()?;
@@ -187,6 +195,11 @@ pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
         out[orig] = data.get(pos).cloned().unwrap_or(0.0);
     }
     Some(out)
+    }
+    fn identity(&self) -> String {
+        sha256_prefix(&format!("{}/model-int8.onnx", model_dir()))
+    }
+
 }
 
 /// Score one (question, passage) pair. Returns None if the model is
@@ -196,11 +209,17 @@ pub fn score_pair(question: &str, passage: &str) -> Option<f32> {
 }
 
 pub fn available() -> bool {
+    if crate::models::reranker_override().is_some() {
+        return true;
+    }
     MODEL.get_or_init(load).is_some()
 }
 
 /// Status line for report certification, reusing the OnceLock.
 pub fn status_summary() -> String {
+    if let Some(backend) = crate::models::reranker_override() {
+        return format!("reranker: active (override backend, identity {})", backend.identity());
+    }
     let dir = model_dir();
     let weights = format!("{dir}/model-int8.onnx");
     if std::path::Path::new(&weights).exists() && available() {

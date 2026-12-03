@@ -688,6 +688,8 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
             for f in &q.required_facts {
                 if f.acceptable.is_empty() {
                     eprintln!("fixture validation error: answerable question {} has a fact with no acceptable evidence: {}", q.id, f.fact);
+                    let _ = server.kill();
+                    let _ = server.wait();
                     return 2;
                 }
             }
@@ -935,12 +937,12 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
     r.push_str(&format!("- {}\n", ganesh_core::embed::status_summary()));
     r.push_str(&format!("- {}\n", ganesh_core::qa_verify::status_summary()));
     r.push_str("## Summary\n\n");
-    r.push_str(&format!("| Check | Result |\n| --- | --- |\n"));
+    r.push_str("| Check | Result |\n| --- | --- |\n");
     r.push_str(&format!("| Evidence coverage | {hits}/{} answerable hits |\n", answerable.len()));
     r.push_str(&format!("| Insufficient evidence | {ins_correct}/{} correct abstentions |\n", insufficient.len()));
     r.push_str(&format!("| Adapter agreement | {agree}/{} questions identical status + ordered IDs |\n", outcomes.len()));
     r.push_str(&format!("| Citation integrity | {cit_ok}/{cit_checked} citation openings resolved to returned passage+revision |\n"));
-    r.push_str(&format!("| Provider calls | 0 |\n\n"));
+    r.push_str("| Provider calls | 0 |\n\n");
 
     r.push_str("## Coverage by question tag\n\n| Tag | Hits | Total |\n| --- | --- | --- |\n");
     for (tag, (h, t)) in &per_tag {
@@ -985,7 +987,7 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
     }
 
     r.push_str("## Measured costs\n\n");
-    r.push_str(&format!("| Measure | Value |\n| --- | --- |\n"));
+    r.push_str("| Measure | Value |\n| --- | --- |\n");
     r.push_str(&format!("| Corpus size | {corpus_bytes} bytes across {} snapshots |\n", manifest.articles.len()));
     r.push_str(&format!("| Passages | {total_passages} |\n"));
     r.push_str(&format!("| Import time | {import_ms:.1} ms |\n"));
@@ -1042,6 +1044,7 @@ fn run(questions_path: &str, report_path: &str, corpus_dir: &str, details_path: 
     }
 
     let _ = server.kill();
+    let _ = server.wait();
     println!("report written to {report_path}");
     println!("coverage {hits}/{}, insufficient {ins_correct}/{}, adapter {agree}/{}, citations {cit_ok}/{cit_checked}, incomplete={run_incomplete}",
         answerable.len(), insufficient.len(), outcomes.len());

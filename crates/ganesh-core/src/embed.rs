@@ -16,7 +16,7 @@ use ort::value::Tensor;
 use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
-struct BiEncoder {
+pub struct LocalEmbedder {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
     /// Whether the ONNX graph takes token_type_ids as a third input
@@ -27,7 +27,7 @@ struct BiEncoder {
     dim: usize,
 }
 
-static MODEL: OnceLock<Option<BiEncoder>> = OnceLock::new();
+static MODEL: OnceLock<Option<LocalEmbedder>> = OnceLock::new();
 
 const DEFAULT_THREADS: usize = 6;
 pub const DIM: usize = 384;
@@ -37,7 +37,7 @@ fn model_dir() -> String {
         .unwrap_or_else(|_| "fixtures/embedder-model".to_string())
 }
 
-fn load() -> Option<BiEncoder> {
+fn load() -> Option<LocalEmbedder> {
     let dir = model_dir();
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/model-int8.onnx");
@@ -55,7 +55,7 @@ fn load() -> Option<BiEncoder> {
         .and_then(|v| v["hidden_size"].as_u64())
         .map(|d| d as usize)
         .unwrap_or(DIM);
-    Some(BiEncoder { session: Mutex::new(session), tokenizer, has_types, dim })
+    Some(LocalEmbedder { session: Mutex::new(session), tokenizer, has_types, dim })
 }
 
 /// Truncate encoded sequences to `cap`, preserving the template's terminal
@@ -96,14 +96,44 @@ fn encode_text(tok: &Tokenizer, text: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
 /// Returns one L2-normalized 384-dim vector per input (CLS pooling).
 /// None when the model is unavailable.
 pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    if let Some(backend) = crate::models::embedder_override() {
+        // Override output validation: a buggy remote backend must degrade to
+        // the well-understood unavailable state (None), never write malformed
+        // rows that trigger endless validity rebuilds. Cardinality is exact;
+        // width is checked whenever the backend reports a nonzero dimension.
+        let vectors = backend.embed_batch(texts)?;
+        if vectors.len() != texts.len() {
+            eprintln!("embedder override returned {} vectors for {} texts — treating as unavailable", vectors.len(), texts.len());
+            return None;
+        }
+        let dim = backend.dim();
+        if dim > 0 && vectors.iter().any(|v| v.len() != dim) {
+            eprintln!("embedder override returned vectors of width != dim {dim} — treating as unavailable");
+            return None;
+        }
+        return Some(vectors);
+    }
+    crate::models::Embedder::embed_batch(MODEL.get_or_init(load).as_ref()?, texts)
+}
+
+impl crate::models::Embedder for LocalEmbedder {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn identity(&self) -> String {
+        local_model_hash()
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
     if texts.len() > 32 {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(32) {
-            out.extend(embed_batch(chunk)?);
+            out.extend(crate::models::Embedder::embed_batch(self, chunk)?);
         }
         return Some(out);
     }
-    let enc = MODEL.get_or_init(load).as_ref()?;
+    let enc = self;
     if texts.is_empty() {
         return Some(vec![]);
     }
@@ -148,9 +178,9 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
         // Panic-free slicing: an unexpected tensor shape must yield no
         // embedding rather than panic inside the locked inference region
         // (a poisoned mutex would abort every subsequent search/open).
-        let mut v: Vec<f32> = match data.get(base..base + dim) {
-            Some(slice) => slice.to_vec(),
-            None => return None,
+        let mut v: Vec<f32> = {
+            let slice = data.get(base..base + dim)?;
+            slice.to_vec()
         };
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         if norm > 0.0 {
@@ -161,18 +191,32 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
         out.push(v);
     }
     Some(out)
+    }
+
+    fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
+    // A/B verdict (v4 + 2-conv LoCoMo dev, commit-line 2e76b55): the BGE
+    // asymmetric prefix REGRESSED v4 24/24 -> 23/24 (w12 miss) against this
+    // engine's heavily formatted conversational passages, so it is OFF by
+    // default; set GANESH_EMBED_QUERY_PREFIX to re-enable for model swaps.
+    let prefix = std::env::var("GANESH_EMBED_QUERY_PREFIX").unwrap_or_default();
+    crate::models::Embedder::embed_batch(self, &[format!("{prefix}{query}")]).and_then(|v| v.into_iter().next())
+    }
 }
 
 /// Embed a raw query for asymmetric retrieval: BGE-v1.5 expects the query
 /// prefixed while passages stay unprefixed. The prefix is env-configurable so
 /// model swaps stay clean (set GANESH_EMBED_QUERY_PREFIX="" to disable).
 pub fn embed_query(query: &str) -> Option<Vec<f32>> {
-    // A/B verdict (v4 + 2-conv LoCoMo dev, commit-line 2e76b55): the BGE
-    // asymmetric prefix REGRESSED v4 24/24 -> 23/24 (w12 miss) against this
-    // engine's heavily formatted conversational passages, so it is OFF by
-    // default; set GANESH_EMBED_QUERY_PREFIX to re-enable for model swaps.
-    let prefix = std::env::var("GANESH_EMBED_QUERY_PREFIX").unwrap_or_default();
-    embed_one(&format!("{prefix}{query}"))
+    if let Some(backend) = crate::models::embedder_override() {
+        let vector = backend.embed_query(query)?;
+        let dim = backend.dim();
+        if dim > 0 && vector.len() != dim {
+            eprintln!("embedder override query vector width != dim {dim} — treating as unavailable");
+            return None;
+        }
+        return Some(vector);
+    }
+    crate::models::Embedder::embed_query(MODEL.get_or_init(load).as_ref()?, query)
 }
 
 pub fn embed_one(text: &str) -> Option<Vec<f32>> {
@@ -193,13 +237,18 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// Hidden width of the active embedder (0 when unavailable) — the store
 /// keys its embedding table validity on this.
 pub fn model_dim() -> usize {
+    if let Some(backend) = crate::models::embedder_override() {
+        return backend.dim();
+    }
     MODEL.get_or_init(load).as_ref().map(|e| e.dim).unwrap_or(0)
 }
 
 /// sha256 prefix of the active embedder weights — the model-identity half of
 /// embedding validity. Dimension alone cannot detect a same-dimension model
 /// swap; the hash can. "missing"/empty when unavailable.
-pub fn model_hash() -> String {
+/// sha256 bundle identity of the LOCAL model — the fallback when no override
+/// is installed, and the identity implementation of LocalEmbedder itself.
+fn local_model_hash() -> String {
     // Model identity is the input-affecting BUNDLE, not the weights alone:
     // a tokenizer or config change alters embedding inputs just as surely as
     // a weights swap, so all three feed the hash in fixed order, each framed
@@ -232,7 +281,26 @@ pub fn model_hash() -> String {
     format!("{:x}", h.finalize())[..12].to_string()
 }
 
+/// Identity of the ACTIVE embedder — the override backend when one is
+/// installed, otherwise the local model bundle hash. Watermarking, startup
+/// validation and rebuild bookkeeping all key on the active backend so rows
+/// written by a remote backend are validated against that backend's width and
+/// identity, never the local model's.
+pub fn model_hash() -> String {
+    if let Some(backend) = crate::models::embedder_override() {
+        return backend.identity();
+    }
+    local_model_hash()
+}
+
 pub fn available() -> bool {
+    // Availability describes the ACTIVE production path: an installed override
+    // backend means embedding can happen even with no local weights — exactly
+    // the remote-only deployment shape. Per-call failure still degrades
+    // gracefully through the Option contract.
+    if crate::models::embedder_override().is_some() {
+        return true;
+    }
     MODEL.get_or_init(load).is_some()
 }
 
@@ -240,6 +308,9 @@ pub fn status_summary() -> String {
     let dir = model_dir();
     let weights = format!("{dir}/model-int8.onnx");
     let digest = sha256_prefix(&weights);
+    if let Some(backend) = crate::models::embedder_override() {
+        return format!("embedder: active (override backend, identity {}, dim {})", backend.identity(), backend.dim());
+    }
     match available() {
         true => format!("embedder: active (model {weights} int8-onnx, sha256 {digest})"),
         false => format!("embedder: unavailable (model {weights})"),
