@@ -1,0 +1,193 @@
+# Personal daily-driver setup
+
+Run Ganesh as your own second memory: a local `ganesh-server` under
+launchd/systemd, `ganesh-mcp` wired into your coding agents, and — strictly
+opt-in — a nightly write-time consolidation pass. Everything on the read
+path is local and deterministic; the server never calls an external model
+provider. Consolidation is the only place an LLM may touch the system, it
+is WRITE-side only, off by default, and every proposal passes through the
+same hardened tier-2 validation as any other write.
+
+## 1. Build and install
+
+```
+cargo build --release --workspace
+install -m755 target/release/ganesh-server target/release/ganesh-capture target/release/ganesh-mcp ~/.local/bin/
+```
+
+Place the three certified INT8 ONNX model directories anywhere stable, e.g.
+`~/.ganesh/models/embedder-model/`, `~/.ganesh/models/reranker-model/`,
+`~/.ganesh/models/qa-verifier-model/` (each containing its `.onnx` weights,
+tokenizer and config). Point the server at them through
+`GANESH_EMBEDDER_MODEL_DIR`, `GANESH_RERANKER_MODEL_DIR`,
+`GANESH_QA_VERIFIER_MODEL_DIR`. Without models the server still runs —
+retrieval degrades honestly and `/v1/health` says so — but dense recall,
+reranking and verification are weaker. Never substitute other weights for
+certified runs; substitution invalidates comparability.
+
+## 2. Bootstrap with `ganesh-capture init`
+
+```
+ganesh-capture init --project personal
+```
+
+This writes, idempotently (never clobbering without `--force`):
+
+- `~/.ganesh/policy.json` — fresh random bearer keys (owner + agent), mode 0600
+- `~/.ganesh/agent.env` — `GANESH_REST_URL` / `GANESH_API_KEY` / `GANESH_SPOOL_DIR`, mode 0600
+- `~/.ganesh/spool/` — the durable capture spool
+
+Raw keys are never printed — stdout shows masked prefixes only. The full
+keys live exclusively in the two 0600 files. Use `--dir`, `--installation`,
+`--bind`, and repeated/comma-separated `--project` flags to customize;
+`--project laptopwork,serverside` enrolls multiple projects in one pass.
+
+Laptop + server installations: run `init` once per machine with a distinct
+`--installation` label, then merge the keys into ONE `policy.json` on the
+machine that hosts `ganesh-server` (or run one server per machine — keys
+never need to leave their host).
+
+## 3. Run the server daily
+
+### macOS (launchd)
+
+```
+sed -e "s|__HOME__|$HOME|g" examples/com.ganesh.server.plist > ~/Library/LaunchAgents/com.ganesh.server.plist
+launchctl load ~/Library/LaunchAgents/com.ganesh.server.plist
+```
+
+### Linux (systemd --user)
+
+```
+sed -e "s|__HOME__|$HOME|g" examples/ganesh-server.service > ~/.config/systemd/user/ganesh-server.service
+systemctl --user daemon-reload
+systemctl --user enable --now ganesh-server
+```
+
+Both templates are placeholders — they reference `__HOME__` only, contain
+no real paths or secrets, and source `~/.ganesh/server.env` for the model
+directories. Verify:
+
+```
+curl -s http://127.0.0.1:4315/v1/health
+```
+
+## 4. Wire the agents
+
+### MCP client configuration
+
+```json
+{
+  "mcpServers": {
+    "ganesh": {
+      "command": "/Users/you/.local/bin/ganesh-mcp",
+      "env": {
+        "GANESH_REST_URL": "http://127.0.0.1:4315",
+        "GANESH_API_KEY": "your-agent-key-from-policy.json"
+      }
+    }
+  }
+}
+```
+
+The six tools: `search_context`, `open_citation`, `get_brief`,
+`save_checkpoint`, `publish_lesson`, `report_outcome`. See
+`docs/m3-client-setup.md` for Codex/generic-client variants.
+
+### Agent instruction snippet (CLAUDE.md / AGENTS.md / system prompt)
+
+```
+You have a persistent second memory through the ganesh MCP tools.
+- At session start call get_brief for the active project and continue from
+  the recorded next_step exactly as written.
+- Call search_context before re-deriving anything a past session may have
+  learned; open_citation to read any cited evidence in full.
+- At every meaningful boundary call save_checkpoint with the last VERIFIED
+  action, the current blocker (or empty) and the next step.
+- When you discover a durable non-obvious fact about the task, the user or
+  the environment, call publish_lesson with an imperative "Use when…"
+  trigger and honest verification_status.
+- After completing something a lesson or checkpoint predicted, call
+  report_outcome so memory quality is measured, not assumed.
+```
+
+## 5. Automatic capture hooks
+
+`ganesh-capture hook git-commit --project personal` spools a grounded
+evidence event for the latest commit — hash, subject, file stats and names
+only, never diff contents (diffs are where secrets live). The event id is
+the deterministic `git-<short-sha>`, so repeated runs are safe no-ops.
+Wire it into a git `post-commit` hook:
+
+```
+cat > .git/hooks/post-commit <<'EOF'
+#!/bin/sh
+source ~/.ganesh/agent.env
+ganesh-capture hook git-commit --project personal 2>/dev/null || true
+EOF
+chmod +x .git/hooks/post-commit
+```
+
+The spool is durable offline-first capture: events persist locally before
+any delivery, and `ganesh-capture flush` replays exactly what the service
+has not confirmed. Add a periodic flush (cron/launchd) or flush on demand.
+
+## 6. Optional write-time consolidation ("sleep-time")
+
+OFF by default. When you want it, distill session transcripts into
+grounded memory explicitly:
+
+```
+# Always dry-run first — nothing is written without --apply.
+ganesh-capture consolidate --project personal \
+  --input ~/.ganesh/transcripts/2026-01-15.md \
+  --processor-cmd /path/to/your/distill-script
+
+# Then apply through the durable spool:
+ganesh-capture consolidate --project personal \
+  --input ~/.ganesh/transcripts/2026-01-15.md \
+  --processor-cmd /path/to/your/distill-script \
+  --apply
+source ~/.ganesh/agent.env && ganesh-capture flush
+```
+
+- `--processor-cmd` is any local stdin→stdout JSON script — ideal for
+  offline deterministic distillation.
+- `--openai-compat-url http://127.0.0.1:11434/v1/chat/completions --model
+  qwen2.5` uses a local Ollama (or LM Studio) endpoint; `--api-key-env
+  VAR` reads any required secret from the environment — never put keys on
+  the command line where `ps` exposes them.
+- The processor receives `{"task", "project", "transcript"}` on stdin and
+  must emit proposal JSON on stdout:
+
+  ```json
+  {
+    "evidence": [{"title": "...", "text": "...", "scope": "...", "occurred_at": "YYYY-MM-DD"}],
+    "checkpoints": [{"objective": "...", "completed_work": "...", "last_verified_action": "...",
+                     "blocker": "...", "next_step": "...", "verification_status": "proposed|observed|unverified",
+                     "supports_evidence_indices": [0]}],
+    "lessons": [{"category": "task|user|environment", "scope": "...", "use_when": "Use when ...",
+                 "check_locally": "...", "what_was_tried": "...", "outcome": "...",
+                 "verification_status": "proposed|observed|unverified", "audience": [],
+                 "supports_evidence_indices": [0]}]
+  }
+  ```
+- Safety is fail-closed: `observed` records without evidence references
+  are rejected locally; lessons without an imperative trigger are rejected
+  locally; cross-project audience is stripped unless you explicitly pass
+  `--allow-cross-project` — an LLM hallucination can never publish private
+  memory on its own.
+- Re-running on the same input is 100% idempotent: event ids derive from
+  sha256(project + input digest + kind + index) and the service dedupes by
+  event id — zero duplicate memories.
+
+Nightly consolidation example (cron):
+
+```
+15 3 * * * source ~/.ganesh/agent.env && ganesh-capture consolidate --project personal --source-dir ~/.ganesh/transcripts --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd ~/bin/distill --apply && ganesh-capture flush
+```
+
+Review what consolidation wrote in the owner UI at
+`http://127.0.0.1:4315/ui` (enter the owner key from `policy.json`).
+Anything wrong can be corrected or withdrawn there — consolidation
+proposals are ordinary tier-2 writes with full provenance, never a bypass.

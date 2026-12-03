@@ -1,0 +1,289 @@
+//! Personal daily-driver bootstrap (`init`) and workflow capture hooks
+//! (`hook`). Local-only operations: key generation uses OS randomness, no
+//! network calls happen here, and raw bearer keys never reach stdout.
+
+use crate::args::parse;
+use crate::spool::{unix_to_rfc3339, valid_event_id, write_event_atomic};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+/// Cryptographically random bytes from the OS — zero crate dependencies:
+/// /dev/urandom is the documented macOS/Linux entropy source and both are
+/// the platforms personal setup targets.
+fn os_random_hex(bytes: usize) -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("open /dev/urandom: {e}"))?
+        .read_exact(&mut buf)
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn fresh_key() -> Result<String, String> {
+    // 24 bytes = 192 bits of entropy: non-predictable even if every other
+    // key in the universe is known. Keys carry the gns_ prefix so scanners
+    // and humans recognize bearer material on sight.
+    Ok(format!("gns_{}", os_random_hex(24)?))
+}
+
+fn mask(key: &str) -> String {
+    let tail = key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>();
+    format!("gns_****{tail}")
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, contents).map_err(|e| format!("write {}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+    std::fs::write(path, contents).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "local-dev".to_string())
+}
+
+pub(crate) fn init_cmd(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let known = ["dir", "project", "installation", "bind", "force"];
+    for flag in parsed.map.keys() {
+        if !known.contains(&flag.as_str()) {
+            eprintln!("error: unknown flag --{flag} for init");
+            return 2;
+        }
+    }
+    let dir = parsed
+        .get("dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            PathBuf::from(home).join(".ganesh")
+        });
+    let projects = {
+        let csv = parsed.csv("project");
+        if csv.is_empty() { vec!["personal".to_string()] } else { csv }
+    };
+    let installation = parsed
+        .get("installation")
+        .map(str::to_string)
+        .unwrap_or_else(hostname);
+    let bind = parsed.get("bind").map(str::to_string).unwrap_or_else(|| "127.0.0.1:4315".into());
+    let force = parsed.has("force");
+
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("error: create {}: {e}", dir.display());
+        return 1;
+    }
+    let policy_path = dir.join("policy.json");
+    let env_path = dir.join("agent.env");
+    let spool_dir = dir.join("spool");
+
+    // Idempotent bootstrap: existing files are never clobbered without
+    // --force. Regenerating policy keys for an already-configured
+    // installation would silently invalidate every agent.env in the field.
+    if policy_path.exists() && !force {
+        println!("kept existing {} (use --force to regenerate)", policy_path.display());
+    }
+    if env_path.exists() && !force {
+        println!("kept existing {} (use --force to regenerate)", env_path.display());
+    }
+    if (policy_path.exists() && env_path.exists()) && !force {
+        print_next_steps(&dir, &bind, &policy_path, &env_path);
+        return 0;
+    }
+
+    let owner_key = match fresh_key() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let agent_key = match fresh_key() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let policy = json!({
+        "keys": {
+            owner_key.clone(): {
+                "installation": format!("{installation}-owner"),
+                "projects": projects,
+                "owner": true,
+                "publish_targets": [],
+            },
+            agent_key.clone(): {
+                "installation": installation,
+                "projects": projects,
+                "owner": false,
+                "publish_targets": [],
+            }
+        }
+    });
+    if !policy_path.exists() || force {
+        if let Err(e) = write_private(&policy_path, &serde_json::to_string_pretty(&policy).unwrap()) {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    }
+    let env = format!(
+        "# Ganesh agent credentials — source this file in the agent shell.\nexport GANESH_REST_URL=http://{bind}\nexport GANESH_API_KEY={agent_key}\nexport GANESH_SPOOL_DIR={}\n",
+        spool_dir.display()
+    );
+    if !env_path.exists() || force {
+        if let Err(e) = write_private(&env_path, &env) {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    }
+    if let Err(e) = std::fs::create_dir_all(&spool_dir) {
+        eprintln!("error: create spool dir: {e}");
+        return 1;
+    }
+    // Security invariant: raw bearer keys never reach stdout — the masked
+    // form is enough to distinguish keys in operator notes, and the full
+    // secrets live only in 0600-protected files.
+    println!("owner key:  {}", mask(&owner_key));
+    println!("agent key:  {}", mask(&agent_key));
+    println!("full keys live only in 0600-protected {} and {}", policy_path.display(), env_path.display());
+    print_next_steps(&dir, &bind, &policy_path, &env_path);
+    0
+}
+
+fn print_next_steps(dir: &Path, bind: &str, policy_path: &Path, env_path: &Path) {
+    println!("\nnext steps:");
+    println!("  1. place the certified models: embedder-model/ reranker-model/ qa-verifier-model/ (see docs/personal-setup.md)");
+    println!("  2. start the server:");
+    println!("       ganesh-server --db {}/ganesh.db --policy {} --bind {}", dir.display(), policy_path.display(), bind);
+    println!("  3. in the agent shell:  source {}", env_path.display());
+    println!("  4. verify:              curl -s http://{}/v1/health", bind);
+    println!("  5. owner UI:            http://{}/ui (enter the owner key from policy.json)", bind);
+}
+
+pub(crate) fn hook_cmd(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("usage: ganesh-capture hook git-commit --project <p> [--spool <dir>]");
+        return 2;
+    };
+    match sub {
+        "git-commit" => hook_git_commit(&args[1..]),
+        other => {
+            eprintln!("unknown hook: {other}");
+            2
+        }
+    }
+}
+
+fn hook_git_commit(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let known = ["project", "spool"];
+    for flag in parsed.map.keys() {
+        if !known.contains(&flag.as_str()) {
+            eprintln!("error: unknown flag --{flag} for hook git-commit");
+            return 2;
+        }
+    }
+    let project = match parsed.need("project") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let spool = match parsed.get("spool").map(PathBuf::from).or_else(|| std::env::var("GANESH_SPOOL_DIR").ok().map(PathBuf::from)) {
+        Some(s) => s,
+        None => {
+            eprintln!("error: --spool or GANESH_SPOOL_DIR is required");
+            return 2;
+        }
+    };
+    // Commit identity and metadata only: hash, subject, author date, and the
+    // shortstat summary. Diff CONTENTS are never read — diffs are where
+    // secrets live, and a capture hook must not become a leak path.
+    let log = std::process::Command::new("git")
+        .args(["log", "-1", "--format=%H%x00%h%x00%s%x00%at"])
+        .output();
+    let log = match log {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => {
+            eprintln!("error: git log failed — not inside a git repository with commits?");
+            return 1;
+        }
+    };
+    let parts: Vec<&str> = log.split('\0').collect();
+    if parts.len() < 4 {
+        eprintln!("error: could not parse git log output");
+        return 1;
+    }
+    let (full_sha, short_sha, subject, author_unix) = (parts[0], parts[1], parts[2], parts[3]);
+    // Server contract: occurred_at must be strict RFC3339 UTC or YYYY-MM-DD.
+    // git's %aI would emit the author's local offset (+07:00), which the
+    // service rejects — so the hook converts the unix author timestamp.
+    let author_date = author_unix
+        .parse::<u64>()
+        .map(unix_to_rfc3339)
+        .unwrap_or_else(|_| crate::spool::now_iso());
+    let stats = std::process::Command::new("git")
+        .args(["show", "--format=", "--shortstat", full_sha])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let files = std::process::Command::new("git")
+        .args(["show", "--format=", "--name-status", full_sha])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let event_id = format!("git-{short_sha}");
+    if !valid_event_id(&event_id) {
+        eprintln!("error: derived event id {event_id:?} is invalid");
+        return 1;
+    }
+    let doc = json!({
+        "event_id": event_id,
+        "kind": "evidence",
+        "payload": {
+            "project": project,
+            "article_id": format!("gitlog-{project}"),
+            "title": format!("commit {short_sha}: {}", subject.chars().take(80).collect::<String>()),
+            "occurred_at": author_date,
+            "source_type": "git",
+            "text": format!("git commit {full_sha}\nsubject: {subject}\n{stats}\nfiles:\n{files}"),
+        },
+        "state": "captured_locally",
+        "captured_at": crate::spool::now_iso(),
+        "attempts": 0,
+    });
+    let path = crate::spool::events_dir(&spool).join(format!("{event_id}.json"));
+    if path.exists() {
+        // Deterministic idempotency: the same commit captured twice is a
+        // safe no-op — never a duplicate, never an error.
+        println!("already_captured {event_id}");
+        return 0;
+    }
+    if let Err(e) = write_event_atomic(&spool, &event_id, &doc) {
+        eprintln!("error: capture not durable: {e}");
+        return 1;
+    }
+    println!("captured_locally {event_id}");
+    0
+}

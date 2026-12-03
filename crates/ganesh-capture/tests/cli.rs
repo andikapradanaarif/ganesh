@@ -1,0 +1,403 @@
+//! Integration tests for the personal-setup and consolidation surface:
+//! init safety invariants, hook determinism, consolidate dry-run/apply/
+//! idempotency and the adversarial cross-project/malformed-input cases.
+//! 100% offline except the deliberately spawned loopback ganesh-server —
+//! no external network, no external services.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+fn tmpdir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("ganesh-cap-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmpdir");
+    dir
+}
+
+fn capture(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    capture_env(dir, args, &[])
+}
+
+fn capture_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ganesh-capture"));
+    cmd.args(args).current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run capture");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+// ---------- init ----------
+
+#[test]
+fn init_creates_private_files_never_clobbers_and_masks_keys() {
+    let dir = tmpdir("init");
+    let target = dir.join("g");
+    let (code, out, err) = capture(&dir, &["init", "--dir", target.to_str().unwrap(), "--project", "proj-a"]);
+    assert_eq!(code, 0, "init succeeds: {err}");
+
+    let policy_path = target.join("policy.json");
+    let env_path = target.join("agent.env");
+    assert!(policy_path.exists() && env_path.exists(), "policy + env written");
+
+    // 0600 on unix — bearer material must never be world-readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&policy_path).unwrap().permissions().mode() & 0o777, 0o600, "policy 0600");
+        assert_eq!(std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o777, 0o600, "env 0600");
+    }
+
+    let policy: Value = serde_json::from_str(&std::fs::read_to_string(&policy_path).unwrap()).unwrap();
+    let keys: Vec<&String> = policy["keys"].as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), 2, "owner + agent keys generated");
+    assert!(keys.iter().all(|k| k.starts_with("gns_") && k.len() > 40), "keys are long random bearers");
+    assert_ne!(keys[0], keys[1], "owner and agent keys differ");
+    let owner_count = keys.iter().filter(|k| policy["keys"][k.as_str()]["owner"].as_bool().unwrap_or(false)).count();
+    assert_eq!(owner_count, 1, "exactly one owner key");
+
+    // Security invariant: raw bearer keys never appear in stdout.
+    for k in &keys {
+        assert!(!out.contains(k.as_str()), "raw key must never reach stdout");
+        let tail: String = k.chars().rev().take(4).collect::<String>().chars().rev().collect();
+        assert!(out.contains(&format!("gns_****{tail}")), "masked prefix shown: {out}");
+    }
+
+    // Idempotency: re-run without --force keeps existing files.
+    let before = std::fs::read_to_string(&policy_path).unwrap();
+    let (code2, out2, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap()]);
+    assert_eq!(code2, 0);
+    assert!(out2.contains("kept existing"), "no-clobber notice: {out2}");
+    assert_eq!(std::fs::read_to_string(&policy_path).unwrap(), before, "policy untouched");
+
+    // --force regenerates with fresh keys.
+    let (code3, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap(), "--force"]);
+    assert_eq!(code3, 0);
+    let after = std::fs::read_to_string(&policy_path).unwrap();
+    assert_ne!(before, after, "force regenerates keys");
+
+    // Unknown flags fail closed with exit 2 everywhere.
+    let (code4, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap(), "--proejct", "typo"]);
+    assert_eq!(code4, 2, "unknown flag exit 2");
+
+    // env file carries the agent credentials + spool, not the owner key.
+    let env_text = std::fs::read_to_string(&env_path).unwrap();
+    assert!(env_text.contains("GANESH_REST_URL") && env_text.contains("GANESH_API_KEY") && env_text.contains("GANESH_SPOOL_DIR"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- hook git-commit ----------
+
+fn git(dir: &Path, args: &[&str]) {
+    let st = Command::new("git").args(args).current_dir(dir).output().expect("git");
+    assert!(st.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&st.stderr));
+}
+
+#[test]
+fn hook_git_commit_is_deterministic_idempotent_and_content_free() {
+    let dir = tmpdir("hook");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("secret-notes.txt"), "SUPER_SECRET_FILE_BODY_12345").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first commit subject"]);
+
+    let spool = dir.join("spool");
+    let (code, out, err) = capture(&repo, &["hook", "git-commit", "--project", "proj-a", "--spool", spool.to_str().unwrap()]);
+    assert_eq!(code, 0, "hook succeeds: {err}");
+    assert!(out.starts_with("captured_locally git-"), "deterministic git-<sha> id: {out}");
+
+    let event_id = out.trim().strip_prefix("captured_locally ").unwrap().to_string();
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(spool.join("events").join(format!("{event_id}.json"))).unwrap()).unwrap();
+    assert_eq!(doc["kind"], "evidence");
+    // Secret-hygiene invariant: raw file contents never enter the capture —
+    // only hash, subject, stats and file NAMES.
+    let text = doc["payload"]["text"].as_str().unwrap();
+    assert!(!text.contains("SUPER_SECRET_FILE_BODY_12345"), "no raw file contents leaked");
+    assert!(text.contains("secret-notes.txt"), "file name metadata present");
+    // Server contract: occurred_at must be strict RFC3339 UTC or a date.
+    let occurred = doc["payload"]["occurred_at"].as_str().unwrap();
+    assert!(occurred.ends_with('Z') || occurred.len() == 10, "strict UTC occurred_at, got {occurred:?}");
+    assert!(!occurred.contains('+'), "no local offsets: {occurred}");
+
+    // Re-run is a safe no-op — same commit, same deterministic id.
+    let (code2, out2, _) = capture(&repo, &["hook", "git-commit", "--project", "proj-a", "--spool", spool.to_str().unwrap()]);
+    assert_eq!(code2, 0);
+    assert!(out2.contains("already_captured"), "idempotent rerun: {out2}");
+    assert_eq!(std::fs::read_dir(spool.join("events")).unwrap().count(), 1, "no duplicates");
+
+    // Unknown flags exit 2; missing project exits 2.
+    assert_eq!(capture(&repo, &["hook", "git-commit", "--project", "p", "--spool", "x", "--bogus"]).0, 2);
+    assert_eq!(capture(&repo, &["hook", "git-commit", "--spool", "x"]).0, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- consolidate ----------
+
+/// Deterministic mock processor: a shell script emitting a fixed proposal
+/// regardless of input — the processor contract is stdin/stdout JSON, so a
+/// cat-style script exercises it without any network or model.
+fn write_mock_processor(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    let mut f = std::fs::File::create(&path).unwrap();
+    writeln!(f, "#!/bin/sh\ncat > /dev/null\ncat <<'EOF'\n{body}\nEOF").unwrap();
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+const GOOD_PROPOSAL: &str = r#"{
+  "evidence": [{"title": "deploy log", "text": "The migration ran in production and the suite went green after the schema pin update.", "scope": "ops", "occurred_at": "2026-01-01"}],
+  "checkpoints": [{"objective": "finish migration", "completed_work": "schema pin updated", "last_verified_action": "suite green", "blocker": "", "next_step": "regenerate", "verification_status": "observed", "supports_evidence_indices": [0]}],
+  "lessons": [{"category": "task", "scope": "ops", "use_when": "Use when regenerating after schema change", "check_locally": "check the schema pin", "what_was_tried": "regeneration without pin", "outcome": "compile failed until pin updated", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}]
+}"#;
+
+fn write_transcript(dir: &Path) -> PathBuf {
+    let p = dir.join("transcript.md");
+    std::fs::write(&p, "# session\nwe migrated the schema and fixed the pin\n").unwrap();
+    p
+}
+
+#[test]
+fn consolidate_dry_run_validates_and_writes_nothing() {
+    let dir = tmpdir("dry");
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let (code, out, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a",
+        "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(),
+        "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "dry run succeeds: {err}");
+    assert!(out.contains("\"dry_run\": true"), "dry-run report: {out}");
+    assert!(out.contains("\"validated\": 3"), "all three records validate: {out}");
+    assert!(out.contains("nothing written"), "dry-run notice: {out}");
+    assert!(!spool.exists(), "zero spool writes in dry-run");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consolidate_rejects_malformed_ungrounded_and_bad_contracts() {
+    let dir = tmpdir("adv");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+
+    // Malformed JSON → clean failure, zero writes.
+    let bad = write_mock_processor(&dir, "bad.sh", "this is not json at all");
+    let (code, _, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", bad.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "malformed JSON rejected: {err}");
+    assert!(err.contains("not valid proposal JSON"), "clear diagnostic: {err}");
+    assert!(!spool.exists(), "zero store corruption");
+
+    // Ungrounded observed record → rejected locally, never silently upgraded.
+    let ungrounded = write_mock_processor(&dir, "ungrounded.sh", r#"{
+      "evidence": [],
+      "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "observed", "audience": [], "supports_evidence_indices": []}]
+    }"#);
+    let (code2, out2, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", ungrounded.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code2, 0, "run completes with rejections reported");
+    assert!(out2.contains("must reference at least one evidence"), "grounding rejection reason: {out2}");
+    assert!(!spool.exists(), "ungrounded record never spooled");
+
+    // Non-imperative trigger and bad category rejected to mirror the server.
+    let badtrigger = write_mock_processor(&dir, "trig.sh", r#"{
+      "evidence": [{"title": "t", "text": "x", "scope": "", "occurred_at": "2026-01-01"}],
+      "lessons": [
+        {"category": "task", "scope": "s", "use_when": "When things happen", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]},
+        {"category": "bogus", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}
+      ]
+    }"#);
+    let (code3, out3, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", badtrigger.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code3, 0);
+    assert!(out3.contains("imperative trigger"), "trigger validation: {out3}");
+    assert!(out3.contains("category must be one of"), "category validation: {out3}");
+
+    // Fail-closed contract violations — all exit 2.
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+    let base = ["consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap()];
+    assert_eq!(capture(&dir, &["consolidate", "--input", input.to_str().unwrap(), "--processor-cmd", "x"]).0, 2, "missing project exit 2");
+    assert_eq!(capture(&dir, &base).0, 0, "control: well-formed invocation parses");
+    let mut both = base.to_vec();
+    both.extend(["--source-dir", "x"]);
+    assert_eq!(capture(&dir, &both).0, 2, "input XOR source-dir");
+    let mut unknown = base.to_vec();
+    unknown.extend(["--aply", "true"]);
+    assert_eq!(capture(&dir, &unknown).0, 2, "unknown typo'd flag exit 2");
+    let mut two_proc = base.to_vec();
+    two_proc.extend(["--openai-compat-url", "http://127.0.0.1:1/x", "--model", "m"]);
+    assert_eq!(capture(&dir, &two_proc).0, 2, "exactly one processor");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consolidate_strips_cross_project_audience_by_default() {
+    let dir = tmpdir("sneak");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    // Adversarial processor: hallucinates a cross-project audience.
+    let sneak = write_mock_processor(&dir, "sneak.sh", r#"{
+      "evidence": [{"title": "t", "text": "private memory content", "scope": "", "occurred_at": "2026-01-01"}],
+      "lessons": [{"category": "user", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": ["other-project", "public"], "supports_evidence_indices": [0]}]
+    }"#);
+    let (code, out, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", sneak.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "apply succeeds: {err}");
+    assert!(out.contains("\"spooled\": 2"), "evidence + lesson spooled: {out}");
+    // Every spooled lesson must carry EMPTY audience — private memory can
+    // never leak cross-project on an LLM hallucination alone.
+    let mut found_lesson = false;
+    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
+        if doc["kind"] == "lesson" {
+            found_lesson = true;
+            assert_eq!(doc["payload"]["audience"], json!([]), "audience stripped: {}", serde_json::to_string(&doc).unwrap());
+        }
+    }
+    assert!(found_lesson, "lesson spooled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consolidate_deterministic_ids_regenerate_for_same_input() {
+    let dir = tmpdir("idem-ids");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+    let args = [
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ];
+    let (c1, _, _) = capture(&dir, &args);
+    assert_eq!(c1, 0);
+    let first: Vec<String> = std::fs::read_dir(spool.join("events")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    assert_eq!(first.len(), 3, "three records spooled");
+    // Second run on identical input derives identical ids — no new files.
+    let (c2, _, _) = capture(&dir, &args);
+    assert_eq!(c2, 0);
+    let second: Vec<String> = std::fs::read_dir(spool.join("events")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    assert_eq!(second.len(), 3, "no duplicate spool files");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- end-to-end with a real server ----------
+
+struct Server {
+    child: Child,
+    rest: String,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+    }
+}
+
+fn spawn_server(dir: &Path) -> Server {
+    // ganesh-server is a sibling binary in the workspace target dir.
+    let capture_bin = env!("CARGO_BIN_EXE_ganesh-capture");
+    let server_bin = Path::new(capture_bin).parent().unwrap().join("ganesh-server");
+    assert!(server_bin.exists(), "ganesh-server binary must be built (cargo test --workspace)");
+    let policy = dir.join("policy.json");
+    std::fs::write(&policy, serde_json::to_string_pretty(&json!({
+        "keys": {
+            "gk-e2e-agent": { "installation": "agent-a", "projects": ["proj-a"] },
+            "gk-e2e-owner": { "installation": "owner", "projects": ["proj-a"], "owner": true }
+        }
+    })).unwrap()).unwrap();
+    let mut child = Command::new(server_bin)
+        .arg("--db").arg(dir.join("t.db"))
+        .arg("--bind").arg("127.0.0.1:0")
+        .arg("--policy").arg(&policy)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn server");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("server readiness line");
+    let addr = line.trim().strip_prefix("listening ").expect("listening").to_string();
+    Server { child, rest: format!("http://{addr}") }
+}
+
+fn post(rest: &str, path: &str, key: &str, body: Value) -> (u16, Value) {
+    let mut req = ureq::post(&format!("{rest}{path}"));
+    if !key.is_empty() {
+        req = req.set("X-Ganesh-Key", key);
+    }
+    match req.send_json(body) {
+        Ok(r) => (r.status(), r.into_json::<Value>().unwrap_or(json!({}))),
+        Err(ureq::Error::Status(code, r)) => (code, r.into_json::<Value>().unwrap_or(json!({}))),
+        Err(e) => (599, json!({"error": format!("{e}")})),
+    }
+}
+
+#[test]
+fn consolidate_apply_end_to_end_and_idempotent_rerun() {
+    let dir = tmpdir("e2e");
+    let server = spawn_server(&dir);
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+
+    let args = [
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ];
+    let (c1, out1, err1) = capture(&dir, &args);
+    assert_eq!(c1, 0, "apply spools: {err1}");
+    assert!(out1.contains("\"spooled\": 3"), "three records spooled: {out1}");
+
+    // Flush through the real delivery path — offline durability is the
+    // spool's job, the server dedupes by event id.
+    let (fc, fout, ferr) = capture_env(&dir, &["flush", "--spool", spool.to_str().unwrap(), "--url", &server.rest], &[("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(fc, 0, "flush succeeds: {ferr} {fout}");
+
+    // Records are live in brief and search.
+    let (bs, brief) = post(&server.rest, "/v1/brief", "gk-e2e-owner", json!({"project": "proj-a"}));
+    assert_eq!(bs, 200);
+    let brief_txt = serde_json::to_string(&brief).unwrap();
+    assert!(brief_txt.contains("finish migration"), "checkpoint visible in brief");
+    let (ss, search) = post(&server.rest, "/v1/search", "gk-e2e-owner", json!({"project": "proj-a", "query": "schema pin regeneration"}));
+    assert_eq!(ss, 200);
+    let search_txt = serde_json::to_string(&search).unwrap();
+    assert!(search_txt.contains("schema pin") || search_txt.contains("regenerat"), "lesson visible in search");
+
+    // Re-run consolidate on identical input + flush: the service must report
+    // already_accepted and the brief must not duplicate.
+    let (c2, _, _) = capture(&dir, &args);
+    assert_eq!(c2, 0);
+    let (fc2, fout2, _) = capture_env(&dir, &["flush", "--spool", spool.to_str().unwrap(), "--url", &server.rest], &[("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(fc2, 0);
+    assert!(fout2.contains("already") || fout2.contains("0"), "replay deduped: {fout2}");
+    let (_, brief2) = post(&server.rest, "/v1/brief", "gk-e2e-owner", json!({"project": "proj-a"}));
+    let b2 = serde_json::to_string(&brief2).unwrap();
+    assert_eq!(b2.matches("finish migration").count(), 1, "zero duplicate memories: {b2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

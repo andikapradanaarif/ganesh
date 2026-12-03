@@ -1,0 +1,16 @@
+# ganesh-server systemd --user template — placeholders only, zero real paths
+# or secrets. Replace __HOME__ (sed example in docs/personal-setup.md) and
+# create ~/.ganesh/server.env with the model dir exports before enabling.
+[Unit]
+Description=Ganesh personal second-memory server
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-__HOME__/.ganesh/server.env
+ExecStart=__HOME__/.local/bin/ganesh-server --db __HOME__/.ganesh/ganesh.db --bind 127.0.0.1:4315 --policy __HOME__/.ganesh/policy.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
