@@ -222,6 +222,33 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
             };
             let _ = tier2::write_evidence(&mut store, &spec, "scale-bench", &owned, &owned);
         }
+        // Tier-2 checkpoints and lessons: unverified status needs no support
+        // grounding, keeping the synthetic builder simple while still mixing
+        // tier-2 metadata rows into the eligibility and recall measurements.
+        for i in 0..10 {
+            let project = PROJECTS[i % PROJECTS.len()];
+            let cp: tier2::CheckpointSpec = serde_json::from_value(json!({
+                "event_id": format!("scale-cp-{i}"),
+                "project": project,
+                "objective": format!("scale checkpoint objective {i}"),
+                "completed_work": synth_text(&mut rng, 50),
+                "verification_status": "unverified",
+            }))
+            .expect("checkpoint spec");
+            let _ = tier2::write_checkpoint(&mut store, &cp, "scale-bench", &owned, &owned);
+            let ls: tier2::LessonSpec = serde_json::from_value(json!({
+                "event_id": format!("scale-ls-{i}"),
+                "project": project,
+                "category": "task",
+                "use_when": "scale measurements",
+                "check_locally": "yes",
+                "what_was_tried": synth_text(&mut rng, 25),
+                "outcome": synth_text(&mut rng, 15),
+                "verification_status": "unverified",
+            }))
+            .expect("lesson spec");
+            let _ = tier2::write_lesson(&mut store, &ls, "scale-bench", &owned, &owned);
+        }
         println!("  store built: {total_passages} passages across {n_revisions} revisions in {:.1?}", build_start.elapsed());
         report["build"] = json!({"passages": total_passages, "revisions": n_revisions, "seconds": build_start.elapsed().as_secs_f64()});
     }
