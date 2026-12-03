@@ -285,4 +285,31 @@ mod dense_cache_tests {
             "purged revision passages must never appear in the cached matrix: {rows:?}"
         );
     }
+
+    #[test]
+    fn dense_cache_invalidates_on_external_connection_mutation() {
+        // PRAGMA data_version is the other half of the validity token: a
+        // commit through a DIFFERENT connection on the same database file
+        // must invalidate even though this connection's mutation generation
+        // never moved — operator tooling and multi-process writers are real.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("ganesh-dcext-{}-{nanos}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).expect("mem");
+        let t0 = cache_fresh_token(&store);
+        assert_eq!(cache_fresh_token(&store), t0, "control: unmutated hits");
+        // External connection writes a content row directly.
+        let ext = rusqlite::Connection::open(&path).expect("external connection");
+        ext.execute(
+            "INSERT INTO audit_events (ts, event, revision, detail) VALUES ('2026-01-01', 'probe', 'ext-r1', 'external write')",
+            [],
+        )
+        .expect("external insert");
+        drop(ext);
+        let t1 = cache_fresh_token(&store);
+        assert_ne!(t1, t0, "external-connection commit must invalidate via data_version");
+        assert_eq!(t1.0, t0.0, "local generation does not move for external writes — the data version carries it");
+        assert!(t1.1 != t0.1, "PRAGMA data_version must advance after an external commit");
+        let _ = std::fs::remove_file(&path);
+    }
 }
