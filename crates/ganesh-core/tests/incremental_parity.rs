@@ -147,9 +147,14 @@ fn incremental_indexing_uses_canonical_source_title() {
     // for BOTH revisions' passages.
     let store = Store::open(&dir).expect("reopen");
     let cfg = ganesh_core::search::RetrievalConfig::default();
+    // FTS-isolated probe (PR #229 re-review): dense recall enters candidates
+    // into fusion even when nothing matches lexically, so a candidate count
+    // over the full pipeline is NOT an FTS assertion. qvec=None skips the
+    // dense scan entirely, and strict top_k=3 keeps the conversational 2-hop
+    // entity expansion (top_k > 3 only) out of the measurement — what remains
+    // is exactly the lexical/FTS candidate set.
     let probe = |q: &str| -> usize {
-        let qvec = ganesh_core::embed::embed_query(q);
-        let view = ganesh_core::search::fetch_phase(&store, q, qvec.as_deref(), &projects, "2026-01-02", 10, "", &cfg);
+        let view = ganesh_core::search::fetch_phase(&store, q, None, &projects, "2026-01-02", 3, "", &cfg);
         view.0.map(|v| v.candidates.len()).unwrap_or(0)
     };
     // The candidate pool for the canonical title token must be nonempty; the
