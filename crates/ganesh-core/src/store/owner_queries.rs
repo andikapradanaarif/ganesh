@@ -501,6 +501,25 @@ pub fn redact_token(text: &str, key: &str, label: &str) -> String {
 pub fn redact_leaked_keys(store: &Store, key_labels: &[(String, String)]) -> Result<usize, StoreError> {
     let mut redacted = 0usize;
     for (key, label) in key_labels {
+        // Embedding rows embed the author in their input context (PR #229
+        // review): redacting canonical rows without regenerating these
+        // vectors leaves key-derived derived state — and rebuild only fills
+        // MISSING rows, so the stale vectors must be deleted to force
+        // regeneration. Model-less deployments skip deletion: the vectors
+        // could never be regenerated and would be lost outright.
+        if crate::embed::available() {
+            let mut stmt = store.conn.prepare("SELECT revision FROM revisions WHERE author = ?1")?;
+            let revs: Vec<String> = stmt
+                .query_map(params![key], |r| r.get(0))?
+                .flatten()
+                .collect();
+            for rev in &revs {
+                store.conn.execute(
+                    "DELETE FROM embeddings WHERE passage_id IN (SELECT id FROM passages WHERE revision = ?1)",
+                    params![rev],
+                )?;
+            }
+        }
         redacted += store
             .conn
             .execute("UPDATE revisions SET author = ?1 WHERE author = ?2", params![label, key])

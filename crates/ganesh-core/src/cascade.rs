@@ -235,4 +235,30 @@ mod tests {
         assert_eq!(precise.seen.lock().unwrap().as_slice(), &[3]);
         assert_eq!(out, vec![3.0, 4.0, 5.0]);
     }
+
+    #[test]
+    fn unrescored_floor_clears_temporal_boost() {
+        // Round-6 regression: the downstream temporal boost (default 1.5) is
+        // added to rescored and un-rescored candidates alike. A floor only
+        // 1.0 below the minimum stage-2 score lets a temporally matching
+        // un-rescored candidate jump above precisely rescored ones — the
+        // floor must subtract the boost as well.
+        let fast = Arc::new(MockReranker::new("fast-b", vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0]));
+        let precise = Arc::new(MockReranker::new("precise-b", vec![4.0, 4.2]));
+        let c = CascadeReranker::new(fast, precise, 2);
+        let out = c.score_batch("q", &pool(5)).expect("scores");
+        // positions 0,1 rescored to 4.0/4.2; positions 2.. un-rescored.
+        let min_rescored = out[0].min(out[1]);
+        let boost: f32 = std::env::var("GANESH_TEMPORAL_BOOST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.5);
+        for (i, v) in out.iter().enumerate().skip(2) {
+            assert!(
+                v + boost < min_rescored,
+                "un-rescored position {i} plus maximum temporal boost ({}) must stay below the minimum rescored score: {} + {} !< {}",
+                boost, v, boost, min_rescored
+            );
+        }
+    }
 }

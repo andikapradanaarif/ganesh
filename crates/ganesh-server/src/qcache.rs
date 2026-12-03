@@ -242,4 +242,53 @@ mod tests {
         let guard = cache.inner.lock().unwrap();
         assert_eq!(guard.0.len(), 0, "data_version-advanced entries purged");
     }
+
+    fn big_response(text_len: usize) -> ganesh_core::types::SearchResponse {
+        let mut r = response();
+        r.passages = vec![ganesh_core::types::PassageHit {
+            passage_id: "p".into(),
+            article_id: "a".into(),
+            revision: "r".into(),
+            rank: 1,
+            text: "x".repeat(text_len),
+            citation: "c".into(),
+            section: String::new(),
+            scope: String::new(),
+            provenance: String::new(),
+            effective_from: String::new(),
+            effective_until: String::new(),
+        }];
+        r
+    }
+
+    #[test]
+    fn byte_budget_evicts_oversized_accumulation() {
+        // Round-6 regression: the entry-count bound alone let unbounded
+        // verbatim passage text accumulate without limit. Small entries
+        // survive; byte-heavy churn must evict FIFO once the budget bites.
+        let c = QueryCache::new();
+        // Sanity: small entries accumulate within the count bound.
+        for i in 0..4 {
+            let mut k = key(1, 1);
+            k.query = format!("small-{i}");
+            c.insert(k, response());
+        }
+        let mut probe0 = key(1, 1);
+        probe0.query = "small-0".to_string();
+        assert!(c.get(&probe0).is_some(), "small entries within budget survive");
+        // Each ~17MB response: four exceed the 64MB budget — the earliest
+        // must be evicted even though the count cap is nowhere near.
+        let big = 17 * 1024 * 1024;
+        for i in 10..14 {
+            let mut k = key(1, 1);
+            k.query = format!("big-{i}");
+            c.insert(k, big_response(big));
+        }
+        let mut probe = key(1, 1);
+        probe.query = "big-10".to_string();
+        assert!(c.get(&probe).is_none(), "oldest over-budget entry must be evicted");
+        probe = key(1, 1);
+        probe.query = "big-13".to_string();
+        assert!(c.get(&probe).is_some(), "newest within-budget entry survives");
+    }
 }

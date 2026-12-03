@@ -90,3 +90,16 @@ pub fn test_embedding_vectors(store: &Store) -> std::collections::BTreeMap<Strin
     }
     out
 }
+
+/// Count FTS rows matching a raw token — redaction regression probes assert
+/// the bearer material is gone from the derived index, not just canonical rows.
+pub fn test_fts_match_count(store: &Store, token: &str) -> i64 {
+    store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM passages_fts WHERE instr(index_text, ?1) > 0",
+            params![token],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+}
