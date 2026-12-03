@@ -134,6 +134,14 @@ fn sibling_binary(name: &str) -> std::path::PathBuf {
     exe.parent().unwrap().join(name)
 }
 
+/// Tier-2 field-cap-safe synthetic text: the 400-byte per-field validation
+/// cap rejects 50-word synth text (measured: up to ~440 bytes), which is how
+/// the pre-fix bench silently lost its checkpoint writes. Truncate to a
+/// conservative byte budget with headroom for multibyte-safe char boundaries.
+fn cap_field(s: &str) -> String {
+    s.chars().take(300).collect()
+}
+
 fn spawn_server(db: &std::path::Path, policy: &std::path::Path) -> Server {
     let mut child = Command::new(sibling_binary("ganesh-server"))
         .arg("--db").arg(db)
@@ -244,7 +252,7 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
                 "event_id": format!("scale-cp-{i}"),
                 "project": project,
                 "objective": format!("scale checkpoint objective {i}"),
-                "completed_work": synth_text(&mut rng, 50),
+                "completed_work": cap_field(&synth_text(&mut rng, 50)),
                 "verification_status": "unverified",
             }))
             .expect("checkpoint spec");
@@ -253,10 +261,11 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
                 "event_id": format!("scale-ls-{i}"),
                 "project": project,
                 "category": "task",
-                "use_when": "scale measurements",
+                "use_when": "Use when scale-bench regression measurements are needed",
                 "check_locally": "yes",
-                "what_was_tried": synth_text(&mut rng, 25),
-                "outcome": synth_text(&mut rng, 15),
+                "scope": "scale-bench",
+                "what_was_tried": cap_field(&synth_text(&mut rng, 25)),
+                "outcome": cap_field(&synth_text(&mut rng, 15)),
                 "verification_status": "unverified",
             }))
             .expect("lesson spec");
