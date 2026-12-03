@@ -71,7 +71,7 @@ impl QueryKey {
 
 const CAPACITY: usize = 256;
 
-pub(crate) struct QueryCache {
+pub struct QueryCache {
     inner: Mutex<(HashMap<QueryKey, ganesh_core::types::SearchResponse>, VecDeque<QueryKey>)>,
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
