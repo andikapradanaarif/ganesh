@@ -13,7 +13,8 @@
 //!   - import_rows_tx: deliberately crate-private (round-3 finding 2) — it exposes
 //!     a raw rusqlite::Connection and must never re-enter the public surface.
 //!   - QaModel: renamed to LocalQaVerifier (acknowledged break, owner decision pending).
-use ganesh_core::store::AccessCtx as _;
+//!   - AccessCtx: dead API surface removed in #226 — never constructed anywhere,
+//!     existed only because this probe pinned it.
 use ganesh_core::store::EligibilityAnalysis as _;
 use ganesh_core::store::ImportOutcome as _;
 use ganesh_core::store::OwnerRevisionRow as _;

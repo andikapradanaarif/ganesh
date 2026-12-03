@@ -13,22 +13,6 @@ pub fn permitted(_caller: &str, scope: &str) -> bool {
 
 // ============================ M2 lifecycle ============================
 
-/// Caller context for one access decision. `projects` are resolved strictly
-/// from credentials/policy — never from request parameters.
-#[derive(Debug, Clone)]
-pub struct AccessCtx {
-    /// Permitted project scopes for this caller (always includes "public").
-    pub projects: Vec<String>,
-}
-
-
-impl AccessCtx {
-    pub fn public_only() -> Self {
-        AccessCtx { projects: vec!["public".to_string()] }
-    }
-}
-
-
 /// Revision metadata needed for eligibility decisions.
 #[derive(Debug, Clone)]
 pub struct RevisionMeta {

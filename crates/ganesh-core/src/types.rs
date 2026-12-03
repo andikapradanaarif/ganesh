@@ -82,6 +82,10 @@ pub struct Manifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchRequest {
     pub query: String,
+    /// Informational label only — deserialized for envelope compatibility and
+    /// then dropped: nothing in the server reads, logs, or acts on it, and it
+    /// must never widen access (identity derives exclusively from the
+    /// credential store). Retained in the wire format for existing clients.
     #[serde(default)]
     pub caller: Option<String>,
     /// Credential key resolved against the server policy. Never self-asserted
