@@ -74,17 +74,33 @@ fn map_err(e: Tier2Error) -> (StatusCode, Json<Value>) {
     }
 }
 
-/// Honest index health for write receipts: since issue #228 the FTS, entity
-/// and embedding rows commit atomically inside the write transaction itself
-/// — a committed write is indexed by construction, and a failed one never
-/// commits — so the post-write whole-database rebuild is gone (at 50k
-/// passages it stalled every write for seconds). The receipt's index_status
-/// keeps its contract: healthy unless some earlier degradation is sticky.
-fn current_index_status(state: &AppState) -> &'static str {
+/// Honest index health for write receipts (PR #229 review): since issue #228
+/// the FTS, entity and embedding rows commit atomically inside the write
+/// transaction itself, so "rebuilt" is never the truthful label — nothing was
+/// rebuilt. The status is derived from ACTUAL COMMITTED STATE of the new
+/// revision, not propagation trust: embedding rows either exist or they do
+/// not. In require-mode a transient inference failure fails the write itself;
+/// in model-tolerant deployments the receipt must say what it is.
+fn index_status_for(state: &AppState, store: &ganesh_core::store::Store, revision: &str) -> &'static str {
     if state.index_degraded.load(std::sync::atomic::Ordering::Relaxed) {
-        "degraded"
+        return "degraded";
+    }
+    let gap = store.revision_embedding_gap(revision);
+    if ganesh_core::embed::available() {
+        if gap {
+            // Embedder loaded yet rows missing: transient inference failure —
+            // dense recall is silently incomplete for this revision until a
+            // Store::rebuild_index() repair. Never claim health here.
+            "degraded-embedding-incomplete"
+        } else {
+            "incremental"
+        }
+    } else if gap {
+        // Intentionally model-less deployment: lexical indexing is complete,
+        // dense recall is absent by configuration, not by failure.
+        "lexical-only-no-embedder"
     } else {
-        "rebuilt"
+        "incremental"
     }
 }
 
@@ -110,7 +126,7 @@ pub async fn evidence_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_evidence(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = current_index_status(&state);
+            let index_status = index_status_for(&state, &guard, &r.revision);
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),
@@ -129,7 +145,7 @@ pub async fn checkpoint_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_checkpoint(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = current_index_status(&state);
+            let index_status = index_status_for(&state, &guard, &r.revision);
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),
@@ -163,7 +179,7 @@ pub async fn lesson_handler(
     let mut guard = crate::lock_store(&state)?;
     match tier2::write_lesson(&mut guard, &spec, &auth.actor, &auth.owned, &auth.projects) {
         Ok(r) => {
-            let index_status = current_index_status(&state);
+            let index_status = index_status_for(&state, &guard, &r.revision);
             Ok(Json(receipt_json(&r, index_status)))
         }
         Err(e) => Err(map_err(e)),

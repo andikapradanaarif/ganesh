@@ -381,7 +381,10 @@ async fn search_handler(
         };
         // Scope resolution and the cache validity token share one short
         // lock: the token must describe exactly the store state the scope
-        // derivation saw.
+        // derivation saw. The fetch below REVALIDATES this token under its
+        // own lock (PR #229 review): a write committing between the two
+        // acquisitions otherwise mixes pre-write scopes with post-write rows
+        // — neither the correct pre-write nor post-write answer.
         let (scope, token) = {
             let guard = lock_store(&state2)?;
             let scope = match &explicit_scope {
@@ -390,12 +393,13 @@ async fn search_handler(
             };
             (scope, guard.storage_version_token())
         };
+        let mut token = token;
         // Generation-keyed query cache (issue #228): a hit is bit-identical
         // to recomputation by key construction — store generation, data
         // version, query, sorted resolved projects, as_of, scope, top_k and
         // active model identities. Delivery telemetry is outside this
         // boundary (the handler records it identically for hits and misses).
-        let cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, &state2.model_identities);
+        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, &state2.model_identities);
         if let Some(cached) = state2.qcache.get(&cache_key) {
             return Ok(cached);
         }
@@ -404,7 +408,30 @@ async fn search_handler(
         let qvec = ganesh_core::embed::embed_query(&query);
         let view = {
             let guard = lock_store(&state2)?;
-            ganesh_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &scope, &cfg)
+            // Consistent-snapshot revalidation: if a write committed since
+            // the scope derivation, the derived scope describes a different
+            // generation than the rows fetch would read. Re-derive under THIS
+            // held lock instead, so scope and rows always describe one
+            // generation; the cache key below then keys on the generation the
+            // response was actually computed from.
+            let live_token = guard.storage_version_token();
+            let (fetch_scope, fetch_token) = if live_token == token {
+                (scope.clone(), token)
+            } else {
+                let fs = match &explicit_scope {
+                    Some(s) => s.clone(),
+                    None => query_scope_of(&query, &ganesh_core::store::distinct_scopes(&guard)),
+                };
+                (fs, live_token)
+            };
+            token = fetch_token;
+            cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, &state2.model_identities);
+            // A concurrent request may already have computed this generation:
+            // a hit here is exact, and costs one hash lookup.
+            if let Some(cached) = state2.qcache.get(&cache_key) {
+                return Ok(cached);
+            }
+            ganesh_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg)
         };
         let out = match view.0 {
             Some(v) => ganesh_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),

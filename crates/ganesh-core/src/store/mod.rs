@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use std::fmt;
 
 // Persistence submodules are crate-private: the public API is exactly the
@@ -164,11 +164,32 @@ impl Store {
     /// cover same-connection writes (generation) and external writes (data
     /// version) — a hit on a matching token is always fresh. The data-version
     /// read failing closed yields a never-matching token, not a stale hit.
+    /// True when any passage of the revision lacks an embedding row (PR #229
+    /// review): post-write truthfulness for receipts — actual committed state,
+    /// not propagation trust. In intentionally model-less deployments every
+    /// revision has the gap; callers compose that with embed::availability.
+    pub fn revision_embedding_gap(&self, revision: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM passages p WHERE p.revision = ?1
+                 AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.passage_id = p.id)",
+                params![revision],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(true)
+    }
+
     pub fn storage_version_token(&self) -> (u64, i64) {
-        let dv: i64 = self
-            .conn
-            .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .unwrap_or(-1);
+        // Fail-closed means NEVER CACHEABLE (PR #229 review): a static -1
+        // fallback would make repeated pragma failures share one token and
+        // therefore match each other. A never-repeating negative sentinel
+        // makes every failure token unique — nothing validates or inserts
+        // against a store whose versioning cannot be observed.
+        let dv: i64 = self.conn.query_row("PRAGMA data_version", [], |row| row.get(0)).unwrap_or_else(|_| {
+            static SENTINEL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+            SENTINEL.fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+        });
         (self.mutation_gen.get(), dv)
     }
 }

@@ -76,6 +76,21 @@ impl QueryKey {
 
 const CAPACITY: usize = 256;
 
+/// Drop every entry keyed to a superseded token (PR #229 review): generation
+/// and data-version are monotonic, so a mismatched entry is permanently dead
+/// — it can never be served again. Logical invalidation alone is not enough
+/// for a memory-retention store: entries carry verbatim passage text, and
+/// deletion/revocation semantics must cover derived copies. Since every
+/// search passes through get() with the current token, the first read after
+/// any mutation physically drops the stale copies rather than merely
+/// ceasing to serve them.
+fn purge_stale(guard: &mut (HashMap<QueryKey, ganesh_core::types::SearchResponse>, VecDeque<QueryKey>), current: &QueryKey) {
+    if guard.0.keys().any(|k| k.gen != current.gen || k.data_version != current.data_version) {
+        guard.0.retain(|k, _| k.gen == current.gen && k.data_version == current.data_version);
+        guard.1.retain(|k| k.gen == current.gen && k.data_version == current.data_version);
+    }
+}
+
 pub struct QueryCache {
     inner: Mutex<(HashMap<QueryKey, ganesh_core::types::SearchResponse>, VecDeque<QueryKey>)>,
     hits: std::sync::atomic::AtomicU64,
@@ -95,7 +110,8 @@ impl QueryCache {
     /// permanently wedge search. A dropped-inconsistency here costs at most
     /// an entry, never correctness — keys self-invalidate on mutation.
     pub(crate) fn get(&self, key: &QueryKey) -> Option<ganesh_core::types::SearchResponse> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        purge_stale(&mut guard, key);
         let hit = guard.0.get(key).cloned();
         match &hit {
             Some(_) => self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -106,6 +122,7 @@ impl QueryCache {
 
     pub(crate) fn insert(&self, key: QueryKey, response: ganesh_core::types::SearchResponse) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        purge_stale(&mut guard, &key);
         let (map, order) = &mut *guard;
         if map.contains_key(&key) {
             return;
@@ -126,5 +143,67 @@ impl QueryCache {
             self.hits.load(std::sync::atomic::Ordering::Relaxed),
             self.misses.load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(gen: u64, dv: i64) -> QueryKey {
+        QueryKey::new((gen, dv), "q", &["p".to_string()], "2026-01-02", "", 3, "m")
+    }
+
+    fn response() -> ganesh_core::types::SearchResponse {
+        ganesh_core::types::SearchResponse {
+            status: "ok".into(),
+            query: "q".into(),
+            passages: vec![],
+            confidence: "high".into(),
+            top_margin: None,
+            effective_time: "t".into(),
+            qa_margin: None,
+            idf_union_coverage: None,
+            qa_passages: None,
+        }
+    }
+
+    #[test]
+    fn stale_entries_are_physically_dropped_not_merely_unserved() {
+        // PR #229 review: deletion/revocation semantics must cover derived
+        // copies — a mismatched-generation entry is permanently dead and must
+        // be dropped, not just skipped.
+        let cache = QueryCache::new();
+        cache.insert(key(1, 1), response());
+        cache.insert(key(1, 1), response());
+        {
+            let guard = cache.inner.lock().unwrap();
+            assert_eq!(guard.0.len(), 1, "same key dedups");
+        }
+        // Generation advances (mutation). The very next read touching the
+        // cache must physically purge the pre-mutation entry.
+        assert!(cache.get(&key(2, 1)).is_none());
+        let guard = cache.inner.lock().unwrap();
+        assert_eq!(guard.0.len(), 0, "stale entries dropped on first post-mutation observation");
+        assert!(guard.1.is_empty(), "eviction order purged consistently");
+    }
+
+    #[test]
+    fn entries_survive_when_token_unchanged() {
+        let cache = QueryCache::new();
+        cache.insert(key(1, 1), response());
+        assert!(cache.get(&key(1, 1)).is_some(), "same-token hit survives purge");
+        let guard = cache.inner.lock().unwrap();
+        assert_eq!(guard.0.len(), 1);
+    }
+
+    #[test]
+    fn external_data_version_advance_purges_too() {
+        // External-connection writes bump only data_version: equally dead.
+        let cache = QueryCache::new();
+        cache.insert(key(1, 1), response());
+        assert!(cache.get(&key(1, 2)).is_none());
+        let guard = cache.inner.lock().unwrap();
+        assert_eq!(guard.0.len(), 0, "data_version-advanced entries purged");
     }
 }

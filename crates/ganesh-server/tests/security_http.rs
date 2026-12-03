@@ -1349,3 +1349,35 @@ fn query_cache_key_is_injective_over_project_sets() {
     assert!(!split_body.contains("comma-secret-r1"),
         "key-split has no visibility into project 'a,b' — the secret must never leak, cached or otherwise");
 }
+
+#[test]
+fn write_receipts_report_truthful_index_status_never_rebuilt() {
+    // PR #229 review: hot-path rebuilds are gone, so "rebuilt" is never a
+    // truthful receipt label. Status must reflect actual committed state.
+    let (server, _db) = boot("truthful-status");
+    let rest = server.rest.clone();
+    let (sc, receipt) = post_key(&rest, "/v1/checkpoints", "key-alpha", json!({
+        "event_id": "cp-truth-1", "project": "alpha",
+        "objective": "truthful status probe objective",
+        "completed_work": "truthful status probe completed work body",
+        "verification_status": "unverified",
+    }));
+    assert_eq!(sc, 200, "checkpoint accepted: {receipt}");
+    let status = receipt["index_status"].as_str().expect("index_status present");
+    assert_ne!(status, "rebuilt", "nothing was rebuilt — the label is never truthful post-#228");
+    assert!(
+        status == "incremental" || status == "lexical-only-no-embedder" || status == "degraded-embedding-incomplete",
+        "status must be one of the truthful states, got {status}"
+    );
+    // The harness spawns the server with cwd = workspace root, so the server
+    // sees the embedder exactly when the artifact files exist in the repo —
+    // the test-process OnceLock is NOT a valid proxy (different cwd). Derive
+    // the expectation from artifact presence, which decides server-side
+    // resolution identically.
+    let artifacts_present = workspace_root().join("fixtures/embedder-model/model-int8.onnx").exists();
+    let expected = if artifacts_present { "incremental" } else { "lexical-only-no-embedder" };
+    assert_eq!(
+        status, expected,
+        "status must agree with the server's actual embedder configuration (artifacts present: {artifacts_present})"
+    );
+}

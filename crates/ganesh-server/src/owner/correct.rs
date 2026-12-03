@@ -509,10 +509,19 @@ pub async fn correct_revision_handler(
             // can fail, so the degraded-window the old whole-database rebuild
             // opened is closed by construction. The receipt still reports the
             // sticky degradation flag honestly for unrelated failures.
+            // Truthful status from committed state (PR #229 review) — same
+            // derivation as the tier-2 write receipts: never "rebuilt".
             let index_status = if state.index_degraded.load(std::sync::atomic::Ordering::Relaxed) {
                 "degraded"
             } else {
-                "rebuilt"
+                let gap = guard.revision_embedding_gap(&new_revision);
+                if ganesh_core::embed::available() {
+                    if gap { "degraded-embedding-incomplete" } else { "incremental" }
+                } else if gap {
+                    "lexical-only-no-embedder"
+                } else {
+                    "incremental"
+                }
             };
             Ok(Json(json!({
                 "status": "corrected",

@@ -59,7 +59,20 @@ pub(crate) fn index_passage_derived(
 /// Transaction-scoped insertion core shared by `import_snapshot` and composed
 /// writes (inline evidence + tier-2 record committing atomically). Validation
 /// is the caller's responsibility — see `validate_import`.
-pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<(), StoreError> {
+/// Embedding outcome of an import (PR #229 review): the distinction is
+/// load-bearing for honest write receipts. `Written` — rows committed.
+/// `EmbedderUnavailable` — intentionally model-less deployment, nothing to
+/// write. `Failed` — embedder present but inference returned nothing: rows
+/// are missing until a manual `rebuild_index()` repair or restart, and the
+/// receipt must say so instead of claiming health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportEmbedding {
+    Written,
+    EmbedderUnavailable,
+    Failed,
+}
+
+pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportEmbedding, StoreError> {
     let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
     let passages = segment::segment(text);
     let actual = citation::sha256_hex(bytes);
@@ -152,6 +165,7 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
         }
         // Dense embeddings for hybrid recall: embedded view carries the
         // metadata context header; stored verbatim text stays untouched.
+        let mut embedding_outcome = ImportEmbedding::EmbedderUnavailable;
         if crate::embed::available() {
             let rendered: Vec<String> = passages
                 .iter()
@@ -213,9 +227,29 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                         )?;
                     }
                 }
+                embedding_outcome = ImportEmbedding::Written;
+            } else {
+                // The embedder is loaded but inference returned nothing — the
+                // passages commit lexically indexed yet dense-invisible until
+                // repair. Truthful receipts depend on this distinction.
+                embedding_outcome = ImportEmbedding::Failed;
             }
         }
-    Ok(())
+        // Require-mode (PR #229 review): a transient inference failure must
+        // not silently commit a dense-invisible write — fail the transaction
+        // so the caller retries instead of losing the passages from dense
+        // recall until manual rebuild repair.
+        if embedding_outcome == ImportEmbedding::Failed
+            && std::env::var("GANESH_REQUIRE_EMBEDDER").ok().as_deref() == Some("1")
+        {
+            return Err(StoreError::SchemaMismatch {
+                detail: format!(
+                    "embedding inference failed for revision {} with GANESH_REQUIRE_EMBEDDER=1 — write rolled back, retry or repair the embedder",
+                    entry.revision
+                ),
+            });
+        }
+    Ok(embedding_outcome)
 }
 
 /// Typed tier-2 metadata carried into a correction import. Owner corrections
@@ -353,7 +387,7 @@ impl Store {
             segment::segment(text).len()
         };
         let tx = self.conn.transaction()?;
-        import_rows_tx(&tx, entry, bytes, extra)?;
+        let _ = import_rows_tx(&tx, entry, bytes, extra)?;
         if let Some(m) = tier2_meta {
             // Typed-boundary invariant enforcement: this API is the boundary
             // future consumers use, so the metadata must be internally
