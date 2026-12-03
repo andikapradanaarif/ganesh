@@ -5,10 +5,37 @@ use super::*;
 /// Delete one revision and its derived rows (passages, citations, embeddings)
 /// under the retention policy. Returns the number of passages removed.
 pub fn delete_revision(store: &Store, revision: &str) -> Result<usize, StoreError> {
+    delete_revision_with_actor(store, revision, "")
+}
+
+
+/// Actor-attributed variant for the owner API: identical purge semantics to
+/// `delete_revision`, but the audit detail records WHO deleted and WHY —
+/// `"{actor_detail} — {n} passages removed"`, the same attribution shape as
+/// `delete_source` and `withdraw_revision`. The actor label is the policy
+/// identity plus optional owner reason, never a credential. Empty actor
+/// detail preserves the exact pre-existing audit text, so callers that have
+/// no actor context (cascade inside `delete_source`) are byte-identical.
+pub fn delete_revision_with_actor(store: &Store, revision: &str, actor_detail: &str) -> Result<usize, StoreError> {
     let tx = store.conn.unchecked_transaction()?;
-    let n = delete_revision_rows(&tx, revision)?;
+    let n = delete_revision_rows_audited(&tx, revision, actor_detail)?;
     tx.commit()?;
     Ok(n)
+}
+
+
+/// The owning project of a revision, keyed on pure existence rather than
+/// visibility: withdrawal and revocation hide a revision from every listing
+/// while ownership persists. Deletion authority must key on this — gating on
+/// `list_revisions` would deadlock retention compliance exactly when an owner
+/// withdraws first and purges later. Returns None when the revision does not
+/// exist at all (including already-purged tombstones: a purged revision has
+/// no owner left to authorize against, and re-deletion is a no-op 404).
+pub fn revision_owner_project(store: &Store, revision: &str) -> Option<String> {
+    store.conn
+        .prepare("SELECT project FROM revisions WHERE revision = ?1")
+        .and_then(|mut stmt| stmt.query_row(params![revision], |row| row.get::<_, String>(0)))
+        .ok()
 }
 
 
@@ -21,6 +48,13 @@ pub fn delete_revision(store: &Store, revision: &str) -> Result<usize, StoreErro
 /// requires deletion to cover derived copies of content, and candidate
 /// materialization joins against canonical passages regardless.
 pub(crate) fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<usize, StoreError> {
+    delete_revision_rows_audited(conn, revision, "")
+}
+
+
+/// Row deletion with actor-attributed audit text; see
+/// `delete_revision_with_actor` for the attribution contract.
+pub(crate) fn delete_revision_rows_audited(conn: &Connection, revision: &str, actor_detail: &str) -> Result<usize, StoreError> {
     let pids: Vec<String> = {
         let mut stmt = conn.prepare("SELECT id FROM passages WHERE revision = ?1")?;
         stmt.query_map(params![revision], |row| row.get(0))
@@ -63,9 +97,14 @@ pub(crate) fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<
     // retention contract as tombstones: linkage survives, content does not.
     conn.execute("UPDATE usage_events SET detail = '[purged]' WHERE revision = ?1 AND detail != ''", params![revision])?;
     conn.execute("DELETE FROM revisions WHERE revision = ?1", params![revision])?;
+    let audit_detail = if actor_detail.is_empty() {
+        format!("{n} passages removed")
+    } else {
+        format!("{actor_detail} — {n} passages removed")
+    };
     conn.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'delete', ?2, ?3)",
-        params![crate::types::now_iso(), revision, format!("{n} passages removed")],
+        params![crate::types::now_iso(), revision, audit_detail],
     )?;
     Ok(n)
 }

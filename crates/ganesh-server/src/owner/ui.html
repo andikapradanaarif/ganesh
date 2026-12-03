@@ -210,6 +210,7 @@ async function openRev(id) {
     <div style="margin:14px 0">
       <button class="act primary" onclick="openEditor()">correct / narrow</button>
       <button class="act danger" onclick="withdraw()">withdraw</button>
+      <button class="act danger" onclick="deleteRevision()">delete revision</button>
       <button class="act danger" onclick="deleteSource()">delete source “${esc(r.article_id)}”</button>
     </div>
     <div id="editor">
@@ -266,6 +267,22 @@ async function withdraw() {
     method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify({}),
   });
   openRev(CUR);
+}
+async function deleteRevision() {
+  // Per-revision purge: the retention primitive for one lesson out of a stream
+  // or one backing evidence item — the source-wide delete is deliberately a
+  // separate, heavier action. Tombstones preserve supersession linkage, so
+  // purging an intermediate revision cannot resurrect retired content.
+  if (!confirm("DELETE revision " + CUR + "? passages, embeddings, citations and tier-2 metadata are purged and usage details redacted; supersession linkage survives as a tombstone. This cannot be undone.")) return;
+  const reason = prompt("reason (recorded in the audit trail, optional):", "") || "";
+  const params = reason ? { reason: reason } : {};
+  const r = await api("/v1/revisions/" + encodeURIComponent(CUR) + "?" + qs(params), { method: "DELETE" });
+  if (r.status !== 200) {
+    document.getElementById("detail").innerHTML = '<div class="empty">' + esc(r.body.error || ("error " + r.status)) + '</div>';
+    return;
+  }
+  document.getElementById("detail").innerHTML = '<div class="empty">revision deleted: ' + esc(CUR) + " — " + (r.body.passages_purged||0) + " passages purged</div>";
+  CUR = null; loadList();
 }
 async function deleteSource() {
   const r0 = await api("/v1/revisions/" + encodeURIComponent(CUR) + "?" + qs({}));

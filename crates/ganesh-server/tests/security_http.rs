@@ -967,3 +967,217 @@ fn fixed_point_authority_resolution_never_ships_any_loser() {
             "no loser of any claim ships at top_k={top_k} — fixed point, not one pass: {s}");
     }
 }
+
+
+// ---------- DELETE /v1/revisions/:id — selective per-revision purge ----------
+
+/// Write one backed lesson through the owner-authenticated tier-2 API; returns
+/// the lesson revision id.
+fn write_lesson(rest: &str, key: &str, event_id: &str, project: &str, use_when: &str, supports: &[&str]) -> String {
+    let (st, body) = post_key(rest, "/v1/lessons", key, json!({
+        "event_id": event_id, "project": project, "category": "task", "scope": "ops",
+        "use_when": use_when,
+        "check_locally": "check the assumption first",
+        "what_was_tried": "tried without the check",
+        "outcome": "the check prevented the failure",
+        "verification_status": "observed", "supports": supports,
+    }));
+    assert_eq!(st, 200, "lesson accepted: {body}");
+    body["revision"].as_str().expect("lesson revision").to_string()
+}
+
+#[test]
+fn selective_revision_purge_leaves_sibling_lessons_intact() {
+    // The retention-granularity gap this endpoint closes: two lessons in the
+    // same ls-<project> stream — purging ONE must leave the sibling fully
+    // retrievable while the purged one vanishes from every surface (brief,
+    // citation open, tier2_meta, usage detail), across a server restart.
+    let dir = tmpdir("selpurge");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("ev-a1", "ev-art", "alpha", "", ""), "zinc argon pendulum the backing evidence fact alpha");
+        store.rebuild_index().expect("rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+    let l1 = write_lesson(&server.rest, "key-alpha", "evt-sp-1", "alpha", "Use when ordering deploys alpha one", &["ev-a1"]);
+    let l2 = write_lesson(&server.rest, "key-alpha", "evt-sp-2", "alpha", "Use when ordering deploys alpha two", &["ev-a1"]);
+
+    // Control: both lessons in the brief.
+    let (_, pre) = post_key(&server.rest, "/v1/brief", "key-alpha", json!({"project": "alpha"}));
+    let pre_txt = serde_json::to_string(&pre).unwrap();
+    assert!(pre_txt.contains("alpha one") && pre_txt.contains("alpha two"), "both lessons present pre-purge: {pre_txt}");
+
+    // Citation control: deleted lesson's citation opens pre-purge.
+    let store = Store::open(&db).expect("open db");
+    let tok = ganesh_core::store::citation_token_for_revision(&store, &l1).expect("citation token for l1");
+    drop(store);
+    let (cst, _) = get_key(&server.rest, &format!("/v1/citations/{tok}"), "key-alpha");
+    assert_eq!(cst, 200, "citation opens pre-purge");
+
+    // The purge: exactly one revision.
+    let (st, resp) = del_key(&server.rest, &format!("/v1/revisions/{l1}?reason=retention+test"), "key-alpha");
+    assert_eq!(st, 200, "owner purge succeeds: {resp}");
+    assert_eq!(resp["status"].as_str(), Some("deleted"));
+    assert!(resp["passages_purged"].as_u64().unwrap_or(0) > 0, "passages purged count positive: {resp}");
+
+    // Every surface of the purged lesson is gone.
+    let store = Store::open(&db).expect("open db");
+    assert!(!ganesh_core::store::revision_exists(&store, &l1), "revision row purged");
+    assert!(ganesh_core::store::tier2_meta_row(&store, &l1).is_none(), "tier2_meta purged with the lesson");
+    drop(store);
+    let (cst2, _) = get_key(&server.rest, &format!("/v1/citations/{tok}"), "key-alpha");
+    assert_eq!(cst2, 404, "citation open 404 after purge, got {cst2}");
+
+    // Usage ledger rows keep their shape but user detail is redacted.
+    {
+        let store = Store::open(&db).expect("open db");
+        let rows = ganesh_core::store::usage_event_rows(&store);
+        for row in rows.iter().filter(|r| r.2 == l1) {
+            assert!(row.5.is_empty() || row.5 == "[purged]", "usage detail redacted, got: {}", row.5);
+        }
+    }
+
+    // RESTART persistence: boot a second server on the same db file.
+    drop(server);
+    let server2 = spawn_server(&db, &policy);
+    let (_, post) = post_key(&server2.rest, "/v1/brief", "key-alpha", json!({"project": "alpha"}));
+    let post_txt = serde_json::to_string(&post).unwrap();
+    assert!(!post_txt.contains("alpha one"), "purged lesson stays purged across restart: {post_txt}");
+    assert!(post_txt.contains("alpha two"), "sibling lesson survives selective purge intact: {post_txt}");
+}
+
+#[test]
+fn withdrawn_revision_remains_purgeable_no_compliance_deadlock() {
+    // Withdrawal hides a revision from every listing — authority keyed on
+    // visibility would deadlock retention compliance. The owner withdraws,
+    // then purges the now-invisible revision successfully.
+    let (server, _db) = &boot("wdpurge");
+    let (wst, _) = post_key(&server.rest, "/v1/revisions/alpha-private-r1/withdraw", "key-alpha", json!({"reason": "retract first"}));
+    assert_eq!(wst, 200, "withdraw succeeds");
+    // Confirm invisibility: the detail view no longer resolves.
+    let (gst, _) = get_key(&server.rest, "/v1/revisions/alpha-private-r1", "key-alpha");
+    assert_ne!(gst, 200, "withdrawn revision invisible in the owner UI surface");
+    // The purge must still succeed — retention compliance cannot be deadlocked.
+    let (st, resp) = del_key(&server.rest, "/v1/revisions/alpha-private-r1", "key-alpha");
+    assert_eq!(st, 200, "withdrawn revision purgeable by owner: {resp}");
+}
+
+#[test]
+fn intermediate_revision_purge_preserves_tombstone_chain() {
+    // r1 <- r2 <- r3 all full revisions: purging intermediate r2 must not
+    // resurrect r1 (the tombstone preserves supersession linkage), and
+    // re-importing r2 with different bytes stays rejected forever.
+    let dir = tmpdir("chainpurge");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("chain-r1", "chain-art", "alpha", "", ""), "chainwords antique violet the original retired line");
+        let mut e2 = entry("chain-r2", "chain-art", "alpha", "", "");
+        e2.supersedes = Some("chain-r1".into());
+        imp(&mut store, e2, "chainwords antique violet the intermediate replacement line");
+        let mut e3 = entry("chain-r3", "chain-art", "alpha", "", "");
+        e3.supersedes = Some("chain-r2".into());
+        imp(&mut store, e3, "chainwords antique violet the current live replacement line");
+        store.rebuild_index().expect("rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+    let (st, resp) = del_key(&server.rest, "/v1/revisions/chain-r2?reason=intermediate+purge", "key-alpha");
+    assert_eq!(st, 200, "intermediate purge succeeds: {resp}");
+
+    // r1 must not resurrect: current reads carry only the live head r3.
+    let (_, search) = post_key(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "chainwords antique violet line", "top_k": 3
+    }));
+    let stxt = serde_json::to_string(&search).unwrap();
+    assert!(stxt.contains("current live replacement"), "live head still reads: {stxt}");
+    assert!(!stxt.contains("original retired line"), "r1 must not resurrect after intermediate purge: {stxt}");
+
+    // Tombstone enforcement: mismatched reimport rejected, exact bytes allowed.
+    {
+        let mut store = Store::open(&db).expect("open");
+        let mut e = entry("chain-r2", "chain-art", "alpha", "", "");
+        let diff = "completely different bytes for the intermediate id";
+        e.sha256 = sha256_hex(diff.as_bytes());
+        e.bytes = diff.len() as u64;
+        assert!(store.import_snapshot(&e, diff.as_bytes()).is_err(), "mismatched reimport rejected via tombstone digest");
+    }
+}
+
+#[test]
+fn purging_backing_evidence_fails_dependent_lessons_closed() {
+    // Cross-project dependency: a beta lesson grounded on alpha evidence.
+    // Purging the evidence must fail the lesson CLOSED everywhere — the
+    // dangling support reference means the grounding requirement can never
+    // again be satisfied.
+    let dir = tmpdir("failclosed");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open");
+        imp(&mut store, entry("ev-cross", "ev-art", "alpha", "beta", ""), "garnet moth satellite the cross project backing evidence");
+        store.rebuild_index().expect("rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+    write_lesson(&server.rest, "key-beta-owner", "evt-fc-1", "beta", "Use when beta depends on alpha evidence", &["ev-cross"]);
+
+    let (_, pre) = post_key(&server.rest, "/v1/brief", "key-beta-owner", json!({"project": "beta"}));
+    assert!(serde_json::to_string(&pre).unwrap().contains("beta depends on alpha evidence"), "lesson present pre-purge: {pre}");
+
+    let (st, resp) = del_key(&server.rest, "/v1/revisions/ev-cross?reason=evidence+retracted+entirely", "key-alpha");
+    assert_eq!(st, 200, "evidence purge succeeds: {resp}");
+
+    let (_, post) = post_key(&server.rest, "/v1/brief", "key-beta-owner", json!({"project": "beta"}));
+    assert!(!serde_json::to_string(&post).unwrap().contains("beta depends on alpha evidence"),
+        "dependent lesson fails closed after backing evidence purge: {post}");
+    // Control: the lesson content itself still exists — it is fail-closed
+    // ineligibility, not cascade deletion. Retention deletion never cascades
+    // into other projects' material.
+    let store = Store::open(&db).expect("open db");
+    let lessons = ganesh_core::store::list_revisions(&store, &["beta".to_string()], "", "", "", "");
+    assert!(lessons.iter().any(|r| r.article_id.starts_with("ls-")), "dependent lesson row survives as ineligible, not cascade-deleted");
+}
+
+#[test]
+fn revision_purge_authority_is_oracle_free() {
+    // Cross-project owner and share recipient: oracle-free 404 — existence and
+    // ownership are indistinguishable. Non-owner credential and anonymous: 403.
+    let (server, _db) = &boot("purgeauth");
+    // beta owner attacking alpha-owned private revision: 404, not 403.
+    let (st, _) = del_key(&server.rest, "/v1/revisions/alpha-private-r1", "key-beta-owner");
+    assert_eq!(st, 404, "cross-project owner gets oracle-free 404, got {st}");
+    // beta non-owner key holding only read grants on the shared revision: 403 first
+    // (not an owner credential at all).
+    let (st2, _) = del_key(&server.rest, "/v1/revisions/alpha-shared-r1", "key-beta");
+    assert_eq!(st2, 403, "non-owner credential rejected 403, got {st2}");
+    // anonymous: 403.
+    let (st3, _) = del_key(&server.rest, "/v1/revisions/alpha-shared-r1", "");
+    assert_eq!(st3, 403, "anonymous rejected 403, got {st3}");
+    // public revision, owned by nobody in this policy: 404 even for owners.
+    let (st4, _) = del_key(&server.rest, "/v1/revisions/pub-r1", "key-alpha");
+    assert_eq!(st4, 404, "public revision not deletable without explicit public ownership, got {st4}");
+    // Owner success control.
+    let (st5, _) = del_key(&server.rest, "/v1/revisions/alpha-private-r1", "key-alpha");
+    assert_eq!(st5, 200, "owner purge control succeeds, got {st5}");
+}
+
+#[test]
+fn revision_purge_audit_records_actor_reason_never_keys() {
+    // The audit record carries the policy identity and owner-supplied reason —
+    // never the raw bearer key, in the database or any response.
+    let (server, db) = &boot("purgeaudit");
+    let (st, resp) = del_key(&server.rest, "/v1/revisions/alpha-private-r1?reason=compliance+request+42", "key-alpha");
+    assert_eq!(st, 200, "purge succeeds: {resp}");
+    let store = Store::open(db).expect("open db");
+    let rows = ganesh_core::store::audit_event_rows(&store);
+    let delete_rows: Vec<_> = rows.iter().filter(|(ev, _)| ev == "delete").collect();
+    assert_eq!(delete_rows.len(), 1, "exactly one delete audit event: {rows:?}");
+    let detail = &delete_rows[0].1;
+    assert!(detail.contains("compliance request 42"), "owner reason recorded: {detail}");
+    assert!(detail.contains("laptop-a"), "policy identity recorded: {detail}");
+    assert!(detail.contains("passages removed"), "purge magnitude recorded: {detail}");
+    assert!(!detail.contains("key-alpha"), "raw bearer key must never persist: {detail}");
+    assert!(!serde_json::to_string(&resp).unwrap().contains("key-alpha"), "response carries no key material");
+}
