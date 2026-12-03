@@ -20,6 +20,7 @@ pub fn delete_revision_with_actor(store: &Store, revision: &str, actor_detail: &
     let tx = store.conn.unchecked_transaction()?;
     let n = delete_revision_rows_audited(&tx, revision, actor_detail)?;
     tx.commit()?;
+    store.note_content_mutation();
     Ok(n)
 }
 
@@ -139,6 +140,7 @@ pub fn delete_source(store: &Store, article_id: &str, actor_detail: &str) -> Res
         ],
     )?;
     tx.commit()?;
+    store.note_content_mutation();
     Ok((nrevs, total_passages))
 }
 

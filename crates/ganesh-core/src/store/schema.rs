@@ -108,6 +108,27 @@ impl Store {
                detail TEXT NOT NULL DEFAULT ''
              );",
         )?;
+        // Derived retrieval state and hot-path indexes are created up front so
+        // incremental write-time indexing (issue #228) always has its target
+        // tables ready — the write transaction cannot fail halfway through
+        // derived indexing because a table was missing. `rebuild_index` still
+        // drops and recreates the FTS/entity tables wholesale for bulk repair;
+        // these IF NOT EXISTS statements are inert whenever it has run. The
+        // plain-column indexes are pure query-planning state: every consumer
+        // either orders explicitly or reduces rows into order-invariant sets,
+        // so results are bit-identical — only the scan cost changes.
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(passage_id UNINDEXED, index_text);
+             CREATE TABLE IF NOT EXISTS passage_entities(entity TEXT NOT NULL, passage_id TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_passage_entities_entity ON passage_entities(entity);
+             CREATE INDEX IF NOT EXISTS idx_revisions_article ON revisions(article_id);
+             CREATE INDEX IF NOT EXISTS idx_passages_revision ON passages(revision);
+             CREATE INDEX IF NOT EXISTS idx_supports_claim ON supports(claim_revision);
+             CREATE INDEX IF NOT EXISTS idx_supports_support ON supports(support_revision);
+             CREATE INDEX IF NOT EXISTS idx_revocations_rev_project ON revocations(revision, project);
+             CREATE INDEX IF NOT EXISTS idx_tier2_meta_revision ON tier2_meta(revision);
+             CREATE INDEX IF NOT EXISTS idx_usage_events_revision ON usage_events(revision);",
+        )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
         // columns and would otherwise silently degrade every read.
         let cols: Vec<String> = {
@@ -142,6 +163,10 @@ impl Store {
         if !tcols.is_empty() && !tcols.iter().any(|c| c == "bytes") {
             conn.execute("ALTER TABLE revision_tombstones ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0", [])?;
         }
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            mutation_gen: std::cell::Cell::new(0),
+            dense_cache: std::cell::RefCell::new(None),
+        })
     }
 }

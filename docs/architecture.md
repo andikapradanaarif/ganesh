@@ -46,6 +46,7 @@ Rules that keep the graph honest:
 | `store/import.rs` | `import_snapshot` digest verification, idempotency, typed correction import (`import_snapshot_with_tier2_meta` + `Tier2MetaWrite`) |
 | `store/eligibility.rs` | Visibility/effective-window/supersession/supports computation — in SQL before retrieval |
 | `store/delete.rs` | Retention purge: `delete_source`, `delete_revision`, `delete_revision_with_actor`, tombstone writes |
+| `store/dense_cache.rs` | Generation-keyed flat dense matrix cache — zero per-row allocation in dense recall |
 | `store/owner_queries.rs` | Read models for the owner API (lists, audit, timelines, usage rows) |
 | `search/` | Retrieval pipeline: recall (BM25 + dense), RRF fusion, rerank, selection, coverage metrics |
 | `accept/` | Evidence-sufficiency decision (`decide`) — see below |
@@ -89,6 +90,7 @@ Every PR must preserve these. They are ordered roughly by blast radius.
 | 8 | **The crate-API surface is compile-pinned.** `tests/api_probe.rs` fails to build if any pre-refactor public item loses visibility. | `crates/ganesh-core/tests/api_probe.rs` |
 | 9 | **Frozen artifacts are immutable.** Fixtures, `evidence/`, `EVALUATION-*.md`, retrieval/acceptance thresholds (RRF k=60, Jaccard 0.7, QA tau 0.0, IDF 0.75) are never tuned in place. New material means new directories, manifests, and freeze commits. | AGENTS.md, conformance tests |
 | 10 | **Certified models gate certified runs.** `GANESH_REQUIRE_EMBEDDER/RERANKER/QA_VERIFIER=1` turn silent degradation into fatal exit 2. Reports embed model identity lines; substituting weights invalidates comparability. | server/bench startup |
+| 11 | **Derived caches are generation-keyed, never TTL-keyed.** The dense matrix cache and the server search-response cache key on `(mutation generation, PRAGMA data_version)`: same-connection content writes bump the generation at commit; external-connection commits advance the data version. Delivery telemetry (`usage_events`) and audit rows deliberately do not bump the generation — they are never read by retrieval, and counting them would invalidate on every search. A cache hit is bit-identical to recomputation by key construction. | `store/dense_cache.rs`, `store/mod.rs` (`note_content_mutation`), server `qcache.rs` |
 
 ## Contributor pre-PR self-adversarial checklist
 

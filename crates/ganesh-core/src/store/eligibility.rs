@@ -81,6 +81,53 @@ pub fn visible_to(store: &Store, meta: &RevisionMeta, projects: &[String]) -> bo
 }
 
 
+/// Bulk revocation load for eligibility computation (issue #228): the
+/// per-revision revocation SQL inside `visible_to` cost one round-trip per
+/// (revision, granting-project) pair — quadratic read amplification at scale.
+/// `None` means the load itself failed, in which case the caller must fail
+/// closed: assuming zero revocations would fail OPEN, inverting the
+/// authorization direction of every revocation in the store.
+pub(crate) fn load_revocations(store: &Store) -> Option<std::collections::HashSet<(String, String)>> {
+    let mut stmt = store
+        .conn
+        .prepare("SELECT revision, project FROM revocations")
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .ok()?;
+    let mut out = std::collections::HashSet::new();
+    for r in rows {
+        out.insert(r.ok()?);
+    }
+    Some(out)
+}
+
+
+/// Set-based visibility: identical decision logic to `visible_to` — same
+/// granting-source collection, same ordering, same revocation semantics —
+/// evaluated against the bulk-loaded revocation set with zero SQL. The
+/// public `visible_to` keeps its signature for single-revision callers
+/// (citation opens); the batch path must never pay per-row round-trips.
+pub(crate) fn visible_to_with_revocations(
+    meta: &RevisionMeta,
+    projects: &[String],
+    revocations: &std::collections::HashSet<(String, String)>,
+) -> bool {
+    let mut sources: Vec<String> = Vec::new();
+    if meta.project == "public" || csv_contains(&meta.audience, "public") {
+        sources.push("public".to_string());
+    }
+    for p in projects {
+        if meta.project == *p || csv_contains(&meta.audience, p) {
+            sources.push(p.clone());
+        }
+    }
+    sources.sort();
+    sources.dedup();
+    sources.iter().any(|src| !revocations.contains(&(meta.revision.clone(), src.clone())))
+}
+
+
 /// Every revision row in the store with its lifecycle metadata.
 pub fn all_revision_meta(store: &Store) -> Vec<RevisionMeta> {
     let mut stmt = match store.conn.prepare(
@@ -199,35 +246,45 @@ pub(crate) fn eligibility_compute(store: &Store, projects: &[String], as_of: Opt
 pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str, depth: usize) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
     let temporal = |m: &RevisionMeta| as_of.is_none_or(|a| temporal_ok(m, a));
     let all = all_revision_meta(store);
-    let mut base: std::collections::HashMap<String, RevisionMeta> = std::collections::HashMap::new();
-    for m in &all {
-        if !visible_to(store, m, projects) {
-            continue;
+    // Bulk-loaded revocations (issue #228): one scan per eligibility
+    // computation instead of two SQL round-trips per revision. A load failure
+    // fails CLOSED — an empty eligible set — because proceeding under assumed
+    // zero revocations would silently un-revoke every restricted revision.
+    let revocations = match load_revocations(store) {
+        Some(r) => r,
+        None => {
+            return (
+                std::collections::HashMap::new(),
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            )
         }
-        if !temporal(m) {
-            continue;
-        }
-        base.insert(m.revision.clone(), m.clone());
-    }
-    // Supersession is computed over the scope-UNFILTERED base: a narrowing
-    // correction (full supersession with narrowed scope) retracts its
-    // predecessor everywhere even though the successor itself serves only
-    // its own scope. Scope visibility filtering happens after supersession.
-    let mut scope_filtered = base.clone();
-    if !query_scope.is_empty() {
-        scope_filtered.retain(|_, m| m.scope.is_empty() || m.scope.eq_ignore_ascii_case(query_scope));
-    }
-    let mut base = scope_filtered;
-    // shadow for the passes below: supersession looks at the unfiltered set
-    let unfiltered = {
+    };
+    // O(1) revision lookup for the supersession chain walk; revisions are
+    // primary-keyed unique, so the index cannot diverge from the scan.
+    let meta_index: std::collections::HashMap<&str, &RevisionMeta> =
+        all.iter().map(|m| (m.revision.as_str(), m)).collect();
+    // Visible+temporal set computed ONCE: the pre-fix code scanned `all` twice
+    // (once for the scope-filtered base, once for the identical unfiltered
+    // set), doubling the per-revision revocation cost it was already paying.
+    let unfiltered: std::collections::HashMap<String, RevisionMeta> = {
         let mut u = std::collections::HashMap::new();
         for m in &all {
-            if visible_to(store, m, projects) && temporal(m) {
+            if visible_to_with_revocations(m, projects, &revocations) && temporal(m) {
                 u.insert(m.revision.clone(), m.clone());
             }
         }
         u
     };
+    // Supersession is computed over the scope-UNFILTERED base: a narrowing
+    // correction (full supersession with narrowed scope) retracts its
+    // predecessor everywhere even though the successor itself serves only
+    // its own scope. Scope visibility filtering happens after supersession.
+    let mut base = unfiltered.clone();
+    if !query_scope.is_empty() {
+        base.retain(|_, m| m.scope.is_empty() || m.scope.eq_ignore_ascii_case(query_scope));
+    }
     // Supersession pass, transitive and chain-aware with PER-LINK scope
     // testing: walk the supersedes chain backward, but crossing each link
     // requires THAT link's supersession to apply in the query scope — tested
@@ -262,8 +319,8 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
         map
     };
     let meta_of = |rev: &str| -> Option<RevisionMeta> {
-        if let Some(m) = all.iter().find(|m| m.revision == rev) {
-            return Some(m.clone());
+        if let Some(m) = meta_index.get(rev) {
+            return Some((*m).clone());
         }
         tombstone_links.get(rev).map(|(target, mode, scope)| RevisionMeta {
             revision: rev.to_string(),
@@ -342,25 +399,50 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
     // cycles (including self-support) never enter the grounded set, so a
     // claim leaning only on cyclic support fails closed. Computed as a
     // forward fixed point over the surviving base.
+    // Worklist algorithm over reverse dependency edges (PR #229 review
+    // round 6): the naive fixed point re-scans every revision per pass, so
+    // a linear dependent-support chain in adverse hash order grounded one
+    // revision per pass — O(N²). Reverse edges make each grounding propagate
+    // directly to its dependents: every edge is examined at most once,
+    // O(V + E). Semantics are unchanged: grounded means no support links or
+    // at least one support itself grounded; cycles never enter the set.
     let mut grounded: std::collections::HashSet<String> = std::collections::HashSet::new();
-    loop {
-        let mut progress = false;
-        for rev in base.keys() {
-            if grounded.contains(rev) {
-                continue;
-            }
-            let ok = match support_links.get(rev) {
-                None => true,
-                Some(sups) if sups.is_empty() => true,
-                Some(sups) => sups.iter().any(|sup| *sup != *rev && grounded.contains(sup)),
-            };
-            if ok {
+    let mut dependents: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut worklist: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    for rev in base.keys() {
+        match support_links.get(rev) {
+            None => {
                 grounded.insert(rev.clone());
-                progress = true;
+                worklist.push_back(rev.clone());
+            }
+            Some(sups) if sups.is_empty() => {
+                grounded.insert(rev.clone());
+                worklist.push_back(rev.clone());
+            }
+            Some(sups) => {
+                for sup in sups {
+                    if *sup != *rev {
+                        dependents.entry(sup.clone()).or_default().push(rev.clone());
+                    }
+                }
             }
         }
-        if !progress {
-            break;
+    }
+    while let Some(rev) = worklist.pop_front() {
+        if let Some(deps) = dependents.get(&rev) {
+            for dep in deps.clone() {
+                if grounded.contains(&dep) {
+                    continue;
+                }
+                let ok = match support_links.get(&dep) {
+                    Some(sups) => sups.iter().any(|sup| *sup != dep && grounded.contains(sup)),
+                    _ => true,
+                };
+                if ok {
+                    grounded.insert(dep.clone());
+                    worklist.push_back(dep);
+                }
+            }
         }
     }
     // Tier-2 cross-project publication grounding. A published lesson lives in

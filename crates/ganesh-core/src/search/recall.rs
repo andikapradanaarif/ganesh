@@ -170,23 +170,20 @@ impl CorpusView {
             // question structure and word order intact, matching how passages
             // are embedded. Stemmed/alphabetized term-soup destroys both.
             if let Some(qvec) = qvec {
+                // Generation-keyed dense matrix cache (issue #228): the flat
+                // vectors are scanned slice-wise with zero per-row heap
+                // allocation. Row order is the SQLite scan order the uncached
+                // path used, so the stable sort below breaks ties identically.
                 let mut scored: Vec<(String, f32)> = Vec::new();
-                if let Ok(mut estmt) = store.conn.prepare(
-                    "SELECT e.passage_id, e.vector, p.revision FROM embeddings e JOIN passages p ON e.passage_id = p.id",
-                ) {
-                    if let Ok(erows) = estmt.query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?))
-                    }) {
-                        for row in erows.flatten() {
-                            let (pid, blob, rev) = row;
-                            if !eligible_revs.contains_key(&rev) {
+                {
+                    let matrix = store.dense_matrix();
+                    if let Some(m) = matrix.as_ref() {
+                        for (pid, rev, start, len) in &m.rows {
+                            if !eligible_revs.contains_key(rev) {
                                 continue;
                             }
-                            let vec: Vec<f32> = blob
-                                .as_chunks::<4>().0.iter()
-                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                .collect();
-                            scored.push((pid, crate::embed::dot(qvec, &vec)));
+                            let slice = &m.flat[*start..*start + *len];
+                            scored.push((pid.clone(), crate::embed::dot(qvec, slice)));
                         }
                     }
                 }

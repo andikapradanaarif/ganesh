@@ -5,10 +5,144 @@ use rusqlite::{params, Connection};
 use super::*;
 
 
+
+/// Single-passage derived-index insertion — the ONE source of truth for how a
+/// passage enters `passages_fts` and `passage_entities`. Shared verbatim by
+/// bulk rebuild and incremental import-time indexing (issue #228) so the two
+/// paths cannot drift: same `stemmed_index_text_meta` inputs, same salient
+/// entity extraction over text plus author.
+/// Passage context feeding the derived indexer: the same metadata inputs
+/// both indexing paths assemble — grouped because the parameter list would
+/// otherwise invite argument-order drift between the two call sites.
+pub(crate) struct DerivedPassage<'a> {
+    pub passage_id: &'a str,
+    pub title: &'a str,
+    pub section: &'a str,
+    pub text: &'a str,
+    pub occurred: &'a str,
+    pub source_type: &'a str,
+    pub author: &'a str,
+}
+
+pub(crate) fn index_passage_derived(
+    conn: &Connection,
+    p: &DerivedPassage<'_>,
+) -> Result<(), StoreError> {
+    let passage_id = p.passage_id;
+    let (title, section, text, occurred, source_type, author) =
+        (p.title, p.section, p.text, p.occurred, p.source_type, p.author);
+    let index_text = crate::search::stemmed_index_text_meta(title, section, text, occurred, source_type, author);
+    conn.execute(
+        "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
+        params![passage_id, index_text],
+    )?;
+    // Derived entity-passage graph (zero-LLM, deterministic): salient
+    // proper nouns/years extracted from the passage text plus the
+    // speaker/author metadata power cross-session evidence linking at
+    // query time.
+    let empty_q: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ents = crate::search::salient_entities(text, &empty_q);
+    for extra in crate::search::salient_entities(author, &empty_q) {
+        if !ents.contains(&extra) {
+            ents.push(extra);
+        }
+    }
+    for ent in ents {
+        conn.execute(
+            "INSERT INTO passage_entities (entity, passage_id) VALUES (?1, ?2)",
+            params![ent, passage_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Transaction-scoped insertion core shared by `import_snapshot` and composed
 /// writes (inline evidence + tier-2 record committing atomically). Validation
 /// is the caller's responsibility — see `validate_import`.
-pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<(), StoreError> {
+/// Embedding outcome of an import (PR #229 review): the distinction is
+/// load-bearing for honest write receipts. `Written` — rows committed.
+/// `EmbedderUnavailable` — intentionally model-less deployment, nothing to
+/// write. `Failed` — embedder present but inference returned nothing: rows
+/// are missing until a manual `rebuild_index()` repair or restart, and the
+/// receipt must say so instead of claiming health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportEmbedding {
+    Written,
+    EmbedderUnavailable,
+    Failed,
+}
+
+/// Transaction-end watermark certification (PR #229 review): the embed_dim /
+/// embed_model watermarks certify the WHOLE embedding table, so they may only
+/// be initialized when the transaction can prove whole-table completeness —
+/// zero canonical passages missing rows and zero rows of foreign width.
+/// Mid-transaction initialization is inherently unsound: a composed write
+/// (inline evidence + checkpoint) imports several revisions into one commit,
+/// and the first import cannot know whether a later import's embedding will
+/// fail. Callers invoke this once, immediately before commit, after ALL of
+/// the transaction's imports — at that point every revision of the composed
+/// write is visible in the table and the count is truthful. When completeness
+/// does not hold, the watermark is simply never initialized here: establishment
+/// falls to validated rebuild / startup validation, exactly as documented.
+pub fn certify_embedding_watermark_tx(tx: &Connection, tx_revisions: &[&str]) -> Result<(), StoreError> {
+    let dim = crate::embed::model_dim();
+    if dim == 0 {
+        return Ok(());
+    }
+    let has_dim = tx
+        .query_row("SELECT 1 FROM kv_meta WHERE key = 'embed_dim'", [], |_| Ok(()))
+        .is_ok();
+    if has_dim {
+        return Ok(());
+    }
+    // Provenance proof (PR #229 review round 6): width and completeness can
+    // never establish that pre-existing rows belong to the ACTIVE vector
+    // space — a same-dimension model swap is exactly the case the watermark
+    // exists to detect, and byte width is blind to it. Certification is
+    // sound only when every passage in the table was written inside THIS
+    // transaction by the active backend — in practice the fresh-store first
+    // write. Anything with pre-existing rows of unknown provenance is left
+    // to validated rebuild, never certified here.
+    let placeholders = tx_revisions.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let foreign: i64 = if tx_revisions.is_empty() {
+        1
+    } else {
+        let sql = format!("SELECT COUNT(*) FROM passages WHERE revision NOT IN ({placeholders})");
+        let mut stmt = tx.prepare(&sql)?;
+        let count: i64 = stmt.query_row(rusqlite::params_from_iter(tx_revisions.iter()), |r| r.get(0))?;
+        count
+    };
+    if foreign > 0 {
+        return Ok(());
+    }
+    let missing: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM passages p LEFT JOIN embeddings e ON e.passage_id = p.id WHERE e.passage_id IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    if missing > 0 {
+        return Ok(());
+    }
+    let malformed: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
+        params![(dim * 4) as i64],
+        |r| r.get(0),
+    )?;
+    if malformed > 0 {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
+        params![dim.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
+        params![crate::embed::model_hash()],
+    )?;
+    Ok(())
+}
+
+pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportEmbedding, StoreError> {
     let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
     let passages = segment::segment(text);
     let actual = citation::sha256_hex(bytes);
@@ -20,6 +154,19 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                 entry.article_id, entry.title, entry.publisher, entry.url,
                 entry.revision_url, entry.license, entry.retrieved, entry.family
             ],
+        )?;
+        // Canonical source metadata (PR #229 review): the sources upsert is
+        // first-write-wins (ON CONFLICT DO NOTHING), so entry.title is NOT
+        // necessarily the canonical title when revisions of one article carry
+        // differing manifest titles. The full rebuild joins sources.title —
+        // read it back inside this transaction and use it for every derived
+        // input (FTS, entities, embedding context), or incremental state and
+        // rebuild state diverge and search behavior would change merely
+        // because a repair/startup rebuild ran.
+        let canonical_title: String = tx.query_row(
+            "SELECT title FROM sources WHERE article_id = ?1",
+            params![entry.article_id],
+            |r| r.get(0),
         )?;
         let now = crate::types::now_iso();
         // A (re)imported revision supersedes any deletion tombstone of the
@@ -67,9 +214,28 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                 "INSERT INTO citations (token, passage_id) VALUES (?1, ?2)",
                 params![citation::token_for(&id), id],
             )?;
+            // Incremental derived indexing (issue #228): the FTS and entity
+            // rows commit atomically with the passage itself, so single-record
+            // writes never need the whole-database rebuild that used to stall
+            // every write at scale. Same helper, same inputs as the bulk
+            // rebuild — occurred_at matches the COALESCE('') the rebuild
+            // query applies to the nullable column.
+            index_passage_derived(
+                tx,
+                &DerivedPassage {
+                    passage_id: &id,
+                    title: &canonical_title,
+                    section: &section,
+                    text: &p.text,
+                    occurred: entry.occurred_at.as_deref().unwrap_or(""),
+                    source_type: &entry.source_type,
+                    author: &entry.author,
+                },
+            )?;
         }
         // Dense embeddings for hybrid recall: embedded view carries the
         // metadata context header; stored verbatim text stays untouched.
+        let mut embedding_outcome = ImportEmbedding::EmbedderUnavailable;
         if crate::embed::available() {
             let rendered: Vec<String> = passages
                 .iter()
@@ -79,7 +245,7 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                         entry.occurred_at.as_deref().unwrap_or(""),
                         &entry.source_type,
                         &entry.author,
-                        &entry.title,
+                        &canonical_title,
                         &section,
                         &p.text,
                     )
@@ -94,9 +260,29 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
                         params![id, blob],
                     )?;
                 }
+                embedding_outcome = ImportEmbedding::Written;
+            } else {
+                // The embedder is loaded but inference returned nothing — the
+                // passages commit lexically indexed yet dense-invisible until
+                // repair. Truthful receipts depend on this distinction.
+                embedding_outcome = ImportEmbedding::Failed;
             }
         }
-    Ok(())
+        // Require-mode (PR #229 review): a transient inference failure must
+        // not silently commit a dense-invisible write — fail the transaction
+        // so the caller retries instead of losing the passages from dense
+        // recall until manual rebuild repair.
+        if embedding_outcome == ImportEmbedding::Failed
+            && std::env::var("GANESH_REQUIRE_EMBEDDER").ok().as_deref() == Some("1")
+        {
+            return Err(StoreError::SchemaMismatch {
+                detail: format!(
+                    "embedding inference failed for revision {} with GANESH_REQUIRE_EMBEDDER=1 — write rolled back, retry or repair the embedder",
+                    entry.revision
+                ),
+            });
+        }
+    Ok(embedding_outcome)
 }
 
 /// Typed tier-2 metadata carried into a correction import. Owner corrections
@@ -234,7 +420,7 @@ impl Store {
             segment::segment(text).len()
         };
         let tx = self.conn.transaction()?;
-        import_rows_tx(&tx, entry, bytes, extra)?;
+        let _ = import_rows_tx(&tx, entry, bytes, extra)?;
         if let Some(m) = tier2_meta {
             // Typed-boundary invariant enforcement: this API is the boundary
             // future consumers use, so the metadata must be internally
@@ -278,7 +464,9 @@ impl Store {
                 params![m.revision, m.record_kind, m.category, m.use_when, m.check_locally, m.verification_status, m.payload_json],
             )?;
         }
+        certify_embedding_watermark_tx(&tx, &[entry.revision.as_str()])?;
         tx.commit()?;
+        self.note_content_mutation();
         Ok(ImportOutcome::Imported { passages: n })
     }
 
@@ -291,19 +479,33 @@ impl Store {
         // consistent index instead of leaving half-empty search state. The
         // embedding recompute below stays outside — it is long-running ONNX
         // work, independently derived, and idempotent.
+        // Failure-atomic cache invalidation (PR #229 review): the embedding
+        // rebuild writes rows outside an encompassing transaction, so a
+        // partial failure mutates retrieval-relevant derived state. Same-
+        // connection writes do not advance PRAGMA data_version, hence the
+        // local generation is the only invalidation signal — bump it BEFORE
+        // the attempt (a crash/failure mid-rebuild can never leave caches
+        // falsely valid) and AGAIN after completion either way (a concurrent
+        // dense-cache fill mid-rebuild must not certify partial state under
+        // the pre-rebuild token).
+        self.note_content_mutation();
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let populate = self.rebuild_index_populate();
-        match populate {
+        let result = match populate {
             Ok(count) => {
                 self.conn.execute_batch("COMMIT")?;
-                self.rebuild_embeddings()?;
-                Ok(count)
+                match self.rebuild_embeddings() {
+                    Ok(()) => Ok(count),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 Err(e)
             }
-        }
+        };
+        self.note_content_mutation();
+        result
     }
 
     pub(crate) fn rebuild_index_populate(&self) -> Result<usize, StoreError> {
@@ -327,29 +529,20 @@ impl Store {
         let mut count = 0usize;
         for row in rows {
             let (id, text, section, title, occurred, stype, author) = row?;
-            let index_text = crate::search::stemmed_index_text_meta(&title, &section, &text, &occurred, &stype, &author);
-            self.conn.execute(
-                "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
-                params![id, index_text],
+            // Same single-passage derived indexer the incremental write path
+            // uses — one implementation, zero drift.
+            index_passage_derived(
+                &self.conn,
+                &DerivedPassage {
+                    passage_id: &id,
+                    title: &title,
+                    section: &section,
+                    text: &text,
+                    occurred: &occurred,
+                    source_type: &stype,
+                    author: &author,
+                },
             )?;
-
-            // Derived entity-passage graph (zero-LLM, deterministic): salient
-            // proper nouns/years extracted from the passage text plus the
-            // speaker/author metadata power cross-session evidence linking at
-            // query time. Derived state only — rebuilt wholesale here.
-            let empty_q: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut ents = crate::search::salient_entities(&text, &empty_q);
-            for extra in crate::search::salient_entities(&author, &empty_q) {
-                if !ents.contains(&extra) {
-                    ents.push(extra);
-                }
-            }
-            for ent in ents {
-                self.conn.execute(
-                    "INSERT INTO passage_entities (entity, passage_id) VALUES (?1, ?2)",
-                    params![ent, id],
-                )?;
-            }
             count += 1;
         }
         // Rebuild dense embeddings alongside FTS so the two stay in sync.
@@ -420,13 +613,31 @@ impl Store {
             }
             let missing: Vec<(String, String)> = embed_rows.into_iter().filter(|(id, _)| !have.contains(id)).collect();
             let rendered: Vec<String> = missing.iter().map(|(_, r)| r.clone()).collect();
-            if let Some(vectors) = crate::embed::embed_batch(&rendered) {
-                for ((id, _), v) in missing.iter().zip(vectors.iter()) {
-                    let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    self.conn.execute(
-                        "INSERT OR REPLACE INTO embeddings (passage_id, vector) VALUES (?1, ?2)",
-                        params![id, blob],
-                    )?;
+            if !rendered.is_empty() {
+                match crate::embed::embed_batch(&rendered) {
+                    Some(vectors) => {
+                        for ((id, _), v) in missing.iter().zip(vectors.iter()) {
+                            let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                            self.conn.execute(
+                                "INSERT OR REPLACE INTO embeddings (passage_id, vector) VALUES (?1, ?2)",
+                                params![id, blob],
+                            )?;
+                        }
+                    }
+                    None => {
+                        // Inference failure with the embedder LOADED is a loud
+                        // error (PR #229 review round 6): treating it as a
+                        // no-op let rebuild_index report Ok over a still-
+                        // incomplete table — and worse, write validity
+                        // watermarks over rows that were never embedded.
+                        // Model-less deployments (embedder never loaded) are
+                        // the intentional-absence case and stay silent.
+                        if crate::embed::available() {
+                            return Err(StoreError::EmbeddingInferenceFailed {
+                                detail: format!("embedder loaded but inference returned nothing for {} passage(s)", rendered.len()),
+                            });
+                        }
+                    }
                 }
             }
             // Rows whose passage no longer exists are debris from purged
@@ -437,17 +648,28 @@ impl Store {
                 [],
             )?;
             if stale && dim_now > 0 {
-                // Validity is asserted only now, with every row the batch
-                // could produce present: correct watermarks over partial
-                // embeddings must never be a state this store can represent.
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
-                    params![dim_now.to_string()],
-                )?;
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
-                    params![model_now],
-                )?;
+                // Validity is asserted only with verified completeness
+                // (PR #229 review round 6): re-count after the batch — rows
+                // actually present, width actually correct — never trust the
+                // insertion loop's intent.
+                let still_missing: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM passages p LEFT JOIN embeddings e ON e.passage_id = p.id WHERE e.passage_id IS NULL",
+                    [], |r| r.get(0),
+                ).unwrap_or(1);
+                let still_malformed: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
+                    params![(dim_now * 4) as i64], |r| r.get(0),
+                ).unwrap_or(1);
+                if still_missing == 0 && still_malformed == 0 {
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)",
+                        params![dim_now.to_string()],
+                    )?;
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', ?1)",
+                        params![model_now],
+                    )?;
+                }
             }
         }
         Ok(())

@@ -7,7 +7,7 @@
 //! agent_reported), strictly below owner corrections (authority >= 1). Agent
 //! writes never mutate tier-1 content and never supersede owner corrections.
 
-use crate::store::{import_rows_tx, Store};
+use crate::store::{certify_embedding_watermark_tx, import_rows_tx, Store};
 use rusqlite::params;
 use super::*;
 
@@ -214,7 +214,7 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
         spec.supersedes.as_deref().unwrap_or(""), &spec.supersede_mode, &spec.claim_key,
     ]);
     if let Some(existing) = idempotency_check(store, &spec.project, &spec.event_id, &hash)? {
-        return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
+        return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) , evidence_revision: None });
     }
     if let Some(target) = spec.supersedes.as_deref().filter(|t| !t.is_empty()) {
         validate_supersedes(store, target, false, owned, &spec.project, None)?;
@@ -237,9 +237,11 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
     let tx = store.conn.transaction()?;
     import_rows_tx(&tx, &entry, &bytes, Some(("evidence", &detail)))?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
+    certify_embedding_watermark_tx(&tx, &[&revision])?;
     tx.commit()?;
+    store.note_content_mutation();
     let _ = caller_projects;
-    Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
+    Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) , evidence_revision: None })
 }
 
 
@@ -292,7 +294,7 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
         "inline_evidence": inline_evidence_json(&spec.inline_evidence),
     }));
     if let Some(existing) = idempotency_check(store, &spec.project, &spec.event_id, &hash)? {
-        return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
+        return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) , evidence_revision: spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id)) });
     }
     // Checkpoints are project-local (no audience), so cross-project grounding
     // never applies; observed status does.
@@ -338,8 +340,17 @@ pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, o
         params![revision, spec.verification_status, payload],
     )?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
+    {
+        let ev_rev = spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id));
+        let mut tx_revs: Vec<&str> = vec![revision.as_str()];
+        if let Some(ev) = &ev_rev {
+            tx_revs.push(ev.as_str());
+        }
+        certify_embedding_watermark_tx(&tx, &tx_revs)?;
+    }
     tx.commit()?;
-    Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
+    store.note_content_mutation();
+    Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) , evidence_revision: spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id)) })
 }
 
 
@@ -411,7 +422,7 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         "inline_evidence": inline_evidence_json(&spec.inline_evidence),
     }));
     if let Some(existing) = idempotency_check(store, &spec.project, &spec.event_id, &hash)? {
-        return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) });
+        return Ok(WriteReceipt { status: "already_accepted".into(), event_id: spec.event_id.clone(), revision: existing.clone(), citation: first_citation(&existing) , evidence_revision: spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id)) });
     }
     let cross_project = !spec.audience.is_empty();
     require_grounding(store, &spec.verification_status, cross_project, &spec.supports, &spec.inline_evidence, &spec.project, &spec.scope)?;
@@ -449,8 +460,17 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         params![revision, spec.category, spec.use_when.trim(), spec.check_locally.trim(), spec.verification_status, payload],
     )?;
     record_idempotency(&tx, &spec.project, &spec.event_id, &hash, &revision)?;
+    {
+        let ev_rev = spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id));
+        let mut tx_revs: Vec<&str> = vec![revision.as_str()];
+        if let Some(ev) = &ev_rev {
+            tx_revs.push(ev.as_str());
+        }
+        certify_embedding_watermark_tx(&tx, &tx_revs)?;
+    }
     tx.commit()?;
-    Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) })
+    store.note_content_mutation();
+    Ok(WriteReceipt { status: "accepted".into(), event_id: spec.event_id.clone(), revision: revision.clone(), citation: first_citation(&revision) , evidence_revision: spec.inline_evidence.as_ref().map(|_| composed_id("ev", &spec.project, &spec.event_id)) })
 }
 
 

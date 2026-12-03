@@ -75,3 +75,31 @@ pub fn test_set_revision_author(store: &Store, revision: &str, author: &str) {
         .execute("UPDATE revisions SET author = ?1 WHERE revision = ?2", params![author, revision])
         .expect("fixture author rewrite must succeed");
 }
+
+/// Readback of every embedding row as (passage_id, f32 vector) for the
+/// noise-bounded parity comparison — see incremental_parity.rs for why row
+/// bytes cannot be compared exactly across differently-composed batches.
+pub fn test_embedding_vectors(store: &Store) -> std::collections::BTreeMap<String, Vec<f32>> {
+    let mut stmt = store.conn.prepare("SELECT passage_id, vector FROM embeddings ORDER BY passage_id").expect("prepare");
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).expect("query");
+    let mut out = std::collections::BTreeMap::new();
+    for r in rows {
+        let (id, blob) = r.expect("row");
+        let v: Vec<f32> = blob.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        out.insert(id, v);
+    }
+    out
+}
+
+/// Count FTS rows matching a raw token — redaction regression probes assert
+/// the bearer material is gone from the derived index, not just canonical rows.
+pub fn test_fts_match_count(store: &Store, token: &str) -> i64 {
+    store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM passages_fts WHERE instr(index_text, ?1) > 0",
+            params![token],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+}

@@ -21,5 +21,10 @@ tokenizers.workspace = true
 ort.workspace = true
 
 [dev-dependencies]
+# Self dev-dependency: enables the testutil corruption-injection helpers for
+# this crate's own integration tests (same mechanism downstream crates use).
+# Feature unification turns it on only for test builds — production builds
+# are unaffected.
+ganesh-core = { path = ".", features = ["testutil"] }
 tempfile = "3"
 serde_json.workspace = true

@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use std::fmt;
 
 // Persistence submodules are crate-private: the public API is exactly the
@@ -6,6 +6,7 @@ use std::fmt;
 // raw transaction plumbing) can never leak into the crate boundary by
 // accident. SQLite is an implementation detail of this module tree.
 mod schema;
+mod dense_cache;
 mod import;
 mod eligibility;
 mod delete;
@@ -41,7 +42,7 @@ pub use testutil::*;
 // Transaction plumbing and low-level helpers shared across the core crate
 // (tier-2 writes compose imports inside their own transactions) — never
 // public: the raw connection must not cross the crate boundary.
-pub(crate) use import::import_rows_tx;
+pub(crate) use import::{certify_embedding_watermark_tx, import_rows_tx};
 pub(crate) use eligibility::supersession_links;
 
 
@@ -82,6 +83,9 @@ pub enum StoreError {
     /// unknown record kind, malformed payload, or serving columns disagreeing
     /// with the payload projection they must mirror.
     InvalidTier2Meta { detail: String },
+    /// Embedder loaded but inference returned nothing during rebuild — the
+    /// table stays incomplete and the caller must not treat repair as done.
+    EmbeddingInferenceFailed { detail: String },
     Utf8(std::str::Utf8Error),
 }
 
@@ -101,6 +105,7 @@ impl fmt::Display for StoreError {
                 write!(f, "revision {revision} already imported with different bytes")
             }
             StoreError::InvalidTier2Meta { detail } => write!(f, "invalid tier2 metadata: {detail}"),
+            StoreError::EmbeddingInferenceFailed { detail } => write!(f, "embedding inference failed: {detail}"),
             StoreError::Utf8(e) => write!(f, "utf8: {e}"),
         }
     }
@@ -135,4 +140,105 @@ pub enum ImportOutcome {
 
 pub struct Store {
     pub(crate) conn: Connection,
+    /// Content-mutation generation (issue #228): bumped by every write that
+    /// alters retrieval-relevant state — imports, tier-2 writes, corrections,
+    /// deletions, revocations, withdrawals, rebuilds. Delivery telemetry
+    /// (`usage_events`) and pure audit rows deliberately do NOT bump it: they
+    /// cannot affect any query result, and counting them would invalidate
+    /// derived caches on every search delivery. The generation is the
+    /// same-connection half of cache validity; `PRAGMA data_version` covers
+    /// mutations committed through OTHER connections.
+    pub(crate) mutation_gen: std::cell::Cell<u64>,
+    /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
+    pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,
+}
+
+impl Store {
+    /// Record a content mutation: every store write path that changes
+    /// retrieval-relevant state must call this exactly once after its commit.
+    /// The call sites are the closed mutation surface of this module tree —
+    /// rusqlite is encapsulated here, so no write can bypass them.
+    pub(crate) fn note_content_mutation(&self) {
+        self.mutation_gen.set(self.mutation_gen.get() + 1);
+    }
+
+    /// Cache-validity token for derived read caches: the local mutation
+    /// generation plus SQLite's `PRAGMA data_version`, which advances when
+    /// ANY other connection commits to this database file. Together they
+    /// cover same-connection writes (generation) and external writes (data
+    /// version) — a hit on a matching token is always fresh. The data-version
+    /// read failing closed yields a never-matching token, not a stale hit.
+    /// Content hash of every passage_entities row in scan order (PR #229
+    /// review): the incremental-parity proof must snapshot the entity index
+    /// itself — counting FTS rows says nothing about entity content.
+    pub fn entity_index_hash(&self) -> String {
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT entity, passage_id FROM passage_entities ORDER BY entity, passage_id")
+        {
+            Ok(s) => s,
+            Err(_) => return "error".to_string(),
+        };
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)));
+        let mut acc = String::new();
+        if let Ok(rows) = rows {
+            for r in rows.flatten() {
+                acc.push_str(&r.0);
+                acc.push('|');
+                acc.push_str(&r.1);
+                acc.push('\n');
+            }
+        }
+        crate::citation::sha256_hex(acc.as_bytes())
+    }
+
+    /// Content hash of all embedding blobs keyed by passage id (PR #229
+    /// review): dense parity must compare actual vector bytes — row counts
+    /// cannot catch wrong incremental embedding context or width divergence.
+    pub fn embedding_index_hash(&self) -> String {
+        let mut stmt = match self.conn.prepare("SELECT passage_id, vector FROM embeddings ORDER BY passage_id") {
+            Ok(s) => s,
+            Err(_) => return "error".to_string(),
+        };
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)));
+        let mut acc: Vec<u8> = Vec::new();
+        if let Ok(rows) = rows {
+            for r in rows.flatten() {
+                acc.extend_from_slice(r.0.as_bytes());
+                acc.push(b'|');
+                acc.extend_from_slice(&r.1);
+                acc.push(b'\n');
+            }
+        }
+        crate::citation::sha256_hex(&acc)
+    }
+
+    /// True when any passage of the revision lacks an embedding row (PR #229
+    /// review): post-write truthfulness for receipts — actual committed state,
+    /// not propagation trust. In intentionally model-less deployments every
+    /// revision has the gap; callers compose that with embed::availability.
+    pub fn revision_embedding_gap(&self, revision: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM passages p WHERE p.revision = ?1
+                 AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.passage_id = p.id)",
+                params![revision],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(true)
+    }
+
+    pub fn storage_version_token(&self) -> (u64, i64) {
+        // Fail-closed means NEVER CACHEABLE (PR #229 review): a static -1
+        // fallback would make repeated pragma failures share one token and
+        // therefore match each other. A never-repeating negative sentinel
+        // makes every failure token unique — nothing validates or inserts
+        // against a store whose versioning cannot be observed.
+        let dv: i64 = self.conn.query_row("PRAGMA data_version", [], |row| row.get(0)).unwrap_or_else(|_| {
+            static SENTINEL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+            SENTINEL.fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+        });
+        (self.mutation_gen.get(), dv)
+    }
 }

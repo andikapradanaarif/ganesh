@@ -1183,3 +1183,201 @@ fn revision_purge_audit_records_actor_reason_never_keys() {
     assert!(!detail.contains("key-alpha"), "raw bearer key must never persist: {detail}");
     assert!(!serde_json::to_string(&resp).unwrap().contains("key-alpha"), "response carries no key material");
 }
+
+// ---- generation-keyed query cache adversarial tests (issue #228) -----------
+
+fn cache_stats(rest: &str) -> (u64, u64) {
+    let (_, health) = get_key(rest, "/v1/health", "");
+    (
+        health.pointer("/search_cache/hits").and_then(Value::as_u64).unwrap_or(0),
+        health.pointer("/search_cache/misses").and_then(Value::as_u64).unwrap_or(0),
+    )
+}
+
+#[test]
+fn query_cache_hit_is_byte_identical_and_counted() {
+    let (server, _db) = boot("qcache-hit");
+    let rest = server.rest.clone();
+    let body = json!({"query": "zebra quasar lantern", "as_of": "2026-01-02"});
+    let (s1, r1) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    let (h0, _m0) = cache_stats(&rest);
+    let (s2, r2) = post_key(&rest, "/v1/search", "key-alpha", body);
+    let (h1, _m1) = cache_stats(&rest);
+    assert_eq!(s1, 200);
+    assert_eq!(s2, 200);
+    assert_eq!(
+        serde_json::to_string(&r1).unwrap(),
+        serde_json::to_string(&r2).unwrap(),
+        "a cache hit must be byte-identical to the miss it replays"
+    );
+    assert!(h1 > h0, "the repeat read must register as a cache hit (hits {h0} -> {h1})");
+}
+
+#[test]
+fn query_cache_never_crosses_project_boundaries() {
+    let (server, _db) = boot("qcache-xproj");
+    let rest = server.rest.clone();
+    // alpha-private content is visible to key-alpha only. Populate the cache
+    // with alpha's read, then issue the byte-identical query as beta.
+    let body = json!({"query": "nebula harpoon fixture", "as_of": "2026-01-02"});
+    let (sa, ra) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    assert_eq!(sa, 200);
+    let alpha_revs: Vec<String> = ra["passages"].as_array().map(|ps| {
+        ps.iter().filter_map(|p| p["revision"].as_str().map(String::from)).collect()
+    }).unwrap_or_default();
+    assert!(alpha_revs.iter().any(|r| r == "alpha-private-r1"),
+        "control: alpha must see its private revision, got {alpha_revs:?}");
+    let (h0, _) = cache_stats(&rest);
+    let (sb, rb) = post_key(&rest, "/v1/search", "key-beta", body);
+    let (h1, _) = cache_stats(&rest);
+    assert_eq!(sb, 200);
+    // beta's read must NOT be a cache hit of alpha's entry — the resolved
+    // project sets differ, so the keys differ.
+    assert_eq!(h1, h0, "cross-project reads must never hit another caller's entry (hits {h0} -> {h1})");
+    let beta_body = serde_json::to_string(&rb).unwrap();
+    assert!(!beta_body.contains("alpha-private-r1"),
+        "beta must never receive alpha's private revision — cached or otherwise");
+    // And the responses must genuinely differ: serving alpha's entry to beta
+    // would be exactly the confused-deputy leak this test exists to kill.
+    assert_ne!(
+        serde_json::to_string(&ra).unwrap(),
+        beta_body,
+        "beta's response must not be alpha's cached entry"
+    );
+}
+
+#[test]
+fn query_cache_invalidates_immediately_on_mutation() {
+    let (server, _db) = boot("qcache-inval");
+    let rest = server.rest.clone();
+    let body = json!({"query": "zebra quasar lantern", "as_of": "2026-01-02"});
+    let (_, r1) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    // Confirm the entry is cached: a repeat is a hit.
+    let (h0, _) = cache_stats(&rest);
+    let (_, _) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    let (h1, _) = cache_stats(&rest);
+    assert!(h1 > h0, "control: repeat read hits the cache");
+
+    // Mutate: correct the revision. The very next identical read must reflect
+    // the mutation — no TTL, no propagation delay.
+    let (sc, corrected) = post_key(&rest, "/v1/revisions/alpha-shared-r1/correct", "key-alpha", json!({
+        "new_text": "zebra quasar lantern the cache-invalidation corrected deployment rule",
+        "expected_revision_id": "alpha-shared-r1",
+        "reason": "cache invalidation probe",
+        // Explicit effective window: corrections default effective_from to
+        // the wall-clock today, which is AFTER this test's fixed 2026-01-02
+        // read horizon — without this the correction is legitimately
+        // not-yet-visible at as_of and the test proves nothing.
+        "effective_from": "2026-01-01",
+    }));
+    assert_eq!(sc, 200, "correction accepted: {corrected}");
+    let (h2, _) = cache_stats(&rest);
+    let (_, r2) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    let (h3, _) = cache_stats(&rest);
+    assert_eq!(h3, h2, "the post-correction read must MISS the pre-correction entry");
+    assert_ne!(
+        serde_json::to_string(&r1).unwrap(),
+        serde_json::to_string(&r2).unwrap(),
+        "post-correction results must differ from the pre-correction cached entry"
+    );
+
+    // Same for revocation: cache populated again by r2's miss — hmm, r2 was
+    // inserted. A repeat hits; then revoke; the next read must miss.
+    let (_, _) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    let (h4, _) = cache_stats(&rest);
+    let (sr, _) = post_key(&rest, "/v1/revisions/alpha-shared-r1/revoke", "key-alpha", json!({"project": "alpha"}));
+    assert!(sr == 200 || sr == 204, "revoke accepted: {sr}");
+    let (_, _) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    let (h5, _) = cache_stats(&rest);
+    assert_eq!(h5, h4, "the post-revocation read must MISS — revocation invalidates instantly");
+
+    // And deletion: purge the corrected revision and confirm a miss.
+    let correction_rev = corrected["revision"].as_str().expect("correction revision").to_string();
+    let (_, _) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    let (h6, _) = cache_stats(&rest);
+    let (sd, _) = del_key(&rest, &format!("/v1/revisions/{correction_rev}"), "key-alpha");
+    assert_eq!(sd, 200, "delete accepted");
+    let (_, _) = post_key(&rest, "/v1/search", "key-alpha", body);
+    let (h7, _) = cache_stats(&rest);
+    assert_eq!(h7, h6, "the post-deletion read must MISS — deletion invalidates instantly");
+}
+
+#[test]
+fn query_cache_key_is_injective_over_project_sets() {
+    // PR #229 review: the pre-fix key joined projects with "," — the distinct
+    // visibility sets ["public","a,b"] and ["public","a","b"] both serialized
+    // to "a,b,public", letting the second credential read the first's cached
+    // private passages. This test uses exactly that colliding pair.
+    let dir = tmpdir("qcache-injective");
+    let db = dir.join("test.db");
+    {
+        let mut store = Store::open(&db).expect("open seed db");
+        imp(&mut store, entry("comma-secret-r1", "comma-art", "a,b", "", ""),
+            "mercury vortex cipher the comma project confidential operations secret");
+        store.rebuild_index().expect("seed rebuild");
+    }
+    let policy = json!({
+        "keys": {
+            "key-comma": { "installation": "inst-comma", "projects": ["public", "a,b"], "owner": true },
+            "key-split": { "installation": "inst-split", "projects": ["public", "a", "b"], "owner": true }
+        }
+    });
+    let policy_path = dir.join("policy.json");
+    std::fs::write(&policy_path, serde_json::to_string_pretty(&policy).unwrap()).expect("write policy");
+    let server = spawn_server(&db, &policy_path);
+    let rest = server.rest.clone();
+
+    let body = json!({"query": "mercury vortex cipher", "as_of": "2026-01-02"});
+    // key-comma legitimately sees its own project's secret and populates the cache.
+    let (sa, ra) = post_key(&rest, "/v1/search", "key-comma", body.clone());
+    assert_eq!(sa, 200);
+    let comma_revs: Vec<String> = ra["passages"].as_array().map(|ps| {
+        ps.iter().filter_map(|p| p["revision"].as_str().map(String::from)).collect()
+    }).unwrap_or_default();
+    assert!(comma_revs.iter().any(|r| r == "comma-secret-r1"),
+        "control: key-comma must see its own project revision, got {comma_revs:?}");
+    let (_, _) = post_key(&rest, "/v1/search", "key-comma", body.clone());
+    let (h0, _) = cache_stats(&rest);
+    assert!(h0 > 0, "control: repeat read hits the cache");
+
+    // key-split's visibility set differs — a hit here is the confused-deputy leak.
+    let (sb, rb) = post_key(&rest, "/v1/search", "key-split", body);
+    let (h1, _) = cache_stats(&rest);
+    assert_eq!(sb, 200);
+    assert_eq!(h1, h0, "key-split must NEVER hit key-comma's entry despite the colliding join serialization (hits {h0} -> {h1})");
+    let split_body = serde_json::to_string(&rb).unwrap();
+    assert!(!split_body.contains("comma-secret-r1"),
+        "key-split has no visibility into project 'a,b' — the secret must never leak, cached or otherwise");
+}
+
+#[test]
+fn write_receipts_report_truthful_index_status_never_rebuilt() {
+    // PR #229 review: hot-path rebuilds are gone, so "rebuilt" is never a
+    // truthful receipt label. Status must reflect actual committed state.
+    let (server, _db) = boot("truthful-status");
+    let rest = server.rest.clone();
+    let (sc, receipt) = post_key(&rest, "/v1/checkpoints", "key-alpha", json!({
+        "event_id": "cp-truth-1", "project": "alpha",
+        "objective": "truthful status probe objective",
+        "completed_work": "truthful status probe completed work body",
+        "verification_status": "unverified",
+    }));
+    assert_eq!(sc, 200, "checkpoint accepted: {receipt}");
+    let status = receipt["index_status"].as_str().expect("index_status present");
+    assert_ne!(status, "rebuilt", "nothing was rebuilt — the label is never truthful post-#228");
+    assert!(
+        status == "incremental" || status == "lexical-only-no-embedder" || status == "degraded-embedding-incomplete",
+        "status must be one of the truthful states, got {status}"
+    );
+    // The harness spawns the server with cwd = workspace root, so the server
+    // sees the embedder exactly when the artifact files exist in the repo —
+    // the test-process OnceLock is NOT a valid proxy (different cwd). Derive
+    // the expectation from artifact presence, which decides server-side
+    // resolution identically.
+    let artifacts_present = workspace_root().join("fixtures/embedder-model/model-int8.onnx").exists();
+    let expected = if artifacts_present { "incremental" } else { "lexical-only-no-embedder" };
+    assert_eq!(
+        status, expected,
+        "status must agree with the server's actual embedder configuration (artifacts present: {artifacts_present})"
+    );
+}

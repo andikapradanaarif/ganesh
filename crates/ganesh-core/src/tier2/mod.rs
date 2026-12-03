@@ -45,6 +45,14 @@ pub struct WriteReceipt {
     pub event_id: String,
     pub revision: String,
     pub citation: String,
+    /// Revision of the inline-evidence record committed inside the same
+    /// transaction, when the write carried one (PR #229 review): receipt
+    /// health must aggregate EVERY revision the composed write committed —
+    /// the main revision embedding cleanly while its evidence row is
+    /// dense-invisible is a degraded write, and narrowing the check to the
+    /// receipt revision alone misreports it as healthy.
+    #[serde(default)]
+    pub evidence_revision: Option<String>,
 }
 
 

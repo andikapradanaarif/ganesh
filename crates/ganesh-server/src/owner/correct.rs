@@ -503,21 +503,35 @@ pub async fn correct_revision_handler(
     };
     match outcome {
         Ok(_) => {
-            // Rebuild failures must never vanish into `.ok()`: the correction
-            // is durably committed but search would serve a stale index with
-            // no signal anywhere. Log the error, record the degradation for
-            // /v1/health, and tell the caller exactly what state they are in.
-            let index_status = match guard.rebuild_index() {
-                Ok(_) => {
-                    state.index_degraded.store(false, std::sync::atomic::Ordering::Relaxed);
-                    "rebuilt"
-                }
-                Err(e) => {
-                    eprintln!("index rebuild after correction of {head} failed: {e}");
-                    state.index_degraded.store(true, std::sync::atomic::Ordering::Relaxed);
-                    "degraded"
+            // Since issue #228 the corrected revision's FTS, entity and
+            // embedding rows commit atomically inside the same transaction as
+            // the correction itself — there is no post-commit rebuild that
+            // can fail, so the degraded-window the old whole-database rebuild
+            // opened is closed by construction. The receipt still reports the
+            // sticky degradation flag honestly for unrelated failures.
+            // Truthful status from committed state (PR #229 review) — same
+            // derivation as the tier-2 write receipts: never "rebuilt".
+            let index_status = if state.index_degraded.load(std::sync::atomic::Ordering::Relaxed) {
+                "degraded"
+            } else {
+                let gap = guard.revision_embedding_gap(&new_revision);
+                if ganesh_core::embed::available() {
+                    if gap {
+                        // Sticky (PR #229 review): the gap does not self-heal,
+                        // so /v1/health must reflect it until rebuild clears —
+                        // same semantics as the tier-2 write path.
+                        state.index_degraded.store(true, std::sync::atomic::Ordering::Relaxed);
+                        "degraded-embedding-incomplete"
+                    } else {
+                        "incremental"
+                    }
+                } else if gap {
+                    "lexical-only-no-embedder"
+                } else {
+                    "incremental"
                 }
             };
+            state.qcache.clear();
             Ok(Json(json!({
                 "status": "corrected",
                 "revision": new_revision,

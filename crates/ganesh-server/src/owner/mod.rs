@@ -174,7 +174,7 @@ pub async fn withdraw_revision_handler(
         body.reason.as_deref().unwrap_or("")
     );
     match store::withdraw_revision(&guard, &id, &actor_detail) {
-        Ok(()) => Ok(Json(json!({"status": "withdrawn", "revision": id}))),
+        Ok(()) => { state.qcache.clear(); Ok(Json(json!({"status": "withdrawn", "revision": id}))) },
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
     }
 }
@@ -219,7 +219,7 @@ pub async fn revoke_revision_handler(
         body.reason.as_deref().unwrap_or("")
     );
     match store::revoke_with_actor(&guard, &id, target, &actor_detail) {
-        Ok(()) => Ok(Json(json!({"status": "revoked", "revision": id, "project": target}))),
+        Ok(()) => { state.qcache.clear(); Ok(Json(json!({"status": "revoked", "revision": id, "project": target}))) },
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
     }
 }
@@ -258,12 +258,13 @@ pub async fn delete_source_handler(
         q.reason.as_deref().unwrap_or("")
     );
     match store::delete_source(&guard, &id, &actor_detail) {
-        Ok((revs, passages)) => Ok(Json(json!({
+        Ok((revs, passages)) => { state.qcache.clear(); Ok(Json(json!({
             "status": "deleted",
             "source": id,
             "revisions_removed": revs,
             "passages_purged": passages,
-        }))),
+        })))
+        }
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
     }
 }
@@ -302,11 +303,12 @@ pub async fn delete_revision_handler(
         q.reason.as_deref().unwrap_or("")
     );
     match store::delete_revision_with_actor(&guard, &id, &actor_detail) {
-        Ok(n) => Ok(Json(json!({
+        Ok(n) => { state.qcache.clear(); Ok(Json(json!({
             "status": "deleted",
             "revision": id,
             "passages_purged": n,
-        }))),
+        })))
+        }
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:?}")})))),
     }
 }
