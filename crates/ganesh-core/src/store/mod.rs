@@ -18,15 +18,17 @@ mod tests;
 // -- public typed API --------------------------------------------------------
 pub use import::Tier2MetaWrite;
 pub use eligibility::{
-    all_revision_meta, eligible_revisions, permitted, visible_to, AccessCtx, EligibilityAnalysis, RevisionMeta,
+    all_revision_meta, chain_ancestors, eligibility_analysis, eligible_revisions, permitted, visible_to,
+    AccessCtx, EligibilityAnalysis, RevisionMeta,
 };
 pub use delete::{delete_revision, delete_source, source_deletion_authority};
 pub use owner_queries::{
     audit_counts, audit_detail_by_rowid, audit_detail_for, audit_event_rows, chain_heads,
     citation_token_for_revision, distinct_scopes, embedding_integrity_counts, embedding_row_count,
     first_passage_id, fts_passage_count, kv_meta_get, list_revisions, malformed_embedding_count,
-    redact_leaked_keys, revision_author, revision_author_rows, revision_exists, revision_occurred_at,
-    revision_passages, revision_scope_raw, revision_supersedes_raw, revision_timeline, revoke,
+    is_tier2, redact_leaked_keys, revision_author, revision_author_rows, revision_exists,
+    revision_occurred_at, revision_passages, revision_scope_raw, revision_status,
+    revision_supersedes_raw, revision_timeline, revoke,
     revoke_with_actor, supports_for, tier2_meta_row, usage_event_rows, withdraw_revision, OwnerRevisionRow,
 };
 #[cfg(feature = "testutil")]
@@ -37,8 +39,7 @@ pub use testutil::*;
 // (tier-2 writes compose imports inside their own transactions) — never
 // public: the raw connection must not cross the crate boundary.
 pub(crate) use import::import_rows_tx;
-pub(crate) use eligibility::{chain_ancestors, eligibility_analysis, supersession_links};
-pub(crate) use owner_queries::is_tier2;
+pub(crate) use eligibility::supersession_links;
 
 
 /// Opaque SQLite driver error. The encapsulation boundary is real: the type

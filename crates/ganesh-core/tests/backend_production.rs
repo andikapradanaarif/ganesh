@@ -38,6 +38,17 @@ impl ganesh_core::models::Reranker for MockReranker {
     }
 }
 
+struct MockQaVerifier;
+impl ganesh_core::models::QaVerifier for MockQaVerifier {
+    fn verify_pair(&self, _question: &str, _passage: &str) -> Option<ganesh_core::qa_verify::QaVerdict> {
+        None
+    }
+    fn identity(&self) -> String {
+        "mock-qa-v1".to_string()
+    }
+}
+
+
 fn entry(revision: &str, text: &str) -> ManifestEntry {
     ManifestEntry {
         article_id: format!("art-{revision}"),
@@ -122,4 +133,19 @@ fn remote_only_deployment_embeds_recalls_reranks_and_watermarks_coherently() {
         debug.rerank_scores
     );
     assert!(reranker.calls.load(Ordering::SeqCst) > 0, "the override reranker itself was invoked");
+
+    // 6. Certification lines report the ACTIVE backend, never the absent local
+    //    artifact — a future regression here means bench evidence certifies
+    //    models that did not drive retrieval.
+    ganesh_core::models::install_qa_verifier(Arc::new(MockQaVerifier));
+    let rstatus = ganesh_core::rerank::status_summary();
+    assert!(
+        rstatus.contains("override backend") && rstatus.contains("mock-reranker-v1"),
+        "reranker certification must name the active override: {rstatus}"
+    );
+    let qstatus = ganesh_core::qa_verify::status_summary();
+    assert!(
+        qstatus.contains("override backend") && qstatus.contains("mock-qa-v1"),
+        "qa-verifier certification must name the active override: {qstatus}"
+    );
 }
