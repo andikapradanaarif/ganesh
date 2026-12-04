@@ -324,21 +324,26 @@ pub(crate) fn build_batch(project: &str, input_digest: &str, proposal: &Value, a
                 }
             }
             let supports: Vec<String> = idxs.iter().filter(|ix| **ix < ev_count).map(|ix| evidence_revision(project, &ev_ids[*ix])).collect();
-            // occurred_at is OPTIONAL but load-bearing: the brief orders
-            // checkpoints newest-first by it, so omitting it means the
-            // service stamps the eventual flush/acceptance time — and a
-            // sleep-time pass over an older transcript then jumps the
-            // handoff ordering ahead of newer correct work, actively
-            // regressing the next agent's instructions. Byte-stability does
-            // NOT require omission: the processor contract already demands
-            // byte-deterministic output, so a processor-supplied occurred_at
-            // derived deterministically from the transcript is exactly as
-            // idempotent as every other field. When supplied it is validated
-            // against the same mirror as evidence; when absent the service
-            // stamps acceptance time (honest for genuinely timeless lessons,
-            // wrong for chronology-carrying checkpoints — processors should
-            // supply it).
-            if let Some(oa) = r.get("occurred_at") {
+            let supplied = r.get("occurred_at");
+            if kind == "checkpoint" && supplied.is_none() {
+                // Checkpoints ARE handoff chronology: the brief orders them
+                // newest-first by occurred_at, so a missing value means the
+                // service stamps the eventual flush/acceptance time — and a
+                // sleep-time pass over an older transcript then jumps ahead
+                // of newer correct work purely because it ran later. In a
+                // fail-closed pipeline correct chronology cannot depend on
+                // prompt compliance, so the field is REQUIRED here: the
+                // processor must derive it deterministically from the
+                // transcript (byte-determinism makes that exactly as
+                // idempotent as every other field) or decline to emit the
+                // checkpoint when no trustworthy event time exists. Lessons
+                // may be genuinely timeless, so their occurred_at stays
+                // optional — but validated with the same mirror when present.
+                reasons.push(
+                    "occurred_at is required for checkpoints — derive it deterministically from the transcript (YYYY-MM-DD or RFC3339 UTC); if the transcript has no honest date, decline to emit the checkpoint rather than stamping consolidation time".into()
+                );
+            }
+            if let Some(oa) = supplied {
                 match oa.as_str() {
                     Some(v) => {
                         let v = v.trim();

@@ -23,6 +23,14 @@ fn capture(dir: &Path, args: &[&str]) -> (i32, String, String) {
 fn capture_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ganesh-capture"));
     cmd.args(args).current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Hermeticity: the ambient developer environment may carry these exact
+    // configuration variables (that is their purpose in real use). Tests
+    // that assert behavior of their ABSENCE would otherwise depend on the
+    // caller's shell — remove them unconditionally first; explicit entries
+    // in the env list below then win per-key.
+    for k in ["GANESH_SPOOL_DIR", "GANESH_REST_URL", "GANESH_API_KEY", "GANESH_OPENAI_COMPAT_URL"] {
+        cmd.env_remove(k);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -162,7 +170,7 @@ fn write_mock_processor(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 const GOOD_PROPOSAL: &str = r#"{
   "evidence": [{"title": "deploy log", "text": "The migration ran in production and the suite went green after the schema pin update.", "scope": "ops", "occurred_at": "2026-01-01"}],
-  "checkpoints": [{"objective": "finish migration", "completed_work": "schema pin updated", "last_verified_action": "suite green", "blocker": "", "next_step": "regenerate", "verification_status": "observed", "supports_evidence_indices": [0]}],
+  "checkpoints": [{"objective": "finish migration", "completed_work": "schema pin updated", "last_verified_action": "suite green", "blocker": "", "next_step": "regenerate", "verification_status": "observed", "occurred_at": "2026-01-01", "supports_evidence_indices": [0]}],
   "lessons": [{"category": "task", "scope": "ops", "use_when": "Use when regenerating after schema change", "check_locally": "check the schema pin", "what_was_tried": "regeneration without pin", "outcome": "compile failed until pin updated", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}]
 }"#;
 
@@ -396,7 +404,7 @@ fn dependent_of_locally_rejected_evidence_is_rejected_too() {
     let spool = dir.join("spool");
     let bad_evidence = write_mock_processor(&dir, "bad.sh", r#"{
       "evidence": [{"title": "", "text": "x", "scope": "", "occurred_at": "2026-01-01"}],
-      "checkpoints": [{"objective": "o", "verification_status": "proposed", "supports_evidence_indices": [0]}],
+      "checkpoints": [{"objective": "o", "verification_status": "proposed", "occurred_at": "2026-01-01", "supports_evidence_indices": [0]}],
       "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}]
     }"#);
     let (code, out, _) = capture(&dir, &[
@@ -1515,6 +1523,105 @@ fn output_config_is_preflighted_before_processor_invocation() {
     assert_eq!(code, 2, "missing spool config is exit 2: {err}");
     assert!(err.contains("--spool or GANESH_SPOOL_DIR"), "preflight diagnostic: {err}");
     assert!(!marker.exists(), "processor never ran on unpreflighted config");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_occurred_at_is_required_lesson_optional() {
+    // Round-9 finding 1 (High): in a fail-closed pipeline correct chronology
+    // cannot depend on prompt compliance — checkpoints ARE handoff ordering,
+    // so occurred_at is a hard requirement; lessons may be timeless.
+    let dir = tmpdir("chronoreq");
+    let input = write_transcript(&dir);
+    let missing = write_mock_processor(&dir, "missing.sh", r#"{
+      "evidence": [{"title": "t", "text": "private memory content", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [{"objective": "o", "verification_status": "proposed", "supports_evidence_indices": [0]}],
+      "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}]
+    }"#);
+    let spool = dir.join("spool");
+    let (_, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", missing.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert!(out.contains("occurred_at is required for checkpoints"), "undated checkpoint rejected: {out}");
+    // The timeless lesson still lands — partial-batch semantics preserved.
+    let mut lesson_found = false;
+    let mut checkpoint_found = false;
+    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
+        match doc["kind"].as_str() {
+            Some("lesson") => lesson_found = true,
+            Some("checkpoint") => checkpoint_found = true,
+            _ => {}
+        }
+    }
+    assert!(lesson_found, "timeless lesson accepted: {out}");
+    assert!(!checkpoint_found, "undated checkpoint never written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_preflight_requires_key_and_rejects_empty_values() {
+    // Round-9 finding 3: an empty key owns no projects — every tier-2 write
+    // is necessarily rejected, so the processor must never be invoked.
+    let dir = tmpdir("dprekey");
+    let input = write_transcript(&dir);
+    let marker = dir.join("processor-ran");
+    let proc_script = dir.join("proc.sh");
+    std::fs::write(&proc_script, format!(
+        "#!/bin/sh\ncat > /dev/null\ntouch {}\nprintf '%s' '{{\"evidence\": [], \"checkpoints\": [], \"lessons\": []}}'\n",
+        marker.display()
+    )).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&proc_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // URL present, key absent: exit 2 before the processor runs.
+    let (code, _, err) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc_script.to_str().unwrap(), "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", "http://127.0.0.1:9")]);
+    assert_eq!(code, 2, "missing key exit 2: {err}");
+    assert!(err.contains("GANESH_API_KEY is required"), "clear diagnostic: {err}");
+    assert!(!marker.exists(), "processor never ran without key");
+    // Empty-string values are absence: URL="" must fail the presence check too.
+    let (code2, _, err2) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc_script.to_str().unwrap(), "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", ""), ("GANESH_API_KEY", "gk-x")]);
+    assert_eq!(code2, 2, "empty URL exit 2: {err2}");
+    assert!(err2.contains("GANESH_REST_URL is required"), "empty rejected: {err2}");
+    assert!(!marker.exists(), "processor never ran with empty url");
+    // Empty-string spool likewise fails spool-mode preflight.
+    let (code3, _, err3) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc_script.to_str().unwrap(), "--apply",
+    ], &[("GANESH_SPOOL_DIR", "")]);
+    assert_eq!(code3, 2, "empty spool exit 2: {err3}");
+    assert!(!marker.exists(), "processor never ran with empty spool");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trailing_slash_base_url_still_flushes() {
+    // Round-9 finding 4: GANESH_REST_URL with a trailing slash is the natural
+    // way to write one — untrimmed it produces //v1/evidence → 404 → the
+    // event retries forever. Normalization happens at the choke point.
+    let dir = tmpdir("trailslash");
+    let server = spawn_server(&dir);
+    let spool = dir.join("spool");
+    let (code, _, err) = capture(&dir, &[
+        "checkpoint", "--project", "proj-a", "--objective", "slash test",
+        "--verification-status", "proposed",
+        "--occurred-at", "2026-01-01", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "capture: {err}");
+    let slashed = format!("{}/", server.rest);
+    let (fcode, fout, ferr) = capture_env(&dir, &["flush", "--spool", spool.to_str().unwrap(), "--url", &slashed], &[("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(fcode, 0, "flush through trailing-slash url succeeds: {fout} {ferr}");
+    assert!(fout.contains("1 accepted"), "event accepted, not 404-pending: {fout}");
+    drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

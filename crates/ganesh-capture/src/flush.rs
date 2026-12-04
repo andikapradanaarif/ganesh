@@ -73,7 +73,17 @@ pub(crate) fn validate_acceptance_receipt(http_status: u16, body: &Value, event_
 /// written with their stable event identity in the payload, so re-flushes are
 /// idempotent end-to-end even when a previous flush died after the service
 /// committed but before the receipt arrived.
+/// A base URL configured with a trailing slash — the natural way to write
+/// one — otherwise concatenates into `//v1/evidence`, which the server
+/// answers as 404 rather than the write endpoint; and since 404 is neither
+/// validation-400 nor conflict-409 the event would retry forever. Trimming
+/// at the delivery choke points covers both the --url flag and the env var.
+pub(crate) fn normalize_base_url(url: &str) -> String {
+    url.trim_end_matches('/').to_string()
+}
+
 pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
+    let url = &normalize_base_url(url);
     let key = std::env::var("GANESH_API_KEY").unwrap_or_default();
     // Multi-pass delivery: events are attempted in causal capture order, but
     // a dependent event captured BEFORE its evidence (or clock-tie-ordered

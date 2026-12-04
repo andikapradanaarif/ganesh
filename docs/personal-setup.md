@@ -193,7 +193,7 @@ ganesh-capture flush
     "evidence": [{"title": "...", "text": "<verbatim span of transcript>", "scope": "...", "occurred_at": "YYYY-MM-DD"}],
     "checkpoints": [{"objective": "...", "completed_work": "...", "last_verified_action": "...",
                      "blocker": "...", "next_step": "...", "verification_status": "proposed|observed|unverified",
-                     "occurred_at": "YYYY-MM-DD  ← optional but strongly recommended",
+                     "occurred_at": "YYYY-MM-DD  ← REQUIRED: checkpoints are handoff chronology",
                      "supports_evidence_indices": [0]}],
     "lessons": [{"category": "task|user|environment", "scope": "...", "use_when": "Use when ...",
                  "check_locally": "...", "what_was_tried": "...", "outcome": "...",
@@ -202,13 +202,16 @@ ganesh-capture flush
                  "supports_evidence_indices": [0]}]
   }
   ```
-- `occurred_at` on checkpoints/lessons is optional but load-bearing: the
-  brief orders checkpoints newest-first by it, so omitting it means the
-  service stamps the eventual flush time — and a sleep-time pass over an
-  older transcript then jumps the handoff ordering ahead of newer correct
-  work. Derive it deterministically from the transcript (its date or
-  content) — the byte-determinism contract already requires it, so correct
-  chronology costs no idempotency.
+- `occurred_at` on checkpoints is REQUIRED — checkpoints are precisely
+  handoff chronology: the brief orders them newest-first by it, so omitting
+  it would mean the service stamps the eventual flush time, and a sleep-time
+  pass over an older transcript then jumps the handoff ordering ahead of
+  newer correct work purely because it ran later. Derive it deterministically
+  from the transcript (its date or content) — the byte-determinism contract
+  already requires deterministic output, so correct chronology costs no
+  idempotency. If the transcript has no trustworthy date, decline to emit
+  the checkpoint rather than guess. `occurred_at` on lessons is optional —
+  lessons may be genuinely timeless — but validated when present.
 - The schema is fixed and fail-closed, exactly like unknown CLI flags:
   all three top-level arrays are required even when empty, and unknown or
   misspelled keys — `evidense`, `completedWork` — are schema errors, never
@@ -240,8 +243,17 @@ ganesh-capture flush
 Nightly consolidation example (cron):
 
 ```
-15 3 * * * . "$HOME/.ganesh/agent.env" && "$HOME/.local/bin/ganesh-capture" consolidate --project personal --source-dir "$HOME/.ganesh/transcripts" --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd "$HOME/bin/distill" --apply && "$HOME/.local/bin/ganesh-capture" flush
+15 3 * * * . "$HOME/.ganesh/agent.env" && { "$HOME/.local/bin/ganesh-capture" consolidate --project personal --source-dir "$HOME/.ganesh/transcripts" --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd "$HOME/bin/distill" --apply; rc=$?; "$HOME/.local/bin/ganesh-capture" flush; [ $rc -eq 0 ]; }
 ```
+
+Flush must run **independently of consolidation success**, never chained
+behind `&&`: a partially rejected batch still writes its valid records to
+the spool and then exits nonzero by design — chaining `&&` would strand
+those valid records forever. A processor that reproducibly emits one bad
+record is a common systematic failure, and with `&&` even the valid memory
+would never reach the service. The snippet above saves the consolidation
+status, always flushes, and finishes with the saved status so cron still
+mails you on consolidation failure.
 
 Cron commonly runs with a minimal `PATH` (often only `/usr/bin:/bin`), so
 every binary above is referenced by absolute path — a bare `ganesh-capture`

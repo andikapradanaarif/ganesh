@@ -70,12 +70,25 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
     // processor is invoked: an OpenAI-compatible processor call can be
     // remote, paid and privacy-sensitive — spending it on a run that could
     // never write is worse than wasteful.
-    if apply && mode == "spool" && parsed.get("spool").is_none() && std::env::var("GANESH_SPOOL_DIR").is_err() {
+    let nonempty_env = |name: &str| std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false);
+    let spool_missing = match parsed.get("spool") {
+        Some(v) => v.is_empty(),
+        None => !nonempty_env("GANESH_SPOOL_DIR"),
+    };
+    if apply && mode == "spool" && spool_missing {
         eprintln!("error: --spool or GANESH_SPOOL_DIR is required in spool mode");
         return 2;
     }
-    if apply && mode == "direct" && std::env::var("GANESH_REST_URL").is_err() {
+    if apply && mode == "direct" && !nonempty_env("GANESH_REST_URL") {
         eprintln!("error: GANESH_REST_URL is required in direct mode");
+        return 2;
+    }
+    if apply && mode == "direct" && !nonempty_env("GANESH_API_KEY") {
+        // An empty key is not a neutral default: the server authenticates
+        // writes by key, and an unauthenticated key owns no projects — every
+        // tier-2 write is necessarily rejected, so the processor call would
+        // be spent on a run that could never land.
+        eprintln!("error: GANESH_API_KEY is required in direct mode — writes authenticate by key and an empty key owns no projects");
         return 2;
     }
 
@@ -323,7 +336,7 @@ fn run_processor(
     Ok(content.to_string())
 }
 
-const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials; a scoped lesson can only cite evidence whose scope is empty or matches the lesson scope case-insensitively — prefer EMPTY scope on evidence because empty is universally citable; set occurred_at on checkpoints and lessons to the date of the work described in the transcript (YYYY-MM-DD) — never to today, because honest chronology drives handoff ordering.";
+const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"occurred_at\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"occurred_at\",\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials; a scoped lesson can only cite evidence whose scope is empty or matches the lesson scope case-insensitively — prefer EMPTY scope on evidence because empty is universally citable; occurred_at is REQUIRED on checkpoints and recommended on lessons: set it to the date of the work described in the transcript (YYYY-MM-DD) — never to today, because honest chronology drives handoff ordering, and omit the checkpoint entirely if the transcript has no trustworthy date.";
 
 fn parse_proposal(raw: &str) -> Result<Value, String> {
     // Tolerate markdown fences around the JSON document — local models love
@@ -341,7 +354,9 @@ fn parse_proposal(raw: &str) -> Result<Value, String> {
 
 
 fn post_record(rec: &Record) -> Result<String, String> {
-    let url = std::env::var("GANESH_REST_URL").map_err(|_| "GANESH_REST_URL is not set".to_string())?;
+    let url = crate::flush::normalize_base_url(
+        &std::env::var("GANESH_REST_URL").map_err(|_| "GANESH_REST_URL is not set".to_string())?,
+    );
     let key = std::env::var("GANESH_API_KEY").unwrap_or_default();
     let path = match rec.kind.as_str() {
         "evidence" => "/v1/evidence",
