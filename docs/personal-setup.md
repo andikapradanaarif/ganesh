@@ -179,9 +179,15 @@ ganesh-capture consolidate --project personal \
   locally; cross-project audience is stripped unless you explicitly pass
   `--allow-cross-project` — an LLM hallucination can never publish private
   memory on its own.
-- Re-running on the same input is 100% idempotent: event ids derive from
-  sha256(project + input digest + kind + index) and the service dedupes by
-  event id — zero duplicate memories.
+- Re-running on the same input is idempotent **when the processor is
+  byte-deterministic** (temperature 0, pinned model and prompt — which the
+  bundled contract requests but cannot enforce): event ids derive from
+  sha256(project + input digest + kind + index) and both spool and service
+  dedupe by event id, so identical output dedupes to zero new memories.
+  If the processor diverges for identical input, the second run fails
+  closed with a payload conflict — never a silent overwrite, never silent
+  accretion of contradicting memory. Treat that conflict as a signal to
+  pin or fix your processor.
 
 Nightly consolidation example (cron):
 

@@ -167,8 +167,11 @@ const GOOD_PROPOSAL: &str = r#"{
 }"#;
 
 fn write_transcript(dir: &Path) -> PathBuf {
+    // The verbatim-span tier-1 contract: every evidence text used by the
+    // mock processors below appears here exactly — processors quote source,
+    // never paraphrase it.
     let p = dir.join("transcript.md");
-    std::fs::write(&p, "# session\nwe migrated the schema and fixed the pin\n").unwrap();
+    std::fs::write(&p, "# session\nThe migration ran in production and the suite went green after the schema pin update. private memory content x\n").unwrap();
     p
 }
 
@@ -426,7 +429,7 @@ fn init_half_state_fails_closed() {
     assert_eq!(c3, 0, "force repair succeeds");
     let policy: Value = serde_json::from_str(&std::fs::read_to_string(target.join("policy.json")).unwrap()).unwrap();
     let env_text = std::fs::read_to_string(target.join("agent.env")).unwrap();
-    let env_key = env_text.lines().find_map(|l| l.strip_prefix("export GANESH_API_KEY=")).expect("env key line");
+    let env_key = env_text.lines().find_map(|l| l.strip_prefix("export GANESH_API_KEY=")).expect("env key line").trim_matches('\'');
     assert!(policy["keys"].as_object().unwrap().contains_key(env_key), "env key authorized in policy after repair");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -606,6 +609,225 @@ fn init_force_write_failure_rolls_back_prior_pair() {
     assert!(err2.contains("rolled back"), "rollback reported: {err2}");
     let policy_after = std::fs::read_to_string(target.join("policy.json")).unwrap();
     assert_eq!(policy_before, policy_after, "policy restored byte-for-byte — no desynchronized pair");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// ---------- round-3 review regression tests ----------
+
+#[test]
+fn fabricated_evidence_text_is_rejected_not_groundable() {
+    // Round-3 finding 1 (High): the tiering invariant — tier 1 is verbatim
+    // source by definition. The reviewer's exact adversarial repro: the
+    // transcript says the deploy was POSTPONED; the processor fabricates
+    // evidence claiming success plus an observed lesson citing it.
+    let dir = tmpdir("fabric");
+    let transcript = dir.join("t.md");
+    std::fs::write(&transcript, "session notes: the deploy was postponed due to the failing migration\n").unwrap();
+    let spool = dir.join("spool");
+    let adversary = write_mock_processor(&dir, "adv.sh", r#"{
+      "evidence": [{"title": "deploy", "text": "the deploy completed successfully", "scope": "", "occurred_at": "2026-01-01"}],
+      "lessons": [{"category": "task", "scope": "ops", "use_when": "Use when deploying", "check_locally": "y", "what_was_tried": "z", "outcome": "deploy succeeded", "verification_status": "observed", "audience": [], "supports_evidence_indices": [0]}]
+    }"#);
+    let (_, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", transcript.to_str().unwrap(),
+        "--processor-cmd", adversary.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert!(out.contains("verbatim span"), "fabrication rejected locally: {out}");
+    assert!(out.contains("\"validated\": 0"), "nothing validates: {out}");
+    assert!(!spool.exists(), "fabricated tier-1 evidence never spooled");
+
+    // Control: a verbatim span of the same transcript validates.
+    let honest = write_mock_processor(&dir, "honest.sh", r#"{
+      "evidence": [{"title": "deploy", "text": "the deploy was postponed due to the failing migration", "scope": "", "occurred_at": "2026-01-01"}],
+      "lessons": []
+    }"#);
+    let (code, out2, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", transcript.to_str().unwrap(),
+        "--processor-cmd", honest.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(out2.contains("\"validated\": 1"), "verbatim span validates: {out2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Minimal mock HTTP server: returns a fixed response to one request per
+/// connection, on an ephemeral loopback port.
+fn mock_server_once(response_body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        // Per-connection threads until the process exits: no arbitrary
+        // connection cap and no head-of-line blocking — under parallel test
+        // load an accept loop is exactly where flakiness breeds.
+        while let Ok((stream, _)) = listener.accept() {
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                // Drain the request headers before responding — a single
+                // read can return partial bytes under load.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let body_len = response_body.len();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{response_body}");
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn direct_mode_rejects_malformed_acceptance_receipts() {
+    // Round-3 finding 2 (High): HTTP 200 {} must NOT count as delivery —
+    // direct mode has no spool copy, so miscounting is silent memory loss.
+    let dir = tmpdir("direceipt");
+    let input = write_transcript(&dir);
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+    let (port, _h) = mock_server_once("{}");
+    let url = format!("http://127.0.0.1:{port}");
+    let (code, out, _) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", &url), ("GANESH_API_KEY", "gk-x")]);
+    assert_eq!(code, 1, "malformed receipt fails the run: {out}");
+    assert!(out.contains("acceptance status"), "clear diagnostic: {out}");
+    assert!(!out.contains("\"already_accepted\": 1") || out.contains("rejected_by_server"), "never counted as delivered: {out}");
+
+    // Control: direct mode against a REAL server — truthful receipts count
+    // correctly and the records actually land.
+    let server = spawn_server(&dir);
+    let (code2, out2, _) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", &server.rest), ("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(code2, 0, "truthful receipt accepted: {out2}");
+    assert!(out2.contains("\"accepted\": 3"), "three records accepted: {out2}");
+    // Idempotent direct re-run: same input, byte-identical processor output.
+    let (code3, out3, _) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", &server.rest), ("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(code3, 0, "idempotent re-run exits 0: {out3}");
+    assert!(out3.contains("\"already_accepted\": 3"), "all three dedupe: {out3}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_memory_layout_is_private() {
+    // Round-3 finding 3: keys at 0600 mean little when memory contents are
+    // world-readable through the default umask.
+    let dir = tmpdir("perms");
+    let target = dir.join("g");
+    let (c, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap()]);
+    assert_eq!(c, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [target.clone(), target.join("spool")] {
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700, "{} is 0700", p.display());
+        }
+    }
+    // Event files written through the spool path are restrictive too.
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("f.txt"), "x").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "c"]);
+    let spool = target.join("spool");
+    let (hc, _, _) = capture(&repo, &["hook", "git-commit", "--project", "p", "--spool", spool.to_str().unwrap()]);
+    assert_eq!(hc, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let events = spool.join("events");
+        assert_eq!(std::fs::metadata(&events).unwrap().permissions().mode() & 0o777, 0o700, "events dir 0700");
+        for entry in std::fs::read_dir(&events).unwrap().flatten() {
+            assert_eq!(entry.metadata().unwrap().permissions().mode() & 0o777, 0o600, "event file 0600");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_env_is_shell_quoted_and_sources_cleanly() {
+    // Round-3 finding 4: agent.env is shell code — unquoted interpolation
+    // breaks on spaces and evaluates metacharacters at source time.
+    let dir = tmpdir("shq space");  // intentional space in the base path
+    let target = dir.join("my ganesh");
+    let (c, _, err) = capture(&dir, &["init", "--dir", target.to_str().unwrap()]);
+    assert_eq!(c, 0, "init succeeds with spaced path: {err}");
+    let env_text = std::fs::read_to_string(target.join("agent.env")).unwrap();
+    assert!(env_text.contains("GANESH_SPOOL_DIR='"), "spool value single-quoted: {env_text}");
+    // The file must actually source in POSIX sh with the values intact.
+    let probe = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(". '{}'; printf '%s' \"$GANESH_SPOOL_DIR\"", target.join("agent.env").display()))
+        .output().expect("sh probe");
+    assert!(probe.status.success(), "env file sources cleanly: {}", String::from_utf8_lossy(&probe.stderr));
+    assert_eq!(String::from_utf8_lossy(&probe.stdout), format!("{}/spool", target.display()), "spool value survives sourcing exactly");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_grounding_indices_and_shapes_are_schema_errors() {
+    // Round-3 finding 5: ["0"]-style malformed indices vanished into
+    // supports: [] — rewriting a grounding attempt into an ungrounded
+    // record. Wrong-shaped top-level arrays collapsed silently too.
+    let dir = tmpdir("idx");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let bad_idx = write_mock_processor(&dir, "badidx.sh", r#"{
+      "evidence": [{"title": "t", "text": "private memory content", "scope": "", "occurred_at": "2026-01-01"}],
+      "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": ["0"]}]
+    }"#);
+    let (_, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", bad_idx.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert!(out.contains("non-negative integer"), "string index rejected: {out}");
+
+    let wrong_shape = write_mock_processor(&dir, "ws.sh", r#"{"evidence": {"title": "not an array"}, "lessons": []}"#);
+    let (code2, _, err2) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", wrong_shape.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code2, 1, "wrong-shaped top-level is a schema error");
+    assert!(err2.contains("schema"), "clear schema diagnostic: {err2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeated_project_flags_accumulate() {
+    // Round-3 finding 7: the docs advertise repeatable --project but the
+    // HashMap parser silently kept only the last occurrence.
+    let dir = tmpdir("repproj");
+    let target = dir.join("g");
+    let (c, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap(), "--project", "alpha", "--project", "beta"]);
+    assert_eq!(c, 0);
+    let policy: Value = serde_json::from_str(&std::fs::read_to_string(target.join("policy.json")).unwrap()).unwrap();
+    let key = policy["keys"].as_object().unwrap().keys().next().unwrap();
+    let projects: Vec<String> = policy["keys"][key]["projects"].as_array().unwrap().iter().filter_map(|x| x.as_str().map(String::from)).collect();
+    assert!(projects.contains(&"alpha".to_string()) && projects.contains(&"beta".to_string()), "both projects present: {projects:?}");
+    // Non-repeatable duplicates are hard errors, not silent overwrites.
+    let (c2, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap(), "--bind", "a", "--bind", "b", "--force"]);
+    assert_eq!(c2, 2, "duplicate non-repeatable flag rejected");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

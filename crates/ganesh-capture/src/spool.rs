@@ -69,12 +69,26 @@ pub(crate) fn valid_event_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
+#[cfg(unix)]
+fn restrict_path(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+/// The spool holds private memory contents — checkpoints, lessons, commit
+/// metadata — not just metadata about them. Keys at 0600 mean little if the
+/// memory itself is world-readable through the default 0022 umask.
 pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> Result<(), String> {
     if !valid_event_id(event_id) {
         return Err(format!("invalid event id {event_id:?}: must be [A-Za-z0-9._-], no '..', <= 200 chars"));
     }
     let dir = events_dir(spool);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create spool: {e}"))?;
+    #[cfg(unix)]
+    {
+        restrict_path(spool, 0o700);
+        restrict_path(&dir, 0o700);
+    }
     let tmp = dir.join(format!(".{event_id}.tmp"));
     let fin = dir.join(format!("{event_id}.json"));
     let text = serde_json::to_string_pretty(doc).map_err(|e| format!("encode: {e}"))?;
@@ -129,6 +143,8 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
         f.sync_all().map_err(|e| format!("sync tmp: {e}"))?;
     }
     std::fs::rename(&tmp, &fin).map_err(|e| format!("rename: {e}"))?;
+    #[cfg(unix)]
+    restrict_path(&fin, 0o600);
     // fsync the parent directory so the rename itself is durable — file
     // content sync alone does not guarantee the directory entry survives.
     if let Ok(d) = std::fs::File::open(&dir) {

@@ -2,7 +2,7 @@
 //! (`hook`). Local-only operations: key generation uses OS randomness, no
 //! network calls happen here, and raw bearer keys never reach stdout.
 
-use crate::args::parse;
+use crate::args::{parse, parse_repeatable};
 use crate::spool::{unix_to_rfc3339, valid_event_id, write_event_atomic};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -45,12 +45,20 @@ fn write_private(path: &Path, contents: &str) -> Result<(), String> {
     std::fs::write(path, contents).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// Single-quote shell escaping: agent.env is shell CODE, so interpolated
+/// values are evaluatable attack/breakage surface. A path with spaces breaks
+/// sourcing; metacharacters or command substitution in --dir/--bind would
+/// execute when the file is sourced.
+fn shq(v: &str) -> String {
+    format!("'{}'", v.replace('\'', "'\\''"))
+}
+
 fn hostname() -> String {
     std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "local-dev".to_string())
 }
 
 pub(crate) fn init_cmd(args: &[String]) -> i32 {
-    let parsed = match parse(args, &["force"]) {
+    let parsed = match parse_repeatable(args, &["force"], &["project"]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -162,8 +170,10 @@ pub(crate) fn init_cmd(args: &[String]) -> i32 {
         }
     }
     let env = format!(
-        "# Ganesh agent credentials — source this file in the agent shell.\nexport GANESH_REST_URL=http://{bind}\nexport GANESH_API_KEY={agent_key}\nexport GANESH_SPOOL_DIR={}\n",
-        spool_dir.display()
+        "# Ganesh agent credentials — source this file in the agent shell.\nexport GANESH_REST_URL={}\nexport GANESH_API_KEY={}\nexport GANESH_SPOOL_DIR={}\n",
+        shq(&format!("http://{bind}")),
+        shq(&agent_key),
+        shq(&spool_dir.display().to_string())
     );
     if !env_path.exists() || force {
         if let Err(e) = write_private(&env_path, &env) {
@@ -188,6 +198,15 @@ pub(crate) fn init_cmd(args: &[String]) -> i32 {
     if let Err(e) = std::fs::create_dir_all(&spool_dir) {
         eprintln!("error: create spool dir: {e}");
         return 1;
+    }
+    // The memory layout is private: keys at 0600 mean little if the memory
+    // contents themselves are world-readable through the default umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [&dir, &spool_dir] {
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        }
     }
     // Security invariant: raw bearer keys never reach stdout — the masked
     // form is enough to distinguish keys in operator notes, and the full

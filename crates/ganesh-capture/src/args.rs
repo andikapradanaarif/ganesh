@@ -13,6 +13,14 @@ pub(crate) struct Args {
 /// substituting a value ("true" or the next flag's name) writes meaningless
 /// memory durably, the exact failure capture exists to prevent.
 pub(crate) fn parse(args: &[String], booleans: &[&str]) -> Result<Args, String> {
+    parse_repeatable(args, booleans, &[])
+}
+
+/// `repeatable` declares flags whose repeated occurrences accumulate
+/// (comma-joined, matching csv() semantics) rather than silently
+/// overwriting — a HashMap overwrite drops the earlier value with no sign
+/// of loss. Non-repeatable duplicates are hard errors for the same reason.
+pub(crate) fn parse_repeatable(args: &[String], booleans: &[&str], repeatable: &[&str]) -> Result<Args, String> {
     let mut map = std::collections::HashMap::new();
     let mut i = 0;
     while i < args.len() {
@@ -28,7 +36,17 @@ pub(crate) fn parse(args: &[String], booleans: &[&str]) -> Result<Args, String> 
             if i + 1 >= args.len() || args[i + 1].starts_with("--") {
                 return Err(format!("flag --{key} requires a value"));
             }
-            map.insert(key, args[i + 1].clone());
+            let value = args[i + 1].clone();
+            if let Some(existing) = map.get(&key) {
+                if repeatable.contains(&key.as_str()) {
+                    let merged = format!("{existing},{value}");
+                    map.insert(key, merged);
+                } else {
+                    return Err(format!("flag --{key} given twice"));
+                }
+            } else {
+                map.insert(key, value);
+            }
             i += 2;
         }
     }

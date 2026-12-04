@@ -14,6 +14,7 @@ mod args;
 mod sha256;
 mod capture;
 mod consolidate;
+mod proposal;
 mod flush;
 mod setup;
 mod spool;
