@@ -71,7 +71,16 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
                     let status = resp.status();
                     let body: Value = resp.into_json().unwrap_or(json!({}));
                     let accepted_status = body["status"].as_str().unwrap_or("");
-                    if status == 200 && (accepted_status == "accepted" || accepted_status == "already_accepted") {
+                    // Receipt validation is the same strict contract as
+                    // consolidate's direct mode: HTTP 200, explicit
+                    // acceptance status, non-empty revision, matching event
+                    // id. accepted_by_service is TERMINAL — a confused or
+                    // mismatched endpoint answering 200 with a partial
+                    // receipt must never silently retire the event, because
+                    // retirement is exactly silent memory loss.
+                    let revision_ok = body["revision"].as_str().map(|r| !r.is_empty()).unwrap_or(false);
+                    let event_ok = body["event_id"].as_str().map(|e| e == event_id).unwrap_or(false);
+                    if status == 200 && (accepted_status == "accepted" || accepted_status == "already_accepted") && revision_ok && event_ok {
                         doc["state"] = json!("accepted_by_service");
                         doc["revision"] = body["revision"].clone();
                         doc["receipt"] = body.clone();
@@ -84,6 +93,12 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
                         }
                         progress = true;
                         println!("accepted_by_service {event_id} revision {}", body["revision"].as_str().unwrap_or(""));
+                    } else if status == 200 && (accepted_status == "accepted" || accepted_status == "already_accepted") {
+                        // A 200 claiming acceptance but failing the receipt
+                        // contract is never terminal — retry forever rather
+                        // than lose the memory, because only a REAL ganesh
+                        // receipt can prove the write landed.
+                        doc["last_error"] = json!(format!("malformed acceptance receipt: status={accepted_status:?} revision_ok={revision_ok} event_id_match={event_ok}"));
                     } else {
                         doc["last_error"] = json!(format!("unexpected receipt status={status} body={body}"));
                     }

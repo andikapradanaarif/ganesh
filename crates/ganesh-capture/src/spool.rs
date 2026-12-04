@@ -70,9 +70,10 @@ pub(crate) fn valid_event_id(id: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn restrict_path(path: &Path, mode: u32) {
+fn restrict_path(path: &Path, mode: u32) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {}: {e}", path.display()))
 }
 
 /// The spool holds private memory contents — checkpoints, lessons, commit
@@ -84,11 +85,14 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
     }
     let dir = events_dir(spool);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create spool: {e}"))?;
+    // Privacy is enforced fail-closed on the paths the spool itself manages —
+    // the events directory and the event files. The caller-supplied PARENT
+    // directory is never mutated: capture accepts arbitrary --spool paths,
+    // and chmodding a pre-existing shared directory can break other users
+    // of it. Contents stay protected because events/ at 0700 shields
+    // everything beneath it.
     #[cfg(unix)]
-    {
-        restrict_path(spool, 0o700);
-        restrict_path(&dir, 0o700);
-    }
+    restrict_path(&dir, 0o700)?;
     let tmp = dir.join(format!(".{event_id}.tmp"));
     let fin = dir.join(format!("{event_id}.json"));
     let text = serde_json::to_string_pretty(doc).map_err(|e| format!("encode: {e}"))?;
@@ -144,7 +148,7 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
     }
     std::fs::rename(&tmp, &fin).map_err(|e| format!("rename: {e}"))?;
     #[cfg(unix)]
-    restrict_path(&fin, 0o600);
+    restrict_path(&fin, 0o600)?;
     // fsync the parent directory so the rename itself is durable — file
     // content sync alone does not guarantee the directory entry survives.
     if let Ok(d) = std::fs::File::open(&dir) {

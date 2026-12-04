@@ -165,7 +165,16 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
         report["rejected_by_server"] = json!(server_rejected);
     }
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    // Automation honesty: --apply chains into flush with && in the
+    // documented cron usage, so a processor regression that rejects every
+    // record locally must NOT exit 0 — the chain would otherwise report
+    // success while writing nothing. Valid sibling records are still
+    // written; the exit code is what carries the operator-visible signal.
     if !server_rejected.is_empty() {
+        return 1;
+    }
+    if !rejected.is_empty() {
+        eprintln!("error: {} of {} proposed records were rejected locally — automation must not treat this run as success", rejected.len(), batch.len());
         return 1;
     }
     0
@@ -228,7 +237,7 @@ fn run_processor(
             .spawn()
             .map_err(|e| format!("spawn {program}: {e}"))?;
         let payload = json!({
-            "task": "distill the transcript into grounded tier-2 evidence, checkpoints and lessons",
+            "task": "distill the transcript into grounded tier-2 evidence, checkpoints and lessons — evidence text MUST be contiguous verbatim spans copied exactly from transcript (preserving punctuation and whitespace), never paraphrase",
             "project": project,
             "transcript": inputs,
         });
@@ -268,7 +277,7 @@ fn run_processor(
     Ok(content.to_string())
 }
 
-const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"supports_evidence_indices\":[0]}]}. Rules: lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials.";
+const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials.";
 
 fn parse_proposal(raw: &str) -> Result<Value, String> {
     // Tolerate markdown fences around the JSON document — local models love

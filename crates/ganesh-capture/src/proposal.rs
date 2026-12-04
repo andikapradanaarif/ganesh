@@ -169,6 +169,11 @@ fn render_lesson_body(use_when: &str, check_locally: &str, what_was_tried: &str,
 /// collapsing to empty arrays would hide — the exact class of LLM-output
 /// ambiguity this contract exists to catch.
 pub(crate) fn validate_proposal_shape(proposal: &Value) -> Result<(), String> {
+    // The document itself must be an object — [] or "not an object" are
+    // malformed processor output, not empty successful proposals.
+    if !proposal.is_object() {
+        return Err(format!("top-level proposal must be a JSON object, got {}", json_type(proposal)));
+    }
     for key in ["evidence", "checkpoints", "lessons"] {
         if let Some(v) = proposal.get(key) {
             if !v.is_array() {
@@ -205,12 +210,16 @@ pub(crate) fn build_batch(project: &str, input_digest: &str, proposal: &Value, a
         let event_id = derive_id(project, input_digest, "evidence", i);
         ev_ids.push(event_id.clone());
         let mut reasons = Vec::new();
+        check_string_fields(ev, &["title", "text", "scope", "occurred_at"], &mut reasons);
         let title = ev["title"].as_str().unwrap_or("").to_string();
-        let text = ev["text"].as_str().unwrap_or("").to_string();
+        // Trim ONCE before both validation and payload construction — the
+        // exact bytes stored must be the exact bytes verified as a source
+        // span, or the verbatim invariant leaks at the edges.
+        let text = ev["text"].as_str().unwrap_or("").trim().to_string();
         validate_len("title", &title, FIELD_CAP, &mut reasons);
-        if text.trim().is_empty() {
+        if text.is_empty() {
             reasons.push("text must be non-empty".into());
-        } else if !inputs.contains(text.trim()) {
+        } else if !inputs.contains(&text) {
             // THE tiering invariant: tier 1 is verbatim source revisions by
             // definition (roadmap §6). Processor-generated text that is not
             // an exact span of the input transcript is fabrication-capable —
@@ -261,6 +270,20 @@ pub(crate) fn build_batch(project: &str, input_digest: &str, proposal: &Value, a
         for (i, r) in specs.as_array().cloned().unwrap_or_default().iter().enumerate() {
             let event_id = derive_id(project, input_digest, kind, i);
             let mut reasons = Vec::new();
+            check_string_fields(r, &["verification_status", "objective", "completed_work", "last_verified_action", "blocker", "next_step", "category", "scope", "use_when", "check_locally", "what_was_tried", "outcome"], &mut reasons);
+            // audience must be an array of strings when present.
+            if let Some(aud) = r.get("audience") {
+                match aud.as_array() {
+                    Some(arr) => {
+                        for a in arr {
+                            if !a.is_string() {
+                                reasons.push(format!("audience element {a} must be a string"));
+                            }
+                        }
+                    }
+                    None => reasons.push("audience must be an array of strings".into()),
+                }
+            }
             let vstatus = r["verification_status"].as_str().unwrap_or("");
             if !VALID_STATUSES.contains(&vstatus) {
                 reasons.push(format!("verification_status must be one of {}", VALID_STATUSES.join("|")));
@@ -417,6 +440,20 @@ fn derive_id(project: &str, input_digest: &str, kind: &str, index: usize) -> Str
 }
 
 
+
+/// Nested type strictness: an LLM emitting {"completed_work": {"step": ...}}
+/// is CONFUSED output the operator must see — silently treating it as absent
+/// rewrites the record's meaning. Presence with the wrong type is a local
+/// rejection; absence is fine only for optional fields.
+fn check_string_fields(r: &Value, fields: &[&str], reasons: &mut Vec<String>) {
+    for f in fields {
+        if let Some(v) = r.get(f) {
+            if !v.is_string() {
+                reasons.push(format!("{f} must be a string, got {}", json_type(v)));
+            }
+        }
+    }
+}
 
 pub(crate) fn evidence_revision(project: &str, event_id: &str) -> String {
     // Client-computable mirror of the server's composed_id — supports

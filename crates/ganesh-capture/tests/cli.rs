@@ -220,7 +220,7 @@ fn consolidate_rejects_malformed_ungrounded_and_bad_contracts() {
         "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
         "--processor-cmd", ungrounded.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
     ]);
-    assert_eq!(code2, 0, "run completes with rejections reported");
+    assert_eq!(code2, 1, "rejected records fail the apply run (round-4 finding 2)");
     assert!(out2.contains("must reference at least one evidence"), "grounding rejection reason: {out2}");
     assert!(!spool.exists(), "ungrounded record never spooled");
 
@@ -236,7 +236,7 @@ fn consolidate_rejects_malformed_ungrounded_and_bad_contracts() {
         "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
         "--processor-cmd", badtrigger.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
     ]);
-    assert_eq!(code3, 0);
+    assert_eq!(code3, 1, "rejected records fail the apply run (round-4 finding 2)");
     assert!(out3.contains("imperative trigger"), "trigger validation: {out3}");
     assert!(out3.contains("category must be one of"), "category validation: {out3}");
 
@@ -399,7 +399,7 @@ fn dependent_of_locally_rejected_evidence_is_rejected_too() {
         "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
         "--processor-cmd", bad_evidence.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
     ]);
-    assert_eq!(code, 0);
+    assert_eq!(code, 1, "rejected records fail the apply run (round-4 finding 2)");
     assert!(out.contains("itself rejected"), "dependent rejection reason: {out}");
     assert!(out.contains("\"validated\": 0"), "zero records validate: {out}");
     assert!(!spool.exists(), "nothing spooled — no stranded grounding retries");
@@ -828,6 +828,192 @@ fn repeated_project_flags_accumulate() {
     // Non-repeatable duplicates are hard errors, not silent overwrites.
     let (c2, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap(), "--bind", "a", "--bind", "b", "--force"]);
     assert_eq!(c2, 2, "duplicate non-repeatable flag rejected");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// ---------- round-4 review regression tests ----------
+
+#[test]
+fn flush_rejects_malformed_acceptance_receipts() {
+    // Round-4 finding 1 (High): flush must not retire an event on a 200
+    // receipt missing revision/event_id — accepted_by_service is terminal,
+    // so a confused endpoint means silent memory loss.
+    let dir = tmpdir("flushreceipt");
+    let spool = dir.join("spool");
+    // Capture a real event into the spool.
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("f.txt"), "x").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "c"]);
+    let (hc, _, _) = capture(&repo, &["hook", "git-commit", "--project", "proj-a", "--spool", spool.to_str().unwrap()]);
+    assert_eq!(hc, 0);
+
+    // Mock returns a bare {"status":"accepted"} — no revision, no event_id.
+    let (port, _h) = mock_server_once(r#"{"status":"accepted"}"#);
+    let url = format!("http://127.0.0.1:{port}");
+    let (fc, fout, _) = capture_env(&dir, &["flush", "--spool", spool.to_str().unwrap(), "--url", &url], &[("GANESH_API_KEY", "gk-x")]);
+    let _ = fc;
+    assert!(!fout.contains("accepted_by_service"), "malformed receipt never retires the event: {fout}");
+    let events: Vec<_> = std::fs::read_dir(spool.join("events")).unwrap().flatten().collect();
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(events[0].path()).unwrap()).unwrap();
+    assert_eq!(doc["state"], "captured_locally", "event stays retryable, not silently lost");
+    assert!(doc["last_error"].as_str().unwrap_or("").contains("malformed acceptance receipt"), "clear diagnostic: {}", doc["last_error"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_exits_nonzero_when_records_rejected_locally() {
+    // Round-4 finding 2 (High): cron chains consolidate into flush with && —
+    // a fully-rejected batch must not exit 0 or automation reports success
+    // while writing nothing.
+    let dir = tmpdir("applyexit");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let bad = write_mock_processor(&dir, "bad.sh", r#"{
+      "evidence": [{"title": "t", "text": "this exact sentence is not in the transcript at all", "scope": "", "occurred_at": "2026-01-01"}],
+      "lessons": []
+    }"#);
+    let (code, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", bad.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "fully-rejected apply exits nonzero: {out}");
+    // Partial rejection also fails the run even though siblings are written.
+    let partial = write_mock_processor(&dir, "partial.sh", GOOD_PROPOSAL_PARTIAL);
+    let (code2, out2, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", partial.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code2, 1, "partial rejection exits nonzero: {out2}");
+    // Control: clean proposal exits 0.
+    let good = write_mock_processor(&dir, "good.sh", GOOD_PROPOSAL);
+    let (code3, _, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", good.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code3, 0, "clean apply exits 0");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const GOOD_PROPOSAL_PARTIAL: &str = r#"{
+  "evidence": [{"title": "deploy log", "text": "The migration ran in production and the suite went green after the schema pin update.", "scope": "ops", "occurred_at": "2026-01-01"}],
+  "checkpoints": [],
+  "lessons": [{"category": "task", "scope": "ops", "use_when": "When regenerating", "check_locally": "check the schema pin", "what_was_tried": "regeneration without pin", "outcome": "compile failed until pin updated", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}]
+}"#;
+
+#[test]
+fn schema_validation_is_fail_closed() {
+    // Round-4 finding 3: top-level non-objects are malformed output, not
+    // empty successful proposals; wrong-typed nested fields are rejections.
+    let dir = tmpdir("schema");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    for bad_doc in ["[]", "\"not an object\""] {
+        let bad = write_mock_processor(&dir, "bad.sh", bad_doc);
+        let (code, _, err) = capture(&dir, &[
+            "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+            "--processor-cmd", bad.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 1, "{bad_doc} is a schema error");
+        assert!(err.contains("must be a JSON object") || err.contains("schema"), "clear diagnostic for {bad_doc}: {err}");
+    }
+    // Nested wrong type: completed_work as object → rejection, not omission.
+    let nested = write_mock_processor(&dir, "nested.sh", r#"{
+      "evidence": [{"title": "t", "text": "private memory content", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [{"objective": "o", "completed_work": {"step": "schema pin"}, "verification_status": "proposed", "supports_evidence_indices": [0]}],
+      "lessons": []
+    }"#);
+    let (code, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", nested.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert!(out.contains("completed_work must be a string"), "wrong-typed field rejected: {out}");
+    assert_eq!(code, 1, "rejection exits nonzero in apply");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verbatim_contract_is_stated_to_processor() {
+    // Round-4 finding 4: the stdin task framing must tell the processor the
+    // verbatim requirement — a conforming processor can only follow rules it
+    // is given.
+    let dir = tmpdir("contract");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    // Processor that captures its stdin for inspection.
+    let capture_script = dir.join("cap.sh");
+    std::fs::write(&capture_script, r#"#!/bin/sh
+cat > cap-stdin.json
+printf '%s' '{"evidence": [], "lessons": []}'
+"#).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&capture_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (_, _, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", capture_script.to_str().unwrap(), "--spool", spool.to_str().unwrap(),
+    ]);
+    let stdin_doc = std::fs::read_to_string(dir.join("cap-stdin.json")).expect("stdin captured");
+    assert!(stdin_doc.contains("verbatim"), "task framing states the verbatim requirement: {stdin_doc}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spool_write_never_mutates_parent_dir_permissions() {
+    // Round-4 finding 5: chmod of a caller-supplied existing spool directory
+    // can break other users of it — only events/ and the event files are
+    // the spool's own managed surface.
+    let dir = tmpdir("spoolperm");
+    let spool = dir.join("shared-spool");
+    std::fs::create_dir_all(&spool).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@example.com"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("f.txt"), "x").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "c"]);
+        let (hc, _, _) = capture(&repo, &["hook", "git-commit", "--project", "p", "--spool", spool.to_str().unwrap()]);
+        assert_eq!(hc, 0);
+        assert_eq!(std::fs::metadata(&spool).unwrap().permissions().mode() & 0o777, 0o755, "parent dir NEVER mutated");
+        assert_eq!(std::fs::metadata(spool.join("events")).unwrap().permissions().mode() & 0o777, 0o700, "events dir protected");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verbatim_stores_exactly_the_validated_bytes() {
+    // Round-4 finding 6: validation and storage use the same trimmed bytes —
+    // no padded spans leaking past the exact-span invariant at the edges.
+    let dir = tmpdir("trimspan");
+    let transcript = dir.join("t.md");
+    std::fs::write(&transcript, "notes: the deploy was postponed today\n").unwrap();
+    let spool = dir.join("spool");
+    let padded = write_mock_processor(&dir, "pad.sh", r#"{
+      "evidence": [{"title": "t", "text": "  the deploy was postponed today  ", "scope": "", "occurred_at": "2026-01-01"}],
+      "lessons": []
+    }"#);
+    let (code, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", transcript.to_str().unwrap(),
+        "--processor-cmd", padded.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "padded-but-trimmable span validates: {out}");
+    let events: Vec<_> = std::fs::read_dir(spool.join("events")).unwrap().flatten().collect();
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(events[0].path()).unwrap()).unwrap();
+    let stored = doc["payload"]["text"].as_str().unwrap();
+    assert_eq!(stored, "the deploy was postponed today", "stored bytes are exactly the validated span");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

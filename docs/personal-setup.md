@@ -162,9 +162,14 @@ ganesh-capture consolidate --project personal \
 - The processor receives `{"task", "project", "transcript"}` on stdin and
   must emit proposal JSON on stdout:
 
+  `evidence.text` MUST be a contiguous verbatim span copied exactly from
+  the transcript (preserving punctuation and whitespace) — never a
+  paraphrase. Tier-1 evidence is verbatim source by definition; the
+  consolidator rejects anything else locally before any write.
+
   ```json
   {
-    "evidence": [{"title": "...", "text": "...", "scope": "...", "occurred_at": "YYYY-MM-DD"}],
+    "evidence": [{"title": "...", "text": "<verbatim span of transcript>", "scope": "...", "occurred_at": "YYYY-MM-DD"}],
     "checkpoints": [{"objective": "...", "completed_work": "...", "last_verified_action": "...",
                      "blocker": "...", "next_step": "...", "verification_status": "proposed|observed|unverified",
                      "supports_evidence_indices": [0]}],
