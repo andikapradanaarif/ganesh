@@ -15,6 +15,16 @@ pub(crate) fn flush_cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
+    // Unknown flags are hard exit-2 errors everywhere in this crate: a
+    // mistyped --url/--spool override silently ignored in favor of the
+    // environment is exactly the operational ambiguity the convention
+    // exists to prevent.
+    for flag in parsed.map.keys() {
+        if !["spool", "url"].contains(&flag.as_str()) {
+            eprintln!("error: unknown flag --{flag} for flush");
+            return 2;
+        }
+    }
     // Daily-driver contract: init writes GANESH_SPOOL_DIR/GANESH_REST_URL
     // into agent.env precisely so routine flush needs no flags. Explicit
     // flags still win over the environment.
@@ -242,6 +252,13 @@ pub(crate) fn status_cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
+    // Same strict convention as flush: unknown flags are exit-2 hard errors.
+    for flag in parsed.map.keys() {
+        if flag != "spool" {
+            eprintln!("error: unknown flag --{flag} for status");
+            return 2;
+        }
+    }
     let spool = parsed.get("spool").map(str::to_string).or_else(|| std::env::var("GANESH_SPOOL_DIR").ok());
     let spool = match spool {
         Some(s) => PathBuf::from(s),

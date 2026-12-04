@@ -66,6 +66,19 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
     }
     let allow_cross = parsed.has("allow-cross-project");
 
+    // Preflight output configuration BEFORE any input is read or the
+    // processor is invoked: an OpenAI-compatible processor call can be
+    // remote, paid and privacy-sensitive — spending it on a run that could
+    // never write is worse than wasteful.
+    if apply && mode == "spool" && parsed.get("spool").is_none() && std::env::var("GANESH_SPOOL_DIR").is_err() {
+        eprintln!("error: --spool or GANESH_SPOOL_DIR is required in spool mode");
+        return 2;
+    }
+    if apply && mode == "direct" && std::env::var("GANESH_REST_URL").is_err() {
+        eprintln!("error: GANESH_REST_URL is required in direct mode");
+        return 2;
+    }
+
     let inputs = match read_inputs(&parsed) {
         Ok(v) => v,
         Err(e) => {
@@ -310,7 +323,7 @@ fn run_processor(
     Ok(content.to_string())
 }
 
-const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials; a scoped lesson can only cite evidence whose scope is empty or matches the lesson scope case-insensitively — prefer EMPTY scope on evidence because empty is universally citable.";
+const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials; a scoped lesson can only cite evidence whose scope is empty or matches the lesson scope case-insensitively — prefer EMPTY scope on evidence because empty is universally citable; set occurred_at on checkpoints and lessons to the date of the work described in the transcript (YYYY-MM-DD) — never to today, because honest chronology drives handoff ordering.";
 
 fn parse_proposal(raw: &str) -> Result<Value, String> {
     // Tolerate markdown fences around the JSON document — local models love

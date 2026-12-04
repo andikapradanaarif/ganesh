@@ -1383,6 +1383,142 @@ fn capture_seq_overflow_fails_loudly() {
 }
 
 #[test]
+fn processor_supplied_occurred_at_is_validated_and_carried() {
+    // Round-8 finding 1 (High): consolidated checkpoints/lessons need
+    // honest chronology — the brief orders newest-first by occurred_at, so
+    // stamping flush time actively regresses handoff state.
+    let dir = tmpdir("chronology");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let dated = write_mock_processor(&dir, "dated.sh", r#"{
+      "evidence": [{"title": "t", "text": "private memory content", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [{"objective": "o", "next_step": "deploy", "verification_status": "proposed", "occurred_at": "2026-01-01", "supports_evidence_indices": [0]}],
+      "lessons": []
+    }"#);
+    let (code, _, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", dated.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "dated checkpoint applies: {err}");
+    // The spooled checkpoint carries the processor-supplied occurred_at.
+    let mut found = false;
+    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
+        if doc["kind"].as_str() == Some("checkpoint") {
+            found = true;
+            assert_eq!(doc["payload"]["occurred_at"].as_str().unwrap_or(""), "2026-01-01", "honest chronology carried: {doc}");
+        }
+    }
+    assert!(found, "checkpoint spooled");
+    // Malformed occurred_at is rejected locally with the evidence mirror's exactness.
+    let baddate = write_mock_processor(&dir, "bad.sh", r#"{
+      "evidence": [],
+      "checkpoints": [{"objective": "o", "verification_status": "proposed", "occurred_at": "2026-02-31", "supports_evidence_indices": []}],
+      "lessons": []
+    }"#);
+    let spool2 = dir.join("spool2");
+    let (_, out2, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", baddate.to_str().unwrap(), "--apply", "--spool", spool2.to_str().unwrap(),
+    ]);
+    assert!(out2.contains("occurred_at must be RFC3339 UTC"), "impossible date rejected: {out2}");
+    // Byte-stability: re-running the dated processor is idempotent — the
+    // deterministic occurred_at defeats the original omission rationale.
+    let (code3, out3, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", dated.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code3, 0, "re-run idempotent with deterministic occurred_at: {out3}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hook_handles_project_names_outside_event_id_alphabet() {
+    // Round-8 finding 2: project names are unconstrained in the policy —
+    // "client work" is legitimate and the hook must not fail on it.
+    let dir = tmpdir("hookspace");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("f.txt"), "x").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "c"]);
+    let spool = dir.join("spool");
+    let (code, _, err) = capture(&repo, &["hook", "git-commit", "--project", "client work", "--spool", spool.to_str().unwrap()]);
+    assert_eq!(code, 0, "spaced project captures: {err}");
+    let entries: Vec<_> = std::fs::read_dir(spool.join("events")).unwrap().flatten().collect();
+    assert_eq!(entries.len(), 1);
+    let name = entries[0].file_name().to_string_lossy().to_string();
+    assert!(name.starts_with("git-proj-"), "digest-encoded component: {name}");
+    assert!(!name.contains(' '), "no spaces in event id: {name}");
+    // Backward compatibility: alphabet-valid projects keep the raw form.
+    let spool2 = dir.join("spool2");
+    let (code2, _, _) = capture(&repo, &["hook", "git-commit", "--project", "plain", "--spool", spool2.to_str().unwrap()]);
+    assert_eq!(code2, 0);
+    let entries2: Vec<_> = std::fs::read_dir(spool2.join("events")).unwrap().flatten().collect();
+    let name2 = entries2[0].file_name().to_string_lossy().to_string();
+    assert!(name2.starts_with("git-plain-"), "raw component for valid alphabet: {name2}");
+    // Idempotency: re-running the spaced capture is a safe no-op.
+    let (code3, out3, _) = capture(&repo, &["hook", "git-commit", "--project", "client work", "--spool", spool.to_str().unwrap()]);
+    assert_eq!(code3, 0, "re-run idempotent: {out3}");
+    let entries3: Vec<_> = std::fs::read_dir(spool.join("events")).unwrap().flatten().collect();
+    assert_eq!(entries3.len(), 1, "no duplicate event");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_and_status_reject_unknown_flags() {
+    // Round-8 finding 3: unknown flags are hard exit-2 errors everywhere —
+    // a mistyped --url override silently ignored is operationally dangerous.
+    let dir = tmpdir("strictflags");
+    let spool = dir.join("spool");
+    let (code, _, err) = capture(&dir, &[
+        "flush", "--spool", spool.to_str().unwrap(), "--url", "http://127.0.0.1:9", "--definitely-unknown", "value",
+    ]);
+    assert_eq!(code, 2, "flush unknown flag exit 2");
+    assert!(err.contains("unknown flag --definitely-unknown"), "clear diagnostic: {err}");
+    let (code2, _, err2) = capture(&dir, &["status", "--spool", spool.to_str().unwrap(), "--bogus", "x"]);
+    assert_eq!(code2, 2, "status unknown flag exit 2");
+    assert!(err2.contains("unknown flag --bogus"), "clear diagnostic: {err2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn output_config_is_preflighted_before_processor_invocation() {
+    // Round-8 finding 5: a missing spool/env configuration must fail BEFORE
+    // the processor runs — an OpenAI-compatible call can be remote, paid
+    // and privacy-sensitive. (The test environment carries no
+    // GANESH_SPOOL_DIR, so its absence needs no manipulation.)
+    let dir = tmpdir("preflight");
+    let input = write_transcript(&dir);
+    // A processor that records its invocation: preflight failure must mean
+    // this marker never appears.
+    let marker = dir.join("processor-ran");
+    let proc_script = dir.join("proc.sh");
+    std::fs::write(&proc_script, format!(
+        "#!/bin/sh\ncat > /dev/null\ntouch {}\nprintf '%s' '{{\"evidence\": [], \"checkpoints\": [], \"lessons\": []}}'\n",
+        marker.display()
+    )).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&proc_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // Spool mode without --spool and without GANESH_SPOOL_DIR: exit 2,
+    // processor never invoked.
+    let (code, _, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc_script.to_str().unwrap(), "--apply",
+    ]);
+    assert_eq!(code, 2, "missing spool config is exit 2: {err}");
+    assert!(err.contains("--spool or GANESH_SPOOL_DIR"), "preflight diagnostic: {err}");
+    assert!(!marker.exists(), "processor never ran on unpreflighted config");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn init_key_files_are_0600_with_no_permissive_window_artifacts() {
     // Round-5 finding 5: bearer keys are written through 0600-created temp
     // files atomically renamed into place — the steady-state invariant is

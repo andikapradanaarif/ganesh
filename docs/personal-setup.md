@@ -119,9 +119,10 @@ You have a persistent second memory through the ganesh MCP tools.
 `ganesh-capture hook git-commit --project personal` spools a grounded
 evidence event for the latest commit — hash, subject, file stats and names
 only, never diff contents (diffs are where secrets live). The event id is
-the deterministic `git-<project>-<full-sha>`, so repeated runs are safe
-no-ops and the same commit can be captured independently into different
-projects.
+the deterministic `git-<project>-<full-sha>` (project names outside the
+`[A-Za-z0-9._-]` alphabet are replaced by a digest — `git-proj-<hash>-<sha>`),
+so repeated runs are safe no-ops and the same commit can be captured
+independently into different projects.
 Wire it into a git `post-commit` hook:
 
 ```
@@ -149,6 +150,9 @@ OFF by default. When you want it, distill session transcripts into
 grounded memory explicitly:
 
 ```
+# Source credentials first — both --apply and flush need GANESH_SPOOL_DIR.
+. ~/.ganesh/agent.env
+
 # Always dry-run first — nothing is written without --apply.
 ganesh-capture consolidate --project personal \
   --input ~/.ganesh/transcripts/2026-01-15.md \
@@ -159,7 +163,7 @@ ganesh-capture consolidate --project personal \
   --input ~/.ganesh/transcripts/2026-01-15.md \
   --processor-cmd /path/to/your/distill-script \
   --apply
-. ~/.ganesh/agent.env && ganesh-capture flush
+ganesh-capture flush
 ```
 
 - `--processor-cmd` is any local stdin→stdout JSON script — ideal for
@@ -189,13 +193,22 @@ ganesh-capture consolidate --project personal \
     "evidence": [{"title": "...", "text": "<verbatim span of transcript>", "scope": "...", "occurred_at": "YYYY-MM-DD"}],
     "checkpoints": [{"objective": "...", "completed_work": "...", "last_verified_action": "...",
                      "blocker": "...", "next_step": "...", "verification_status": "proposed|observed|unverified",
+                     "occurred_at": "YYYY-MM-DD  ← optional but strongly recommended",
                      "supports_evidence_indices": [0]}],
     "lessons": [{"category": "task|user|environment", "scope": "...", "use_when": "Use when ...",
                  "check_locally": "...", "what_was_tried": "...", "outcome": "...",
                  "verification_status": "proposed|observed|unverified", "audience": [],
+                 "occurred_at": "YYYY-MM-DD  ← optional",
                  "supports_evidence_indices": [0]}]
   }
   ```
+- `occurred_at` on checkpoints/lessons is optional but load-bearing: the
+  brief orders checkpoints newest-first by it, so omitting it means the
+  service stamps the eventual flush time — and a sleep-time pass over an
+  older transcript then jumps the handoff ordering ahead of newer correct
+  work. Derive it deterministically from the transcript (its date or
+  content) — the byte-determinism contract already requires it, so correct
+  chronology costs no idempotency.
 - The schema is fixed and fail-closed, exactly like unknown CLI flags:
   all three top-level arrays are required even when empty, and unknown or
   misspelled keys — `evidense`, `completedWork` — are schema errors, never

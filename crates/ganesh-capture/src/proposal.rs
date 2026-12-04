@@ -324,16 +324,48 @@ pub(crate) fn build_batch(project: &str, input_digest: &str, proposal: &Value, a
                 }
             }
             let supports: Vec<String> = idxs.iter().filter(|ix| **ix < ev_count).map(|ix| evidence_revision(project, &ev_ids[*ix])).collect();
-            // Deterministic idempotency demands byte-stable payloads:
-            // occurred_at is deliberately omitted so the service stamps the
-            // acceptance time — a wall-clock here would make every re-run a
-            // different payload and defeat spool+service dedupe. The
-            // consolidation record honestly occurred when consolidated.
+            // occurred_at is OPTIONAL but load-bearing: the brief orders
+            // checkpoints newest-first by it, so omitting it means the
+            // service stamps the eventual flush/acceptance time — and a
+            // sleep-time pass over an older transcript then jumps the
+            // handoff ordering ahead of newer correct work, actively
+            // regressing the next agent's instructions. Byte-stability does
+            // NOT require omission: the processor contract already demands
+            // byte-deterministic output, so a processor-supplied occurred_at
+            // derived deterministically from the transcript is exactly as
+            // idempotent as every other field. When supplied it is validated
+            // against the same mirror as evidence; when absent the service
+            // stamps acceptance time (honest for genuinely timeless lessons,
+            // wrong for chronology-carrying checkpoints — processors should
+            // supply it).
+            if let Some(oa) = r.get("occurred_at") {
+                match oa.as_str() {
+                    Some(v) => {
+                        let v = v.trim();
+                        if v.is_empty() {
+                            reasons.push("occurred_at must be non-empty when present".into());
+                        } else if !valid_occurred_at(v) {
+                            reasons.push(format!("occurred_at must be RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or YYYY-MM-DD, got {v:?}"));
+                        } else if let (Some(evt), Some(now)) = (occurred_unix(v), current_unix()) {
+                            if evt > now + 86400 {
+                                reasons.push(format!("occurred_at {v:?} is more than one day in the future"));
+                            }
+                        }
+                    }
+                    None => reasons.push(format!("occurred_at must be a string, got {}", json_type(oa))),
+                }
+            }
             let mut payload = json!({
                 "project": project,
                 "verification_status": vstatus,
                 "supports": supports,
             });
+            if let Some(v) = r.get("occurred_at").and_then(Value::as_str) {
+                let v = v.trim();
+                if !v.is_empty() {
+                    payload["occurred_at"] = json!(v);
+                }
+            }
             if kind == "checkpoint" {
                 for f in ["objective", "completed_work", "last_verified_action", "blocker", "next_step"] {
                     let v = r[f].as_str().unwrap_or("");

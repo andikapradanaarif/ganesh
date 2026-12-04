@@ -354,7 +354,24 @@ fn hook_git_commit(args: &[String]) -> i32 {
     // commit (and forks share commit hashes wholesale). The full hash keeps
     // collisions cryptographically negligible within a project; the project
     // prefix keeps cross-project captures independent.
-    let event_id = format!("git-{project}-{full_sha}");
+    // Project names are NOT constrained to the event-id alphabet anywhere
+    // in the policy or init flow — a project like "client work" is
+    // legitimate. Interpolating it raw would make every hook capture fail
+    // on id validation. Backward-compatible encoding: names already inside
+    // the alphabet stay raw (preserving idempotency for existing spools);
+    // anything else is replaced by a deterministic digest of the project.
+    let project_component = if !project.is_empty()
+        && project.len() <= 100
+        && !project.starts_with('.')
+        && !project.contains("..")
+        && project.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    {
+        project.to_string()
+    } else {
+        let digest = crate::sha256::sha256_hex(project.as_bytes());
+        format!("proj-{}", &digest[..16])
+    };
+    let event_id = format!("git-{project_component}-{full_sha}");
     if !valid_event_id(&event_id) {
         eprintln!("error: derived event id {event_id:?} is invalid");
         return 1;

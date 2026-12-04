@@ -40,8 +40,8 @@ pub(crate) fn validate_proposal_shape(proposal: &Value) -> Result<(), String> {
         }
         let allowed: &[&str] = match key {
             "evidence" => &["title", "text", "scope", "occurred_at"],
-            "checkpoints" => &["objective", "completed_work", "last_verified_action", "blocker", "next_step", "verification_status", "supports_evidence_indices"],
-            _ => &["category", "scope", "use_when", "check_locally", "what_was_tried", "outcome", "verification_status", "audience", "supports_evidence_indices"],
+            "checkpoints" => &["objective", "completed_work", "last_verified_action", "blocker", "next_step", "verification_status", "supports_evidence_indices", "occurred_at"],
+            _ => &["category", "scope", "use_when", "check_locally", "what_was_tried", "outcome", "verification_status", "audience", "supports_evidence_indices", "occurred_at"],
         };
         for (i, item) in v.as_array().unwrap().iter().enumerate() {
             let record = match item.as_object() {
