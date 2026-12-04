@@ -581,11 +581,11 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     if mode2_active && m2.reader.is_some() {
         let nonadv_a = arm_a.total - arm_a.adversarial_total;
         let correct_nonadv_a = arm_a.correct - arm_a.adversarial_correct;
-        print!("locomo mode2: verbatim-only 4cat {correct_nonadv_a}/{nonadv_a}, 5cat {}/{}", arm_a.correct, arm_a.total);
+        print!("locomo mode2: verbatim-only 4cat {correct_nonadv_a}/{nonadv_a}, 5cat {}/{}, {} instrument errors", arm_a.correct, arm_a.total, arm_a.instrument_errors);
         if m2.consolidator.is_some() {
             let nonadv_b = arm_b.total - arm_b.adversarial_total;
             let correct_nonadv_b = arm_b.correct - arm_b.adversarial_correct;
-            print!("; consolidated+verbatim 4cat {correct_nonadv_b}/{nonadv_b}, 5cat {}/{}", arm_b.correct, arm_b.total);
+            print!("; consolidated+verbatim 4cat {correct_nonadv_b}/{nonadv_b}, 5cat {}/{}, {} instrument errors", arm_b.correct, arm_b.total, arm_b.instrument_errors);
         }
         println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
     }

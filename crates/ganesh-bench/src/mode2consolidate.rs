@@ -6,7 +6,9 @@
 use crate::benchutil;
 use crate::mode2::{Mode2Runtime, ProviderAccounting, Transport};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn url_encode(s: &str) -> String {
     let mut out = String::new();
@@ -91,7 +93,21 @@ pub(crate) fn consolidate_direct(
             }
         }
     }
-    let out = cmd.output().map_err(|e| format!("spawn ganesh-capture consolidate: {e}"))?;
+    let mut child=cmd.spawn().map_err(|e| format!("spawn ganesh-capture consolidate: {e}"))?;
+    let mut op=child.stdout.take().ok_or("missing capture stdout")?;
+    let mut ep=child.stderr.take().ok_or("missing capture stderr")?;
+    let (otx,orx)=std::sync::mpsc::channel();let (etx,erx)=std::sync::mpsc::channel();
+    std::thread::spawn(move||{let mut v=Vec::new();let r=op.read_to_end(&mut v).map(|_|v);let _=otx.send(r);});
+    std::thread::spawn(move||{let mut v=Vec::new();let r=ep.read_to_end(&mut v).map(|_|v);let _=etx.send(r);});
+    let deadline=Instant::now()+Duration::from_secs(120);
+    let status=loop{match child.try_wait().map_err(|e| format!("wait ganesh-capture: {e}"))?{
+        Some(x)=>break x,
+        None if Instant::now()>=deadline=>{let _=child.kill();let _=child.wait();return Err("ganesh-capture consolidate timed out after 120s".into())},
+        None=>std::thread::sleep(Duration::from_millis(10)),
+    }};
+    let ob=orx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain capture stdout: {e}"))?.map_err(|e| e.to_string())?;
+    let eb=erx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain capture stderr: {e}"))?.map_err(|e| e.to_string())?;
+    let out=std::process::Output{status,stdout:ob,stderr:eb};
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let report: Value = serde_json::from_str(stdout.trim())

@@ -111,7 +111,7 @@ pub(crate) fn validate_url(url: &str, flag: &str) -> Result<(), String> {
             String::from_utf8_lossy(&out).to_string()
         };
         for dangerous in ["api_key", "apikey", "key", "token", "access_token", "auth", "authorization", "secret", "password"] {
-            if query.split('&').any(|part| decode(part.split('=').next().unwrap_or("")) == dangerous) {
+            if query.split('&').any(|part| decode(part.split('=').next().unwrap_or("")).to_ascii_lowercase() == dangerous) {
                 return Err(format!("{flag} must not carry credentials in the query string; use --*-api-key-env"));
             }
         }

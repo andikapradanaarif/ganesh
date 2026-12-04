@@ -36,8 +36,8 @@ fn normalize_date(s: &str) -> String {
     }
 }
 
-/// Deterministic stratified sample: sort each question type's ids, then take
-/// every `stride`-th so every category is represented proportionally.
+/// Deterministic stratified sample: largest-remainder type allocation,
+/// then linearly spaced question-id selection within each type.
 fn stratified_sample(data: &[Value], target: usize) -> Vec<usize> {
     let mut by_type: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, q) in data.iter().enumerate() {
@@ -48,15 +48,27 @@ fn stratified_sample(data: &[Value], target: usize) -> Vec<usize> {
     }
     let total = data.len();
     if target >= total { return (0..total).collect(); }
+    // Largest-remainder allocation: exact proportional shares rounded down,
+    // then remaining budget assigned by descending fractional remainder.
+    // This never exceeds the caller's LLM cost cap.
+    let mut alloc: Vec<(f64,String,usize,usize)> = by_type.iter().map(|(ty,idxs)| {
+        let exact=idxs.len() as f64*target as f64/total as f64;
+        (exact,ty.clone(),idxs.len(),exact.floor() as usize)
+    }).collect();
+    alloc.sort_by(|a,b| b.0.fract().partial_cmp(&a.0.fract()).unwrap().then_with(|| a.1.cmp(&b.1)));
+    let used:usize=alloc.iter().map(|x| x.3.min(x.2)).sum();
+    for x in alloc.iter_mut().take(target.saturating_sub(used)) { x.3+=1; }
+    let shares:std::collections::BTreeMap<String,usize>=alloc.into_iter().map(|x|(x.1,x.3.min(x.2))).collect();
     let mut picked: Vec<usize> = Vec::new();
-    for idxs in by_type.values() {
-        let share = ((idxs.len() as f64 / total as f64) * target as f64).round().max(1.0) as usize;
-        for k in 0..share.min(idxs.len()) {
-            let pos = if share == 1 { 0 } else { k * (idxs.len() - 1) / (share.min(idxs.len()) - 1).max(1) };
-            let i = idxs[pos];
-            if !picked.contains(&i) { picked.push(i); }
+    for (ty,idxs) in &by_type {
+        let share=shares[ty].min(idxs.len());
+        for k in 0..share {
+            let pos=if share==1{0}else{k*(idxs.len()-1)/(share-1)};
+            picked.push(idxs[pos]);
         }
     }
+    picked.sort_unstable();
+    picked.dedup();
     // Deterministic fill pass: rounding and per-type minima can otherwise
     // undershoot max_questions substantially. Stable question-id order makes
     // the fill reproducible while preserving type diversity from round one.
@@ -113,7 +125,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         if max_questions == 0 || max_questions >= data.len() {
             "full set".to_string()
         } else {
-            format!("deterministic stratified by question_type, sorted ids, stride sampling, target {max_questions}")
+            format!("deterministic largest-remainder stratified sampling, target {max_questions}")
         }
     );
 
@@ -637,6 +649,11 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
         let picked = stratified_sample(&data, 250);
         assert_eq!(picked.len(), 250);
         assert_eq!(picked, stratified_sample(&data, 250));
+        let mut official=Vec::new();
+        for (ty,n) in [("knowledge-update",78),("multi-session",133),("single-session-assistant",56),("single-session-preference",30),("single-session-user",70),("temporal-reasoning",133)] {
+            for i in 0..n { official.push(json!({"question_type":ty,"question_id":format!("{ty}-{i}")})); }
+        }
+        for target in [5,10,25,100] { assert_eq!(stratified_sample(&official,target).len(),target); }
     }
 
 }

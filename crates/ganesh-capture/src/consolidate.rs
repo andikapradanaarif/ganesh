@@ -316,12 +316,23 @@ fn run_processor(
             "project": project,
             "transcript": inputs,
         });
-        {
-            use std::io::Write;
-            let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
-            stdin.write_all(payload.to_string().as_bytes()).map_err(|e| format!("write stdin: {e}"))?;
-        }
-        let out = child.wait_with_output().map_err(|e| format!("wait: {e}"))?;
+        use std::io::{Read, Write};
+        let input=payload.to_string();
+        let mut stdin=child.stdin.take().ok_or("no stdin pipe")?;
+        std::thread::spawn(move||{let _=stdin.write_all(input.as_bytes());});
+        let mut stdout_pipe=child.stdout.take().ok_or("no stdout pipe")?;
+        let (tx,rx)=std::sync::mpsc::channel();
+        std::thread::spawn(move||{let mut v=Vec::new();let r=stdout_pipe.read_to_end(&mut v).map(|_|v);let _=tx.send(r);});
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+        let status=loop{
+            match child.try_wait().map_err(|e| format!("wait: {e}"))? {
+                Some(x)=>break x,
+                None if std::time::Instant::now()>=deadline=>{let _=child.kill();let _=child.wait();return Err("processor timed out after 30s".into())},
+                None=>std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        let stdout=rx.recv_timeout(std::time::Duration::from_secs(2)).map_err(|e| format!("drain stdout: {e}"))?.map_err(|e| format!("read stdout: {e}"))?;
+        let out=std::process::Output{status,stdout,stderr:Vec::new()};
         if !out.status.success() {
             return Err(format!("processor exited with {}", out.status));
         }
@@ -333,7 +344,7 @@ fn run_processor(
     }
     let url = compat_url.clone().unwrap();
     let model = parsed.get("model").unwrap().to_string();
-    let mut req = ureq::post(&url).set("Content-Type", "application/json");
+    let mut req = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).build().post(&url).set("Content-Type", "application/json");
     // Secret hygiene: the API key comes from an environment variable, never
     // CLI argv where `ps` exposes it to every process on the machine.
     if let Some(env_var) = parsed.get("api-key-env") {
