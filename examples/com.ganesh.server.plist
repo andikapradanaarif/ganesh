@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ganesh-server launchd template — placeholders only, zero real paths or
+     secrets. Replace __HOME__ (sed example in docs/personal-setup.md).
+     NOTE: launchd cannot source shell env files, so the model directories
+     are carried in the EnvironmentVariables dict below — adjust them before
+     loading if your models live outside ~/.ganesh/models/. (The systemd
+     template is the one that uses EnvironmentFile / server.env.) -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ganesh.server</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/.local/bin/ganesh-server</string>
+        <string>--db</string>
+        <string>__HOME__/.ganesh/ganesh.db</string>
+        <string>--bind</string>
+        <string>127.0.0.1:4315</string>
+        <string>--policy</string>
+        <string>__HOME__/.ganesh/policy.json</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>GANESH_EMBEDDER_MODEL_DIR</key>
+        <string>__HOME__/.ganesh/models/embedder-model</string>
+        <key>GANESH_RERANKER_MODEL_DIR</key>
+        <string>__HOME__/.ganesh/models/reranker-model</string>
+        <key>GANESH_QA_VERIFIER_MODEL_DIR</key>
+        <string>__HOME__/.ganesh/models/qa-verifier-model</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>__HOME__/.ganesh/server.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.ganesh/server.log</string>
+</dict>
+</plist>

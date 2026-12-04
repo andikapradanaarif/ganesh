@@ -56,14 +56,31 @@ pub fn validate_support_in_scope(store: &Store, sup: &str, caller_projects: &[St
     // project at both call sites, so the eligibility computation is exactly
     // the read context the dependent will be evaluated in.
     let as_of = crate::types::now_iso();
-    let mut scopes = vec![""];
-    if !dep_scope.is_empty() {
-        scopes.push(dep_scope);
+    // Broad read first: failure here means the support is superseded,
+    // withdrawn, revoked or temporally inactive EVERYWHERE — world-state
+    // that may yet change (a correction chain can grow, temporal activity
+    // can arrive), so it keeps the opaque ordering-transient template.
+    let broad = crate::store::eligible_revisions(store, caller_projects, &as_of, "");
+    if !broad.contains_key(sup) {
+        return Err(unusable());
     }
-    for read_scope in scopes {
-        let eligible = crate::store::eligible_revisions(store, caller_projects, &as_of, read_scope);
-        if !eligible.contains_key(sup) {
-            return Err(unusable());
+    if !dep_scope.is_empty() {
+        let scoped = crate::store::eligible_revisions(store, caller_projects, &as_of, dep_scope);
+        if !scoped.contains_key(sup) {
+            // The revision is caller-visible and alive in the broad read, so
+            // naming the scope-ineligibility discloses nothing the caller
+            // cannot already read — and the failure is BYTE-state, not
+            // world-state: a support's scope never changes and in-scope
+            // supersession never reverses, so no flush ordering can ever
+            // resolve it. Classifying this as ordering-transient grounding
+            // strands dependents in permanent limbo — retried forever,
+            // never dead-lettered, never converging. The distinct message
+            // classifies as validation through the existing template shape
+            // contract, converting silent limbo into an operator-visible
+            // terminal failure for every client, not just consolidators.
+            return Err(Tier2Error::Validation(format!(
+                "support {sup} is not eligible in dependent scope {dep_scope:?}: support scope must be empty or match the dependent scope, and the support must survive supersession in that scope"
+            )));
         }
     }
     Ok(())
