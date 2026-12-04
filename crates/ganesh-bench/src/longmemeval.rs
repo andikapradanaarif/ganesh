@@ -12,34 +12,7 @@ use crate::mode2consolidate;
 use ganesh_core::store::Store;
 use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::time::Instant;
-
-fn sibling_binary(name: &str) -> std::path::PathBuf {
-    crate::benchutil::sibling_binary(name)
-}
-
-struct Server {
-    child: Child,
-    rest: String,
-}
-
-fn spawn_server(db: &std::path::Path, policy: &std::path::Path) -> Server {
-    let mut child = Command::new(sibling_binary("ganesh-server"))
-        .arg("--db").arg(db)
-        .arg("--bind").arg("127.0.0.1:0")
-        .arg("--policy").arg(policy)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn server");
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    stdout.read_line(&mut line).expect("server readiness line");
-    let addr = line.trim().strip_prefix("listening ").expect("listening line").to_string();
-    Server { child, rest: format!("http://{addr}") }
-}
 
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
@@ -362,7 +335,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         std::fs::write(&consolidation_path, &consolidation_text).unwrap();
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
-        let mut server = spawn_server(&db_path, &policy_path);
+        let mut server = benchutil::spawn_server(&db_path, &policy_path);
 
         let t = Instant::now();
         let resp = ureq::post(&format!("{}/v1/search", server.rest))

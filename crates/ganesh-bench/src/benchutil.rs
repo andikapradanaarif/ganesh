@@ -36,7 +36,18 @@ impl Drop for Server {
 }
 
 pub(crate) fn spawn_server(db: &std::path::Path, policy: &std::path::Path) -> Server {
-    let mut child = Command::new(sibling_binary("ganesh-server"))
+    let mut cmd = Command::new(sibling_binary("ganesh-server"));
+    // The server resolves fixture model directories relative to its cwd.
+    // Cargo unit tests run with crate-local cwds, while the documented bench
+    // contract is workspace-root-relative; make spawned servers follow the
+    // workspace-root contract whenever this checkout is available.
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent());
+    if let Some(root) = workspace.filter(|p| p.join("Cargo.toml").exists()) {
+        cmd.current_dir(root);
+    }
+    let mut child = cmd
         .arg("--db").arg(db)
         .arg("--bind").arg("127.0.0.1:0")
         .arg("--policy").arg(policy)

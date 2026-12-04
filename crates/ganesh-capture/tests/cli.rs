@@ -1673,7 +1673,22 @@ fn spawn_server(dir: &Path) -> Server {
             "gk-e2e-owner": { "installation": "owner", "projects": ["proj-a"], "owner": true }
         }
     })).unwrap()).unwrap();
-    let mut child = Command::new(server_bin)
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let mut cmd = Command::new(server_bin);
+    // These tests deliberately run the server from the temp project dir. When
+    // the certified-model requirements are enabled, explicit absolute model
+    // paths preserve the fixture pipeline without changing that cwd contract;
+    // caller-provided overrides (including nonexistent CI paths) still win.
+    for (var, rel) in [
+        ("GANESH_EMBEDDER_MODEL_DIR", "fixtures/embedder-model"),
+        ("GANESH_RERANKER_MODEL_DIR", "fixtures/reranker-model"),
+        ("GANESH_QA_VERIFIER_MODEL_DIR", "fixtures/qa-verifier-model"),
+    ] {
+        if std::env::var_os(var).is_none() {
+            cmd.env(var, workspace.join(rel));
+        }
+    }
+    let mut child = cmd
         .arg("--db").arg(dir.join("t.db"))
         .arg("--bind").arg("127.0.0.1:0")
         .arg("--policy").arg(&policy)

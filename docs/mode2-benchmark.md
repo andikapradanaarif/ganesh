@@ -16,9 +16,7 @@ cargo build --release --workspace
 Run commands from the repository root. For certified model-backed runs, export:
 
 ```bash
-export GANESH_REQUIRE_EMBEDDER=1
-export GANESH_REQUIRE_RERANKER=1
-export GANESH_REQUIRE_QA_VERIFIER=1
+export GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VERIFIER=1
 ```
 
 ## Mode-1 zero-provider baselines
@@ -33,7 +31,6 @@ target/release/ganesh-bench longmemeval \
   --top-k 10 --out /tmp/longmemeval-mode1.json
 ```
 
-Both reports have scalar `provider_calls: 0` in Mode-1.
 
 ## Mode-2A: verbatim retrieval + reader/judge
 
@@ -70,13 +67,7 @@ target/release/ganesh-bench locomo \
   --out /tmp/locomo-mode2a.json
 ```
 
-Local command transports are also supported. They are whitespace-split and executed directly, never through a shell:
-
-```bash
---reader-cmd /path/to/reader --judge-cmd /path/to/judge
-```
-
-For deterministic offline smoke tests only, use `--judge-exact`; it performs normalized containment/abstention scoring and records zero judge provider calls.
+Local command transports are whitespace-split and executed directly, never through a shell (`--reader-cmd /path/to/reader --judge-cmd /path/to/judge`). For deterministic offline smoke tests only, use `--judge-exact`; it performs normalized containment/abstention scoring and records zero judge provider calls.
 
 ## Mode-2B: consolidation + verbatim + reader/judge
 
