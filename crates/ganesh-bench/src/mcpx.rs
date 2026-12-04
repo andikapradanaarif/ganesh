@@ -9,8 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 fn sibling_binary(name: &str) -> std::path::PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().join(name)
+    crate::benchutil::sibling_binary(name)
 }
 
 pub struct Mcp {

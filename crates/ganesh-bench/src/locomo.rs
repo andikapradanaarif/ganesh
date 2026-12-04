@@ -3,78 +3,21 @@
 //! conversational-memory dataset. Every session is ingested with first-class
 //! M2 metadata (occurred_at=session date, source_type=conversation, speakers
 //! preserved per turn); questions are evaluated against a live ganesh-server
-//! over REST with configurable top_k. An optional --reader-cmd hook allows a
-//! future apples-to-apples reader-LLM comparison without touching the harness.
+//! over REST with configurable top_k. Mode-1 remains zero-provider retrieval;
+//! explicit Mode-2 flags add reader/judge scoring and optional write-time
+//! consolidation through the shared mode2 module.
 
+use crate::benchutil;
+use crate::mode2::{self, Mode2Runtime};
+use crate::mode2consolidate;
 use ganesh_core::store::Store;
 use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::time::Instant;
-
-fn sibling_binary(name: &str) -> std::path::PathBuf {
-    std::env::current_exe().unwrap().parent().unwrap().join(name)
-}
-
-struct Server {
-    child: Child,
-    rest: String,
-}
-
-fn spawn_server(db: &std::path::Path, policy: &std::path::Path) -> Server {
-    let mut child = Command::new(sibling_binary("ganesh-server"))
-        .arg("--db").arg(db)
-        .arg("--bind").arg("127.0.0.1:0")
-        .arg("--policy").arg(policy)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn server");
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    stdout.read_line(&mut line).expect("server readiness line");
-    let addr = line.trim().strip_prefix("listening ").expect("listening line").to_string();
-    // Keep draining stdout on a background thread for the server's lifetime:
-    // dropping the read end here would close the pipe and any later server
-    // log write could fail with EPIPE/SIGPIPE mid-benchmark.
-    std::thread::spawn(move || {
-        let mut sink = String::new();
-        loop {
-            sink.clear();
-            match stdout.read_line(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    });
-    Server { child, rest: format!("http://{addr}") }
-}
-
-fn rss_kb(pid: u32) -> u64 {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .or_else(|_| -> Result<String, std::io::Error> {
-            // macOS fallback: ps
-            let out = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output()?;
-            Ok(String::from_utf8_lossy(&out.stdout).to_string())
-        })
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmRSS"))
-                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
-                .or_else(|| s.trim().parse().ok())
-        })
-        .unwrap_or(0)
-}
 
 /// "1:56 pm on 8 May, 2023" -> "2023-05-08"
 fn normalize_date(s: &str) -> String {
-    let months = [
-        ("january", "01"), ("february", "02"), ("march", "03"), ("april", "04"),
-        ("may", "05"), ("june", "06"), ("july", "07"), ("august", "08"),
-        ("september", "09"), ("october", "10"), ("november", "11"), ("december", "12"),
-    ];
+    let months = [("january", "01"), ("february", "02"), ("march", "03"), ("april", "04"), ("may", "05"), ("june", "06"), ("july", "07"), ("august", "08"), ("september", "09"), ("october", "10"), ("november", "11"), ("december", "12")];
     let low = s.to_lowercase();
     let toks: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let mut day = "";
@@ -100,24 +43,79 @@ fn normalize_date(s: &str) -> String {
     }
 }
 
+fn gold_answer(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string().trim_matches('"').to_string())).collect::<Vec<_>>().join("; "),
+        other => other.to_string().trim_matches('"').to_string(),
+    }
+}
+
+fn cat_label(v: &Value) -> String {
+    format!("cat{}", v.to_string().trim_matches('"'))
+}
+
+fn locomo_arm_json(arm: &mode2::ArmStats) -> Value {
+    let mut nonadv_correct = 0usize;
+    let mut nonadv_total = 0usize;
+    for (cat, (c, t)) in &arm.per_category {
+        if cat != "cat5" {
+            nonadv_correct += *c;
+            nonadv_total += *t;
+        }
+    }
+    json!({
+        "overall_4cat_non_adversarial": {
+            "correct": nonadv_correct,
+            "total": nonadv_total,
+            "accuracy": mode2::ArmStats::accuracy(nonadv_correct, nonadv_total),
+            "published_full_corpus_n": 1540,
+        },
+        "overall_5cat_full": {
+            "correct": arm.correct,
+            "total": arm.total,
+            "accuracy": mode2::ArmStats::accuracy(arm.correct, arm.total),
+            "published_full_corpus_n": 1986,
+        },
+        "cat5_adversarial_accuracy": mode2::ArmStats::accuracy(arm.adversarial_correct, arm.adversarial_total),
+        "cat5_hallucination_rate": mode2::ArmStats::accuracy(arm.adversarial_wrong, arm.adversarial_total),
+        "cat5": arm.adversarial_json(),
+        "per_category": arm.categories_json(),
+    })
+}
+
 // Official LoCoMo category mapping, verified directly against
 // fixtures/benchmarks/locomo10.json: cat1 = multi-hop (n=282, 276
 // multi-evidence), cat2 = temporal (n=321), cat3 = open-domain (n=96),
 // cat4 = single-hop (n=841), cat5 = adversarial (n=446).
-pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &str, reader_cmd: &str, cache_dir: &str) -> i32 {
+pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read locomo data");
     let convs: Vec<Value> = serde_json::from_str(&raw).expect("parse locomo");
     let tmp = tempfile::tempdir().expect("tmpdir");
     let snap_dir = tmp.path().join("snapshots");
     std::fs::create_dir_all(&snap_dir).unwrap();
 
-    let mut report = json!({
-        "mode": "locomo-mode1-offline-retrieval",
-        "top_k": top_k,
-        "reader_hook": if reader_cmd.is_empty() { Value::Null } else { json!(reader_cmd) },
-        "conversations": [],
-        "provider_calls": 0,
-    });
+    let mode2_active = m2.reader.is_some() || m2.consolidator.is_some();
+    let mut acct = mode2::ProviderAccounting::default();
+    let mut arm_a = mode2::ArmStats::default();
+    let mut arm_b = mode2::ArmStats::default();
+    let mut consolidation_rows: Vec<Value> = Vec::new();
+    let mut report = if mode2_active {
+        json!({
+            "mode": if m2.consolidator.is_some() && m2.reader.is_some() { "locomo-mode2a+2b-reader-judge" } else if m2.reader.is_some() { "locomo-mode2a-verbatim-reader-judge" } else { "locomo-mode2-consolidation-write-only" },
+            "top_k": top_k,
+            "reader_hook": Value::Null,
+            "conversations": [],
+        })
+    } else {
+        json!({
+            "mode": "locomo-mode1-offline-retrieval",
+            "top_k": top_k,
+            "reader_hook": Value::Null,
+            "conversations": [],
+            "provider_calls": 0,
+        })
+    };
     let mut cat_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut global_lat: Vec<f64> = Vec::new();
     let mut ingest_total_ms = 0.0f64;
@@ -139,6 +137,9 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         // Build snapshot files: one per session, each turn a timestamped,
         // dia-id-tagged speaker line so evidence dia_ids are verbatim-visible.
         let mut entries: Vec<ManifestEntry> = Vec::new();
+        let mut consolidation_text = String::new();
+        let mut min_date = String::new();
+        let mut max_date = String::new();
         let sess_keys: Vec<String> = c
             .as_object()
             .unwrap()
@@ -151,7 +152,18 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         for sk in &sess_keys {
             let date_raw = c[format!("{sk}_date_time")].as_str().unwrap_or("");
             let date = normalize_date(date_raw);
+            if min_date.is_empty() || date < min_date { min_date = date.clone(); }
+            if max_date.is_empty() || date > max_date { max_date = date.clone(); }
             let turns = c[sk].as_array().unwrap();
+            consolidation_text.push_str(&format!("Conversation {sample_id} {sk} between {spk_a} and {spk_b} on {date}\n"));
+            for t in turns {
+                let dia = t["dia_id"].as_str().unwrap_or("");
+                let speaker = t["speaker"].as_str().unwrap_or("");
+                let body = t["text"].as_str().unwrap_or("");
+                let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
+                consolidation_text.push_str(&format!("[{dia}] [{date}] {speaker}: {anchored}\n"));
+            }
+            consolidation_text.push('\n');
             // Chunk each session into compact 4-turn windows separated by
             // blank lines so the segmenter produces clean ~100-150 word
             // passages instead of one giant single-newline blob; every turn
@@ -278,6 +290,9 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             });
         }
 
+        let consolidation_path = tmp.path().join(format!("consolidation-{ci}.txt"));
+        std::fs::write(&consolidation_path, &consolidation_text).unwrap();
+
         // Ingest + index (timed).
         let t0 = Instant::now();
         let db_path = tmp.path().join(format!("{sample_id}.db"));
@@ -320,7 +335,14 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
         store_bytes_total += std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
-        let mut server = spawn_server(&db_path, &policy_path);
+        let mut server = benchutil::spawn_server(&db_path, &policy_path);
+        let brief_a = if m2.reader.is_some() {
+            let b = benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date));
+            let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
+            cites_checked += bc;
+            cites_ok += bo;
+            b
+        } else { Value::Null };
         let mut conv_lat: Vec<f64> = Vec::new();
         let mut conv_hits: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut conv_totals: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -364,12 +386,14 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 })
                 .unwrap_or_default();
 
-            // Citation integrity spot check on the first returned passage.
-            if let Some(tok) = resp["passages"].as_array().and_then(|a| a.first()).and_then(|p| p["citation"].as_str()) {
-                cites_checked += 1;
-                if ureq::get(&format!("{}/v1/citations/{tok}", server.rest)).set("X-Ganesh-Key", "owner-key").call().is_ok() {
-                    cites_ok += 1;
-                }
+            if mode2_active {
+                let (c, o) = benchutil::verify_citations(&server.rest, "owner-key", &resp);
+                cites_checked += c;
+                cites_ok += o;
+            } else {
+                let (c, o) = benchutil::verify_first_citation_mode1(&server.rest, "owner-key", &resp);
+                cites_checked += c;
+                cites_ok += o;
             }
 
             if cat == "5" {
@@ -389,7 +413,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             let r3 = evidence.iter().all(|e| texts.iter().take(3).any(|t| t.contains(e)));
             let r5 = evidence.iter().all(|e| texts.iter().take(5).any(|t| t.contains(e)));
             let r10 = evidence.iter().all(|e| texts.iter().take(10).any(|t| t.contains(e)));
-            qa_rows.push(json!({
+            let mut row = json!({
                 "question": question,
                 "category": cat.trim_matches('"'),
                 "status": status,
@@ -399,7 +423,28 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 "qa_passages": resp["qa_passages"].clone(),
                 "evidence": evidence,
                 "r10": r10,
-            }));
+            });
+            if m2.reader.is_some() {
+                let label = cat_label(&qa["category"]);
+                let adversarial = label == "cat5";
+                let gold = gold_answer(&qa["answer"]);
+                let out = mode2::evaluate_question(
+                    m2,
+                    mode2::Mode2QuestionInput {
+                        question,
+                        gold_answer: &gold,
+                        is_adversarial: adversarial,
+                        category: &label,
+                        as_of: &max_date,
+                    },
+                    &resp,
+                    &brief_a,
+                    &mut acct,
+                );
+                arm_a.record(&label, adversarial, out.correct);
+                row["mode2"] = json!({"verbatim-only": mode2::outcome_json(&out)});
+            }
+            qa_rows.push(row);
             *conv_totals.entry(cat.clone()).or_default() += 1;
             if r10 {
                 *conv_hits.entry(format!("{cat}|r10")).or_default() += 1;
@@ -412,7 +457,63 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             }
         }
 
-        peak_rss_kb = peak_rss_kb.max(rss_kb(server.child.id()));
+        if let Some(_cons) = &m2.consolidator {
+            match mode2consolidate::consolidate_direct(
+                &mode2consolidate::ConsolidationContext {
+                    runtime: m2,
+                    input_path: &consolidation_path,
+                    project: sample_id,
+                    rest: &server.rest,
+                    writer_key: "owner-key",
+                    owner_key: "owner-key",
+                    min_date: &min_date,
+                    max_date: &max_date,
+                },
+                &mut acct,
+            ) {
+                Ok(v) => consolidation_rows.push(json!({"sample_id": sample_id, "result": v})),
+                Err(e) => {
+                    eprintln!("locomo consolidation failed for {sample_id}: {e}");
+                    return 1;
+                }
+            }
+        }
+
+        if m2.reader.is_some() && m2.consolidator.is_some() {
+            let brief_b = benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date));
+            let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief_b);
+            cites_checked += bc;
+            cites_ok += bo;
+            for (qi, qa) in conv["qa"].as_array().unwrap().iter().enumerate() {
+                let question = qa["question"].as_str().unwrap_or("");
+                let t = Instant::now();
+                let resp = benchutil::search(&server.rest, "owner-key", question, top_k.max(10), Some(&max_date));
+                conv_lat.push(t.elapsed().as_secs_f64() * 1000.0);
+                let (c, o) = benchutil::verify_citations(&server.rest, "owner-key", &resp);
+                cites_checked += c;
+                cites_ok += o;
+                let label = cat_label(&qa["category"]);
+                let adversarial = label == "cat5";
+                let gold = gold_answer(&qa["answer"]);
+                let out = mode2::evaluate_question(
+                    m2,
+                    mode2::Mode2QuestionInput {
+                        question,
+                        gold_answer: &gold,
+                        is_adversarial: adversarial,
+                        category: &label,
+                        as_of: &max_date,
+                    },
+                    &resp,
+                    &brief_b,
+                    &mut acct,
+                );
+                arm_b.record(&label, adversarial, out.correct);
+                qa_rows[qi]["mode2"]["consolidated+verbatim"] = mode2::outcome_json(&out);
+            }
+        }
+
+        peak_rss_kb = peak_rss_kb.max(benchutil::rss_kb(server.child.id()));
         server.child.kill().ok();
         server.child.wait().ok();
 
@@ -456,7 +557,142 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         "citations_checked": cites_checked,
         "citations_ok": cites_ok,
     });
+    if mode2_active {
+        let accounting = acct.benchmark_json();
+        for (k, v) in accounting.as_object().unwrap() {
+            report[k] = v.clone();
+        }
+        let mut arms = serde_json::Map::new();
+        if m2.reader.is_some() {
+            arms.insert("verbatim-only".into(), locomo_arm_json(&arm_a));
+        }
+        if m2.reader.is_some() && m2.consolidator.is_some() {
+            arms.insert("consolidated+verbatim".into(), locomo_arm_json(&arm_b));
+        }
+        report["mode2"] = json!({
+            "arms": arms,
+            "consolidation": consolidation_rows,
+            "transports": mode2::runtime_json(m2),
+            "notes": "verbatim-only is measured before consolidation writes; consolidated+verbatim is the same questions re-run after PR-2B direct consolidation. Cat-5 is always reported separately so 4-category paper comparisons cannot hide adversarial hallucinations.",
+        });
+    }
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    if mode2_active && m2.reader.is_some() {
+        let nonadv_a = arm_a.total - arm_a.adversarial_total;
+        let correct_nonadv_a = arm_a.correct - arm_a.adversarial_correct;
+        print!("locomo mode2: verbatim-only 4cat {correct_nonadv_a}/{nonadv_a}, 5cat {}/{}", arm_a.correct, arm_a.total);
+        if m2.consolidator.is_some() {
+            let nonadv_b = arm_b.total - arm_b.adversarial_total;
+            let correct_nonadv_b = arm_b.correct - arm_b.adversarial_correct;
+            print!("; consolidated+verbatim 4cat {correct_nonadv_b}/{nonadv_b}, 5cat {}/{}", arm_b.correct, arm_b.total);
+        }
+        println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
+    }
     println!("locomo report written to {out_path}");
     0
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mode2::{JudgeTransport, Transport};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exe(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn locomo_mode2_honest_four_cat_and_five_cat_aggregation() {
+        let mut arm = mode2::ArmStats::default();
+        arm.record("cat1", false, true);
+        arm.record("cat4", false, false);
+        arm.record("cat5", true, true);
+        let v = locomo_arm_json(&arm);
+        assert_eq!(v["overall_4cat_non_adversarial"]["correct"], json!(1));
+        assert_eq!(v["overall_4cat_non_adversarial"]["total"], json!(2));
+        assert_eq!(v["overall_5cat_full"]["correct"], json!(2));
+        assert_eq!(v["overall_5cat_full"]["total"], json!(3));
+        assert_eq!(v["cat5_adversarial_accuracy"], json!(1.0));
+        assert_eq!(v["cat5_hallucination_rate"], json!(0.0));
+    }
+
+    #[test]
+    fn locomo_mode2_end_to_end_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = json!([{
+            "sample_id":"convtest",
+            "conversation":{
+                "speaker_a":"Alice","speaker_b":"Bob",
+                "session_1_date_time":"1:56 pm on 8 May, 2023",
+                "session_1":[
+                    {"speaker":"Alice","text":"I bought a red bicycle on May 8.","dia_id":"D1"},
+                    {"speaker":"Bob","text":"That sounds useful for commuting.","dia_id":"D2"}
+                ]
+            },
+            "qa":[
+                {"question":"What color bicycle did Alice buy?","category":1,"evidence":["D1"],"answer":"red"},
+                {"question":"What alien spacecraft did Alice buy?","category":5,"evidence":[],"answer":"no alien spacecraft"}
+            ]
+        }]);
+        let data = dir.path().join("loco.json");
+        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+        let reader = write_exe(dir.path(), "reader.py", r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+assert d['passages'] == [] or 'occurred_at' in d['passages'][0]
+if 'alien' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT_CONTEXT','abstained':True}))
+else: print(json.dumps({'answer':'red bicycle','abstained':False}))
+"#);
+        let judge = write_exe(dir.path(), "judge.py", r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+p=d['prediction'].lower(); g=d['gold_answer'].lower()
+ok=('insufficient' in p) if d['is_adversarial'] else (g.split()[0] in p)
+print(json.dumps({'verdict':'CORRECT' if ok else 'WRONG','reason':'mock'}))
+"#);
+        let proc = write_exe(dir.path(), "proc.py", r#"#!/usr/bin/env python3
+import sys,json
+sys.stdin.read()
+print(json.dumps({
+ 'evidence':[{'title':'bicycle transcript excerpt','text':'Alice: I bought a red bicycle on May 8.','scope':'','occurred_at':'2023-05-08'}],
+ 'checkpoints':[],
+ 'lessons':[{'category':'task','scope':'convtest','use_when':'Use when asked what Alice bought','check_locally':'check the bicycle transcript','what_was_tried':'answering without memory','outcome':'Alice bought a red bicycle','verification_status':'observed','audience':[],'occurred_at':'2023-05-08','supports_evidence_indices':[0]}]
+}))
+"#);
+        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None };
+        let out1 = dir.path().join("m1.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out1.to_str().unwrap(), "", &m1), 0);
+        let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+        assert_eq!(r1["provider_calls"], json!(0));
+
+        let runtime = Mode2Runtime {
+            reader: Some(Transport::Command(reader.clone())),
+            judge: Some(JudgeTransport::Command(judge.clone())),
+            consolidator: None,
+        };
+        let out2 = dir.path().join("m2a.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out2.to_str().unwrap(), "", &runtime), 0);
+        let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
+        assert_eq!(r2["provider_calls"]["reader_calls"], json!(2));
+        assert_eq!(r2["provider_calls"]["judge_calls"], json!(2));
+        assert!(r2["mode2"]["arms"]["verbatim-only"]["overall_4cat_non_adversarial"]["total"].as_u64().unwrap() == 1);
+        assert!(r2["aggregate"]["citations_ok"].as_u64().unwrap() <= r2["aggregate"]["citations_checked"].as_u64().unwrap());
+
+        let runtime_b = Mode2Runtime {
+            reader: Some(Transport::Command(reader)),
+            judge: Some(JudgeTransport::Command(judge)),
+            consolidator: Some(Transport::Command(proc)),
+        };
+        let out3 = dir.path().join("m2b.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out3.to_str().unwrap(), "", &runtime_b), 0);
+        let r3: Value = serde_json::from_str(&std::fs::read_to_string(&out3).unwrap()).unwrap();
+        assert_eq!(r3["provider_calls"]["consolidator_calls"], json!(1));
+        assert!(r3["mode2"]["arms"]["consolidated+verbatim"]["overall_5cat_full"]["total"].as_u64().unwrap() == 2);
+        assert!(r3["mode2"]["consolidation"][0]["result"]["verification"]["chronology_ok"].as_bool().unwrap());
+    }
 }

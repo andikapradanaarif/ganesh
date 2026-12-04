@@ -66,12 +66,16 @@ pub(crate) struct StructuralFinding {
     problem: String,
 }
 
+mod agenteval;
+mod benchutil;
 mod handoff;
 mod lifecycle;
 mod lifecheck;
 mod locomo;
 mod longmemeval;
 mod mcpx;
+mod mode2;
+mod mode2consolidate;
 mod webaccept;
 mod probe;
 mod run;
@@ -123,33 +127,64 @@ fn main() {
         }
         std::process::exit(scale::run_scale(passages, queries, writes));
     }
+    if args.len() >= 2 && args[1] == "agent-eval" {
+        // ganesh-bench agent-eval [--fixture fixtures/m3-agent-eval/scenarios.json] [--out report.json] (--mock-agent | --agent-cmd cmd | --agent-url url --agent-model name [--agent-api-key-env ENV])
+        let mut fixture = "fixtures/m3-agent-eval/scenarios.json".to_string();
+        let mut out = "/tmp/agent-eval-report.json".to_string();
+        let mut acfg = agenteval::AgentConfig::default();
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--fixture" => { fixture = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--fixture requires a value"); std::process::exit(2); }); j += 2; }
+                "--out" => { out = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--out requires a value"); std::process::exit(2); }); j += 2; }
+                "--mock-agent" => { acfg.mock = true; j += 1; }
+                "--agent-cmd" => { acfg.cmd = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--agent-cmd requires a value"); std::process::exit(2); }); j += 2; }
+                "--agent-url" => { acfg.url = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--agent-url requires a value"); std::process::exit(2); }); j += 2; }
+                "--agent-model" => { acfg.model = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--agent-model requires a value"); std::process::exit(2); }); j += 2; }
+                "--agent-api-key-env" => { acfg.api_key_env = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--agent-api-key-env requires a value"); std::process::exit(2); }); j += 2; }
+                "--agent-api-key" => { eprintln!("--agent-api-key is forbidden: use --agent-api-key-env"); std::process::exit(2); }
+                other => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
+            }
+        }
+        std::process::exit(agenteval::run_agent_eval(&fixture, &out, &acfg));
+    }
     if args.len() >= 2 && args[1] == "longmemeval" {
-        // ganesh-bench longmemeval --data <longmemeval_s_cleaned.json> [--top-k 10] [--max-questions N] [--out report.json]
+        // ganesh-bench longmemeval --data <longmemeval_s_cleaned.json> [--top-k 10] [--max-questions N] [--out report.json] [Mode-2 flags]
         let mut data = String::new();
         let mut top_k = 10usize;
         let mut maxq = 0usize;
         let mut out = "/tmp/longmemeval-report.json".to_string();
+        let mut cache = String::new();
+        let mut m2cfg = mode2::Mode2Config::default();
         let mut j = 2;
         while j < args.len() {
             match args[j].as_str() {
                 "--data" => {
-                    data = args[j + 1].clone();
+                    data = match args.get(j + 1) { Some(v) => v.clone(), None => { eprintln!("--data requires a value"); std::process::exit(2); } };
+                    j += 2;
+                }
+                "--cache-dir" => {
+                    cache = match args.get(j + 1) { Some(v) => v.clone(), None => { eprintln!("--cache-dir requires a value"); std::process::exit(2); } };
                     j += 2;
                 }
                 "--top-k" => {
-                    top_k = args[j + 1].parse().unwrap_or(10);
+                    top_k = match args.get(j + 1).and_then(|v| v.parse().ok()) { Some(v) => v, None => { eprintln!("--top-k requires a numeric value"); std::process::exit(2); } };
                     j += 2;
                 }
                 "--max-questions" => {
-                    maxq = args[j + 1].parse().unwrap_or(0);
+                    maxq = match args.get(j + 1).and_then(|v| v.parse().ok()) { Some(v) => v, None => { eprintln!("--max-questions requires a numeric value"); std::process::exit(2); } };
                     j += 2;
                 }
                 "--out" => {
-                    out = args[j + 1].clone();
+                    out = match args.get(j + 1) { Some(v) => v.clone(), None => { eprintln!("--out requires a value"); std::process::exit(2); } };
                     j += 2;
                 }
-                _ => {
-                    j += 1;
+                other => {
+                    match mode2::parse_flag(&mut m2cfg, &args, j) {
+                        Ok(Some(n)) => j += n,
+                        Ok(None) => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
+                        Err(e) => { eprintln!("{e}"); std::process::exit(2); }
+                    }
                 }
             }
         }
@@ -157,16 +192,20 @@ fn main() {
             eprintln!("longmemeval requires --data <json>");
             std::process::exit(64);
         }
-        std::process::exit(longmemeval::run_longmemeval(&data, top_k, maxq, &out));
+        let m2 = match mode2::validate_config(&m2cfg) {
+            Ok(v) => v,
+            Err(e) => { eprintln!("{e}"); std::process::exit(2); }
+        };
+        std::process::exit(longmemeval::run_longmemeval(&data, top_k, maxq, &out, &cache, &m2));
     }
     if args.len() >= 2 && args[1] == "locomo" {
-        // ganesh-bench locomo --data <locomo10.json> [--top-k 10] [--conversations N] [--out report.json] [--reader-cmd cmd]
+        // ganesh-bench locomo --data <locomo10.json> [--top-k 10] [--conversations N] [--out report.json] [Mode-2 flags]
         let mut data = String::new();
         let mut top_k = 10usize;
         let mut maxc = 10usize;
         let mut out = "/tmp/locomo-report.json".to_string();
-        let mut reader = String::new();
         let mut cache = String::new();
+        let mut m2cfg = mode2::Mode2Config::default();
         let mut j = 2;
         while j < args.len() {
             match args[j].as_str() {
@@ -175,11 +214,20 @@ fn main() {
                 "--top-k" => { top_k = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(10); j += 2; }
                 "--conversations" | "--max-convs" => { maxc = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(10); j += 2; }
                 "--out" => { out = args.get(j + 1).cloned().unwrap(); j += 2; }
-                "--reader-cmd" => { reader = args.get(j + 1).cloned().unwrap(); j += 2; }
-                other => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
+                other => {
+                    match mode2::parse_flag(&mut m2cfg, &args, j) {
+                        Ok(Some(n)) => j += n,
+                        Ok(None) => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
+                        Err(e) => { eprintln!("{e}"); std::process::exit(2); }
+                    }
+                }
             }
         }
-        std::process::exit(locomo::run_locomo(&data, top_k, maxc, &out, &reader, &cache));
+        let m2 = match mode2::validate_config(&m2cfg) {
+            Ok(v) => v,
+            Err(e) => { eprintln!("{e}"); std::process::exit(2); }
+        };
+        std::process::exit(locomo::run_locomo(&data, top_k, maxc, &out, &cache, &m2));
     }
     if args.len() >= 2 && args[1] == "web-acceptance" {
         // ganesh-bench web-acceptance --corpus <dir>

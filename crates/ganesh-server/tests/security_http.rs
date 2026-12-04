@@ -1374,7 +1374,10 @@ fn write_receipts_report_truthful_index_status_never_rebuilt() {
     // the test-process OnceLock is NOT a valid proxy (different cwd). Derive
     // the expectation from artifact presence, which decides server-side
     // resolution identically.
-    let artifacts_present = workspace_root().join("fixtures/embedder-model/model-int8.onnx").exists();
+    let model_dir = std::env::var("GANESH_EMBEDDER_MODEL_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| workspace_root().join("fixtures/embedder-model"));
+    let artifacts_present = model_dir.join("model-int8.onnx").exists();
     let expected = if artifacts_present { "incremental" } else { "lexical-only-no-embedder" };
     assert_eq!(
         status, expected,

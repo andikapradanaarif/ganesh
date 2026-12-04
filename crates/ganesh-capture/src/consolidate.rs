@@ -105,13 +105,14 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
     }
     let input_digest = sha256_hex(inputs.as_bytes());
 
-    let raw = match run_processor(&parsed, &proc_cmd, &compat_url, &project, &inputs) {
+    let processor_out = match run_processor(&parsed, &proc_cmd, &compat_url, &project, &inputs) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: processor failed: {e}");
             return 1;
         }
     };
+    let raw = processor_out.content;
     let proposal = match parse_proposal(&raw) {
         Ok(p) => p,
         Err(e) => {
@@ -139,6 +140,15 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
         "proposed": batch.len(),
         "validated": validated,
         "rejected_locally": rejected,
+        // Honest write-side cost accounting for benchmark harnesses. Command
+        // processors do not expose token usage, so their counts are zero;
+        // OpenAI-compatible endpoints often return usage and are exact here.
+        "provider_calls": 1,
+        "token_usage": {
+            "prompt_tokens": processor_out.prompt_tokens,
+            "completion_tokens": processor_out.completion_tokens,
+            "total_tokens": processor_out.prompt_tokens + processor_out.completion_tokens,
+        },
     });
 
     if !apply {
@@ -275,13 +285,19 @@ fn read_inputs(parsed: &crate::args::Args) -> Result<String, String> {
     Ok(out)
 }
 
+struct ProcessorOutput {
+    content: String,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
 fn run_processor(
     parsed: &crate::args::Args,
     proc_cmd: &Option<String>,
     compat_url: &Option<String>,
     project: &str,
     inputs: &str,
-) -> Result<String, String> {
+) -> Result<ProcessorOutput, String> {
     if let Some(cmd) = proc_cmd {
         // stdin/stdout JSON contract: the processor receives project context
         // plus transcript on stdin and emits the proposal document on stdout.
@@ -309,7 +325,11 @@ fn run_processor(
         if !out.status.success() {
             return Err(format!("processor exited with {}", out.status));
         }
-        return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        return Ok(ProcessorOutput {
+            content: String::from_utf8_lossy(&out.stdout).to_string(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        });
     }
     let url = compat_url.clone().unwrap();
     let model = parsed.get("model").unwrap().to_string();
@@ -333,7 +353,11 @@ fn run_processor(
     let content = v["choices"][0]["message"]["content"]
         .as_str()
         .ok_or("response missing choices[0].message.content")?;
-    Ok(content.to_string())
+    Ok(ProcessorOutput {
+        content: content.to_string(),
+        prompt_tokens: v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+        completion_tokens: v.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0),
+    })
 }
 
 const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"occurred_at\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"occurred_at\",\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials; a scoped lesson can only cite evidence whose scope is empty or matches the lesson scope case-insensitively — prefer EMPTY scope on evidence because empty is universally citable; occurred_at is REQUIRED on checkpoints and recommended on lessons: set it to the date of the work described in the transcript (YYYY-MM-DD) — never to today, because honest chronology drives handoff ordering, and omit the checkpoint entirely if the transcript has no trustworthy date.";

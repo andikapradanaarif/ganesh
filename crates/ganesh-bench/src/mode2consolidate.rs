@@ -1,0 +1,156 @@
+//! Write-time consolidation hook shared by the conversational benchmarks.
+//! This module deliberately shells out to the sibling `ganesh-capture`
+//! binary rather than reimplementing any tier-2 write logic: the benchmark
+//! measures the hardened PR-2B path exactly as deployed.
+
+use crate::benchutil;
+use crate::mode2::{Mode2Runtime, ProviderAccounting, Transport};
+use serde_json::{json, Value};
+use std::process::{Command, Stdio};
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn owner_revisions(rest: &str, key: &str, project: &str) -> Result<Vec<Value>, String> {
+    let url = format!("{rest}/v1/revisions?project={}", url_encode(project));
+    match ureq::get(&url).set("X-Ganesh-Key", key).call() {
+        Ok(resp) => {
+            let v: Value = resp.into_json().map_err(|e| format!("decode owner revisions: {e}"))?;
+            Ok(v["revisions"].as_array().cloned().unwrap_or_default())
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let v = resp.into_json::<Value>().unwrap_or(json!({}));
+            Err(format!("http {code} /v1/revisions: {}", v["error"].as_str().unwrap_or("")))
+        }
+        Err(e) => Err(format!("owner revisions transport: {e}")),
+    }
+}
+
+fn date10(s: &str) -> &str {
+    s.get(..10).unwrap_or(s)
+}
+
+/// Invoke the real sibling consolidator in PR-2B direct mode. The benchmark
+/// never writes tier-2 rows itself: every proposal passes through
+/// ganesh-capture validation and the authenticated ganesh-server write API.
+/// Post-write verification uses the owner read API to check project isolation
+/// and source-date chronology of evidence/checkpoint rows.
+pub(crate) struct ConsolidationContext<'a> {
+    pub runtime: &'a Mode2Runtime,
+    pub input_path: &'a std::path::Path,
+    pub project: &'a str,
+    pub rest: &'a str,
+    pub writer_key: &'a str,
+    pub owner_key: &'a str,
+    pub min_date: &'a str,
+    pub max_date: &'a str,
+}
+
+pub(crate) fn consolidate_direct(
+    cx: &ConsolidationContext<'_>,
+    acct: &mut ProviderAccounting,
+) -> Result<Value, String> {
+    let runtime = cx.runtime;
+    let project = cx.project;
+    let rest = cx.rest;
+    let owner_key = cx.owner_key;
+    let min_date = cx.min_date;
+    let max_date = cx.max_date;
+    let Some(transport) = &runtime.consolidator else {
+        return Ok(Value::Null);
+    };
+    acct.consolidator.calls += 1;
+    let mut cmd = Command::new(benchutil::sibling_binary("ganesh-capture"));
+    cmd.arg("consolidate")
+        .arg("--project").arg(project)
+        .arg("--input").arg(cx.input_path)
+        .arg("--apply")
+        .arg("--mode").arg("direct")
+        .env("GANESH_REST_URL", rest)
+        .env("GANESH_API_KEY", cx.writer_key)
+        .env_remove("GANESH_SPOOL_DIR")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match transport {
+        Transport::Command(processor) => {
+            cmd.arg("--processor-cmd").arg(processor);
+        }
+        Transport::OpenAi { url, model, api_key_env } => {
+            cmd.arg("--openai-compat-url").arg(url).arg("--model").arg(model);
+            if let Some(env) = api_key_env {
+                cmd.arg("--api-key-env").arg(env);
+            }
+        }
+    }
+    let out = cmd.output().map_err(|e| format!("spawn ganesh-capture consolidate: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let report: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("consolidator output was not JSON ({e}); stdout={} stderr={}", stdout.chars().take(240).collect::<String>(), stderr.chars().take(240).collect::<String>()))?;
+    if let Some(u) = report.get("token_usage") {
+        acct.consolidator.add_usage(
+            u["prompt_tokens"].as_u64().unwrap_or(0),
+            u["completion_tokens"].as_u64().unwrap_or(0),
+        );
+    }
+    if !out.status.success() {
+        return Err(format!("ganesh-capture consolidate exited with {}: {}", out.status, stderr.chars().take(300).collect::<String>()));
+    }
+    if report["project"].as_str() != Some(project) {
+        return Err(format!("consolidator project mismatch: expected {project}, report says {:?}", report["project"]));
+    }
+    if report["rejected_by_server"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(format!("server rejected consolidated records: {}", report["rejected_by_server"]));
+    }
+
+    let rows = owner_revisions(rest, owner_key, project)?;
+    let generated: Vec<&Value> = rows
+        .iter()
+        .filter(|r| matches!(r["source_type"].as_str(), Some("consolidation" | "checkpoint" | "lesson")))
+        .collect();
+    let mut violations: Vec<String> = Vec::new();
+    let today = ganesh_core::types::now_iso();
+    let mut write_stamped_lessons = 0usize;
+    for row in &generated {
+        let rev = row["revision"].as_str().unwrap_or("");
+        let source_type = row["source_type"].as_str().unwrap_or("");
+        if row["project"].as_str() != Some(project) {
+            violations.push(format!("{rev} escaped into project {:?}", row["project"]));
+        }
+        let audience = row["audience"].as_str().unwrap_or("");
+        if audience.split(',').map(str::trim).any(|a| !a.is_empty() && a != project) {
+            violations.push(format!("{rev} has cross-project audience {audience:?} in isolated benchmark mode"));
+        }
+        let occurred = row["occurred_at"].as_str().unwrap_or("");
+        let d = date10(occurred);
+        let in_source_range = !min_date.is_empty() && !max_date.is_empty() && d >= min_date && d <= max_date;
+        if source_type == "lesson" && d == today && !in_source_range {
+            // PR-2B deliberately permits timeless lessons; the service stamps
+            // them at consolidation time. Count them honestly rather than
+            // treating the write-time stamp as evidence-time rewriting.
+            write_stamped_lessons += 1;
+        } else if !in_source_range {
+            violations.push(format!("{rev} occurred_at {occurred:?} outside source chronology {min_date}..{max_date}"));
+        }
+    }
+    let verification = json!({
+        "project_isolation_ok": violations.iter().all(|v| !v.contains("project")),
+        "chronology_ok": violations.iter().all(|v| !v.contains("occurred_at")),
+        "generated_records": generated.len(),
+        "write_stamped_lessons": write_stamped_lessons,
+        "violations": violations,
+    });
+    if !verification["violations"].as_array().unwrap().is_empty() {
+        return Err(format!("consolidation verification failed: {}", verification["violations"]));
+    }
+    Ok(json!({"report": report, "verification": verification}))
+}

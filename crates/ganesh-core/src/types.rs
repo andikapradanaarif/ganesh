@@ -135,6 +135,11 @@ pub struct PassageHit {
     /// End of the revision's applicable interval when known.
     #[serde(default)]
     pub effective_until: String,
+    /// Event time of the underlying revision when known (RFC3339 UTC or
+    /// YYYY-MM-DD). Reader-LLM benchmarks need the chronology explicitly;
+    /// additive and defaulted so older cached/wire shapes still decode.
+    #[serde(default)]
+    pub occurred_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

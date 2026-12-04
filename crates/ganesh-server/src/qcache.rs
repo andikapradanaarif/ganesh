@@ -257,6 +257,7 @@ mod tests {
             provenance: String::new(),
             effective_from: String::new(),
             effective_until: String::new(),
+            occurred_at: String::new(),
         }];
         r
     }

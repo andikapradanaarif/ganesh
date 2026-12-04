@@ -6,6 +6,9 @@
 //! `_abs` questions (whose answer session is deliberately absent) score on
 //! abstention instead.
 
+use crate::benchutil;
+use crate::mode2::{self, Mode2Runtime};
+use crate::mode2consolidate;
 use ganesh_core::store::Store;
 use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
@@ -14,8 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 fn sibling_binary(name: &str) -> std::path::PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().join(name)
+    crate::benchutil::sibling_binary(name)
 }
 
 struct Server {
@@ -96,7 +98,7 @@ fn stratified_sample(data: &[Value], target: usize) -> Vec<usize> {
     picked
 }
 
-pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str) -> i32 {
+pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read longmemeval data");
     let data: Vec<Value> = serde_json::from_str(&raw).expect("parse longmemeval");
 
@@ -117,6 +119,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     );
 
     let tmp = tempfile::tempdir().expect("tmpdir");
+    let mode2_active = m2.reader.is_some() || m2.consolidator.is_some();
+    let mut acct = mode2::ProviderAccounting::default();
+    let mut arm_a = mode2::ArmStats::default();
+    let mut arm_b = mode2::ArmStats::default();
+    let mut consolidation_rows: Vec<Value> = Vec::new();
     let mut type_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut lat_all: Vec<f64> = Vec::new();
     let mut ingest_total_ms = 0.0f64;
@@ -153,13 +160,26 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let snap_dir = tmp.path().join(format!("snaps-{qi}"));
         std::fs::create_dir_all(&snap_dir).unwrap();
         let mut entries: Vec<ManifestEntry> = Vec::new();
+        let mut consolidation_text = String::new();
+        let mut min_date = String::new();
+        let mut max_date = String::new();
         let mut seen_entries: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut dedup_n = 0usize;
         for (si, sess) in sessions.iter().enumerate() {
             let sid = sess_ids.get(si).cloned().unwrap_or_else(|| format!("s{si}"));
             let date = normalize_date(dates.get(si).map(String::as_str).unwrap_or(""));
             let mut text = format!("Chat session {sid} on {date}\n\n");
+            if min_date.is_empty() || date < min_date { min_date = date.clone(); }
+            if max_date.is_empty() || date > max_date { max_date = date.clone(); }
             let turns: Vec<&Value> = sess.as_array().map(|a| a.iter().collect()).unwrap_or_default();
+            consolidation_text.push_str(&format!("Chat session {sid} on {date}\n"));
+            for t in &turns {
+                let role = t["role"].as_str().unwrap_or("user");
+                let body = t["content"].as_str().unwrap_or("");
+                let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date).replace('\n', " ");
+                consolidation_text.push_str(&format!("[{sid}] [{date}] {role}: {anchored}\n"));
+            }
+            consolidation_text.push('\n');
             // Word-budgeted overlapping windows (replacing blind 6-turn stride-3):
             // assistant turns in this corpus run 180-250 words while user turns
             // are 2-30, so fixed 6-turn windows ballooned past 600 words — deep
@@ -315,14 +335,31 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             json!({"keys": {"owner-key": {"installation": "bench", "projects": [qid], "owner": true}}}).to_string(),
         )
         .unwrap();
-        {
+        let cache_key = qid.replace(['/', '\\'], "_");
+        let cached = if cache_dir.is_empty() {
+            None
+        } else {
+            let p = std::path::PathBuf::from(cache_dir).join(format!("{cache_key}.db"));
+            if p.exists() {
+                std::fs::copy(&p, &db_path).expect("copy cached db");
+                Some(p)
+            } else { None }
+        };
+        if cached.is_none() {
             let mut store = Store::open(&db_path).expect("open");
             for entry in &entries {
                 let bytes = std::fs::read(snap_dir.join(&entry.file)).unwrap();
                 store.import_snapshot(entry, &bytes).expect("import");
             }
             store.rebuild_index().expect("rebuild");
+            drop(store);
+            if !cache_dir.is_empty() {
+                std::fs::create_dir_all(cache_dir).ok();
+                std::fs::copy(&db_path, std::path::PathBuf::from(cache_dir).join(format!("{cache_key}.db"))).ok();
+            }
         }
+        let consolidation_path = tmp.path().join(format!("consolidation-{qi}.txt"));
+        std::fs::write(&consolidation_path, &consolidation_text).unwrap();
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
         let mut server = spawn_server(&db_path, &policy_path);
@@ -341,15 +378,14 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             uncertain_cnt += 1;
         }
 
-        if let Some(tok) = resp["passages"].as_array().and_then(|a| a.first()).and_then(|p| p["citation"].as_str()) {
-            cites_checked += 1;
-            if ureq::get(&format!("{}/v1/citations/{tok}", server.rest))
-                .set("X-Ganesh-Key", "owner-key")
-                .call()
-                .is_ok()
-            {
-                cites_ok += 1;
-            }
+        if mode2_active {
+            let (c, o) = benchutil::verify_citations(&server.rest, "owner-key", &resp);
+            cites_checked += c;
+            cites_ok += o;
+        } else {
+            let (c, o) = benchutil::verify_first_citation_mode1(&server.rest, "owner-key", &resp);
+            cites_checked += c;
+            cites_ok += o;
         }
 
         let texts: Vec<String> = resp["passages"]
@@ -395,7 +431,67 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             }
         }
 
-        qrows.push(json!({
+        let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
+        let mut mode2_row = serde_json::Map::new();
+        if m2.reader.is_some() {
+            let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
+            let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
+            cites_checked += bc;
+            cites_ok += bo;
+            let gold = q["answer"].as_str().unwrap_or("");
+            let eval_cat = if is_abs { "_abs" } else { qtype };
+            let out = mode2::evaluate_question(
+                m2,
+                mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                &resp,
+                &brief,
+                &mut acct,
+            );
+            arm_a.record(eval_cat, is_abs, out.correct);
+            mode2_row.insert("verbatim-only".into(), mode2::outcome_json(&out));
+        }
+        if m2.consolidator.is_some() {
+            match mode2consolidate::consolidate_direct(
+                &mode2consolidate::ConsolidationContext {
+                    runtime: m2,
+                    input_path: &consolidation_path,
+                    project: qid,
+                    rest: &server.rest,
+                    writer_key: "owner-key",
+                    owner_key: "owner-key",
+                    min_date: &min_date,
+                    max_date: &max_date,
+                },
+                &mut acct,
+            ) {
+                Ok(v) => consolidation_rows.push(json!({"question_id": qid, "result": v})),
+                Err(e) => {
+                    eprintln!("longmemeval consolidation failed for {qid}: {e}");
+                    return 1;
+                }
+            }
+            if m2.reader.is_some() {
+                let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
+                let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
+                cites_checked += bc;
+                cites_ok += bo;
+                let resp2 = benchutil::search(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate));
+                let (c2, o2) = benchutil::verify_citations(&server.rest, "owner-key", &resp2);
+                cites_checked += c2;
+                cites_ok += o2;
+                let gold = q["answer"].as_str().unwrap_or("");
+                let out = mode2::evaluate_question(
+                    m2,
+                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: if is_abs { "_abs" } else { qtype }, as_of: &qdate },
+                    &resp2,
+                    &brief,
+                    &mut acct,
+                );
+                arm_b.record(if is_abs { "_abs" } else { qtype }, is_abs, out.correct);
+                mode2_row.insert("consolidated+verbatim".into(), mode2::outcome_json(&out));
+            }
+        }
+        let mut qrow = json!({
             "question_id": q["question_id"].as_str().unwrap_or(""),
             "question_type": qtype,
             "status": status,
@@ -403,7 +499,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "r3": row_hit["r3"].as_bool().unwrap_or(false),
             "r5": row_hit["r5"].as_bool().unwrap_or(false),
             "r10": row_hit["r10"].as_bool().unwrap_or(false),
-        }));
+        });
+        if mode2_active {
+            qrow["mode2"] = Value::Object(mode2_row);
+        }
+        qrows.push(qrow);
         peak_rss_kb = peak_rss_kb.max(rss_kb(server.child.id()));
         server.child.kill().ok();
         server.child.wait().ok();
@@ -419,8 +519,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let p50 = lat_all.get(lat_all.len() / 2).copied().unwrap_or(0.0);
     let p95 = lat_all.get((lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
 
-    let report = json!({
-        "mode": "longmemeval-s-mode1-offline-retrieval",
+    let mut report = json!({
+        "mode": if m2.reader.is_some() { "longmemeval-s-mode2-reader-judge" } else if mode2_active { "longmemeval-s-mode2-consolidation-write-only" } else { "longmemeval-s-mode1-offline-retrieval" },
         "top_k": top_k,
         "provider_calls": 0,
         "questions_selected": selection.len(),
@@ -439,7 +539,92 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "citations_ok": cites_ok,
         },
     });
+    if mode2_active {
+        let accounting = acct.benchmark_json();
+        for (k, v) in accounting.as_object().unwrap() {
+            report[k] = v.clone();
+        }
+        let arm_json = |arm: &mode2::ArmStats| json!({
+            "overall": arm.overall_json(),
+            "per_question_type": arm.categories_json(),
+            "abs_abstention": arm.adversarial_json(),
+        });
+        let mut arms = serde_json::Map::new();
+        if m2.reader.is_some() { arms.insert("verbatim-only".into(), arm_json(&arm_a)); }
+        if m2.reader.is_some() && m2.consolidator.is_some() { arms.insert("consolidated+verbatim".into(), arm_json(&arm_b)); }
+        report["mode2"] = json!({"arms": arms, "consolidation": consolidation_rows, "transports": mode2::runtime_json(m2)});
+    }
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    if mode2_active && m2.reader.is_some() {
+        print!("longmemeval mode2: verbatim-only {}/{} correct", arm_a.correct, arm_a.total);
+        if m2.consolidator.is_some() {
+            print!("; consolidated+verbatim {}/{} correct", arm_b.correct, arm_b.total);
+        }
+        println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
+    }
     println!("longmemeval report written to {out_path}");
     0
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mode2::{JudgeTransport, Transport};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn longmemeval_cli_unknown_flag_exits_two() {
+        let bin = crate::benchutil::sibling_binary("ganesh-bench");
+        let out = std::process::Command::new(bin)
+            .args(["longmemeval", "--data", "/nonexistent", "--definitely-unknown"])
+            .output()
+            .expect("spawn bench CLI");
+        assert_eq!(out.status.code(), Some(2));
+    }
+
+    #[test]
+    fn longmemeval_mode2_end_to_end_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = json!([
+            {
+                "question_id":"q1","question_type":"single-session-user","question":"What drink does the user like?",
+                "answer":"mint tea","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                "answer_session_ids":["s1"],
+                "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+            },
+            {
+                "question_id":"q2_abs","question_type":"single-session-user","question":"What is the user's favorite asteroid?",
+                "answer":"unanswerable","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                "answer_session_ids":[],
+                "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+            }
+        ]);
+        let data = dir.path().join("lme.json");
+        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+        let reader_path = dir.path().join("reader.py");
+        std::fs::write(&reader_path, r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+if 'asteroid' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT_CONTEXT','abstained':True}))
+else: print(json.dumps({'answer':'mint tea','abstained':False}))
+"#).unwrap();
+        std::fs::set_permissions(&reader_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None };
+        let out1 = dir.path().join("m1.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out1.to_str().unwrap(), "", &m1), 0);
+        let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+        assert_eq!(r1["provider_calls"], json!(0));
+        let m2rt = Mode2Runtime {
+            reader: Some(Transport::Command(reader_path.to_string_lossy().to_string())),
+            judge: Some(JudgeTransport::Exact),
+            consolidator: None,
+        };
+        let out2 = dir.path().join("m2.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out2.to_str().unwrap(), "", &m2rt), 0);
+        let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
+        assert_eq!(r2["provider_calls"]["reader_calls"], json!(2));
+        assert_eq!(r2["provider_calls"]["judge_calls"], json!(0));
+        assert_eq!(r2["mode2"]["arms"]["verbatim-only"]["abs_abstention"]["total"], json!(1));
+    }
 }

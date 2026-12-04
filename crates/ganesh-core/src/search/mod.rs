@@ -15,6 +15,16 @@ pub use select::*;
 pub(crate) use conflict::conflicting_revisions;
 
 
+/// occurred_at (ISO or ISO-prefixed) inside the temporal window? Open bounds
+/// are empty strings; malformed dates never match.
+pub(crate) fn temporal_in_window(occ: &str, w: &crate::temporal::TemporalWindow) -> bool {
+    let date = occ.get(..10).unwrap_or(occ);
+    if date.len() != 10 || date.as_bytes().get(4) != Some(&b'-') {
+        return false;
+    }
+    (w.start.is_empty() || date >= w.start.as_str()) && (w.end.is_empty() || date <= w.end.as_str())
+}
+
 /// Retrieval and abstention parameters. Calibrated on the development
 /// question set only; see fixtures/questions/FREEZE.md section 7.
 #[derive(Debug, Clone)]

@@ -829,6 +829,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
                     .unwrap_or_default(),
                 effective_from: cand.map(|c| c.effective_from.clone()).unwrap_or_default(),
                 effective_until: cand.map(|c| c.effective_until.clone()).unwrap_or_default(),
+                occurred_at: cand.map(|c| c.occurred_at.clone()).unwrap_or_default(),
             });
         }
     }
@@ -892,16 +893,4 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
             })).collect())
         } else { None },
     }, debug)
-}
-
-
-
-/// occurred_at (ISO or ISO-prefixed) inside the temporal window? Open bounds
-/// are empty strings; malformed dates never match.
-pub(crate) fn temporal_in_window(occ: &str, w: &crate::temporal::TemporalWindow) -> bool {
-    let date = occ.get(..10).unwrap_or(occ);
-    if date.len() != 10 || date.as_bytes().get(4) != Some(&b'-') {
-        return false;
-    }
-    (w.start.is_empty() || date >= w.start.as_str()) && (w.end.is_empty() || date <= w.end.as_str())
 }
