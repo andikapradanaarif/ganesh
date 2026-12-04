@@ -59,10 +59,24 @@ launchctl load ~/Library/LaunchAgents/com.ganesh.server.plist
 ### Linux (systemd --user)
 
 ```
+cat > ~/.ganesh/server.env <<EOF
+GANESH_EMBEDDER_MODEL_DIR=$HOME/.ganesh/models/embedder
+GANESH_RERANKER_MODEL_DIR=$HOME/.ganesh/models/reranker
+GANESH_QA_VERIFIER_MODEL_DIR=$HOME/.ganesh/models/qa-verifier
+EOF
+chmod 600 ~/.ganesh/server.env
 sed -e "s|__HOME__|$HOME|g" examples/ganesh-server.service > ~/.config/systemd/user/ganesh-server.service
 systemctl --user daemon-reload
 systemctl --user enable --now ganesh-server
 ```
+
+The `server.env` step is not optional decoration: the unit sources it with
+systemd's lenient `-` prefix, so if the file is missing the server starts
+anyway — **degraded, with no retrieval models loaded**, and the only signal
+is in the journal. Create it before enabling, adjust the paths to wherever
+your models actually live, and confirm the models loaded in the journal
+(`journalctl --user -u ganesh-server`) or via the health endpoint's model
+status.
 
 Both templates are placeholders — they reference `__HOME__` only and
 contain no real paths or secrets. The **systemd** unit sources
@@ -243,7 +257,7 @@ ganesh-capture flush
 Nightly consolidation example (cron):
 
 ```
-15 3 * * * . "$HOME/.ganesh/agent.env" && { "$HOME/.local/bin/ganesh-capture" consolidate --project personal --source-dir "$HOME/.ganesh/transcripts" --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd "$HOME/bin/distill" --apply; rc=$?; "$HOME/.local/bin/ganesh-capture" flush; [ $rc -eq 0 ]; }
+15 3 * * * . "$HOME/.ganesh/agent.env" && { "$HOME/.local/bin/ganesh-capture" consolidate --project personal --source-dir "$HOME/.ganesh/transcripts" --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd "$HOME/bin/distill" --apply; rc=$?; "$HOME/.local/bin/ganesh-capture" flush; frc=$?; [ $rc -eq 0 ] && [ $frc -eq 0 ]; }
 ```
 
 Flush must run **independently of consolidation success**, never chained
@@ -252,8 +266,23 @@ the spool and then exits nonzero by design — chaining `&&` would strand
 those valid records forever. A processor that reproducibly emits one bad
 record is a common systematic failure, and with `&&` even the valid memory
 would never reach the service. The snippet above saves the consolidation
-status, always flushes, and finishes with the saved status so cron still
-mails you on consolidation failure.
+status, always flushes, and finishes nonzero if EITHER failed — automation
+keyed on exit status must see delivery failure too, not just consolidation
+failure.
+
+**Known design limitation — rolling-input duplication.** Event identity
+derives from the digest of the *entire concatenated batch* (including its
+invocation-path headers), so the "same input is idempotent" contract is
+exact — but appending to a long-lived transcript, renaming it, or shifting
+the overlapping `--source-dir` window changes the batch digest and therefore
+the event ids even when the extracted records are identical. Nightly
+overlapping consolidation can thus accumulate duplicate evidence and lessons
+across runs. The `--since` window above is deliberately non-overlapping
+(yesterday only), which sidesteps the issue for the documented flow; if you
+consolidate overlapping windows, expect duplicates. A per-record
+stable-content identity or explicit supersession strategy is future work —
+it requires a service-level decision about what "the same memory stated
+twice" means, and is deliberately out of this PR's write-side-only scope.
 
 Cron commonly runs with a minimal `PATH` (often only `/usr/bin:/bin`), so
 every binary above is referenced by absolute path — a bare `ganesh-capture`
