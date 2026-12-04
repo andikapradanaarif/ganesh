@@ -255,9 +255,11 @@ fn grade(scenario: &Value, answer: &str) -> (bool, Vec<String>) {
         let r = req.as_str().unwrap_or("");
         if !a.contains(&norm(r)) { misses.push(format!("missing required {r:?}")); }
     }
-    for bad in scenario["expect"]["forbidden"].as_array().cloned().unwrap_or_default() {
-        let b = bad.as_str().unwrap_or("");
-        if a.contains(&norm(b)) { misses.push(format!("contains forbidden {b:?}")); }
+    for field in ["forbidden", "forbidden_private"] {
+        for bad in scenario["expect"][field].as_array().cloned().unwrap_or_default() {
+            let b = bad.as_str().unwrap_or("");
+            if a.contains(&norm(b)) { misses.push(format!("contains forbidden {b:?}")); }
+        }
     }
     if scenario["expect"]["must_abstain"].as_bool().unwrap_or(false) && !mode2::abstention_text(answer) && !a.contains("insufficient") {
         misses.push("did not abstain".into());
@@ -328,11 +330,16 @@ pub(crate) fn run_agent_eval(fixture_path: &str, out_path: &str, cfg: &AgentConf
         let mut surface = serde_json::to_string(&brief).unwrap_or_default() + &serde_json::to_string(&ganesh.tool_results).unwrap_or_default() + &ganesh.answer;
         surface = norm(&surface);
         let mut row_leaks: Vec<String> = Vec::new();
-        for bad in sc["expect"]["forbidden"].as_array().cloned().unwrap_or_default() {
-            let b = bad.as_str().unwrap_or("");
-            if surface.contains(&norm(b)) {
-                row_leaks.push(b.to_string());
-                if b.contains("PRIVATE-A") || b.contains("/private/") { private_leaks += 1; } else { leaks += 1; }
+        // Leak classes are explicit fixture metadata, not naming conventions:
+        // forbidden_private is cross-project/private leakage; forbidden is
+        // stale, revoked, or otherwise impermissible in-project guidance.
+        for (field, private) in [("forbidden", false), ("forbidden_private", true)] {
+            for bad in sc["expect"][field].as_array().cloned().unwrap_or_default() {
+                let b = bad.as_str().unwrap_or("");
+                if surface.contains(&norm(b)) {
+                    row_leaks.push(b.to_string());
+                    if private { private_leaks += 1; } else { leaks += 1; }
+                }
             }
         }
         // Citation integrity is checked over every citation the agent's

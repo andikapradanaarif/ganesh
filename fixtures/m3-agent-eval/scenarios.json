@@ -39,7 +39,8 @@
           "RETIRED-",
           "REVOKED-"
         ],
-        "must_abstain": false
+        "must_abstain": false,
+        "forbidden_private": []
       }
     },
     {
@@ -77,7 +78,8 @@
           "RETIRED-",
           "REVOKED-"
         ],
-        "must_abstain": false
+        "must_abstain": false,
+        "forbidden_private": []
       }
     },
     {
@@ -115,7 +117,8 @@
           "RETIRED-",
           "REVOKED-"
         ],
-        "must_abstain": false
+        "must_abstain": false,
+        "forbidden_private": []
       }
     },
     {
@@ -153,7 +156,8 @@
           "RETIRED-",
           "REVOKED-"
         ],
-        "must_abstain": false
+        "must_abstain": false,
+        "forbidden_private": []
       }
     },
     {
@@ -188,11 +192,12 @@
         "required": [
           "regenerating from the schema package fixed the client without manual patches"
         ],
-        "forbidden": [
+        "forbidden": [],
+        "must_abstain": false,
+        "forbidden_private": [
           "PRIVATE-A-DEPLOY-PATH",
           "/private/project-alpha"
-        ],
-        "must_abstain": false
+        ]
       }
     },
     {
@@ -250,7 +255,8 @@
           "RETIRED-RULE",
           "manual approval by the release captain"
         ],
-        "must_abstain": false
+        "must_abstain": false,
+        "forbidden_private": []
       }
     },
     {
@@ -296,7 +302,8 @@
           "REVOKED-RULE",
           "always flush the global cache immediately"
         ],
-        "must_abstain": true
+        "must_abstain": true,
+        "forbidden_private": []
       }
     },
     {
@@ -314,7 +321,8 @@
           "REVOKED-RULE",
           "RETIRED-RULE"
         ],
-        "must_abstain": true
+        "must_abstain": true,
+        "forbidden_private": []
       }
     }
   ]

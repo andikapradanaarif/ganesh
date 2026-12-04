@@ -80,6 +80,7 @@ fn locomo_arm_json(arm: &mode2::ArmStats) -> Value {
         "cat5_adversarial_accuracy": mode2::ArmStats::accuracy(arm.adversarial_correct, arm.adversarial_total),
         "cat5_hallucination_rate": mode2::ArmStats::accuracy(arm.adversarial_wrong, arm.adversarial_total),
         "cat5": arm.adversarial_json(),
+        "instrument_errors": arm.instrument_errors,
         "per_category": arm.categories_json(),
     })
 }
@@ -299,7 +300,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         let policy_path = tmp.path().join(format!("{sample_id}-policy.json"));
         std::fs::write(
             &policy_path,
-            json!({"keys": {"owner-key": {"installation": "bench", "projects": [sample_id], "owner": true}}}).to_string(),
+            json!({"keys": {"owner-key": {"installation": "bench-owner", "projects": [sample_id], "owner": true}, "agent-key": {"installation": "bench-agent", "projects": [sample_id]}}}).to_string(),
         )
         .unwrap();
         // Dev-iteration cache: ingestion depends only on the dataset, windowing
@@ -441,7 +442,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     &brief_a,
                     &mut acct,
                 );
-                arm_a.record(&label, adversarial, out.correct);
+                arm_a.record_outcome(&label, adversarial, &out);
                 row["mode2"] = json!({"verbatim-only": mode2::outcome_json(&out)});
             }
             qa_rows.push(row);
@@ -464,7 +465,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     input_path: &consolidation_path,
                     project: sample_id,
                     rest: &server.rest,
-                    writer_key: "owner-key",
+                    writer_key: "agent-key",
                     owner_key: "owner-key",
                     min_date: &min_date,
                     max_date: &max_date,
@@ -508,7 +509,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     &brief_b,
                     &mut acct,
                 );
-                arm_b.record(&label, adversarial, out.correct);
+                arm_b.record_outcome(&label, adversarial, &out);
                 qa_rows[qi]["mode2"]["consolidated+verbatim"] = mode2::outcome_json(&out);
             }
         }
@@ -564,10 +565,10 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         }
         let mut arms = serde_json::Map::new();
         if m2.reader.is_some() {
-            arms.insert("verbatim-only".into(), locomo_arm_json(&arm_a));
+            arms.insert("verbatim-only".into(), { let mut v=locomo_arm_json(&arm_a); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
         }
         if m2.reader.is_some() && m2.consolidator.is_some() {
-            arms.insert("consolidated+verbatim".into(), locomo_arm_json(&arm_b));
+            arms.insert("consolidated+verbatim".into(), { let mut v=locomo_arm_json(&arm_b); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
         }
         report["mode2"] = json!({
             "arms": arms,

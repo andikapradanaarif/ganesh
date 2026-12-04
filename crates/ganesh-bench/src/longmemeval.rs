@@ -305,7 +305,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let policy_path = tmp.path().join(format!("q{qi}-policy.json"));
         std::fs::write(
             &policy_path,
-            json!({"keys": {"owner-key": {"installation": "bench", "projects": [qid], "owner": true}}}).to_string(),
+            json!({"keys": {"owner-key": {"installation": "bench-owner", "projects": [qid], "owner": true}, "agent-key": {"installation": "bench-agent", "projects": [qid]}}}).to_string(),
         )
         .unwrap();
         let cache_key = qid.replace(['/', '\\'], "_");
@@ -420,7 +420,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 &brief,
                 &mut acct,
             );
-            arm_a.record(eval_cat, is_abs, out.correct);
+            arm_a.record_outcome(eval_cat, is_abs, &out);
             mode2_row.insert("verbatim-only".into(), mode2::outcome_json(&out));
         }
         if m2.consolidator.is_some() {
@@ -430,7 +430,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     input_path: &consolidation_path,
                     project: qid,
                     rest: &server.rest,
-                    writer_key: "owner-key",
+                    writer_key: "agent-key",
                     owner_key: "owner-key",
                     min_date: &min_date,
                     max_date: &max_date,
@@ -460,7 +460,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     &brief,
                     &mut acct,
                 );
-                arm_b.record(if is_abs { "_abs" } else { qtype }, is_abs, out.correct);
+                arm_b.record_outcome(if is_abs { "_abs" } else { qtype }, is_abs, &out);
                 mode2_row.insert("consolidated+verbatim".into(), mode2::outcome_json(&out));
             }
         }
@@ -521,6 +521,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "overall": arm.overall_json(),
             "per_question_type": arm.categories_json(),
             "abs_abstention": arm.adversarial_json(),
+            "instrument_errors": arm.instrument_errors,
+            "judge_kind": mode2::judge_kind(m2),
         });
         let mut arms = serde_json::Map::new();
         if m2.reader.is_some() { arms.insert("verbatim-only".into(), arm_json(&arm_a)); }
@@ -529,9 +531,9 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     }
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
     if mode2_active && m2.reader.is_some() {
-        print!("longmemeval mode2: verbatim-only {}/{} correct", arm_a.correct, arm_a.total);
+        print!("longmemeval mode2: verbatim-only {}/{} correct, {} instrument errors", arm_a.correct, arm_a.total, arm_a.instrument_errors);
         if m2.consolidator.is_some() {
-            print!("; consolidated+verbatim {}/{} correct", arm_b.correct, arm_b.total);
+            print!("; consolidated+verbatim {}/{} correct, {} instrument errors", arm_b.correct, arm_b.total, arm_b.instrument_errors);
         }
         println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
     }

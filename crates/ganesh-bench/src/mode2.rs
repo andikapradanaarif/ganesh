@@ -7,8 +7,7 @@
 
 use crate::benchutil;
 use serde_json::{json, Value};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Mode2Config {
@@ -293,28 +292,7 @@ impl ProviderAccounting {
     }
 }
 
-pub(crate) fn run_command_json(cmdline: &str, payload: &Value) -> Result<String, String> {
-    let mut parts = cmdline.split_whitespace();
-    let program = parts.next().ok_or_else(|| "empty command".to_string())?;
-    let mut child = Command::new(program)
-        .args(parts)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn {program}: {e}"))?;
-    {
-        let stdin = child.stdin.as_mut().ok_or("missing stdin pipe")?;
-        stdin.write_all(payload.to_string().as_bytes()).map_err(|e| format!("write stdin: {e}"))?;
-    }
-    let out = child.wait_with_output().map_err(|e| format!("wait {program}: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail: String = stderr.chars().take(300).collect();
-        return Err(format!("command exited with {}: {}", out.status, detail.trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
-}
+pub(crate) use crate::benchutil::run_command_json;
 
 fn usage_from_openai(v: &Value) -> (u64, u64) {
     (
@@ -330,7 +308,8 @@ pub(crate) fn openai_chat(
     system: &str,
     user: &str,
 ) -> Result<(String, u64, u64), String> {
-    let mut req = ureq::post(url).set("Content-Type", "application/json");
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+    let mut req = agent.post(url).set("Content-Type", "application/json");
     if let Some(env_var) = key_env {
         let key = std::env::var(env_var).map_err(|_| format!("environment variable {env_var} is not set"))?;
         if key.is_empty() {
@@ -490,7 +469,16 @@ pub(crate) fn exact_judge(question: &str, gold: &str, prediction: &str, adversar
         gold_norm = normalize_answer(gold);
     }
     let pred_norm = normalize_answer(prediction);
-    let ok = !gold_norm.is_empty() && pred_norm.contains(&gold_norm);
+    let contained = !gold_norm.is_empty() && pred_norm.contains(&gold_norm);
+    // Exact matching is only a smoke scorer, but it must not count an explicit
+    // negation of the gold span as a hit. Keep the guard deliberately narrow:
+    // only negation tokens immediately preceding the contained gold text flip
+    // the verdict, avoiding broad semantic claims this scorer cannot support.
+    let negated = contained && pred_norm.find(&gold_norm).is_some_and(|pos| {
+        let before = pred_norm[..pos].trim_end();
+        ["not", "never", "no longer", "did not", "does not", "do not", "is not", "was not"].iter().any(|n| before.ends_with(n))
+    });
+    let ok = contained && !negated;
     JudgeOutcome {
         correct: ok,
         verdict: if ok { "CORRECT" } else { "WRONG" }.to_string(),
@@ -551,7 +539,7 @@ fn verdict_from_text(raw: &str) -> Option<(bool, String)> {
 }
 
 fn judge_error(reason: String) -> JudgeOutcome {
-    JudgeOutcome { correct: false, verdict: "WRONG".into(), reason: reason.clone(), error: Some(reason) }
+    JudgeOutcome { correct: false, verdict: "ERROR".into(), reason: reason.clone(), error: Some(reason) }
 }
 
 pub(crate) fn invoke_judge(
@@ -653,16 +641,19 @@ pub(crate) fn evaluate_question(
 ) -> Mode2QuestionOutcome {
     let payload = reader_payload(input.question, input.as_of, response, brief);
     let reader = invoke_reader(runtime, &payload, acct);
-    let prediction = if reader.error.is_some() { String::new() } else { reader.answer.clone() };
-    let judge = invoke_judge(
-        runtime,
-        input.question,
-        input.gold_answer,
-        &prediction,
-        input.is_adversarial,
-        input.category,
-        acct,
-    );
+    let judge = if let Some(err) = &reader.error {
+        JudgeOutcome { correct: false, verdict: "UNSCORED".into(), reason: format!("reader instrumentation error: {err}"), error: None }
+    } else {
+        invoke_judge(
+            runtime,
+            input.question,
+            input.gold_answer,
+            &reader.answer,
+            input.is_adversarial,
+            input.category,
+            acct,
+        )
+    };
     Mode2QuestionOutcome {
         answer: reader.answer,
         abstained: reader.abstained,
@@ -678,6 +669,7 @@ pub(crate) fn evaluate_question(
 pub(crate) struct ArmStats {
     pub total: usize,
     pub correct: usize,
+    pub instrument_errors: usize,
     pub adversarial_total: usize,
     pub adversarial_correct: usize,
     pub adversarial_wrong: usize,
@@ -685,6 +677,14 @@ pub(crate) struct ArmStats {
 }
 
 impl ArmStats {
+    pub fn record_outcome(&mut self, category: &str, adversarial: bool, outcome: &Mode2QuestionOutcome) {
+        if outcome.reader_error.is_some() || outcome.judge_error.is_some() || outcome.verdict == "UNSCORED" || outcome.verdict == "ERROR" {
+            self.instrument_errors += 1;
+            return;
+        }
+        self.record(category, adversarial, outcome.correct);
+    }
+
     pub fn record(&mut self, category: &str, adversarial: bool, correct: bool) {
         self.total += 1;
         self.correct += correct as usize;
@@ -711,7 +711,7 @@ impl ArmStats {
     }
 
     pub fn overall_json(&self) -> Value {
-        json!({"correct": self.correct, "total": self.total, "accuracy": Self::accuracy(self.correct, self.total)})
+        json!({"correct": self.correct, "total": self.total, "accuracy": Self::accuracy(self.correct, self.total), "instrument_errors": self.instrument_errors})
     }
 
     pub fn adversarial_json(&self) -> Value {
@@ -722,6 +722,15 @@ impl ArmStats {
             "hallucination_rate": Self::accuracy(self.adversarial_wrong, self.adversarial_total),
             "hallucinated": self.adversarial_wrong,
         })
+    }
+}
+
+pub(crate) fn judge_kind(runtime: &Mode2Runtime) -> &'static str {
+    match runtime.judge {
+        Some(JudgeTransport::Exact) => "exact-deterministic-smoke",
+        Some(JudgeTransport::Command(_)) => "command",
+        Some(JudgeTransport::OpenAi { .. }) => "openai-compatible",
+        None => "none",
     }
 }
 
@@ -814,4 +823,50 @@ else:
         assert_eq!(s.per_category["cat4"], (1, 1));
         assert_eq!(s.adversarial_wrong, 1);
     }
+    #[test]
+    fn instrumentation_errors_are_not_scored_as_subject_failures() {
+        let runtime = Mode2Runtime { reader: Some(Transport::Command("/nonexistent-reader".into())), judge: Some(JudgeTransport::Exact), consolidator: None };
+        let mut acct = ProviderAccounting::default();
+        let out = evaluate_question(
+            &runtime,
+            Mode2QuestionInput { question: "q", gold_answer: "gold", is_adversarial: false, category: "cat4", as_of: "2024-01-01" },
+            &json!({"status":"ok","passages":[]}),
+            &json!({}),
+            &mut acct,
+        );
+        assert!(out.reader_error.is_some());
+        assert_eq!(out.verdict, "UNSCORED");
+        assert_eq!(acct.judge.calls, 0);
+        let mut arm = ArmStats::default();
+        arm.record_outcome("cat4", false, &out);
+        assert_eq!(arm.total, 0);
+        assert_eq!(arm.correct, 0);
+        assert_eq!(arm.instrument_errors, 1);
+    }
+
+    #[test]
+    fn exact_smoke_judge_rejects_immediately_negated_gold() {
+        assert!(!exact_judge("q", "Paris", "not Paris", false).correct);
+        assert!(exact_judge("q", "Paris", "the answer is Paris", false).correct);
+    }
+
+    #[test]
+    fn command_transport_drains_verbose_output_while_writing_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("verbose.py");
+        std::fs::write(&script, r#"#!/usr/bin/env python3
+import json,sys
+json.load(sys.stdin)
+print('x'*200000)
+print(json.dumps({'answer':'ok','abstained':False}))
+"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let raw = run_command_json(script.to_str().unwrap(), &json!({"large":"y".repeat(100000)})).unwrap();
+        assert!(raw.contains(r#"{"answer": "ok", "abstained": false}"#) || raw.contains("ok"));
+    }
+
 }

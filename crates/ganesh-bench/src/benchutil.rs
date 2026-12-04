@@ -4,8 +4,9 @@
 //! RSS measurement. No benchmark scoring or retrieval logic lives here.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub(crate) fn sibling_binary(name: &str) -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap();
@@ -14,14 +15,77 @@ pub(crate) fn sibling_binary(name: &str) -> std::path::PathBuf {
     // rather than beside the workspace binaries. Walk ancestors until the
     // profile directory (or the normal binary directory) is found. This is
     // still sibling-binary execution — never cargo and never PATH lookup.
+    // Never walk arbitrary ancestors up to `/`: a stale binary outside the
+    // Cargo target tree must not silently replace the binary built with this
+    // bench executable. Inside target/<profile>/build/... the legitimate
+    // sibling is target/<profile>/<name>; stop at the target boundary.
+    let in_cargo_target = exe.components().any(|c| c.as_os_str() == "target");
     for dir in exe.ancestors().skip(1) {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return candidate;
         }
+        if !in_cargo_target || dir.file_name().is_some_and(|n| n == "target") {
+            break;
+        }
     }
     first
 }
+
+pub(crate) fn run_command_json(cmdline: &str, payload: &Value) -> Result<String, String> {
+    let mut parts = cmdline.split_whitespace();
+    let program = parts.next().ok_or_else(|| "empty command".to_string())?;
+    let mut child = Command::new(program)
+        .args(parts)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn {program}: {e}"))?;
+
+    // Write stdin and drain both output pipes concurrently. Writing all input
+    // before draining output can deadlock once either pipe buffer fills.
+    let input = payload.to_string();
+    let mut stdin = child.stdin.take().ok_or("missing stdin pipe")?;
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut stdout_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let r = stdout_pipe.read_to_end(&mut v).map(|_| v);
+        let _ = out_tx.send(r);
+    });
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let r = stderr_pipe.read_to_end(&mut v).map(|_| v);
+        let _ = err_tx.send(r);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("wait {program}: {e}"))? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("command timed out after 30s and was killed".to_string());
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = out_rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain stdout: {e}"))?.map_err(|e| format!("read stdout: {e}"))?;
+    let stderr = err_rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain stderr: {e}"))?.map_err(|e| format!("read stderr: {e}"))?;
+    if !status.success() {
+        let detail: String = String::from_utf8_lossy(&stderr).chars().take(300).collect();
+        return Err(format!("command exited with {}: {}", status, detail.trim()));
+    }
+    Ok(String::from_utf8_lossy(&stdout).to_string())
+}
+
 
 pub(crate) struct Server {
     pub(crate) child: Child,
