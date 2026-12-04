@@ -194,7 +194,13 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
             .and_then(|v| v.get("capture_seq").and_then(Value::as_u64));
         let seq = match inherited {
             Some(s) => s,
-            None => scan_max_capture_seq(&dir).unwrap_or(0) + 1,
+            None => match scan_max_capture_seq(&dir).unwrap_or(0).checked_add(1) {
+                Some(s) => s,
+                // A u64::MAX capture_seq means a hand-edited or corrupt-but-
+                // valid spool file — fail loudly rather than wrap to a
+                // colliding sequence or panic debug builds.
+                None => return Err("capture_seq space exhausted (u64::MAX present in spool) — inspect the spool for a hand-edited or corrupt sequence number before capturing further".to_string()),
+            },
         };
         owned["capture_seq"] = serde_json::json!(seq);
         owned

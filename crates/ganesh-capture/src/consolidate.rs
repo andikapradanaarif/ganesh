@@ -8,7 +8,8 @@
 //! publish private memory on its own. DRY-RUN unless --apply is passed.
 
 use crate::args::parse;
-use crate::proposal::{build_batch, parse_date_unix, validate_proposal_shape, Record};
+use crate::proposal::{build_batch, parse_date_unix, Record};
+use crate::schema::validate_proposal_shape;
 use crate::sha256::sha256_hex;
 use crate::spool::write_event_atomic;
 use serde_json::{json, Value};
@@ -309,7 +310,7 @@ fn run_processor(
     Ok(content.to_string())
 }
 
-const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials.";
+const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials; a scoped lesson can only cite evidence whose scope is empty or matches the lesson scope case-insensitively — prefer EMPTY scope on evidence because empty is universally citable.";
 
 fn parse_proposal(raw: &str) -> Result<Value, String> {
     // Tolerate markdown fences around the JSON document — local models love

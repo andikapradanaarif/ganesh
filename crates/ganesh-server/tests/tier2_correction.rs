@@ -598,6 +598,60 @@ fn error_kind_classification_distinguishes_transient_from_permanent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn scope_ineligible_support_is_permanent_validation_not_transient_grounding() {
+    // Round-7 finding: a support that exists, is visible and is alive in
+    // the broad read but fails the dependent's declared scope is BYTE-state
+    // — the support's scope never changes — so it must classify validation
+    // (dead-letter, operator-visible) rather than grounding (retry forever,
+    // permanent limbo).
+    let dir = tmpdir("scopelimbo");
+    let server = spawn_three_key_server(&dir);
+    // Evidence scoped "personal" is alive in the broad read.
+    let (es, eb) = post_key(&server.rest, "/v1/evidence", KEY_AGENT, json!({
+        "event_id": "evt-sl-e", "project": "project-a", "article_id": "art-sl",
+        "title": "t", "occurred_at": "2026-01-01", "text": "scoped evidence text", "scope": "personal"
+    }));
+    assert_eq!(es, 200, "scoped evidence accepted: {eb}");
+    let sup = eb["revision"].as_str().unwrap().to_string();
+    // A lesson declaring scope "s" citing it: permanent validation failure.
+    let (s, b) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-sl-l", "project": "project-a", "category": "task", "scope": "s",
+        "use_when": "Use when probing", "check_locally": "probe", "what_was_tried": "probe",
+        "outcome": "probe", "verification_status": "proposed",
+        "supports": [sup.clone()]
+    }));
+    assert_eq!(s, 400);
+    assert_eq!(b["error_kind"].as_str().unwrap_or(""), "validation", "scope-ineligibility is permanent byte-state: {b}");
+    assert!(b["error"].as_str().unwrap_or("").contains("not eligible in dependent scope"), "names the real cause: {b}");
+    // Controls: empty scope is universal; exact and case-insensitive matches accept.
+    for (ev_scope, label) in [("", "empty-universal"), ("s", "exact-match"), ("S", "case-insensitive")] {
+        let (es2, eb2) = post_key(&server.rest, "/v1/evidence", KEY_AGENT, json!({
+            "event_id": format!("evt-sl-e-{label}"), "project": "project-a", "article_id": format!("art-sl-{label}"),
+            "title": "t", "occurred_at": "2026-01-01", "text": format!("text {label}"), "scope": ev_scope
+        }));
+        assert_eq!(es2, 200, "{label} evidence accepted: {eb2}");
+        let sup2 = eb2["revision"].as_str().unwrap().to_string();
+        let (s2, b2) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+            "event_id": format!("evt-sl-l-{label}"), "project": "project-a", "category": "task", "scope": "s",
+            "use_when": "Use when probing", "check_locally": "probe", "what_was_tried": "probe",
+            "outcome": "probe", "verification_status": "proposed",
+            "supports": [sup2]
+        }));
+        assert_eq!(s2, 200, "{label}: compatible scope accepted: {b2}");
+    }
+    // Ordering-transient control: a genuinely missing support is still grounding.
+    let (s3, b3) = post_key(&server.rest, "/v1/lessons", KEY_AGENT, json!({
+        "event_id": "evt-sl-missing", "project": "project-a", "category": "task", "scope": "s",
+        "use_when": "Use when probing", "check_locally": "probe", "what_was_tried": "probe",
+        "outcome": "probe", "verification_status": "proposed",
+        "supports": ["ev-9-project-a-evt-never-captured"]
+    }));
+    assert_eq!(s3, 400);
+    assert_eq!(b3["error_kind"].as_str().unwrap_or(""), "grounding", "missing support stays ordering-transient: {b3}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Seed observed tier-1 evidence and return its revision.
 fn seed_evidence(rest: &str, key: &str, event: &str, project: &str, text: &str) -> String {
     let (s, b) = post_key(rest, "/v1/evidence", key, json!({

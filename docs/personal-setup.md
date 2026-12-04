@@ -176,6 +176,14 @@ ganesh-capture consolidate --project personal \
   paraphrase. Tier-1 evidence is verbatim source by definition; the
   consolidator rejects anything else locally before any write.
 
+  Scope compatibility is enforced: a lesson declaring `scope` S can only
+  cite evidence whose scope is empty or case-insensitively equal to S —
+  the server evaluates whether the support is eligible in the dependent's
+  own scope, and a mismatch is a permanent rejection. **Prefer empty scope
+  on evidence**: empty scope is universal and citable from any dependent.
+  Reserve scoped evidence for material that genuinely must not surface
+  outside one scope, and scope your lessons to match when you use it.
+
   ```json
   {
     "evidence": [{"title": "...", "text": "<verbatim span of transcript>", "scope": "...", "occurred_at": "YYYY-MM-DD"}],

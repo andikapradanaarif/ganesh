@@ -4,6 +4,7 @@
 //! would reject, because accepted-locally/rejected-remotely is the exact
 //! desynchronization the consolidator exists to prevent.
 
+use crate::schema::json_type;
 use crate::sha256::sha256_hex;
 use crate::spool::{now_iso, valid_event_id};
 use serde_json::{json, Value};
@@ -166,77 +167,12 @@ fn render_lesson_body(use_when: &str, check_locally: &str, what_was_tried: &str,
 }
 
 
-/// Fail-closed schema surface: wrong-SHAPED top-level arrays are malformed
-/// processor output, not empty proposals. A processor emitting
-/// "lessons": {} or "evidence": "..." is confused in a way that silently
-/// collapsing to empty arrays would hide — the exact class of LLM-output
-/// ambiguity this contract exists to catch.
-pub(crate) fn validate_proposal_shape(proposal: &Value) -> Result<(), String> {
-    // The document itself must be an object — [] or "not an object" are
-    // malformed processor output, not empty successful proposals.
-    let obj = match proposal.as_object() {
-        Some(o) => o,
-        None => return Err(format!("top-level proposal must be a JSON object, got {}", json_type(proposal))),
-    };
-    // The contract is FIXED, exactly like unknown CLI flags: a misspelled
-    // key ("evidense", "completedWork") is processor confusion that must
-    // surface as a schema error — never silently collapse into a successful
-    // empty consolidation that bypasses even nonzero-on-rejection, because
-    // no records are ever constructed from keys nobody reads.
-    const TOP_LEVEL: [&str; 3] = ["evidence", "checkpoints", "lessons"];
-    for key in obj.keys() {
-        if !TOP_LEVEL.contains(&key.as_str()) {
-            return Err(format!("unknown top-level key {key:?} — the proposal contract is fixed: evidence, checkpoints, lessons"));
-        }
-    }
-    for key in TOP_LEVEL {
-        let v = match proposal.get(key) {
-            // All three arrays are required even when empty: an honest empty
-            // consolidation is three empty arrays, while a MISSING array is
-            // indistinguishable from a processor that never understood the
-            // contract.
-            None => return Err(format!("missing required top-level key {key:?} — an honest empty consolidation is three empty arrays")),
-            Some(v) => v,
-        };
-        if !v.is_array() {
-            return Err(format!("{key} must be an array, got {}", json_type(v)));
-        }
-        let allowed: &[&str] = match key {
-            "evidence" => &["title", "text", "scope", "occurred_at"],
-            "checkpoints" => &["objective", "completed_work", "last_verified_action", "blocker", "next_step", "verification_status", "supports_evidence_indices"],
-            _ => &["category", "scope", "use_when", "check_locally", "what_was_tried", "outcome", "verification_status", "audience", "supports_evidence_indices"],
-        };
-        for (i, item) in v.as_array().unwrap().iter().enumerate() {
-            let record = match item.as_object() {
-                Some(r) => r,
-                None => return Err(format!("{key}[{i}] must be an object, got {}", json_type(item))),
-            };
-            for k in record.keys() {
-                if !allowed.contains(&k.as_str()) {
-                    return Err(format!("{key}[{i}] has unknown key {k:?} — allowed keys: {}", allowed.join(", ")));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn json_type(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
 pub(crate) fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross: bool, inputs: &str) -> Vec<Record> {
     let mut out = Vec::new();
     let ev_count = proposal["evidence"].as_array().map(|a| a.len()).unwrap_or(0);
     let mut ev_ids: Vec<String> = Vec::new();
     let mut ev_valid: Vec<bool> = Vec::new();
+    let mut ev_scopes: Vec<String> = Vec::new();
 
     for (i, ev) in proposal["evidence"].as_array().cloned().unwrap_or_default().iter().enumerate() {
         let event_id = derive_id(project, input_digest, "evidence", i);
@@ -295,6 +231,7 @@ pub(crate) fn build_batch(project: &str, input_digest: &str, proposal: &Value, a
             "attempts": 0,
         });
         ev_valid.push(reasons.is_empty());
+        ev_scopes.push(ev["scope"].as_str().unwrap_or("").to_string());
         out.push(Record { kind: "evidence".into(), index: i, event_id, doc, rejection: if reasons.is_empty() { None } else { Some(reasons) } });
     }
 
@@ -356,13 +293,34 @@ pub(crate) fn build_batch(project: &str, input_digest: &str, proposal: &Value, a
             for ix in &idxs {
                 if *ix >= ev_count {
                     reasons.push(format!("supports_evidence_indices references missing evidence index {ix}"));
-                } else if !ev_valid.get(*ix).copied().unwrap_or(false) {
+                    continue;
+                }
+                if !ev_valid.get(*ix).copied().unwrap_or(false) {
                     // A dependent on locally-rejected evidence can never
                     // become usable: the support revision will never exist,
                     // so the service classifies the failure as ordering-
                     // transient grounding and flush retries it FOREVER.
                     // Rejecting here is the only honest outcome.
                     reasons.push(format!("supporting evidence index {ix} was itself rejected — dependent cannot ground"));
+                    continue;
+                }
+                // Scope-eligibility mirror (write.rs validate_support_in_
+                // scope): a dependent declaring scope S surfaces only where
+                // its support is eligible, and eligibility requires the
+                // support's scope empty or case-insensitively equal to S.
+                // Missing this mirror is worse than an ordinary remote
+                // rejection: the server 400 carries error_kind grounding —
+                // the ordering-transient class — so flush retries a failure
+                // no retry can ever resolve, forever, never dead-lettering.
+                // Permanent limbo is the exact desynchronization this mirror
+                // exists to prevent. (Only lessons carry scope in the
+                // consolidation schema; checkpoints are scope-free.)
+                let dep_scope = r["scope"].as_str().unwrap_or("");
+                let sup_scope = ev_scopes.get(*ix).map(String::as_str).unwrap_or("");
+                if !dep_scope.is_empty() && !sup_scope.is_empty() && !sup_scope.eq_ignore_ascii_case(dep_scope) {
+                    reasons.push(format!(
+                        "supporting evidence index {ix} has scope {sup_scope:?} incompatible with dependent scope {dep_scope:?} — the server requires support scope empty or equal (case-insensitive); use empty scope on evidence for universal citability"
+                    ));
                 }
             }
             let supports: Vec<String> = idxs.iter().filter(|ix| **ix < ev_count).map(|ix| evidence_revision(project, &ev_ids[*ix])).collect();

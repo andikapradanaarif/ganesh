@@ -15,6 +15,7 @@ mod sha256;
 mod capture;
 mod consolidate;
 mod proposal;
+mod schema;
 mod flush;
 mod setup;
 mod spool;

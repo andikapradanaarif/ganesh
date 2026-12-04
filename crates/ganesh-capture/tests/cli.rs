@@ -1318,6 +1318,71 @@ fn acceptance_clears_stale_last_error() {
 }
 
 #[test]
+fn lesson_scope_must_be_compatible_with_cited_evidence_scope() {
+    // Round-7 finding (High): the server's validate_support_in_scope
+    // requires the support eligible in the dependent's own declared scope —
+    // support scope empty or case-insensitively equal. Missing this mirror
+    // is permanent limbo: server 400 carries error_kind grounding, flush
+    // retries a failure no retry can resolve, forever.
+    let dir = tmpdir("scopemirror");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let mk = |ev_scope: &str, lesson_scope: &str| -> String {
+        format!(
+            r#"{{"evidence": [{{"title": "t", "text": "private memory content", "scope": "{ev_scope}", "occurred_at": "2026-01-01"}}],
+  "checkpoints": [],
+  "lessons": [{{"category": "task", "scope": "{lesson_scope}", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}}]}}"#
+        )
+    };
+    // The reviewer's exact four controlled cases.
+    // 1. evidence "personal" + lesson "s" → rejected LOCALLY.
+    let bad = write_mock_processor(&dir, "bad.sh", &mk("personal", "s"));
+    let (_, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", bad.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert!(out.contains("incompatible with dependent scope"), "scope mismatch rejected locally: {out}");
+    assert!(out.contains("\"validated\": 1"), "only the evidence validates: {out}");
+    // 2-4. evidence "s"/""/"S" + lesson "s" → lesson validates.
+    for (ev_scope, label) in [("s", "exact match"), ("", "empty is universal"), ("S", "case-insensitive")] {
+        let ok = write_mock_processor(&dir, "ok.sh", &mk(ev_scope, "s"));
+        let spool2 = dir.join(format!("spool-{label}"));
+        let (code, out2, _) = capture(&dir, &[
+            "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+            "--processor-cmd", ok.to_str().unwrap(), "--apply", "--spool", spool2.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 0, "{label}: apply succeeds: {out2}");
+        assert!(out2.contains("\"validated\": 2"), "{label}: evidence + lesson validate: {out2}");
+    }
+    // Note: a scope-free lesson control is impossible BY DESIGN — lessons
+    // require non-empty scope server-side (mirrored since round 1), so the
+    // compatibility constraint applies to every consolidation lesson. That
+    // is exactly why empty-scope evidence is the right processor default.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_seq_overflow_fails_loudly() {
+    // Round-7 nit: a hand-edited or corrupt-but-valid spool file carrying
+    // capture_seq u64::MAX must not wrap or panic the next capture.
+    let dir = tmpdir("seqoverflow");
+    let spool = dir.join("spool");
+    std::fs::create_dir_all(spool.join("events")).unwrap();
+    let corrupt = json!({
+        "event_id": "evt-maxed", "kind": "evidence", "capture_seq": u64::MAX,
+        "payload": {"project": "p"}, "state": "captured_locally", "captured_at": "2026-01-01T00:00:00Z"
+    });
+    std::fs::write(spool.join("events").join("evt-maxed.json"), serde_json::to_string_pretty(&corrupt).unwrap()).unwrap();
+    let (code, _, err) = capture(&dir, &[
+        "evidence", "--spool", spool.to_str().unwrap(), "--project", "p",
+        "--article-id", "a", "--title", "t", "--occurred-at", "2026-01-01", "--text", "x",
+    ]);
+    assert_ne!(code, 0, "overflow fails the capture");
+    assert!(err.contains("capture_seq space exhausted"), "loud overflow diagnostic: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn init_key_files_are_0600_with_no_permissive_window_artifacts() {
     // Round-5 finding 5: bearer keys are written through 0600-created temp
     // files atomically renamed into place — the steady-state invariant is
