@@ -295,7 +295,11 @@ fn valid_occurred_at(s: &str) -> bool {
 
 fn occurred_unix(s: &str) -> Option<i64> {
     if valid_calendar_date(s) {
-        return parse_date_unix(s);
+        // Exact server mirror (tier2/mod.rs unix_from_chronology): date-only
+        // values resolve to END-OF-DAY UTC — generous for the skew bound,
+        // never premature for rejection. Midnight-start here would accept
+        // tomorrow's date a full day before the server does.
+        return parse_date_unix(s).map(|base| base + 86399);
     }
     if valid_occurred_at(s) && s.len() == 20 {
         let base = parse_date_unix(&s[..10])?;
@@ -484,11 +488,22 @@ fn build_batch(project: &str, input_digest: &str, proposal: &Value, allow_cross:
             if !VALID_STATUSES.contains(&vstatus) {
                 reasons.push(format!("verification_status must be one of {}", VALID_STATUSES.join("|")));
             }
-            // Grounding is never silently upgraded: observed REQUIRES at
-            // least one valid evidence reference from the same batch.
+            // Grounding is never silently upgraded. The server requires
+            // tier-1 anchoring for observed records AND for EVERY cross-
+            // project publication regardless of verification status
+            // (write.rs require_grounding) — the mirror must evaluate the
+            // final post-strip audience, since stripping can itself remove
+            // the cross-project requirement.
             let idxs: Vec<usize> = r["supports_evidence_indices"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| x.as_u64().map(|v| v as usize)).collect();
-            if vstatus == "observed" && idxs.is_empty() {
-                reasons.push("observed record must reference at least one evidence excerpt (supports_evidence_indices)".into());
+            let final_audience_nonempty = kind == "lesson" && allow_cross
+                && !r["audience"].as_array().cloned().unwrap_or_default().is_empty();
+            let grounding_required = vstatus == "observed" || final_audience_nonempty;
+            if grounding_required && idxs.is_empty() {
+                if vstatus == "observed" {
+                    reasons.push("observed record must reference at least one evidence excerpt (supports_evidence_indices)".into());
+                } else {
+                    reasons.push(format!("ungrounded write: verification_status={vstatus} with cross-project audience requires at least one tier-1 support"));
+                }
             }
             for ix in &idxs {
                 if *ix >= ev_count {

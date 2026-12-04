@@ -116,7 +116,9 @@ You have a persistent second memory through the ganesh MCP tools.
 `ganesh-capture hook git-commit --project personal` spools a grounded
 evidence event for the latest commit — hash, subject, file stats and names
 only, never diff contents (diffs are where secrets live). The event id is
-the deterministic `git-<short-sha>`, so repeated runs are safe no-ops.
+the deterministic `git-<project>-<full-sha>`, so repeated runs are safe
+no-ops and the same commit can be captured independently into different
+projects.
 Wire it into a git `post-commit` hook:
 
 ```

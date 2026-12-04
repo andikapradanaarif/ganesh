@@ -493,6 +493,122 @@ fn flush_and_status_honor_agent_env() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+// ---------- round-2 review regression tests ----------
+
+fn unix_to_date(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+#[test]
+fn date_only_occurred_at_uses_end_of_day_skew_mirror() {
+    // Round-2 finding 1: the server resolves date-only values to end-of-day
+    // UTC before the future-skew bound — tomorrow's date is therefore ALWAYS
+    // more than one day out and must be rejected locally, while today's is
+    // always fine. Midnight-start arithmetic accepted what the server then
+    // rejected remotely.
+    let dir = tmpdir("skew");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let tomorrow = unix_to_date(now + 86400);
+    let today = unix_to_date(now);
+    let proc = write_mock_processor(&dir, "tomorrow.sh", &format!(
+        r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{tomorrow}"}}], "lessons": []}}"#
+    ));
+    let (_, out, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert!(out.contains("more than one day in the future"), "tomorrow date-only rejected locally: {out}");
+    assert!(!spool.exists(), "future evidence never spooled");
+
+    let ok = write_mock_processor(&dir, "today.sh", &format!(
+        r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{today}"}}], "lessons": []}}"#
+    ));
+    let (code, out2, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", ok.to_str().unwrap(), "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(out2.contains("\"validated\": 1"), "today date-only validates: {out2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_project_audience_requires_grounding_at_any_status() {
+    // Round-2 finding 2: the server requires tier-1 grounding for EVERY
+    // cross-project publication regardless of verification status — the
+    // mirror must evaluate the post-strip audience.
+    let dir = tmpdir("xground");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    // The reviewer's exact repro: proposed lesson, audience ["other"], no
+    // evidence, WITH --allow-cross-project → must be rejected locally.
+    let repro = write_mock_processor(&dir, "x.sh", r#"{
+      "evidence": [],
+      "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": ["other"], "supports_evidence_indices": []}]
+    }"#);
+    let mut args: Vec<&str> = vec![
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", repro.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(), "--allow-cross-project",
+    ];
+    let (_, out, _) = capture(&dir, &args);
+    assert!(out.contains("cross-project audience requires"), "cross-project ungrounded rejected locally: {out}");
+    assert!(!spool.exists(), "ungrounded cross-project lesson never spooled");
+
+    // Control 1: without --allow-cross-project the audience is stripped, so
+    // the lesson is project-local and proposed-status grounding is optional.
+    args.pop();
+    let (_, out2, _) = capture(&dir, &args);
+    assert!(out2.contains("\"validated\": 1"), "stripped audience validates as project-local: {out2}");
+
+    // Control 2: grounded cross-project validates.
+    let grounded = write_mock_processor(&dir, "g.sh", r#"{
+      "evidence": [{"title": "t", "text": "x", "scope": "", "occurred_at": "2026-01-01"}],
+      "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": ["other"], "supports_evidence_indices": [0]}]
+    }"#);
+    let (_, out3, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", grounded.to_str().unwrap(),
+        "--spool", spool.to_str().unwrap(), "--allow-cross-project",
+    ]);
+    assert!(out3.contains("\"validated\": 2"), "grounded cross-project validates: {out3}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_force_write_failure_rolls_back_prior_pair() {
+    // Round-2 finding 4: a failure between the policy and env writes must
+    // not strand a desynchronized pair — the rollback restores the original.
+    let dir = tmpdir("rollback");
+    let target = dir.join("g");
+    let (c, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap()]);
+    assert_eq!(c, 0);
+    let policy_before = std::fs::read_to_string(target.join("policy.json")).unwrap();
+    // Force a failure of the env write: replace agent.env with a DIRECTORY
+    // so fs::write fails after the policy write has already landed.
+    std::fs::remove_file(target.join("agent.env")).unwrap();
+    std::fs::create_dir(target.join("agent.env")).unwrap();
+    let (c2, _, err2) = capture(&dir, &["init", "--dir", target.to_str().unwrap(), "--force"]);
+    assert_eq!(c2, 1, "write failure exits 1: {err2}");
+    assert!(err2.contains("rolled back"), "rollback reported: {err2}");
+    let policy_after = std::fs::read_to_string(target.join("policy.json")).unwrap();
+    assert_eq!(policy_before, policy_after, "policy restored byte-for-byte — no desynchronized pair");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- end-to-end with a real server ----------
 
 struct Server {

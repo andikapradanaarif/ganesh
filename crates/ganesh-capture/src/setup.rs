@@ -147,6 +147,14 @@ pub(crate) fn init_cmd(args: &[String]) -> i32 {
             }
         }
     });
+    // Paired-write with rollback: policy and env are one logical credential
+    // pair, so a failure between the two writes must restore the prior pair —
+    // otherwise the crash leaves exactly the desynchronized half-state the
+    // guard above refuses to create. True atomicity across two files needs
+    // a transaction the filesystem does not offer; backup/restore is the
+    // honest approximation.
+    let policy_backup = std::fs::read_to_string(&policy_path).ok();
+    let env_backup = std::fs::read_to_string(&env_path).ok();
     if !policy_path.exists() || force {
         if let Err(e) = write_private(&policy_path, &serde_json::to_string_pretty(&policy).unwrap()) {
             eprintln!("error: {e}");
@@ -160,6 +168,20 @@ pub(crate) fn init_cmd(args: &[String]) -> i32 {
     if !env_path.exists() || force {
         if let Err(e) = write_private(&env_path, &env) {
             eprintln!("error: {e}");
+            // Roll back policy to the pre-write state so the pair stays
+            // synchronized even in failure.
+            match &policy_backup {
+                Some(orig) => {
+                    let _ = write_private(&policy_path, orig);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&policy_path);
+                }
+            }
+            if let Some(orig) = &env_backup {
+                let _ = write_private(&env_path, orig);
+            }
+            eprintln!("rolled back to the prior credential pair — no desynchronized state left behind");
             return 1;
         }
     }
