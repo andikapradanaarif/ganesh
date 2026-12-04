@@ -360,11 +360,24 @@ fn run_processor(
             {"role": "user", "content": inputs},
         ],
     });
-    let resp = req.send_json(body).map_err(|e| format!("openai-compat call: {e}"))?;
-    let v: Value = resp.into_json().map_err(|e| format!("parse response: {e}"))?;
-    let content = v["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or("response missing choices[0].message.content")?;
+    let mut last=String::new();
+    let mut chosen=None;
+    for attempt in 0..3{
+        let result=req.clone().send_json(body.clone());
+        let retry=matches!(&result,Err(ureq::Error::Status(c,_)) if matches!(c,429|500|502|503|504))||matches!(&result,Err(ureq::Error::Transport(_)));
+        if retry{last=format!("openai-compat call: {}",result.err().unwrap());}
+        else{
+            let resp=result.map_err(|e|format!("openai-compat call: {e}"))?;
+            let v:Value=resp.into_json().map_err(|e|format!("parse response: {e}"))?;
+            if v["choices"][0]["message"]["content"].as_str().is_some(){chosen=Some(v);break}
+            let finish=v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
+            let preview:String=v.to_string().chars().take(200).collect();
+            last=format!("response missing choices[0].message.content; finish_reason={finish}; response={preview}");
+        }
+        if attempt<2{std::thread::sleep(std::time::Duration::from_secs([1,3,6][attempt]))}
+    }
+    let v=chosen.ok_or(last)?;
+    let content=v["choices"][0]["message"]["content"].as_str().unwrap();
     Ok(ProcessorOutput {
         content: content.to_string(),
         prompt_tokens: v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0),

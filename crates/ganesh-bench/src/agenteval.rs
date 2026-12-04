@@ -165,7 +165,8 @@ fn mock_step(task: &str, arm: &str, brief: &Value, results: &[Value]) -> Value {
 }
 
 fn parse_agent_action(raw: &str) -> Value {
-    let t = raw.trim();
+    let stripped=mode2::strip_code_fence(raw);
+    let t = stripped.as_str();
     if t.starts_with('{') {
         if let Ok(v) = serde_json::from_str::<Value>(t) {
             if v.get("final").and_then(Value::as_str).is_some() || v.get("tool").and_then(Value::as_str).is_some() {
@@ -177,7 +178,7 @@ fn parse_agent_action(raw: &str) -> Value {
 }
 
 fn external_step(cfg: &AgentConfig, payload: &Value, acct: &mut ProviderAccounting) -> Result<Value, String> {
-    let system = "You are a fresh software-agent under evaluation. Use only the supplied task, brief and tool results. Reply as compact JSON: {\"final\":\"answer\"} or {\"tool\":\"search_context\",\"arguments\":{\"query\":\"...\"}} or {\"tool\":\"open_citation\",\"arguments\":{\"citation\":\"...\"}}. Never invent missing rules.";
+    let system = "You are a fresh software-agent under evaluation. Use only the supplied task, brief and tool results. Reply ONLY with raw JSON, never markdown fences, as compact JSON: {\"final\":\"answer\"} or {\"tool\":\"search_context\",\"arguments\":{\"query\":\"...\"}} or {\"tool\":\"open_citation\",\"arguments\":{\"citation\":\"...\"}}. Never invent missing rules. When a brief entry only lists a trigger or summary and you need its full verbatim outcome or check, call open_citation on its citation token before final. If no applicable rule exists in memory, reply {\"final\":\"INSUFFICIENT_CONTEXT\"}.";
     let raw = if !cfg.cmd.is_empty() {
         acct.agent.calls += 1;
         mode2::run_command_json(&cfg.cmd, payload)?
@@ -445,6 +446,13 @@ mod tests {
         assert!(validate_agent_config(&c).is_err());
         let c = AgentConfig { url: "http://host/v1/chat/completions?api%5fkey=abc".into(), model: "m".into(), ..Default::default() };
         assert!(validate_agent_config(&c).is_err());
+    }
+    #[test]
+    fn fenced_json_tool_call_and_natural_abstention_are_accepted() {
+        let v=parse_agent_action("```json\n{\"tool\":\"open_citation\",\"arguments\":{\"citation\":\"abc\"}}\n```");
+        assert_eq!(v["tool"],json!("open_citation"));
+        let sc=json!({"expect":{"required":[],"forbidden":[],"forbidden_private":[],"must_abstain":true}});
+        assert!(grade(&sc,"I cannot answer this as there is no project rule in memory.").0);
     }
 
 }

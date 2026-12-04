@@ -313,6 +313,8 @@ impl ProviderAccounting {
 
 pub(crate) use crate::benchutil::run_command_json;
 
+pub(crate) fn strip_code_fence(raw:&str)->String{let mut t=raw.trim();if let Some(x)=t.strip_prefix("```json"){t=x}else if let Some(x)=t.strip_prefix("```"){t=x};if let Some(x)=t.strip_suffix("```"){t=x}t.trim().to_string()}
+
 fn usage_from_openai(v: &Value) -> (u64, u64) {
     (
         v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
@@ -320,37 +322,30 @@ fn usage_from_openai(v: &Value) -> (u64, u64) {
     )
 }
 
-pub(crate) fn openai_chat(
-    url: &str,
-    model: &str,
-    key_env: Option<&str>,
-    system: &str,
-    user: &str,
-) -> Result<(String, u64, u64), String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
-    let mut req = agent.post(url).set("Content-Type", "application/json");
-    if let Some(env_var) = key_env {
-        let key = std::env::var(env_var).map_err(|_| format!("environment variable {env_var} is not set"))?;
-        if key.is_empty() {
-            return Err(format!("environment variable {env_var} is empty"));
-        }
-        req = req.set("Authorization", &format!("Bearer {key}"));
-    }
-    let body = json!({
-        "model": model,
-        "temperature": 0,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    });
-    let resp = req.send_json(body).map_err(|e| format!("openai-compatible call: {e}"))?;
-    let v: Value = resp.into_json().map_err(|e| format!("parse openai-compatible response: {e}"))?;
-    let usage = usage_from_openai(&v);
-    let content = v["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or("response missing choices[0].message.content")?;
-    Ok((content.to_string(), usage.0, usage.1))
+pub(crate) fn openai_chat(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str)->Result<(String,u64,u64),String>{
+ let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
+ let mut key=None;
+ if let Some(env_var)=key_env{let k=std::env::var(env_var).map_err(|_|format!("environment variable {env_var} is not set"))?;if k.is_empty(){return Err(format!("environment variable {env_var} is empty"))}key=Some(k)}
+ let body=json!({"model":model,"temperature":0,"messages":[{"role":"system","content":system},{"role":"user","content":user}]});
+ let mut last=String::new();
+ for attempt in 0..3{
+  let mut req=agent.post(url).set("Content-Type","application/json");
+  if let Some(k)=&key{req=req.set("Authorization",&format!("Bearer {k}"))}
+  let result=req.send_json(body.clone());
+  let retryable=match &result{Err(ureq::Error::Status(c,_))=>matches!(c,429|500|502|503|504),Err(_)=>true,_=>false};
+  if retryable{last=format!("openai-compatible call: {}",result.err().unwrap());}
+  else{
+   let resp=result.map_err(|e|format!("openai-compatible call: {e}"))?;
+   let v:Value=resp.into_json().map_err(|e|format!("parse openai-compatible response: {e}"))?;
+   let usage=usage_from_openai(&v);
+   if let Some(content)=v["choices"][0]["message"]["content"].as_str(){return Ok((content.to_string(),usage.0,usage.1))}
+   let finish=v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
+   let preview:String=v.to_string().chars().take(200).collect::<String>();
+   last=format!("response missing choices[0].message.content after attempt {}; finish_reason={finish}; response={preview}",attempt+1);
+  }
+  if attempt<2{std::thread::sleep(Duration::from_secs([1,3,6][attempt]))}
+ }
+ Err(last)
 }
 
 fn invoke_transport(transport: &Transport, system: &str, stdin_payload: &Value, usage: &mut ComponentUsage) -> Result<String, String> {
@@ -390,10 +385,18 @@ pub(crate) fn abstention_text(s: &str) -> bool {
         || n.contains("cannot determine")
         || n.contains("can't determine")
         || n.contains("unanswerable")
+        || n.contains("cannot answer")
+        || n.contains("can't answer")
+        || n.contains("there is no information")
+        || n.contains("no information about")
+        || n.contains("no project rule")
+        || n.contains("no memory or instructions")
+        || n.contains("do not have access to any memory")
 }
 
 fn parse_reader_output(raw: &str) -> Result<ReaderOutcome, String> {
-    let trimmed = raw.trim();
+    let stripped=strip_code_fence(raw);
+    let trimmed = stripped.as_str();
     if trimmed.is_empty() {
         return Err("reader emitted empty stdout".to_string());
     }
@@ -587,7 +590,8 @@ pub(crate) fn invoke_judge(
             match run_command_json(cmd, &payload) {
                 Err(e) => judge_error(e),
                 Ok(raw) => {
-                    let trimmed = raw.trim();
+                    let stripped=strip_code_fence(&raw);
+                    let trimmed=stripped.as_str();
                     match serde_json::from_str::<Value>(trimmed) {
                         Ok(v) => {
                             let verdict = v["verdict"].as_str().unwrap_or("").trim().to_ascii_uppercase();
@@ -610,7 +614,7 @@ pub(crate) fn invoke_judge(
                 Err(e) => judge_error(e),
                 Ok((raw, prompt_t, completion_t)) => {
                     acct.judge.add_usage(prompt_t, completion_t);
-                    match verdict_from_text(&raw) {
+                    match verdict_from_text(&strip_code_fence(&raw)) {
                         Some((correct, verdict)) => JudgeOutcome { correct, verdict, reason: raw.trim().to_string(), error: None },
                         None => judge_error(format!("judge response was not yes/no/CORRECT/WRONG: {}", raw.chars().take(160).collect::<String>())),
                     }
@@ -694,7 +698,6 @@ pub(crate) struct ArmStats {
     pub adversarial_wrong: usize,
     pub per_category: std::collections::BTreeMap<String, (usize, usize)>,
 }
-
 impl ArmStats {
     pub fn record_outcome(&mut self, category: &str, adversarial: bool, outcome: &Mode2QuestionOutcome) {
         if outcome.reader_error.is_some() || outcome.judge_error.is_some() || outcome.verdict == "UNSCORED" || outcome.verdict == "ERROR" {
@@ -703,7 +706,6 @@ impl ArmStats {
         }
         self.record(category, adversarial, outcome.correct);
     }
-
     pub fn record(&mut self, category: &str, adversarial: bool, correct: bool) {
         self.total += 1;
         self.correct += correct as usize;
@@ -716,11 +718,9 @@ impl ArmStats {
             self.adversarial_wrong += (!correct) as usize;
         }
     }
-
     pub fn accuracy(correct: usize, total: usize) -> f64 {
         if total == 0 { 0.0 } else { correct as f64 / total as f64 }
     }
-
     pub fn categories_json(&self) -> Value {
         let mut m = serde_json::Map::new();
         for (cat, (correct, total)) in &self.per_category {
@@ -728,11 +728,9 @@ impl ArmStats {
         }
         Value::Object(m)
     }
-
     pub fn overall_json(&self) -> Value {
         json!({"correct": self.correct, "total": self.total, "accuracy": Self::accuracy(self.correct, self.total), "instrument_errors": self.instrument_errors})
     }
-
     pub fn adversarial_json(&self) -> Value {
         json!({
             "correct": self.adversarial_correct,
@@ -743,7 +741,6 @@ impl ArmStats {
         })
     }
 }
-
 pub(crate) fn judge_kind(runtime: &Mode2Runtime) -> &'static str {
     match runtime.judge {
         Some(JudgeTransport::Exact) => "exact-deterministic-smoke",
@@ -752,15 +749,12 @@ pub(crate) fn judge_kind(runtime: &Mode2Runtime) -> &'static str {
         None => "none",
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn cfg() -> Mode2Config {
         Mode2Config::default()
     }
-
     #[test]
     fn reader_without_judge_fails_closed() {
         let mut c = cfg();
@@ -768,27 +762,23 @@ mod tests {
         let err = validate_config(&c).unwrap_err();
         assert!(err.contains("requires a judge"), "{err}");
     }
-
     #[test]
     fn raw_api_key_flags_are_explicitly_rejected() {
         let mut c = cfg();
         let err = parse_flag(&mut c, &["--reader-api-key".into(), "sk-live".into()], 0).unwrap_err();
         assert!(err.contains("raw keys"), "{err}");
     }
-
     #[test]
     fn env_key_names_must_be_env_names_not_keys() {
         assert!(validate_env_name("OPENAI_API_KEY", "--reader-api-key-env").is_ok());
         assert!(validate_env_name("sk-test-key", "--reader-api-key-env").is_err());
     }
-
     #[test]
     fn credential_embedded_urls_are_rejected() {
         assert!(validate_url("http://127.0.0.1:11434/v1/chat/completions", "--reader-url").is_ok());
         assert!(validate_url("http://key@127.0.0.1/v1/chat/completions", "--reader-url").is_err());
         assert!(validate_url("https://api.example/v1/chat/completions?api_key=abc", "--reader-url").is_err());
     }
-
     #[test]
     fn reader_and_judge_commands_execute_without_a_shell() {
         let dir = tempfile::tempdir().unwrap();
@@ -797,7 +787,7 @@ mod tests {
 import json, sys
 d = json.load(sys.stdin)
 if "gold_answer" in d:
-    print(json.dumps({"verdict": "CORRECT", "reason": "mock judge"}))
+    print("```json\n"+json.dumps({"verdict": "CORRECT", "reason": "mock judge"})+"\n```")
 else:
     print(json.dumps({"answer": "Paris", "abstained": False}))
 "#).unwrap();
@@ -815,7 +805,6 @@ else:
         assert!(verdict.correct);
         assert_eq!(acct.judge.calls, 1);
     }
-
     #[test]
     fn malformed_reader_json_fails_closed_but_plain_text_fallback_works() {
         assert!(parse_reader_output("{\"answer\":").is_err());
@@ -824,7 +813,6 @@ else:
         let json = parse_reader_output(r#"{"answer":"Paris","abstained":false}"#).unwrap();
         assert_eq!(json.answer, "Paris");
     }
-
     #[test]
     fn exact_judge_handles_containment_and_abstention() {
         assert!(exact_judge("q", "15 days", "I spent 15 days there", false).correct);
@@ -832,7 +820,6 @@ else:
         assert!(exact_judge("q", "missing", "INSUFFICIENT_CONTEXT", true).correct);
         assert!(!exact_judge("q", "missing", "probably yes", true).correct);
     }
-
     #[test]
     fn arm_stats_records_category_and_adversarial_rates() {
         let mut s = ArmStats::default();
@@ -862,13 +849,11 @@ else:
         assert_eq!(arm.correct, 0);
         assert_eq!(arm.instrument_errors, 1);
     }
-
     #[test]
     fn exact_smoke_judge_rejects_immediately_negated_gold() {
         assert!(!exact_judge("q", "Paris", "not Paris", false).correct);
         assert!(exact_judge("q", "Paris", "the answer is Paris", false).correct);
     }
-
     #[test]
     fn command_transport_drains_verbose_output_while_writing_input() {
         let dir = tempfile::tempdir().unwrap();
@@ -895,5 +880,9 @@ print(json.dumps({'answer':'ok','abstained':False}))
     fn judge_command_rejects_model_and_key_env() {
         let mut c = cfg();
         c.reader_cmd = "cat".into(); c.judge_cmd = "cat".into(); c.judge_model = "ignored".into(); assert!(validate_config(&c).is_err());
+    }    #[test]
+    fn fenced_reader_and_judge_json_are_unwrapped() {
+        let r=parse_reader_output("```json\n{\"answer\":\"Paris\",\"abstained\":false}\n```").unwrap();assert_eq!(r.answer,"Paris");
+        assert!(abstention_text("I cannot answer because there is no information about that."));
     }
 }
