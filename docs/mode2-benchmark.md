@@ -85,7 +85,7 @@ target/release/ganesh-bench locomo \
   --out /tmp/locomo-mode2b.json
 ```
 
-The report separates the `verbatim-only` arm measured before consolidation from the `consolidated+verbatim` arm measured after it. Consolidation verification reports project isolation, chronology violations, and write-stamped timeless lessons explicitly.
+The report separates the `verbatim-only` arm measured before consolidation from the `consolidated+verbatim` arm measured after it. Consolidation verification reports project isolation, chronology violations, and write-stamped timeless lessons explicitly. Local-LLM consolidation can use `GANESH_CONSOLIDATE_TIMEOUT_SECS` (default 900) and `GANESH_CAPTURE_TIMEOUT_SECS` (default 1200).
 
 ## Agent handoff evaluation
 

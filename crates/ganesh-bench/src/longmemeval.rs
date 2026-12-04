@@ -239,7 +239,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     units.push(format!("{hdr}{single}"));
                 } else {
                     // Long turn: split into overlapping word-budgeted chunks.
-                    let chunk = (budget - hdr_words).max(40);
+                    let chunk = budget.saturating_sub(hdr_words).max(40);
                     let step = chunk.saturating_sub(overlap).max(1);
                     let mut wstart = 0usize;
                     let mut part = 0usize;
@@ -375,9 +375,10 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
 
         let mut server = benchutil::spawn_server(&db_path, &policy_path);
 
+        let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
         let t = Instant::now();
         let resp = ureq::post(&format!("{}/v1/search", server.rest))
-            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10)}))
+            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
             .ok()
             .and_then(|r| r.into_json::<Value>().ok())
             .unwrap_or(json!({"status": "error"}));
@@ -434,7 +435,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 // is embedded in every ingested turn line as `[<sid>]`, so a
                 // hit is textual presence in the returned passage — robust to
                 // article/revision id ornamentation in passage ids.
-                let hit = answers.iter().any(|ans| texts.iter().take(n).any(|t| t.contains(ans.as_str())));
+                let hit = answers.iter().any(|ans| texts.iter().take(n).any(|t| t.contains(&format!("[{ans}]"))));
                 if hit {
                     e[k] = json!(e[k].as_u64().unwrap_or(0) + 1);
                     row_hit[k] = json!(true);
@@ -442,7 +443,6 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             }
         }
 
-        let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
         let mut mode2_row = serde_json::Map::new();
         if m2.reader.is_some() {
             let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));

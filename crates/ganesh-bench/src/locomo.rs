@@ -218,7 +218,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     if words.len() + hdr_words <= budget {
                         units.push(format!("{hdr}{anchored}"));
                     } else {
-                        let chunk = (budget - hdr_words).max(40);
+                        let chunk = budget.saturating_sub(hdr_words).max(40);
                         let step = chunk.saturating_sub(overlap).max(1);
                         let mut wstart = 0usize;
                         while wstart < words.len() {
@@ -365,7 +365,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
 
             let t = Instant::now();
             let resp = ureq::post(&format!("{}/v1/search", server.rest))
-                .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10)}))
+                .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": max_date}))
                 .ok()
                 .and_then(|r| r.into_json::<Value>().ok())
                 .unwrap_or(json!({"status": "error"}));
@@ -411,9 +411,9 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             }
 
             // Recall@k: every evidence dia_id must appear within the top-k passages.
-            let r3 = evidence.iter().all(|e| texts.iter().take(3).any(|t| t.contains(e)));
-            let r5 = evidence.iter().all(|e| texts.iter().take(5).any(|t| t.contains(e)));
-            let r10 = evidence.iter().all(|e| texts.iter().take(10).any(|t| t.contains(e)));
+            let r3 = evidence.iter().all(|e| texts.iter().take(3).any(|t| t.contains(&format!("[{e}]"))));
+            let r5 = evidence.iter().all(|e| texts.iter().take(5).any(|t| t.contains(&format!("[{e}]"))));
+            let r10 = evidence.iter().all(|e| texts.iter().take(10).any(|t| t.contains(&format!("[{e}]"))));
             let mut row = json!({
                 "question": question,
                 "category": cat.trim_matches('"'),

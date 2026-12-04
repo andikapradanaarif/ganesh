@@ -99,10 +99,11 @@ pub(crate) fn consolidate_direct(
     let (otx,orx)=std::sync::mpsc::channel();let (etx,erx)=std::sync::mpsc::channel();
     std::thread::spawn(move||{let mut v=Vec::new();let r=op.read_to_end(&mut v).map(|_|v);let _=otx.send(r);});
     std::thread::spawn(move||{let mut v=Vec::new();let r=ep.read_to_end(&mut v).map(|_|v);let _=etx.send(r);});
-    let deadline=Instant::now()+Duration::from_secs(120);
+    let secs=std::env::var("GANESH_CAPTURE_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(1200);
+    let deadline=Instant::now()+Duration::from_secs(secs);
     let status=loop{match child.try_wait().map_err(|e| format!("wait ganesh-capture: {e}"))?{
         Some(x)=>break x,
-        None if Instant::now()>=deadline=>{let _=child.kill();let _=child.wait();return Err("ganesh-capture consolidate timed out after 120s".into())},
+        None if Instant::now()>=deadline=>{let _=child.kill();let _=child.wait();return Err(format!("ganesh-capture consolidate timed out after {secs}s"))},
         None=>std::thread::sleep(Duration::from_millis(10)),
     }};
     let ob=orx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain capture stdout: {e}"))?.map_err(|e| e.to_string())?;
