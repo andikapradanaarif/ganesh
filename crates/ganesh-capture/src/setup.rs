@@ -34,10 +34,35 @@ fn mask(key: &str) -> String {
 
 #[cfg(unix)]
 fn write_private(path: &Path, contents: &str) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, contents).map_err(|e| format!("write {}: {e}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Bearer keys must be private from the first visible instant: create a
+    // temp file with mode 0600 AT CREATION (chmod-after-write leaves a
+    // umask-dependent window where key material is world-readable), then
+    // atomically rename over the target — the destination never exists in
+    // a permissive state, not even for a microsecond.
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "write".into()),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp); // clear a stale crash remnant
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {}: {e}", tmp.display())
+    })
 }
 
 #[cfg(not(unix))]
@@ -204,8 +229,13 @@ pub(crate) fn init_cmd(args: &[String]) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Fail-closed, same standard as the spool write path: a privacy
+        // invariant that is merely best-effort is not an invariant.
         for d in [&dir, &spool_dir] {
-            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+            if let Err(e) = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)) {
+                eprintln!("error: chmod {}: {e} — refusing to leave the private memory layout permissive", d.display());
+                return 1;
+            }
         }
     }
     // Security invariant: raw bearer keys never reach stdout — the masked

@@ -64,9 +64,12 @@ systemctl --user daemon-reload
 systemctl --user enable --now ganesh-server
 ```
 
-Both templates are placeholders — they reference `__HOME__` only, contain
-no real paths or secrets, and source `~/.ganesh/server.env` for the model
-directories. Verify:
+Both templates are placeholders — they reference `__HOME__` only and
+contain no real paths or secrets. The **systemd** unit sources
+`~/.ganesh/server.env` for the model directories; the **launchd** template
+cannot read env files (a launchd limitation), so it carries the default
+model paths in its `EnvironmentVariables` dict — adjust them in the plist
+before loading if your models live elsewhere. Verify:
 
 ```
 curl -s http://127.0.0.1:4315/v1/health
@@ -125,10 +128,16 @@ Wire it into a git `post-commit` hook:
 cat > .git/hooks/post-commit <<'EOF'
 #!/bin/sh
 . ~/.ganesh/agent.env
-ganesh-capture hook git-commit --project personal 2>/dev/null || true
+"$HOME/.local/bin/ganesh-capture" hook git-commit --project personal
 EOF
 chmod +x .git/hooks/post-commit
 ```
+
+Capture failures are deliberately NOT suppressed: post-commit hook exit
+codes never affect the commit itself (git ignores them), so there is no
+reason to hide the error — a failing capture prints its diagnostic into
+your commit output where you can see it, instead of silently never
+capturing again.
 
 The spool is durable offline-first capture: events persist locally before
 any delivery, and `ganesh-capture flush` replays exactly what the service
@@ -179,11 +188,24 @@ ganesh-capture consolidate --project personal \
                  "supports_evidence_indices": [0]}]
   }
   ```
+- The schema is fixed and fail-closed, exactly like unknown CLI flags:
+  all three top-level arrays are required even when empty, and unknown or
+  misspelled keys — `evidense`, `completedWork` — are schema errors, never
+  silent omissions.
 - Safety is fail-closed: `observed` records without evidence references
   are rejected locally; lessons without an imperative trigger are rejected
   locally; cross-project audience is stripped unless you explicitly pass
   `--allow-cross-project` — an LLM hallucination can never publish private
   memory on its own.
+- **Trust boundary:** Local validation enforces *verbatim provenance*
+  (evidence spans exist unchanged in the input transcript) and *structural
+  grounding* (every `observed` or cross-project record cites one), **not**
+  *semantic entailment* — a zero-model client cannot prove that a processor's
+  summarized claim faithfully matches the quoted span (a confused processor
+  could quote a real span and write a contradicting `observed` lesson citing
+  it). Always dry-run first, prefer `verification_status: "proposed"` for
+  untrusted processors, and inspect/correct consolidated entries in the
+  owner UI.
 - Re-running on the same input is idempotent **when the processor is
   byte-deterministic** (temperature 0, pinned model and prompt — which the
   bundled contract requests but cannot enforce): event ids derive from
@@ -197,8 +219,16 @@ ganesh-capture consolidate --project personal \
 Nightly consolidation example (cron):
 
 ```
-15 3 * * * . ~/.ganesh/agent.env && ganesh-capture consolidate --project personal --source-dir ~/.ganesh/transcripts --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd ~/bin/distill --apply && ganesh-capture flush
+15 3 * * * . "$HOME/.ganesh/agent.env" && "$HOME/.local/bin/ganesh-capture" consolidate --project personal --source-dir "$HOME/.ganesh/transcripts" --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd "$HOME/bin/distill" --apply && "$HOME/.local/bin/ganesh-capture" flush
 ```
+
+Cron commonly runs with a minimal `PATH` (often only `/usr/bin:/bin`), so
+every binary above is referenced by absolute path — a bare `ganesh-capture`
+in crontab silently never runs. `--source-dir` ingests files ending in
+`.md`, `.txt`, `.jsonl` or `.log` **only**; any other regular file in the
+directory is a hard error rather than a silent skip, so a stray `.json`
+export can never produce an incomplete consolidation that reports success.
+Hidden files and subdirectories are the explicit exclusions.
 
 Review what consolidation wrote in the owner UI at
 `http://127.0.0.1:4315/ui` (enter the owner key from `policy.json`).

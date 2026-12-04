@@ -30,6 +30,34 @@ pub(crate) fn flush_cmd(args: &[String]) -> i32 {
     flush_spool(&spool, &url)
 }
 
+
+/// THE acceptance contract, shared by spool flush and consolidate's direct
+/// mode: exactly HTTP 200, an explicit accepted/already_accepted status, a
+/// non-empty revision, and an event_id echoing the event just delivered.
+/// Anything less is not proof the write landed — acceptance state is
+/// terminal, so a partial or mismatched receipt must never retire an event:
+/// retirement without proof is silent memory loss with a success-shaped
+/// receipt. Returns the acceptance status string on success.
+pub(crate) fn validate_acceptance_receipt(http_status: u16, body: &Value, event_id: &str) -> Result<String, String> {
+    if http_status != 200 {
+        return Err(format!("http status {http_status}, expected exactly 200"));
+    }
+    let status = body["status"].as_str().unwrap_or("");
+    if status != "accepted" && status != "already_accepted" {
+        return Err(format!("receipt missing explicit acceptance status (got {status:?})"));
+    }
+    if body["revision"].as_str().unwrap_or("").is_empty() {
+        return Err("receipt missing non-empty revision".to_string());
+    }
+    match body["event_id"].as_str() {
+        Some(echo) if echo == event_id => {}
+        other => {
+            return Err(format!("receipt event_id mismatch (got {}, expected {event_id:?})", other.map(|s| format!("{s:?}")).unwrap_or_else(|| "<missing>".into())))
+        }
+    }
+    Ok(status.to_string())
+}
+
 /// Deliver every captured_locally event, marking acceptance only on a durable
 /// HTTP 200 receipt carrying the service's own acceptance status. Events are
 /// written with their stable event identity in the payload, so re-flushes are
@@ -46,7 +74,7 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
     let mut already = 0usize;
     let mut failed = 0usize;
     loop {
-        let events = read_events(spool);
+        let events = read_events(spool).events;
         let mut progress = false;
         let mut unreachable = false;
         for (_name, mut doc) in events {
@@ -71,16 +99,13 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
                     let status = resp.status();
                     let body: Value = resp.into_json().unwrap_or(json!({}));
                     let accepted_status = body["status"].as_str().unwrap_or("");
-                    // Receipt validation is the same strict contract as
-                    // consolidate's direct mode: HTTP 200, explicit
-                    // acceptance status, non-empty revision, matching event
-                    // id. accepted_by_service is TERMINAL — a confused or
-                    // mismatched endpoint answering 200 with a partial
-                    // receipt must never silently retire the event, because
-                    // retirement is exactly silent memory loss.
-                    let revision_ok = body["revision"].as_str().map(|r| !r.is_empty()).unwrap_or(false);
-                    let event_ok = body["event_id"].as_str().map(|e| e == event_id).unwrap_or(false);
-                    if status == 200 && (accepted_status == "accepted" || accepted_status == "already_accepted") && revision_ok && event_ok {
+                    // Receipt validation is the strict contract shared with
+                    // consolidate's direct mode. accepted_by_service is
+                    // TERMINAL — a confused or mismatched endpoint answering
+                    // 200 with a partial receipt must never silently retire
+                    // the event, because retirement is exactly silent memory
+                    // loss.
+                    if validate_acceptance_receipt(status, &body, &event_id).is_ok() {
                         doc["state"] = json!("accepted_by_service");
                         doc["revision"] = body["revision"].clone();
                         doc["receipt"] = body.clone();
@@ -93,14 +118,13 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
                         }
                         progress = true;
                         println!("accepted_by_service {event_id} revision {}", body["revision"].as_str().unwrap_or(""));
-                    } else if status == 200 && (accepted_status == "accepted" || accepted_status == "already_accepted") {
-                        // A 200 claiming acceptance but failing the receipt
-                        // contract is never terminal — retry forever rather
-                        // than lose the memory, because only a REAL ganesh
-                        // receipt can prove the write landed.
-                        doc["last_error"] = json!(format!("malformed acceptance receipt: status={accepted_status:?} revision_ok={revision_ok} event_id_match={event_ok}"));
                     } else {
-                        doc["last_error"] = json!(format!("unexpected receipt status={status} body={body}"));
+                        // Failing the receipt contract is never terminal —
+                        // retry forever rather than lose the memory, because
+                        // only a REAL ganesh receipt can prove the write
+                        // landed.
+                        let why = validate_acceptance_receipt(status, &body, &event_id).err().unwrap_or_default();
+                        doc["last_error"] = json!(format!("malformed acceptance receipt: {why}"));
                     }
                 }
                 Err(ureq::Error::Status(code, resp)) => {
@@ -150,7 +174,7 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
     // its dependencies have either all landed (so the 400 is true validation
     // failure) or never will. Dead-letter those events instead of retrying
     // the same bytes forever on every future flush.
-    let events = read_events(spool);
+    let events = read_events(spool).events;
     let mut dead_lettered = 0usize;
     for (_name, mut doc) in events {
         // The server's structured error_kind is authoritative: grounding is
@@ -177,7 +201,12 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
             println!("{state} {id} — permanent failure: {}", doc["last_error"].as_str().unwrap_or(""));
         }
     }
-    let events = read_events(spool);
+    let scan = read_events(spool);
+    let events = scan.events;
+    let corrupt = scan.corrupt;
+    for c in &corrupt {
+        eprintln!("corrupt spool entry: {c}");
+    }
     let mut pending = 0usize;
     for (_name, doc) in &events {
         if doc["state"].as_str() == Some("captured_locally") {
@@ -188,11 +217,12 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
             }
         }
     }
-    println!("flush: {accepted} accepted, {already} already_accepted, {pending} still captured_locally, {failed} delivery errors, {dead_lettered} newly dead-lettered");
-    // Exit semantics: 2 = permanently rejected this flush (memory lost —
-    // worse than pending, and automation must never read it as success);
+    println!("flush: {accepted} accepted, {already} already_accepted, {pending} still captured_locally, {failed} delivery errors, {dead_lettered} newly dead-lettered, {} corrupt entries", corrupt.len());
+    // Exit semantics: 2 = memory-loss-class condition (permanent rejection
+    // this flush, or corrupt spool entries that are neither deliverable nor
+    // retrievable — automation must never read either as success);
     // 1 = deliveries still pending; 0 = fully converged.
-    if dead_lettered > 0 { 2 } else if pending > 0 { 1 } else { 0 }
+    if dead_lettered > 0 || !corrupt.is_empty() { 2 } else if pending > 0 { 1 } else { 0 }
 }
 
 pub(crate) fn status_cmd(args: &[String]) -> i32 {
@@ -211,7 +241,14 @@ pub(crate) fn status_cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let events = read_events(&spool);
+    let scan = read_events(&spool);
+    let events = scan.events;
+    for c in &scan.corrupt {
+        eprintln!("corrupt spool entry: {c}");
+    }
+    if !scan.corrupt.is_empty() {
+        eprintln!("error: {} corrupt spool entr(ies) — these events are invisible to flush and need operator attention", scan.corrupt.len());
+    }
     let mut captured = 0usize;
     let mut accepted = 0usize;
     let mut rejected = 0usize;
@@ -227,6 +264,7 @@ pub(crate) fn status_cmd(args: &[String]) -> i32 {
     println!("accepted_by_service: {accepted}");
     println!("rejected (deleted+invalid+conflict): {rejected}");
     println!("total: {}", events.len());
+    println!("corrupt: {}", scan.corrupt.len());
     for (_name, doc) in events {
         let state = doc["state"].as_str().unwrap_or("?");
         let id = doc["event_id"].as_str().unwrap_or("?");
@@ -234,7 +272,7 @@ pub(crate) fn status_cmd(args: &[String]) -> i32 {
         let rev = doc["revision"].as_str().unwrap_or("-");
         println!("  {id} [{kind}] {state} revision={rev}");
     }
-    0
+    if scan.corrupt.is_empty() { 0 } else { 1 }
 }
 
 #[cfg(test)]

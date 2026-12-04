@@ -157,19 +157,46 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
     Ok(())
 }
 
-pub(crate) fn read_events(spool: &Path) -> Vec<(String, Value)> {
+/// A spool scan: the healthy events plus a LOUD accounting of every entry
+/// that could not be read. Corruption is never silently dropped — a corrupt
+/// event that vanishes from both flush and status is invisible memory loss,
+/// and the spool is precisely the component meant to stay honest under
+/// imperfect local conditions.
+pub(crate) struct SpoolScan {
+    pub events: Vec<(String, Value)>,
+    pub corrupt: Vec<String>,
+}
+
+pub(crate) fn read_events(spool: &Path) -> SpoolScan {
     let dir = events_dir(spool);
     let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || !name.ends_with(".json") {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(ent.path()) {
-                if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                    out.push((name, v));
+    let mut corrupt = Vec::new();
+    match std::fs::read_dir(&dir) {
+        Ok(rd) => {
+            for ent in rd {
+                match ent {
+                    Err(e) => corrupt.push(format!("directory entry error in {}: {e}", dir.display())),
+                    Ok(ent) => {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') || !name.ends_with(".json") {
+                            continue;
+                        }
+                        match std::fs::read_to_string(ent.path()) {
+                            Err(e) => corrupt.push(format!("{name}: unreadable: {e}")),
+                            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                                Err(e) => corrupt.push(format!("{name}: malformed JSON: {e}")),
+                                Ok(v) => out.push((name, v)),
+                            },
+                        }
+                    }
                 }
+            }
+        }
+        Err(e) => {
+            // A missing events directory is simply an empty spool; an
+            // EXISTING but unreadable one is corruption-class.
+            if dir.exists() {
+                corrupt.push(format!("spool events directory {} is unreadable: {e}", dir.display()));
             }
         }
     }
@@ -184,7 +211,7 @@ pub(crate) fn read_events(spool: &Path) -> Vec<(String, Value)> {
         let cb = b.1.get("captured_at").and_then(Value::as_str).unwrap_or("");
         ca.cmp(cb).then_with(|| a.0.cmp(&b.0))
     });
-    out
+    SpoolScan { events: out, corrupt }
 }
 
 

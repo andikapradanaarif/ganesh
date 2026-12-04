@@ -181,30 +181,62 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
 }
 
 fn read_inputs(parsed: &crate::args::Args) -> Result<String, String> {
-    let since = parsed.get("since").map(str::to_string);
+    // Validate --since eagerly (before walking files) using strict calendar
+    // date rules so impossible dates like 2026-02-31 always exit 2 even when
+    // --source-dir is empty.
+    let since_unix: Option<i64> = match parsed.get("since") {
+        Some(s) => Some(parse_date_unix(s).ok_or_else(|| format!("--since must be a valid calendar date YYYY-MM-DD, got {s:?}"))?),
+        None => None,
+    };
     let mut files: Vec<PathBuf> = Vec::new();
     if let Some(f) = parsed.get("input") {
         files.push(PathBuf::from(f));
     } else if let Some(d) = parsed.get("source-dir") {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(d)
-            .map_err(|e| format!("read source-dir: {e}"))?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("md" | "txt" | "jsonl" | "log")))
-            .collect();
+        // Fail-closed ingestion: directory-entry errors propagate instead of
+        // vanishing through flatten(), and regular files OUTSIDE the
+        // documented extension whitelist are a hard error rather than a
+        // silent skip — a .json transcript export quietly omitted from a
+        // "successful" consolidation is incomplete memory reporting itself
+        // complete. Hidden files and subdirectories are explicit exclusions.
+        let rd = std::fs::read_dir(d).map_err(|e| format!("read source-dir: {e}"))?;
+        let mut entries: Vec<PathBuf> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for ent in rd {
+            let ent = ent.map_err(|e| format!("read source-dir entry in {d}: {e}"))?;
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = ent.path();
+            let ftype = ent.file_type().map_err(|e| format!("stat source-dir entry {}: {e}", path.display()))?;
+            if ftype.is_dir() {
+                continue;
+            }
+            if matches!(path.extension().and_then(|x| x.to_str()), Some("md" | "txt" | "jsonl" | "log")) {
+                entries.push(path);
+            } else {
+                skipped.push(name);
+            }
+        }
+        if !skipped.is_empty() {
+            return Err(format!(
+                "source-dir contains {} file(s) outside the supported transcript extensions (.md .txt .jsonl .log): {} — move them aside or convert them; silently skipping them would produce an incomplete consolidation reporting success",
+                skipped.len(),
+                skipped.join(", ")
+            ));
+        }
         entries.sort();
         files.extend(entries);
     }
     let mut out = String::new();
     for f in &files {
-        if let Some(s) = &since {
+        if let Some(cutoff) = since_unix {
             // Lookback bounding keys on file mtime: transcript-internal
             // timestamps are processor concerns, not transport concerns.
             let mtime = std::fs::metadata(f).and_then(|m| m.modified()).ok();
             if let Some(mt) = mtime {
-                let since_unix = parse_date_unix(s).ok_or_else(|| format!("--since must be YYYY-MM-DD, got {s:?}"))?;
                 let mt_unix = mt.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                if mt_unix < since_unix {
+                if mt_unix < cutoff {
                     continue;
                 }
             }
@@ -311,21 +343,14 @@ fn post_record(rec: &Record) -> Result<String, String> {
     }
     match req.send_json(payload) {
         Ok(resp) => {
-            let body: Value = resp.into_json().map_err(|e| format!("receipt parse: {e}"))?;
-            // Mirror flush_spool's contract exactly: only an explicit
-            // accepted/already_accepted status WITH a revision is delivery.
-            // HTTP 200 carrying anything else — including the empty object
-            // of a confused or mismatched endpoint — is not acceptance, and
-            // direct mode has no spool copy to retry from: miscounting it is
+            // EXACTLY the contract flush_spool enforces, through the same
+            // shared helper — validate_acceptance_receipt. Direct mode has
+            // no spool copy to retry from: an HTTP 202, a missing event_id
+            // echo, or any other partial receipt miscounted as delivery is
             // silent memory loss with a success exit.
-            let status = body["status"].as_str().unwrap_or("");
-            if status != "accepted" && status != "already_accepted" {
-                return Err(format!("receipt missing explicit acceptance status (got {status:?})"));
-            }
-            if body["revision"].as_str().unwrap_or("").is_empty() {
-                return Err("receipt missing revision".to_string());
-            }
-            Ok(status.to_string())
+            let http_status = resp.status();
+            let body: Value = resp.into_json().map_err(|e| format!("receipt parse: {e}"))?;
+            crate::flush::validate_acceptance_receipt(http_status, &body, &rec.event_id)
         }
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_json::<Value>().unwrap_or(json!({}));

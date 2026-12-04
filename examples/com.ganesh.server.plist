@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- ganesh-server launchd template — placeholders only, zero real paths or
-     secrets. Replace __HOME__ (sed example in docs/personal-setup.md) and
-     create ~/.ganesh/server.env with the model dir exports before loading. -->
+     secrets. Replace __HOME__ (sed example in docs/personal-setup.md).
+     NOTE: launchd cannot source shell env files, so the model directories
+     are carried in the EnvironmentVariables dict below — adjust them before
+     loading if your models live outside ~/.ganesh/models/. (The systemd
+     template is the one that uses EnvironmentFile / server.env.) -->
 <plist version="1.0">
 <dict>
     <key>Label</key>

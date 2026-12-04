@@ -152,7 +152,11 @@ pub(crate) fn build_payload(kind: &str, a: &Args) -> Result<Value, String> {
         }
         "evidence" => {
             let text = match (a.get("text"), a.get("text-file")) {
-                (Some(t), _) => t.to_string(),
+                // Ambiguous capture input fails closed: preferring one and
+                // silently dropping the other would record the WRONG memory
+                // while reporting success.
+                (Some(_), Some(_)) => return Err("--text and --text-file are mutually exclusive — exactly one is required".into()),
+                (Some(t), None) => t.to_string(),
                 (None, Some(f)) => std::fs::read_to_string(f).map_err(|e| format!("read text-file: {e}"))?,
                 (None, None) => return Err("--text or --text-file is required".into()),
             };

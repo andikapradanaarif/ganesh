@@ -214,6 +214,7 @@ fn consolidate_rejects_malformed_ungrounded_and_bad_contracts() {
     // Ungrounded observed record → rejected locally, never silently upgraded.
     let ungrounded = write_mock_processor(&dir, "ungrounded.sh", r#"{
       "evidence": [],
+      "checkpoints": [],
       "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "observed", "audience": [], "supports_evidence_indices": []}]
     }"#);
     let (code2, out2, _) = capture(&dir, &[
@@ -227,6 +228,7 @@ fn consolidate_rejects_malformed_ungrounded_and_bad_contracts() {
     // Non-imperative trigger and bad category rejected to mirror the server.
     let badtrigger = write_mock_processor(&dir, "trig.sh", r#"{
       "evidence": [{"title": "t", "text": "x", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [],
       "lessons": [
         {"category": "task", "scope": "s", "use_when": "When things happen", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]},
         {"category": "bogus", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": [0]}
@@ -265,6 +267,7 @@ fn consolidate_strips_cross_project_audience_by_default() {
     // Adversarial processor: hallucinates a cross-project audience.
     let sneak = write_mock_processor(&dir, "sneak.sh", r#"{
       "evidence": [{"title": "t", "text": "private memory content", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [],
       "lessons": [{"category": "user", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": ["other-project", "public"], "supports_evidence_indices": [0]}]
     }"#);
     let (code, out, err) = capture(&dir, &[
@@ -322,6 +325,7 @@ fn consolidate_rejects_evidence_missing_or_malformed_occurred_at() {
     let spool = dir.join("spool");
     let missing = write_mock_processor(&dir, "miss.sh", r#"{
       "evidence": [{"title": "t", "text": "x", "scope": ""}],
+      "checkpoints": [],
       "lessons": []
     }"#);
     let (_, out, _) = capture(&dir, &[
@@ -336,7 +340,7 @@ fn consolidate_rejects_evidence_missing_or_malformed_occurred_at() {
     // dates, non-zero-padded shapes.
     for bad in ["2026-01-01T10:00:00+07:00", "2026-02-31", "not-a-date", "2026-1-1"] {
         let badshape = write_mock_processor(&dir, "shape.sh", &format!(
-            r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{bad}"}}], "lessons": []}}"#
+            r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{bad}"}}], "checkpoints": [], "lessons": []}}"#
         ));
         let (_, out2, _) = capture(&dir, &[
             "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
@@ -349,7 +353,7 @@ fn consolidate_rejects_evidence_missing_or_malformed_occurred_at() {
     // Control: valid forms pass shape validation.
     for good in ["2026-01-01", "2026-01-01T10:00:00Z"] {
         let ok = write_mock_processor(&dir, "ok.sh", &format!(
-            r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{good}"}}], "lessons": []}}"#
+            r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{good}"}}], "checkpoints": [], "lessons": []}}"#
         ));
         let (code, out3, _) = capture(&dir, &[
             "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
@@ -528,7 +532,7 @@ fn date_only_occurred_at_uses_end_of_day_skew_mirror() {
     let tomorrow = unix_to_date(now + 86400);
     let today = unix_to_date(now);
     let proc = write_mock_processor(&dir, "tomorrow.sh", &format!(
-        r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{tomorrow}"}}], "lessons": []}}"#
+        r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{tomorrow}"}}], "checkpoints": [], "lessons": []}}"#
     ));
     let (_, out, _) = capture(&dir, &[
         "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
@@ -538,7 +542,7 @@ fn date_only_occurred_at_uses_end_of_day_skew_mirror() {
     assert!(!spool.exists(), "future evidence never spooled");
 
     let ok = write_mock_processor(&dir, "today.sh", &format!(
-        r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{today}"}}], "lessons": []}}"#
+        r#"{{"evidence": [{{"title": "t", "text": "x", "scope": "", "occurred_at": "{today}"}}], "checkpoints": [], "lessons": []}}"#
     ));
     let (code, out2, _) = capture(&dir, &[
         "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
@@ -561,6 +565,7 @@ fn cross_project_audience_requires_grounding_at_any_status() {
     // evidence, WITH --allow-cross-project → must be rejected locally.
     let repro = write_mock_processor(&dir, "x.sh", r#"{
       "evidence": [],
+      "checkpoints": [],
       "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": ["other"], "supports_evidence_indices": []}]
     }"#);
     let mut args: Vec<&str> = vec![
@@ -580,6 +585,7 @@ fn cross_project_audience_requires_grounding_at_any_status() {
     // Control 2: grounded cross-project validates.
     let grounded = write_mock_processor(&dir, "g.sh", r#"{
       "evidence": [{"title": "t", "text": "x", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [],
       "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": ["other"], "supports_evidence_indices": [0]}]
     }"#);
     let (_, out3, _) = capture(&dir, &[
@@ -627,6 +633,7 @@ fn fabricated_evidence_text_is_rejected_not_groundable() {
     let spool = dir.join("spool");
     let adversary = write_mock_processor(&dir, "adv.sh", r#"{
       "evidence": [{"title": "deploy", "text": "the deploy completed successfully", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [],
       "lessons": [{"category": "task", "scope": "ops", "use_when": "Use when deploying", "check_locally": "y", "what_was_tried": "z", "outcome": "deploy succeeded", "verification_status": "observed", "audience": [], "supports_evidence_indices": [0]}]
     }"#);
     let (_, out, _) = capture(&dir, &[
@@ -640,6 +647,7 @@ fn fabricated_evidence_text_is_rejected_not_groundable() {
     // Control: a verbatim span of the same transcript validates.
     let honest = write_mock_processor(&dir, "honest.sh", r#"{
       "evidence": [{"title": "deploy", "text": "the deploy was postponed due to the failing migration", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [],
       "lessons": []
     }"#);
     let (code, out2, _) = capture(&dir, &[
@@ -654,6 +662,10 @@ fn fabricated_evidence_text_is_rejected_not_groundable() {
 /// Minimal mock HTTP server: returns a fixed response to one request per
 /// connection, on an ephemeral loopback port.
 fn mock_server_once(response_body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+    mock_server_with_status("200 OK", response_body)
+}
+
+fn mock_server_with_status(status_line: &'static str, response_body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
@@ -681,7 +693,7 @@ fn mock_server_once(response_body: &'static str) -> (u16, std::thread::JoinHandl
                     }
                 }
                 let body_len = response_body.len();
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{response_body}");
+                let resp = format!("HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{response_body}");
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
             });
@@ -795,6 +807,7 @@ fn malformed_grounding_indices_and_shapes_are_schema_errors() {
     let spool = dir.join("spool");
     let bad_idx = write_mock_processor(&dir, "badidx.sh", r#"{
       "evidence": [{"title": "t", "text": "private memory content", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [],
       "lessons": [{"category": "task", "scope": "s", "use_when": "Use when x", "check_locally": "y", "what_was_tried": "z", "outcome": "w", "verification_status": "proposed", "audience": [], "supports_evidence_indices": ["0"]}]
     }"#);
     let (_, out, _) = capture(&dir, &[
@@ -876,6 +889,7 @@ fn apply_exits_nonzero_when_records_rejected_locally() {
     let spool = dir.join("spool");
     let bad = write_mock_processor(&dir, "bad.sh", r#"{
       "evidence": [{"title": "t", "text": "this exact sentence is not in the transcript at all", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [],
       "lessons": []
     }"#);
     let (code, out, _) = capture(&dir, &[
@@ -949,7 +963,7 @@ fn verbatim_contract_is_stated_to_processor() {
     let capture_script = dir.join("cap.sh");
     std::fs::write(&capture_script, r#"#!/bin/sh
 cat > cap-stdin.json
-printf '%s' '{"evidence": [], "lessons": []}'
+printf '%s' '{"evidence": [], "checkpoints": [], "lessons": []}'
 "#).unwrap();
     #[cfg(unix)]
     {
@@ -1003,6 +1017,7 @@ fn verbatim_stores_exactly_the_validated_bytes() {
     let spool = dir.join("spool");
     let padded = write_mock_processor(&dir, "pad.sh", r#"{
       "evidence": [{"title": "t", "text": "  the deploy was postponed today  ", "scope": "", "occurred_at": "2026-01-01"}],
+      "checkpoints": [],
       "lessons": []
     }"#);
     let (code, out, _) = capture(&dir, &[
@@ -1014,6 +1029,220 @@ fn verbatim_stores_exactly_the_validated_bytes() {
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(events[0].path()).unwrap()).unwrap();
     let stored = doc["payload"]["text"].as_str().unwrap();
     assert_eq!(stored, "the deploy was postponed today", "stored bytes are exactly the validated span");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn direct_mode_enforces_event_id_echo_and_exact_http_200() {
+    // Round-5 finding 1 (High): direct mode must enforce EXACTLY the flush
+    // contract through the same shared validation — a receipt missing the
+    // event_id echo, or an HTTP 202, is not proof of delivery, and direct
+    // mode has no spool copy to retry from.
+    let dir = tmpdir("dfulle");
+    let input = write_transcript(&dir);
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+
+    // The reviewer's exact repro: 200 + accepted + revision but NO event_id.
+    let (port, _h) = mock_server_once(r#"{"status":"accepted","revision":"fake-revision"}"#);
+    let url = format!("http://127.0.0.1:{port}");
+    let (code, out, _) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", &url), ("GANESH_API_KEY", "gk-x")]);
+    assert_eq!(code, 1, "missing event_id echo fails the run: {out}");
+    assert!(out.contains("event_id mismatch"), "clear echo diagnostic: {out}");
+    assert!(!out.contains("\"accepted\": 3"), "never counted as delivered: {out}");
+
+    // HTTP 202 with an otherwise correct-looking receipt is not acceptance.
+    let (port2, _h2) = mock_server_with_status("202 Accepted", r#"{"status":"accepted","revision":"r","event_id":"x"}"#);
+    let url2 = format!("http://127.0.0.1:{port2}");
+    let (code2, out2, _) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", &url2), ("GANESH_API_KEY", "gk-x")]);
+    assert_eq!(code2, 1, "HTTP 202 fails the run: {out2}");
+    assert!(out2.contains("expected exactly 200"), "clear status diagnostic: {out2}");
+
+    // Control: the real server's receipts pass the full contract — echoed
+    // event ids, exact 200, non-empty revisions.
+    let server = spawn_server(&dir);
+    let (code3, out3, _) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", &server.rest), ("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(code3, 0, "real receipts satisfy the full contract: {out3}");
+    assert!(out3.contains("\"accepted\": 3"), "three records accepted: {out3}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_keys_are_schema_errors_at_every_level() {
+    // Round-5 finding 2 (High): the fixed processor contract rejects unknown
+    // or misspelled keys exactly like unknown CLI flags — a typo must never
+    // become a successful empty consolidation.
+    let dir = tmpdir("strictkeys");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+
+    // The reviewer's exact top-level typo repro: "evidense".
+    let typo = write_mock_processor(&dir, "typo.sh", r#"{"evidense":[{"title":"x","text":"the migration ran green","scope":"","occurred_at":"2024-01-01"}],"checkpoints":[],"lessons":[]}"#);
+    let (code, _, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", typo.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "top-level typo is a schema error");
+    assert!(err.contains("unknown top-level key"), "clear typo diagnostic: {err}");
+
+    // Record-level camelCase typo: completedWork inside a checkpoint.
+    let camel = write_mock_processor(&dir, "camel.sh", r#"{
+      "evidence": [],
+      "checkpoints": [{"objective": "o", "completedWork": "typo", "verification_status": "proposed", "supports_evidence_indices": []}],
+      "lessons": []
+    }"#);
+    let (code2, _, err2) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", camel.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code2, 1, "record-level typo is a schema error");
+    assert!(err2.contains("unknown key"), "clear record diagnostic: {err2}");
+
+    // Missing array: an honest empty consolidation is three empty arrays —
+    // a MISSING array is indistinguishable from a confused processor.
+    let missing = write_mock_processor(&dir, "miss.sh", r#"{"evidence": [], "lessons": []}"#);
+    let (code3, _, err3) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", missing.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code3, 1, "missing required array is a schema error");
+    assert!(err3.contains("missing required top-level key"), "clear missing-key diagnostic: {err3}");
+
+    // Control: three empty arrays are the honest empty consolidation.
+    let empty = write_mock_processor(&dir, "empty.sh", r#"{"evidence": [], "checkpoints": [], "lessons": []}"#);
+    let (code4, out4, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", empty.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code4, 0, "honest empty consolidation exits 0: {out4}");
+    assert!(out4.contains("\"proposed\": 0"), "zero proposed: {out4}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn text_and_text_file_are_mutually_exclusive() {
+    // Round-5 finding 3: ambiguous capture input fails closed rather than
+    // silently preferring one source and dropping the other.
+    let dir = tmpdir("textxor");
+    let spool = dir.join("spool");
+    let f = dir.join("body.txt");
+    std::fs::write(&f, "file contents").unwrap();
+    let (code, _, err) = capture(&dir, &[
+        "evidence", "--spool", spool.to_str().unwrap(), "--project", "p",
+        "--article-id", "a", "--title", "t", "--occurred-at", "2026-01-01",
+        "--text", "inline", "--text-file", f.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "both text sources rejected: {err}");
+    assert!(err.contains("mutually exclusive"), "clear diagnostic: {err}");
+    assert!(!spool.join("events").exists(), "ambiguous input never captured");
+    // Controls: each source alone still works.
+    let (c1, _, _) = capture(&dir, &[
+        "evidence", "--spool", spool.to_str().unwrap(), "--project", "p",
+        "--article-id", "a", "--title", "t", "--occurred-at", "2026-01-01", "--text", "inline",
+    ]);
+    assert_eq!(c1, 0, "--text alone captures");
+    let (c2, _, _) = capture(&dir, &[
+        "evidence", "--spool", spool.to_str().unwrap(), "--project", "p",
+        "--article-id", "a", "--title", "t", "--occurred-at", "2026-01-01", "--text-file", f.to_str().unwrap(),
+    ]);
+    assert_eq!(c2, 0, "--text-file alone captures");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn source_dir_fails_closed_on_unsupported_files() {
+    // Round-5 finding 4: a .json transcript export silently skipped in a
+    // "successful" consolidation is incomplete memory reporting complete.
+    let dir = tmpdir("srcdir");
+    let spool = dir.join("spool");
+    let transcripts = dir.join("transcripts");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    // The transcript content must carry the verbatim spans GOOD_PROPOSAL
+    // quotes — same content as write_transcript.
+    std::fs::write(transcripts.join("a.md"), "# session\nThe migration ran in production and the suite went green after the schema pin update. private memory content x\n").unwrap();
+    std::fs::write(transcripts.join("export.json"), "{}\n").unwrap();
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+    let (code, _, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--source-dir", transcripts.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    // Input errors are exit 2 throughout consolidate — the incomplete-input
+    // failure is an operator-visible input error, not a record rejection.
+    assert_eq!(code, 2, "unsupported file type fails the run: {err}");
+    assert!(err.contains("export.json"), "names the offending file: {err}");
+    assert!(err.contains(".md .txt .jsonl .log"), "states the whitelist: {err}");
+    assert!(!spool.join("events").exists(), "nothing written on incomplete input");
+    // Control: removing the stray file yields a clean run.
+    std::fs::remove_file(transcripts.join("export.json")).unwrap();
+    let (code2, out2, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--source-dir", transcripts.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code2, 0, "clean source-dir consolidates: {out2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_spool_entries_are_loud_in_status_and_flush() {
+    // Round-5 finding 6: a corrupt spool event must surface loudly — never
+    // vanish from both flush and status into invisible memory loss.
+    let dir = tmpdir("corruptspool");
+    let spool = dir.join("spool");
+    // Capture one healthy event, then corrupt the spool with a second entry.
+    let (c, _, _) = capture(&dir, &[
+        "evidence", "--spool", spool.to_str().unwrap(), "--project", "p",
+        "--article-id", "a", "--title", "t", "--occurred-at", "2026-01-01", "--text", "healthy event text",
+    ]);
+    assert_eq!(c, 0);
+    std::fs::write(spool.join("events").join("evt-corrupt.json"), "{not valid json").unwrap();
+
+    // status surfaces corruption loudly and exits nonzero.
+    let (sc, sout, serr) = capture(&dir, &["status", "--spool", spool.to_str().unwrap()]);
+    assert_eq!(sc, 1, "corrupt spool fails status");
+    assert!(serr.contains("corrupt spool entry"), "stderr names corruption: {serr}");
+    assert!(sout.contains("corrupt: 1"), "summary counts corruption: {sout}");
+
+    // flush still delivers the healthy event but exits nonzero — automation
+    // must never read a corrupt spool as success.
+    let (port, _h) = mock_server_once(r#"{"status":"accepted","revision":"r1","event_id":"evt-a-evidence"}"#);
+    let url = format!("http://127.0.0.1:{port}");
+    let (fc, fout, ferr) = capture_env(&dir, &["flush", "--spool", spool.to_str().unwrap(), "--url", &url], &[]);
+    assert_eq!(fc, 2, "corruption is memory-loss-class exit: {fout}");
+    assert!(ferr.contains("corrupt spool entry"), "flush stderr names corruption: {ferr}");
+    assert!(fout.contains("1 corrupt entries"), "flush summary counts corruption: {fout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_key_files_are_0600_with_no_permissive_window_artifacts() {
+    // Round-5 finding 5: bearer keys are written through 0600-created temp
+    // files atomically renamed into place — the steady-state invariant is
+    // 0600 exactly, and no temp-file artifacts are left behind.
+    let dir = tmpdir("privwrite");
+    let target = dir.join("g");
+    let (c, _, _) = capture(&dir, &["init", "--dir", target.to_str().unwrap()]);
+    assert_eq!(c, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in ["policy.json", "agent.env"] {
+            let mode = std::fs::metadata(target.join(f)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{f} is exactly 0600");
+        }
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(&target).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "no temp artifacts left behind: {leftovers:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1110,5 +1339,47 @@ fn consolidate_apply_end_to_end_and_idempotent_rerun() {
     let (_, brief2) = post(&server.rest, "/v1/brief", "gk-e2e-owner", json!({"project": "proj-a"}));
     let b2 = serde_json::to_string(&brief2).unwrap();
     assert_eq!(b2.matches("finish migration").count(), 1, "zero duplicate memories: {b2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consolidate_since_rejects_impossible_calendar_dates() {
+    let dir = tmpdir("since-cal");
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+    let input = write_transcript(&dir);
+    let empty_src = dir.join("empty-src");
+    std::fs::create_dir_all(&empty_src).unwrap();
+
+    // Impossible date on a real file: must exit 2 instead of wrapping Feb 31 into March.
+    let (c1, _, e1) = capture(
+        &dir,
+        &[
+            "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+            "--since", "2026-02-31", "--processor-cmd", proc.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c1, 2, "impossible calendar date must exit 2: {e1}");
+    assert!(e1.contains("--since"), "diagnostic must name --since: {e1}");
+
+    // Impossible date on an empty source-dir: eager validation must still exit 2.
+    let (c2, _, e2) = capture(
+        &dir,
+        &[
+            "consolidate", "--project", "proj-a", "--source-dir", empty_src.to_str().unwrap(),
+            "--since", "2026-02-31", "--processor-cmd", proc.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c2, 2, "impossible calendar date must exit 2 even on empty source-dir: {e2}");
+    assert!(e2.contains("--since"), "diagnostic must name --since: {e2}");
+
+    // Control: real calendar date passes dry-run cleanly.
+    let (c3, _, e3) = capture(
+        &dir,
+        &[
+            "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+            "--since", "2020-01-01", "--processor-cmd", proc.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c3, 0, "valid calendar date must succeed: {e3}");
     let _ = std::fs::remove_dir_all(&dir);
 }
