@@ -119,6 +119,20 @@ pub(crate) fn init_cmd(args: &[String]) -> i32 {
         eprintln!("error: create {}: {e}", dir.display());
         return 1;
     }
+    // Harden the layout BEFORE any secret is written: the chmod failure
+    // message claims we refuse to leave the layout permissive, so the
+    // ordering must make that claim true — failing here means no key
+    // material ever lands in a permissive directory. (Key files themselves
+    // are atomically 0600 from creation regardless, but the memory layout
+    // privacy invariant covers the directories too.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!("error: chmod {}: {e} — refusing to write secrets into a permissive layout", dir.display());
+            return 1;
+        }
+    }
     let policy_path = dir.join("policy.json");
     let env_path = dir.join("agent.env");
     let spool_dir = dir.join("spool");
@@ -226,16 +240,14 @@ pub(crate) fn init_cmd(args: &[String]) -> i32 {
     }
     // The memory layout is private: keys at 0600 mean little if the memory
     // contents themselves are world-readable through the default umask.
+    // Fail-closed, same standard as the spool write path: a privacy
+    // invariant that is merely best-effort is not an invariant.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Fail-closed, same standard as the spool write path: a privacy
-        // invariant that is merely best-effort is not an invariant.
-        for d in [&dir, &spool_dir] {
-            if let Err(e) = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)) {
-                eprintln!("error: chmod {}: {e} — refusing to leave the private memory layout permissive", d.display());
-                return 1;
-            }
+        if let Err(e) = std::fs::set_permissions(&spool_dir, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!("error: chmod {}: {e} — refusing to leave the private memory layout permissive", spool_dir.display());
+            return 1;
         }
     }
     // Security invariant: raw bearer keys never reach stdout — the masked

@@ -111,6 +111,15 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
                         doc["receipt"] = body.clone();
                         doc["accepted_at"] = json!(now_iso());
                         doc["delivery_passes"] = json!(attempts);
+                        // last_error means what it says: the LAST outcome
+                        // was acceptance, so errors from earlier failed
+                        // attempts must not survive in the durable record —
+                        // a permanently stale "last" error is a lie about
+                        // the event's final state.
+                        if let Some(o) = doc.as_object_mut() {
+                            o.remove("last_error");
+                            o.remove("last_error_kind");
+                        }
                         if accepted_status == "accepted" {
                             accepted += 1;
                         } else {
@@ -345,6 +354,49 @@ mod tests {
     fn leading_dot_event_ids_rejected() {
         assert!(!valid_event_id(".hidden-evil"), "dot-prefixed ids strand forever in the spool");
         assert!(valid_event_id("evt.normal-id"));
+    }
+
+    #[test]
+    fn capture_seq_orders_writes_causally_despite_anti_causal_filenames() {
+        // Round-6 finding: second-precision captured_at ties on every
+        // consolidation batch, and the alphabetical tie-break is anti-causal
+        // (cnc- checkpoint BEFORE cne- evidence). The explicit capture_seq
+        // — not timestamps — must carry the causal invariant.
+        let dir = std::env::temp_dir().join(format!(
+            "ganesh-seq-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        // Write in causal order — evidence first — with filenames designed
+        // to sort anti-causally alphabetically and identical timestamps.
+        let ev = serde_json::json!({"event_id": "cne-x-ev", "kind": "evidence", "payload": {"text": "e"}, "captured_at": "2026-01-01T00:00:00Z"});
+        let cp = serde_json::json!({"event_id": "cnc-x-cp", "kind": "checkpoint", "payload": {"objective": "o"}, "captured_at": "2026-01-01T00:00:00Z"});
+        crate::spool::write_event_atomic(&dir, "cne-x-ev", &ev).unwrap();
+        crate::spool::write_event_atomic(&dir, "cnc-x-cp", &cp).unwrap();
+        // capture_seq assigned monotonically in write order.
+        let scan = crate::spool::read_events(&dir);
+        let seq_of = |id: &str| scan.events.iter().find(|(n, _)| n == &format!("{id}.json")).unwrap().1["capture_seq"].as_u64().unwrap();
+        assert!(seq_of("cne-x-ev") < seq_of("cnc-x-cp"), "evidence seq precedes dependent");
+        // Delivery order is causal DESPITE the anti-causal filename order.
+        let order: Vec<&str> = scan.events.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(order, vec!["cne-x-ev.json", "cnc-x-cp.json"], "evidence delivers before dependent: {order:?}");
+        // Rewrite preserves the original seq — a flush state update is not
+        // a new capture.
+        let mut ev2 = ev.clone();
+        ev2["state"] = serde_json::json!("accepted_by_service");
+        crate::spool::write_event_atomic(&dir, "cne-x-ev", &ev2).unwrap();
+        let scan2 = crate::spool::read_events(&dir);
+        let seq_after = scan2.events.iter().find(|(n, _)| n == "cne-x-ev.json").unwrap().1["capture_seq"].as_u64().unwrap();
+        assert_eq!(seq_after, seq_of("cne-x-ev"), "rewrite inherits original seq");
+        // A third write gets a strictly higher seq.
+        let l = serde_json::json!({"event_id": "cnl-x-l", "kind": "lesson", "payload": {"outcome": "x"}, "captured_at": "2026-01-01T00:00:00Z"});
+        crate::spool::write_event_atomic(&dir, "cnl-x-l", &l).unwrap();
+        let scan3 = crate::spool::read_events(&dir);
+        let seq_l = scan3.events.iter().find(|(n, _)| n == "cnl-x-l.json").unwrap().1["capture_seq"].as_u64().unwrap();
+        assert!(seq_l > seq_after, "seq strictly increases");
+        let order3: Vec<&str> = scan3.events.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(order3, vec!["cne-x-ev.json", "cnc-x-cp.json", "cnl-x-l.json"], "full causal order: {order3:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

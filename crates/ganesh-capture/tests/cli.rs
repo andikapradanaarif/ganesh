@@ -677,17 +677,43 @@ fn mock_server_with_status(status_line: &'static str, response_body: &'static st
                 use std::io::{Read, Write};
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                // Drain the request headers before responding — a single
-                // read can return partial bytes under load.
+                // Drain the COMPLETE request — headers AND body — before
+                // responding. Responding after only the headers and then
+                // closing means unread request bytes sit in the receive
+                // buffer at close time, which makes TCP reset the
+                // connection: the client's unread RESPONSE bytes are then
+                // destroyed before it can read them. That half-close race
+                // is exactly the load-dependent flake the per-connection
+                // threading could not fix, because it was never an
+                // accept-loop problem.
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
+                let mut header_end = None;
                 loop {
                     match stream.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
+                            if header_end.is_none() {
+                                header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                            }
+                            if let Some(he) = header_end {
+                                // Parse Content-Length once headers are in.
+                                let head = String::from_utf8_lossy(&buf[..he]);
+                                let want: usize = head
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() >= he + want {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1219,6 +1245,75 @@ fn corrupt_spool_entries_are_loud_in_status_and_flush() {
     assert_eq!(fc, 2, "corruption is memory-loss-class exit: {fout}");
     assert!(ferr.contains("corrupt spool entry"), "flush stderr names corruption: {ferr}");
     assert!(fout.contains("1 corrupt entries"), "flush summary counts corruption: {fout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_delivers_consolidation_batch_in_causal_order() {
+    // Round-6 finding (Medium): consolidation batches share one
+    // captured_at second and alphabetical filenames are anti-causal —
+    // delivery must follow the explicit capture sequence instead.
+    let dir = tmpdir("causalorder");
+    let input = write_transcript(&dir);
+    let spool = dir.join("spool");
+    let proc = write_mock_processor(&dir, "proc.sh", GOOD_PROPOSAL);
+    let (code, _, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--input", input.to_str().unwrap(),
+        "--processor-cmd", proc.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "consolidate applies: {err}");
+    // Flush against a recording mock whose receipts echo any event id.
+    // The mock cannot know the real event ids, so accept via a tiny truth:
+    // receipts here need echoing event ids — use the real server instead.
+    let server = spawn_server(&dir);
+    let (fc, fout, ferr) = capture_env(&dir, &["flush", "--spool", spool.to_str().unwrap(), "--url", &server.rest], &[("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(fc, 0, "flush converges in ONE pass: {fout} {ferr}");
+    // The honest proof of causal ordering: NO first-pass grounding failure
+    // appears anywhere — not in stderr, not in any spool record. The
+    // anti-causal order guaranteed a wasted 400 round trip per dependent;
+    // causal order means the dependent's first attempt succeeds.
+    assert!(!ferr.contains("not usable"), "no transient grounding failure: {ferr}");
+    assert!(fout.contains("3 accepted"), "all three accepted first-pass: {fout}");
+    let mut saw_stale = false;
+    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
+        if doc.get("last_error").is_some() {
+            saw_stale = true;
+        }
+        assert_eq!(doc["state"].as_str().unwrap(), "accepted_by_service");
+    }
+    assert!(!saw_stale, "no accepted event carries a stale last_error");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acceptance_clears_stale_last_error() {
+    // Round-6 minor: last_error means the LAST outcome — acceptance must
+    // clear errors from earlier failed attempts in the durable record.
+    let dir = tmpdir("staleerr");
+    let spool = dir.join("spool");
+    std::fs::create_dir_all(spool.join("events")).unwrap();
+    // A dependent that already failed once on a grounding retry — exactly
+    // the state the multi-pass loop leaves mid-convergence.
+    let doc = json!({
+        "event_id": "evt-stale-cp",
+        "kind": "checkpoint",
+        "payload": {"project": "p", "objective": "o", "verification_status": "proposed"},
+        "state": "captured_locally",
+        "captured_at": "2026-01-01T00:00:00Z",
+        "attempts": 1,
+        "last_error": "http 400: support ev-x is not usable",
+        "last_error_kind": "grounding"
+    });
+    std::fs::write(spool.join("events").join("evt-stale-cp.json"), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    let (port, _h) = mock_server_once(r#"{"status":"accepted","revision":"cp-1","event_id":"evt-stale-cp"}"#);
+    let url = format!("http://127.0.0.1:{port}");
+    let (fc, fout, _) = capture_env(&dir, &["flush", "--spool", spool.to_str().unwrap(), "--url", &url], &[]);
+    assert_eq!(fc, 0, "flush converges: {fout}");
+    let final_doc: Value = serde_json::from_str(&std::fs::read_to_string(spool.join("events").join("evt-stale-cp.json")).unwrap()).unwrap();
+    assert_eq!(final_doc["state"].as_str().unwrap(), "accepted_by_service");
+    assert!(final_doc.get("last_error").is_none(), "stale error cleared on acceptance: {final_doc}");
+    assert!(final_doc.get("last_error_kind").is_none(), "stale error kind cleared: {final_doc}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

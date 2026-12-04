@@ -76,6 +76,42 @@ fn restrict_path(path: &Path, mode: u32) -> Result<(), String> {
         .map_err(|e| format!("chmod {}: {e}", path.display()))
 }
 
+/// Highest capture_seq currently in the spool, scanning event files.
+/// O(N) per first-write: the honest price of cross-process monotonicity at
+/// personal-spool scale. Concurrent writers can tie on the same seq — the
+/// kind-weight tie-break in read_events keeps evidence before dependents
+/// even then, and the multi-pass flush loop is the residual safety net.
+fn scan_max_capture_seq(dir: &Path) -> Option<u64> {
+    let mut max_seq = 0u64;
+    let rd = std::fs::read_dir(dir).ok()?;
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(ent.path()) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(s) = v.get("capture_seq").and_then(Value::as_u64) {
+                    max_seq = max_seq.max(s);
+                }
+            }
+        }
+    }
+    Some(max_seq)
+}
+
+/// Kind weights for causal ordering: dependencies in this system flow only
+/// downward — checkpoints and lessons carry supports citing evidence;
+/// evidence never carries supports. Evidence must therefore deliver first.
+fn kind_weight(kind: &str) -> u8 {
+    match kind {
+        "evidence" => 0,
+        "checkpoint" => 1,
+        "lesson" => 2,
+        _ => 3,
+    }
+}
+
 /// The spool holds private memory contents — checkpoints, lessons, commit
 /// metadata — not just metadata about them. Keys at 0600 mean little if the
 /// memory itself is world-readable through the default 0022 umask.
@@ -139,6 +175,31 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
             ));
         }
     }
+    // Explicit causal ordering: capture_seq is a monotonically increasing
+    // write-order number assigned here, at the only point that knows the
+    // spool's actual state. Timestamps cannot carry this invariant —
+    // second-precision now_iso ties on every consolidation batch, and the
+    // alphabetical filename tie-break is ANTI-causal (cnc- checkpoint sorts
+    // before cne- evidence), so flush was delivering dependents before
+    // their supports on every batch and relying on error classification to
+    // survive the wrong order. Rewrites (flush state transitions) preserve
+    // the original seq: a state update is not a new capture.
+    let doc = if doc.get("capture_seq").is_some() {
+        doc.clone()
+    } else {
+        let mut owned = doc.clone();
+        let inherited = std::fs::read_to_string(&fin)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.get("capture_seq").and_then(Value::as_u64));
+        let seq = match inherited {
+            Some(s) => s,
+            None => scan_max_capture_seq(&dir).unwrap_or(0) + 1,
+        };
+        owned["capture_seq"] = serde_json::json!(seq);
+        owned
+    };
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("encode: {e}"))?;
     std::fs::write(&tmp, &text).map_err(|e| format!("write tmp: {e}"))?;
     // fsync the file before rename, and propagate failure: a capture that
     // cannot survive a crash must not report itself durable.
@@ -200,16 +261,39 @@ pub(crate) fn read_events(spool: &Path) -> SpoolScan {
             }
         }
     }
-    // Flush order is causal capture order: a checkpoint or lesson is
-    // captured only after the evidence it grounds on exists locally, so
-    // captured_at ordering guarantees supports resolve by the time dependent
-    // events are delivered. Filename order would put evt-…-cp before evt-…-ev
-    // and break intra-spool grounding. Same-millisecond captures tie-break
-    // deterministically on the filename.
+    // Flush order is EXPLICIT causal write order, not timestamp inference:
+    // capture_seq is assigned monotonically at write time, so an event is
+    // always delivered after every event written before it — in particular
+    // after the evidence its supports cite, because supports can only be
+    // constructed for evidence already written (consolidation builds
+    // evidence records before dependents, and manual capture cannot cite a
+    // revision it has not seen). Events without capture_seq are legacy:
+    // they predate the seq era itself, hence predate every seq-bearing
+    // event in write order, and sort first with the pre-seq captured_at
+    // ordering among themselves. Ties (concurrent writers scanning the same
+    // max) break by kind weight — evidence before checkpoints before
+    // lessons, the direction dependencies actually flow — then captured_at,
+    // then filename for determinism.
     out.sort_by(|a, b| {
-        let ca = a.1.get("captured_at").and_then(Value::as_str).unwrap_or("");
-        let cb = b.1.get("captured_at").and_then(Value::as_str).unwrap_or("");
-        ca.cmp(cb).then_with(|| a.0.cmp(&b.0))
+        let sa = a.1.get("capture_seq").and_then(Value::as_u64);
+        let sb = b.1.get("capture_seq").and_then(Value::as_u64);
+        let primary = match (sa, sb) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        primary
+            .then_with(|| {
+                kind_weight(a.1.get("kind").and_then(Value::as_str).unwrap_or(""))
+                    .cmp(&kind_weight(b.1.get("kind").and_then(Value::as_str).unwrap_or("")))
+            })
+            .then_with(|| {
+                let ca = a.1.get("captured_at").and_then(Value::as_str).unwrap_or("");
+                let cb = b.1.get("captured_at").and_then(Value::as_str).unwrap_or("");
+                ca.cmp(cb)
+            })
+            .then_with(|| a.0.cmp(&b.0))
     });
     SpoolScan { events: out, corrupt }
 }
