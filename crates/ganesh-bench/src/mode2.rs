@@ -547,17 +547,17 @@ pub(crate) fn judge_prompt(question: &str, gold: &str, prediction: &str, adversa
 }
 
 fn verdict_from_text(raw: &str) -> Option<(bool, String)> {
-    let first = raw
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c: char| !c.is_ascii_alphabetic())
-        .to_ascii_lowercase();
-    match first.as_str() {
-        "correct" | "yes" => Some((true, "CORRECT".to_string())),
-        "wrong" | "no" => Some((false, "WRONG".to_string())),
-        _ => None,
+    let clean = |w: &str| w.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_lowercase();
+    let first = raw.split_whitespace().next().map(clean).unwrap_or_default();
+    let last = raw.lines().rev().find(|l| !l.trim().is_empty()).and_then(|l| l.split_whitespace().last()).map(clean).unwrap_or_default();
+    for word in [first, last] {
+        match word.as_str() {
+            "correct" | "yes" => return Some((true, "CORRECT".to_string())),
+            "wrong" | "no" => return Some((false, "WRONG".to_string())),
+            _ => {}
+        }
     }
+    None
 }
 
 fn judge_error(reason: String) -> JudgeOutcome {
@@ -752,7 +752,11 @@ pub(crate) fn judge_kind(runtime: &Mode2Runtime) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn cfg() -> Mode2Config {
+        #[test]
+    fn verbose_judge_final_verdict_accepted() {
+        assert_eq!(verdict_from_text("reasoning first\nWRONG"), Some((false, "WRONG".to_string())));
+    }
+fn cfg() -> Mode2Config {
         Mode2Config::default()
     }
     #[test]
