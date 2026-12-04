@@ -128,8 +128,8 @@ fn main() {
         std::process::exit(scale::run_scale(passages, queries, writes));
     }
     if args.len() >= 2 && args[1] == "agent-eval" {
-        // ganesh-bench agent-eval [--fixture fixtures/m3-agent-eval/scenarios.json] [--out report.json] (--mock-agent | --agent-cmd cmd | --agent-url url --agent-model name [--agent-api-key-env ENV])
-        let mut fixture = "fixtures/m3-agent-eval/scenarios.json".to_string();
+        // ganesh-bench agent-eval [--fixture fixtures/m3-agent-eval-v2/scenarios.json] [--out report.json] (--mock-agent | --agent-cmd cmd | --agent-url url --agent-model name [--agent-api-key-env ENV])
+        let mut fixture = "fixtures/m3-agent-eval-v2/scenarios.json".to_string();
         let mut out = "/tmp/agent-eval-report.json".to_string();
         let mut acfg = agenteval::AgentConfig::default();
         let mut j = 2;

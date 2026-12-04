@@ -41,39 +41,65 @@ fn normalize_date(s: &str) -> String {
 fn stratified_sample(data: &[Value], target: usize) -> Vec<usize> {
     let mut by_type: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, q) in data.iter().enumerate() {
-        by_type
-            .entry(q["question_type"].as_str().unwrap_or("?").to_string())
-            .or_default()
-            .push(i);
+        by_type.entry(q["question_type"].as_str().unwrap_or("?").to_string()).or_default().push(i);
     }
     for idxs in by_type.values_mut() {
         idxs.sort_by_key(|&i| data[i]["question_id"].as_str().unwrap_or("").to_string());
     }
     let total = data.len();
+    if target >= total { return (0..total).collect(); }
     let mut picked: Vec<usize> = Vec::new();
-    if target >= total {
-        picked = (0..total).collect();
-    } else {
-        for idxs in by_type.values() {
-            let share = ((idxs.len() as f64 / total as f64) * target as f64).round().max(1.0) as usize;
-            let stride = (idxs.len() as f64 / share as f64).ceil().max(1.0) as usize;
-            for (j, &i) in idxs.iter().enumerate() {
-                if picked.len() >= target {
-                    break;
-                }
-                if j % stride == 0 && picked.iter().filter(|&&p| idxs.contains(&p)).count() < share {
-                    picked.push(i);
-                }
-            }
+    for idxs in by_type.values() {
+        let share = ((idxs.len() as f64 / total as f64) * target as f64).round().max(1.0) as usize;
+        for k in 0..share.min(idxs.len()) {
+            let pos = if share == 1 { 0 } else { k * (idxs.len() - 1) / (share.min(idxs.len()) - 1).max(1) };
+            let i = idxs[pos];
+            if !picked.contains(&i) { picked.push(i); }
         }
+    }
+    // Deterministic fill pass: rounding and per-type minima can otherwise
+    // undershoot max_questions substantially. Stable question-id order makes
+    // the fill reproducible while preserving type diversity from round one.
+    let mut all: Vec<(String, String, usize)> = data.iter().enumerate()
+        .map(|(i,q)| (q["question_type"].as_str().unwrap_or("").into(), q["question_id"].as_str().unwrap_or("").into(), i))
+        .collect();
+    all.sort();
+    for (_,_,i) in all {
+        if picked.len() >= target { break; }
+        if !picked.contains(&i) { picked.push(i); }
     }
     picked.sort_unstable();
     picked
 }
 
+fn ingestion_cache_digest(raw: &str) -> u64 {
+    // FNV-1a over the dataset bytes plus every input that changes ingestion.
+    // This is cache identity, not a security digest.
+    let mut h = 0xcbf29ce484222325u64;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
+    };
+    mix(b"lme-ingest-v1\0");
+    mix(raw.as_bytes());
+    for var in ["GANESH_LME_WIN_WORDS", "GANESH_EMBEDDER_MODEL_DIR", "GANESH_RERANKER_MODEL_DIR", "GANESH_QA_VERIFIER_MODEL_DIR"] {
+        mix(var.as_bytes());
+        mix(std::env::var(var).unwrap_or_default().as_bytes());
+    }
+    for (var, rel) in [("GANESH_EMBEDDER_MODEL_DIR", "fixtures/embedder-model"), ("GANESH_RERANKER_MODEL_DIR", "fixtures/reranker-model"), ("GANESH_QA_VERIFIER_MODEL_DIR", "fixtures/qa-verifier-model")] {
+        let dir = std::env::var(var).unwrap_or_else(|_| rel.into());
+        for file in ["model-int8.onnx", "tokenizer.json"] {
+            let path = std::path::Path::new(&dir).join(file);
+            mix(file.as_bytes());
+            mix(&std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0).to_le_bytes());
+        }
+    }
+    h
+}
+
 pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read longmemeval data");
     let data: Vec<Value> = serde_json::from_str(&raw).expect("parse longmemeval");
+    let cache_digest = ingestion_cache_digest(&raw);
 
     let selection: Vec<usize> = if max_questions == 0 || max_questions >= data.len() {
         (0..data.len()).collect()
@@ -308,7 +334,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             json!({"keys": {"owner-key": {"installation": "bench-owner", "projects": [qid], "owner": true}, "agent-key": {"installation": "bench-agent", "projects": [qid]}}}).to_string(),
         )
         .unwrap();
-        let cache_key = qid.replace(['/', '\\'], "_");
+        let cache_key = format!("{}-{:016x}", qid.replace(['/', '\\'], "_"), cache_digest);
         let cached = if cache_dir.is_empty() {
             None
         } else {
@@ -602,4 +628,15 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
         assert_eq!(r2["provider_calls"]["judge_calls"], json!(0));
         assert_eq!(r2["mode2"]["arms"]["verbatim-only"]["abs_abstention"]["total"], json!(1));
     }
+    #[test]
+    fn stratified_sample_reaches_requested_target_deterministically() {
+        let mut data = Vec::new();
+        for (ty, n) in [("a", 180usize), ("b", 120), ("c", 80), ("d", 50), ("e", 40), ("f", 30)] {
+            for i in 0..n { data.push(json!({"question_type":ty,"question_id":format!("{ty}-{i:03}")})); }
+        }
+        let picked = stratified_sample(&data, 250);
+        assert_eq!(picked.len(), 250);
+        assert_eq!(picked, stratified_sample(&data, 250));
+    }
+
 }

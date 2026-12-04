@@ -86,7 +86,7 @@ fn validate_env_name(name: &str, flag: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_url(url: &str, flag: &str) -> Result<(), String> {
+pub(crate) fn validate_url(url: &str, flag: &str) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(format!("{flag} must be an http:// or https:// OpenAI-compatible endpoint"));
     }
@@ -97,8 +97,21 @@ fn validate_url(url: &str, flag: &str) -> Result<(), String> {
     }
     let lower = url.to_ascii_lowercase();
     if let Some((_, query)) = lower.split_once('?') {
-        for dangerous in ["api_key=", "apikey=", "key=", "token=", "secret=", "password="] {
-            if query.split('&').any(|part| part.starts_with(dangerous)) {
+        let decode = |x: &str| {
+            let b = x.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'%' && i + 2 < b.len() {
+                    if let Ok(v) = u8::from_str_radix(&x[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
+                }
+                out.push(if b[i] == b'+' { b' ' } else { b[i] });
+                i += 1;
+            }
+            String::from_utf8_lossy(&out).to_string()
+        };
+        for dangerous in ["api_key", "apikey", "key", "token", "access_token", "auth", "authorization", "secret", "password"] {
+            if query.split('&').any(|part| decode(part.split('=').next().unwrap_or("")) == dangerous) {
                 return Err(format!("{flag} must not carry credentials in the query string; use --*-api-key-env"));
             }
         }
@@ -178,8 +191,14 @@ pub(crate) fn validate_config(cfg: &Mode2Config) -> Result<Mode2Runtime, String>
         return Err("--judge-cmd, --judge-url and --judge-exact are mutually exclusive".to_string());
     }
     let judge = if cfg.judge_exact {
+        if !cfg.judge_model.is_empty() || !cfg.judge_api_key_env.is_empty() {
+            return Err("--judge-model/--judge-api-key-env require --judge-url".to_string());
+        }
         Some(JudgeTransport::Exact)
     } else if judge_cmd {
+        if !cfg.judge_model.is_empty() || !cfg.judge_api_key_env.is_empty() {
+            return Err("--judge-model/--judge-api-key-env require --judge-url".to_string());
+        }
         if cfg.judge_cmd.trim().is_empty() {
             return Err("--judge-cmd must be non-empty".to_string());
         }
@@ -868,5 +887,13 @@ print(json.dumps({'answer':'ok','abstained':False}))
         let raw = run_command_json(script.to_str().unwrap(), &json!({"large":"y".repeat(100000)})).unwrap();
         assert!(raw.contains(r#"{"answer": "ok", "abstained": false}"#) || raw.contains("ok"));
     }
-
+    #[test]
+    fn encoded_credential_query_names_are_rejected() {
+        assert!(validate_url("https://api.example/x?access_token=abc", "--reader-url").is_err()); assert!(validate_url("https://api.example/x?api%5fkey=abc", "--reader-url").is_err());
+    }
+    #[test]
+    fn judge_command_rejects_model_and_key_env() {
+        let mut c = cfg();
+        c.reader_cmd = "cat".into(); c.judge_cmd = "cat".into(); c.judge_model = "ignored".into(); assert!(validate_config(&c).is_err());
+    }
 }

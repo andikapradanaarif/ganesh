@@ -28,9 +28,7 @@ pub(crate) fn validate_agent_config(c: &AgentConfig) -> Result<(), String> {
         if c.model.is_empty() {
             return Err("--agent-url requires --agent-model".into());
         }
-        if !(c.url.starts_with("http://") || c.url.starts_with("https://")) || c.url.contains('@') {
-            return Err("--agent-url must be a credential-free http(s) chat-completions URL".into());
-        }
+        mode2::validate_url(&c.url, "--agent-url")?;
     } else if !c.model.is_empty() || !c.api_key_env.is_empty() {
         return Err("--agent-model/--agent-api-key-env require --agent-url".into());
     }
@@ -217,7 +215,7 @@ fn run_agent(
         let action = if cfg.mock {
             mock_step(task, arm, brief, &results)
         } else {
-            let payload = json!({"task":task,"arm":arm,"brief":brief,"tool_results":results});
+            let payload = json!({"task":task,"brief":brief,"tool_results":results});
             match external_step(cfg, &payload, acct) {
                 Ok(v) => v,
                 Err(e) => return AgentRun { answer: String::new(), tool_steps: results.len(), tool_results: results, citations, error: Some(e) },
@@ -375,6 +373,7 @@ pub(crate) fn run_agent_eval(fixture_path: &str, out_path: &str, cfg: &AgentConf
     let total = scenarios.len();
     let citation_integrity = if cites_checked == 0 { 1.0 } else { cites_ok as f64 / cites_checked as f64 };
     let report = json!({
+        "agent_transport": if cfg.mock { json!({"kind":"mock-deterministic"}) } else if !cfg.cmd.is_empty() { json!({"kind":"command","cmd":cfg.cmd}) } else { json!({"kind":"openai-compatible","url":cfg.url,"model":cfg.model,"api_key_env":cfg.api_key_env}) },
         "version": "agent-eval-report.v1",
         "fixture": fixture_path,
         "scenarios": rows,
@@ -427,7 +426,7 @@ mod tests {
     fn mock_agent_end_to_end_over_real_rest_and_mcp() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("agent.json");
-        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/m3-agent-eval/scenarios.json");
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/m3-agent-eval-v2/scenarios.json");
         let cfg = AgentConfig { mock: true, ..Default::default() };
         assert_eq!(run_agent_eval(fixture, out.to_str().unwrap(), &cfg), 0);
         let r: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
@@ -440,4 +439,12 @@ mod tests {
         assert_eq!(s["citations_verified"], s["citations_checked"]);
         assert_eq!(s["provider_calls"]["total"], json!(0));
     }
+    #[test]
+    fn agent_url_rejects_query_credentials_and_encoded_names() {
+        let c = AgentConfig { url: "http://host/v1/chat/completions?access_token=abc".into(), model: "m".into(), ..Default::default() };
+        assert!(validate_agent_config(&c).is_err());
+        let c = AgentConfig { url: "http://host/v1/chat/completions?api%5fkey=abc".into(), model: "m".into(), ..Default::default() };
+        assert!(validate_agent_config(&c).is_err());
+    }
+
 }
