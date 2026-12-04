@@ -6,38 +6,13 @@
 //! `_abs` questions (whose answer session is deliberately absent) score on
 //! abstention instead.
 
+use crate::benchutil;
+use crate::mode2::{self, Mode2Runtime};
+use crate::mode2consolidate;
 use ganesh_core::store::Store;
 use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::time::Instant;
-
-fn sibling_binary(name: &str) -> std::path::PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().join(name)
-}
-
-struct Server {
-    child: Child,
-    rest: String,
-}
-
-fn spawn_server(db: &std::path::Path, policy: &std::path::Path) -> Server {
-    let mut child = Command::new(sibling_binary("ganesh-server"))
-        .arg("--db").arg(db)
-        .arg("--bind").arg("127.0.0.1:0")
-        .arg("--policy").arg(policy)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn server");
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    stdout.read_line(&mut line).expect("server readiness line");
-    let addr = line.trim().strip_prefix("listening ").expect("listening line").to_string();
-    Server { child, rest: format!("http://{addr}") }
-}
 
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
@@ -61,44 +36,82 @@ fn normalize_date(s: &str) -> String {
     }
 }
 
-/// Deterministic stratified sample: sort each question type's ids, then take
-/// every `stride`-th so every category is represented proportionally.
+/// Deterministic stratified sample: largest-remainder type allocation,
+/// then linearly spaced question-id selection within each type.
 fn stratified_sample(data: &[Value], target: usize) -> Vec<usize> {
     let mut by_type: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, q) in data.iter().enumerate() {
-        by_type
-            .entry(q["question_type"].as_str().unwrap_or("?").to_string())
-            .or_default()
-            .push(i);
+        by_type.entry(q["question_type"].as_str().unwrap_or("?").to_string()).or_default().push(i);
     }
     for idxs in by_type.values_mut() {
         idxs.sort_by_key(|&i| data[i]["question_id"].as_str().unwrap_or("").to_string());
     }
     let total = data.len();
+    if target >= total { return (0..total).collect(); }
+    // Largest-remainder allocation: exact proportional shares rounded down,
+    // then remaining budget assigned by descending fractional remainder.
+    // This never exceeds the caller's LLM cost cap.
+    let mut alloc: Vec<(f64,String,usize,usize)> = by_type.iter().map(|(ty,idxs)| {
+        let exact=idxs.len() as f64*target as f64/total as f64;
+        (exact,ty.clone(),idxs.len(),exact.floor() as usize)
+    }).collect();
+    alloc.sort_by(|a,b| b.0.fract().partial_cmp(&a.0.fract()).unwrap().then_with(|| a.1.cmp(&b.1)));
+    let used:usize=alloc.iter().map(|x| x.3.min(x.2)).sum();
+    for x in alloc.iter_mut().take(target.saturating_sub(used)) { x.3+=1; }
+    let shares:std::collections::BTreeMap<String,usize>=alloc.into_iter().map(|x|(x.1,x.3.min(x.2))).collect();
     let mut picked: Vec<usize> = Vec::new();
-    if target >= total {
-        picked = (0..total).collect();
-    } else {
-        for idxs in by_type.values() {
-            let share = ((idxs.len() as f64 / total as f64) * target as f64).round().max(1.0) as usize;
-            let stride = (idxs.len() as f64 / share as f64).ceil().max(1.0) as usize;
-            for (j, &i) in idxs.iter().enumerate() {
-                if picked.len() >= target {
-                    break;
-                }
-                if j % stride == 0 && picked.iter().filter(|&&p| idxs.contains(&p)).count() < share {
-                    picked.push(i);
-                }
-            }
+    for (ty,idxs) in &by_type {
+        let share=shares[ty].min(idxs.len());
+        for k in 0..share {
+            let pos=if share==1{0}else{k*(idxs.len()-1)/(share-1)};
+            picked.push(idxs[pos]);
         }
+    }
+    picked.sort_unstable();
+    picked.dedup();
+    // Deterministic fill pass: rounding and per-type minima can otherwise
+    // undershoot max_questions substantially. Stable question-id order makes
+    // the fill reproducible while preserving type diversity from round one.
+    let mut all: Vec<(String, String, usize)> = data.iter().enumerate()
+        .map(|(i,q)| (q["question_type"].as_str().unwrap_or("").into(), q["question_id"].as_str().unwrap_or("").into(), i))
+        .collect();
+    all.sort();
+    for (_,_,i) in all {
+        if picked.len() >= target { break; }
+        if !picked.contains(&i) { picked.push(i); }
     }
     picked.sort_unstable();
     picked
 }
 
-pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str) -> i32 {
+fn ingestion_cache_digest(raw: &str) -> u64 {
+    // FNV-1a over the dataset bytes plus every input that changes ingestion.
+    // This is cache identity, not a security digest.
+    let mut h = 0xcbf29ce484222325u64;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
+    };
+    mix(b"lme-ingest-v1\0");
+    mix(raw.as_bytes());
+    for var in ["GANESH_LME_WIN_WORDS", "GANESH_EMBEDDER_MODEL_DIR", "GANESH_RERANKER_MODEL_DIR", "GANESH_QA_VERIFIER_MODEL_DIR"] {
+        mix(var.as_bytes());
+        mix(std::env::var(var).unwrap_or_default().as_bytes());
+    }
+    for (var, rel) in [("GANESH_EMBEDDER_MODEL_DIR", "fixtures/embedder-model"), ("GANESH_RERANKER_MODEL_DIR", "fixtures/reranker-model"), ("GANESH_QA_VERIFIER_MODEL_DIR", "fixtures/qa-verifier-model")] {
+        let dir = std::env::var(var).unwrap_or_else(|_| rel.into());
+        for file in ["model-int8.onnx", "tokenizer.json"] {
+            let path = std::path::Path::new(&dir).join(file);
+            mix(file.as_bytes());
+            mix(&std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0).to_le_bytes());
+        }
+    }
+    h
+}
+
+pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read longmemeval data");
     let data: Vec<Value> = serde_json::from_str(&raw).expect("parse longmemeval");
+    let cache_digest = ingestion_cache_digest(&raw);
 
     let selection: Vec<usize> = if max_questions == 0 || max_questions >= data.len() {
         (0..data.len()).collect()
@@ -112,11 +125,16 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         if max_questions == 0 || max_questions >= data.len() {
             "full set".to_string()
         } else {
-            format!("deterministic stratified by question_type, sorted ids, stride sampling, target {max_questions}")
+            format!("deterministic largest-remainder stratified sampling, target {max_questions}")
         }
     );
 
     let tmp = tempfile::tempdir().expect("tmpdir");
+    let mode2_active = m2.reader.is_some() || m2.consolidator.is_some();
+    let mut acct = mode2::ProviderAccounting::default();
+    let mut arm_a = mode2::ArmStats::default();
+    let mut arm_b = mode2::ArmStats::default();
+    let mut consolidation_rows: Vec<Value> = Vec::new();
     let mut type_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut lat_all: Vec<f64> = Vec::new();
     let mut ingest_total_ms = 0.0f64;
@@ -153,13 +171,26 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let snap_dir = tmp.path().join(format!("snaps-{qi}"));
         std::fs::create_dir_all(&snap_dir).unwrap();
         let mut entries: Vec<ManifestEntry> = Vec::new();
+        let mut consolidation_text = String::new();
+        let mut min_date = String::new();
+        let mut max_date = String::new();
         let mut seen_entries: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut dedup_n = 0usize;
         for (si, sess) in sessions.iter().enumerate() {
             let sid = sess_ids.get(si).cloned().unwrap_or_else(|| format!("s{si}"));
             let date = normalize_date(dates.get(si).map(String::as_str).unwrap_or(""));
             let mut text = format!("Chat session {sid} on {date}\n\n");
+            if min_date.is_empty() || date < min_date { min_date = date.clone(); }
+            if max_date.is_empty() || date > max_date { max_date = date.clone(); }
             let turns: Vec<&Value> = sess.as_array().map(|a| a.iter().collect()).unwrap_or_default();
+            consolidation_text.push_str(&format!("Chat session {sid} on {date}\n"));
+            for t in &turns {
+                let role = t["role"].as_str().unwrap_or("user");
+                let body = t["content"].as_str().unwrap_or("");
+                let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date).replace('\n', " ");
+                consolidation_text.push_str(&format!("[{sid}] [{date}] {role}: {anchored}\n"));
+            }
+            consolidation_text.push('\n');
             // Word-budgeted overlapping windows (replacing blind 6-turn stride-3):
             // assistant turns in this corpus run 180-250 words while user turns
             // are 2-30, so fixed 6-turn windows ballooned past 600 words — deep
@@ -208,7 +239,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     units.push(format!("{hdr}{single}"));
                 } else {
                     // Long turn: split into overlapping word-budgeted chunks.
-                    let chunk = (budget - hdr_words).max(40);
+                    let chunk = budget.saturating_sub(hdr_words).max(40);
                     let step = chunk.saturating_sub(overlap).max(1);
                     let mut wstart = 0usize;
                     let mut part = 0usize;
@@ -312,24 +343,42 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let policy_path = tmp.path().join(format!("q{qi}-policy.json"));
         std::fs::write(
             &policy_path,
-            json!({"keys": {"owner-key": {"installation": "bench", "projects": [qid], "owner": true}}}).to_string(),
+            json!({"keys": {"owner-key": {"installation": "bench-owner", "projects": [qid], "owner": true}, "agent-key": {"installation": "bench-agent", "projects": [qid]}}}).to_string(),
         )
         .unwrap();
-        {
+        let cache_key = format!("{}-{:016x}", qid.replace(['/', '\\'], "_"), cache_digest);
+        let cached = if cache_dir.is_empty() {
+            None
+        } else {
+            let p = std::path::PathBuf::from(cache_dir).join(format!("{cache_key}.db"));
+            if p.exists() {
+                std::fs::copy(&p, &db_path).expect("copy cached db");
+                Some(p)
+            } else { None }
+        };
+        if cached.is_none() {
             let mut store = Store::open(&db_path).expect("open");
             for entry in &entries {
                 let bytes = std::fs::read(snap_dir.join(&entry.file)).unwrap();
                 store.import_snapshot(entry, &bytes).expect("import");
             }
             store.rebuild_index().expect("rebuild");
+            drop(store);
+            if !cache_dir.is_empty() {
+                std::fs::create_dir_all(cache_dir).ok();
+                std::fs::copy(&db_path, std::path::PathBuf::from(cache_dir).join(format!("{cache_key}.db"))).ok();
+            }
         }
+        let consolidation_path = tmp.path().join(format!("consolidation-{qi}.txt"));
+        std::fs::write(&consolidation_path, &consolidation_text).unwrap();
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
-        let mut server = spawn_server(&db_path, &policy_path);
+        let mut server = benchutil::spawn_server(&db_path, &policy_path);
 
+        let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
         let t = Instant::now();
         let resp = ureq::post(&format!("{}/v1/search", server.rest))
-            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10)}))
+            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
             .ok()
             .and_then(|r| r.into_json::<Value>().ok())
             .unwrap_or(json!({"status": "error"}));
@@ -341,15 +390,14 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             uncertain_cnt += 1;
         }
 
-        if let Some(tok) = resp["passages"].as_array().and_then(|a| a.first()).and_then(|p| p["citation"].as_str()) {
-            cites_checked += 1;
-            if ureq::get(&format!("{}/v1/citations/{tok}", server.rest))
-                .set("X-Ganesh-Key", "owner-key")
-                .call()
-                .is_ok()
-            {
-                cites_ok += 1;
-            }
+        if mode2_active {
+            let (c, o) = benchutil::verify_citations(&server.rest, "owner-key", &resp);
+            cites_checked += c;
+            cites_ok += o;
+        } else {
+            let (c, o) = benchutil::verify_first_citation_mode1(&server.rest, "owner-key", &resp);
+            cites_checked += c;
+            cites_ok += o;
         }
 
         let texts: Vec<String> = resp["passages"]
@@ -387,7 +435,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 // is embedded in every ingested turn line as `[<sid>]`, so a
                 // hit is textual presence in the returned passage — robust to
                 // article/revision id ornamentation in passage ids.
-                let hit = answers.iter().any(|ans| texts.iter().take(n).any(|t| t.contains(ans.as_str())));
+                let hit = answers.iter().any(|ans| texts.iter().take(n).any(|t| t.contains(&format!("[{ans}]"))));
                 if hit {
                     e[k] = json!(e[k].as_u64().unwrap_or(0) + 1);
                     row_hit[k] = json!(true);
@@ -395,7 +443,66 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             }
         }
 
-        qrows.push(json!({
+        let mut mode2_row = serde_json::Map::new();
+        if m2.reader.is_some() {
+            let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
+            let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
+            cites_checked += bc;
+            cites_ok += bo;
+            let gold = q["answer"].as_str().unwrap_or("");
+            let eval_cat = if is_abs { "_abs" } else { qtype };
+            let out = mode2::evaluate_question(
+                m2,
+                mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                &resp,
+                &brief,
+                &mut acct,
+            );
+            arm_a.record_outcome(eval_cat, is_abs, &out);
+            mode2_row.insert("verbatim-only".into(), mode2::outcome_json(&out));
+        }
+        if m2.consolidator.is_some() {
+            match mode2consolidate::consolidate_direct(
+                &mode2consolidate::ConsolidationContext {
+                    runtime: m2,
+                    input_path: &consolidation_path,
+                    project: qid,
+                    rest: &server.rest,
+                    writer_key: "agent-key",
+                    owner_key: "owner-key",
+                    min_date: &min_date,
+                    max_date: &max_date,
+                },
+                &mut acct,
+            ) {
+                Ok(v) => consolidation_rows.push(json!({"question_id": qid, "result": v})),
+                Err(e) => {
+                    eprintln!("longmemeval consolidation failed for {qid}: {e}");
+                    return 1;
+                }
+            }
+            if m2.reader.is_some() {
+                let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
+                let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
+                cites_checked += bc;
+                cites_ok += bo;
+                let resp2 = benchutil::search(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate));
+                let (c2, o2) = benchutil::verify_citations(&server.rest, "owner-key", &resp2);
+                cites_checked += c2;
+                cites_ok += o2;
+                let gold = q["answer"].as_str().unwrap_or("");
+                let out = mode2::evaluate_question(
+                    m2,
+                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: if is_abs { "_abs" } else { qtype }, as_of: &qdate },
+                    &resp2,
+                    &brief,
+                    &mut acct,
+                );
+                arm_b.record_outcome(if is_abs { "_abs" } else { qtype }, is_abs, &out);
+                mode2_row.insert("consolidated+verbatim".into(), mode2::outcome_json(&out));
+            }
+        }
+        let mut qrow = json!({
             "question_id": q["question_id"].as_str().unwrap_or(""),
             "question_type": qtype,
             "status": status,
@@ -403,7 +510,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "r3": row_hit["r3"].as_bool().unwrap_or(false),
             "r5": row_hit["r5"].as_bool().unwrap_or(false),
             "r10": row_hit["r10"].as_bool().unwrap_or(false),
-        }));
+        });
+        if mode2_active {
+            qrow["mode2"] = Value::Object(mode2_row);
+        }
+        qrows.push(qrow);
         peak_rss_kb = peak_rss_kb.max(rss_kb(server.child.id()));
         server.child.kill().ok();
         server.child.wait().ok();
@@ -419,8 +530,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let p50 = lat_all.get(lat_all.len() / 2).copied().unwrap_or(0.0);
     let p95 = lat_all.get((lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
 
-    let report = json!({
-        "mode": "longmemeval-s-mode1-offline-retrieval",
+    let mut report = json!({
+        "mode": if m2.reader.is_some() { "longmemeval-s-mode2-reader-judge" } else if mode2_active { "longmemeval-s-mode2-consolidation-write-only" } else { "longmemeval-s-mode1-offline-retrieval" },
         "top_k": top_k,
         "provider_calls": 0,
         "questions_selected": selection.len(),
@@ -439,7 +550,110 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "citations_ok": cites_ok,
         },
     });
+    if mode2_active {
+        let accounting = acct.benchmark_json();
+        for (k, v) in accounting.as_object().unwrap() {
+            report[k] = v.clone();
+        }
+        let arm_json = |arm: &mode2::ArmStats| json!({
+            "overall": arm.overall_json(),
+            "per_question_type": arm.categories_json(),
+            "abs_abstention": arm.adversarial_json(),
+            "instrument_errors": arm.instrument_errors,
+            "judge_kind": mode2::judge_kind(m2),
+        });
+        let mut arms = serde_json::Map::new();
+        if m2.reader.is_some() { arms.insert("verbatim-only".into(), arm_json(&arm_a)); }
+        if m2.reader.is_some() && m2.consolidator.is_some() { arms.insert("consolidated+verbatim".into(), arm_json(&arm_b)); }
+        report["mode2"] = json!({"arms": arms, "consolidation": consolidation_rows, "transports": mode2::runtime_json(m2)});
+    }
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    if mode2_active && m2.reader.is_some() {
+        print!("longmemeval mode2: verbatim-only {}/{} correct, {} instrument errors", arm_a.correct, arm_a.total, arm_a.instrument_errors);
+        if m2.consolidator.is_some() {
+            print!("; consolidated+verbatim {}/{} correct, {} instrument errors", arm_b.correct, arm_b.total, arm_b.instrument_errors);
+        }
+        println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
+    }
     println!("longmemeval report written to {out_path}");
     0
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mode2::{JudgeTransport, Transport};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn longmemeval_cli_unknown_flag_exits_two() {
+        let bin = crate::benchutil::sibling_binary("ganesh-bench");
+        let out = std::process::Command::new(bin)
+            .args(["longmemeval", "--data", "/nonexistent", "--definitely-unknown"])
+            .output()
+            .expect("spawn bench CLI");
+        assert_eq!(out.status.code(), Some(2));
+    }
+
+    #[test]
+    fn longmemeval_mode2_end_to_end_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = json!([
+            {
+                "question_id":"q1","question_type":"single-session-user","question":"What drink does the user like?",
+                "answer":"mint tea","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                "answer_session_ids":["s1"],
+                "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+            },
+            {
+                "question_id":"q2_abs","question_type":"single-session-user","question":"What is the user's favorite asteroid?",
+                "answer":"unanswerable","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                "answer_session_ids":[],
+                "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+            }
+        ]);
+        let data = dir.path().join("lme.json");
+        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+        let reader_path = dir.path().join("reader.py");
+        std::fs::write(&reader_path, r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+if 'asteroid' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT_CONTEXT','abstained':True}))
+else: print(json.dumps({'answer':'mint tea','abstained':False}))
+"#).unwrap();
+        std::fs::set_permissions(&reader_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None };
+        let out1 = dir.path().join("m1.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out1.to_str().unwrap(), "", &m1), 0);
+        let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+        assert_eq!(r1["provider_calls"], json!(0));
+        let m2rt = Mode2Runtime {
+            reader: Some(Transport::Command(reader_path.to_string_lossy().to_string())),
+            judge: Some(JudgeTransport::Exact),
+            consolidator: None,
+        };
+        let out2 = dir.path().join("m2.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out2.to_str().unwrap(), "", &m2rt), 0);
+        let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
+        assert_eq!(r2["provider_calls"]["reader_calls"], json!(2));
+        assert_eq!(r2["provider_calls"]["judge_calls"], json!(0));
+        assert_eq!(r2["mode2"]["arms"]["verbatim-only"]["abs_abstention"]["total"], json!(1));
+    }
+    #[test]
+    fn stratified_sample_reaches_requested_target_deterministically() {
+        let mut data = Vec::new();
+        for (ty, n) in [("a", 180usize), ("b", 120), ("c", 80), ("d", 50), ("e", 40), ("f", 30)] {
+            for i in 0..n { data.push(json!({"question_type":ty,"question_id":format!("{ty}-{i:03}")})); }
+        }
+        let picked = stratified_sample(&data, 250);
+        assert_eq!(picked.len(), 250);
+        assert_eq!(picked, stratified_sample(&data, 250));
+        let mut official=Vec::new();
+        for (ty,n) in [("knowledge-update",78),("multi-session",133),("single-session-assistant",56),("single-session-preference",30),("single-session-user",70),("temporal-reasoning",133)] {
+            for i in 0..n { official.push(json!({"question_type":ty,"question_id":format!("{ty}-{i}")})); }
+        }
+        for target in [5,10,25,100] { assert_eq!(stratified_sample(&official,target).len(),target); }
+    }
+
 }

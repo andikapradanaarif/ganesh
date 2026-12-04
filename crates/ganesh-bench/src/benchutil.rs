@@ -1,0 +1,255 @@
+//! Small process and HTTP utilities shared by the benchmark runners. Kept
+//! dependency-free and deliberately boring: sibling-binary resolution, a
+//! readiness-checked server child, REST helpers, citation verification and
+//! RSS measurement. No benchmark scoring or retrieval logic lives here.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub(crate) fn sibling_binary(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let first = exe.parent().unwrap().join(name);
+    // Unit-test executables can live under target/<profile>/build/<pkg>/out
+    // rather than beside the workspace binaries. Walk ancestors until the
+    // profile directory (or the normal binary directory) is found. This is
+    // still sibling-binary execution — never cargo and never PATH lookup.
+    // Never walk arbitrary ancestors up to `/`: a stale binary outside the
+    // Cargo target tree must not silently replace the binary built with this
+    // bench executable. Inside target/<profile>/build/... the legitimate
+    // sibling is target/<profile>/<name>; stop at the target boundary.
+    let in_cargo_target = exe.components().any(|c| c.as_os_str() == "target");
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        if !in_cargo_target || dir.file_name().is_some_and(|n| n == "target") {
+            break;
+        }
+    }
+    first
+}
+
+pub(crate) fn run_command_json(cmdline: &str, payload: &Value) -> Result<String, String> {
+    let mut parts = cmdline.split_whitespace();
+    let program = parts.next().ok_or_else(|| "empty command".to_string())?;
+    let mut child = Command::new(program)
+        .args(parts)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn {program}: {e}"))?;
+
+    // Write stdin and drain both output pipes concurrently. Writing all input
+    // before draining output can deadlock once either pipe buffer fills.
+    let input = payload.to_string();
+    let mut stdin = child.stdin.take().ok_or("missing stdin pipe")?;
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut stdout_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let r = stdout_pipe.read_to_end(&mut v).map(|_| v);
+        let _ = out_tx.send(r);
+    });
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let r = stderr_pipe.read_to_end(&mut v).map(|_| v);
+        let _ = err_tx.send(r);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("wait {program}: {e}"))? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("command timed out after 30s and was killed".to_string());
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = out_rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain stdout: {e}"))?.map_err(|e| format!("read stdout: {e}"))?;
+    let stderr = err_rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain stderr: {e}"))?.map_err(|e| format!("read stderr: {e}"))?;
+    if !status.success() {
+        let detail: String = String::from_utf8_lossy(&stderr).chars().take(300).collect();
+        return Err(format!("command exited with {}: {}", status, detail.trim()));
+    }
+    Ok(String::from_utf8_lossy(&stdout).to_string())
+}
+
+
+pub(crate) struct Server {
+    pub(crate) child: Child,
+    pub(crate) rest: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(crate) fn spawn_server(db: &std::path::Path, policy: &std::path::Path) -> Server {
+    let mut cmd = Command::new(sibling_binary("ganesh-server"));
+    // The server resolves fixture model directories relative to its cwd.
+    // Cargo unit tests run with crate-local cwds, while the documented bench
+    // contract is workspace-root-relative; make spawned servers follow the
+    // workspace-root contract whenever this checkout is available.
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent());
+    if let Some(root) = workspace.filter(|p| p.join("Cargo.toml").exists()) {
+        cmd.current_dir(root);
+    }
+    let mut child = cmd
+        .arg("--db").arg(db)
+        .arg("--bind").arg("127.0.0.1:0")
+        .arg("--policy").arg(policy)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn server");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("server readiness line");
+    let addr = line.trim().strip_prefix("listening ").expect("listening line").to_string();
+    // Keep draining stdout for the server's lifetime: dropping the pipe can
+    // turn a later server log write into EPIPE/SIGPIPE mid-benchmark.
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        loop {
+            sink.clear();
+            match stdout.read_line(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    Server { child, rest: format!("http://{addr}") }
+}
+
+pub(crate) fn rss_kb(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .or_else(|_| -> Result<String, std::io::Error> {
+            let out = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output()?;
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        })
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+                .or_else(|| s.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn post_json(rest: &str, key: &str, path: &str, body: Value) -> Result<Value, String> {
+    match ureq::post(&format!("{rest}{path}")).set("X-Ganesh-Key", key).send_json(body) {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("decode {path}: {e}")),
+        Err(ureq::Error::Status(code, resp)) => {
+            let v = resp.into_json::<Value>().unwrap_or(json!({}));
+            Err(format!("http {code} {path}: {}", v["error"].as_str().unwrap_or("")))
+        }
+        Err(e) => Err(format!("transport {path}: {e}")),
+    }
+}
+
+pub(crate) fn search(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>) -> Value {
+    let mut body = json!({"query": question, "key": key, "top_k": top_k});
+    if let Some(a) = as_of.filter(|s| !s.is_empty()) {
+        body["as_of"] = json!(a);
+    }
+    post_json(rest, key, "/v1/search", body).unwrap_or(json!({"status": "error"}))
+}
+
+pub(crate) fn brief(rest: &str, key: &str, project: &str, as_of: Option<&str>) -> Value {
+    let mut body = json!({"project": project});
+    if let Some(a) = as_of.filter(|s| !s.is_empty()) {
+        body["as_of"] = json!(a);
+    }
+    post_json(rest, key, "/v1/brief", body).unwrap_or(json!({"project": project, "checkpoints": [], "lessons": []}))
+}
+
+/// Open every citation surfaced in a compact brief (checkpoints and lessons)
+/// through REST. Tokens are deduplicated within the brief; unlike search hits
+/// there is no passage identity in the brief entry to compare against, so a
+/// permission-checked successful open is the integrity signal here.
+pub(crate) fn verify_brief_citations(rest: &str, key: &str, brief: &Value) -> (usize, usize) {
+    let mut tokens = std::collections::BTreeSet::new();
+    for section in ["checkpoints", "lessons"] {
+        for row in brief[section].as_array().cloned().unwrap_or_default() {
+            if let Some(tok) = row["citation"].as_str().filter(|t| !t.is_empty()) {
+                tokens.insert(tok.to_string());
+            }
+        }
+    }
+    let mut ok = 0usize;
+    for tok in &tokens {
+        if ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() {
+            ok += 1;
+        }
+    }
+    (tokens.len(), ok)
+}
+
+/// Open every citation in a search response through REST and require the
+/// opened passage identity to match the returned passage identity. HTTP 200
+/// alone is not integrity: a token resolving to a different revision is still
+/// a failure. Returns (checked, ok).
+pub(crate) fn verify_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
+    let mut checked = 0usize;
+    let mut ok = 0usize;
+    for p in response["passages"].as_array().cloned().unwrap_or_default() {
+        checked += 1;
+        let token = p["citation"].as_str().unwrap_or("");
+        if token.is_empty() {
+            continue;
+        }
+        let opened = match ureq::get(&format!("{rest}/v1/citations/{token}")).set("X-Ganesh-Key", key).call() {
+            Ok(resp) => resp.into_json::<Value>().ok(),
+            Err(_) => None,
+        };
+        if let Some(v) = opened {
+            if v["passage_id"].as_str() == p["passage_id"].as_str() && v["revision"].as_str() == p["revision"].as_str() {
+                ok += 1;
+            }
+        }
+    }
+    (checked, ok)
+}
+
+/// Mode-1's historical spot check: first returned citation, HTTP success only.
+/// Kept separate so the existing zero-provider reports remain bit-identical.
+pub(crate) fn verify_first_citation_mode1(rest: &str, key: &str, response: &Value) -> (usize, usize) {
+    let Some(tok) = response["passages"].as_array().and_then(|a| a.first()).and_then(|p| p["citation"].as_str()) else {
+        return (0, 0);
+    };
+    let ok = ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() as usize;
+    (1, ok)
+}
+
+/// Whitespace/case normalization used by deterministic offline scorers.
+pub(crate) fn norm_text(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn norm_text_collapses_case_and_whitespace() {
+        assert_eq!(norm_text("  Hello\n\tWORLD  "), "hello world");
+    }
+}
