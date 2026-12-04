@@ -120,7 +120,12 @@ pub(crate) fn consolidate_direct(
         );
     }
     if !out.status.success() {
-        return Err(format!("ganesh-capture consolidate exited with {}: {}", out.status, stderr.chars().take(300).collect::<String>()));
+        let local_rejections = report["rejected_locally"].as_array().map(|a| a.len()).unwrap_or(0);
+        let landed = report["accepted"].as_u64().unwrap_or(0) + report["already_accepted"].as_u64().unwrap_or(0);
+        let server_rejections = report["rejected_by_server"].as_array().map(|a| a.len()).unwrap_or(0);
+        if !(local_rejections > 0 && landed > 0 && server_rejections == 0) {
+            return Err(format!("ganesh-capture consolidate exited with {}: {}", out.status, stderr.chars().take(300).collect::<String>()));
+        }
     }
     if report["project"].as_str() != Some(project) {
         return Err(format!("consolidator project mismatch: expected {project}, report says {:?}", report["project"]));
