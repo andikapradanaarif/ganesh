@@ -112,7 +112,13 @@ pub(crate) fn consolidate_direct(
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let report: Value = serde_json::from_str(stdout.trim())
-        .map_err(|e| format!("consolidator output was not JSON ({e}); stdout={} stderr={}", stdout.chars().take(240).collect::<String>(), stderr.chars().take(240).collect::<String>()))?;
+        .map_err(|e| {
+            if stderr.contains("processor output is not valid proposal JSON") {
+                format!("malformed processor output: {}", stderr.chars().take(240).collect::<String>())
+            } else {
+                format!("consolidator output was not JSON ({e}); stdout={} stderr={}", stdout.chars().take(240).collect::<String>(), stderr.chars().take(240).collect::<String>())
+            }
+        })?;
     if let Some(u) = report.get("token_usage") {
         acct.consolidator.add_usage(
             u["prompt_tokens"].as_u64().unwrap_or(0),

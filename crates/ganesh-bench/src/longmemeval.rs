@@ -462,6 +462,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             mode2_row.insert("verbatim-only".into(), mode2::outcome_json(&out));
         }
         if m2.consolidator.is_some() {
+            let mut consolidation_error: Option<String> = None;
             match mode2consolidate::consolidate_direct(
                 &mode2consolidate::ConsolidationContext {
                     runtime: m2,
@@ -477,11 +478,18 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             ) {
                 Ok(v) => consolidation_rows.push(json!({"question_id": qid, "result": v})),
                 Err(e) => {
-                    eprintln!("longmemeval consolidation failed for {qid}: {e}");
-                    return 1;
+                    if e.starts_with("malformed processor output:") {
+                        eprintln!("longmemeval consolidation malformed for {qid}: {e}");
+                        consolidation_rows.push(json!({"question_id": qid, "error": e}));
+                        arm_b.instrument_errors += 1;
+                        consolidation_error = Some(e);
+                    } else {
+                        eprintln!("longmemeval consolidation failed for {qid}: {e}");
+                        return 1;
+                    }
                 }
             }
-            if m2.reader.is_some() {
+            if m2.reader.is_some() && consolidation_error.is_none() {
                 let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
                 let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
                 cites_checked += bc;
@@ -500,6 +508,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 );
                 arm_b.record_outcome(if is_abs { "_abs" } else { qtype }, is_abs, &out);
                 mode2_row.insert("consolidated+verbatim".into(), mode2::outcome_json(&out));
+            } else if let Some(e) = consolidation_error {
+                mode2_row.insert("consolidated+verbatim".into(), json!({"answer": "", "abstained": false, "correct": false, "verdict": "ERROR", "judge_reason": "consolidation instrumentation error", "reader_error": null, "judge_error": e}));
             }
         }
         let mut qrow = json!({
