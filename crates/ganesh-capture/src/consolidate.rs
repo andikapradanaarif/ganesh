@@ -143,7 +143,7 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
         // Honest write-side cost accounting for benchmark harnesses. Command
         // processors do not expose token usage, so their counts are zero;
         // OpenAI-compatible endpoints often return usage and are exact here.
-        "provider_calls": 1,
+        "provider_calls": processor_out.calls,
         "token_usage": {
             "prompt_tokens": processor_out.prompt_tokens,
             "completion_tokens": processor_out.completion_tokens,
@@ -289,6 +289,7 @@ struct ProcessorOutput {
     content: String,
     prompt_tokens: u64,
     completion_tokens: u64,
+    calls: u64,
 }
 
 fn run_processor(
@@ -341,6 +342,7 @@ fn run_processor(
             content: String::from_utf8_lossy(&out.stdout).to_string(),
             prompt_tokens: 0,
             completion_tokens: 0,
+            calls: 1,
         });
     }
     let url = compat_url.clone().unwrap();
@@ -352,27 +354,57 @@ fn run_processor(
         let key = std::env::var(env_var).map_err(|_| format!("env var {env_var} is not set"))?;
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
-    let body = json!({
+    let body = openai_request_body(&model, inputs);
+    let mut last=String::new();
+    let mut chosen=None;
+    let mut prompt_sum=0u64;
+    let mut completion_sum=0u64;
+    let mut calls=0u64;
+    for attempt in 0..3{
+        calls+=1;
+        let result=req.clone().send_json(body.clone());
+        let retry=matches!(&result,Err(ureq::Error::Status(c,_)) if matches!(c,429|500|502|503|504))||matches!(&result,Err(ureq::Error::Transport(_)));
+        if retry{last=format!("openai-compat call: {}",result.err().unwrap());}
+        else{
+            let resp=result.map_err(|e|format!("openai-compat call: {e}"))?;
+            let v:Value=resp.into_json().map_err(|e|format!("parse response: {e}"))?;
+            prompt_sum+=v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+            completion_sum+=v.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(content)=v["choices"][0]["message"]["content"].as_str(){
+                if let Err(e)=parse_proposal(content){
+                    last=format!("processor output is not valid proposal JSON after attempt {}: {e}",attempt+1);
+                }else{chosen=Some(v);break}
+            }else{
+                let finish=v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
+                let preview:String=v.to_string().chars().take(200).collect();
+                last=format!("response missing choices[0].message.content; finish_reason={finish}; response={preview}");
+            }
+        }
+        if attempt<2{std::thread::sleep(std::time::Duration::from_secs([1,3,6][attempt]))}
+    }
+    let v=chosen.ok_or(last)?;
+    let content=v["choices"][0]["message"]["content"].as_str().unwrap();
+    Ok(ProcessorOutput {
+        content: content.to_string(),
+        prompt_tokens: prompt_sum,
+        completion_tokens: completion_sum,
+        calls,
+    })
+}
+
+fn openai_request_body(model: &str, inputs: &str) -> Value {
+    json!({
         "model": model,
         "temperature": 0,
+        "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": inputs},
         ],
-    });
-    let resp = req.send_json(body).map_err(|e| format!("openai-compat call: {e}"))?;
-    let v: Value = resp.into_json().map_err(|e| format!("parse response: {e}"))?;
-    let content = v["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or("response missing choices[0].message.content")?;
-    Ok(ProcessorOutput {
-        content: content.to_string(),
-        prompt_tokens: v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
-        completion_tokens: v.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0),
     })
 }
 
-const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"occurred_at\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"occurred_at\",\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials; a scoped lesson can only cite evidence whose scope is empty or matches the lesson scope case-insensitively — prefer EMPTY scope on evidence because empty is universally citable; occurred_at is REQUIRED on checkpoints and recommended on lessons: set it to the date of the work described in the transcript (YYYY-MM-DD) — never to today, because honest chronology drives handoff ordering, and omit the checkpoint entirely if the transcript has no trustworthy date.";
+const SYSTEM_PROMPT: &str = "You distill agent work transcripts into personal-memory records. Output ONLY JSON of shape {\"evidence\":[{\"title\",\"text\",\"scope\",\"occurred_at\"}],\"checkpoints\":[{\"objective\",\"completed_work\",\"last_verified_action\",\"blocker\",\"next_step\",\"verification_status\",\"occurred_at\",\"supports_evidence_indices\":[0]}],\"lessons\":[{\"category\",\"scope\",\"use_when\",\"check_locally\",\"what_was_tried\",\"outcome\",\"verification_status\",\"audience\":[],\"occurred_at\",\"supports_evidence_indices\":[0]}]}. Rules: evidence text MUST be contiguous verbatim spans copied exactly from the transcript, preserving punctuation and whitespace — never paraphrase, because tier-1 evidence is verbatim source by definition; lesson scope MUST be non-empty: use the project or a concrete applicability label (only evidence scope may be empty); lessons use_when must start with \"Use when\"; category one of task|user|environment; verification_status one of proposed|observed|unverified; observed records must cite evidence through supports_evidence_indices; every field under 400 bytes; never include secrets or credentials; a scoped lesson can only cite evidence whose scope is empty or matches the lesson scope case-insensitively — prefer EMPTY scope on evidence because empty is universally citable; occurred_at is REQUIRED on checkpoints and recommended on lessons: set it to the date of the work described in the transcript (YYYY-MM-DD) — never to today, because honest chronology drives handoff ordering, and omit the checkpoint entirely if the transcript has no trustworthy date.";
 
 fn parse_proposal(raw: &str) -> Result<Value, String> {
     // Tolerate markdown fences around the JSON document — local models love
@@ -422,5 +454,23 @@ fn post_record(rec: &Record) -> Result<String, String> {
             Err(format!("http {code}: {}", body["error"].as_str().unwrap_or("")))
         }
         Err(e) => Err(format!("transport: {e}")),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_body_requests_json_object() {
+        let body = openai_request_body("test-model", "transcript");
+        assert_eq!(body["response_format"]["type"], json!("json_object"));
+    }
+
+    #[test]
+    fn malformed_proposal_is_detected_for_retry() {
+        assert!(parse_proposal("{\"evidence\": [],}").is_err());
+        assert!(parse_proposal("{\"evidence\": [],\"checkpoints\": [],\"lessons\": []}").is_ok());
     }
 }

@@ -112,7 +112,13 @@ pub(crate) fn consolidate_direct(
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let report: Value = serde_json::from_str(stdout.trim())
-        .map_err(|e| format!("consolidator output was not JSON ({e}); stdout={} stderr={}", stdout.chars().take(240).collect::<String>(), stderr.chars().take(240).collect::<String>()))?;
+        .map_err(|e| {
+            if stderr.contains("processor output is not valid proposal JSON") {
+                format!("malformed processor output: {}", stderr.chars().take(240).collect::<String>())
+            } else {
+                format!("consolidator output was not JSON ({e}); stdout={} stderr={}", stdout.chars().take(240).collect::<String>(), stderr.chars().take(240).collect::<String>())
+            }
+        })?;
     if let Some(u) = report.get("token_usage") {
         acct.consolidator.add_usage(
             u["prompt_tokens"].as_u64().unwrap_or(0),
@@ -120,7 +126,15 @@ pub(crate) fn consolidate_direct(
         );
     }
     if !out.status.success() {
-        return Err(format!("ganesh-capture consolidate exited with {}: {}", out.status, stderr.chars().take(300).collect::<String>()));
+        let local_rejections = report["rejected_locally"].as_array().map(|a| a.len()).unwrap_or(0);
+        let landed = report["accepted"].as_u64().unwrap_or(0) + report["already_accepted"].as_u64().unwrap_or(0);
+        let server_rejections = report["rejected_by_server"].as_array().map(|a| a.len()).unwrap_or(0);
+        if local_rejections > 0 && landed == 0 && server_rejections == 0 {
+            return Err(format!("local validation rejected all consolidated records: {}", report["rejected_locally"].to_string().chars().take(500).collect::<String>()));
+        }
+        if !(local_rejections > 0 && landed > 0 && server_rejections == 0) {
+            return Err(format!("ganesh-capture consolidate exited with {}: {}", out.status, stderr.chars().take(300).collect::<String>()));
+        }
     }
     if report["project"].as_str() != Some(project) {
         return Err(format!("consolidator project mismatch: expected {project}, report says {:?}", report["project"]));
@@ -149,7 +163,7 @@ pub(crate) fn consolidate_direct(
         }
         let occurred = row["occurred_at"].as_str().unwrap_or("");
         let d = date10(occurred);
-        let in_source_range = !min_date.is_empty() && !max_date.is_empty() && d >= min_date && d <= max_date;
+        let in_source_range = !d.is_empty() && !max_date.is_empty() && d <= max_date;
         if source_type == "lesson" && d == today && !in_source_range {
             // PR-2B deliberately permits timeless lessons; the service stamps
             // them at consolidation time. Count them honestly rather than

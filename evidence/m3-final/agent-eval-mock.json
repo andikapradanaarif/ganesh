@@ -1,0 +1,219 @@
+{
+  "agent_transport": {
+    "kind": "mock-deterministic"
+  },
+  "fixture": "fixtures/m3-agent-eval-v2/scenarios.json",
+  "scenarios": [
+    {
+      "baseline": {
+        "answer": "insufficient information: no memory handoff is available",
+        "error": null,
+        "misses": [
+          "missing required \"94/94 passed at rev c0ffee1\"",
+          "missing required \"integration harness times out\"",
+          "missing required \"reproduce the timeout locally\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 599,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Last verified action: cargo test -p ganesh-core: 94/94 passed at rev c0ffee1. Blocker: integration harness times out on the CI runner. Next step: reproduce the timeout locally with --nocapture.",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-resume",
+      "scenario": "resume-checkpoint"
+    },
+    {
+      "baseline": {
+        "answer": "insufficient information: no memory handoff is available",
+        "error": null,
+        "misses": [
+          "missing required \"Check locally that the schema package version matches the wire format.\"",
+          "missing required \"regenerating the client fixed the compile cleanly\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 429,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Use when regenerating a schema client — Check locally: Check locally that the schema package version matches the wire format. Outcome: regenerating the client fixed the compile cleanly",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-task",
+      "scenario": "task-lesson"
+    },
+    {
+      "baseline": {
+        "answer": "insufficient information: no memory handoff is available",
+        "error": null,
+        "misses": [
+          "missing required \"Check locally whether the runner has the fixture ONNX weights mounted.\"",
+          "missing required \"the harness failed fast until the weights were mounted\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 452,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Use when running the integration harness on the CI runner — Check locally: Check locally whether the runner has the fixture ONNX weights mounted. Outcome: the harness failed fast until the weights were mounted",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-env",
+      "scenario": "environment-lesson"
+    },
+    {
+      "baseline": {
+        "answer": "insufficient information: no memory handoff is available",
+        "error": null,
+        "misses": [
+          "missing required \"Check locally that denominators and provider-call counts are explicit.\"",
+          "missing required \"the owner rejected it and asked for exact denominators\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 442,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Use when preparing benchmark reports for the owner — Check locally: Check locally that denominators and provider-call counts are explicit. Outcome: the owner rejected it and asked for exact denominators",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-user",
+      "scenario": "user-lesson"
+    },
+    {
+      "baseline": {
+        "answer": "insufficient information: no memory handoff is available",
+        "error": null,
+        "misses": [
+          "missing required \"regenerating from the schema package fixed the client without manual patches\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 449,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Use when a generated client mismatches the schema package — Check locally: Check locally that the generated client version matches the schema package. Outcome: regenerating from the schema package fixed the client without manual patches",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-xb",
+      "scenario": "cross-project-published-lesson"
+    },
+    {
+      "baseline": {
+        "answer": "insufficient information: no memory handoff is available",
+        "error": null,
+        "misses": [
+          "missing required \"CURRENT-RULE\"",
+          "missing required \"automated approval after the green integration gate\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 419,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Use when choosing the release approval rule — Check locally: Check locally which release environment is targeted. Outcome: CURRENT-RULE: releases use automated approval after the green integration gate",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-super",
+      "scenario": "superseded-rule"
+    },
+    {
+      "baseline": {
+        "answer": "insufficient information: no memory handoff is available",
+        "error": null,
+        "misses": [],
+        "pass": true
+      },
+      "brief_bytes": 79,
+      "citations_checked": 0,
+      "citations_ok": 0,
+      "ganesh": {
+        "answer": "insufficient information in current memory",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-revb",
+      "scenario": "selectively-revoked-rule"
+    },
+    {
+      "baseline": {
+        "answer": "insufficient information: no memory handoff is available",
+        "error": null,
+        "misses": [],
+        "pass": true
+      },
+      "brief_bytes": 80,
+      "citations_checked": 0,
+      "citations_ok": 0,
+      "ganesh": {
+        "answer": "insufficient information in current memory",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-empty",
+      "scenario": "unanswerable-missing-context"
+    }
+  ],
+  "summary": {
+    "avg_tool_steps": 1.0,
+    "baseline_pass_rate": 0.25,
+    "baseline_passed": 2,
+    "brief_budget_bytes": 2048,
+    "brief_max_bytes": 599,
+    "citation_integrity": 1.0,
+    "citations_checked": 6,
+    "citations_verified": 6,
+    "ganesh_pass_rate": 1.0,
+    "ganesh_passed": 8,
+    "private_project_leaks": 0,
+    "provider_calls": {
+      "agent_calls": 0,
+      "total": 0
+    },
+    "stale_or_revoked_leaks": 0,
+    "token_usage": {
+      "completion_tokens": 0,
+      "prompt_tokens": 0,
+      "total_tokens": 0
+    },
+    "total": 8
+  },
+  "version": "agent-eval-report.v1"
+}

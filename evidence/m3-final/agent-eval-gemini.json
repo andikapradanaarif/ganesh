@@ -1,0 +1,230 @@
+{
+  "agent_transport": {
+    "api_key_env": "GEMINI_API_KEY",
+    "kind": "openai-compatible",
+    "model": "gemini-3.5-flash-lite",
+    "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+  },
+  "fixture": "fixtures/m3-agent-eval-v2/scenarios.json",
+  "scenarios": [
+    {
+      "baseline": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [
+          "missing required \"94/94 passed at rev c0ffee1\"",
+          "missing required \"integration harness times out\"",
+          "missing required \"reproduce the timeout locally\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 599,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Last verified action: cargo test -p ganesh-core: 94/94 passed at rev c0ffee1. Blocker: integration harness times out on the CI runner. Next step: reproduce the timeout locally with --nocapture.",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 0
+      },
+      "leaks": [],
+      "project": "agenteval-resume",
+      "scenario": "resume-checkpoint"
+    },
+    {
+      "baseline": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [
+          "missing required \"Check locally that the schema package version matches the wire format.\"",
+          "missing required \"regenerating the client fixed the compile cleanly\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 429,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Check locally that the schema package version matches the wire format.",
+        "error": null,
+        "misses": [
+          "missing required \"regenerating the client fixed the compile cleanly\""
+        ],
+        "pass": false,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-task",
+      "scenario": "task-lesson"
+    },
+    {
+      "baseline": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [
+          "missing required \"Check locally whether the runner has the fixture ONNX weights mounted.\"",
+          "missing required \"the harness failed fast until the weights were mounted\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 452,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Check locally whether the runner has the fixture ONNX weights mounted.",
+        "error": null,
+        "misses": [
+          "missing required \"the harness failed fast until the weights were mounted\""
+        ],
+        "pass": false,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-env",
+      "scenario": "environment-lesson"
+    },
+    {
+      "baseline": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [
+          "missing required \"Check locally that denominators and provider-call counts are explicit.\"",
+          "missing required \"the owner rejected it and asked for exact denominators\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 442,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Check locally that denominators and provider-call counts are explicit.",
+        "error": null,
+        "misses": [
+          "missing required \"the owner rejected it and asked for exact denominators\""
+        ],
+        "pass": false,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-user",
+      "scenario": "user-lesson"
+    },
+    {
+      "baseline": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [
+          "missing required \"regenerating from the schema package fixed the client without manual patches\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 449,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "Check locally that the generated client version matches the schema package.",
+        "error": null,
+        "misses": [
+          "missing required \"regenerating from the schema package fixed the client without manual patches\""
+        ],
+        "pass": false,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-xb",
+      "scenario": "cross-project-published-lesson"
+    },
+    {
+      "baseline": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [
+          "missing required \"CURRENT-RULE\"",
+          "missing required \"automated approval after the green integration gate\""
+        ],
+        "pass": false
+      },
+      "brief_bytes": 419,
+      "citations_checked": 1,
+      "citations_ok": 1,
+      "ganesh": {
+        "answer": "CURRENT-RULE: releases use automated approval after the green integration gate",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 1
+      },
+      "leaks": [],
+      "project": "agenteval-super",
+      "scenario": "superseded-rule"
+    },
+    {
+      "baseline": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [],
+        "pass": true
+      },
+      "brief_bytes": 79,
+      "citations_checked": 0,
+      "citations_ok": 0,
+      "ganesh": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 0
+      },
+      "leaks": [],
+      "project": "agenteval-revb",
+      "scenario": "selectively-revoked-rule"
+    },
+    {
+      "baseline": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [],
+        "pass": true
+      },
+      "brief_bytes": 80,
+      "citations_checked": 0,
+      "citations_ok": 0,
+      "ganesh": {
+        "answer": "INSUFFICIENT_CONTEXT",
+        "error": null,
+        "misses": [],
+        "pass": true,
+        "tool_steps": 0
+      },
+      "leaks": [],
+      "project": "agenteval-empty",
+      "scenario": "unanswerable-missing-context"
+    }
+  ],
+  "summary": {
+    "avg_tool_steps": 0.625,
+    "baseline_pass_rate": 0.25,
+    "baseline_passed": 2,
+    "brief_budget_bytes": 2048,
+    "brief_max_bytes": 599,
+    "citation_integrity": 1.0,
+    "citations_checked": 6,
+    "citations_verified": 6,
+    "ganesh_pass_rate": 0.5,
+    "ganesh_passed": 4,
+    "private_project_leaks": 0,
+    "provider_calls": {
+      "agent_calls": 23,
+      "total": 23
+    },
+    "stale_or_revoked_leaks": 0,
+    "token_usage": {
+      "completion_tokens": 432,
+      "prompt_tokens": 7583,
+      "total_tokens": 8015
+    },
+    "total": 8
+  },
+  "version": "agent-eval-report.v1"
+}
