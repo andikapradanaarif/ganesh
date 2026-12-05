@@ -478,15 +478,10 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             ) {
                 Ok(v) => consolidation_rows.push(json!({"question_id": qid, "result": v})),
                 Err(e) => {
-                    if e.starts_with("malformed processor output:") || e.starts_with("local validation rejected all consolidated records:") {
-                        eprintln!("longmemeval consolidation malformed for {qid}: {e}");
-                        consolidation_rows.push(json!({"question_id": qid, "error": e}));
-                        arm_b.instrument_errors += 1;
-                        consolidation_error = Some(e);
-                    } else {
-                        eprintln!("longmemeval consolidation failed for {qid}: {e}");
-                        return 1;
-                    }
+                    eprintln!("longmemeval consolidation failed for {qid}: {e}");
+                    consolidation_rows.push(json!({"question_id": qid, "error": e}));
+                    arm_b.instrument_errors += 1;
+                    consolidation_error = Some(e);
                 }
             }
             if m2.reader.is_some() && consolidation_error.is_none() {
