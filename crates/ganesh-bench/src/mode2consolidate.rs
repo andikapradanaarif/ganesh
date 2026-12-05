@@ -163,7 +163,7 @@ pub(crate) fn consolidate_direct(
         }
         let occurred = row["occurred_at"].as_str().unwrap_or("");
         let d = date10(occurred);
-        let in_source_range = !min_date.is_empty() && !max_date.is_empty() && d >= min_date && d <= max_date;
+        let in_source_range = !d.is_empty() && !max_date.is_empty() && d <= max_date;
         if source_type == "lesson" && d == today && !in_source_range {
             // PR-2B deliberately permits timeless lessons; the service stamps
             // them at consolidation time. Count them honestly rather than
