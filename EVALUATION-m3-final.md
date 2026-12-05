@@ -90,7 +90,7 @@ The same metric-comparability warning applies: M2 Mode-1 is retrieval-locality R
 | `_abs` abstention | 4/4 (100.0%) | 4/4 (100.0%) |
 | instrument errors | 0 | 35 |
 
-LongMemEval consolidation: 128 consolidations; proposed 2787, locally rejected 705, landed 2082, project isolation 93/128, chronology 93/128.
+LongMemEval consolidation: 128 attempts; 35 consolidation errors; 93 completed verifications; proposed 2787, locally rejected 705, landed 2082, project isolation 93/93, chronology 93/93.
 
 Operational telemetry: calls reader 221, judge 221, consolidator 128; tokens prompt 15,702,351, completion 424,893, total 16,127,244. Citations 1767/1767; mean latency 3246.5 ms, p50 3084.4 ms, p95 4474.4 ms; peak server RSS 770.5 MB. Judge kind: `openai-compatible`.
 
@@ -116,11 +116,11 @@ Representative Mode-2B misses:
 
 Representative Mode-2B misses:
 
-- `single-session-user` WRONG: '' → answer 'INSUFFICIENT_CONTEXT'; judge: 'no'
-- `single-session-user` WRONG: '' → answer 'INSUFFICIENT_CONTEXT'; judge: 'no'
-- `multi-session` WRONG: '' → answer 'INSUFFICIENT_CONTEXT'; judge: 'no'
-- `multi-session` WRONG: '' → answer 'INSUFFICIENT_CONTEXT'; judge: 'No'
-- `multi-session` WRONG: '' → answer 'INSUFFICIENT_CONTEXT'; judge: 'no'
+- `single-session-user` WRONG: 'What speed is my new internet plan?' → answer 'INSUFFICIENT_CONTEXT'; judge: 'no'
+- `single-session-user` WRONG: 'How much RAM did I upgrade my laptop to?' → answer 'INSUFFICIENT_CONTEXT'; judge: 'no'
+- `multi-session` WRONG: 'How many babies were born to friends and family members in the last few months?' → answer 'INSUFFICIENT_CONTEXT'; judge: 'no'
+- `multi-session` WRONG: 'How many different types of food delivery services have I used recently?' → answer 'INSUFFICIENT_CONTEXT'; judge: 'No'
+- `multi-session` WRONG: 'How many hours of jogging and yoga did I do last week?' → answer 'INSUFFICIENT_CONTEXT'; judge: 'no'
 
 ### Interpretation
 
