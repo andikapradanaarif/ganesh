@@ -59,12 +59,13 @@ pub async fn value_handler(
         }
     }
     let guard = crate::lock_store(&state)?;
-    let metas = store::all_revision_meta(&guard);
-    let visible: std::collections::HashSet<String> = metas
-        .iter()
-        .filter(|m| store::visible_to(&guard, m, &auth.projects))
-        .map(|m| m.revision.clone())
-        .collect();
+    let metas = store::all_revision_meta(&guard).map_err(store500)?;
+    let mut visible: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for m in &metas {
+        if store::visible_to(&guard, m, &auth.projects).map_err(store500)? {
+            visible.insert(m.revision.clone());
+        }
+    }
     let home_of: std::collections::HashMap<String, String> = metas
         .iter()
         .map(|m| (m.revision.clone(), m.project.clone()))

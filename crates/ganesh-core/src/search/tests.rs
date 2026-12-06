@@ -350,9 +350,11 @@ mod parity_tests {
 
     #[test]
     fn search_is_search_debug_projection() {
+        type SearchOut = Result<crate::types::SearchResponse, crate::store::StoreError>;
+        type DebugOut = Result<(crate::types::SearchResponse, crate::search::SearchDebug), crate::store::StoreError>;
         fn takes_both(
-            f1: fn(&crate::store::Store, &str, &str, &crate::search::RetrievalConfig) -> crate::types::SearchResponse,
-            f2: fn(&crate::store::Store, &str, &str, &crate::search::RetrievalConfig) -> (crate::types::SearchResponse, crate::search::SearchDebug),
+            f1: fn(&crate::store::Store, &str, &str, &crate::search::RetrievalConfig) -> SearchOut,
+            f2: fn(&crate::store::Store, &str, &str, &crate::search::RetrievalConfig) -> DebugOut,
         ) -> bool {
             let _ = (f1, f2);
             true
@@ -408,7 +410,7 @@ mod df_parity_tests {
         assert!(terms.iter().any(|t| !t.is_ascii()), "test must exercise non-ASCII query terms: {terms:?}");
         let projects = vec!["alpha".to_string()];
         let cfg = RetrievalConfig::default();
-        let view = CorpusView::fetch(&store, &terms, None, &cfg, &projects, "2026-01-02", "").expect("view");
+        let view = CorpusView::fetch(&store, &terms, None, &cfg, &projects, "2026-01-02", "").expect("fetch").expect("view");
 
         let mut stmt = store.conn.prepare(
             "SELECT f.passage_id, f.index_text, p.revision FROM passages_fts f JOIN passages p ON p.id = f.passage_id"

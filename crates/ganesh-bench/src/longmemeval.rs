@@ -141,6 +141,10 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let mut peak_rss_kb = 0u64;
     let mut cites_checked = 0usize;
     let mut cites_ok = 0usize;
+    let mut questions_attempted = 0usize;
+    let mut questions_scored = 0usize;
+    let mut retrieval_instrument_errors = 0usize;
+    let mut failed_questions: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut abs_correct = 0usize;
     let mut abs_total = 0usize;
     let mut uncertain_cnt = 0usize;
@@ -377,6 +381,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
 
         let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
         let t = Instant::now();
+        questions_attempted += 1;
         let resp = ureq::post(&format!("{}/v1/search", server.rest))
             .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
             .ok()
@@ -392,7 +397,14 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             resp.clone()
         };
 
-        let status = resp["status"].as_str().unwrap_or("?");
+        let status = resp["status"].as_str().unwrap_or("error");
+        let valid_response = matches!(status, "ok" | "insufficient_context" | "conflicting_evidence");
+        if valid_response {
+            questions_scored += 1;
+        } else {
+            retrieval_instrument_errors += 1;
+            failed_questions.insert(qid.to_string());
+        }
         let confidence = resp["confidence"].as_str().unwrap_or("");
         if confidence == "uncertain" {
             uncertain_cnt += 1;
@@ -431,7 +443,10 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
 
         let e = type_stats.entry(qtype.to_string()).or_insert(json!({"total":0,"r3":0,"r5":0,"r10":0}));
         let mut row_hit = json!({"r3": false, "r5": false, "r10": false});
-        if is_abs {
+        if !valid_response {
+            // Invalid retrieval instrumentation never enters recall or
+            // abstention denominators; the row below records the failure explicitly.
+        } else if is_abs {
             abs_total += 1;
             if status == "insufficient_context" || confidence == "uncertain" {
                 abs_correct += 1;
@@ -453,20 +468,38 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
 
         let mut mode2_row = serde_json::Map::new();
         if m2.reader.is_some() {
-            let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
-            let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
-            cites_checked += bc;
-            cites_ok += bo;
+            let (brief, brief_error) = match benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate)) {
+                Ok(b) => {
+                    let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
+                    cites_checked += bc;
+                    cites_ok += bo;
+                    (b, None)
+                }
+                Err(e) => {
+                    eprintln!("longmemeval brief failed for {qid}: {e}");
+                    (Value::Null, Some(e))
+                }
+            };
             let gold = q["answer"].as_str().unwrap_or("");
             let eval_cat = if is_abs { "_abs" } else { qtype };
-            let out = mode2::evaluate_question(
-                m2,
-                mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
-                &reader_resp,
-                &brief,
-                &mut acct,
-            );
-            arm_a.record_outcome(eval_cat, is_abs, &out);
+            let reader_status = reader_resp["status"].as_str().unwrap_or("error");
+            let reader_valid = matches!(reader_status, "ok" | "insufficient_context" | "conflicting_evidence");
+            let out = if !reader_valid {
+                mode2::instrumentation_outcome("search instrumentation error: no valid soft retrieval response".to_string())
+            } else if let Some(err) = &brief_error {
+                mode2::instrumentation_outcome(format!("brief instrumentation error: {err}"))
+            } else {
+                mode2::evaluate_question(
+                    m2,
+                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                    &reader_resp,
+                    &brief,
+                    &mut acct,
+                )
+            };
+            if arm_a.record_outcome(eval_cat, is_abs, &out) {
+                failed_questions.insert(qid.to_string());
+            }
             mode2_row.insert("verbatim-only".into(), mode2::outcome_json(&out));
         }
         if m2.consolidator.is_some() {
@@ -489,27 +522,46 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     eprintln!("longmemeval consolidation failed for {qid}: {e}");
                     consolidation_rows.push(json!({"question_id": qid, "error": e}));
                     arm_b.instrument_errors += 1;
+                    failed_questions.insert(qid.to_string());
                     consolidation_error = Some(e);
                 }
             }
             if m2.reader.is_some() && consolidation_error.is_none() {
-                let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
-                let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
-                cites_checked += bc;
-                cites_ok += bo;
+                let (brief, brief_error) = match benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate)) {
+                    Ok(b) => {
+                        let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
+                        cites_checked += bc;
+                        cites_ok += bo;
+                        (b, None)
+                    }
+                    Err(e) => {
+                        eprintln!("longmemeval consolidated brief failed for {qid}: {e}");
+                        (Value::Null, Some(e))
+                    }
+                };
                 let resp2 = benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate), true);
                 let (c2, o2) = benchutil::verify_citations(&server.rest, "owner-key", &resp2);
                 cites_checked += c2;
                 cites_ok += o2;
                 let gold = q["answer"].as_str().unwrap_or("");
-                let out = mode2::evaluate_question(
-                    m2,
-                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: if is_abs { "_abs" } else { qtype }, as_of: &qdate },
-                    &resp2,
-                    &brief,
-                    &mut acct,
-                );
-                arm_b.record_outcome(if is_abs { "_abs" } else { qtype }, is_abs, &out);
+                let resp2_status = resp2["status"].as_str().unwrap_or("error");
+                let resp2_valid = matches!(resp2_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let out = if !resp2_valid {
+                    mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
+                } else if let Some(err) = &brief_error {
+                    mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
+                } else {
+                    mode2::evaluate_question(
+                        m2,
+                        mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: if is_abs { "_abs" } else { qtype }, as_of: &qdate },
+                        &resp2,
+                        &brief,
+                        &mut acct,
+                    )
+                };
+                if arm_b.record_outcome(if is_abs { "_abs" } else { qtype }, is_abs, &out) {
+                    failed_questions.insert(qid.to_string());
+                }
                 mode2_row.insert("consolidated+verbatim".into(), mode2::outcome_json(&out));
             } else if let Some(e) = consolidation_error {
                 mode2_row.insert("consolidated+verbatim".into(), json!({"answer": "", "abstained": false, "correct": false, "verdict": "ERROR", "judge_reason": "consolidation instrumentation error", "reader_error": null, "judge_error": e}));
@@ -524,6 +576,9 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "r5": row_hit["r5"].as_bool().unwrap_or(false),
             "r10": row_hit["r10"].as_bool().unwrap_or(false),
         });
+        if !valid_response {
+            qrow["instrument_error"] = json!("invalid retrieval response");
+        }
         if mode2_active {
             qrow["mode2"] = Value::Object(mode2_row);
         }
@@ -543,11 +598,16 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let p50 = lat_all.get(lat_all.len() / 2).copied().unwrap_or(0.0);
     let p95 = lat_all.get((lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
 
+    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors;
     let mut report = json!({
         "mode": if m2.reader.is_some() { "longmemeval-s-mode2-reader-judge" } else if mode2_active { "longmemeval-s-mode2-consolidation-write-only" } else { "longmemeval-s-mode1-offline-retrieval" },
         "top_k": top_k,
         "provider_calls": 0,
         "questions_selected": selection.len(),
+        "questions_attempted": questions_attempted,
+        "questions_scored": questions_scored,
+        "questions_failed_instrumentation": failed_questions.len(),
+        "instrument_errors": instrument_errors_total,
         "questions_total": data.len(),
         "rows": qrows,
         "aggregate": {
@@ -589,7 +649,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
     }
     println!("longmemeval report written to {out_path}");
-    0
+    benchutil::instrumented_exit_code(instrument_errors_total)
 }
 
 
@@ -615,13 +675,13 @@ mod tests {
         let fixture = json!([
             {
                 "question_id":"q1","question_type":"single-session-user","question":"What drink does the user like?",
-                "answer":"mint tea","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                "answer":"mint tea","question_date":"2023/05/08 (Mon) 10:00","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
                 "answer_session_ids":["s1"],
                 "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
             },
             {
                 "question_id":"q2_abs","question_type":"single-session-user","question":"What is the user's favorite asteroid?",
-                "answer":"unanswerable","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                "answer":"unanswerable","question_date":"2023/05/08 (Mon) 10:00","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
                 "answer_session_ids":[],
                 "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
             }
@@ -641,6 +701,11 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
         assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out1.to_str().unwrap(), "", &m1), 0);
         let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
         assert_eq!(r1["provider_calls"], json!(0));
+        assert_eq!(r1["questions_selected"], json!(2));
+        assert_eq!(r1["questions_attempted"], json!(2));
+        assert_eq!(r1["questions_scored"], json!(2));
+        assert_eq!(r1["questions_failed_instrumentation"], json!(0));
+        assert_eq!(r1["instrument_errors"], json!(0));
         let m2rt = Mode2Runtime {
             reader: Some(Transport::Command(reader_path.to_string_lossy().to_string())),
             judge: Some(JudgeTransport::Exact),

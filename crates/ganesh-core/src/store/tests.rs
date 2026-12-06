@@ -3,7 +3,7 @@ mod isolation_tests {
     use rusqlite::params;
     use crate::types::ManifestEntry;
 
-    fn entry(revision: &str, article: &str, project: &str, supersedes: Option<&str>) -> ManifestEntry {
+    pub(crate) fn entry(revision: &str, article: &str, project: &str, supersedes: Option<&str>) -> ManifestEntry {
         ManifestEntry {
             article_id: article.into(), title: article.into(), pageid: 0, revision: revision.into(),
             revision_url: String::new(), publisher: "t".into(), url: String::new(), license: "CC0".into(),
@@ -16,7 +16,7 @@ mod isolation_tests {
             claim_key: String::new(), audience: String::new(), supports: vec![],
         }
     }
-    fn imp(store: &mut Store, mut e: ManifestEntry, text: &str) {
+    pub(crate) fn imp(store: &mut Store, mut e: ManifestEntry, text: &str) {
         e.sha256 = crate::citation::sha256_hex(text.as_bytes());
         e.bytes = text.len() as u64;
         store.import_snapshot(&e, text.as_bytes()).expect("import");
@@ -53,10 +53,10 @@ mod isolation_tests {
         imp(&mut store, entry("r2", "a", "alpha", Some("r1")), "v2 text");
         imp(&mut store, entry("r3", "a", "alpha", Some("r2")), "v3 text");
         let projects = vec!["alpha".to_string()];
-        let elig = eligible_revisions(&store, &projects, "", "");
+        let elig = eligible_revisions(&store, &projects, "", "").expect("eligible revisions");
         assert!(elig.contains_key("r3") && !elig.contains_key("r1") && !elig.contains_key("r2"), "head only before revoke");
         revoke(&store, "r2", "alpha").expect("revoke");
-        let elig = eligible_revisions(&store, &projects, "", "");
+        let elig = eligible_revisions(&store, &projects, "", "").expect("eligible revisions");
         assert!(elig.contains_key("r3"), "r3 still live");
         assert!(!elig.contains_key("r1"), "r1 must NOT resurrect after intermediate revocation");
     }
@@ -77,9 +77,9 @@ mod isolation_tests {
         e3.scope = "staging".into();
         imp(&mut store, e3, "staging correction v2");
         let projects = vec!["alpha".to_string()];
-        let prod = eligible_revisions(&store, &projects, "", "production");
+        let prod = eligible_revisions(&store, &projects, "", "production").expect("eligible revisions");
         assert!(prod.contains_key("r1"), "production must keep r1 — partial intermediate never governed it");
-        let staging = eligible_revisions(&store, &projects, "", "staging");
+        let staging = eligible_revisions(&store, &projects, "", "staging").expect("eligible revisions");
         assert!(staging.contains_key("r3") && !staging.contains_key("r1") && !staging.contains_key("r2"),
             "staging reads see only the chain head r3, got {:?}", staging.keys().collect::<Vec<_>>());
     }
@@ -93,7 +93,7 @@ mod isolation_tests {
         imp(&mut store, entry("r3", "a", "alpha", Some("r2")), "v3");
         revoke(&store, "r2", "alpha").expect("revoke");
         let projects = vec!["alpha".to_string()];
-        let elig = eligible_revisions(&store, &projects, "", "");
+        let elig = eligible_revisions(&store, &projects, "", "").expect("eligible revisions");
         assert!(elig.contains_key("r3"), "r3 live");
         assert!(!elig.contains_key("r1"), "r1 must NOT resurrect after intermediate revocation");
     }
@@ -109,7 +109,7 @@ mod isolation_tests {
         imp(&mut store, entry("r3", "a", "alpha", Some("r2")), "v3");
         delete_revision(&store, "r2").expect("purge r2");
         let projects = vec!["alpha".to_string()];
-        let elig = eligible_revisions(&store, &projects, "", "");
+        let elig = eligible_revisions(&store, &projects, "", "").expect("eligible revisions");
         assert!(elig.contains_key("r3"), "r3 live");
         assert!(!elig.contains_key("r1"), "r1 must NOT resurrect after intermediate purge");
         // and the tombstone must not itself become visible/eligible
@@ -161,7 +161,7 @@ mod isolation_tests {
         e.supports = vec!["c1".to_string()];
         imp(&mut store, e, "self support claim");
         let projects = vec!["alpha".to_string()];
-        let elig = eligible_revisions(&store, &projects, "", "");
+        let elig = eligible_revisions(&store, &projects, "", "").expect("eligible revisions");
         assert!(!elig.contains_key("c1"), "self-support must fail closed");
     }
 
@@ -175,20 +175,20 @@ mod isolation_tests {
         imp(&mut store, entry("chain-r1", "a", "alpha", None), "v1");
         imp(&mut store, e2, "v2");
         imp(&mut store, entry("chain-r3", "a", "alpha", Some("chain-r2")), "v3");
-        let anc = chain_ancestors(&store);
+        let anc = chain_ancestors(&store).expect("chain ancestors");
         assert!(anc["chain-r3"].contains("chain-r2") && anc["chain-r3"].contains("chain-r1"), "transitive closure reaches the root");
         assert!(anc["chain-r2"].contains("chain-r1") && !anc["chain-r2"].contains("chain-r3"), "ancestry is directional");
         assert!(!anc.contains_key("chain-r1"), "the root itself has no ancestors");
 
         // Deleting the intermediate must not break lineage — tombstones carry it.
         delete_revision(&store, "chain-r2").expect("delete intermediate");
-        let anc = chain_ancestors(&store);
+        let anc = chain_ancestors(&store).expect("chain ancestors");
         assert!(anc["chain-r3"].contains("chain-r1"), "tombstone linkage preserves transitive ancestry across deletion");
         assert!(anc["chain-r3"].contains("chain-r2"), "the purged intermediate remains visible to lineage");
 
         // Unchained revisions simply have no entry — callers default to empty.
         imp(&mut store, entry("solo-r1", "b", "alpha", None), "solo");
-        let anc = chain_ancestors(&store);
+        let anc = chain_ancestors(&store).expect("chain ancestors");
         assert!(!anc.contains_key("solo-r1"), "unchained revisions have no lineage");
     }
 
@@ -201,7 +201,7 @@ mod isolation_tests {
         imp(&mut store, entry("branch-r1", "a", "alpha", None), "v1");
         imp(&mut store, entry("branch-r2", "a", "alpha", Some("branch-r1")), "v2");
         imp(&mut store, entry("branch-r3", "a", "alpha", Some("branch-r1")), "v3");
-        let anc = chain_ancestors(&store);
+        let anc = chain_ancestors(&store).expect("chain ancestors");
         assert!(anc["branch-r2"].contains("branch-r1"), "r2 descends from r1");
         assert!(anc["branch-r3"].contains("branch-r1"), "r3 descends from r1");
         assert!(!anc["branch-r2"].contains("branch-r3"), "branches are NOT lineally related — r2 does not descend from r3");
@@ -327,4 +327,46 @@ mod dense_cache_tests {
         assert!(t1.1 != t0.1, "PRAGMA data_version must advance after an external commit");
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn comma_project_names_are_rejected() {
+        use super::isolation_tests::entry;
+        use crate::store::StoreError;
+        let mut store = mem_store();
+        let text = "comma project validation text";
+        let mut e = entry("comma-guard-r1", "comma-guard-article", "bad,project", None);
+        e.sha256 = crate::citation::sha256_hex(text.as_bytes());
+        e.bytes = text.len() as u64;
+        let err = store.import_snapshot(&e, text.as_bytes()).expect_err("comma project rejected");
+        assert!(matches!(err, StoreError::InvalidProjectName { .. }), "wrong error: {err:?}");
+    }
+
+    #[test]
+    fn citation_projects_are_exact_sequence_not_csv() {
+        use super::isolation_tests::{entry, imp};
+        let mut store = mem_store();
+        let mut e = entry("exact-list-r1", "exact-list-article", "alpha", None);
+        e.audience = "beta".into();
+        imp(&mut store, e, "exact project list citation evidence");
+        let token = crate::citation::token_for("exact-list-r1#p1");
+        let beta = vec!["public".to_string(), "beta".to_string()];
+        let public = vec!["public".to_string()];
+        assert!(store.open_citation_for_projects(&token, &beta).expect("open").is_some());
+        assert!(store.open_citation_for_projects(&token, &public).expect("public open").is_none());
+    }
+
+    #[test]
+    fn broken_supports_table_fails_closed_everywhere() {
+        use super::isolation_tests::{entry, imp};
+        use crate::store::eligible_revisions;
+        let mut store = mem_store();
+        imp(&mut store, entry("failclosed-r1", "failclosed-article", "public", None), "fail closed storage evidence");
+        let token = crate::citation::token_for("failclosed-r1#p1");
+        let projects = vec!["public".to_string()];
+        assert!(store.open_citation_for_projects(&token, &projects).expect("control open").is_some());
+        store.conn.execute("DROP TABLE supports", []).expect("drop supports");
+        assert!(eligible_revisions(&store, &projects, "2026-12-01", "").is_err(), "eligibility must Err, never degrade to grounded/public");
+        assert!(store.open_citation_for_projects(&token, &projects).is_err(), "citation opening must Err, never fall back to access");
+    }
+
 }

@@ -130,6 +130,7 @@ fn write_policy(dir: &std::path::Path) -> std::path::PathBuf {
     let policy = json!({
         "keys": {
             "key-alpha": { "installation": "laptop-a", "projects": ["alpha"], "owner": true },
+            "key-multi": { "installation": "laptop-a", "projects": ["alpha", "beta"], "owner": true },
             "key-beta-owner": { "installation": "server-b", "projects": ["beta"], "owner": true },
             "key-beta": { "installation": "server-b", "projects": ["beta"] }
         }
@@ -898,7 +899,7 @@ fn chain_heads_traverse_tombstones_so_purged_intermediates_cannot_hide_heads() {
     {
         let store = Store::open(&db).expect("open");
         ganesh_core::store::delete_revision(&store, "th-r2").expect("purge intermediate");
-        let heads = ganesh_core::store::chain_heads(&store, "th-r1");
+        let heads = ganesh_core::store::chain_heads(&store, "th-r1").expect("chain heads");
         assert!(heads.contains("th-r3"), "the live head is still reachable through the tombstone: {heads:?}");
         assert!(!heads.contains("th-r2"), "a tombstoned terminal is never a correction target: {heads:?}");
     }
@@ -1138,7 +1139,7 @@ fn purging_backing_evidence_fails_dependent_lessons_closed() {
     // ineligibility, not cascade deletion. Retention deletion never cascades
     // into other projects' material.
     let store = Store::open(&db).expect("open db");
-    let lessons = ganesh_core::store::list_revisions(&store, &["beta".to_string()], "", "", "", "");
+    let lessons = ganesh_core::store::list_revisions(&store, &["beta".to_string()], "", "", "", "").expect("owner revision list");
     assert!(lessons.iter().any(|r| r.article_id.starts_with("ls-")), "dependent lesson row survives as ineligible, not cascade-deleted");
 }
 
@@ -1414,50 +1415,75 @@ fn query_cache_invalidates_immediately_on_mutation() {
 
 #[test]
 fn query_cache_key_is_injective_over_project_sets() {
-    // PR #229 review: the pre-fix key joined projects with "," — the distinct
-    // visibility sets ["public","a,b"] and ["public","a","b"] both serialized
-    // to "a,b,public", letting the second credential read the first's cached
-    // private passages. This test uses exactly that colliding pair.
-    let dir = tmpdir("qcache-injective");
+    // Project identity is now sequence-shaped end-to-end. Comma-bearing names
+    // are invalid at the import boundary, so the historical ["a,b"] versus
+    // ["a","b"] cache-key collision shape cannot be constructed at all.
+    let dir = tmpdir("qcache-comma-reject");
     let db = dir.join("test.db");
-    {
-        let mut store = Store::open(&db).expect("open seed db");
-        imp(&mut store, entry("comma-secret-r1", "comma-art", "a,b", "", ""),
-            "mercury vortex cipher the comma project confidential operations secret");
-        store.rebuild_index().expect("seed rebuild");
-    }
-    let policy = json!({
-        "keys": {
-            "key-comma": { "installation": "inst-comma", "projects": ["public", "a,b"], "owner": true },
-            "key-split": { "installation": "inst-split", "projects": ["public", "a", "b"], "owner": true }
-        }
-    });
-    let policy_path = dir.join("policy.json");
-    std::fs::write(&policy_path, serde_json::to_string_pretty(&policy).unwrap()).expect("write policy");
-    let server = spawn_server(&db, &policy_path);
+    let mut store = Store::open(&db).expect("open seed db");
+    let text = "mercury vortex cipher the comma project confidential operations secret";
+    let mut e = entry("comma-secret-r1", "comma-art", "a,b", "", "");
+    e.sha256 = sha256_hex(text.as_bytes());
+    e.bytes = text.len() as u64;
+    assert!(store.import_snapshot(&e, text.as_bytes()).is_err(), "comma-bearing project names must be rejected");
+}
+
+#[test]
+fn search_and_citation_use_the_same_exact_resolved_project_list() {
+    let (server, _db) = boot("exact-projects");
     let rest = server.rest.clone();
+    let (st, search) = post_key(&rest, "/v1/search", "key-multi", json!({"query": "copper willow anvil"}));
+    assert_eq!(st, 200, "multi-project search succeeds: {search}");
+    let passage = search["passages"].as_array().and_then(|ps| {
+        ps.iter().find(|p| p["revision"].as_str() == Some("beta-r1")).cloned()
+    }).expect("the beta half of the exact resolved list must retrieve beta-r1");
+    let token = passage["citation"].as_str().expect("citation token");
+    let (cst, citation) = get_key(&rest, &format!("/v1/citations/{token}"), "key-multi");
+    assert_eq!(cst, 200, "citation authorization must use the same project sequence as search: {citation}");
 
-    let body = json!({"query": "mercury vortex cipher", "as_of": "2026-01-02"});
-    // key-comma legitimately sees its own project's secret and populates the cache.
-    let (sa, ra) = post_key(&rest, "/v1/search", "key-comma", body.clone());
-    assert_eq!(sa, 200);
-    let comma_revs: Vec<String> = ra["passages"].as_array().map(|ps| {
-        ps.iter().filter_map(|p| p["revision"].as_str().map(String::from)).collect()
-    }).unwrap_or_default();
-    assert!(comma_revs.iter().any(|r| r == "comma-secret-r1"),
-        "control: key-comma must see its own project revision, got {comma_revs:?}");
-    let (_, _) = post_key(&rest, "/v1/search", "key-comma", body.clone());
-    let (h0, _) = cache_stats(&rest);
-    assert!(h0 > 0, "control: repeat read hits the cache");
+    let (ast, alpha_search) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": "copper willow anvil"}));
+    assert_eq!(ast, 200);
+    assert!(!alpha_search.to_string().contains("beta-r1"), "control: alpha-only must not see beta-private evidence");
+}
 
-    // key-split's visibility set differs — a hit here is the confused-deputy leak.
-    let (sb, rb) = post_key(&rest, "/v1/search", "key-split", body);
-    let (h1, _) = cache_stats(&rest);
-    assert_eq!(sb, 200);
-    assert_eq!(h1, h0, "key-split must NEVER hit key-comma's entry despite the colliding join serialization (hits {h0} -> {h1})");
-    let split_body = serde_json::to_string(&rb).unwrap();
-    assert!(!split_body.contains("comma-secret-r1"),
-        "key-split has no visibility into project 'a,b' — the secret must never leak, cached or otherwise");
+#[test]
+fn comma_project_names_are_rejected_over_tier2_http() {
+    let (server, _db) = boot("comma-tier2");
+    let (st, body) = post_key(&server.rest, "/v1/lessons", "key-alpha", json!({
+        "event_id": "comma-project", "project": "bad,project", "category": "task", "scope": "ops",
+        "use_when": "Use when validating project identity",
+        "check_locally": "check the project name",
+        "what_was_tried": "submitted a comma-bearing project",
+        "outcome": "rejected",
+        "verification_status": "observed", "supports": []
+    }));
+    assert_eq!(st, 400, "comma project must be a validation error, got {st}: {body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("commas"), "error should state the comma rule: {body}");
+}
+
+#[test]
+fn storage_failure_in_eligibility_and_citations_returns_500_not_fake_results() {
+    let (server, db) = boot("failclosed-http");
+    let rest = server.rest.clone();
+    // Break the support table beneath the live server. This is an operator/
+    // storage corruption drill: the service must surface HTTP 500, never
+    // synthesize public access, grounded support, or an honest abstention.
+    let (_, pre) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": "zebra quasar lantern"}));
+    let token = pre["passages"].as_array().and_then(|ps| ps.first()).and_then(|p| p["citation"].as_str()).expect("pre-corruption citation token").to_string();
+    let corruption = ganesh_core::store::Store::open(&db).expect("core corruption connection");
+    ganesh_core::store::test_drop_supports_table(&corruption);
+    drop(corruption);
+
+    let (cs, citation) = get_key(&rest, &format!("/v1/citations/{token}"), "key-alpha");
+    assert_eq!(cs, 500, "citation open must fail closed with HTTP 500, got {cs}: {citation}");
+    assert!(!citation.to_string().contains("alpha-shared-r1"), "error response must not carry restricted content");
+
+    let (ss, search) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": "zebra quasar lantern"}));
+    assert_eq!(ss, 500, "search must fail closed with HTTP 500, got {ss}: {search}");
+    assert!(!search.to_string().contains("alpha-shared-r1"), "error response must not carry restricted content");
+
+    let (_, control) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": "cobalt ember spindle"}));
+    assert!(!control.to_string().contains("pub-r1"), "no content may leak through a broken-supports response");
 }
 
 #[test]

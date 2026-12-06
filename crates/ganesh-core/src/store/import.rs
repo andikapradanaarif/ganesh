@@ -150,6 +150,9 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
     if revision_id_invalid(&entry.revision) {
         return Err(StoreError::InvalidRevisionId { revision: entry.revision.clone() });
     }
+    if project_name_invalid(&entry.project) {
+        return Err(StoreError::InvalidProjectName { project: entry.project.clone() });
+    }
     let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
     let passages = segment::segment(text);
     let actual = citation::sha256_hex(bytes);
@@ -338,6 +341,9 @@ impl Store {
     ) -> Result<ImportOutcome, StoreError> {
         if revision_id_invalid(&entry.revision) {
             return Err(StoreError::InvalidRevisionId { revision: entry.revision.clone() });
+        }
+        if project_name_invalid(&entry.project) {
+            return Err(StoreError::InvalidProjectName { project: entry.project.clone() });
         }
         let actual = citation::sha256_hex(bytes);
         if actual != entry.sha256 {

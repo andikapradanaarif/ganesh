@@ -22,6 +22,10 @@ pub use correct::*;
 pub use value::*;
 
 
+pub(crate) fn store500(e: ganesh_core::store::StoreError) -> (StatusCode, Json<Value>) {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {e}")})))
+}
+
 /// Owner authorization result: read visibility, mutation authority, and the
 /// non-secret actor label are deliberately distinct. `projects` carries the
 /// implicit public sphere for read filtering; `owned` does not — mutation
@@ -87,7 +91,7 @@ pub async fn list_revisions_handler(
         q.scope.as_deref().unwrap_or(""),
         q.status.as_deref().unwrap_or(""),
         q.source_type.as_deref().unwrap_or(""),
-    );
+    ).map_err(store500)?;
     Ok(Json(json!({ "revisions": rows })))
 }
 
@@ -100,7 +104,7 @@ pub async fn revision_detail_handler(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let auth = authorize(&state, crate::key_from_headers(&headers, q.key.as_deref()).as_deref())?;
     let guard = crate::lock_store(&state)?;
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "").map_err(store500)?;
     let Some(row) = rows.iter().find(|r| r.revision == id) else {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
     };
@@ -125,7 +129,7 @@ pub async fn revision_timeline_handler(
     // Access rule: the timeline is visible only when the revision itself is
     // visible to this caller (or was before deletion — deleted revisions show
     // their purge events to the owner who is inspecting history).
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "").map_err(store500)?;
     let visible = rows.iter().any(|r| r.revision == id);
     let timeline = store::revision_timeline(&guard, &id);
     // Audit history uses the same access rules as the underlying material:
@@ -160,7 +164,7 @@ pub async fn withdraw_revision_handler(
     let key = crate::key_from_headers(&headers, body.key.as_deref());
     let auth = authorize(&state, key.as_deref())?;
     let guard = crate::lock_store(&state)?;
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "").map_err(store500)?;
     let orig = rows.iter().find(|r| r.revision == id);
     // Ownership-keyed mutation authority, same rule as correct/delete:
     // a share recipient must never withdraw the owner's revision.
@@ -207,7 +211,7 @@ pub async fn revoke_revision_handler(
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "project required: the project whose access is revoked"}))));
     };
     let guard = crate::lock_store(&state)?;
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "").map_err(store500)?;
     let orig = rows.iter().find(|r| r.revision == id);
     match orig {
         Some(row) if auth.owned.contains(&row.project) => {}

@@ -119,7 +119,7 @@ fn remote_only_deployment_embeds_recalls_reranks_and_watermarks_coherently() {
     //    terms with the document, so any candidate can only be dense-sourced.
     //    Identical mock vectors give every passage maximal cosine similarity.
     let cfg = ganesh_core::search::RetrievalConfig::default();
-    let (_resp, debug) = ganesh_core::search::search_debug(&store, "alpha beta gamma", "test", &cfg);
+    let (_resp, debug) = ganesh_core::search::search_debug(&store, "alpha beta gamma", "test", &cfg).expect("search");
     assert!(
         debug.candidates.iter().any(|(pid, _)| pid.starts_with("r1#p")),
         "lexically-disjoint query can only recall via dense override embeddings: {:?}",

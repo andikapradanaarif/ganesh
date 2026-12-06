@@ -178,12 +178,18 @@ pub(crate) fn search_soft(rest: &str, key: &str, question: &str, top_k: usize, a
     post_json(rest, key, "/v1/search", body).unwrap_or(json!({"status": "error"}))
 }
 
-pub(crate) fn brief(rest: &str, key: &str, project: &str, as_of: Option<&str>) -> Value {
+/// Benchmark INCOMPLETE convention: instrumentation failure means the run may
+/// look cleaner than it really was, so it can never exit as a measured success.
+pub(crate) fn instrumented_exit_code(instrument_errors: usize) -> i32 {
+    if instrument_errors > 0 { 3 } else { 0 }
+}
+
+pub(crate) fn brief(rest: &str, key: &str, project: &str, as_of: Option<&str>) -> Result<Value, String> {
     let mut body = json!({"project": project});
     if let Some(a) = as_of.filter(|s| !s.is_empty()) {
         body["as_of"] = json!(a);
     }
-    post_json(rest, key, "/v1/brief", body).unwrap_or(json!({"project": project, "checkpoints": [], "lessons": []}))
+    post_json(rest, key, "/v1/brief", body)
 }
 
 /// Open every citation surfaced in a compact brief (checkpoints and lessons)
@@ -257,4 +263,58 @@ mod tests {
     fn norm_text_collapses_case_and_whitespace() {
         assert_eq!(norm_text("  Hello\n\tWORLD  "), "hello world");
     }
+
+    fn one_shot_http(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("write response");
+            stream.flush().expect("flush response");
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn valid_empty_brief_is_ok_not_error() {
+        let (rest, handle) = one_shot_http(200, r#"{"project":"p","checkpoints":[],"lessons":[]}"#);
+        let brief = brief(&rest, "k", "p", None).expect("valid empty brief must be Ok");
+        assert_eq!(brief["project"], "p");
+        assert!(brief["checkpoints"].as_array().expect("checkpoints").is_empty());
+        assert!(brief["lessons"].as_array().expect("lessons").is_empty());
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn http_error_brief_is_error_not_empty_brief() {
+        let (rest, handle) = one_shot_http(500, r#"{"error":"boom"}"#);
+        let err = brief(&rest, "k", "p", None).expect_err("HTTP 500 must surface");
+        assert!(err.contains("http 500"), "{err}");
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn transport_error_brief_is_error_not_empty_brief() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let err = brief(&format!("http://{addr}"), "k", "p", None).expect_err("closed port must surface");
+        assert!(err.contains("transport"), "{err}");
+    }
+
+    #[test]
+    fn instrument_errors_force_incomplete_exit_three() {
+        assert_eq!(instrumented_exit_code(0), 0);
+        assert_eq!(instrumented_exit_code(1), 3);
+    }
+
 }

@@ -88,7 +88,7 @@ pub async fn correct_revision_handler(
     }
     let mut guard = crate::lock_store(&state)?;
 
-    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "");
+    let rows = store::list_revisions(&guard, &auth.projects, "", "", "", "").map_err(super::store500)?;
     let Some(orig) = rows.iter().find(|r| r.revision == id).cloned() else {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "revision not found or not visible"}))));
     };
@@ -106,7 +106,7 @@ pub async fn correct_revision_handler(
     // independent positions — never an arbitrary single successor. Correcting
     // a revision whose chain has branched is ambiguous: the owner must choose
     // a branch by posting against the chosen branch head itself.
-    let heads: Vec<String> = store::chain_heads(&guard, &id).into_iter().collect();
+    let heads: Vec<String> = store::chain_heads(&guard, &id).map_err(super::store500)?.into_iter().collect();
     if heads.len() > 1 {
         return Err((
             StatusCode::CONFLICT,
@@ -120,7 +120,7 @@ pub async fn correct_revision_handler(
     let head = heads.into_iter().next().unwrap_or_else(|| id.clone());
     if let Some(expected) = &body.expected_revision_id {
         if *expected != head {
-            let rows2 = store::list_revisions(&guard, &auth.projects, "", "", "", "");
+            let rows2 = store::list_revisions(&guard, &auth.projects, "", "", "", "").map_err(super::store500)?;
             let newer = rows2.iter().find(|r| r.revision == head);
             return Err((
                 StatusCode::CONFLICT,

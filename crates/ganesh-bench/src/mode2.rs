@@ -637,6 +637,22 @@ pub(crate) fn outcome_json(o: &Mode2QuestionOutcome) -> Value {
     })
 }
 
+
+/// A question measurement invalidated before reader invocation. The UNSCORED
+/// verdict makes ArmStats count it as instrumentation failure without letting
+/// it into the accuracy denominator.
+pub(crate) fn instrumentation_outcome(reason: String) -> Mode2QuestionOutcome {
+    Mode2QuestionOutcome {
+        answer: String::new(),
+        abstained: false,
+        correct: false,
+        verdict: "UNSCORED".to_string(),
+        judge_reason: reason,
+        reader_error: None,
+        judge_error: None,
+    }
+}
+
 pub(crate) struct Mode2QuestionInput<'a> {
     pub question: &'a str,
     pub gold_answer: &'a str,
@@ -700,12 +716,13 @@ pub(crate) struct ArmStats {
     pub per_category: std::collections::BTreeMap<String, (usize, usize)>,
 }
 impl ArmStats {
-    pub fn record_outcome(&mut self, category: &str, adversarial: bool, outcome: &Mode2QuestionOutcome) {
+    pub fn record_outcome(&mut self, category: &str, adversarial: bool, outcome: &Mode2QuestionOutcome) -> bool {
         if outcome.reader_error.is_some() || outcome.judge_error.is_some() || outcome.verdict == "UNSCORED" || outcome.verdict == "ERROR" {
             self.instrument_errors += 1;
-            return;
+            return true;
         }
         self.record(category, adversarial, outcome.correct);
+        false
     }
     pub fn record(&mut self, category: &str, adversarial: bool, correct: bool) {
         self.total += 1;
@@ -911,6 +928,18 @@ print(json.dumps({"answer": "red", "abstained": False}))
         assert_eq!(arm.correct, 0);
         assert_eq!(arm.instrument_errors, 1);
     }
+
+    #[test]
+    fn instrumentation_outcome_is_counted_but_never_scored() {
+        let out = instrumentation_outcome("brief instrumentation error: test".to_string());
+        assert_eq!(out.verdict, "UNSCORED");
+        let mut arm = ArmStats::default();
+        assert!(arm.record_outcome("cat4", false, &out));
+        assert_eq!(arm.total, 0);
+        assert_eq!(arm.correct, 0);
+        assert_eq!(arm.instrument_errors, 1);
+    }
+
     #[test]
     fn exact_smoke_judge_rejects_immediately_negated_gold() {
         assert!(!exact_judge("q", "Paris", "not Paris", false).correct);

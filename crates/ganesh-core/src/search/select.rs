@@ -304,7 +304,9 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
         match promoted {
             Some(idx) if date_scores[eligible[0]] <= 0.0 && idx != eligible[0] => {
                 selected.push(idx);
-                selected.push(eligible[0]);
+                if selected.len() < want {
+                    selected.push(eligible[0]);
+                }
             }
             Some(idx) if idx != eligible[0] => {
                 selected.push(eligible[0]);

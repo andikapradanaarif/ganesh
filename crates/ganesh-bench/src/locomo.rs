@@ -140,6 +140,14 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let mut cites_checked = 0usize;
     let mut cites_ok = 0usize;
     let mut qa_total = 0usize;
+    let qa_selected: usize = convs
+        .iter()
+        .take(max_convs)
+        .map(|conv| conv["qa"].as_array().map(|qa| qa.len()).unwrap_or(0))
+        .sum();
+    let mut qa_attempted = 0usize;
+    let mut retrieval_instrument_errors = 0usize;
+    let mut failed_questions: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
 
     for (ci, conv) in convs.iter().enumerate() {
         if ci >= max_convs {
@@ -352,13 +360,20 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         store_bytes_total += std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
         let mut server = benchutil::spawn_server(&db_path, &policy_path);
-        let brief_a = if m2.reader.is_some() {
-            let b = benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date));
-            let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
-            cites_checked += bc;
-            cites_ok += bo;
-            b
-        } else { Value::Null };
+        let (brief_a, brief_a_error) = if m2.reader.is_some() {
+            match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
+                Ok(b) => {
+                    let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
+                    cites_checked += bc;
+                    cites_ok += bo;
+                    (b, None)
+                }
+                Err(e) => {
+                    eprintln!("locomo brief failed for {sample_id}: {e}");
+                    (Value::Null, Some(e))
+                }
+            }
+        } else { (Value::Null, None) };
         let mut conv_lat: Vec<f64> = Vec::new();
         let mut conv_hits: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut conv_totals: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -370,7 +385,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         let mut qa_rows: Vec<Value> = Vec::new();
         let mut uncertain_cnt = 0usize;
 
-        for qa in conv["qa"].as_array().unwrap() {
+        for (qi, qa) in conv["qa"].as_array().unwrap().iter().enumerate() {
             let cat = qa["category"].to_string();
             let question = qa["question"].as_str().unwrap_or("");
             let evidence: Vec<String> = qa["evidence"]
@@ -386,9 +401,16 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 .unwrap_or(json!({"status": "error"}));
             let lat = t.elapsed().as_secs_f64() * 1000.0;
             conv_lat.push(lat);
-            qa_total += 1;
+            qa_attempted += 1;
 
-            let status = resp["status"].as_str().unwrap_or("?");
+            let status = resp["status"].as_str().unwrap_or("error");
+            let valid_response = matches!(status, "ok" | "insufficient_context" | "conflicting_evidence");
+            if valid_response {
+                qa_total += 1;
+            } else {
+                retrieval_instrument_errors += 1;
+                failed_questions.insert((ci, qi));
+            }
             let confidence = resp["confidence"].as_str().unwrap_or("");
             if confidence == "uncertain" {
                 uncertain_cnt += 1;
@@ -423,7 +445,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 resp.clone()
             };
 
-            if cat == "5" {
+            if cat == "5" && valid_response {
                 abstain_total += 1;
                 if status == "insufficient_context" {
                     abstain_correct += 1;
@@ -455,32 +477,49 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 let label = cat_label(&qa["category"]);
                 let adversarial = label == "cat5";
                 let gold = gold_answer(&qa["answer"]);
-                let out = mode2::evaluate_question(
-                    m2,
-                    mode2::Mode2QuestionInput {
-                        question,
-                        gold_answer: &gold,
-                        is_adversarial: adversarial,
-                        category: &label,
-                        as_of: &max_date,
-                    },
-                    &reader_resp,
-                    &brief_a,
-                    &mut acct,
-                );
-                arm_a.record_outcome(&label, adversarial, &out);
+                let reader_status = reader_resp["status"].as_str().unwrap_or("error");
+                let reader_valid = matches!(reader_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let out = if !valid_response {
+                    mode2::instrumentation_outcome("search instrumentation error: no valid retrieval response".to_string())
+                } else if !reader_valid {
+                    mode2::instrumentation_outcome("search instrumentation error: no valid soft retrieval response".to_string())
+                } else if let Some(err) = &brief_a_error {
+                    mode2::instrumentation_outcome(format!("brief instrumentation error: {err}"))
+                } else {
+                    mode2::evaluate_question(
+                        m2,
+                        mode2::Mode2QuestionInput {
+                            question,
+                            gold_answer: &gold,
+                            is_adversarial: adversarial,
+                            category: &label,
+                            as_of: &max_date,
+                        },
+                        &reader_resp,
+                        &brief_a,
+                        &mut acct,
+                    )
+                };
+                if arm_a.record_outcome(&label, adversarial, &out) {
+                    failed_questions.insert((ci, qi));
+                }
                 row["mode2"] = json!({"verbatim-only": mode2::outcome_json(&out)});
             }
+            if !valid_response {
+                row["instrument_error"] = json!("invalid retrieval response");
+            }
             qa_rows.push(row);
-            *conv_totals.entry(cat.clone()).or_default() += 1;
-            if r10 {
-                *conv_hits.entry(format!("{cat}|r10")).or_default() += 1;
-            }
-            if r5 {
-                *conv_hits.entry(format!("{cat}|r5")).or_default() += 1;
-            }
-            if r3 {
-                *conv_hits.entry(format!("{cat}|r3")).or_default() += 1;
+            if valid_response {
+                *conv_totals.entry(cat.clone()).or_default() += 1;
+                if r10 {
+                    *conv_hits.entry(format!("{cat}|r10")).or_default() += 1;
+                }
+                if r5 {
+                    *conv_hits.entry(format!("{cat}|r5")).or_default() += 1;
+                }
+                if r3 {
+                    *conv_hits.entry(format!("{cat}|r3")).or_default() += 1;
+                }
             }
         }
 
@@ -507,10 +546,18 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         }
 
         if m2.reader.is_some() && m2.consolidator.is_some() {
-            let brief_b = benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date));
-            let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief_b);
-            cites_checked += bc;
-            cites_ok += bo;
+            let (brief_b, brief_b_error) = match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
+                Ok(b) => {
+                    let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
+                    cites_checked += bc;
+                    cites_ok += bo;
+                    (b, None)
+                }
+                Err(e) => {
+                    eprintln!("locomo consolidated brief failed for {sample_id}: {e}");
+                    (Value::Null, Some(e))
+                }
+            };
             for (qi, qa) in conv["qa"].as_array().unwrap().iter().enumerate() {
                 let question = qa["question"].as_str().unwrap_or("");
                 let t = Instant::now();
@@ -522,20 +569,30 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 let label = cat_label(&qa["category"]);
                 let adversarial = label == "cat5";
                 let gold = gold_answer(&qa["answer"]);
-                let out = mode2::evaluate_question(
-                    m2,
-                    mode2::Mode2QuestionInput {
-                        question,
-                        gold_answer: &gold,
-                        is_adversarial: adversarial,
-                        category: &label,
-                        as_of: &max_date,
-                    },
-                    &resp,
-                    &brief_b,
-                    &mut acct,
-                );
-                arm_b.record_outcome(&label, adversarial, &out);
+                let resp_status = resp["status"].as_str().unwrap_or("error");
+                let resp_valid = matches!(resp_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let out = if !resp_valid {
+                    mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
+                } else if let Some(err) = &brief_b_error {
+                    mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
+                } else {
+                    mode2::evaluate_question(
+                        m2,
+                        mode2::Mode2QuestionInput {
+                            question,
+                            gold_answer: &gold,
+                            is_adversarial: adversarial,
+                            category: &label,
+                            as_of: &max_date,
+                        },
+                        &resp,
+                        &brief_b,
+                        &mut acct,
+                    )
+                };
+                if arm_b.record_outcome(&label, adversarial, &out) {
+                    failed_questions.insert((ci, qi));
+                }
                 qa_rows[qi]["mode2"]["consolidated+verbatim"] = mode2::outcome_json(&out);
             }
         }
@@ -574,9 +631,15 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let mean = global_lat.iter().sum::<f64>() / global_lat.len().max(1) as f64;
     let p50 = global_lat.get(global_lat.len() / 2).copied().unwrap_or(0.0);
     let p95 = global_lat.get((global_lat.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
+    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors;
     report["aggregate"] = json!({
         "categories": cat_stats,
         "qa_total": qa_total,
+        "questions_selected": qa_selected,
+        "questions_attempted": qa_attempted,
+        "questions_scored": qa_total,
+        "questions_failed_instrumentation": failed_questions.len(),
+        "instrument_errors": instrument_errors_total,
         "latency_mean_ms": mean,
         "latency_p50_ms": p50,
         "latency_p95_ms": p95,
@@ -618,7 +681,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
     }
     println!("locomo report written to {out_path}");
-    0
+    benchutil::instrumented_exit_code(instrument_errors_total)
 }
 
 
@@ -710,6 +773,11 @@ print(json.dumps({
         assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out1.to_str().unwrap(), "", &m1), 0);
         let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
         assert_eq!(r1["provider_calls"], json!(0));
+        assert_eq!(r1["aggregate"]["questions_selected"], json!(2));
+        assert_eq!(r1["aggregate"]["questions_attempted"], json!(2));
+        assert_eq!(r1["aggregate"]["questions_scored"], json!(2));
+        assert_eq!(r1["aggregate"]["questions_failed_instrumentation"], json!(0));
+        assert_eq!(r1["aggregate"]["instrument_errors"], json!(0));
 
         let runtime = Mode2Runtime {
             reader: Some(Transport::Command(reader.clone())),

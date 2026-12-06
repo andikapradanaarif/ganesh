@@ -27,7 +27,7 @@ pub fn validate_support(store: &Store, sup: &str, caller_projects: &[String]) ->
 /// eligibility in every read where the dependent can surface — the broad
 /// read plus its declared scope.
 pub fn validate_support_in_scope(store: &Store, sup: &str, caller_projects: &[String], dep_scope: &str) -> Result<(), Tier2Error> {
-    let metas = crate::store::all_revision_meta(store);
+    let metas = crate::store::all_revision_meta(store)?;
     // Existence oracle elimination: nonexistent, invisible and unowned
     // targets collapse into ONE opaque error — the response must never
     // disclose whether a private revision exists or which project owns it.
@@ -35,10 +35,10 @@ pub fn validate_support_in_scope(store: &Store, sup: &str, caller_projects: &[St
     let Some(meta) = metas.iter().find(|m| m.revision == sup) else {
         return Err(unusable());
     };
-    if !crate::store::visible_to(store, meta, caller_projects) {
+    if !crate::store::visible_to(store, meta, caller_projects)? {
         return Err(unusable());
     }
-    if crate::store::is_tier2(store, sup) {
+    if crate::store::is_tier2(store, sup)? {
         // Tier-2 supports are a TYPE error, not an existence question — the
         // revision is caller-visible at this point, so naming the constraint
         // discloses nothing. Grounding must bottom out in tier-1 evidence.
@@ -60,12 +60,12 @@ pub fn validate_support_in_scope(store: &Store, sup: &str, caller_projects: &[St
     // withdrawn, revoked or temporally inactive EVERYWHERE — world-state
     // that may yet change (a correction chain can grow, temporal activity
     // can arrive), so it keeps the opaque ordering-transient template.
-    let broad = crate::store::eligible_revisions(store, caller_projects, &as_of, "");
+    let broad = crate::store::eligible_revisions(store, caller_projects, &as_of, "")?;
     if !broad.contains_key(sup) {
         return Err(unusable());
     }
     if !dep_scope.is_empty() {
-        let scoped = crate::store::eligible_revisions(store, caller_projects, &as_of, dep_scope);
+        let scoped = crate::store::eligible_revisions(store, caller_projects, &as_of, dep_scope)?;
         if !scoped.contains_key(sup) {
             // The revision is caller-visible and alive in the broad read, so
             // naming the scope-ineligibility discloses nothing the caller
@@ -92,7 +92,7 @@ pub fn validate_support_in_scope(store: &Store, sup: &str, caller_projects: &[St
 /// (authority >= 1). `require_tier2` restricts checkpoint/lesson supersession
 /// to same-tier targets; evidence supersedes tier-1 only.
 fn validate_supersedes(store: &Store, target: &str, require_tier2: bool, owned: &[String], req_project: &str, expected_kind: Option<&str>) -> Result<(), Tier2Error> {
-    let metas = crate::store::all_revision_meta(store);
+    let metas = crate::store::all_revision_meta(store)?;
     // Same anti-oracle contract as validate_support: nonexistent, invisible,
     // cross-project and unowned targets are ONE opaque failure. Mutation
     // authority is invisible-resource-indistinguishable — the caller learns
@@ -127,7 +127,7 @@ fn validate_supersedes(store: &Store, target: &str, require_tier2: bool, owned: 
             "supersedes target {target} is not the chain head: supersede the terminal revision instead"
         )));
     }
-    let tier2 = crate::store::is_tier2(store, target);
+    let tier2 = crate::store::is_tier2(store, target)?;
     if require_tier2 && !tier2 {
         return Err(Tier2Error::Conflict(format!(
             "supersedes target {target} is tier-1: agent writes never mutate tier-1"
@@ -210,6 +210,9 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
     if !valid_event_id(&spec.event_id) {
         return Err(Tier2Error::Validation("event_id must be non-empty, <= 200 chars, [A-Za-z0-9._-]".into()));
     }
+    if crate::store::project_name_invalid(&spec.project) {
+        return Err(Tier2Error::Validation("project names must not contain commas".into()));
+    }
     if !owned.iter().any(|p| p == &spec.project) {
         return Err(Tier2Error::Ownership(format!("caller does not own project {}", spec.project)));
     }
@@ -265,6 +268,9 @@ pub fn write_evidence(store: &mut Store, spec: &EvidenceSpec, actor: &str, owned
 pub fn write_checkpoint(store: &mut Store, spec: &CheckpointSpec, actor: &str, owned: &[String], _caller_projects: &[String]) -> Result<WriteReceipt, Tier2Error> {
     if !valid_event_id(&spec.event_id) {
         return Err(Tier2Error::Validation("event_id must be non-empty, <= 200 chars, [A-Za-z0-9._-]".into()));
+    }
+    if crate::store::project_name_invalid(&spec.project) {
+        return Err(Tier2Error::Validation("project names must not contain commas".into()));
     }
     if !owned.iter().any(|p| p == &spec.project) {
         return Err(Tier2Error::Ownership(format!("caller does not own project {}", spec.project)));
@@ -375,6 +381,9 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
     if !valid_event_id(&spec.event_id) {
         return Err(Tier2Error::Validation("event_id must be non-empty, <= 200 chars, [A-Za-z0-9._-]".into()));
     }
+    if crate::store::project_name_invalid(&spec.project) {
+        return Err(Tier2Error::Validation("project names must not contain commas".into()));
+    }
     if !owned.iter().any(|p| p == &spec.project) {
         return Err(Tier2Error::Ownership(format!("caller does not own project {}", spec.project)));
     }
@@ -454,6 +463,9 @@ pub fn write_lesson(store: &mut Store, spec: &LessonSpec, actor: &str, owned: &[
         &format!("Lesson ({})", spec.category),
         &revision, &bytes, &spec.project, &spec.scope, "lesson", &occurred, actor,
     );
+    if spec.audience.iter().any(|p| crate::store::project_name_invalid(p)) {
+        return Err(Tier2Error::Validation("audience project names must not contain commas".into()));
+    }
     entry.audience = spec.audience.join(",");
     entry.supersedes = spec.supersedes.clone().filter(|s| !s.is_empty());
     entry.supersede_mode = if entry.supersedes.is_some() { "full".to_string() } else { String::new() };
