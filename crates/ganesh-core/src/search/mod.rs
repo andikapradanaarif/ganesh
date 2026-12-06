@@ -3,8 +3,12 @@ use crate::store::{permitted, Store};
 use crate::types::SearchResponse;
 
 pub mod tokenize;
+mod typo;
 pub mod recall;
 pub mod select;
+mod select_date;
+mod select_finish;
+mod select_hits;
 mod conflict;
 #[cfg(test)]
 mod tests;
@@ -58,6 +62,8 @@ pub struct RetrievalConfig {
     pub context_chain: bool,
     /// Experiment E (issue #169): action-aware positive support.
     pub action_check: bool,
+    /// Opt-in soft abstention; strict default false keeps frozen gates identical.
+    pub include_abstained_passages: bool,
 }
 
 
@@ -121,7 +127,7 @@ pub fn fetch_phase(
     // against citation opens and defeat the concurrency split). fetch_phase
     // only consumes the vector.
     (
-        CorpusView::fetch(store, &terms, qvec, &cfg2, projects, as_of, query_scope),
+        CorpusView::fetch(store, query, &terms, qvec, &cfg2, projects, as_of, query_scope),
         cfg2,
     )
 }
@@ -162,9 +168,10 @@ pub fn search_full(
             qa_margin: None,
             idf_union_coverage: None,
             qa_passages: None,
+            abstention_reasons: vec![],
         };
     }
-    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
+    match CorpusView::fetch(store, query, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
         Some(view) => evaluate_phase(&view, query, as_of, &cfg2),
         None => SearchResponse {
             status: "insufficient_context".to_string(),
@@ -176,6 +183,7 @@ pub fn search_full(
             qa_margin: None,
             idf_union_coverage: None,
             qa_passages: None,
+            abstention_reasons: vec![],
         },
     }
 }
@@ -206,13 +214,14 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         qa_margin: None,
         idf_union_coverage: None,
             qa_passages: None,
+            abstention_reasons: vec![],
     };
     if terms.is_empty() || !permitted(caller, "public") {
         return (empty, empty_debug(&terms));
     }
     let projects = vec!["public".to_string()];
     let now = crate::types::now_iso();
-    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "") {
+    match CorpusView::fetch(store, query, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "") {
         Some(view) => {
             let (mut r, d) = evaluate(&view, query, caller, cfg);
             r.effective_time = now;
@@ -236,6 +245,7 @@ impl Default for RetrievalConfig {
             proposition_check: std::env::var("GANESH_PROPOSITION_CHECK").map(|v| v != "0").unwrap_or(true),
             context_chain: std::env::var("GANESH_CONTEXT_CHAIN").map(|v| v != "0").unwrap_or(true),
             action_check: std::env::var("GANESH_ACTION_CHECK").map(|v| v != "0").unwrap_or(true),
+            include_abstained_passages: false,
         }
     }
 }

@@ -361,7 +361,8 @@ async fn search_handler(
     let explicit_scope = req.scope.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let query = req.query.clone();
     let as_of2 = as_of.clone();
-    let cfg = state.config.clone();
+    let mut cfg = state.config.clone();
+    cfg.include_abstained_passages = req.include_abstained_passages;
     let state2 = Arc::clone(&state);
     let response = tokio::task::spawn_blocking(move || -> Result<ganesh_core::types::SearchResponse, LockErr> {
         // Lock only for the store-backed candidate fetch; neural inference
@@ -386,6 +387,7 @@ async fn search_handler(
             qa_margin: None,
             idf_union_coverage: None,
             qa_passages: None,
+            abstention_reasons: vec![],
         };
         // Scope resolution and the cache validity token share one short
         // lock: the token must describe exactly the store state the scope
@@ -407,7 +409,7 @@ async fn search_handler(
         // version, query, sorted resolved projects, as_of, scope, top_k and
         // active model identities. Delivery telemetry is outside this
         // boundary (the handler records it identically for hits and misses).
-        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, &state2.model_identities);
+        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, req.include_abstained_passages, &state2.model_identities);
         if let Some(cached) = state2.qcache.get(&cache_key) {
             return Ok(cached);
         }
@@ -433,7 +435,7 @@ async fn search_handler(
                 (fs, live_token)
             };
             token = fetch_token;
-            cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, &state2.model_identities);
+            cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, &state2.model_identities);
             // A concurrent request may already have computed this generation:
             // a hit here is exact, and costs one hash lookup.
             if let Some(cached) = state2.qcache.get(&cache_key) {

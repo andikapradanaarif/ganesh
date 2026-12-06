@@ -1195,6 +1195,83 @@ fn cache_stats(rest: &str) -> (u64, u64) {
 }
 
 #[test]
+fn soft_abstention_is_opt_in_scoped_and_cache_isolated() {
+    let (server, _db) = boot("soft-abstain");
+    let rest = server.rest.clone();
+    // Three indexed terms bind retrieval to the private alpha passage; the
+    // two absent detail terms make acceptance abstain even though eligible
+    // evidence was selected. Strict mode must hide it; soft mode may expose it
+    // only as explicitly uncertain insufficient_context.
+    let query = "nebula harpoon fixture zzzmissing qqmissing";
+    let strict_body = json!({"query": query, "as_of": "2026-01-02"});
+    let soft_body = json!({"query": query, "as_of": "2026-01-02", "include_abstained_passages": true});
+
+    let (ss, strict) = post_key(&rest, "/v1/search", "key-alpha", strict_body.clone());
+    assert_eq!(ss, 200);
+    assert_eq!(strict["status"], json!("insufficient_context"));
+    assert_eq!(strict["confidence"], json!("insufficient_context"));
+    assert_eq!(strict["passages"].as_array().map(|p| p.len()), Some(0), "strict default must stay hard-abstained: {strict}");
+    assert!(strict.get("abstention_reasons").is_none(), "empty reasons are omitted from the strict wire shape");
+
+    let (ts, soft) = post_key(&rest, "/v1/search", "key-alpha", soft_body.clone());
+    assert_eq!(ts, 200);
+    assert_eq!(soft["status"], json!("insufficient_context"));
+    assert_eq!(soft["confidence"], json!("uncertain"));
+    let passages = soft["passages"].as_array().expect("soft passages array");
+    assert!(!passages.is_empty(), "soft mode must attach selected eligible evidence: {soft}");
+    assert!(passages.iter().any(|p| p["revision"] == "alpha-private-r1"));
+    assert!(soft["abstention_reasons"].as_array().is_some_and(|r| !r.is_empty()), "soft response should explain acceptance failure: {soft}");
+    for p in passages {
+        let token = p["citation"].as_str().expect("citation token");
+        let (cs, citation) = get_key(&rest, &format!("/v1/citations/{token}"), "key-alpha");
+        assert_eq!(cs, 200, "soft-abstained citation must remain openable: {citation}");
+    }
+
+    // Cache isolation: interleaving strict and soft repeats must hit only the
+    // matching variant while preserving each variant's distinct payload.
+    let (h0, _) = cache_stats(&rest);
+    let (_, strict2) = post_key(&rest, "/v1/search", "key-alpha", strict_body);
+    let (_, soft2) = post_key(&rest, "/v1/search", "key-alpha", soft_body);
+    let (h1, _) = cache_stats(&rest);
+    assert!(h1 >= h0 + 2, "both variants must repeat as cache hits ({h0}->{h1})");
+    assert_eq!(serde_json::to_string(&strict).unwrap(), serde_json::to_string(&strict2).unwrap());
+    assert_eq!(serde_json::to_string(&soft).unwrap(), serde_json::to_string(&soft2).unwrap());
+    assert_ne!(serde_json::to_string(&strict2).unwrap(), serde_json::to_string(&soft2).unwrap());
+
+    // The same soft request as beta must not receive alpha-private evidence,
+    // even after alpha's soft response has populated the cache.
+    let (bs, beta) = post_key(&rest, "/v1/search", "key-beta", json!({"query": query, "as_of": "2026-01-02", "include_abstained_passages": true}));
+    assert_eq!(bs, 200);
+    assert!(!serde_json::to_string(&beta).unwrap().contains("alpha-private-r1"), "soft abstention must never widen visibility: {beta}");
+}
+
+#[test]
+fn typo_recovery_is_soft_only_and_eligible_vocabulary_only() {
+    let (server, _db) = boot("typo-privacy");
+    let rest = server.rest.clone();
+    // `harpon` is one edit from the alpha-private vocabulary word `harpoon`.
+    // Without correction there is no lexical candidate at all; a soft response
+    // carrying alpha-private evidence therefore proves correction happened.
+    // The two missing detail terms keep acceptance abstained, which is exactly
+    // the recovery envelope this feature serves.
+    let q = "harpon zzzmissing qqmissing";
+    let strict = json!({"query": q, "as_of": "2026-01-02"});
+    let soft = json!({"query": q, "as_of": "2026-01-02", "include_abstained_passages": true});
+    let (_, sr) = post_key(&rest, "/v1/search", "key-alpha", strict);
+    assert_eq!(sr["passages"].as_array().map(|p| p.len()), Some(0), "strict retrieval never typo-corrects: {sr}");
+    let (_, ar) = post_key(&rest, "/v1/search", "key-alpha", soft.clone());
+    assert_eq!(ar["status"], json!("insufficient_context"));
+    assert!(serde_json::to_string(&ar).unwrap().contains("alpha-private-r1"), "eligible vocabulary must correct harpon->harpoon: {ar}");
+    assert_eq!(ar["query"], json!(q), "the wire query remains the user's original spelling");
+
+    // Beta's eligible corpus does not contain `harpoon`; the alpha-private
+    // vocabulary must neither correct the token nor leak the passage.
+    let (_, br) = post_key(&rest, "/v1/search", "key-beta", soft);
+    assert!(!serde_json::to_string(&br).unwrap().contains("alpha-private-r1"), "private vocabulary leaked into beta recovery: {br}");
+    assert!(!serde_json::to_string(&br).unwrap().contains("harpoon"), "beta response must not even reveal the private vocabulary term: {br}");
+}
+
+#[test]
 fn query_cache_hit_is_byte_identical_and_counted() {
     let (server, _db) = boot("qcache-hit");
     let rest = server.rest.clone();

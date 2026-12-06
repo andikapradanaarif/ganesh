@@ -43,6 +43,16 @@ fn normalize_date(s: &str) -> String {
     }
 }
 
+fn turn_text_with_blip(turn: &Value) -> String {
+    let body = turn["text"].as_str().unwrap_or("");
+    let caption = turn["blip_caption"].as_str().unwrap_or("").trim();
+    if caption.is_empty() {
+        body.to_string()
+    } else {
+        format!("{body} [Image: {caption}]")
+    }
+}
+
 fn gold_answer(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -92,6 +102,11 @@ fn locomo_arm_json(arm: &mode2::ArmStats) -> Value {
 pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read locomo data");
     let convs: Vec<Value> = serde_json::from_str(&raw).expect("parse locomo");
+    let win_words_env: usize = std::env::var("GANESH_LOCO_WIN_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ingest_digest = ganesh_core::citation::sha256_hex(
+        format!("locomo-ingest-v2-blips|{win_words_env}|{}|{raw}", ganesh_core::embed::model_hash()).as_bytes()
+    );
+    let ingest_key = &ingest_digest[..16];
     let tmp = tempfile::tempdir().expect("tmpdir");
     let snap_dir = tmp.path().join("snapshots");
     std::fs::create_dir_all(&snap_dir).unwrap();
@@ -160,8 +175,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             for t in turns {
                 let dia = t["dia_id"].as_str().unwrap_or("");
                 let speaker = t["speaker"].as_str().unwrap_or("");
-                let body = t["text"].as_str().unwrap_or("");
-                let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
+                let body = turn_text_with_blip(t);
+                let anchored = ganesh_core::temporal::anchor_relative_dates(&body, &date);
                 consolidation_text.push_str(&format!("[{dia}] [{date}] {speaker}: {anchored}\n"));
             }
             consolidation_text.push('\n');
@@ -193,8 +208,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     for t in &turns[start..end] {
                         let dia = t["dia_id"].as_str().unwrap_or("");
                         let speaker = t["speaker"].as_str().unwrap_or("");
-                        let body = t["text"].as_str().unwrap_or("");
-                        let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
+                        let body = turn_text_with_blip(t);
+                        let anchored = ganesh_core::temporal::anchor_relative_dates(&body, &date);
                         text.push_str(&format!("[{dia}] [{date}] {speaker}: {anchored}\n"));
                     }
                     text.push('\n');
@@ -210,8 +225,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 for t in turns {
                     let dia = t["dia_id"].as_str().unwrap_or("");
                     let speaker = t["speaker"].as_str().unwrap_or("");
-                    let body = t["text"].as_str().unwrap_or("");
-                    let anchored = ganesh_core::temporal::anchor_relative_dates(body, &date);
+                    let body = turn_text_with_blip(t);
+                    let anchored = ganesh_core::temporal::anchor_relative_dates(&body, &date);
                     let hdr = format!("[{dia}] [{date}] {speaker}: ");
                     let words: Vec<&str> = anchored.split_whitespace().collect();
                     let hdr_words = hdr.split_whitespace().count() + 2;
@@ -296,7 +311,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
 
         // Ingest + index (timed).
         let t0 = Instant::now();
-        let db_path = tmp.path().join(format!("{sample_id}.db"));
+        let db_path = tmp.path().join(format!("{sample_id}-{ingest_key}.db"));
         let policy_path = tmp.path().join(format!("{sample_id}-policy.json"));
         std::fs::write(
             &policy_path,
@@ -310,7 +325,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         let cached = if cache_dir.is_empty() {
             None
         } else {
-            let p = std::path::PathBuf::from(cache_dir).join(format!("{sample_id}.db"));
+            let p = std::path::PathBuf::from(cache_dir).join(format!("{sample_id}-{ingest_key}.db"));
             if p.exists() {
                 std::fs::copy(&p, &db_path).expect("copy cached db");
                 Some(p)
@@ -328,7 +343,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             drop(store);
             if !cache_dir.is_empty() {
                 std::fs::create_dir_all(cache_dir).ok();
-                std::fs::copy(&db_path, std::path::PathBuf::from(cache_dir).join(format!("{sample_id}.db"))).ok();
+                std::fs::copy(&db_path, std::path::PathBuf::from(cache_dir).join(format!("{sample_id}-{ingest_key}.db"))).ok();
             }
         } else {
             println!("conv {sample_id}: using cached ingest");
@@ -397,6 +412,17 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 cites_ok += o;
             }
 
+            // Mode-1 recall/latency above deliberately remains the strict
+            // default retrieval contract. Mode-2 reader evaluation is the
+            // explicit opt-in consumer of soft abstention, so issue a second
+            // soft search only when a reader is active rather than changing
+            // the Mode-1 measurement.
+            let reader_resp = if m2.reader.is_some() {
+                benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&max_date), true)
+            } else {
+                resp.clone()
+            };
+
             if cat == "5" {
                 abstain_total += 1;
                 if status == "insufficient_context" {
@@ -438,7 +464,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                         category: &label,
                         as_of: &max_date,
                     },
-                    &resp,
+                    &reader_resp,
                     &brief_a,
                     &mut acct,
                 );
@@ -488,7 +514,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             for (qi, qa) in conv["qa"].as_array().unwrap().iter().enumerate() {
                 let question = qa["question"].as_str().unwrap_or("");
                 let t = Instant::now();
-                let resp = benchutil::search(&server.rest, "owner-key", question, top_k.max(10), Some(&max_date));
+                let resp = benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&max_date), true);
                 conv_lat.push(t.elapsed().as_secs_f64() * 1000.0);
                 let (c, o) = benchutil::verify_citations(&server.rest, "owner-key", &resp);
                 cites_checked += c;
@@ -546,11 +572,13 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
 
     global_lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mean = global_lat.iter().sum::<f64>() / global_lat.len().max(1) as f64;
+    let p50 = global_lat.get(global_lat.len() / 2).copied().unwrap_or(0.0);
     let p95 = global_lat.get((global_lat.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
     report["aggregate"] = json!({
         "categories": cat_stats,
         "qa_total": qa_total,
         "latency_mean_ms": mean,
+        "latency_p50_ms": p50,
         "latency_p95_ms": p95,
         "ingest_total_ms": ingest_total_ms,
         "store_bytes_total": store_bytes_total,
@@ -605,6 +633,18 @@ mod tests {
         std::fs::write(&p, body).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn blip_caption_is_preserved_verbatim_in_turn_text() {
+        let turn = json!({"text":"Look at this.", "blip_caption":"a red kite over the beach"});
+        let body = turn_text_with_blip(&turn);
+        assert_eq!(body, "Look at this. [Image: a red kite over the beach]");
+        let transcript = format!("Conversation test session_1 on 2023-05-08\n\n[D1] [2023-05-08] Alice: {body}\n");
+        let passages = ganesh_core::segment::segment(&transcript);
+        assert!(passages.iter().any(|p| p.text.contains("[Image: a red kite over the beach]")));
+        let plain = json!({"text":"No image."});
+        assert_eq!(turn_text_with_blip(&plain), "No image.");
     }
 
     #[test]

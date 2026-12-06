@@ -44,7 +44,7 @@ Rules that keep the graph honest:
 | `store/` | SQLite schema, import, eligibility, deletion, owner queries. Submodules are crate-private; `store/mod.rs` re-exports a curated public surface. |
 | `store/schema.rs` | DDL, migrations, table creation on `Store::open` |
 | `store/import.rs` | `import_snapshot` digest verification, idempotency, typed correction import (`import_snapshot_with_tier2_meta` + `Tier2MetaWrite`) |
-| `store/eligibility.rs` | Visibility/effective-window/supersession/supports computation — in SQL before retrieval |
+| `store/eligibility.rs` | Visibility/effective-window/supersession/supports computation — assembled in Rust from indexed SQL metadata before retrieval |
 | `store/delete.rs` | Retention purge: `delete_source`, `delete_revision`, `delete_revision_with_actor`, tombstone writes |
 | `store/dense_cache.rs` | Generation-keyed flat dense matrix cache — zero per-row allocation in dense recall |
 | `store/owner_queries.rs` | Read models for the owner API (lists, audit, timelines, usage rows) |
@@ -80,7 +80,7 @@ Every PR must preserve these. They are ordered roughly by blast radius.
 
 | # | Invariant | Where enforced |
 | --- | --- | --- |
-| 1 | **Eligibility is computed in SQL before retrieval.** Ineligible passages can never reach reranking or selection, so visibility cannot leak through ranking side channels. | `store/eligibility.rs`, `search/` corpus view |
+| 1 | **Eligibility is computed in Rust before retrieval.** Ineligible passages can never reach reranking or selection, so visibility cannot leak through ranking side channels. | `store/eligibility.rs`, `search/` corpus view |
 | 2 | **Ownership ≠ visibility.** Mutation authority keys on the owning project of a revision (`revision_owner_project`), never on read visibility. Withdrawal hides a revision from listings but must not deadlock the owner's retention compliance. Oracle-free 404s hide existence from non-owners. | `owner/` mutation handlers, `store/delete.rs` |
 | 3 | **Grounding fails closed.** Deleting backing evidence leaves incoming `supports` dangling; dependents become ineligible everywhere — never silently ungrounded. Deletion never cascades into other projects' material. | `store/delete.rs`, tier-2 validation |
 | 4 | **Tombstones preserve chain linkage.** Purging an intermediate revision cannot resurrect retired content; mismatched reimport of a purged revision id is rejected forever, exact-byte reimport is the legitimate late-arrival path. | `revision_tombstones`, import digest check |

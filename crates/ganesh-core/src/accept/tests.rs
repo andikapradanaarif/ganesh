@@ -296,6 +296,70 @@ mod surgical_fix_tests {
     }
 
     #[test]
+    fn qa_verification_reaches_rank_four_only_in_wide_selection() {
+        if std::env::var("GANESH_QA_VERIFIER_MODEL_DIR").is_err() {
+            std::env::set_var(
+                "GANESH_QA_VERIFIER_MODEL_DIR",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/qa-verifier-model"),
+            );
+        }
+        if crate::qa_verify::verify_pair("probe", "probe passage text").is_none() {
+            eprintln!("qa verifier unavailable — skipping rank-4 verification assertion");
+            return;
+        }
+        let mk = |pid: &str, text: &str| (pid.to_string(), text.to_string(), String::new(), Vec::new());
+        let distractors = [
+            mk("p1", "The meeting reviewed hiking gear and trail permits."),
+            mk("p2", "A separate note discussed piano practice schedules."),
+            mk("p3", "The invoice mentioned database backup windows."),
+        ];
+        let answer = mk("p4", "The rescue bicycle is bright red.");
+        let extra = [
+            mk("p5", "The recipe used sourdough starter and flour."),
+            mk("p6", "The dashboard displayed cache latency metrics."),
+        ];
+        let mut wide = distractors.to_vec();
+        wide.push(answer.clone());
+        wide.extend(extra);
+        let terms = vec!["color".to_string(), "rescue".to_string(), "bicycle".to_string()];
+        let subject_terms = std::collections::BTreeSet::new();
+        let input = DecideInput {
+            query: "What color is the rescue bicycle?",
+            terms: &terms,
+            subject_terms: &subject_terms,
+            passages: &wide,
+            idf_union_coverage: 1.0,
+            union_coverage: 1.0,
+            top_coverage: 0.0,
+            min_idf_union_coverage: 0.75,
+            min_union_coverage: 0.0,
+            min_top_coverage: 0.0,
+            quantity_question: false,
+            quantity_unit_missing: false,
+            any_numeric_token: false,
+            quantity_binding: false,
+            dense_support: true,
+            transition_check: false,
+            proposition_check: false,
+            context_chain: true,
+            action_check: false,
+            pool_context: &[],
+        };
+        let mut trace = AcceptanceTrace::default();
+        verify_qa_extractive(&input, &mut trace);
+        assert_eq!(trace.qa_verdicts.len(), 6, "wide selection must verify rank 1-6: {:?}", trace.qa_verdicts);
+        let rank4 = trace.qa_verdicts.iter().find(|(pid, _, _, _, _)| pid == "p4").expect("rank-4 verdict");
+        assert!(rank4.1 > 0.0 && rank4.4.contains("red"), "rank-4 gold answer must be positively verified: {rank4:?}");
+
+        let narrow = distractors.to_vec();
+        let narrow_input = DecideInput { passages: &narrow, ..input };
+        let mut narrow_trace = AcceptanceTrace::default();
+        verify_qa_extractive(&narrow_input, &mut narrow_trace);
+        assert_eq!(narrow_trace.qa_verdicts.len(), 3, "strict-width selection remains capped at three");
+        assert!(!narrow_trace.qa_verdicts.iter().any(|(pid, _, _, _, _)| pid == "p4"));
+    }
+
+    #[test]
     fn planned_future_guard() {
         assert!(sentence_is_planned("NASA plans to deorbit the station in 2030."));
         assert!(sentence_is_planned("Artemis III, scheduled for late 2027, is planned to test a lander."));

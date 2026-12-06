@@ -412,7 +412,7 @@ fn parse_reader_output(raw: &str) -> Result<ReaderOutcome, String> {
     Ok(ReaderOutcome { answer: trimmed.to_string(), abstained: abstention_text(trimmed), error: None })
 }
 
-const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer concisely using ONLY the retrieved passages and brief supplied in the JSON input. Never use outside knowledge. If retrieval_status is \"insufficient_context\", or the supplied evidence does not actually answer the question, respond exactly INSUFFICIENT_CONTEXT. Do not speculate.";
+const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer concisely using ONLY the retrieved passages and brief supplied in the JSON input. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. You may make straightforward grounded deductions from explicit passage facts, but never invent unmentioned personal events or facts.";
 
 pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brief: &Value) -> Value {
     let passages = response["passages"]
@@ -435,6 +435,7 @@ pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brie
         "retrieval_status": response["status"].as_str().unwrap_or("error"),
         "confidence": response["confidence"].as_str().unwrap_or(""),
         "passages": passages,
+        "abstention_reasons": response["abstention_reasons"].as_array().cloned().unwrap_or_default(),
         "brief": brief,
     })
 }
@@ -817,6 +818,63 @@ else:
         let json = parse_reader_output(r#"{"answer":"Paris","abstained":false}"#).unwrap();
         assert_eq!(json.answer, "Paris");
     }
+    #[test]
+    fn soft_abstained_reader_payload_preserves_evidence_and_reasons() {
+        let response = json!({
+            "status": "insufficient_context",
+            "confidence": "uncertain",
+            "abstention_reasons": ["idf-coverage 0.40 < 0.75"],
+            "passages": [{
+                "rank": 1,
+                "revision": "r1",
+                "section": "session",
+                "occurred_at": "2023-05-08",
+                "citation": "cit",
+                "text": "[D1] [2023-05-08] Alice: The bicycle is red."
+            }]
+        });
+        let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!({"entries": []}));
+        assert_eq!(payload["retrieval_status"], json!("insufficient_context"));
+        assert_eq!(payload["confidence"], json!("uncertain"));
+        assert_eq!(payload["passages"].as_array().map(|p| p.len()), Some(1));
+        assert_eq!(payload["passages"][0]["occurred_at"], json!("2023-05-08"));
+        assert_eq!(payload["abstention_reasons"][0], json!("idf-coverage 0.40 < 0.75"));
+    }
+
+    #[test]
+    fn reader_system_and_transport_evaluate_soft_abstained_passages() {
+        assert!(READER_SYSTEM.contains("even when retrieval_status is \"insufficient_context\""));
+        assert!(READER_SYSTEM.contains("Resolve relative dates"));
+        assert!(READER_SYSTEM.contains("grounded deductions"));
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("soft_reader.py");
+        std::fs::write(&script, r#"#!/usr/bin/env python3
+import json, sys
+d = json.load(sys.stdin)
+assert d["retrieval_status"] == "insufficient_context"
+assert len(d["passages"]) == 1
+assert "red" in d["passages"][0]["text"]
+print(json.dumps({"answer": "red", "abstained": False}))
+"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = Mode2Runtime { reader: Some(Transport::Command(script.to_string_lossy().to_string())), judge: None, consolidator: None };
+        let mut acct = ProviderAccounting::default();
+        let response = json!({
+            "status": "insufficient_context",
+            "confidence": "uncertain",
+            "passages": [{"rank":1,"revision":"r","section":"","occurred_at":"2023-05-08","citation":"c","text":"The bicycle is red."}]
+        });
+        let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!(null));
+        let out = invoke_reader(&runtime, &payload, &mut acct);
+        assert_eq!(out.answer, "red");
+        assert!(!out.abstained);
+        assert!(out.error.is_none(), "{:?}", out.error);
+    }
+
     #[test]
     fn exact_judge_handles_containment_and_abstention() {
         assert!(exact_judge("q", "15 days", "I spent 15 days there", false).correct);

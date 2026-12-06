@@ -7,6 +7,7 @@ use std::fmt;
 // accident. SQLite is an implementation detail of this module tree.
 mod schema;
 mod dense_cache;
+mod passage_counts;
 mod import;
 mod eligibility;
 mod delete;
@@ -69,6 +70,9 @@ impl std::error::Error for SqliteError {}
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(SqliteError),
+    /// Revision identifiers become passage-id prefixes (`revision#pN`), so
+    /// separators and ASCII control characters are outside the typed identity alphabet.
+    InvalidRevisionId { revision: String },
     /// Lifecycle window dates must be real calendar dates — malformed strings
     /// silently corrupt visibility ordering because windows compare lexicographically.
     InvalidLifecycleDate { revision: String, field: String, value: String },
@@ -94,6 +98,9 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Sqlite(e) => write!(f, "sqlite: {}", e.0),
+            StoreError::InvalidRevisionId { revision } => {
+                write!(f, "invalid revision id {revision:?}: `#` and ASCII control characters are not allowed")
+            }
             StoreError::InvalidLifecycleDate { revision, field, value } => {
                 write!(f, "invalid lifecycle date for {revision}: {field} = {value:?} is not a real calendar date")
             }
@@ -138,6 +145,10 @@ pub enum ImportOutcome {
 
 
 
+pub(crate) type EligibilityCacheKey = (u64, i64, Vec<String>, String, String);
+pub(crate) type PassageCountCache = Option<passage_counts::RevisionPassageCounts>;
+pub(crate) type EligibilityCacheEntry = (EligibilityCacheKey, std::collections::HashMap<String, RevisionMeta>);
+
 pub struct Store {
     pub(crate) conn: Connection,
     /// Content-mutation generation (issue #228): bumped by every write that
@@ -151,6 +162,8 @@ pub struct Store {
     pub(crate) mutation_gen: std::cell::Cell<u64>,
     /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
     pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,
+    pub(crate) eligibility_cache: std::cell::RefCell<Vec<EligibilityCacheEntry>>,
+    pub(crate) passage_count_cache: std::cell::RefCell<PassageCountCache>,
 }
 
 impl Store {
@@ -160,6 +173,9 @@ impl Store {
     /// rusqlite is encapsulated here, so no write can bypass them.
     pub(crate) fn note_content_mutation(&self) {
         self.mutation_gen.set(self.mutation_gen.get() + 1);
+        self.dense_cache.borrow_mut().take();
+        self.eligibility_cache.borrow_mut().clear();
+        self.passage_count_cache.borrow_mut().take();
     }
 
     /// Cache-validity token for derived read caches: the local mutation

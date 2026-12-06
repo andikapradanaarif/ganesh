@@ -1,6 +1,10 @@
 use crate::citation;
 use crate::segment;
 use crate::types::ManifestEntry;
+pub(crate) fn revision_id_invalid(revision: &str) -> bool {
+    revision.contains('#') || revision.chars().any(|c| c.is_ascii_control())
+}
+
 use rusqlite::{params, Connection};
 use super::*;
 
@@ -329,6 +333,9 @@ impl Store {
         extra: Option<(&str, &str)>,
         tier2_meta: Option<Tier2MetaWrite>,
     ) -> Result<ImportOutcome, StoreError> {
+        if revision_id_invalid(&entry.revision) {
+            return Err(StoreError::InvalidRevisionId { revision: entry.revision.clone() });
+        }
         let actual = citation::sha256_hex(bytes);
         if actual != entry.sha256 {
             return Err(StoreError::DigestMismatch {

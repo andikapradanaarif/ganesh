@@ -97,11 +97,13 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
         } else {
             None
         };
-        // QA verification is a sequential cross-encoder pass per passage;
-        // capping at the top-3 keeps top_k > 3 retrieval (multi-hop evidence
-        // recall) from multiplying latency, and is bit-identical whenever the
-        // selected set has three or fewer passages.
-        for (pid, verbatim, section, _) in input.passages.iter().take(3) {
+        // QA verification is a sequential cross-encoder pass per selected
+        // passage. Strict three-passage responses remain capped at three —
+        // bit-identical frozen behavior — while wider conversational reads
+        // verify up to ten selected passages so rank-4+ evidence is not
+        // invisible to acceptance.
+        let qa_limit = if input.passages.len() > 3 { input.passages.len().min(10) } else { 3 };
+        for (pid, verbatim, section, _) in input.passages.iter().take(qa_limit) {
             // The verifier input contract is title + section + text: use the
             // real source title, not a pseudo-title split out of the passage
             // id (which collapsed e.g. "sample-session_3-a1#p2" to "sample").

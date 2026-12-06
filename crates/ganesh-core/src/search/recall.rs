@@ -19,6 +19,9 @@ pub struct CorpusView {
     pub df: std::collections::HashMap<String, usize>,
     /// Total passage count backing `df`.
     pub npass: usize,
+    /// Effective lexical terms after eligible-only typo recovery (identical
+    /// to the query terms in strict/default mode).
+    pub terms: Vec<String>,
 }
 
 
@@ -63,18 +66,12 @@ pub struct CandidateRow {
 
 /// Revision component of a passage id (`revision#pN`); used by diversity
 /// capping so overlapping windows from one session cannot fill every slot.
-pub(crate) fn revision_of(passage_id: &str) -> &str {
-    passage_id.split('#').next().unwrap_or(passage_id)
-}
-
-
 /// Per-revision admission decision for diversity-capped selection: true when
 /// the revision still has budget and the admission is recorded. Purely a
 /// function of the revision count map so the capping rule is unit-testable
 /// independent of the retrieval pipeline.
-pub(crate) fn rev_cap_admits(counts: &mut std::collections::HashMap<String, usize>, passage_id: &str, max_per_rev: usize) -> bool {
-    let rev = revision_of(passage_id).to_string();
-    let n = counts.entry(rev).or_insert(0);
+pub(crate) fn rev_cap_admits(counts: &mut std::collections::HashMap<String, usize>, revision: &str, max_per_rev: usize) -> bool {
+    let n = counts.entry(revision.to_string()).or_insert(0);
     if *n >= max_per_rev {
         return false;
     }
@@ -118,8 +115,10 @@ impl CorpusView {
     /// caller's projects, inside its effective window at `as_of`, and not
     /// superseded in scope enter EITHER retriever — lexical or dense — so no
     /// restricted or retired candidate can ever reach the reranker.
+    #[allow(clippy::too_many_arguments)]
     pub fn fetch(
         store: &Store,
+        raw_query: &str,
         terms: &[String],
         qvec: Option<&[f32]>,
         cfg: &RetrievalConfig,
@@ -132,6 +131,53 @@ impl CorpusView {
             return None;
         }
 
+        // Opt-in soft-abstention typo recovery: strict/default searches never
+        // pay for or observe this pass. Both the surface vocabulary and the
+        // stemmed OOV decision are assembled only after eligibility filtering,
+        // so private-project terms cannot influence another project's
+        // corrections even as an oracle-free side channel.
+        let mut effective_terms = terms.to_vec();
+        if cfg.include_abstained_passages {
+            let mut vocab = super::typo::TypoVocabulary::default();
+            if let Ok(mut vstmt) = store.conn.prepare(
+                "SELECT f.index_text, p.text, p.section, s.title,
+                        COALESCE(r.occurred_at,''), r.source_type, r.author, p.revision
+                 FROM passages p
+                 JOIN revisions r ON p.revision = r.revision
+                 JOIN sources s ON r.article_id = s.article_id
+                 JOIN passages_fts f ON f.passage_id = p.id"
+            ) {
+                if let Ok(rows) = vstmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?, row.get::<_, String>(7)?,
+                    ))
+                }) {
+                    for (index_text, text, section, title, occurred, source_type, author, rev) in rows.flatten() {
+                        if !eligible_revs.contains_key(&rev) { continue; }
+                        let mut raw_seen = std::collections::HashSet::new();
+                        for part in [&text, &section, &title, &occurred, &source_type, &author] {
+                            for tok in crate::search::tokenize::raw_tokens(part) {
+                                if tok.len() >= 5 && tok.bytes().all(|b| b.is_ascii_alphabetic()) && raw_seen.insert(tok.clone()) {
+                                    *vocab.raw_df.entry(tok).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                        let mut stem_seen = std::collections::HashSet::new();
+                        for tok in index_text.split_whitespace() {
+                            if stem_seen.insert(tok.to_string()) {
+                                *vocab.stem_df.entry(tok.to_string()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            effective_terms = super::typo::correct_query_terms(raw_query, terms, &vocab);
+        }
+        let terms = effective_terms.as_slice();
+
         // ---- lexical recall: BM25 over FTS5, overfetched then filtered ----
         // Access-correct scanning: the FTS scan is NOT capped before
         // eligibility filtering. A fixed overfetch let ineligible (hidden,
@@ -142,25 +188,26 @@ impl CorpusView {
         // which is small at this scale.
         let q = fts_query(terms);
         let mut stmt = store.conn.prepare(
-            "SELECT passage_id, bm25(passages_fts) AS score FROM passages_fts
+            "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
+             JOIN passages p ON p.id = f.passage_id
              WHERE passages_fts MATCH ?1
-             ORDER BY score ASC, passage_id ASC",
+             ORDER BY score ASC, f.passage_id ASC",
         ).ok()?;
-        let rows = stmt
-            .query_map(rusqlite::params![q], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-            })
-            .map(|r| r.filter_map(|x| x.ok()).collect::<Vec<_>>())
-            .unwrap_or_default();
-
-        let rev_of = |pid: &str| -> String {
-            pid.split('#').next().unwrap_or("").to_string()
-        };
-        let bm25_hits: Vec<(String, f64)> = rows
-            .into_iter()
-            .filter(|(pid, _)| eligible_revs.contains_key(&rev_of(pid)))
-            .take(cfg.candidate_limit)
-            .collect();
+        let mut bm25_hits: Vec<(String, f64)> = Vec::new();
+        let mut bm25_rev: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if let Ok(rows) = stmt.query_map(rusqlite::params![q], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, String>(2)?))
+        }) {
+            for row in rows.flatten() {
+                if eligible_revs.contains_key(&row.2) {
+                    bm25_rev.insert(row.0.clone(), row.2.clone());
+                    bm25_hits.push((row.0, row.1));
+                    if bm25_hits.len() >= cfg.candidate_limit {
+                        break;
+                    }
+                }
+            }
+        }
 
         // ---- dense recall: cosine over eligible embeddings only ----
         let mut dense_order: Vec<String> = Vec::new();
@@ -174,21 +221,34 @@ impl CorpusView {
                 // vectors are scanned slice-wise with zero per-row heap
                 // allocation. Row order is the SQLite scan order the uncached
                 // path used, so the stable sort below breaks ties identically.
-                let mut scored: Vec<(String, f32)> = Vec::new();
+                // Score by matrix row index first: cloning every passage id at
+                // 50k rows was pure allocation waste. The stable descending
+                // sort preserves scan order for ties exactly as the pre-change
+                // implementation did, and ids are cloned only for the final
+                // candidate-limit winners.
+                let mut scored: Vec<(f32, usize)> = Vec::new();
                 {
                     let matrix = store.dense_matrix();
                     if let Some(m) = matrix.as_ref() {
-                        for (pid, rev, start, len) in &m.rows {
+                        for (row_index, (_pid, rev, start, len)) in m.rows.iter().enumerate() {
                             if !eligible_revs.contains_key(rev) {
                                 continue;
                             }
                             let slice = &m.flat[*start..*start + *len];
-                            scored.push((pid.clone(), crate::embed::dot(qvec, slice)));
-                        }
+                            scored.push((crate::embed::dot(qvec, slice), row_index));
+                        }                    }
+                }
+                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                {
+                    let matrix = store.dense_matrix();
+                    if let Some(m) = matrix.as_ref() {
+                        dense_order = scored
+                            .into_iter()
+                            .take(cfg.candidate_limit)
+                            .map(|(_, row_index)| m.rows[row_index].0.clone())
+                            .collect();
                     }
                 }
-                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                dense_order = scored.into_iter().take(cfg.candidate_limit).map(|(p, _)| p).collect();
             }
         }
 
@@ -238,13 +298,14 @@ impl CorpusView {
                     .collect::<Vec<_>>()
                     .join(" OR ");
                 if let Ok(mut xstmt) = store.conn.prepare(
-                    "SELECT passage_id, bm25(passages_fts) AS score FROM passages_fts
+                    "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
+                     JOIN passages p ON p.id = f.passage_id
                      WHERE passages_fts MATCH ?1
-                     ORDER BY score ASC, passage_id ASC
+                     ORDER BY score ASC, f.passage_id ASC
                      LIMIT 40",
                 ) {
                     if let Ok(xrows) = xstmt.query_map(rusqlite::params![eq], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, String>(2)?))
                     }) {
                         let direct: std::collections::HashSet<String> =
                             bm25_hits.iter().map(|(p, _)| p.clone()).collect();
@@ -252,7 +313,7 @@ impl CorpusView {
                             if hop2_pids.len() >= 10 {
                                 break;
                             }
-                            if eligible_revs.contains_key(&rev_of(&row.0)) && !direct.contains(&row.0) {
+                            if eligible_revs.contains_key(&row.2) && !direct.contains(&row.0) {
                                 hop2_pids.push(row.0);
                             }
                         }
@@ -308,27 +369,28 @@ impl CorpusView {
                 // something, else 1. Prefer passages from revisions not already
                 // in the direct hit set — cross-session links are the point.
                 let sql = format!(
-                    "SELECT passage_id, COUNT(DISTINCT entity) AS shared FROM passage_entities
-                     WHERE entity IN ({marks}) GROUP BY passage_id ORDER BY shared DESC, passage_id ASC LIMIT 60"
+                    "SELECT pe.passage_id, COUNT(DISTINCT pe.entity) AS shared, p.revision FROM passage_entities pe
+                     JOIN passages p ON p.id = pe.passage_id
+                     WHERE pe.entity IN ({marks}) GROUP BY pe.passage_id ORDER BY shared DESC, pe.passage_id ASC LIMIT 60"
                 );
                 if let Ok(mut gstmt) = store.conn.prepare(&sql) {
                     let params: Vec<&dyn rusqlite::types::ToSql> = seed_ents.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
                     if let Ok(grows) = gstmt.query_map(params.as_slice(), |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
                     }) {
                         let direct: std::collections::HashSet<String> = bm25_hits.iter().map(|(p, _)| p.clone()).collect();
-                        let direct_revs: std::collections::HashSet<String> = bm25_hits.iter().take(5).map(|(p, _)| rev_of(p).to_string()).collect();
+                        let direct_revs: std::collections::HashSet<String> = bm25_hits.iter().take(5).filter_map(|(p, _)| bm25_rev.get(p).cloned()).collect();
                         let min_shared: i64 = if seed_ents.len() >= 3 { 2 } else { 1 };
                         let mut cross: Vec<String> = Vec::new();
                         let mut same: Vec<String> = Vec::new();
-                        for (pid, shared) in grows.flatten() {
+                        for (pid, shared, rev) in grows.flatten() {
                             if shared < min_shared || direct.contains(&pid) {
                                 continue;
                             }
-                            if !eligible_revs.contains_key(&rev_of(&pid)) {
+                            if !eligible_revs.contains_key(&rev) {
                                 continue;
                             }
-                            if direct_revs.contains(&rev_of(&pid).to_string()) {
+                            if direct_revs.contains(&rev) {
                                 same.push(pid);
                             } else {
                                 cross.push(pid);
@@ -500,26 +562,40 @@ impl CorpusView {
                 }
             }
         }
-        let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        // Corpus statistics are exact for the caller-visible corpus, but
+        // computed only for this query's terms. The FTS inverted index supplies
+        // the matching row set per term; filtering by the already-computed
+        // eligible revision map preserves the same access boundary without
+        // scanning every indexed word in the store.
         let mut npass = 0usize;
-        if let Ok(mut stmt) = store.conn.prepare(
-            "SELECT f.index_text, p.revision FROM passages_fts f JOIN passages p ON f.passage_id = p.id",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
-                for row in rows.flatten() {
-                    if !eligible_revs.contains_key(&row.1) {
-                        continue;
-                    }
-                    npass += 1;
-                    let mut seen = std::collections::BTreeSet::new();
-                    for t in row.0.split_whitespace() {
-                        if seen.insert(t.to_string()) {
-                            *df.entry(t.to_string()).or_insert(0) += 1;
+        {
+            let counts = store.passage_counts();
+            if let Some(c) = counts.as_ref() {
+                npass = eligible_revs
+                    .keys()
+                    .map(|rev| c.counts.get(rev).copied().unwrap_or(0))
+                    .sum();
+            }
+        }
+        let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let unique_terms: std::collections::BTreeSet<&String> = terms.iter().collect();
+        for term in unique_terms {
+            let mut count = 0usize;
+            let pattern = format!("\"{}\"", term.replace('"', ""));
+            if let Ok(mut stmt) = store.conn.prepare(
+                "SELECT f.passage_id, p.revision FROM passages_fts f JOIN passages p ON f.passage_id = p.id WHERE passages_fts MATCH ?1"
+            ) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![pattern], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+                    let mut seen = std::collections::HashSet::new();
+                    for row in rows.flatten() {
+                        if eligible_revs.contains_key(&row.1) && seen.insert(row.0) {
+                            count += 1;
                         }
                     }
                 }
             }
+            df.insert(term.clone(), count);
         }
-        Some(CorpusView { candidates, sources, df, npass })
+        Some(CorpusView { candidates, sources, df, npass, terms: terms.to_vec() })
     }
 }

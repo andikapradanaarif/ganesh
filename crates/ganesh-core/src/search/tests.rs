@@ -194,16 +194,19 @@ mod search_tests {
         // defeating: a session flooding the candidate order is capped, so a
         // different session's first candidate always gets through
         let mut counts = std::collections::HashMap::new();
-        assert!(rev_cap_admits(&mut counts, "sess-a-a1#p1", 2));
-        assert!(rev_cap_admits(&mut counts, "sess-a-a1#p2", 2));
-        assert!(!rev_cap_admits(&mut counts, "sess-a-a1#p3", 2));
-        assert!(rev_cap_admits(&mut counts, "sess-b-a1#p1", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-a-a1", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-a-a1", 2));
+        assert!(!rev_cap_admits(&mut counts, "sess-a-a1", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-b-a1", 2));
         // control: cap of 1 admits exactly one per revision
         let mut c1 = std::collections::HashMap::new();
-        assert!(rev_cap_admits(&mut c1, "sess-a-a1#p1", 1));
-        assert!(!rev_cap_admits(&mut c1, "sess-a-a1#p2", 1));
+        assert!(rev_cap_admits(&mut c1, "sess-a-a1", 1));
+        assert!(!rev_cap_admits(&mut c1, "sess-a-a1", 1));
         // control: revisions are distinguished by full prefix, not passage number
-        assert_eq!(revision_of("conv-26-session_2-a1#p4"), "conv-26-session_2-a1");
+        let mut counts = std::collections::HashMap::new();
+        assert!(rev_cap_admits(&mut counts, "conv-26-session_2-a1", 2));
+        assert!(rev_cap_admits(&mut counts, "conv-26-session_2-a1", 2));
+        assert!(!rev_cap_admits(&mut counts, "conv-26-session_2-a1", 2));
     }
 
     #[test]
