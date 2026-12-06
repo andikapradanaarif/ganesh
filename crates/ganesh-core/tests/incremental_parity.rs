@@ -48,7 +48,7 @@ fn observe(store: &Store, projects: &[String]) -> (serde_json::Value, std::colle
         "checkpoint lesson memory",
     ] {
         let qvec = ganesh_core::embed::embed_query(q);
-        let view = ganesh_core::search::fetch_phase(store, q, qvec.as_deref(), projects, "2026-01-02", 3, "", &cfg);
+        let view = ganesh_core::search::fetch_phase(store, q, qvec.as_deref(), projects, "2026-01-02", 3, "", &cfg).expect("fetch phase");
         let resp = match view.0 {
             Some(v) => ganesh_core::search::evaluate_phase(&v, q, "2026-01-02", &view.1),
             None => ganesh_core::types::SearchResponse {
@@ -211,7 +211,7 @@ fn incremental_indexing_uses_canonical_source_title() {
     // entity expansion (top_k > 3 only) out of the measurement — what remains
     // is exactly the lexical/FTS candidate set.
     let probe = |q: &str| -> usize {
-        let view = ganesh_core::search::fetch_phase(&store, q, None, &projects, "2026-01-02", 3, "", &cfg);
+        let view = ganesh_core::search::fetch_phase(&store, q, None, &projects, "2026-01-02", 3, "", &cfg).expect("fetch phase");
         view.0.map(|v| v.candidates.len()).unwrap_or(0)
     };
     // The candidate pool for the canonical title token must be nonempty; the

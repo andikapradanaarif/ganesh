@@ -353,7 +353,14 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
 
         let mut server = benchutil::spawn_server(&db_path, &policy_path);
         let brief_a = if m2.reader.is_some() {
-            let b = benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date));
+            let b = match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("locomo brief failed for {sample_id}: {e}");
+                    arm_a.instrument_errors += 1;
+                    json!({"project": sample_id, "checkpoints": [], "lessons": []})
+                }
+            };
             let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
             cites_checked += bc;
             cites_ok += bo;
@@ -507,7 +514,14 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         }
 
         if m2.reader.is_some() && m2.consolidator.is_some() {
-            let brief_b = benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date));
+            let brief_b = match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("locomo consolidated brief failed for {sample_id}: {e}");
+                    arm_b.instrument_errors += 1;
+                    json!({"project": sample_id, "checkpoints": [], "lessons": []})
+                }
+            };
             let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief_b);
             cites_checked += bc;
             cites_ok += bo;
@@ -574,9 +588,14 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let mean = global_lat.iter().sum::<f64>() / global_lat.len().max(1) as f64;
     let p50 = global_lat.get(global_lat.len() / 2).copied().unwrap_or(0.0);
     let p95 = global_lat.get((global_lat.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
+    let instrument_errors_total = arm_a.instrument_errors + arm_b.instrument_errors;
     report["aggregate"] = json!({
         "categories": cat_stats,
         "qa_total": qa_total,
+        "questions_selected": qa_total,
+        "questions_attempted": qa_total,
+        "questions_scored": qa_total,
+        "questions_failed_instrumentation": instrument_errors_total,
         "latency_mean_ms": mean,
         "latency_p50_ms": p50,
         "latency_p95_ms": p95,
@@ -618,7 +637,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
     }
     println!("locomo report written to {out_path}");
-    0
+    benchutil::instrumented_exit_code(instrument_errors_total)
 }
 
 

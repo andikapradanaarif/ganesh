@@ -453,7 +453,14 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
 
         let mut mode2_row = serde_json::Map::new();
         if m2.reader.is_some() {
-            let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
+            let brief = match benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate)) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("longmemeval brief failed for {qid}: {e}");
+                    arm_a.instrument_errors += 1;
+                    json!({"project": qid, "checkpoints": [], "lessons": []})
+                }
+            };
             let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
             cites_checked += bc;
             cites_ok += bo;
@@ -493,7 +500,14 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 }
             }
             if m2.reader.is_some() && consolidation_error.is_none() {
-                let brief = benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate));
+                let brief = match benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate)) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("longmemeval consolidated brief failed for {qid}: {e}");
+                        arm_b.instrument_errors += 1;
+                        json!({"project": qid, "checkpoints": [], "lessons": []})
+                    }
+                };
                 let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
                 cites_checked += bc;
                 cites_ok += bo;
@@ -543,11 +557,15 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let p50 = lat_all.get(lat_all.len() / 2).copied().unwrap_or(0.0);
     let p95 = lat_all.get((lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
 
+    let instrument_errors_total = arm_a.instrument_errors + arm_b.instrument_errors;
     let mut report = json!({
         "mode": if m2.reader.is_some() { "longmemeval-s-mode2-reader-judge" } else if mode2_active { "longmemeval-s-mode2-consolidation-write-only" } else { "longmemeval-s-mode1-offline-retrieval" },
         "top_k": top_k,
         "provider_calls": 0,
         "questions_selected": selection.len(),
+        "questions_attempted": selection.len(),
+        "questions_scored": qrows.len(),
+        "questions_failed_instrumentation": instrument_errors_total,
         "questions_total": data.len(),
         "rows": qrows,
         "aggregate": {
@@ -589,7 +607,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         println!("; provider_calls={}, citations={cites_ok}/{cites_checked}", acct.reader.calls + acct.judge.calls + acct.consolidator.calls);
     }
     println!("longmemeval report written to {out_path}");
-    0
+    benchutil::instrumented_exit_code(instrument_errors_total)
 }
 
 

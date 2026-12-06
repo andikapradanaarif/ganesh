@@ -451,6 +451,12 @@ fn base_entry(
 /// checks import_snapshot performs: lifecycle dates and revision-id reuse.
 /// Digest/bytes are internally consistent by construction (composed here).
 fn validate_importable(store: &Store, entry: &ManifestEntry, bytes: &[u8]) -> Result<(), Tier2Error> {
+    if crate::store::project_name_invalid(&entry.project) {
+        return Err(Tier2Error::Validation(format!(
+            "invalid project name {:?}: commas are not allowed",
+            entry.project
+        )));
+    }
     if crate::store::revision_id_invalid(&entry.revision) {
         return Err(Tier2Error::Validation(format!(
             "invalid revision id {:?}: `#` and ASCII control characters are not allowed",

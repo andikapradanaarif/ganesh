@@ -338,7 +338,7 @@ pub fn run_scale(passages: usize, queries: usize, writes: usize) -> i32 {
         let projects: Vec<String> = vec!["public".to_string(), "work-infra".to_string(), "personal-life".to_string()];
         for _ in 0..queries.max(5) {
             let t = Instant::now();
-            let set = eligible_revisions(&store, &projects, "2025-06-18", "");
+            let set = eligible_revisions(&store, &projects, "2025-06-18", "").expect("scale eligibility read");
             elig_samples.push(t.elapsed().as_secs_f64() * 1000.0);
             assert!(!set.is_empty(), "eligibility must admit visible revisions");
         }

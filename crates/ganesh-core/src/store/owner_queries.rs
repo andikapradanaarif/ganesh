@@ -3,11 +3,15 @@ use super::*;
 
 
 /// Whether a revision carries tier-2 metadata (checkpoint or lesson).
-pub fn is_tier2(store: &Store, revision: &str) -> bool {
-    store
+pub fn is_tier2(store: &Store, revision: &str) -> Result<bool, StoreError> {
+    match store
         .conn
         .query_row("SELECT 1 FROM tier2_meta WHERE revision = ?1", params![revision], |_| Ok(()))
-        .is_ok()
+    {
+        Ok(()) => Ok(true),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 
@@ -110,10 +114,10 @@ pub struct OwnerRevisionRow {
 /// nevertheless correction targets, so only LIVE terminal heads are returned;
 /// tombstone-dead-ended lineages yield no head at all. Empty when the
 /// revision itself is terminal (or unknown).
-pub fn chain_heads(store: &Store, revision: &str) -> std::collections::BTreeSet<String> {
+pub fn chain_heads(store: &Store, revision: &str) -> Result<std::collections::BTreeSet<String>, StoreError> {
     // Backward links (child -> supersedes target) from live rows UNION
     // deletion tombstones, inverted into forward adjacency (parent -> children).
-    let links = supersession_links(store);
+    let links = supersession_links(store)?;
     let mut forward: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for (child, parent) in &links {
         forward.entry(parent.clone()).or_default().push(child.clone());
@@ -140,7 +144,7 @@ pub fn chain_heads(store: &Store, revision: &str) -> std::collections::BTreeSet<
     }
     // Only live revisions are correction targets — a tombstoned terminal is
     // a deliberately destroyed dead end, not a head the owner can build on.
-    terminals
+    Ok(terminals
         .into_iter()
         .filter(|t| {
             store
@@ -148,7 +152,7 @@ pub fn chain_heads(store: &Store, revision: &str) -> std::collections::BTreeSet<
                 .query_row("SELECT 1 FROM revisions WHERE revision = ?1", params![t], |_| Ok(()))
                 .is_ok()
         })
-        .collect()
+        .collect())
 }
 
 
@@ -210,11 +214,11 @@ pub fn list_revisions(
     scope: &str,
     status: &str,
     source_type: &str,
-) -> Vec<OwnerRevisionRow> {
-    let metas = all_revision_meta(store);
+) -> Result<Vec<OwnerRevisionRow>, StoreError> {
+    let metas = all_revision_meta(store)?;
     let mut out = Vec::new();
     for m in metas {
-        if !visible_to(store, &m, projects) {
+        if !visible_to(store, &m, projects)? {
             continue;
         }
         if !project.is_empty() && m.project != project {
@@ -266,14 +270,14 @@ pub fn list_revisions(
                 // Linear chains display their single terminal head exactly as
                 // before; branched histories must not hide a branch, so every
                 // terminal head is shown.
-                chain_heads(store, &m.revision).into_iter().collect::<Vec<_>>().join(",")
+                chain_heads(store, &m.revision)?.into_iter().collect::<Vec<_>>().join(",")
             },
             status: st,
             passages,
         });
     }
     out.sort_by(|a, b| a.revision.cmp(&b.revision));
-    out
+    Ok(out)
 }
 
 

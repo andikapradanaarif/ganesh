@@ -18,6 +18,14 @@ pub mod testutil;
 mod tests;
 
 // -- public typed API --------------------------------------------------------
+
+/// Project identity is sequence-shaped across search, citations and policy.
+/// Commas are reserved as the encoding separator for legacy audience lists,
+/// so a comma inside one project name would make identity ambiguous.
+pub fn project_name_invalid(project: &str) -> bool {
+    project.contains(',')
+}
+
 pub use import::Tier2MetaWrite;
 pub use eligibility::{
     all_revision_meta, chain_ancestors, eligibility_analysis, eligible_revisions, permitted, visible_to,
@@ -73,6 +81,8 @@ pub enum StoreError {
     /// Revision identifiers become passage-id prefixes (`revision#pN`), so
     /// separators and ASCII control characters are outside the typed identity alphabet.
     InvalidRevisionId { revision: String },
+    /// Project identifiers are sequence elements; commas are reserved list separators.
+    InvalidProjectName { project: String },
     /// Lifecycle window dates must be real calendar dates — malformed strings
     /// silently corrupt visibility ordering because windows compare lexicographically.
     InvalidLifecycleDate { revision: String, field: String, value: String },
@@ -100,6 +110,9 @@ impl fmt::Display for StoreError {
             StoreError::Sqlite(e) => write!(f, "sqlite: {}", e.0),
             StoreError::InvalidRevisionId { revision } => {
                 write!(f, "invalid revision id {revision:?}: `#` and ASCII control characters are not allowed")
+            }
+            StoreError::InvalidProjectName { project } => {
+                write!(f, "invalid project name {project:?}: commas are not allowed")
             }
             StoreError::InvalidLifecycleDate { revision, field, value } => {
                 write!(f, "invalid lifecycle date for {revision}: {field} = {value:?} is not a real calendar date")

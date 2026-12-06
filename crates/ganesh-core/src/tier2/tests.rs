@@ -188,8 +188,8 @@ mod tier2_tests {
         let spec = lesson_spec("evt-xp", "project-a", vec!["project-b"], "observed", vec!["ev-priv"]);
         let receipt = write_lesson(&mut store, &spec, "agent-x", &owned_a(), &vis_a()).expect("grounded lesson");
         // eligibility: visible to both A and B readers
-        let elig_a = eligible_revisions(&store, &vis_a(), "", "");
-        let elig_b = eligible_revisions(&store, &vis_b(), "", "");
+        let elig_a = eligible_revisions(&store, &vis_a(), "", "").expect("eligible revisions");
+        let elig_b = eligible_revisions(&store, &vis_b(), "", "").expect("eligible revisions");
         assert!(elig_a.contains_key(&receipt.revision), "home reader sees the lesson");
         assert!(elig_b.contains_key(&receipt.revision), "RECIPIENT must see the published lesson despite private support");
         assert!(!elig_b.contains_key("ev-priv"), "private evidence never becomes visible to B");
@@ -210,16 +210,16 @@ mod tier2_tests {
         imp(&mut store, t1_entry("ev-back", "art-back", "project-a"), "backing v1");
         let spec = lesson_spec("evt-cascade", "project-a", vec!["project-b"], "observed", vec!["ev-back"]);
         let receipt = write_lesson(&mut store, &spec, "agent-x", &owned_a(), &vis_a()).expect("lesson");
-        assert!(eligible_revisions(&store, &vis_b(), "", "").contains_key(&receipt.revision), "served before supersession");
+        assert!(eligible_revisions(&store, &vis_b(), "", "").expect("eligible revisions").contains_key(&receipt.revision), "served before supersession");
         // unattended source supersession: a newer tier-1 revision replaces the backing evidence
         let mut e2 = t1_entry("ev-back2", "art-back", "project-a");
         e2.supersedes = Some("ev-back".into());
         e2.supersede_mode = "full".into();
         imp(&mut store, e2, "backing v2 replaces v1");
         // the lesson disappears for BOTH readers until re-linked
-        assert!(!eligible_revisions(&store, &vis_b(), "", "").contains_key(&receipt.revision),
+        assert!(!eligible_revisions(&store, &vis_b(), "", "").expect("eligible revisions").contains_key(&receipt.revision),
             "B must lose the lesson the moment backing is superseded");
-        assert!(!eligible_revisions(&store, &vis_a(), "", "").contains_key(&receipt.revision),
+        assert!(!eligible_revisions(&store, &vis_a(), "", "").expect("eligible revisions").contains_key(&receipt.revision),
             "home reader loses it too — the evidential basis is gone");
     }
 
@@ -229,9 +229,9 @@ mod tier2_tests {
         imp(&mut store, t1_entry("ev-rev", "art-rev", "project-a"), "backing");
         let spec = lesson_spec("evt-revcas", "project-a", vec!["project-b"], "observed", vec!["ev-rev"]);
         let receipt = write_lesson(&mut store, &spec, "agent-x", &owned_a(), &vis_a()).expect("lesson");
-        assert!(eligible_revisions(&store, &vis_b(), "", "").contains_key(&receipt.revision));
+        assert!(eligible_revisions(&store, &vis_b(), "", "").expect("eligible revisions").contains_key(&receipt.revision));
         crate::store::revoke(&store, "ev-rev", "project-a").expect("revoke");
-        assert!(!eligible_revisions(&store, &vis_b(), "", "").contains_key(&receipt.revision),
+        assert!(!eligible_revisions(&store, &vis_b(), "", "").expect("eligible revisions").contains_key(&receipt.revision),
             "revoking the backing in its home project withdraws the publication");
     }
 
@@ -246,10 +246,10 @@ mod tier2_tests {
             source_type: "log".into(),
         });
         let receipt = write_lesson(&mut store, &spec, "agent-x", &owned_a(), &vis_a()).expect("inline-grounded lesson");
-        assert!(eligible_revisions(&store, &vis_b(), "", "").contains_key(&receipt.revision));
+        assert!(eligible_revisions(&store, &vis_b(), "", "").expect("eligible revisions").contains_key(&receipt.revision));
         // the inline evidence exists as tier-1 in project A and is not tier-2
         assert!(crate::store::revision_exists(&store, "ev-9-project-a-evt-inline"));
-        assert!(!crate::store::is_tier2(&store, "ev-9-project-a-evt-inline"));
+        assert!(!crate::store::is_tier2(&store, "ev-9-project-a-evt-inline").expect("tier2 metadata"));
     }
 
     #[test]
@@ -290,7 +290,7 @@ mod tier2_tests {
         let r2 = write_evidence(&mut store, &spec, "laptop-a", &owned_a(), &vis_a()).expect("replay");
         assert_eq!(r2.status, "already_accepted");
         // evidence is not tier-2
-        assert!(!crate::store::is_tier2(&store, &r.revision));
+        assert!(!crate::store::is_tier2(&store, &r.revision).expect("tier2 metadata"));
     }
 
     #[test]
@@ -304,10 +304,10 @@ mod tier2_tests {
         claim.audience = "project-b".into();
         claim.supports = vec!["m2-priv".into()];
         imp(&mut store, claim, "shared claim with private backing");
-        let elig_b = eligible_revisions(&store, &vis_b(), "", "");
+        let elig_b = eligible_revisions(&store, &vis_b(), "", "").expect("eligible revisions");
         assert!(!elig_b.contains_key("m2-claim"),
             "ordinary claims keep reader-relative grounding: private support does not ground for B");
-        let elig_a = eligible_revisions(&store, &vis_a(), "", "");
+        let elig_a = eligible_revisions(&store, &vis_a(), "", "").expect("eligible revisions");
         assert!(elig_a.contains_key("m2-claim"), "home reader still grounded");
     }
 
@@ -336,7 +336,7 @@ mod tier2_tests {
         write_lesson(&mut store, &lspec, "test", &owned, &owned).expect("lesson");
         // audience-only caller: project-b only
         let bonly = vec!["project-b".to_string()];
-        let elig = eligible_revisions(&store, &bonly, "2026-12-01", "");
+        let elig = eligible_revisions(&store, &bonly, "2026-12-01", "").expect("eligible revisions");
         eprintln!("eligible for project-b-only: {:?}", elig.keys().collect::<Vec<_>>());
         assert!(elig.contains_key("ls-9-project-a-lp1"), "published lesson must be eligible for audience-only caller");
         assert!(!elig.contains_key("ev-9-project-a-evp1"), "private evidence must NOT be eligible");
@@ -367,7 +367,7 @@ mod tier2_tests {
         store.rebuild_index().expect("rebuild");
         let bonly = vec!["project-b".to_string()];
         let cfg = crate::search::RetrievalConfig::default();
-        let resp = crate::search::search_full(&store, "generated API client compile schema change regeneration", &bonly, "2026-12-01", 3, "", &cfg);
+        let resp = crate::search::search_full(&store, "generated API client compile schema change regeneration", &bonly, "2026-12-01", 3, "", &cfg).expect("search");
         eprintln!("status={} npassages={}", resp.status, resp.passages.len());
         assert_eq!(resp.status, "ok", "topical query must surface the published lesson for the audience-only caller");
         assert!(resp.passages.iter().any(|p| p.revision == "ls-9-project-a-lp2"));
@@ -421,7 +421,7 @@ mod tier2_tests {
             "error must be the bare opaque template echoing only caller input: {err}");
         // victim untouched: still present, not superseded
         let vis_a2 = vec!["project-a".to_string()];
-        let elig = eligible_revisions(&store, &vis_a2, "2026-12-01", "");
+        let elig = eligible_revisions(&store, &vis_a2, "2026-12-01", "").expect("eligible revisions");
         assert!(elig.contains_key("ls-9-project-a-evt-victim"), "victim must remain eligible for project A");
         // Rejection before write is what matters: the attack revision was
         // never created, which the error path above already proves.
@@ -510,10 +510,10 @@ mod tier2_tests {
         store.conn.execute("UPDATE revisions SET effective_from = '2999-01-01' WHERE revision = 'cp-9-project-a-evt-fut'", []).expect("future-date");
         store.conn.execute("UPDATE revisions SET effective_from = '2999-01-01' WHERE revision = 'ev-evt-fut-ev'", []).expect("future-date evidence");
         let now = crate::types::now_iso();
-        let (brief_now, _) = crate::brief::build_brief(&store, &vis, "project-a", Some(&now), "");
+        let (brief_now, _) = crate::brief::build_brief(&store, &vis, "project-a", Some(&now), "").expect("brief");
         assert!(brief_now["checkpoints"].as_array().map(|c| c.is_empty()).unwrap_or(true),
             "future-dated checkpoint must be invisible at now: {brief_now}");
-        let (brief_future, _) = crate::brief::build_brief(&store, &vis, "project-a", Some("2999-06-01"), "");
+        let (brief_future, _) = crate::brief::build_brief(&store, &vis, "project-a", Some("2999-06-01"), "").expect("brief");
         assert!(brief_future["checkpoints"].as_array().map(|c| c.iter().any(|x| x["revision"] == "cp-9-project-a-evt-fut")).unwrap_or(false),
             "future-dated checkpoint must appear for a future as_of: {brief_future}");
     }
@@ -585,16 +585,16 @@ mod tier2_tests {
         write_lesson(&mut store, &lspec, "agent", &owned, &vis).expect("lesson");
         // pre-deletion control: eligible for both projects, citation opens for B
         let vis_b = vec!["project-b".to_string()];
-        assert!(eligible_revisions(&store, &vis, "2026-12-01", "").contains_key("ls-9-project-a-evt-del-l"));
-        assert!(eligible_revisions(&store, &vis_b, "2026-12-01", "").contains_key("ls-9-project-a-evt-del-l"));
+        assert!(eligible_revisions(&store, &vis, "2026-12-01", "").expect("eligible revisions").contains_key("ls-9-project-a-evt-del-l"));
+        assert!(eligible_revisions(&store, &vis_b, "2026-12-01", "").expect("eligible revisions").contains_key("ls-9-project-a-evt-del-l"));
         let token = crate::citation::token_for("ls-9-project-a-evt-del-l#p1");
         assert!(store.open_citation(&token, "project-b").expect("open").is_some(), "control citation opens");
         // delete the evidence source — retention compliance
         crate::store::delete_source(&store, "art-evt-del-ev", "tester: retention").expect("delete source");
         // lesson withdrawn everywhere: home and recipient
-        assert!(!eligible_revisions(&store, &vis, "2026-12-01", "").contains_key("ls-9-project-a-evt-del-l"),
+        assert!(!eligible_revisions(&store, &vis, "2026-12-01", "").expect("eligible revisions").contains_key("ls-9-project-a-evt-del-l"),
             "lesson must withdraw for project A when its only backing evidence is deleted");
-        assert!(!eligible_revisions(&store, &vis_b, "2026-12-01", "").contains_key("ls-9-project-a-evt-del-l"),
+        assert!(!eligible_revisions(&store, &vis_b, "2026-12-01", "").expect("eligible revisions").contains_key("ls-9-project-a-evt-del-l"),
             "lesson must withdraw for project B when its only backing evidence is deleted");
         assert!(store.open_citation(&token, "project-b").expect("open after").is_none(),
             "citation must close once backing evidence is deleted");
@@ -634,7 +634,7 @@ mod tier2_tests {
         c2.occurred_at = Some("2026-01-15T08:00:00Z".into()); // identical event time: insertion order decides
         write_checkpoint(&mut store, &c2, "agent", &owned, &vis).expect("cp2");
         let vis2 = vec!["project-a".to_string()];
-        let (brief, _) = crate::brief::build_brief(&store, &vis2, "project-a", Some("2026-12-01"), "");
+        let (brief, _) = crate::brief::build_brief(&store, &vis2, "project-a", Some("2026-12-01"), "").expect("brief");
         let cps = brief["checkpoints"].as_array().expect("checkpoints");
         assert!(cps.len() >= 2, "both checkpoints present: {brief}");
         assert_eq!(cps[0]["revision"], "cp-9-project-a-evt-ord-002", "newest insertion first, not lexical id order: {cps:?}");
@@ -662,7 +662,7 @@ mod tier2_tests {
         laptop_cp.occurred_at = Some("2026-01-15T08:00:00Z".into());
         write_checkpoint(&mut store, &laptop_cp, "agent", &owned, &vis).expect("laptop cp");
         let vis2 = vec!["project-a".to_string()];
-        let (brief, _) = crate::brief::build_brief(&store, &vis2, "project-a", Some("2026-12-01"), "");
+        let (brief, _) = crate::brief::build_brief(&store, &vis2, "project-a", Some("2026-12-01"), "").expect("brief");
         let cps = brief["checkpoints"].as_array().expect("checkpoints");
         assert_eq!(cps[0]["revision"], "cp-9-project-a-evt-off-srv", "later event time surfaces first even though inserted earlier: {cps:?}");
         assert_eq!(cps[1]["revision"], "cp-9-project-a-evt-off-lap", "older offline capture orders behind despite later insertion");
@@ -972,7 +972,7 @@ mod tier2_tests {
             write_lesson(&mut store, &spec, "agent", &owned, &vis).expect("agent lesson");
             let _ = text;
         }
-        let (brief, _surf) = crate::brief::build_brief(&store, &vis, "project-a", None, "");
+        let (brief, _surf) = crate::brief::build_brief(&store, &vis, "project-a", None, "").expect("brief");
         let lessons = brief["lessons"].as_array().expect("lessons array");
         let ck: Vec<&serde_json::Value> = lessons.iter().filter(|l| l["claim_key"] == "deploy-policy").collect();
         assert_eq!(ck.len(), 2, "tied independent positions both surface");

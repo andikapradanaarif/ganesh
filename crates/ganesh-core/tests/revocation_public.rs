@@ -54,12 +54,12 @@ fn store_with(rev: &str, project: &str, until: Option<&str>) -> (tempfile::TempD
 fn revoking_public_revision_blocks_credentialed_callers() {
     let (_d, store) = store_with("pubdoc-r1", "public", None);
     let callers = vec!["public".to_string(), "alpha".to_string()];
-    let metas = all_revision_meta(&store);
+    let metas = all_revision_meta(&store).expect("revision metadata");
     let meta = metas.iter().find(|m| m.revision == "pubdoc-r1").unwrap();
-    assert!(visible_to(&store, meta, &callers), "visible before revocation");
+    assert!(visible_to(&store, meta, &callers).expect("visibility"), "visible before revocation");
     revoke(&store, "pubdoc-r1", "public").unwrap();
     assert!(
-        !visible_to(&store, meta, &callers),
+        !visible_to(&store, meta, &callers).expect("visibility"),
         "revoke(rev, public) must block a caller carrying extra projects — the hole"
     );
 }
@@ -68,11 +68,11 @@ fn revoking_public_revision_blocks_credentialed_callers() {
 fn revoking_project_revision_still_blocks_that_project() {
     let (_d, store) = store_with("alphadoc-r1", "alpha", None);
     let callers = vec!["public".to_string(), "alpha".to_string()];
-    let metas = all_revision_meta(&store);
+    let metas = all_revision_meta(&store).expect("revision metadata");
     let meta = metas.iter().find(|m| m.revision == "alphadoc-r1").unwrap();
-    assert!(visible_to(&store, meta, &callers));
+    assert!(visible_to(&store, meta, &callers).expect("visibility"));
     revoke(&store, "alphadoc-r1", "alpha").unwrap();
-    assert!(!visible_to(&store, meta, &callers));
+    assert!(!visible_to(&store, meta, &callers).expect("visibility"));
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn timebounded_revision_citation_opens_inside_window() {
     let (_d, store) = store_with("timebox-r1", "public", Some("2999-01-01"));
     let projects = vec!["public".to_string()];
     let now = ganesh_core::types::now_iso();
-    let elig = eligible_revisions(&store, &projects, &now, "");
+    let elig = eligible_revisions(&store, &projects, &now, "").expect("eligible revisions");
     assert!(elig.contains_key("timebox-r1"), "in-window revision eligible");
     // citation path: the citation token comes from passages' citation rows —
     // import created them; fetch any token bound to the revision's passage.

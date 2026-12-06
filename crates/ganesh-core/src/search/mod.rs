@@ -1,5 +1,5 @@
 use crate::accept::AcceptanceTrace;
-use crate::store::{permitted, Store};
+use crate::store::{permitted, Store, StoreError};
 use crate::types::SearchResponse;
 
 pub mod tokenize;
@@ -95,8 +95,8 @@ pub fn evaluate_view(view: &CorpusView, query: &str, caller: &str, cfg: &Retriev
 }
 
 
-pub fn search(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -> SearchResponse {
-    search_debug(store, query, caller, cfg).0
+pub fn search(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -> Result<SearchResponse, StoreError> {
+    Ok(search_debug(store, query, caller, cfg)?.0)
 }
 
 
@@ -114,21 +114,19 @@ pub fn fetch_phase(
     top_k: usize,
     query_scope: &str,
     cfg: &RetrievalConfig,
-) -> (Option<CorpusView>, RetrievalConfig) {
+) -> Result<(Option<CorpusView>, RetrievalConfig), StoreError> {
     let mut cfg2 = cfg.clone();
     cfg2.top_k = top_k.clamp(1, 15);
     let terms = query_terms(query);
     if terms.is_empty() {
-        return (None, cfg2);
+        return Ok((None, cfg2));
     }
     // The query embedding is computed by the caller BEFORE the store lock is
     // taken (ONNX inference under the lock would serialize every search
     // against citation opens and defeat the concurrency split). fetch_phase
     // only consumes the vector.
-    (
-        CorpusView::fetch(store, &terms, qvec, &cfg2, projects, as_of, query_scope),
-        cfg2,
-    )
+    let view = CorpusView::fetch(store, &terms, qvec, &cfg2, projects, as_of, query_scope)?;
+    Ok((view, cfg2))
 }
 
 
@@ -152,12 +150,12 @@ pub fn search_full(
     top_k: usize,
     query_scope: &str,
     cfg: &RetrievalConfig,
-) -> SearchResponse {
+) -> Result<SearchResponse, StoreError> {
     let mut cfg2 = cfg.clone();
     cfg2.top_k = top_k.clamp(1, 15);
     let terms = query_terms(query);
     if terms.is_empty() {
-        return SearchResponse {
+        return Ok(SearchResponse {
             status: "insufficient_context".to_string(),
             query: query.to_string(),
             passages: vec![],
@@ -168,11 +166,11 @@ pub fn search_full(
             idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: vec![],
-        };
+        });
     }
-    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
-        Some(view) => evaluate_phase(&view, query, as_of, &cfg2),
-        None => SearchResponse {
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope)? {
+        Some(view) => Ok(evaluate_phase(&view, query, as_of, &cfg2)),
+        None => Ok(SearchResponse {
             status: "insufficient_context".to_string(),
             query: query.to_string(),
             passages: vec![],
@@ -183,12 +181,12 @@ pub fn search_full(
             idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: vec![],
-        },
+        }),
     }
 }
 
 
-pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -> (SearchResponse, SearchDebug) {
+pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -> Result<(SearchResponse, SearchDebug), StoreError> {
     let terms = query_terms(query);
     let empty_debug = |terms: &[String]| SearchDebug {
         union_coverage: 0.0,
@@ -216,17 +214,17 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
             abstention_reasons: vec![],
     };
     if terms.is_empty() || !permitted(caller, "public") {
-        return (empty, empty_debug(&terms));
+        return Ok((empty, empty_debug(&terms)));
     }
     let projects = vec!["public".to_string()];
     let now = crate::types::now_iso();
-    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "") {
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "")? {
         Some(view) => {
             let (mut r, d) = evaluate(&view, query, caller, cfg);
             r.effective_time = now;
-            (r, d)
+            Ok((r, d))
         }
-        None => (empty, empty_debug(&terms)),
+        None => Ok((empty, empty_debug(&terms))),
     }
 }
 

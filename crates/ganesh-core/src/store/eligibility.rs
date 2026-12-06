@@ -41,7 +41,7 @@ pub(crate) fn csv_contains(csv: &str, item: &str) -> bool {
 /// Visibility of one revision to a caller with the given permitted projects.
 /// A revision is visible when any caller project grants access and no
 /// revocation row blocks that granting project.
-pub fn visible_to(store: &Store, meta: &RevisionMeta, projects: &[String]) -> bool {
+pub fn visible_to(store: &Store, meta: &RevisionMeta, projects: &[String]) -> Result<bool, StoreError> {
     // Collect every distinct granting source for this caller, then require at
     // least one source without a matching revocation row. Keying the revocation
     // check to the granting source is essential: for a public revision the
@@ -61,9 +61,6 @@ pub fn visible_to(store: &Store, meta: &RevisionMeta, projects: &[String]) -> bo
     sources.sort();
     sources.dedup();
     for src_project in &sources {
-        // Authorization fails closed: only a clean no-rows answer means "not
-        // revoked". An unexpected SQLite error is treated as revoked — an
-        // authorization lookup must never fail open.
         let revoked = match store.conn.query_row(
             "SELECT 1 FROM revocations WHERE revision = ?1 AND project = ?2",
             params![meta.revision, src_project],
@@ -71,35 +68,33 @@ pub fn visible_to(store: &Store, meta: &RevisionMeta, projects: &[String]) -> bo
         ) {
             Ok(()) => true,
             Err(rusqlite::Error::QueryReturnedNoRows) => false,
-            Err(_) => true,
+            Err(e) => return Err(e.into()),
         };
         if !revoked {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 
 /// Bulk revocation load for eligibility computation (issue #228): the
 /// per-revision revocation SQL inside `visible_to` cost one round-trip per
 /// (revision, granting-project) pair — quadratic read amplification at scale.
-/// `None` means the load itself failed, in which case the caller must fail
+/// An error means the load itself failed, in which case the caller must fail
 /// closed: assuming zero revocations would fail OPEN, inverting the
 /// authorization direction of every revocation in the store.
-pub(crate) fn load_revocations(store: &Store) -> Option<std::collections::HashSet<(String, String)>> {
+pub(crate) fn load_revocations(store: &Store) -> Result<std::collections::HashSet<(String, String)>, StoreError> {
     let mut stmt = store
         .conn
-        .prepare("SELECT revision, project FROM revocations")
-        .ok()?;
+        .prepare("SELECT revision, project FROM revocations")?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-        .ok()?;
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
     let mut out = std::collections::HashSet::new();
     for r in rows {
-        out.insert(r.ok()?);
+        out.insert(r?);
     }
-    Some(out)
+    Ok(out)
 }
 
 
@@ -129,16 +124,13 @@ pub(crate) fn visible_to_with_revocations(
 
 
 /// Every revision row in the store with its lifecycle metadata.
-pub fn all_revision_meta(store: &Store) -> Vec<RevisionMeta> {
-    let mut stmt = match store.conn.prepare(
+pub fn all_revision_meta(store: &Store) -> Result<Vec<RevisionMeta>, StoreError> {
+    let mut stmt = store.conn.prepare(
         "SELECT revision, article_id, effective_from, effective_until, occurred_at,
                 author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience
          FROM revisions",
-    ) {
-        Ok(s) => s,
-        Err(_) => return vec![],
-    };
-    stmt.query_map([], |row| {
+    )?;
+    let rows = stmt.query_map([], |row| {
         Ok(RevisionMeta {
             revision: row.get(0)?,
             article_id: row.get(1)?,
@@ -155,9 +147,8 @@ pub fn all_revision_meta(store: &Store) -> Vec<RevisionMeta> {
             claim_key: row.get::<_, String>(12)?,
             audience: row.get::<_, String>(13)?,
         })
-    })
-    .map(|r| r.filter_map(|x| x.ok()).collect())
-    .unwrap_or_default()
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 
@@ -198,21 +189,21 @@ pub(crate) fn supersedes_in_scope(s: &RevisionMeta, query_scope: &str) -> bool {
 /// successor in scope, and — for multi-source claims — still backed by at
 /// least one visible support. Computed at read time, so import order and
 /// late arrivals can never revive a superseded revision.
-pub fn eligible_revisions(store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> std::collections::HashMap<String, RevisionMeta> {
+pub fn eligible_revisions(store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<std::collections::HashMap<String, RevisionMeta>, StoreError> {
     let mut sorted = projects.to_vec();
     sorted.sort();
     sorted.dedup();
     let (gen, dv) = store.storage_version_token();
     let key = (gen, dv, sorted, as_of.to_string(), query_scope.to_string());
     if let Some((_, cached)) = store.eligibility_cache.borrow().iter().find(|(k, _)| *k == key) {
-        return cached.clone();
+        return Ok(cached.clone());
     }
-    let computed = eligible_revisions_inner(store, projects, Some(as_of), query_scope);
+    let computed = eligible_revisions_inner(store, projects, Some(as_of), query_scope)?;
     let mut cache = store.eligibility_cache.borrow_mut();
     cache.retain(|(k, _)| k.0 == key.0 && k.1 == key.1);
     cache.push((key, computed.clone()));
     if cache.len() > 16 { cache.remove(0); }
-    computed
+    Ok(computed)
 }
 
 
@@ -221,6 +212,8 @@ pub fn eligible_revisions(store: &Store, projects: &[String], as_of: &str, query
 /// reuse this so reads and citations share ONE support-validity decision —
 /// and so the `superseded` citation marker means actual supersession rather
 /// than ineligibility-for-any-reason.
+type EligibilityTuple = (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>);
+
 pub struct EligibilityAnalysis {
     pub eligible: std::collections::HashMap<String, RevisionMeta>,
     pub superseded: std::collections::HashSet<String>,
@@ -233,20 +226,20 @@ pub struct EligibilityAnalysis {
 }
 
 
-pub fn eligibility_analysis(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> EligibilityAnalysis {
-    let (eligible, superseded, grounded, tier2_home_supported) = eligibility_compute(store, projects, as_of, query_scope);
-    EligibilityAnalysis { eligible, superseded, grounded, tier2_home_supported }
+pub fn eligibility_analysis(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> Result<EligibilityAnalysis, StoreError> {
+    let (eligible, superseded, grounded, tier2_home_supported) = eligibility_compute(store, projects, as_of, query_scope)?;
+    Ok(EligibilityAnalysis { eligible, superseded, grounded, tier2_home_supported })
 }
 
 
 /// `as_of` of `None` skips the temporal window checks entirely (citation
 /// opens): visibility, revocation, supersession and support still apply.
-pub(crate) fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> std::collections::HashMap<String, RevisionMeta> {
-    eligibility_compute(store, projects, as_of, query_scope).0
+pub(crate) fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> Result<std::collections::HashMap<String, RevisionMeta>, StoreError> {
+    Ok(eligibility_compute(store, projects, as_of, query_scope)?.0)
 }
 
 
-pub(crate) fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
+pub(crate) fn eligibility_compute(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> Result<EligibilityTuple, StoreError> {
     eligibility_compute_depth(store, projects, as_of, query_scope, 0)
 }
 
@@ -256,24 +249,14 @@ pub(crate) fn eligibility_compute(store: &Store, projects: &[String], as_of: Opt
 /// it must not nest again — depth 1 uses reader-relative grounding only, which
 /// in home context is the same thing. One level suffices because tier-2 write
 /// guards require direct supports to be tier-1 revisions.
-pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str, depth: usize) -> (std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>, std::collections::HashSet<String>, std::collections::HashSet<String>) {
+pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str, depth: usize) -> Result<EligibilityTuple, StoreError> {
     let temporal = |m: &RevisionMeta| as_of.is_none_or(|a| temporal_ok(m, a));
-    let all = all_revision_meta(store);
+    let all = all_revision_meta(store)?;
     // Bulk-loaded revocations (issue #228): one scan per eligibility
     // computation instead of two SQL round-trips per revision. A load failure
-    // fails CLOSED — an empty eligible set — because proceeding under assumed
-    // zero revocations would silently un-revoke every restricted revision.
-    let revocations = match load_revocations(store) {
-        Some(r) => r,
-        None => {
-            return (
-                std::collections::HashMap::new(),
-                std::collections::HashSet::new(),
-                std::collections::HashSet::new(),
-                std::collections::HashSet::new(),
-            )
-        }
-    };
+    // fails CLOSED as Err — proceeding under assumed zero revocations would
+    // silently un-revoke every restricted revision.
+    let revocations = load_revocations(store)?;
     // O(1) revision lookup for the supersession chain walk; revisions are
     // primary-keyed unique, so the index cannot diverge from the scan.
     let meta_index: std::collections::HashMap<&str, &RevisionMeta> =
@@ -318,15 +301,14 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
     // visible or eligible — they only carry the walk across the gap.
     let tombstone_links: std::collections::HashMap<String, (String, String, String)> = {
         let mut map = std::collections::HashMap::new();
-        if let Ok(mut stmt) = store.conn.prepare("SELECT revision, supersedes, supersede_mode, scope FROM revision_tombstones") {
-            if let Ok(rows) = stmt.query_map(params![], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
-            }) {
-                for r in rows.flatten() {
-                    if !r.1.is_empty() {
-                        map.insert(r.0.clone(), (r.1, r.2, r.3));
-                    }
-                }
+        let mut stmt = store.conn.prepare("SELECT revision, supersedes, supersede_mode, scope FROM revision_tombstones")?;
+        let rows = stmt.query_map(params![], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })?;
+        for r in rows {
+            let r = r?;
+            if !r.1.is_empty() {
+                map.insert(r.0.clone(), (r.1, r.2, r.3));
             }
         }
         map
@@ -392,17 +374,15 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
     // because the superseded set above is already scope-aware.
     let support_links: std::collections::HashMap<String, Vec<String>> = {
         let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-        if let Ok(mut stmt) = store
+        let mut stmt = store
             .conn
-            .prepare("SELECT claim_revision, support_revision FROM supports")
-        {
-            if let Ok(rows) = stmt.query_map(params![], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for pair in rows.flatten() {
-                    map.entry(pair.0).or_default().push(pair.1);
-                }
-            }
+            .prepare("SELECT claim_revision, support_revision FROM supports")?;
+        let rows = stmt.query_map(params![], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for pair in rows {
+            let pair = pair?;
+            map.entry(pair.0).or_default().push(pair.1);
         }
         map
     };
@@ -474,16 +454,15 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
     let tier2_home: std::collections::HashMap<String, String> = {
         let mut map = std::collections::HashMap::new();
         if depth == 0 {
-            if let Ok(mut stmt) = store.conn.prepare(
+            let mut stmt = store.conn.prepare(
                 "SELECT t.revision, r.project FROM tier2_meta t JOIN revisions r ON t.revision = r.revision"
-            ) {
-                if let Ok(rows) = stmt.query_map(params![], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                }) {
-                    for (rev, proj) in rows.flatten() {
-                        map.insert(rev, proj);
-                    }
-                }
+            )?;
+            let rows = stmt.query_map(params![], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (rev, proj) = row?;
+                map.insert(rev, proj);
             }
         }
         map
@@ -506,7 +485,7 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
             .collect();
         for home in homes_needed {
             let home_projects = vec![home.clone()];
-            let (_, _, hg, _) = eligibility_compute_depth(store, &home_projects, as_of, query_scope, 1);
+            let (_, _, hg, _) = eligibility_compute_depth(store, &home_projects, as_of, query_scope, 1)?;
             home_grounded.insert(home, hg);
         }
     }
@@ -570,7 +549,7 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
     // Tier-2 publications validated via home-grounding are returned as their
     // own set; citation support-validation keys on the tier-2 revision's
     // membership in exactly that set, never on the private support's.
-    (base, superseded, grounded, tier2_home_supported)
+    Ok((base, superseded, grounded, tier2_home_supported))
 }
 
 
@@ -579,25 +558,24 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
 /// visibility are irrelevant to it. Conflict detection keys on this because
 /// the retrieval pool is truncated and often lacks the intermediate links
 /// needed to prove ancestry.
-pub(crate) fn supersession_links(store: &Store) -> std::collections::HashMap<String, String> {
+pub(crate) fn supersession_links(store: &Store) -> Result<std::collections::HashMap<String, String>, StoreError> {
     let mut links: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for m in all_revision_meta(store) {
+    for m in all_revision_meta(store)? {
         if let Some(target) = m.supersedes.as_deref().filter(|t| !t.is_empty()) {
             links.insert(m.revision.clone(), target.to_string());
         }
     }
-    if let Ok(mut stmt) = store.conn.prepare("SELECT revision, supersedes FROM revision_tombstones") {
-        if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
-            for (rev, target) in rows.flatten() {
-                if !target.is_empty() {
-                    // Live rows win where both exist — the live row is the
-                    // authority — but tombstones fill the gaps deletion left.
-                    links.entry(rev).or_insert(target);
-                }
-            }
+    let mut stmt = store.conn.prepare("SELECT revision, supersedes FROM revision_tombstones")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (rev, target) = row?;
+        if !target.is_empty() {
+            // Live rows win where both exist — the live row is the
+            // authority — but tombstones fill the gaps deletion left.
+            links.entry(rev).or_insert(target);
         }
     }
-    links
+    Ok(links)
 }
 
 
@@ -611,8 +589,8 @@ pub(crate) fn supersession_links(store: &Store) -> std::collections::HashMap<Str
 /// detection exists to expose; pairwise ancestry keeps branches conflicting
 /// while linear chains (one member descending from the other, even through
 /// ineligible or purged intermediates) never do.
-pub fn chain_ancestors(store: &Store) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
-    let links = supersession_links(store);
+pub fn chain_ancestors(store: &Store) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, StoreError> {
+    let links = supersession_links(store)?;
     let mut out: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
     for start in links.keys() {
         // Walk the supersedes chain, collecting every reachable ancestor.
@@ -630,49 +608,43 @@ pub fn chain_ancestors(store: &Store) -> std::collections::HashMap<String, std::
         }
         out.insert(start.clone(), seen);
     }
-    out
+    Ok(out)
 }
 
 impl Store {
-    /// Resolve a citation token. Re-checks the caller's permission at open time.
-    /// M1's corpus is entirely scope `public`; the seam enforces that a passage is
-    /// only returned when its scope is within the caller's permitted audience.
-    pub fn open_citation(&self, token: &str, caller: &str) -> Result<Option<CitationOpen>, StoreError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT p.id, p.revision, p.section, p.text, r.article_id,
-                        s.title, s.publisher, s.url, s.revision_url, s.license
-                 FROM citations c
-                 JOIN passages p ON c.passage_id = p.id
-                 JOIN revisions r ON p.revision = r.revision
-                 JOIN sources s ON r.article_id = s.article_id
-                 WHERE c.token = ?1",
-                params![token],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                    ))
-                },
-            )
-            .ok();
+    /// Resolve a citation token using the caller's already-resolved project
+    /// list. This is the authorization-canonical form: project identity is a
+    /// sequence everywhere, never a comma-joined encoding.
+    pub fn open_citation_for_projects(&self, token: &str, projects: &[String]) -> Result<Option<CitationOpen>, StoreError> {
+        let row = match self.conn.query_row(
+            "SELECT p.id, p.revision, p.section, p.text, r.article_id,
+                    s.title, s.publisher, s.url, s.revision_url, s.license
+             FROM citations c
+             JOIN passages p ON c.passage_id = p.id
+             JOIN revisions r ON p.revision = r.revision
+             JOIN sources s ON r.article_id = s.article_id
+             WHERE c.token = ?1",
+            params![token],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            },
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
         let Some((pid, revision, section, text, article_id, title, publisher, url, revision_url, license)) = row else {
             return Ok(None);
         };
-        // Re-check permission at open time: the citation resolves only when the
-        // caller can still see the underlying revision (visibility, revocation,
-        // and — for multi-source claims — surviving support). `caller` here is
-        // the caller's permitted-project list joined by commas; the server
-        // resolves it strictly from credentials.
-        let projects: Vec<String> = caller.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        let projects = if projects.is_empty() { vec!["public".to_string()] } else { projects };
-        let metas = all_revision_meta(self);
-        let mut superseded_marker = false;
+        let metas = all_revision_meta(self)?;
+        let superseded_marker;
         if let Some(meta) = metas.iter().find(|m| m.revision == revision) {
-            if !visible_to(self, meta, &projects) {
+            if !visible_to(self, meta, projects)? {
                 return Ok(None);
             }
             // Citation eligibility uses no temporal horizon: a citation is the
@@ -687,15 +659,12 @@ impl Store {
             // contract. Such citations resolve with the historical marker —
             // and the marker means ACTUAL supersession, not ineligibility
             // for any other reason.
-            let analysis = eligibility_analysis(self, &projects, None, "");
-            let links: Vec<String> = self
+            let analysis = eligibility_analysis(self, projects, None, "")?;
+            let mut stmt = self
                 .conn
-                .prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1")
-                .and_then(|mut stmt| {
-                    stmt.query_map(params![revision], |row| row.get::<_, String>(0))
-                        .map(|rows| rows.filter_map(|x| x.ok()).collect())
-                })
-                .unwrap_or_default();
+                .prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1")?;
+            let rows = stmt.query_map(params![revision], |row| row.get::<_, String>(0))?;
+            let links = rows.collect::<Result<Vec<String>, _>>()?;
             // Support validation shares the read path's ONE decision: a
             // support link is valid when reader-relative grounded, exactly
             // as in search and briefs. Tier-2 publications additionally
@@ -705,7 +674,7 @@ impl Store {
             // for an unrelated claim (the confused-deputy shape the old
             // unioned grounded set permitted).
             let tier2_backed = analysis.tier2_home_supported.contains(&revision)
-                && crate::store::is_tier2(self, &revision);
+                && crate::store::is_tier2(self, &revision)?;
             let support_valid = links.is_empty()
                 || links.iter().any(|sup| analysis.grounded.contains(sup))
                 || tier2_backed;
@@ -722,7 +691,10 @@ impl Store {
                 // closed rather than guess).
                 return Ok(None);
             }
-        } else if !permitted(caller, "public") {
+        } else {
+            // The citation join already proved the revision row exists. A
+            // successful metadata scan that omits it is internally inconsistent;
+            // withhold rather than falling back to public access.
             return Ok(None);
         }
         Ok(Some(CitationOpen {
@@ -735,5 +707,14 @@ impl Store {
             source: SourceInfo { article_id, title, publisher, url, revision_url, license },
             superseded: superseded_marker,
         }))
+    }
+
+    /// Compatibility wrapper for older core callers that still carry the
+    /// comma-joined caller encoding. New callers must use
+    /// `open_citation_for_projects` so project identity remains a sequence.
+    pub fn open_citation(&self, token: &str, caller: &str) -> Result<Option<CitationOpen>, StoreError> {
+        let projects: Vec<String> = caller.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let projects = if projects.is_empty() { vec!["public".to_string()] } else { projects };
+        self.open_citation_for_projects(token, &projects)
     }
 }

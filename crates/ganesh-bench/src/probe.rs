@@ -26,7 +26,7 @@ pub(crate) fn probe(questions_path: &str, corpus_dir: &str) {
     // candidate pool or the selection. The service never sees the key.
     println!("qb-mode quantity_binding={} transition_check={}", cfg.quantity_binding, cfg.transition_check);
     for q in &key.questions {
-        let (resp, dbg) = search_debug(&store, &q.question, "probe", &cfg);
+        let (resp, dbg) = search_debug(&store, &q.question, "probe", &cfg).expect("probe store read");
         println!("== {} [{}] expect={} got={}", q.id, q.question, q.expected_status, resp.status);
         let cands: Vec<String> = dbg.candidates.iter().take(10).map(|(id, s)| format!("{id}({s:.2})")).collect();
         println!("   candidates: {}", cands.join(" "));

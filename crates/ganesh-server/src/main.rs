@@ -70,6 +70,19 @@ pub struct KeyEntry {
 }
 
 impl Policy {
+    /// Credential policy load-time validation: project identity is sequence
+    /// shaped end-to-end, so comma-bearing names are configuration errors.
+    pub fn validate_project_names(&self) -> Result<(), String> {
+        for entry in self.keys.values() {
+            for p in entry.projects.iter().chain(entry.publish_targets.iter()) {
+                if ganesh_core::store::project_name_invalid(p) {
+                    return Err(format!("invalid project name {p:?}: commas are not allowed"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn resolve(&self, key: Option<&str>) -> Vec<String> {
         let mut projects = vec!["public".to_string()];
         if let Some(k) = key {
@@ -153,6 +166,10 @@ async fn main() {
         Some(p) => serde_json::from_str(&std::fs::read_to_string(&p).expect("read policy")).expect("parse policy"),
         None => Policy { keys: HashMap::new() },
     };
+    if let Err(e) = policy.validate_project_names() {
+        eprintln!("invalid policy: {e}");
+        std::process::exit(2);
+    }
     let store = Store::open(std::path::Path::new(&db_path)).expect("open store");
     // Pre-fix credential remediation: databases written before the credential
     // -hygiene round can carry raw bearer keys in revisions.author and audit
@@ -442,6 +459,7 @@ async fn search_handler(
                 return Ok(cached);
             }
             ganesh_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg)
+                .map_err(|_| LockErr)?
         };
         let out = match view.0 {
             Some(v) => ganesh_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
@@ -616,7 +634,7 @@ async fn brief_handler(
     // future-dated records stay invisible to current briefs. Explicit
     // historical or future as_of values still answer exactly as requested.
     let as_of = req.as_of.clone().unwrap_or_else(ganesh_core::types::now_iso);
-    let (brief, surfaced) = ganesh_core::brief::build_brief(&guard, &projects, &project, Some(&as_of), &scope);
+    let (brief, surfaced) = ganesh_core::brief::build_brief(&guard, &projects, &project, Some(&as_of), &scope).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorBody { error: format!("store error: {e}") })))?;
     // Delivery telemetry: exactly one event per surfaced revision. The ledger
     // records the memory's home project so cross-project publications count
     // toward the project whose memory traveled, and the actor is the
@@ -693,10 +711,16 @@ async fn use_event_handler(
     let guard = lock_store(&state)?;
     // The report is accepted only for revisions visible to this caller —
     // outcome evidence attaches to what the caller could have received.
-    let metas = ganesh_core::store::all_revision_meta(&guard);
-    let visible = metas
-        .iter()
-        .any(|m| m.revision == req.revision && ganesh_core::store::visible_to(&guard, m, &projects));
+    let metas = ganesh_core::store::all_revision_meta(&guard).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorBody { error: format!("store error: {e}") })))?;
+    let mut visible = false;
+    for m in &metas {
+        if m.revision == req.revision
+            && ganesh_core::store::visible_to(&guard, m, &projects).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorBody { error: format!("store error: {e}") })))?
+        {
+            visible = true;
+            break;
+        }
+    }
     if !visible {
         return Err((StatusCode::NOT_FOUND, Json(ErrorBody {
             error: "revision not found or not permitted".into(),
@@ -736,9 +760,8 @@ async fn citation_handler(
     if q.active_project.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
         recipient_project(&state.policy, key.as_deref(), q.active_project.as_deref())?;
     }
-    let caller = projects.join(",");
     let store = lock_store(&state)?;
-    match store.open_citation(&token, &caller) {
+    match store.open_citation_for_projects(&token, &projects) {
         Ok(Some(open)) => {
             let actor = key
                 .as_deref()
@@ -820,4 +843,16 @@ mod tests {
         assert_eq!(query_scope_of("what happened in production", &staging_only), "production");
         assert_eq!(query_scope_of("staging deployment rule", &[]), "staging");
     }
+
+    #[test]
+    fn policy_rejects_comma_bearing_project_names() {
+        let policy: super::Policy = serde_json::from_value(serde_json::json!({
+            "keys": {
+                "k": { "installation": "i", "projects": ["alpha", "bad,project"] }
+            }
+        })).expect("policy shape");
+        let err = policy.validate_project_names().expect_err("comma-bearing project rejected");
+        assert!(err.contains("bad,project"), "{err}");
+    }
+
 }
