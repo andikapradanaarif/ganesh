@@ -1216,7 +1216,7 @@ fn soft_abstention_is_opt_in_scoped_and_cache_isolated() {
     let (ts, soft) = post_key(&rest, "/v1/search", "key-alpha", soft_body.clone());
     assert_eq!(ts, 200);
     assert_eq!(soft["status"], json!("insufficient_context"));
-    assert_eq!(soft["confidence"], json!("uncertain"));
+    assert_eq!(soft["confidence"], json!("insufficient_context"));
     let passages = soft["passages"].as_array().expect("soft passages array");
     assert!(!passages.is_empty(), "soft mode must attach selected eligible evidence: {soft}");
     assert!(passages.iter().any(|p| p["revision"] == "alpha-private-r1"));
@@ -1246,29 +1246,56 @@ fn soft_abstention_is_opt_in_scoped_and_cache_isolated() {
 }
 
 #[test]
-fn typo_recovery_is_soft_only_and_eligible_vocabulary_only() {
-    let (server, _db) = boot("typo-privacy");
+fn soft_abstention_delivers_wide_top_k_while_qa_stays_capped() {
+    let dir = tmpdir("soft-wide-topk");
+    let db = dir.join("test.db");
+    seed(&db);
+    {
+        let mut store = Store::open(&db).expect("open wide db");
+        let extras = [
+            "lighthouse anchor marble cactus violin compass",
+            "orchard glacier velvet trumpet saddle ember",
+            "paperclip mosaic thunder walnut ribbon comet",
+            "sapphire kettle foxglove lantern asphalt sonnet",
+            "bricklayer octave juniper hammock satellite pepper",
+            "watercolor anvil cinnamon lantern falcon mosaic",
+            "typewriter basil mercury campbell orchard thunder",
+            "spongebarrow mandolin quartz juniper cobalt harvest",
+            "cartographer bonsai trumpet velvet glacier magnet",
+            "tambourine algebra willow orchard nickel prism",
+            "helicopter nutmeg sapphire crater violin pollen",
+            "microscope cedar tumbleweed rocket lattice walnut",
+        ];
+        for (i, words) in extras.iter().enumerate() {
+            imp(
+                &mut store,
+                entry(
+                    &format!("alpha-wide-r{i}"),
+                    &format!("alpha-wide-{i}"),
+                    "alpha",
+                    "",
+                    &format!("wideclaim{i}"),
+                ),
+                &format!("nebula harpoon fixture alpha operations {words}"),
+            );
+        }
+        store.rebuild_index().expect("wide rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
     let rest = server.rest.clone();
-    // `harpon` is one edit from the alpha-private vocabulary word `harpoon`.
-    // Without correction there is no lexical candidate at all; a soft response
-    // carrying alpha-private evidence therefore proves correction happened.
-    // The two missing detail terms keep acceptance abstained, which is exactly
-    // the recovery envelope this feature serves.
-    let q = "harpon zzzmissing qqmissing";
-    let strict = json!({"query": q, "as_of": "2026-01-02"});
-    let soft = json!({"query": q, "as_of": "2026-01-02", "include_abstained_passages": true});
-    let (_, sr) = post_key(&rest, "/v1/search", "key-alpha", strict);
-    assert_eq!(sr["passages"].as_array().map(|p| p.len()), Some(0), "strict retrieval never typo-corrects: {sr}");
-    let (_, ar) = post_key(&rest, "/v1/search", "key-alpha", soft.clone());
-    assert_eq!(ar["status"], json!("insufficient_context"));
-    assert!(serde_json::to_string(&ar).unwrap().contains("alpha-private-r1"), "eligible vocabulary must correct harpon->harpoon: {ar}");
-    assert_eq!(ar["query"], json!(q), "the wire query remains the user's original spelling");
+    let query = "nebula harpoon fixture zzzmissing qqmissing";
 
-    // Beta's eligible corpus does not contain `harpoon`; the alpha-private
-    // vocabulary must neither correct the token nor leak the passage.
-    let (_, br) = post_key(&rest, "/v1/search", "key-beta", soft);
-    assert!(!serde_json::to_string(&br).unwrap().contains("alpha-private-r1"), "private vocabulary leaked into beta recovery: {br}");
-    assert!(!serde_json::to_string(&br).unwrap().contains("harpoon"), "beta response must not even reveal the private vocabulary term: {br}");
+    let (_, strict) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": query, "as_of": "2026-01-02", "top_k": 10}));
+    assert_eq!(strict["status"], json!("insufficient_context"));
+    assert_eq!(strict["passages"].as_array().map(|p| p.len()), Some(0), "strict wide retrieval remains hard-abstained: {strict}");
+
+    let (_, soft) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": query, "as_of": "2026-01-02", "top_k": 10, "include_abstained_passages": true}));
+    assert_eq!(soft["status"], json!("insufficient_context"));
+    assert_eq!(soft["confidence"], json!("insufficient_context"));
+    let passages = soft["passages"].as_array().expect("soft passages");
+    assert_eq!(passages.len(), 10, "soft mode must still deliver every requested eligible passage even though QA verification is capped at three: {soft}");
+    assert!(passages.iter().any(|p| p["revision"].as_str().is_some_and(|r| r.starts_with("alpha-wide-r"))), "wide alpha revisions should be represented: {soft}");
 }
 
 #[test]

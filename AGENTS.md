@@ -31,6 +31,7 @@ code disagree, trust the code plus the newest evaluation doc.
 | `crates/ganesh-core` | All retrieval logic. `store` (SQLite schema, import, eligibility, citations), `segment`, `search` (recall, fusion, rerank, selection, abstention), `accept` (typed acceptance checks), `embed` / `rerank` / `qa_verify` (ONNX models), `citation` (tokens, digests), `types` (request/response envelopes) |
 | `crates/ganesh-server` | axum REST adapter: `POST /v1/search`, `GET /v1/citations/:token`, `GET /v1/health` |
 | `crates/ganesh-mcp` | Sync stdio JSON-RPC bridge exposing `search_context` and `open_citation`; pure HTTP forwarder, no retrieval logic |
+| `crates/ganesh-capture` | Local durable capture adapter: write-ahead spool for checkpoints, lessons and evidence, plus crash-safe idempotent flush to the service |
 | `crates/ganesh-bench` | Offline harness: `run`, `probe`, `preflight`, `lifecycle`, `lifecheck` |
 | `crates/ganesh-corpus-tool` | Fixture preparation only (`fetch` hits the Wikipedia API, `segment` writes passage enumerations) |
 | `fixtures/` | Frozen corpora, question keys, scoring specs, ONNX models, lifecycle scenarios |
@@ -304,6 +305,13 @@ socially and by tests, and breaking them invalidates results.
 - Status strings are lowercase snake case and are part of the contract:
   `ok`, `insufficient_context`, `conflicting_evidence`, confidence
   `supported` / `uncertain` / `insufficient_context`.
+- `include_abstained_passages` is an explicit opt-in soft-evidence delivery
+  flag on search requests. Default/strict retrieval remains hard-abstained:
+  `insufficient_context` returns no passages. Soft responses may return
+  caller-eligible selected passages, but both `status` and `confidence`
+  remain `insufficient_context`; `confidence: "uncertain"` is reserved for
+  `status: "ok"` responses. Soft responses never widen project visibility,
+  and strict/soft responses are isolated in the query cache.
 - Comments are load-bearing here. Module and function docs explain the design
   decision, the measured failure it fixed, and the issue number (`#163`,
   `#165`, `#167`, `#169`, `#173`). Match that style: explain *why* and cite the

@@ -296,7 +296,7 @@ mod surgical_fix_tests {
     }
 
     #[test]
-    fn qa_verification_reaches_rank_four_only_in_wide_selection() {
+    fn qa_verification_stays_capped_at_three_in_wide_selection() {
         if std::env::var("GANESH_QA_VERIFIER_MODEL_DIR").is_err() {
             std::env::set_var(
                 "GANESH_QA_VERIFIER_MODEL_DIR",
@@ -317,6 +317,10 @@ mod surgical_fix_tests {
         let extra = [
             mk("p5", "The recipe used sourdough starter and flour."),
             mk("p6", "The dashboard displayed cache latency metrics."),
+            mk("p7", "The harbor manifest listed cranes and cargo pallets."),
+            mk("p8", "The orchard ledger tracked irrigation and harvest dates."),
+            mk("p9", "The observatory notebook recorded telescope maintenance."),
+            mk("p10", "The workshop shelf held solder, flux, and copper wire."),
         ];
         let mut wide = distractors.to_vec();
         wide.push(answer.clone());
@@ -347,16 +351,27 @@ mod surgical_fix_tests {
         };
         let mut trace = AcceptanceTrace::default();
         verify_qa_extractive(&input, &mut trace);
-        assert_eq!(trace.qa_verdicts.len(), 6, "wide selection must verify rank 1-6: {:?}", trace.qa_verdicts);
-        let rank4 = trace.qa_verdicts.iter().find(|(pid, _, _, _, _)| pid == "p4").expect("rank-4 verdict");
-        assert!(rank4.1 > 0.0 && rank4.4.contains("red"), "rank-4 gold answer must be positively verified: {rank4:?}");
+        assert_eq!(trace.qa_verdicts.len(), 3, "wide selection must stay capped at three verifier calls: {:?}", trace.qa_verdicts);
+        assert!(!trace.qa_verdicts.iter().any(|(pid, _, _, _, _)| pid == "p4"), "rank-4 positive margin must not inflate confidence");
+        // Delivery and verification are separate concerns: the wide
+        // top_k=10 selection remains available to include_abstained_passages response
+        // construction even though acceptance verifies only the first three.
+        // This is the regression guard against max(margin) false-positive
+        // inflation: delivery of every eligible top_k passage does not require
+        // verifier confidence from rank 4+. The HTTP integration test covers
+        // the include_abstained_passages wire path.
+        assert_eq!(input.passages.len(), 10, "the wide top_k=10 selection itself remains intact for soft-abstention delivery");
 
         let narrow = distractors.to_vec();
         let narrow_input = DecideInput { passages: &narrow, ..input };
         let mut narrow_trace = AcceptanceTrace::default();
         verify_qa_extractive(&narrow_input, &mut narrow_trace);
         assert_eq!(narrow_trace.qa_verdicts.len(), 3, "strict-width selection remains capped at three");
-        assert!(!narrow_trace.qa_verdicts.iter().any(|(pid, _, _, _, _)| pid == "p4"));
+        assert_eq!(
+            trace.qa_verdicts.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
+            narrow_trace.qa_verdicts.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
+            "wide and narrow verification prefixes must be identical"
+        );
     }
 
     #[test]

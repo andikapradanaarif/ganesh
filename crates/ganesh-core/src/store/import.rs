@@ -147,6 +147,9 @@ pub fn certify_embedding_watermark_tx(tx: &Connection, tx_revisions: &[&str]) ->
 }
 
 pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportEmbedding, StoreError> {
+    if revision_id_invalid(&entry.revision) {
+        return Err(StoreError::InvalidRevisionId { revision: entry.revision.clone() });
+    }
     let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
     let passages = segment::segment(text);
     let actual = citation::sha256_hex(bytes);

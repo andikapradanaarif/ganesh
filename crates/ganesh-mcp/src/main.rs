@@ -66,7 +66,7 @@ fn main() {
                                         "query": { "type": "string" },
                                         "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for a historical read." },
                                         "top_k": { "type": "integer", "description": "Passages to return (default 3, up to 15)." },
-                                        "include_abstained_passages": { "type": "boolean", "description": "Opt-in: when retrieval abstains, still return eligible uncertain passages with explicit insufficient_context status." },
+                                        "include_abstained_passages": { "type": "boolean", "description": "Opt-in: when retrieval abstains, still return eligible passages with explicit insufficient_context status and confidence." },
                                         "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." },
                                         "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only, never affects visibility. Required for correct cross-project attribution when your credential holds multiple projects." }
                                     },

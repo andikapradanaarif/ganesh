@@ -110,8 +110,8 @@ pub struct SearchRequest {
     #[serde(default)]
     pub top_k: Option<usize>,
     /// Opt-in diagnostic/soft-abstention mode: when acceptance abstains,
-    /// return the already-eligible selected passages with an explicit
-    /// insufficient_context status instead of hiding them. Default false
+    /// return the already-eligible selected passages with explicit
+    /// insufficient_context status/confidence instead of hiding them. Default false
     /// preserves the strict evidence contract byte-for-byte.
     #[serde(default)]
     pub include_abstained_passages: bool,

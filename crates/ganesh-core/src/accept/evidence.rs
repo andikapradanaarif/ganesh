@@ -97,12 +97,14 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
         } else {
             None
         };
-        // QA verification is a sequential cross-encoder pass per selected
-        // passage. Strict three-passage responses remain capped at three —
-        // bit-identical frozen behavior — while wider conversational reads
-        // verify up to ten selected passages so rank-4+ evidence is not
-        // invisible to acceptance.
-        let qa_limit = if input.passages.len() > 3 { input.passages.len().min(10) } else { 3 };
+        // QA verification stays capped at the first three selected passages
+        // even for wide conversational reads. The PR #234 measurement of
+        // qa_limit = 10 gave 0/128 LongMemEval recall gain while increasing
+        // LoCoMo Cat-5 confident leaks 53 -> 120 and adding +1.3 s mean
+        // latency. Mode-2 can already deliver every top_k eligible passage
+        // explicitly through include_abstained_passages, so rank-4+ verifier
+        // max(margin) evidence only inflated false-positive confidence.
+        let qa_limit = 3;
         for (pid, verbatim, section, _) in input.passages.iter().take(qa_limit) {
             // The verifier input contract is title + section + text: use the
             // real source title, not a pseudo-title split out of the passage

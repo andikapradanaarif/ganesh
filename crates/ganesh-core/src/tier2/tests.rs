@@ -124,6 +124,22 @@ mod tier2_tests {
     }
 
     #[test]
+    fn tier2_write_rejects_revision_separator_and_control_chars() {
+        for project in ["bad#project", "bad\nproject", "bad\tproject"] {
+            let mut store = mem_store();
+            let spec = evidence_spec("evt-invalid-revision", project, "boundary validation text");
+            let owned = vec![project.to_string()];
+            let err = write_evidence(&mut store, &spec, "agent-x", &owned, &owned).unwrap_err();
+            assert!(
+                matches!(err, Tier2Error::Validation(ref m) if m.contains("invalid revision id")),
+                "composed revision separator/control character must be rejected: {err:?}"
+            );
+            let rows: i64 = store.conn.query_row("SELECT COUNT(*) FROM revisions", [], |r| r.get(0)).expect("count");
+            assert_eq!(rows, 0, "rejected Tier-2 write must not commit revision rows");
+        }
+    }
+
+    #[test]
     fn idempotent_replay_and_conflict() {
         let mut store = mem_store();
         imp(&mut store, t1_entry("ev-pre", "art", "project-a"), "backing evidence");

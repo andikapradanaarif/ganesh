@@ -822,7 +822,7 @@ else:
     fn soft_abstained_reader_payload_preserves_evidence_and_reasons() {
         let response = json!({
             "status": "insufficient_context",
-            "confidence": "uncertain",
+            "confidence": "insufficient_context",
             "abstention_reasons": ["idf-coverage 0.40 < 0.75"],
             "passages": [{
                 "rank": 1,
@@ -835,7 +835,7 @@ else:
         });
         let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!({"entries": []}));
         assert_eq!(payload["retrieval_status"], json!("insufficient_context"));
-        assert_eq!(payload["confidence"], json!("uncertain"));
+        assert_eq!(payload["confidence"], json!("insufficient_context"));
         assert_eq!(payload["passages"].as_array().map(|p| p.len()), Some(1));
         assert_eq!(payload["passages"][0]["occurred_at"], json!("2023-05-08"));
         assert_eq!(payload["abstention_reasons"][0], json!("idf-coverage 0.40 < 0.75"));
@@ -865,7 +865,7 @@ print(json.dumps({"answer": "red", "abstained": False}))
         let mut acct = ProviderAccounting::default();
         let response = json!({
             "status": "insufficient_context",
-            "confidence": "uncertain",
+            "confidence": "insufficient_context",
             "passages": [{"rank":1,"revision":"r","section":"","occurred_at":"2023-05-08","citation":"c","text":"The bicycle is red."}]
         });
         let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!(null));

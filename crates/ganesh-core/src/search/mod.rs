@@ -3,7 +3,6 @@ use crate::store::{permitted, Store};
 use crate::types::SearchResponse;
 
 pub mod tokenize;
-mod typo;
 pub mod recall;
 pub mod select;
 mod select_date;
@@ -127,7 +126,7 @@ pub fn fetch_phase(
     // against citation opens and defeat the concurrency split). fetch_phase
     // only consumes the vector.
     (
-        CorpusView::fetch(store, query, &terms, qvec, &cfg2, projects, as_of, query_scope),
+        CorpusView::fetch(store, &terms, qvec, &cfg2, projects, as_of, query_scope),
         cfg2,
     )
 }
@@ -171,7 +170,7 @@ pub fn search_full(
             abstention_reasons: vec![],
         };
     }
-    match CorpusView::fetch(store, query, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
         Some(view) => evaluate_phase(&view, query, as_of, &cfg2),
         None => SearchResponse {
             status: "insufficient_context".to_string(),
@@ -221,7 +220,7 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
     }
     let projects = vec!["public".to_string()];
     let now = crate::types::now_iso();
-    match CorpusView::fetch(store, query, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "") {
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "") {
         Some(view) => {
             let (mut r, d) = evaluate(&view, query, caller, cfg);
             r.effective_time = now;

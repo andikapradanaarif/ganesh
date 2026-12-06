@@ -43,7 +43,7 @@ pub use testutil::*;
 // Transaction plumbing and low-level helpers shared across the core crate
 // (tier-2 writes compose imports inside their own transactions) — never
 // public: the raw connection must not cross the crate boundary.
-pub(crate) use import::{certify_embedding_watermark_tx, import_rows_tx};
+pub(crate) use import::{certify_embedding_watermark_tx, import_rows_tx, revision_id_invalid};
 pub(crate) use eligibility::supersession_links;
 
 

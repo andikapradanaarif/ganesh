@@ -613,7 +613,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
             status: "insufficient_context".to_string(),
             query: query.to_string(),
             passages: hits,
-            confidence: "uncertain".to_string(),
+            confidence: "insufficient_context".to_string(),
             top_margin: None,
             effective_time: crate::types::now_iso(),
             qa_margin: None,
