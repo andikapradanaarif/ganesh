@@ -33,7 +33,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
             abstention_reasons: vec![],
     };
 
-    let terms = if view.terms.is_empty() { query_terms(query) } else { view.terms.clone() };
+    let terms = query_terms(query);
     debug.terms = terms.clone();
     if terms.is_empty() {
         return (empty("insufficient_context"), debug);

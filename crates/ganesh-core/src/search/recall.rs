@@ -19,8 +19,6 @@ pub struct CorpusView {
     pub df: std::collections::HashMap<String, usize>,
     /// Total passage count backing `df`.
     pub npass: usize,
-    /// Lexical query terms used for recall.
-    pub terms: Vec<String>,
 }
 
 
@@ -114,7 +112,6 @@ impl CorpusView {
     /// caller's projects, inside its effective window at `as_of`, and not
     /// superseded in scope enter EITHER retriever — lexical or dense — so no
     /// restricted or retired candidate can ever reach the reranker.
-    #[allow(clippy::too_many_arguments)]
     pub fn fetch(
         store: &Store,
         terms: &[String],
@@ -128,8 +125,6 @@ impl CorpusView {
         if eligible_revs.is_empty() {
             return None;
         }
-
-        // BM25 and dense recall both consume the tokenizer output directly.
 
         // ---- lexical recall: BM25 over FTS5, overfetched then filtered ----
         // Access-correct scanning: SQLite orders the FTS matches, while Rust
@@ -528,13 +523,34 @@ impl CorpusView {
         for term in unique_terms {
             let mut count = 0usize;
             let pattern = format!("\"{}\"", term.replace('"', ""));
-            if let Ok(mut stmt) = store.conn.prepare(
-                "SELECT f.passage_id, p.revision FROM passages_fts f JOIN passages p ON f.passage_id = p.id WHERE passages_fts MATCH ?1"
+            if term.is_ascii() {
+                // ASCII query/index terms are already lowercase by construction,
+                // so unicode61 case/diacritic folding cannot widen this row set.
+                if let Ok(mut stmt) = store.conn.prepare(
+                    "SELECT f.passage_id, p.revision FROM passages_fts f JOIN passages p ON f.passage_id = p.id WHERE passages_fts MATCH ?1"
+                ) {
+                    if let Ok(rows) = stmt.query_map(rusqlite::params![pattern], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+                        let mut seen = std::collections::HashSet::new();
+                        for row in rows.flatten() {
+                            if eligible_revs.contains_key(&row.1) && seen.insert(row.0) {
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(mut stmt) = store.conn.prepare(
+                "SELECT f.passage_id, f.index_text, p.revision FROM passages_fts f JOIN passages p ON f.passage_id = p.id WHERE passages_fts MATCH ?1"
             ) {
-                if let Ok(rows) = stmt.query_map(rusqlite::params![pattern], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![pattern], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))) {
                     let mut seen = std::collections::HashSet::new();
                     for row in rows.flatten() {
-                        if eligible_revs.contains_key(&row.1) && seen.insert(row.0) {
+                        // FTS5's unicode61 tokenizer folds diacritics, so the
+                        // inverted-index row set is a superset for accented
+                        // terms. Filter the stored stemmed index text by exact
+                        // whitespace token before counting; this preserves the
+                        // pre-optimization scan semantics exactly while still
+                        // scanning only the folded-match superset.
+                        if eligible_revs.contains_key(&row.2) && row.1.split_whitespace().any(|tok| tok == term) && seen.insert(row.0) {
                             count += 1;
                         }
                     }
@@ -542,6 +558,6 @@ impl CorpusView {
             }
             df.insert(term.clone(), count);
         }
-        Some(CorpusView { candidates, sources, df, npass, terms: terms.to_vec() })
+        Some(CorpusView { candidates, sources, df, npass })
     }
 }

@@ -399,6 +399,9 @@ mod df_parity_tests {
         imp(&mut store, "unicode-r1", "unicode-a", "Zürich café naïve façade. The résumé mentions jalapeño.");
         imp(&mut store, "unicode-r2", "unicode-b", "A second café in Zürich serves jalapeño.");
         imp(&mut store, "unicode-r3", "unicode-c", "A control passage about ordinary backup storage.");
+        // FTS5 folds these unaccented forms into the accented query terms;
+        // exact DF semantics must still exclude them.
+        imp(&mut store, "unicode-r4", "unicode-d", "An unaccented cafe in Zurich serves jalapeno.");
         store.rebuild_index().expect("rebuild");
 
         let terms = query_terms("Zürich café jalapeño");

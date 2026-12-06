@@ -1296,6 +1296,12 @@ fn soft_abstention_delivers_wide_top_k_while_qa_stays_capped() {
     let passages = soft["passages"].as_array().expect("soft passages");
     assert_eq!(passages.len(), 10, "soft mode must still deliver every requested eligible passage even though QA verification is capped at three: {soft}");
     assert!(passages.iter().any(|p| p["revision"].as_str().is_some_and(|r| r.starts_with("alpha-wide-r"))), "wide alpha revisions should be represented: {soft}");
+
+    let (_, value) = get_key(&rest, "/v1/value?project=alpha", "key-alpha");
+    assert!(
+        value["examples"].as_array().is_some_and(|examples| examples.iter().any(|e| e["via"] == json!("search-soft-abstained"))),
+        "soft-abstained delivery must be distinguishable in value telemetry: {value}"
+    );
 }
 
 #[test]

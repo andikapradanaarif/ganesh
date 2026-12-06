@@ -487,7 +487,8 @@ async fn search_handler(
                 for hit in &r.passages {
                     if seen.insert(hit.revision.clone()) {
                         let recipient = recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref())?;
-                        ganesh_core::brief::record_usage(&guard, "delivered", &hit.revision, &recipient, &actor, "search");
+                        let detail = if r.status == "insufficient_context" { "search-soft-abstained" } else { "search" };
+                        ganesh_core::brief::record_usage(&guard, "delivered", &hit.revision, &recipient, &actor, detail);
                     }
                 }
             }

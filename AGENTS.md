@@ -284,8 +284,11 @@ socially and by tests, and breaking them invalidates results.
   with `cargo build` and `cargo test`.
 - `bench run` is the end-to-end test. A change to ranking or acceptance should
   be checked against the smallest relevant fixture (`probe` first, then a `dev`
-  gate run), and against one frozen M1 suite for regressions
-  (`fixtures/corpus-v6-core` is the formal gate).
+  gate run), and against frozen M1 suites for regressions. `fixtures/corpus-v6-core`
+  is the formal gate; also run `fixtures/corpus-v4` for retrieval/acceptance PRs
+  because its marginal insufficiency controls catch regressions v6-core can miss.
+  If v4 deviates from the historical record, run a clean-`main` control before
+  attributing the deviation to the current PR.
 
 ## Conventions and gotchas
 
