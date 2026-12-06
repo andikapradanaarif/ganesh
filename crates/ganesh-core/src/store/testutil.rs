@@ -30,6 +30,16 @@ pub fn test_inject_audit_row(store: &Store, rowid: Option<i64>, ts: &str, event:
     }
 }
 
+
+/// Simulate corruption/operator damage to the support-link table.
+#[doc(hidden)]
+pub fn test_drop_supports_table(store: &Store) {
+    store
+        .conn
+        .execute("DROP TABLE supports", [])
+        .expect("fixture supports-table drop must succeed");
+}
+
 /// Simulate total embedding loss (crash before batch completion).
 #[doc(hidden)]
 pub fn test_delete_all_embeddings(store: &Store) {

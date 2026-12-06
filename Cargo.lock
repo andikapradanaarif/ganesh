@@ -545,7 +545,6 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "ganesh-core",
- "rusqlite",
  "serde",
  "serde_json",
  "tokio",

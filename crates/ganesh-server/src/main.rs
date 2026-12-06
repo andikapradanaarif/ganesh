@@ -459,7 +459,10 @@ async fn search_handler(
                 return Ok(cached);
             }
             ganesh_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg)
-                .map_err(|_| LockErr)?
+                .map_err(|e| {
+                    eprintln!("search storage error: {e}");
+                    LockErr
+                })?
         };
         let out = match view.0 {
             Some(v) => ganesh_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),

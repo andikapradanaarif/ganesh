@@ -1470,9 +1470,9 @@ fn storage_failure_in_eligibility_and_citations_returns_500_not_fake_results() {
     // synthesize public access, grounded support, or an honest abstention.
     let (_, pre) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": "zebra quasar lantern"}));
     let token = pre["passages"].as_array().and_then(|ps| ps.first()).and_then(|p| p["citation"].as_str()).expect("pre-corruption citation token").to_string();
-    let conn = rusqlite::Connection::open(&db).expect("external db connection");
-    conn.execute("DROP TABLE supports", []).expect("drop supports");
-    drop(conn);
+    let corruption = ganesh_core::store::Store::open(&db).expect("core corruption connection");
+    ganesh_core::store::test_drop_supports_table(&corruption);
+    drop(corruption);
 
     let (cs, citation) = get_key(&rest, &format!("/v1/citations/{token}"), "key-alpha");
     assert_eq!(cs, 500, "citation open must fail closed with HTTP 500, got {cs}: {citation}");

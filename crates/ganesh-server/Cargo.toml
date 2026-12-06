@@ -15,4 +15,3 @@ tokio = { version = "1", features = ["full"] }
 [dev-dependencies]
 ganesh-core = { path = "../ganesh-core", features = ["testutil"] }
 ureq = { version = "2.10", features = ["json"] }
-rusqlite.workspace = true
