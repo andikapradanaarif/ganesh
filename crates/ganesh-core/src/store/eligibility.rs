@@ -199,7 +199,20 @@ pub(crate) fn supersedes_in_scope(s: &RevisionMeta, query_scope: &str) -> bool {
 /// least one visible support. Computed at read time, so import order and
 /// late arrivals can never revive a superseded revision.
 pub fn eligible_revisions(store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> std::collections::HashMap<String, RevisionMeta> {
-    eligible_revisions_inner(store, projects, Some(as_of), query_scope)
+    let mut sorted = projects.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let (gen, dv) = store.storage_version_token();
+    let key = (gen, dv, sorted, as_of.to_string(), query_scope.to_string());
+    if let Some((_, cached)) = store.eligibility_cache.borrow().iter().find(|(k, _)| *k == key) {
+        return cached.clone();
+    }
+    let computed = eligible_revisions_inner(store, projects, Some(as_of), query_scope);
+    let mut cache = store.eligibility_cache.borrow_mut();
+    cache.retain(|(k, _)| k.0 == key.0 && k.1 == key.1);
+    cache.push((key, computed.clone()));
+    if cache.len() > 16 { cache.remove(0); }
+    computed
 }
 
 

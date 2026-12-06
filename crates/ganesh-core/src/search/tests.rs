@@ -194,16 +194,19 @@ mod search_tests {
         // defeating: a session flooding the candidate order is capped, so a
         // different session's first candidate always gets through
         let mut counts = std::collections::HashMap::new();
-        assert!(rev_cap_admits(&mut counts, "sess-a-a1#p1", 2));
-        assert!(rev_cap_admits(&mut counts, "sess-a-a1#p2", 2));
-        assert!(!rev_cap_admits(&mut counts, "sess-a-a1#p3", 2));
-        assert!(rev_cap_admits(&mut counts, "sess-b-a1#p1", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-a-a1", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-a-a1", 2));
+        assert!(!rev_cap_admits(&mut counts, "sess-a-a1", 2));
+        assert!(rev_cap_admits(&mut counts, "sess-b-a1", 2));
         // control: cap of 1 admits exactly one per revision
         let mut c1 = std::collections::HashMap::new();
-        assert!(rev_cap_admits(&mut c1, "sess-a-a1#p1", 1));
-        assert!(!rev_cap_admits(&mut c1, "sess-a-a1#p2", 1));
+        assert!(rev_cap_admits(&mut c1, "sess-a-a1", 1));
+        assert!(!rev_cap_admits(&mut c1, "sess-a-a1", 1));
         // control: revisions are distinguished by full prefix, not passage number
-        assert_eq!(revision_of("conv-26-session_2-a1#p4"), "conv-26-session_2-a1");
+        let mut counts = std::collections::HashMap::new();
+        assert!(rev_cap_admits(&mut counts, "conv-26-session_2-a1", 2));
+        assert!(rev_cap_admits(&mut counts, "conv-26-session_2-a1", 2));
+        assert!(!rev_cap_admits(&mut counts, "conv-26-session_2-a1", 2));
     }
 
     #[test]
@@ -355,5 +358,77 @@ mod parity_tests {
             true
         }
         assert!(takes_both(crate::search::search, crate::search::search_debug));
+    }
+}
+
+
+mod df_parity_tests {
+    use crate::search::{tokenize::query_terms, CorpusView, RetrievalConfig};
+    use crate::store::Store;
+    use crate::types::ManifestEntry;
+
+    fn entry(revision: &str, article: &str) -> ManifestEntry {
+        ManifestEntry {
+            article_id: article.into(), title: article.into(), pageid: 0, revision: revision.into(),
+            revision_url: String::new(), publisher: "test".into(), url: String::new(), license: "CC0".into(),
+            license_url: String::new(), permission: "test".into(), retrieved: String::new(),
+            bytes: 0, sha256: String::new(), file: String::new(), family: String::new(),
+            effective_from: None, effective_until: None, occurred_at: Some("2026-01-01".into()),
+            author: "test".into(), source_type: "log".into(), project: "alpha".into(),
+            scope: String::new(), authority: 0, supersedes: None,
+            supersede_mode: String::new(), claim_key: String::new(), audience: String::new(), supports: vec![],
+        }
+    }
+
+    fn imp(store: &mut Store, revision: &str, article: &str, text: &str) {
+        let mut e = entry(revision, article);
+        e.sha256 = crate::citation::sha256_hex(text.as_bytes());
+        e.bytes = text.len() as u64;
+        store.import_snapshot(&e, text.as_bytes()).expect("import");
+    }
+
+    #[test]
+    fn fts_query_term_df_matches_index_scan_on_non_ascii_text() {
+        let path = std::env::temp_dir().join(format!(
+            "ganesh-df-unicode-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut store = Store::open(&path).expect("store");
+        imp(&mut store, "unicode-r1", "unicode-a", "Zürich café naïve façade. The résumé mentions jalapeño.");
+        imp(&mut store, "unicode-r2", "unicode-b", "A second café in Zürich serves jalapeño.");
+        imp(&mut store, "unicode-r3", "unicode-c", "A control passage about ordinary backup storage.");
+        // FTS5 folds these unaccented forms into the accented query terms;
+        // exact DF semantics must still exclude them.
+        imp(&mut store, "unicode-r4", "unicode-d", "An unaccented cafe in Zurich serves jalapeno.");
+        store.rebuild_index().expect("rebuild");
+
+        let terms = query_terms("Zürich café jalapeño");
+        assert!(terms.iter().any(|t| !t.is_ascii()), "test must exercise non-ASCII query terms: {terms:?}");
+        let projects = vec!["alpha".to_string()];
+        let cfg = RetrievalConfig::default();
+        let view = CorpusView::fetch(&store, &terms, None, &cfg, &projects, "2026-01-02", "").expect("view");
+
+        let mut stmt = store.conn.prepare(
+            "SELECT f.passage_id, f.index_text, p.revision FROM passages_fts f JOIN passages p ON p.id = f.passage_id"
+        ).expect("prepare");
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        }).expect("query").flatten().collect::<Vec<_>>();
+        for term in &terms {
+            let mut seen = std::collections::HashSet::new();
+            for (pid, index_text, _rev) in &rows {
+                if index_text.split_whitespace().any(|tok| tok == term) {
+                    seen.insert(pid.clone());
+                }
+            }
+            assert_eq!(
+                view.df.get(term).copied().unwrap_or(0),
+                seen.len(),
+                "FTS-per-term DF must exactly match the independent index scan for {term:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

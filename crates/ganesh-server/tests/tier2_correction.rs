@@ -74,6 +74,32 @@ const KEY_AGENT: &str = "gk-t2corr-agent-secret";
 const KEY_OWNER: &str = "gk-t2corr-owner-secret";
 
 #[test]
+fn tier2_http_write_rejects_revision_separator_and_control_chars() {
+    let dir = tmpdir("invalid-revision");
+    let policy = dir.join("policy.json");
+    let projects = ["bad#project", "bad\nproject", "bad\tproject"];
+    std::fs::write(&policy, serde_json::to_string_pretty(&json!({
+        "keys": {
+            KEY_AGENT: { "installation": "agent-a", "projects": projects }
+        }
+    })).unwrap()).unwrap();
+    let db = dir.join("t.db");
+    let server = spawn_server(&db, &policy);
+
+    for (i, project) in projects.iter().enumerate() {
+        let (status, resp) = post_key(&server.rest, "/v1/evidence", KEY_AGENT, json!({
+            "event_id": format!("evt-invalid-{i}"), "article_id": format!("art-invalid-{i}"), "title": "boundary log",
+            "project": project, "scope": "", "source_type": "log", "occurred_at": "2026-01-01",
+            "text": "Boundary validation text for a revision identity rejection."
+        }));
+        assert_eq!(status, 400, "invalid composed revision identity must be a write validation failure: {resp}");
+        assert_eq!(resp["error_kind"], json!("validation"), "invalid caller-controlled identity is permanent byte-state: {resp}");
+        assert!(resp["error"].as_str().unwrap_or_default().contains("invalid revision id"), "unexpected error: {resp}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn owner_correction_immediately_updates_brief() {
     let dir = tmpdir("corr");
     let policy = dir.join("policy.json");

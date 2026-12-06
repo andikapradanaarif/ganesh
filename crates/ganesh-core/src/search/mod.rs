@@ -5,6 +5,9 @@ use crate::types::SearchResponse;
 pub mod tokenize;
 pub mod recall;
 pub mod select;
+mod select_date;
+mod select_finish;
+mod select_hits;
 mod conflict;
 #[cfg(test)]
 mod tests;
@@ -58,6 +61,8 @@ pub struct RetrievalConfig {
     pub context_chain: bool,
     /// Experiment E (issue #169): action-aware positive support.
     pub action_check: bool,
+    /// Opt-in soft abstention; strict default false keeps frozen gates identical.
+    pub include_abstained_passages: bool,
 }
 
 
@@ -162,6 +167,7 @@ pub fn search_full(
             qa_margin: None,
             idf_union_coverage: None,
             qa_passages: None,
+            abstention_reasons: vec![],
         };
     }
     match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope) {
@@ -176,6 +182,7 @@ pub fn search_full(
             qa_margin: None,
             idf_union_coverage: None,
             qa_passages: None,
+            abstention_reasons: vec![],
         },
     }
 }
@@ -206,6 +213,7 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         qa_margin: None,
         idf_union_coverage: None,
             qa_passages: None,
+            abstention_reasons: vec![],
     };
     if terms.is_empty() || !permitted(caller, "public") {
         return (empty, empty_debug(&terms));
@@ -236,6 +244,7 @@ impl Default for RetrievalConfig {
             proposition_check: std::env::var("GANESH_PROPOSITION_CHECK").map(|v| v != "0").unwrap_or(true),
             context_chain: std::env::var("GANESH_CONTEXT_CHAIN").map(|v| v != "0").unwrap_or(true),
             action_check: std::env::var("GANESH_ACTION_CHECK").map(|v| v != "0").unwrap_or(true),
+            include_abstained_passages: false,
         }
     }
 }

@@ -40,10 +40,12 @@ pub(crate) struct QueryKey {
     as_of: String,
     scope: String,
     top_k: usize,
+    include_abstained_passages: bool,
     models: String,
 }
 
 impl QueryKey {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         token: (u64, i64),
         query: &str,
@@ -51,6 +53,7 @@ impl QueryKey {
         as_of: &str,
         scope: &str,
         top_k: usize,
+        include_abstained_passages: bool,
         models: &str,
     ) -> Self {
         let mut sorted: Vec<String> = projects.to_vec();
@@ -69,6 +72,7 @@ impl QueryKey {
             as_of: as_of.to_string(),
             scope: scope.to_string(),
             top_k,
+            include_abstained_passages,
             models: models.to_string(),
         }
     }
@@ -187,7 +191,14 @@ mod tests {
     use super::*;
 
     fn key(gen: u64, dv: i64) -> QueryKey {
-        QueryKey::new((gen, dv), "q", &["p".to_string()], "2026-01-02", "", 3, "m")
+        QueryKey::new((gen, dv), "q", &["p".to_string()], "2026-01-02", "", 3, false, "m")
+    }
+
+    #[test]
+    fn include_abstained_passages_separates_keys() {
+        let base = key(7, 8);
+        let soft = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, true, "m");
+        assert!(base != soft, "hard and soft abstention responses must never share a cache entry");
     }
 
     fn response() -> ganesh_core::types::SearchResponse {
@@ -201,6 +212,7 @@ mod tests {
             qa_margin: None,
             idf_union_coverage: None,
             qa_passages: None,
+            abstention_reasons: vec![],
         }
     }
 

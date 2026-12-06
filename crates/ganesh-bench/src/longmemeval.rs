@@ -384,6 +384,14 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             .unwrap_or(json!({"status": "error"}));
         lat_all.push(t.elapsed().as_secs_f64() * 1000.0);
 
+        // Keep the measured Mode-1 retrieval strict; the reader arm alone
+        // opts into soft abstention through a separate request.
+        let reader_resp = if m2.reader.is_some() {
+            benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate), true)
+        } else {
+            resp.clone()
+        };
+
         let status = resp["status"].as_str().unwrap_or("?");
         let confidence = resp["confidence"].as_str().unwrap_or("");
         if confidence == "uncertain" {
@@ -454,7 +462,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             let out = mode2::evaluate_question(
                 m2,
                 mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
-                &resp,
+                &reader_resp,
                 &brief,
                 &mut acct,
             );
@@ -489,7 +497,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &brief);
                 cites_checked += bc;
                 cites_ok += bo;
-                let resp2 = benchutil::search(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate));
+                let resp2 = benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate), true);
                 let (c2, o2) = benchutil::verify_citations(&server.rest, "owner-key", &resp2);
                 cites_checked += c2;
                 cites_ok += o2;

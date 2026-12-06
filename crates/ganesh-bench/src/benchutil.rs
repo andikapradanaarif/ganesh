@@ -165,8 +165,13 @@ pub(crate) fn post_json(rest: &str, key: &str, path: &str, body: Value) -> Resul
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn search(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>) -> Value {
-    let mut body = json!({"query": question, "key": key, "top_k": top_k});
+    search_soft(rest, key, question, top_k, as_of, false)
+}
+
+pub(crate) fn search_soft(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>, include_abstained: bool) -> Value {
+    let mut body = json!({"query": question, "key": key, "top_k": top_k, "include_abstained_passages": include_abstained});
     if let Some(a) = as_of.filter(|s| !s.is_empty()) {
         body["as_of"] = json!(a);
     }

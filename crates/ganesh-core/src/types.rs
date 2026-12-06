@@ -109,6 +109,12 @@ pub struct SearchRequest {
     /// Passages to return (default 3, up to 15 for multi-hop synthesis).
     #[serde(default)]
     pub top_k: Option<usize>,
+    /// Opt-in diagnostic/soft-abstention mode: when acceptance abstains,
+    /// return the already-eligible selected passages with explicit
+    /// insufficient_context status/confidence instead of hiding them. Default false
+    /// preserves the strict evidence contract byte-for-byte.
+    #[serde(default)]
+    pub include_abstained_passages: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -169,6 +175,9 @@ pub struct SearchResponse {
     /// span_score, span) — calibration harness support, debug-gated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qa_passages: Option<Vec<serde_json::Value>>,
+    /// Acceptance rationale exposed only in opt-in soft-abstention responses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abstention_reasons: Vec<String>,
 }
 
 /// Current UTC date in ISO YYYY-MM-DD form, computed without external crates.

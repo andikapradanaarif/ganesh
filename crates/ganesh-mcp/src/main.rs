@@ -66,6 +66,7 @@ fn main() {
                                         "query": { "type": "string" },
                                         "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for a historical read." },
                                         "top_k": { "type": "integer", "description": "Passages to return (default 3, up to 15)." },
+                                        "include_abstained_passages": { "type": "boolean", "description": "Opt-in: when retrieval abstains, still return eligible passages with explicit insufficient_context status and confidence." },
                                         "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." },
                                         "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only, never affects visibility. Required for correct cross-project attribution when your credential holds multiple projects." }
                                     },
@@ -207,6 +208,9 @@ fn search_body(args: &Value) -> Value {
     }
     if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
         body["top_k"] = json!(top_k);
+    }
+    if let Some(v) = args.get("include_abstained_passages").and_then(Value::as_bool) {
+        body["include_abstained_passages"] = json!(v);
     }
     if let Some(ap) = args.get("active_project").and_then(Value::as_str) {
         body["active_project"] = json!(ap);
@@ -369,9 +373,10 @@ mod tests {
         // MED #2 regression: multi-project agents disambiguate their
         // recipient context through active_project — dropping it in the
         // bridge would silently misattribute every cross-project delivery.
-        let body = search_body(&json!({"query": "q", "active_project": "project-b", "top_k": 5}));
+        let body = search_body(&json!({"query": "q", "active_project": "project-b", "top_k": 5, "include_abstained_passages": true}));
         assert_eq!(body["active_project"], json!("project-b"));
         assert_eq!(body["top_k"], json!(5));
+        assert_eq!(body["include_abstained_passages"], json!(true));
         // absent when not supplied — never invented
         let bare = search_body(&json!({"query": "q"}));
         assert!(bare.get("active_project").is_none());

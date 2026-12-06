@@ -22,6 +22,21 @@ mod isolation_tests {
         store.import_snapshot(&e, text.as_bytes()).expect("import");
     }
 
+    #[test]
+    fn import_rejects_revision_id_separator_and_control_chars() {
+        for revision in ["bad#rev", "bad\nrev", "bad\trev"] {
+            let mut store = mem_store();
+            let text = "boundary validation text";
+            let mut e = entry(revision, "guard-article", "alpha", None);
+            e.sha256 = crate::citation::sha256_hex(text.as_bytes());
+            e.bytes = text.len() as u64;
+            let err = store.import_snapshot(&e, text.as_bytes()).expect_err("invalid revision id must be rejected");
+            assert!(matches!(err, StoreError::InvalidRevisionId { .. }), "wrong error: {err:?}");
+        }
+        let mut store = mem_store();
+        imp(&mut store, entry("good-rev_123", "guard-article", "alpha", None), "boundary validation text");
+    }
+
     fn mem_store() -> Store {
         let path = std::env::temp_dir().join(format!("ganesh-isotest-{}-{}.db", std::process::id(), uuid_simple()));
         let _ = std::fs::remove_file(&path);

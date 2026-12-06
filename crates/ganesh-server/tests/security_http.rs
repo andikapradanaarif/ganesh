@@ -1195,6 +1195,116 @@ fn cache_stats(rest: &str) -> (u64, u64) {
 }
 
 #[test]
+fn soft_abstention_is_opt_in_scoped_and_cache_isolated() {
+    let (server, _db) = boot("soft-abstain");
+    let rest = server.rest.clone();
+    // Three indexed terms bind retrieval to the private alpha passage; the
+    // two absent detail terms make acceptance abstain even though eligible
+    // evidence was selected. Strict mode must hide it; soft mode may expose it
+    // only as explicitly uncertain insufficient_context.
+    let query = "nebula harpoon fixture zzzmissing qqmissing";
+    let strict_body = json!({"query": query, "as_of": "2026-01-02"});
+    let soft_body = json!({"query": query, "as_of": "2026-01-02", "include_abstained_passages": true});
+
+    let (ss, strict) = post_key(&rest, "/v1/search", "key-alpha", strict_body.clone());
+    assert_eq!(ss, 200);
+    assert_eq!(strict["status"], json!("insufficient_context"));
+    assert_eq!(strict["confidence"], json!("insufficient_context"));
+    assert_eq!(strict["passages"].as_array().map(|p| p.len()), Some(0), "strict default must stay hard-abstained: {strict}");
+    assert!(strict.get("abstention_reasons").is_none(), "empty reasons are omitted from the strict wire shape");
+
+    let (ts, soft) = post_key(&rest, "/v1/search", "key-alpha", soft_body.clone());
+    assert_eq!(ts, 200);
+    assert_eq!(soft["status"], json!("insufficient_context"));
+    assert_eq!(soft["confidence"], json!("insufficient_context"));
+    let passages = soft["passages"].as_array().expect("soft passages array");
+    assert!(!passages.is_empty(), "soft mode must attach selected eligible evidence: {soft}");
+    assert!(passages.iter().any(|p| p["revision"] == "alpha-private-r1"));
+    assert!(soft["abstention_reasons"].as_array().is_some_and(|r| !r.is_empty()), "soft response should explain acceptance failure: {soft}");
+    for p in passages {
+        let token = p["citation"].as_str().expect("citation token");
+        let (cs, citation) = get_key(&rest, &format!("/v1/citations/{token}"), "key-alpha");
+        assert_eq!(cs, 200, "soft-abstained citation must remain openable: {citation}");
+    }
+
+    // Cache isolation: interleaving strict and soft repeats must hit only the
+    // matching variant while preserving each variant's distinct payload.
+    let (h0, _) = cache_stats(&rest);
+    let (_, strict2) = post_key(&rest, "/v1/search", "key-alpha", strict_body);
+    let (_, soft2) = post_key(&rest, "/v1/search", "key-alpha", soft_body);
+    let (h1, _) = cache_stats(&rest);
+    assert!(h1 >= h0 + 2, "both variants must repeat as cache hits ({h0}->{h1})");
+    assert_eq!(serde_json::to_string(&strict).unwrap(), serde_json::to_string(&strict2).unwrap());
+    assert_eq!(serde_json::to_string(&soft).unwrap(), serde_json::to_string(&soft2).unwrap());
+    assert_ne!(serde_json::to_string(&strict2).unwrap(), serde_json::to_string(&soft2).unwrap());
+
+    // The same soft request as beta must not receive alpha-private evidence,
+    // even after alpha's soft response has populated the cache.
+    let (bs, beta) = post_key(&rest, "/v1/search", "key-beta", json!({"query": query, "as_of": "2026-01-02", "include_abstained_passages": true}));
+    assert_eq!(bs, 200);
+    assert!(!serde_json::to_string(&beta).unwrap().contains("alpha-private-r1"), "soft abstention must never widen visibility: {beta}");
+}
+
+#[test]
+fn soft_abstention_delivers_wide_top_k_while_qa_stays_capped() {
+    let dir = tmpdir("soft-wide-topk");
+    let db = dir.join("test.db");
+    seed(&db);
+    {
+        let mut store = Store::open(&db).expect("open wide db");
+        let extras = [
+            "lighthouse anchor marble cactus violin compass",
+            "orchard glacier velvet trumpet saddle ember",
+            "paperclip mosaic thunder walnut ribbon comet",
+            "sapphire kettle foxglove lantern asphalt sonnet",
+            "bricklayer octave juniper hammock satellite pepper",
+            "watercolor anvil cinnamon lantern falcon mosaic",
+            "typewriter basil mercury campbell orchard thunder",
+            "spongebarrow mandolin quartz juniper cobalt harvest",
+            "cartographer bonsai trumpet velvet glacier magnet",
+            "tambourine algebra willow orchard nickel prism",
+            "helicopter nutmeg sapphire crater violin pollen",
+            "microscope cedar tumbleweed rocket lattice walnut",
+        ];
+        for (i, words) in extras.iter().enumerate() {
+            imp(
+                &mut store,
+                entry(
+                    &format!("alpha-wide-r{i}"),
+                    &format!("alpha-wide-{i}"),
+                    "alpha",
+                    "",
+                    &format!("wideclaim{i}"),
+                ),
+                &format!("nebula harpoon fixture alpha operations {words}"),
+            );
+        }
+        store.rebuild_index().expect("wide rebuild");
+    }
+    let policy = write_policy(&dir);
+    let server = spawn_server(&db, &policy);
+    let rest = server.rest.clone();
+    let query = "nebula harpoon fixture zzzmissing qqmissing";
+
+    let (_, strict) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": query, "as_of": "2026-01-02", "top_k": 10}));
+    assert_eq!(strict["status"], json!("insufficient_context"));
+    assert_eq!(strict["passages"].as_array().map(|p| p.len()), Some(0), "strict wide retrieval remains hard-abstained: {strict}");
+
+    let (_, soft) = post_key(&rest, "/v1/search", "key-alpha", json!({"query": query, "as_of": "2026-01-02", "top_k": 10, "include_abstained_passages": true}));
+    assert_eq!(soft["status"], json!("insufficient_context"));
+    assert_eq!(soft["confidence"], json!("insufficient_context"));
+    let passages = soft["passages"].as_array().expect("soft passages");
+    assert_eq!(passages.len(), 10, "soft mode must still deliver every requested eligible passage even though QA verification is capped at three: {soft}");
+    assert!(passages.iter().any(|p| p["revision"].as_str().is_some_and(|r| r.starts_with("alpha-wide-r"))), "wide alpha revisions should be represented: {soft}");
+
+    let (_, value) = get_key(&rest, "/v1/value?project=alpha", "key-alpha");
+    assert!(
+        value["examples"].as_array().is_some_and(|examples| examples.iter().any(|e| e["via"] == json!("search-soft-abstained"))),
+        "soft-abstained delivery must be distinguishable in value telemetry: {value}"
+    );
+}
+
+#[test]
 fn query_cache_hit_is_byte_identical_and_counted() {
     let (server, _db) = boot("qcache-hit");
     let rest = server.rest.clone();

@@ -4,3 +4,9 @@ fixtures/qa-verifier-model/
 fixtures/reranker-model/
 fixtures/embedder-model/
 fixtures/benchmarks/
+# Local benchmark/operator debris
+/.local/
+/flush.out
+/flush.err
+evidence/*/*.log
+evidence/*/*.rc

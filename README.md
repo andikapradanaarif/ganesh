@@ -22,7 +22,7 @@ frozen adversarial gates plus the full LoCoMo and LongMemEval-S benchmarks.
   cross-encoder reranking, extractive QA verification, speaker binding,
   temporal engine, conflict resolution, abstention, citation issuance.
 - `crates/ganesh-server` — REST adapter: search, citations, lifecycle and
-  owner endpoints, plus the owner web interface.
+  owner endpoints, plus the owner web interface; `ganesh-capture` provides local conversational capture/consolidation utilities.
 - `crates/ganesh-mcp` — thin local MCP bridge (stdio JSON-RPC) exposing
   `search_context` and `open_citation`, forwarding to the REST service.
 - `crates/ganesh-bench` — offline benchmark harness: frozen gates, lifecycle
@@ -56,7 +56,7 @@ export GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VER
 
 ```
 cargo build --release --workspace
-cargo test --release --workspace    # 114 passed / 0 failed on main
+cargo test --release --workspace    # 316 passed / 0 failed in the current verification run
 ```
 
 ## Running the benchmarks (offline, frozen inputs)
@@ -86,6 +86,8 @@ and honest remaining gaps are documented in
 [`EVALUATION-m2-final.md`](EVALUATION-m2-final.md) (frozen measurement record);
 current operational status is in
 [`EVALUATION-m2-correctness-final.md`](EVALUATION-m2-correctness-final.md).
+The latest conversational-memory consolidation evidence is in
+[`EVALUATION-m3-final.md`](EVALUATION-m3-final.md).
 
 ## Verified results (M2 final, zero provider calls)
 
@@ -166,4 +168,4 @@ no-op, reused revision ID with different bytes is an error); binding-collapse
 markers survive QA-span writes; negative QA margins graduate to uncertainty
 instead of suppressing evidence; diversity capping preserves exact top-3
 gate behavior. `cargo test` covers these plus the retrieval, temporal,
-conflict-resolution and lifecycle units — 114 tests, all passing.
+conflict-resolution and lifecycle units — 316 tests, all passing in the current verification run.

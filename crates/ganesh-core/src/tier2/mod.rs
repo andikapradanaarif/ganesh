@@ -451,6 +451,12 @@ fn base_entry(
 /// checks import_snapshot performs: lifecycle dates and revision-id reuse.
 /// Digest/bytes are internally consistent by construction (composed here).
 fn validate_importable(store: &Store, entry: &ManifestEntry, bytes: &[u8]) -> Result<(), Tier2Error> {
+    if crate::store::revision_id_invalid(&entry.revision) {
+        return Err(Tier2Error::Validation(format!(
+            "invalid revision id {:?}: `#` and ASCII control characters are not allowed",
+            entry.revision
+        )));
+    }
     for (field, value) in [
         ("effective_from", entry.effective_from.as_deref()),
         ("effective_until", entry.effective_until.as_deref()),

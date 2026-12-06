@@ -1,6 +1,10 @@
 use crate::citation;
 use crate::segment;
 use crate::types::ManifestEntry;
+pub(crate) fn revision_id_invalid(revision: &str) -> bool {
+    revision.contains('#') || revision.chars().any(|c| c.is_ascii_control())
+}
+
 use rusqlite::{params, Connection};
 use super::*;
 
@@ -143,6 +147,9 @@ pub fn certify_embedding_watermark_tx(tx: &Connection, tx_revisions: &[&str]) ->
 }
 
 pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extra: Option<(&str, &str)>) -> Result<ImportEmbedding, StoreError> {
+    if revision_id_invalid(&entry.revision) {
+        return Err(StoreError::InvalidRevisionId { revision: entry.revision.clone() });
+    }
     let text = std::str::from_utf8(bytes).map_err(StoreError::Utf8)?;
     let passages = segment::segment(text);
     let actual = citation::sha256_hex(bytes);
@@ -329,6 +336,9 @@ impl Store {
         extra: Option<(&str, &str)>,
         tier2_meta: Option<Tier2MetaWrite>,
     ) -> Result<ImportOutcome, StoreError> {
+        if revision_id_invalid(&entry.revision) {
+            return Err(StoreError::InvalidRevisionId { revision: entry.revision.clone() });
+        }
         let actual = citation::sha256_hex(bytes);
         if actual != entry.sha256 {
             return Err(StoreError::DigestMismatch {
