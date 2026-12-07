@@ -88,7 +88,7 @@ Every PR must preserve these. They are ordered roughly by blast radius.
 | 6 | **Active-backend identity is what gets watermarked/certified.** Embedding validity, watermark identity, and certification lines describe the backend that actually produced inference — including registry overrides — never just the local artifact. | `embed.rs`, `models.rs`, `rerank.rs`, `qa_verify.rs` |
 | 7 | **Zero raw SQL outside core; `rusqlite` types do not leak through the public API surface** (the narrowed `From<rusqlite::Error>` construction convenience is the documented exception, see PR #224). | `store/` encapsulation, `api_probe` test |
 | 8 | **The crate-API surface is compile-pinned.** `tests/api_probe.rs` fails to build if any pre-refactor public item loses visibility. | `crates/ganesh-core/tests/api_probe.rs` |
-| 9 | **Frozen artifacts are immutable.** Fixtures, `evidence/`, `EVALUATION-*.md`, retrieval/acceptance thresholds (RRF k=60, Jaccard 0.7, QA tau 0.0, IDF 0.75) are never tuned in place. New material means new directories, manifests, and freeze commits. | AGENTS.md, conformance tests |
+| 9 | **Frozen artifacts are immutable.** Fixtures, `evidence/`, `evaluations/EVALUATION-*.md`, retrieval/acceptance thresholds (RRF k=60, Jaccard 0.7, QA tau 0.0, IDF 0.75) are never tuned in place. New material means new directories, manifests, and freeze commits. | AGENTS.md, conformance tests |
 | 10 | **Certified models gate certified runs.** `GANESH_REQUIRE_EMBEDDER/RERANKER/QA_VERIFIER=1` turn silent degradation into fatal exit 2. Reports embed model identity lines; substituting weights invalidates comparability. | server/bench startup |
 | 11 | **Derived caches are generation-keyed, never TTL-keyed.** The dense matrix cache and the server search-response cache key on `(mutation generation, PRAGMA data_version)`: same-connection content writes bump the generation at commit; external-connection commits advance the data version. Delivery telemetry (`usage_events`) and audit rows deliberately do not bump the generation — they are never read by retrieval, and counting them would invalidate on every search. A cache hit is bit-identical to recomputation by key construction. | `store/dense_cache.rs`, `store/mod.rs` (`note_content_mutation`), server `qcache.rs` |
 
@@ -116,7 +116,7 @@ evidence in the PR description:
    return oracle-free 404/403 correctly, and never write key material to
    the database or responses.
 7. **Frozen artifacts untouched**: `git diff` shows no changes under
-   `fixtures/` (frozen sets), `evidence/`, `EVALUATION-*.md`.
+   `fixtures/` (frozen sets), `evidence/`, `evaluations/EVALUATION-*.md`.
 8. **File-size discipline**: no non-test `.rs` file over ~900 lines; new
    extraction work aims under 800.
 9. **Secrets**: nothing under `.local/`, no databases, transcripts, or
