@@ -96,6 +96,20 @@ fn locomo_arm_json(arm: &mode2::ArmStats) -> Value {
 }
 
 // Official LoCoMo category mapping, verified directly against
+
+fn locomo_ingest_key(conv: &Value, win_words_env: usize) -> String {
+    // Cache identity is per conversation, not per whole dataset file. This
+    // lets disjoint benchmark shards populate one shared cache while still
+    // invalidating on conversation/windowing/model changes.
+    let canonical = serde_json::to_vec(conv).unwrap_or_default();
+    let digest = ganesh_core::citation::sha256_hex(
+        format!("locomo-ingest-v3-blips|{win_words_env}|{}|", ganesh_core::embed::model_hash()).as_bytes()
+    );
+    let mut bytes = digest.into_bytes();
+    bytes.extend_from_slice(&canonical);
+    ganesh_core::citation::sha256_hex(&bytes)[..16].to_string()
+}
+
 // fixtures/benchmarks/locomo10.json: cat1 = multi-hop (n=282, 276
 // multi-evidence), cat2 = temporal (n=321), cat3 = open-domain (n=96),
 // cat4 = single-hop (n=841), cat5 = adversarial (n=446).
@@ -103,10 +117,6 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let raw = std::fs::read_to_string(data_path).expect("read locomo data");
     let convs: Vec<Value> = serde_json::from_str(&raw).expect("parse locomo");
     let win_words_env: usize = std::env::var("GANESH_LOCO_WIN_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let ingest_digest = ganesh_core::citation::sha256_hex(
-        format!("locomo-ingest-v2-blips|{win_words_env}|{}|{raw}", ganesh_core::embed::model_hash()).as_bytes()
-    );
-    let ingest_key = &ingest_digest[..16];
     let tmp = tempfile::tempdir().expect("tmpdir");
     let snap_dir = tmp.path().join("snapshots");
     std::fs::create_dir_all(&snap_dir).unwrap();
@@ -159,6 +169,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         std::fs::create_dir_all(&facts_dir).unwrap();
         let c = &conv["conversation"];
         let sample_id = conv["sample_id"].as_str().unwrap_or("conv");
+        let ingest_key = locomo_ingest_key(conv, win_words_env);
         let spk_a = c["speaker_a"].as_str().unwrap_or("");
         let spk_b = c["speaker_b"].as_str().unwrap_or("");
 

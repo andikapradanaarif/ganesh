@@ -84,15 +84,17 @@ fn stratified_sample(data: &[Value], target: usize) -> Vec<usize> {
     picked
 }
 
-fn ingestion_cache_digest(raw: &str) -> u64 {
-    // FNV-1a over the dataset bytes plus every input that changes ingestion.
-    // This is cache identity, not a security digest.
+fn ingestion_cache_digest(question: &Value) -> u64 {
+    // FNV-1a over the canonical question row plus every input that changes
+    // ingestion. Question-row identity (rather than whole-dataset bytes) lets
+    // disjoint benchmark shards populate one shared cache safely. This is
+    // cache identity, not a security digest.
     let mut h = 0xcbf29ce484222325u64;
     let mut mix = |bytes: &[u8]| {
         for b in bytes { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
     };
-    mix(b"lme-ingest-v1\0");
-    mix(raw.as_bytes());
+    mix(b"lme-ingest-v2\0");
+    mix(&serde_json::to_vec(question).unwrap_or_default());
     for var in ["GANESH_LME_WIN_WORDS", "GANESH_EMBEDDER_MODEL_DIR", "GANESH_RERANKER_MODEL_DIR", "GANESH_QA_VERIFIER_MODEL_DIR"] {
         mix(var.as_bytes());
         mix(std::env::var(var).unwrap_or_default().as_bytes());
@@ -111,8 +113,6 @@ fn ingestion_cache_digest(raw: &str) -> u64 {
 pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read longmemeval data");
     let data: Vec<Value> = serde_json::from_str(&raw).expect("parse longmemeval");
-    let cache_digest = ingestion_cache_digest(&raw);
-
     let selection: Vec<usize> = if max_questions == 0 || max_questions >= data.len() {
         (0..data.len()).collect()
     } else {
@@ -363,7 +363,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             json!({"keys": {"owner-key": {"installation": "bench-owner", "projects": [qid], "owner": true}, "agent-key": {"installation": "bench-agent", "projects": [qid]}}}).to_string(),
         )
         .unwrap();
-        let cache_key = format!("{}-{:016x}", qid.replace(['/', '\\'], "_"), cache_digest);
+        let cache_key = format!("{}-{:016x}", qid.replace(['/', '\\'], "_"), ingestion_cache_digest(q));
         let cached = if cache_dir.is_empty() {
             None
         } else {
