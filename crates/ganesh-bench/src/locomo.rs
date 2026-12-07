@@ -110,8 +110,6 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let tmp = tempfile::tempdir().expect("tmpdir");
     let snap_dir = tmp.path().join("snapshots");
     std::fs::create_dir_all(&snap_dir).unwrap();
-    let facts_dir = tmp.path().join("facts-sessions");
-    std::fs::create_dir_all(&facts_dir).unwrap();
 
     let mode2_active = m2.reader.is_some() || m2.consolidator.is_some();
     let mut acct = mode2::ProviderAccounting::default();
@@ -157,6 +155,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         if ci >= max_convs {
             break;
         }
+        let facts_dir = tmp.path().join(format!("facts-sessions-{ci}"));
+        std::fs::create_dir_all(&facts_dir).unwrap();
         let c = &conv["conversation"];
         let sample_id = conv["sample_id"].as_str().unwrap_or("conv");
         let spk_a = c["speaker_a"].as_str().unwrap_or("");
@@ -680,7 +680,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let mean = global_lat.iter().sum::<f64>() / global_lat.len().max(1) as f64;
     let p50 = global_lat.get(global_lat.len() / 2).copied().unwrap_or(0.0);
     let p95 = global_lat.get((global_lat.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
-    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors;
+    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors + arm_strict.instrument_errors + arm_full.instrument_errors;
     report["aggregate"] = json!({
         "categories": cat_stats,
         "qa_total": qa_total,
@@ -741,125 +741,5 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
 
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mode2::{JudgeTransport, Transport};
-    use std::os::unix::fs::PermissionsExt;
-
-    fn write_exe(dir: &std::path::Path, name: &str, body: &str) -> String {
-        let p = dir.join(name);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p.to_string_lossy().to_string()
-    }
-
-    #[test]
-    fn blip_caption_is_preserved_verbatim_in_turn_text() {
-        let turn = json!({"text":"Look at this.", "blip_caption":"a red kite over the beach"});
-        let body = turn_text_with_blip(&turn);
-        assert_eq!(body, "Look at this. [Image: a red kite over the beach]");
-        let transcript = format!("Conversation test session_1 on 2023-05-08\n\n[D1] [2023-05-08] Alice: {body}\n");
-        let passages = ganesh_core::segment::segment(&transcript);
-        assert!(passages.iter().any(|p| p.text.contains("[Image: a red kite over the beach]")));
-        let plain = json!({"text":"No image."});
-        assert_eq!(turn_text_with_blip(&plain), "No image.");
-    }
-
-    #[test]
-    fn locomo_mode2_honest_four_cat_and_five_cat_aggregation() {
-        let mut arm = mode2::ArmStats::default();
-        arm.record("cat1", false, true);
-        arm.record("cat4", false, false);
-        arm.record("cat5", true, true);
-        let v = locomo_arm_json(&arm);
-        assert_eq!(v["overall_4cat_non_adversarial"]["correct"], json!(1));
-        assert_eq!(v["overall_4cat_non_adversarial"]["total"], json!(2));
-        assert_eq!(v["overall_5cat_full"]["correct"], json!(2));
-        assert_eq!(v["overall_5cat_full"]["total"], json!(3));
-        assert_eq!(v["cat5_adversarial_accuracy"], json!(1.0));
-        assert_eq!(v["cat5_hallucination_rate"], json!(0.0));
-    }
-
-    #[test]
-    fn locomo_mode2_end_to_end_offline() {
-        let dir = tempfile::tempdir().unwrap();
-        let fixture = json!([{
-            "sample_id":"convtest",
-            "conversation":{
-                "speaker_a":"Alice","speaker_b":"Bob",
-                "session_1_date_time":"1:56 pm on 8 May, 2023",
-                "session_1":[
-                    {"speaker":"Alice","text":"I bought a red bicycle on May 8.","dia_id":"D1"},
-                    {"speaker":"Bob","text":"That sounds useful for commuting.","dia_id":"D2"}
-                ]
-            },
-            "qa":[
-                {"question":"What color bicycle did Alice buy?","category":1,"evidence":["D1"],"answer":"red"},
-                {"question":"What alien spacecraft did Alice buy?","category":5,"evidence":[],"answer":"no alien spacecraft"}
-            ]
-        }]);
-        let data = dir.path().join("loco.json");
-        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
-        let reader = write_exe(dir.path(), "reader.py", r#"#!/usr/bin/env python3
-import sys,json
-d=json.load(sys.stdin)
-assert d['passages'] == [] or 'occurred_at' in d['passages'][0]
-if 'alien' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT_CONTEXT','abstained':True}))
-else: print(json.dumps({'answer':'red bicycle','abstained':False}))
-"#);
-        let judge = write_exe(dir.path(), "judge.py", r#"#!/usr/bin/env python3
-import sys,json
-d=json.load(sys.stdin)
-p=d['prediction'].lower(); g=d['gold_answer'].lower()
-ok=('insufficient' in p) if d['is_adversarial'] else (g.split()[0] in p)
-print(json.dumps({'verdict':'CORRECT' if ok else 'WRONG','reason':'mock'}))
-"#);
-        let proc = write_exe(dir.path(), "proc.py", r#"#!/usr/bin/env python3
-import sys,json
-sys.stdin.read()
-print(json.dumps({
- 'evidence':[{'title':'bicycle transcript excerpt','text':'Alice: I bought a red bicycle on May 8.','scope':'','occurred_at':'2023-05-08'}],
- 'checkpoints':[],
- 'lessons':[{'category':'task','scope':'convtest','use_when':'Use when asked what Alice bought','check_locally':'check the bicycle transcript','what_was_tried':'answering without memory','outcome':'Alice bought a red bicycle','verification_status':'observed','audience':[],'occurred_at':'2023-05-08','supports_evidence_indices':[0]}]
-}))
-"#);
-        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None , ..Default::default() };
-        let out1 = dir.path().join("m1.json");
-        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out1.to_str().unwrap(), "", &m1), 0);
-        let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
-        assert_eq!(r1["provider_calls"], json!(0));
-        assert_eq!(r1["aggregate"]["questions_selected"], json!(2));
-        assert_eq!(r1["aggregate"]["questions_attempted"], json!(2));
-        assert_eq!(r1["aggregate"]["questions_scored"], json!(2));
-        assert_eq!(r1["aggregate"]["questions_failed_instrumentation"], json!(0));
-        assert_eq!(r1["aggregate"]["instrument_errors"], json!(0));
-
-        let runtime = Mode2Runtime {
-            reader: Some(Transport::Command(reader.clone())),
-            judge: Some(JudgeTransport::Command(judge.clone())),
-            consolidator: None,
-            ..Default::default()
-        };
-        let out2 = dir.path().join("m2a.json");
-        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out2.to_str().unwrap(), "", &runtime), 0);
-        let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
-        assert_eq!(r2["provider_calls"]["reader_calls"], json!(2));
-        assert_eq!(r2["provider_calls"]["judge_calls"], json!(2));
-        assert!(r2["mode2"]["arms"]["verbatim-only"]["overall_4cat_non_adversarial"]["total"].as_u64().unwrap() == 1);
-        assert!(r2["aggregate"]["citations_ok"].as_u64().unwrap() <= r2["aggregate"]["citations_checked"].as_u64().unwrap());
-
-        let runtime_b = Mode2Runtime {
-            reader: Some(Transport::Command(reader)),
-            judge: Some(JudgeTransport::Command(judge)),
-            consolidator: Some(Transport::Command(proc)),
-            consolidate_profile: "coding".into(),
-            ..Default::default()
-        };
-        let out3 = dir.path().join("m2b.json");
-        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out3.to_str().unwrap(), "", &runtime_b), 0);
-        let r3: Value = serde_json::from_str(&std::fs::read_to_string(&out3).unwrap()).unwrap();
-        assert_eq!(r3["provider_calls"]["consolidator_calls"], json!(1));
-        assert!(r3["mode2"]["arms"]["consolidated+verbatim"]["overall_5cat_full"]["total"].as_u64().unwrap() == 2);
-        assert!(r3["mode2"]["consolidation"][0]["result"]["verification"]["chronology_ok"].as_bool().unwrap());
-    }
-}
+#[path = "locomotests.rs"]
+mod tests;

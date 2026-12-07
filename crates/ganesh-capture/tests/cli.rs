@@ -772,6 +772,104 @@ fn direct_mode_rejects_malformed_acceptance_receipts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+#[test]
+fn facts_profile_direct_round_trip_grounding_rejection_and_idempotent_replay() {
+    let dir = tmpdir("facts-roundtrip");
+    let server = spawn_server(&dir);
+    let evidence_text = "Alice lives in Paris. She likes tea.";
+    let (code, receipt) = post(&server.rest, "/v1/evidence", "gk-e2e-agent", json!({
+        "event_id": "ev-facts-1",
+        "article_id": "session-s1",
+        "title": "session s1",
+        "project": "proj-a",
+        "source_type": "conversation",
+        "occurred_at": "2026-01-02",
+        "text": evidence_text,
+    }));
+    assert_eq!(code, 200, "evidence write accepted: {receipt}");
+    let revision = receipt["revision"].as_str().expect("evidence revision");
+    let passage_id = format!("{revision}#p1");
+
+    let session = dir.join("session.json");
+    std::fs::write(&session, json!({
+        "session_id": "s1",
+        "occurred_at": "2026-01-02",
+        "passages": [{"passage_id": passage_id, "text": evidence_text}],
+    }).to_string()).unwrap();
+    let extraction = format!(r#"{{
+      "facts": [
+        {{"subject":"Alice","subject_aliases":["Al"],"entity_kind":"person","predicate":"lives_in","object_text":"Paris","object_entity":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"{passage_id}","quote":"Alice lives in Paris"}},
+        {{"subject":"Alice","entity_kind":"person","predicate":"likes","object_text":"tea","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"{passage_id}","quote":"Alice drinks tea"}}
+      ]
+    }}"#);
+    let proc = write_mock_processor(&dir, "facts-proc.sh", &extraction);
+    let args = [
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", session.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--apply", "--mode", "direct",
+    ];
+    let (code1, out1, err1) = capture_env(&dir, &args, &[("GANESH_REST_URL", &server.rest), ("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(code1, 0, "facts direct apply succeeds: {err1}\n{out1}");
+    let report1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(report1["sessions_attempted"], 1);
+    assert_eq!(report1["sessions_failed"], 0);
+    assert_eq!(report1["proposed"], 2);
+    assert_eq!(report1["locally_valid"], 1);
+    assert_eq!(report1["locally_rejected"], 1, "non-verbatim quote is rejected locally");
+    assert_eq!(report1["inserted"], 1);
+    assert_eq!(report1["server_rejected"], 0);
+    assert_eq!(report1["provider_calls"], 1);
+
+    let (code2, out2, err2) = capture_env(&dir, &args, &[("GANESH_REST_URL", &server.rest), ("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(code2, 0, "facts replay succeeds: {err2}\n{out2}");
+    let report2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(report2["inserted"], 0);
+    assert_eq!(report2["already_present"], 1, "deterministic key replays idempotently");
+
+    let (_, search) = post(&server.rest, "/v1/facts/search", "gk-e2e-agent", json!({
+        "query": "Alice lives_in", "as_of": "2026-01-03", "top_k": 5,
+    }));
+    assert_eq!(search["status"], "ok", "facts search: {search}");
+    assert_eq!(search["facts"][0]["object"], "Paris");
+    assert!(!search["facts"][0]["citations"].as_array().unwrap().is_empty(), "fact carries Tier-1 citations");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn facts_profile_source_dir_processes_each_session_and_malformed_json_counts_failure() {
+    let dir = tmpdir("facts-source-dir");
+    let sessions = dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for name in ["a.json", "b.json"] {
+        std::fs::write(sessions.join(name), json!({
+            "session_id": name.trim_end_matches(".json"),
+            "occurred_at": "2026-01-02",
+            "passages": [{"passage_id": "p1", "text": "Alice likes tea."}],
+        }).to_string()).unwrap();
+    }
+    let proc = write_mock_processor(&dir, "facts-proc.sh", r#"{"facts":[]}"#);
+    let (code, out, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--source-dir", sessions.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "dry source-dir run succeeds: {err}\n{out}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["sessions_attempted"], 2);
+    assert_eq!(report["provider_calls"], 2, "one bounded processor call per session");
+
+    let bad = write_mock_processor(&dir, "bad-facts.sh", "not json");
+    let (code2, out2, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", sessions.join("a.json").to_str().unwrap(), "--processor-cmd", bad.to_str().unwrap(),
+    ]);
+    assert_eq!(code2, 1, "malformed extraction fails cleanly");
+    let report2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(report2["sessions_failed"], 1);
+    assert_eq!(report2["proposed"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn init_memory_layout_is_private() {
     // Round-3 finding 3: keys at 0600 mean little when memory contents are

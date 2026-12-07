@@ -65,6 +65,20 @@ pub(crate) fn parse_flag(cfg: &mut Mode2Config, args: &[String], i: usize) -> Re
         "--consolidate-url" => return string_flag(&mut cfg.consolidate_url, flag).map(Some),
         "--consolidate-model" => return string_flag(&mut cfg.consolidate_model, flag).map(Some),
         "--consolidate-api-key-env" => return string_flag(&mut cfg.consolidate_api_key_env, flag).map(Some),
+        "--consolidate-profile" => return string_flag(&mut cfg.consolidate_profile, flag).map(Some),
+        "--rpm-delay-ms" => {
+            let v = value(flag)?;
+            cfg.rpm_delay_ms = v.parse::<u64>().map_err(|_| "--rpm-delay-ms requires a numeric millisecond value".to_string())?;
+            return Ok(Some(2));
+        }
+        "--strict-control" => {
+            cfg.strict_control = true;
+            return Ok(Some(1));
+        }
+        "--full-context-control" => {
+            cfg.full_context_control = true;
+            return Ok(Some(1));
+        }
         // Credential hygiene is a CLI contract, not documentation: keys must
         // come from the environment. Exact key-bearing argv flags are rejected
         // explicitly rather than falling through as merely "unknown".
@@ -136,7 +150,7 @@ pub(crate) enum JudgeTransport {
     OpenAi { url: String, model: String, api_key_env: Option<String> },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Mode2Runtime {
     pub reader: Option<Transport>,
     pub judge: Option<JudgeTransport>,
@@ -145,6 +159,20 @@ pub(crate) struct Mode2Runtime {
     pub rpm_delay_ms: u64,
     pub strict_control: bool,
     pub full_context_control: bool,
+}
+
+impl Default for Mode2Runtime {
+    fn default() -> Self {
+        Self {
+            reader: None,
+            judge: None,
+            consolidator: None,
+            consolidate_profile: "facts".to_string(),
+            rpm_delay_ms: 0,
+            strict_control: false,
+            full_context_control: false,
+        }
+    }
 }
 
 fn one_transport(kind: &str, cmd: &str, url: &str, model: &str, key_env: &str) -> Result<Option<Transport>, String> {
@@ -360,6 +388,7 @@ pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,sy
  if let Some(env_var)=key_env{let k=std::env::var(env_var).map_err(|_|format!("environment variable {env_var} is not set"))?;if k.is_empty(){return Err(format!("environment variable {env_var} is empty"))}key=Some(k)}
  let body=json!({"model":model,"temperature":0,"messages":[{"role":"system","content":system},{"role":"user","content":user}]});
  let mut last=String::new();
+ if rpm_delay_ms > 0 { std::thread::sleep(Duration::from_millis(rpm_delay_ms)); }
  for attempt in 0..3{
   let mut req=agent.post(url).set("Content-Type","application/json");
   if let Some(k)=&key{req=req.set("Authorization",&format!("Bearer {k}"))}
@@ -382,7 +411,6 @@ pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,sy
   if attempt<2{
    std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt])))
   }
-  if rpm_delay_ms > 0 { std::thread::sleep(Duration::from_millis(rpm_delay_ms)); }
  }
  Err(last)
 }
@@ -451,7 +479,7 @@ fn parse_reader_output(raw: &str) -> Result<ReaderOutcome, String> {
     Ok(ReaderOutcome { answer: trimmed.to_string(), abstained: abstention_text(trimmed), error: None })
 }
 
-const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer concisely using ONLY the retrieved passages and brief supplied in the JSON input. When a facts array is present, those are structured beliefs grounded in the same cited passages; if facts_status is conflicting_evidence, inspect the passages carefully. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. You may make straightforward grounded deductions from explicit passage facts, but never invent unmentioned personal events or facts.";
+const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer concisely using ONLY the retrieved passages and brief supplied in the JSON input. When a facts array is present, those are structured beliefs grounded in the same cited passages; if facts_status is conflicting_evidence, inspect the passages carefully. When full_context is present, this is the explicit no-retrieval control arm: use that transcript directly. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. You may make straightforward grounded deductions from explicit passage facts, but never invent unmentioned personal events or facts.";
 
 pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brief: &Value) -> Value {
     let passages = response["passages"]
@@ -495,6 +523,20 @@ pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &
         payload["facts_status"] = fr["status"].clone();
     }
     payload
+}
+
+pub(crate) fn full_context_payload(question: &str, as_of: &str, transcript: &str, truncated: bool) -> Value {
+    json!({
+        "question": question,
+        "as_of": as_of,
+        "retrieval_status": "full_context_control",
+        "confidence": "control",
+        "passages": [],
+        "abstention_reasons": [],
+        "brief": Value::Null,
+        "full_context": transcript,
+        "full_context_truncated": truncated,
+    })
 }
 
 pub(crate) fn invoke_reader(runtime: &Mode2Runtime, payload: &Value, acct: &mut ProviderAccounting) -> ReaderOutcome {
@@ -762,32 +804,6 @@ pub(crate) fn evaluate_question(
     }
 }
 
-pub(crate) fn evaluate_question_dual(
-    runtime: &Mode2Runtime,
-    input: Mode2QuestionInput<'_>,
-    response: &Value,
-    brief: &Value,
-    facts_response: Option<&Value>,
-    acct: &mut ProviderAccounting,
-) -> Mode2QuestionOutcome {
-    let payload = reader_payload_with_facts(input.question, input.as_of, response, brief, facts_response);
-    let reader = invoke_reader(runtime, &payload, acct);
-    let judge = if let Some(err) = &reader.error {
-        JudgeOutcome { correct: false, verdict: "UNSCORED".into(), reason: format!("reader instrumentation error: {err}"), error: None }
-    } else {
-        invoke_judge(runtime, input.question, input.gold_answer, &reader.answer, input.is_adversarial, input.category, acct)
-    };
-    Mode2QuestionOutcome {
-        answer: reader.answer,
-        abstained: reader.abstained,
-        correct: judge.correct,
-        verdict: judge.verdict,
-        judge_reason: judge.reason,
-        reader_error: reader.error,
-        judge_error: judge.error,
-    }
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct ArmStats {
     pub total: usize,
@@ -850,6 +866,8 @@ pub(crate) fn judge_kind(runtime: &Mode2Runtime) -> &'static str {
         None => "none",
     }
 }
+pub(crate) use crate::mode2eval::{evaluate_full_context, evaluate_question_dual};
+
 #[cfg(test)]
 #[path = "mode2tests.rs"]
 mod tests;

@@ -133,6 +133,14 @@ pub(crate) fn consolidate_direct(
             u["completion_tokens"].as_u64().unwrap_or(0),
         );
     }
+    // Per-session extraction makes several processor calls inside one
+    // consolidation invocation. The one-call optimistic increment above is
+    // only the transport attempt; use the child process's machine-readable
+    // count so provider accounting remains scientifically honest.
+    let child_calls = report["provider_calls"].as_u64().unwrap_or(1);
+    if child_calls > 1 {
+        acct.consolidator.calls += child_calls - 1;
+    }
     if !out.status.success() {
         let local_rejections = report["rejected_locally"].as_array().map(|a| a.len()).unwrap_or(0);
         let landed = report["accepted"].as_u64().unwrap_or(0) + report["already_accepted"].as_u64().unwrap_or(0);

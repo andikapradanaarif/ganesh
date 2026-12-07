@@ -134,6 +134,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let mut acct = mode2::ProviderAccounting::default();
     let mut arm_a = mode2::ArmStats::default();
     let mut arm_b = mode2::ArmStats::default();
+    let mut arm_strict = mode2::ArmStats::default();
+    let mut arm_full = mode2::ArmStats::default();
     let mut consolidation_rows: Vec<Value> = Vec::new();
     let mut type_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut lat_all: Vec<f64> = Vec::new();
@@ -512,6 +514,42 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 failed_questions.insert(qid.to_string());
             }
             mode2_row.insert("verbatim-only".into(), mode2::outcome_json(&out));
+            if m2.strict_control {
+                let strict_out = if !valid_response {
+                    mode2::instrumentation_outcome("search instrumentation error: no valid strict retrieval response".to_string())
+                } else if let Some(err) = &brief_error {
+                    mode2::instrumentation_outcome(format!("brief instrumentation error: {err}"))
+                } else {
+                    mode2::evaluate_question(
+                        m2,
+                        mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                        &resp,
+                        &brief,
+                        &mut acct,
+                    )
+                };
+                if arm_strict.record_outcome(eval_cat, is_abs, &strict_out) { failed_questions.insert(qid.to_string()); }
+                mode2_row.insert("strict-verbatim".into(), mode2::outcome_json(&strict_out));
+            }
+            if m2.full_context_control {
+                let mut transcript = consolidation_text.clone();
+                let mut truncated = false;
+                if transcript.split_whitespace().count() > 24000 {
+                    transcript = transcript.split_whitespace().take(24000).collect::<Vec<_>>().join(" ");
+                    truncated = true;
+                }
+                let full_out = mode2::evaluate_full_context(
+                    m2,
+                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                    &transcript,
+                    truncated,
+                    &mut acct,
+                );
+                if arm_full.record_outcome(eval_cat, is_abs, &full_out) { failed_questions.insert(qid.to_string()); }
+                let mut fj = mode2::outcome_json(&full_out);
+                fj["truncated"] = json!(truncated);
+                mode2_row.insert("full-context-control".into(), fj);
+            }
         }
         if m2.consolidator.is_some() {
             let mut consolidation_error: Option<String> = None;
@@ -621,7 +659,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let p50 = lat_all.get(lat_all.len() / 2).copied().unwrap_or(0.0);
     let p95 = lat_all.get((lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
 
-    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors;
+    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors + arm_strict.instrument_errors + arm_full.instrument_errors;
     let mut report = json!({
         "mode": if m2.reader.is_some() { "longmemeval-s-mode2-reader-judge" } else if mode2_active { "longmemeval-s-mode2-consolidation-write-only" } else { "longmemeval-s-mode1-offline-retrieval" },
         "top_k": top_k,
@@ -661,6 +699,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let mut arms = serde_json::Map::new();
         if m2.reader.is_some() { arms.insert("verbatim-only".into(), arm_json(&arm_a)); }
         if m2.reader.is_some() && m2.consolidator.is_some() { arms.insert("consolidated+verbatim".into(), arm_json(&arm_b)); }
+        if m2.strict_control { arms.insert("strict-verbatim".into(), arm_json(&arm_strict)); }
+        if m2.full_context_control { arms.insert("full-context-control".into(), arm_json(&arm_full)); }
         report["mode2"] = json!({"arms": arms, "consolidation": consolidation_rows, "transports": mode2::runtime_json(m2)});
     }
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
@@ -733,14 +773,18 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
             reader: Some(Transport::Command(reader_path.to_string_lossy().to_string())),
             judge: Some(JudgeTransport::Exact),
             consolidator: None,
+            strict_control: true,
+            full_context_control: true,
             ..Default::default()
         };
         let out2 = dir.path().join("m2.json");
         assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out2.to_str().unwrap(), "", &m2rt), 0);
         let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
-        assert_eq!(r2["provider_calls"]["reader_calls"], json!(2));
+        assert_eq!(r2["provider_calls"]["reader_calls"], json!(6), "soft, strict, and full-context arms each evaluate both questions");
         assert_eq!(r2["provider_calls"]["judge_calls"], json!(0));
         assert_eq!(r2["mode2"]["arms"]["verbatim-only"]["abs_abstention"]["total"], json!(1));
+        assert!(r2["mode2"]["arms"]["strict-verbatim"].is_object(), "strict control arm reported");
+        assert!(r2["mode2"]["arms"]["full-context-control"].is_object(), "full-context control arm reported");
     }
     #[test]
     fn stratified_sample_reaches_requested_target_deterministically() {

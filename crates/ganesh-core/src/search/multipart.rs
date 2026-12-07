@@ -16,10 +16,37 @@ fn normalized_clause_terms(text: &str) -> Vec<String> {
 
 fn distinct_two(a: Vec<String>, b: Vec<String>) -> Option<Vec<Vec<String>>> {
     if a.is_empty() || b.is_empty() || a == b {
+        return None;
+    }
+    // Clause-specific means exactly that: shared actors, framing verbs and
+    // copulae cannot be evidence that a passage belongs to one side of the
+    // conjunction. Remove the intersection when both sides retain a
+    // distinctive content term; degenerate pairs conservatively stay undetected.
+    let aset: std::collections::BTreeSet<_> = a.iter().cloned().collect();
+    let bset: std::collections::BTreeSet<_> = b.iter().cloned().collect();
+    let a_unique: Vec<String> = aset.difference(&bset).cloned().collect();
+    let b_unique: Vec<String> = bset.difference(&aset).cloned().collect();
+    if a_unique.is_empty() || b_unique.is_empty() {
         None
     } else {
-        Some(vec![a, b])
+        Some(vec![a_unique, b_unique])
     }
+}
+
+fn conjunctive_object_text(text: &str) -> String {
+    // In pairs embedded in a larger question ("jogging and yoga did Alice
+    // complete"), the right object ends before the shared predicate. Keep
+    // multi-word objects but cut at common auxiliaries/copulae so actor and
+    // framing terms cannot masquerade as clause-specific evidence.
+    let stop = [" did ", " does ", " do ", " has ", " have ", " had ", " was ", " were ", " is ", " are "];
+    let padded = format!(" {} ", text.trim());
+    let mut end = text.len();
+    for marker in stop {
+        if let Some(pos) = padded.find(marker) {
+            end = end.min(pos.saturating_sub(1));
+        }
+    }
+    text[..end.min(text.len())].trim().to_string()
 }
 
 fn interrogative_start(text: &str) -> bool {
@@ -57,8 +84,9 @@ pub(crate) fn detect(query: &str) -> Option<MultiPartQuery> {
         if let Some((left, right)) = after.split_once(" and ") {
             let left = left.trim_start_matches([' ', ',']).trim();
             let right = right.trim_end_matches(['?', '.', '!']).trim();
+            let right = conjunctive_object_text(right);
             if !left.is_empty() && !right.is_empty() {
-                if let Some(clauses) = distinct_two(normalized_clause_terms(left), normalized_clause_terms(right)) {
+                if let Some(clauses) = distinct_two(normalized_clause_terms(left), normalized_clause_terms(&right)) {
                     return Some(MultiPartQuery { clauses });
                 }
             }
@@ -72,8 +100,9 @@ pub(crate) fn detect(query: &str) -> Option<MultiPartQuery> {
         if let Some((_, object_part)) = lower.split_once(" of ") {
             if let Some((left, right)) = object_part.split_once(" and ") {
                 let right = right.trim_end_matches(['?', '.', '!']);
-                if !left.trim().is_empty() && !right.trim().is_empty() {
-                    if let Some(clauses) = distinct_two(normalized_clause_terms(left), normalized_clause_terms(right)) {
+                let right = conjunctive_object_text(right);
+                if !left.trim().is_empty() && !right.is_empty() {
+                    if let Some(clauses) = distinct_two(normalized_clause_terms(left), normalized_clause_terms(&right)) {
                         return Some(MultiPartQuery { clauses });
                     }
                 }

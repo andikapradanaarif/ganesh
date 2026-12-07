@@ -263,11 +263,16 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
                 if selected.len() >= want {
                     break;
                 }
+                // Choose the strongest clause match, not merely the first
+                // passage sharing any incidental framing term. Ties retain
+                // exact cross-encoder order.
+                let mut best: Option<(usize, usize)> = None;
                 for &idx in order.iter() {
                     if selected.contains(&idx) {
                         continue;
                     }
-                    if !clause_terms.iter().any(|t| term_present(t, &candidate_texts[idx].1)) {
+                    let hits = clause_terms.iter().filter(|t| term_present(t, &candidate_texts[idx].1)).count();
+                    if hits == 0 {
                         continue;
                     }
                     let dup = selected
@@ -276,8 +281,16 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
                     if dup {
                         continue;
                     }
-                    if diversity_mode && !rev_cap_admits(&mut rev_counts, &view.candidates[idx].revision, max_per_rev) {
+                    if diversity_mode && !rev_cap_admits(&mut rev_counts.clone(), &view.candidates[idx].revision, max_per_rev) {
                         continue;
+                    }
+                    if best.map(|(_, best_hits)| hits > best_hits).unwrap_or(true) {
+                        best = Some((idx, hits));
+                    }
+                }
+                if let Some((idx, _)) = best {
+                    if diversity_mode {
+                        *rev_counts.entry(view.candidates[idx].revision.clone()).or_insert(0) += 1;
                     }
                     for t in &terms {
                         if term_present(t, &candidate_texts[idx].1) {
@@ -285,7 +298,6 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
                         }
                     }
                     selected.push(idx);
-                    break;
                 }
             }
         }

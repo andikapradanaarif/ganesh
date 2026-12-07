@@ -206,3 +206,25 @@ print(json.dumps({'answer':'ok','abstained':False}))
         let r=parse_reader_output("```json\n{\"answer\":\"Paris\",\"abstained\":false}\n```").unwrap();assert_eq!(r.answer,"Paris");
         assert!(abstention_text("I cannot answer because there is no information about that."));
     }
+
+    #[test]
+    fn new_mode2_control_flags_parse_and_validate() {
+        let mut c = cfg();
+        let args = vec![
+            "--consolidate-profile".to_string(), "facts".to_string(),
+            "--rpm-delay-ms".to_string(), "250".to_string(),
+            "--strict-control".to_string(),
+            "--full-context-control".to_string(),
+        ];
+        assert_eq!(parse_flag(&mut c, &args, 0).unwrap(), Some(2));
+        assert_eq!(parse_flag(&mut c, &args, 2).unwrap(), Some(2));
+        assert_eq!(parse_flag(&mut c, &args, 4).unwrap(), Some(1));
+        assert_eq!(parse_flag(&mut c, &args, 5).unwrap(), Some(1));
+        assert_eq!(c.consolidate_profile, "facts");
+        assert_eq!(c.rpm_delay_ms, 250);
+        assert!(c.strict_control);
+        assert!(c.full_context_control);
+        let mut bad = cfg();
+        let args = vec!["--rpm-delay-ms".to_string(), "fast".to_string()];
+        assert!(parse_flag(&mut bad, &args, 0).is_err());
+    }

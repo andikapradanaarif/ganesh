@@ -116,22 +116,6 @@ fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &
 }
 
 
-fn lexical_tokens(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            cur.push(ch.to_ascii_lowercase());
-        } else if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
 /// Highest-overlap trailing 300-word window for a long passage, or None when
 /// no later window carries query evidence. Window 0 is always scored
 /// separately; this helper chooses at most one additional window.
@@ -140,7 +124,11 @@ fn best_late_window(question: &str, passage: &str) -> Option<String> {
     if words.len() <= 300 {
         return None;
     }
-    let query_terms: std::collections::HashSet<String> = lexical_tokens(question).into_iter().collect();
+    // Overlap is measured in the same stemmed content-term space as
+    // retrieval. Raw lexical matching would let stopwords such as "the"
+    // trigger a second neural batch for almost every long passage and would
+    // miss ordinary morphological variants.
+    let query_terms: std::collections::BTreeSet<String> = crate::search::tokenize::stemmed_tokens(question).into_iter().collect();
     if query_terms.is_empty() {
         return None;
     }
@@ -148,11 +136,11 @@ fn best_late_window(question: &str, passage: &str) -> Option<String> {
     let mut start = 150usize;
     while start < words.len() {
         let end = (start + 300).min(words.len());
-        let overlap = words[start..end]
+        let window_terms: std::collections::BTreeSet<String> = words[start..end]
             .iter()
-            .filter_map(|w| lexical_tokens(w).into_iter().next())
-            .filter(|tok| query_terms.contains(tok))
-            .count();
+            .flat_map(|w| crate::search::tokenize::stemmed_tokens(w))
+            .collect();
+        let overlap = window_terms.intersection(&query_terms).count();
         if overlap > 0 && best.map(|(_, score)| overlap > score).unwrap_or(true) {
             best = Some((start, overlap));
         }
@@ -169,9 +157,19 @@ fn merge_late_window_scores(
     question: &str,
     passages: &[String],
 ) -> Option<Vec<f32>> {
-    // First score the exact original batch. Short passages therefore retain
-    // bit-identical batch composition, padding and backend behavior.
-    let mut out = backend.score_batch(question, passages)?;
+    // First score window 0 in the original order. Passages at or below the
+    // 300-word boundary are passed through byte-for-byte; longer passages use
+    // exactly words 0..300 as the base window required by the late-window
+    // contract. Short-passage batch composition, padding and backend behavior
+    // therefore remain bit-identical.
+    let initial: Vec<String> = passages
+        .iter()
+        .map(|passage| {
+            let words: Vec<&str> = passage.split_whitespace().collect();
+            if words.len() <= 300 { passage.clone() } else { words[..300].join(" ") }
+        })
+        .collect();
+    let mut out = backend.score_batch(question, &initial)?;
     let mut late_passages = Vec::new();
     let mut late_positions = Vec::new();
     for (idx, passage) in passages.iter().enumerate() {

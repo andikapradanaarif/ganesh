@@ -51,6 +51,16 @@ fn valid_entity_kind(s: &str) -> bool {
     matches!(s, "person"|"project"|"org"|"place"|"tool"|"topic"|"other")
 }
 
+fn valid_predicate(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && !s.starts_with('_')
+        && !s.ends_with('_')
+        && !s.contains("__")
+}
+
 fn parse_session(content: &str, label: &str) -> Result<SessionInput, String> {
     let v: Value = serde_json::from_str(content).map_err(|e| format!("{label}: invalid session JSON: {e}"))?;
     let session_id = v["session_id"].as_str().unwrap_or("").trim().to_string();
@@ -182,7 +192,11 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
                 last = "response missing choices[0].message.content".into();
             }
             Err(ureq::Error::Status(400, resp)) if with_format => {
-                let _ = resp.into_json::<Value>();
+                let v = resp.into_json::<Value>().unwrap_or_else(|_| json!({}));
+                let msg = v.to_string().to_ascii_lowercase();
+                if !(msg.contains("response_format") || msg.contains("json_object") || msg.contains("unsupported parameter")) {
+                    return Err(format!("openai-compat HTTP 400: {}", v["error"].as_str().unwrap_or("bad request")));
+                }
                 with_format = false;
                 last = "endpoint rejected response_format; retrying without it".into();
                 continue;
@@ -214,7 +228,7 @@ fn invoke_processor(parsed: &crate::args::Args, session: &SessionInput) -> Resul
     }
 }
 
-fn ground_fact(project: &str, session: &SessionInput, raw: &Value) -> Result<ExtractedFact, String> {
+fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_default: &str) -> Result<ExtractedFact, String> {
     let get = |k: &str| raw[k].as_str().unwrap_or("").trim().to_string();
     let subject = get("subject");
     let predicate = get("predicate");
@@ -222,7 +236,7 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value) -> Result<Ext
     let passage_id = get("passage_id");
     let quote = get("quote");
     if subject.is_empty() { return Err("subject must be non-empty".into()); }
-    if predicate.is_empty() { return Err("predicate must be non-empty".into()); }
+    if !valid_predicate(&predicate) { return Err("predicate must be snake_case verb phrase".into()); }
     if object_text.is_empty() { return Err("object_text must be non-empty".into()); }
     let entity_kind = {
         let k = get("entity_kind");
@@ -242,10 +256,19 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value) -> Result<Ext
     };
     let span_end = span_start + quote.len();
     let span_digest = sha256_hex(quote.as_bytes())[..24].to_string();
-    let aliases: Vec<String> = raw["subject_aliases"].as_array().cloned().unwrap_or_default().iter().filter_map(Value::as_str).map(str::to_string).collect();
+    let aliases: Vec<String> = match raw.get("subject_aliases") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => arr.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        _ => return Err("subject_aliases must be an array of strings".into()),
+    };
+    if let Some(oe) = raw.get("object_entity") {
+        if !oe.is_null() && !oe.is_string() {
+            return Err("object_entity must be a string or null".into());
+        }
+    }
     let idem_src = format!("{project}|{}|{subject}|{predicate}|{object_text}|{passage_id}|{span_start}|{span_end}", session.session_id);
     let idempotency_key = format!("fx-{}", &sha256_hex(idem_src.as_bytes())[..32]);
-    let extractor = std::env::var("GANESH_FACT_EXTRACTOR_ID").unwrap_or_else(|_| "ganesh-capture-facts-v1".into());
+    let extractor = std::env::var("GANESH_FACT_EXTRACTOR_ID").unwrap_or_else(|_| extractor_default.to_string());
     let fact = json!({
         "idempotency_key": idempotency_key,
         "project": project,
@@ -264,14 +287,27 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value) -> Result<Ext
     Ok(ExtractedFact { fact })
 }
 
-fn parse_and_ground(project: &str, session: &SessionInput, raw: &str, totals: &mut Totals) -> Result<Vec<Value>, String> {
+fn extractor_id(parsed: &crate::args::Args) -> String {
+    let identity = if let Some(cmd) = parsed.get("processor-cmd") {
+        format!("command:{cmd}")
+    } else {
+        format!(
+            "openai:{}:{}",
+            parsed.get("openai-compat-url").unwrap_or(""),
+            parsed.get("model").unwrap_or("")
+        )
+    };
+    format!("ganesh-capture-facts-{}", &sha256_hex(identity.as_bytes())[..16])
+}
+
+fn parse_and_ground(project: &str, session: &SessionInput, raw: &str, totals: &mut Totals, extractor_default: &str) -> Result<Vec<Value>, String> {
     let clean = strip_fence(raw);
     let doc: Value = serde_json::from_str(&clean).map_err(|e| format!("malformed extraction JSON: {e}"))?;
     let arr = doc["facts"].as_array().ok_or("extraction JSON requires a facts array")?;
     totals.proposed += arr.len() as u64;
     let mut valid = Vec::new();
     for raw_fact in arr {
-        match ground_fact(project, session, raw_fact) {
+        match ground_fact(project, session, raw_fact, extractor_default) {
             Ok(g) => {
                 totals.locally_valid += 1;
                 valid.push(g.fact);
@@ -304,6 +340,12 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
         eprintln!("error: --profile facts supports writes only through --apply --mode direct");
         return 2;
     }
+    if let Some(v) = parsed.get("rpm-delay-ms") {
+        if v.parse::<u64>().is_err() {
+            eprintln!("error: --rpm-delay-ms must be a numeric millisecond value");
+            return 2;
+        }
+    }
     let sessions = match load_sessions(parsed) {
         Ok(v)=>v,
         Err(e)=>{eprintln!("error: {e}");return 2}
@@ -318,7 +360,8 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
             totals.provider_calls += calls;
             totals.prompt_tokens += pt;
             totals.completion_tokens += ct;
-            parse_and_ground(project, session, &raw, &mut totals)
+            let extractor = extractor_id(parsed);
+            parse_and_ground(project, session, &raw, &mut totals, &extractor)
         }) {
             Ok(facts) => all_facts.extend(facts),
             Err(_) => totals.sessions_failed += 1,
@@ -376,7 +419,7 @@ mod tests {
     fn verbatim_fact_is_grounded_to_exact_bytes() {
         let s = fixture();
         let mut t = Totals::default();
-        let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"Alice","entity_kind":"person","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"}]}"#, &mut t).unwrap();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"Alice","entity_kind":"person","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"}]}"#, &mut t, "test-extractor").unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0]["supports"][0]["span_start"].as_u64().unwrap(), 0);
         assert_eq!(facts[0]["supports"][0]["span_end"].as_u64().unwrap(), 20);
@@ -387,7 +430,7 @@ mod tests {
     fn non_verbatim_and_malformed_facts_are_locally_rejected() {
         let s = fixture();
         let mut t = Totals::default();
-        let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"Alice","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice resides in Paris"},{"subject":"Bob","predicate":"likes","object_text":"tea","slot_cardinality":"bogus","valid_from":"2026-01-02","passage_id":"p1","quote":"likes tea"}]}"#, &mut t).unwrap();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"Alice","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice resides in Paris"},{"subject":"Bob","predicate":"likes","object_text":"tea","slot_cardinality":"bogus","valid_from":"2026-01-02","passage_id":"p1","quote":"likes tea"}]}"#, &mut t, "test-extractor").unwrap();
         assert!(facts.is_empty());
         assert_eq!(t.locally_rejected, 2);
     }
@@ -396,7 +439,7 @@ mod tests {
     fn malformed_json_is_a_session_error_not_zero_valid_output() {
         let s = fixture();
         let mut t = Totals::default();
-        assert!(parse_and_ground("alpha", &s, "not json", &mut t).is_err());
+        assert!(parse_and_ground("alpha", &s, "not json", &mut t, "test-extractor").is_err());
     }
 
     #[test]
