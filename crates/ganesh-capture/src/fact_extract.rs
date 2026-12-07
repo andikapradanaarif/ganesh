@@ -238,9 +238,12 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
     if subject.is_empty() { return Err("subject must be non-empty".into()); }
     if !valid_predicate(&predicate) { return Err("predicate must be snake_case verb phrase".into()); }
     if object_text.is_empty() { return Err("object_text must be non-empty".into()); }
+    if !raw.get("entity_kind").is_some_and(Value::is_string) {
+        return Err("entity_kind is required by the strict extraction schema".into());
+    }
     let entity_kind = {
         let k = get("entity_kind");
-        if k.is_empty() { "other".into() } else if valid_entity_kind(&k) { k } else { return Err("entity_kind is invalid".into()); }
+        if valid_entity_kind(&k) { k } else { return Err("entity_kind is invalid".into()); }
     };
     let cardinality = get("slot_cardinality");
     if !matches!(cardinality.as_str(), "single"|"multi") { return Err("slot_cardinality must be single or multi".into()); }
@@ -257,7 +260,8 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
     let span_end = span_start + quote.len();
     let span_digest = sha256_hex(quote.as_bytes())[..24].to_string();
     let aliases: Vec<String> = match raw.get("subject_aliases") {
-        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Null) => return Err("subject_aliases must be an array of strings".into()),
+        None => return Err("subject_aliases is required by the strict extraction schema".into()),
         Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => arr.iter().filter_map(Value::as_str).map(str::to_string).collect(),
         _ => return Err("subject_aliases must be an array of strings".into()),
     };
@@ -419,7 +423,7 @@ mod tests {
     fn verbatim_fact_is_grounded_to_exact_bytes() {
         let s = fixture();
         let mut t = Totals::default();
-        let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"Alice","entity_kind":"person","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"}]}"#, &mut t, "test-extractor").unwrap();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"Alice","subject_aliases":[],"entity_kind":"person","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"}]}"#, &mut t, "test-extractor").unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0]["supports"][0]["span_start"].as_u64().unwrap(), 0);
         assert_eq!(facts[0]["supports"][0]["span_end"].as_u64().unwrap(), 20);
@@ -440,6 +444,72 @@ mod tests {
         let s = fixture();
         let mut t = Totals::default();
         assert!(parse_and_ground("alpha", &s, "not json", &mut t, "test-extractor").is_err());
+    }
+
+    fn write_exe(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn openai_processor_retries_response_format_and_retry_after() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ganesh-fact-openai-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = write_exe(&dir, "openai_mock.py", r#"#!/usr/bin/env python3
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    n = 0
+    def do_POST(self):
+        type(self).n += 1
+        n = type(self).n
+        body = self.rfile.read(int(self.headers.get('content-length', '0')))
+        req = json.loads(body)
+        if n == 1:
+            assert 'response_format' in req
+            data = json.dumps({'error': {'message': 'unsupported parameter response_format'}}).encode()
+            self.send_response(400)
+        elif n == 2:
+            assert 'response_format' not in req
+            data = b'{"error":{"message":"rate limited"}}'
+            self.send_response(429)
+        else:
+            content = json.dumps({'facts': []})
+            data = json.dumps({'choices': [{'message': {'content': content}}], 'usage': {'prompt_tokens': 2, 'completion_tokens': 1}}).encode()
+            self.send_response(200)
+        if n == 2:
+            self.send_header('Retry-After', '0')
+        self.send_header('content-type', 'application/json')
+        self.send_header('content-length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def log_message(self, *args):
+        pass
+HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+"#);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut child = std::process::Command::new(server).arg(port.to_string()).spawn().unwrap();
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let args = crate::args::parse(&["--model".into(), "mock-model".into()], &[]).unwrap();
+        let session = SessionInput { session_id: "s".into(), occurred_at: "2026-01-02".into(), passages: vec![("p".into(), "Alice lives in Paris.".into())] };
+        let (raw, calls, pt, ct) = openai_processor(&args, &format!("http://127.0.0.1:{port}/v1/chat/completions"), &session).unwrap();
+        assert_eq!(raw, r#"{"facts": []}"#);
+        assert_eq!(calls, 3);
+        assert_eq!((pt, ct), (2, 1));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

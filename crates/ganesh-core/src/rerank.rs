@@ -157,19 +157,10 @@ fn merge_late_window_scores(
     question: &str,
     passages: &[String],
 ) -> Option<Vec<f32>> {
-    // First score window 0 in the original order. Passages at or below the
-    // 300-word boundary are passed through byte-for-byte; longer passages use
-    // exactly words 0..300 as the base window required by the late-window
-    // contract. Short-passage batch composition, padding and backend behavior
-    // therefore remain bit-identical.
-    let initial: Vec<String> = passages
-        .iter()
-        .map(|passage| {
-            let words: Vec<&str> = passage.split_whitespace().collect();
-            if words.len() <= 300 { passage.clone() } else { words[..300].join(" ") }
-        })
-        .collect();
-    let mut out = backend.score_batch(question, &initial)?;
+    // First score the exact original batch. Short passages therefore retain
+    // bit-identical batch composition, padding and backend behavior; long
+    // passages retain the frozen front-truncated baseline score as window 0.
+    let mut out = backend.score_batch(question, passages)?;
     let mut late_passages = Vec::new();
     let mut late_positions = Vec::new();
     for (idx, passage) in passages.iter().enumerate() {

@@ -128,7 +128,10 @@ mod tests {
 
     #[test]
     fn detects_strict_conjunctive_pairs() {
-        assert!(detect("How many hours of jogging and yoga did Alice complete?").is_some());
+        let qty = detect("How many hours of jogging and yoga did Alice complete?").unwrap();
+        assert!(qty.clauses[0].iter().any(|t| t.starts_with("jog")), "{:?}", qty.clauses);
+        assert!(qty.clauses[1].iter().any(|t| t == "yoga"), "{:?}", qty.clauses);
+        assert!(!qty.clauses[1].iter().any(|t| t == "alice" || t == "complete"), "shared framing is not clause-specific: {:?}", qty.clauses);
         assert!(detect("What happened both at home and at work?").is_some());
     }
 }

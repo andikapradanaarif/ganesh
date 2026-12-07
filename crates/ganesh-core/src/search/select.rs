@@ -281,7 +281,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
                     if dup {
                         continue;
                     }
-                    if diversity_mode && !rev_cap_admits(&mut rev_counts.clone(), &view.candidates[idx].revision, max_per_rev) {
+                    if diversity_mode && rev_counts.get(&view.candidates[idx].revision).copied().unwrap_or(0) >= max_per_rev {
                         continue;
                     }
                     if best.map(|(_, best_hits)| hits > best_hits).unwrap_or(true) {
