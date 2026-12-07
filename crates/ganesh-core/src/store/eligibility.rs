@@ -180,13 +180,20 @@ pub fn all_revision_meta(store: &Store) -> Result<Vec<RevisionMeta>, StoreError>
 
 
 pub(crate) fn temporal_ok(meta: &RevisionMeta, as_of: &str) -> bool {
+    // Date-only effective bounds denote whole calendar days. Fact grounding can
+    // legitimately evaluate a datetime inside such a day; a plain lexicographic
+    // comparison would treat "2026-01-01T12:00:00Z" as after the date-only
+    // inclusive bound "2026-01-01".
+    let same_day_date_bound = |bound: &str, moment: &str| {
+        bound.len() == 10 && moment.len() > 10 && moment.starts_with(bound)
+    };
     if let Some(f) = &meta.effective_from {
-        if !f.is_empty() && f.as_str() > as_of {
+        if !f.is_empty() && f.as_str() > as_of && !same_day_date_bound(f, as_of) {
             return false;
         }
     }
     if let Some(u) = &meta.effective_until {
-        if !u.is_empty() && u.as_str() < as_of {
+        if !u.is_empty() && u.as_str() < as_of && !same_day_date_bound(u, as_of) {
             return false;
         }
     }

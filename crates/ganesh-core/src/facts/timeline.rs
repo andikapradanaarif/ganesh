@@ -107,7 +107,6 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
             }
         }
         let conflict = winners.len() > 1;
-        let canonical = winners.first().map(|r| r.fact_id.clone()).unwrap_or_default();
         let zero_until = group.first().map(|r| r.valid_from.clone());
         for loser in losers.iter().chain(duplicates.iter()) {
             update_timeline_row_tx(
@@ -116,7 +115,7 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
                 "superseded",
                 zero_until.as_deref(),
                 zero_until.as_ref().and_then(|v| unix_seconds_from_iso(v)),
-                Some(&canonical),
+                None,
             )?;
         }
 

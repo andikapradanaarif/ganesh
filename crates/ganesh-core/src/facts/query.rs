@@ -50,24 +50,31 @@ fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<HashMap<String, Vec<(String, String)>>, StoreError> {
+pub(crate) fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<HashMap<String, Vec<(String, String)>>, StoreError> {
     let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
     if fact_ids.is_empty() {
         return Ok(out);
     }
-    let marks = fact_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
-        "SELECT fs.fact_id, fs.passage_id, p.revision FROM fact_supports fs
-         JOIN passages p ON p.id = fs.passage_id WHERE fs.fact_id IN ({marks})
-         ORDER BY fs.fact_id, fs.passage_id"
-    );
-    let mut stmt = store.conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(fact_ids.iter()), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-    })?;
-    for row in rows {
-        let (fact, passage, revision) = row?;
-        out.entry(fact).or_default().push((passage, revision));
+    // SQLite caps bound variables (commonly 32,766). Fact reads scale with the
+    // whole durable store rather than top_k, so chunk the IN lookup instead of
+    // letting large memory stores fail once they cross that implementation
+    // limit. Each fact belongs to exactly one chunk, preserving per-fact
+    // passage ordering while keeping the aggregate map complete.
+    for chunk in fact_ids.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT fs.fact_id, fs.passage_id, p.revision FROM fact_supports fs
+             JOIN passages p ON p.id = fs.passage_id WHERE fs.fact_id IN ({marks})
+             ORDER BY fs.fact_id, fs.passage_id"
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            let (fact, passage, revision) = row?;
+            out.entry(fact).or_default().push((passage, revision));
+        }
     }
     Ok(out)
 }
@@ -104,11 +111,18 @@ fn logical_slot(fact: &FactRow) -> (String, String, String) {
     (fact.project.clone(), fact.subject_entity_id.clone(), fact.predicate.clone())
 }
 
-fn dominance_key(fact: &FactRow) -> (i64, i64) {
-    (fact.valid_from_epoch, fact.authority)
+fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
+    // Within one scoped read, scope specificity is the final tie-breaker: a
+    // scoped correction is a partial override of the unscoped base belief,
+    // not an equally general simultaneous claim. Facts in the exact same
+    // scope still tie, so equal-time contradictions remain conflicts.
+    let scoped_override = usize::from(
+        !scope.is_empty() && !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(scope),
+    ) as i64;
+    (fact.valid_from_epoch, fact.authority, scoped_override)
 }
 
-fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) -> bool {
+fn valid_time_contains(fact: &FactRow, as_of_epoch: i64) -> bool {
     if fact.valid_from_epoch > as_of_epoch {
         return false;
     }
@@ -117,44 +131,31 @@ fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) 
             return false;
         }
     }
+    true
+}
+
+fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) -> bool {
+    if !valid_time_contains(fact, as_of_epoch) {
+        return false;
+    }
     let historical_valid_archived = fact.staleness_tier == "archived"
         && fact.valid_until_epoch.is_some_and(|until| as_of_epoch < until);
     include_archived || fact.staleness_tier == "hot" || historical_valid_archived
 }
 
-/// Scoped single-valued reads resolve overlays rather than reporting an
-/// unscoped base belief and a scoped correction as independent simultaneous
-/// truths. At equal valid time and authority both remain visible so conflict
-/// reporting can fail closed; otherwise only the dominant assertion answers.
-fn apply_scope_overlay(
-    visible: Vec<(FactRow, f64, Vec<String>)>,
-    scope: &str,
-) -> Vec<(FactRow, f64, Vec<String>)> {
-    if scope.is_empty() {
-        return visible;
-    }
-    let mut best: HashMap<(String, String, String), (i64, i64)> = HashMap::new();
-    for (fact, _, _) in &visible {
-        if fact.slot_cardinality != "single" {
-            continue;
-        }
-        let key = logical_slot(fact);
-        let dominance = dominance_key(fact);
-        best.entry(key)
-            .and_modify(|old| {
-                if dominance > *old {
-                    *old = dominance;
-                }
-            })
-            .or_insert(dominance);
-    }
-    visible
-        .into_iter()
-        .filter(|(fact, _, _)| {
-            fact.slot_cardinality != "single"
-                || best.get(&logical_slot(fact)).is_none_or(|best_key| dominance_key(fact) == *best_key)
+fn fact_matches_query_entity_text(
+    fact: &FactRow,
+    names: &HashMap<String, String>,
+    query_tokens: &[String],
+) -> bool {
+    names
+        .get(&fact.subject_entity_id)
+        .is_some_and(|name| phrase_contained(query_tokens, &phrase_tokens(name)))
+        || fact.object_entity_id.as_ref().is_some_and(|id| {
+            names
+                .get(id)
+                .is_some_and(|name| phrase_contained(query_tokens, &phrase_tokens(name)))
         })
-        .collect()
 }
 
 /// Search durable facts without altering the frozen passage-retrieval
@@ -215,27 +216,22 @@ pub fn search_facts(
         }
     }
 
-    // Determine fact admissibility before recall truncation. A fact is
-    // admissible only when its temporal interval, staleness tier, requested
-    // fact scope, entity constraint and at least one currently eligible Tier-1
-    // support all pass. This set — not the lexical/dense recall ordering — is
-    // the security boundary.
+    // Establish the valid belief state before lexical/dense recall. This first
+    // pass intentionally ignores query relevance: if a scoped correction is
+    // the dominant member of a slot, the older base belief must be suppressed
+    // even when the correction itself does not match the query string. Valid
+    // time and support eligibility are part of belief truth; display staleness
+    // is applied later. In particular an archived correction is not deleted or
+    // retracted, so it still prevents an older hot duplicate from resurrecting
+    // an obsolete belief in a scoped read.
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
     let support_rows = supports_by_fact(store, &all_ids)?;
-    let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
-    let mut admissible = HashSet::new();
-    let mut citations_by_fact: HashMap<String, Vec<String>> = HashMap::new();
+    let mut valid_rows: Vec<(FactRow, Vec<String>)> = Vec::new();
     for fact in &facts {
         if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
             continue;
         }
-        if !temporally_visible(fact, as_of_epoch, include_archived) {
-            continue;
-        }
-        if constrain_to_mentioned_entities
-            && !entity_hit_ids.contains(&fact.subject_entity_id)
-            && !fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
-        {
+        if !valid_time_contains(fact, as_of_epoch) {
             continue;
         }
         let mut citations = Vec::new();
@@ -252,8 +248,69 @@ pub fn search_facts(
         if citations.is_empty() {
             continue;
         }
+        valid_rows.push((fact.clone(), citations));
+    }
+
+    let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
+    if !scope.is_empty() {
+        for (fact, _) in &valid_rows {
+            if fact.slot_cardinality != "single" {
+                continue;
+            }
+            let key = logical_slot(fact);
+            let dominance = dominance_key(fact, scope);
+            overlay_best
+                .entry(key)
+                .and_modify(|old| {
+                    if dominance > *old {
+                        *old = dominance;
+                    }
+                })
+                .or_insert(dominance);
+        }
+    }
+    let belief_rows: Vec<(FactRow, Vec<String>)> = valid_rows
+        .into_iter()
+        .filter(|(fact, _)| {
+            scope.is_empty()
+                || fact.slot_cardinality != "single"
+                || overlay_best
+                    .get(&logical_slot(fact))
+                    .is_none_or(|best_key| dominance_key(fact, scope) == *best_key)
+        })
+        .collect();
+
+    // Display admissibility is narrower than belief-state admissibility: it
+    // applies staleness and the entity constraint. When a caller-local entity
+    // is mentioned, also accept the canonical display names of support-visible
+    // entities. Shared Tier-1 evidence can legitimately expose a fact whose
+    // project-local entity row belongs to another project; treating the
+    // caller-local ID match as the only possible identity would let a local
+    // namesake hide that shared fact.
+    let mut entity_ids_needed: Vec<String> = Vec::new();
+    for (fact, _) in &belief_rows {
+        entity_ids_needed.push(fact.subject_entity_id.clone());
+        if let Some(id) = &fact.object_entity_id {
+            entity_ids_needed.push(id.clone());
+        }
+    }
+    entity_ids_needed.sort();
+    entity_ids_needed.dedup();
+    let candidate_entity_names = entity_names(store, &entity_ids_needed)?;
+    let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
+    let mut admissible = HashSet::new();
+    for (fact, _) in &belief_rows {
+        if !temporally_visible(fact, as_of_epoch, include_archived) {
+            continue;
+        }
+        if constrain_to_mentioned_entities
+            && !entity_hit_ids.contains(&fact.subject_entity_id)
+            && !fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
+            && !fact_matches_query_entity_text(fact, &candidate_entity_names, &query_tokens)
+        {
+            continue;
+        }
         admissible.insert(fact.fact_id.clone());
-        citations_by_fact.insert(fact.fact_id.clone(), citations);
     }
 
     let mut scores: HashMap<String, f64> = HashMap::new();
@@ -325,15 +382,13 @@ pub fn search_facts(
     }
 
     let mut visible: Vec<(FactRow, f64, Vec<String>)> = Vec::new();
-    for fact in facts {
+    for (fact, citations) in &belief_rows {
         if !admissible.contains(&fact.fact_id) {
             continue;
         }
         let Some(score) = scores.get(&fact.fact_id).copied() else { continue };
-        let citations = citations_by_fact.get(&fact.fact_id).cloned().unwrap_or_default();
-        visible.push((fact, score, citations));
+        visible.push((fact.clone(), score, citations.clone()));
     }
-    visible = apply_scope_overlay(visible, scope);
 
     visible.sort_by(|a, b| {
         b.1.total_cmp(&a.1)
@@ -341,13 +396,19 @@ pub fn search_facts(
             .then(a.0.fact_id.cmp(&b.0.fact_id))
     });
 
-    // Conflict detection is a property of the eligible slot, not of the display
-    // window. In particular top_k = 1 cannot hide a known contradiction.
+    // Conflict detection is a property of the eligible slot, not of lexical
+    // recall or the display window. If query evidence recalls one member of a
+    // contradictory slot, the non-recalled mate still contributes to status;
+    // and top_k = 1 cannot hide the contradiction either.
+    let visible_ids: HashSet<String> = visible.iter().map(|(fact, _, _)| fact.fact_id.clone()).collect();
     let mut conflict = false;
-    for i in 0..visible.len() {
-        for j in i + 1..visible.len() {
-            let a = &visible[i].0;
-            let b = &visible[j].0;
+    for i in 0..belief_rows.len() {
+        for j in i + 1..belief_rows.len() {
+            let a = &belief_rows[i].0;
+            let b = &belief_rows[j].0;
+            if !visible_ids.contains(&a.fact_id) && !visible_ids.contains(&b.fact_id) {
+                continue;
+            }
             let same_claim = if scope.is_empty() {
                 a.claim_slot == b.claim_slot
             } else {

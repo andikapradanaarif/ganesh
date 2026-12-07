@@ -580,3 +580,39 @@ fn legacy_global_fact_idempotency_table_is_rebuilt_project_scoped() {
     assert!(ddl.contains("UNIQUE(project, idempotency_key)"));
     assert_eq!(count(&store, "SELECT COUNT(*) FROM facts WHERE fact_id = 'f-old'"), 1);
 }
+
+#[test]
+fn supports_by_fact_spans_multiple_sql_variable_chunks() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("chunk-r", "chunk-article", "alpha", "2026-01-01"), "chunk evidence");
+    let (pid, _) = passage(&store, "chunk-r");
+    store.conn.execute(
+        "INSERT INTO entities (entity_id, project, canonical_name, entity_kind, first_seen_at, last_seen_at)
+         VALUES ('chunk-entity', 'alpha', 'Chunker', 'person', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        [],
+    ).unwrap();
+    let mut fact_ids = Vec::new();
+    for i in 0..501 {
+        let fact_id = format!("chunk-fact-{i:03}");
+        store.conn.execute(
+            "INSERT INTO facts (
+               fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text,
+               object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch,
+               valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id,
+               staleness_tier, extractor_id, created_at, embedding
+             ) VALUES (?1,?2,'alpha','','chunk-entity','multi_pred','object',NULL,'multi','chunk-slot',
+               '2026-01-01',1767225600,NULL,NULL,'2026-01-01T00:00:00Z',0,'active',NULL,'hot','test',
+               '2026-01-01T00:00:00Z',NULL)",
+            params![fact_id, format!("chunk-key-{i:03}")],
+        ).unwrap();
+        store.conn.execute(
+            "INSERT INTO fact_supports (fact_id, passage_id, span_start, span_end, span_digest)
+             VALUES (?1, ?2, 0, 5, 'chunk-digest')",
+            params![fact_id, pid],
+        ).unwrap();
+        fact_ids.push(fact_id);
+    }
+    let supports = query::supports_by_fact(&store, &fact_ids).unwrap();
+    assert_eq!(supports.len(), 501);
+    assert!(fact_ids.iter().all(|id| supports[id].iter().any(|(passage, revision)| passage == &pid && revision == "chunk-r")));
+}
