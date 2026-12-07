@@ -23,6 +23,7 @@ pub(crate) fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, S
     state.store.lock().map_err(|_| LockErr)
 }
 
+mod factsapi;
 mod qcache;
 mod tier2api;
 
@@ -272,6 +273,9 @@ async fn main() {
         .route("/v1/evidence", post(tier2api::evidence_handler))
         .route("/v1/checkpoints", post(tier2api::checkpoint_handler))
         .route("/v1/lessons", post(tier2api::lesson_handler))
+        .route("/v1/facts", post(factsapi::write_fact_handler))
+        .route("/v1/facts/search", post(factsapi::search_facts_handler))
+        .route("/v1/facts/archive-stale", post(factsapi::archive_stale_handler))
         .route("/v1/citations/:token", get(citation_handler))
         .route("/v1/health", get(health_handler))
         .route("/v1/revisions", get(owner::list_revisions_handler))

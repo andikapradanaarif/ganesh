@@ -336,17 +336,14 @@ pub fn withdraw_revision(store: &Store, revision: &str, actor_detail: &str) -> R
             }
         }
     }
-    let aud: String = store
-        .conn
-        .query_row(
-            "SELECT audience FROM revisions WHERE revision = ?1",
-            params![revision],
-            |row| row.get(0),
-        )
-        .unwrap_or_default();
-    for a in aud.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        if !projects.iter().any(|p| p == a) {
-            projects.push(a.to_string());
+    // Withdrawal covers every normalized audience grant as well as every
+    // owning project. The legacy CSV column is not an authorization source.
+    let mut stmt = store.conn.prepare("SELECT project FROM revision_audiences WHERE revision = ?1")?;
+    let rows = stmt.query_map(params![revision], |row| row.get::<_, String>(0))?;
+    for a in rows {
+        let a = a?;
+        if !projects.iter().any(|p| p == &a) {
+            projects.push(a);
         }
     }
     let tx = store.conn.unchecked_transaction()?;

@@ -81,7 +81,15 @@ pub(crate) fn delete_revision_rows_audited(conn: &Connection, revision: &str, ac
          FROM revisions WHERE revision = ?1",
         params![revision, crate::types::now_iso()],
     )?;
+    // Tier-2 fact grounding stores byte spans only — no quotation text — and
+    // its rows are derived linkage to the purged passage, never durable
+    // content. Remove them in the same transaction; facts that lose their
+    // last support then fail closed on every read.
+    for pid in &pids {
+        conn.execute("DELETE FROM fact_supports WHERE passage_id = ?1", params![pid])?;
+    }
     conn.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
+    conn.execute("DELETE FROM revision_audiences WHERE revision = ?1", params![revision])?;
     // Outgoing support links (this revision's own claims) die with it, but
     // INCOMING links — dependents naming this revision as their support —
     // must survive as dangling references. The support they required no

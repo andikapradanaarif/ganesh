@@ -1,6 +1,7 @@
 //! Thin local MCP bridge: stdio JSON-RPC server forwarding to the REST service.
-//! Implements initialize, tools/list and tools/call with six tools:
+//! Implements initialize, tools/list and tools/call with seven tools:
 //!   search_context {query}  -> POST /v1/search
+//!   search_facts {query} -> POST /v1/facts/search
 //!   open_citation {citation} -> GET /v1/citations/{token}
 //!   get_brief {project} -> POST /v1/brief
 //!   save_checkpoint -> POST /v1/checkpoints
@@ -69,6 +70,21 @@ fn main() {
                                         "include_abstained_passages": { "type": "boolean", "description": "Opt-in: when retrieval abstains, still return eligible passages with explicit insufficient_context status and confidence." },
                                         "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." },
                                         "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only, never affects visibility. Required for correct cross-project attribution when your credential holds multiple projects." }
+                                    },
+                                    "required": ["query"]
+                                }
+                            },
+                            {
+                                "name": "search_facts",
+                                "description": "Search durable grounded facts. Returns latest or historical beliefs with verified Tier-1 citations, explicit conflict status, or insufficient_context. Pure forwarder for POST /v1/facts/search.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "query": { "type": "string" },
+                                        "as_of": { "type": "string", "description": "ISO date (YYYY-MM-DD) for the factual valid-time read." },
+                                        "scope": { "type": "string" },
+                                        "include_archived": { "type": "boolean" },
+                                        "top_k": { "type": "integer" }
                                     },
                                     "required": ["query"]
                                 }
@@ -218,6 +234,24 @@ fn search_body(args: &Value) -> Value {
     body
 }
 
+/// Pure fact-search request construction. The service owns validation,
+/// visibility and temporal semantics; MCP only copies the supported fields.
+fn facts_search_body(args: &Value) -> Value {
+    let mut body = json!({ "query": args.get("query").and_then(Value::as_str).unwrap_or("") });
+    for f in ["as_of", "scope"] {
+        if let Some(v) = args.get(f).and_then(Value::as_str) {
+            body[f] = json!(v);
+        }
+    }
+    if let Some(v) = args.get("include_archived").and_then(Value::as_bool) {
+        body["include_archived"] = json!(v);
+    }
+    if let Some(v) = args.get("top_k").and_then(Value::as_u64) {
+        body["top_k"] = json!(v);
+    }
+    body
+}
+
 /// Citation-open URL with the telemetry attestation — percent-encoded so
 /// caller-controlled values can never inject extra query parameters.
 fn citation_url(base: &str, token: &str, args: &Value) -> String {
@@ -252,6 +286,9 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
                 },
                 Err(e) => tool_error(&format!("rest: {e}")),
             }
+        }
+        "search_facts" => {
+            post_json(base, "/v1/facts/search", facts_search_body(args))
         }
         "open_citation" => {
             let token = args.get("citation").and_then(Value::as_str).unwrap_or("");
@@ -365,7 +402,7 @@ fn respond_error(out: &mut impl Write, id: Value, code: i64, message: &str) -> s
 
 #[cfg(test)]
 mod tests {
-    use super::{citation_url, search_body};
+    use super::{citation_url, facts_search_body, search_body};
     use serde_json::json;
 
     #[test]
@@ -380,6 +417,20 @@ mod tests {
         // absent when not supplied — never invented
         let bare = search_body(&json!({"query": "q"}));
         assert!(bare.get("active_project").is_none());
+    }
+
+    #[test]
+    fn facts_search_body_forwards_supported_fields_verbatim() {
+        let body = facts_search_body(&json!({
+            "query": "Where does Alice live?", "as_of": "2026-01-01", "scope": "prod",
+            "include_archived": true, "top_k": 7
+        }));
+        assert_eq!(body["query"], json!("Where does Alice live?"));
+        assert_eq!(body["as_of"], json!("2026-01-01"));
+        assert_eq!(body["scope"], json!("prod"));
+        assert_eq!(body["include_archived"], json!(true));
+        assert_eq!(body["top_k"], json!(7));
+        assert!(facts_search_body(&json!({"query":"q"})).get("include_archived").is_none());
     }
 
     #[test]

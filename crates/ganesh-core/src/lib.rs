@@ -3,6 +3,7 @@ pub mod brief;
 pub mod cascade;
 pub mod citation;
 pub mod embed;
+pub mod facts;
 pub mod models;
 pub mod qa_verify;
 pub mod rerank;

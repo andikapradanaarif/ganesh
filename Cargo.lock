@@ -547,6 +547,7 @@ dependencies = [
  "ganesh-core",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "ureq 2.12.1",
 ]
