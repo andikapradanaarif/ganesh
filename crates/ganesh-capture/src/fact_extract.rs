@@ -231,19 +231,23 @@ fn invoke_processor(parsed: &crate::args::Args, session: &SessionInput) -> Resul
 fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_default: &str) -> Result<ExtractedFact, String> {
     let get = |k: &str| raw[k].as_str().unwrap_or("").trim().to_string();
     let subject = get("subject");
-    let predicate = get("predicate");
+    let predicate = get("predicate")
+        .chars()
+        .map(|c| if c == ' ' || c == '-' { '_' } else { c.to_ascii_lowercase() })
+        .collect::<String>();
     let object_text = get("object_text");
     let passage_id = get("passage_id");
     let quote = get("quote");
     if subject.is_empty() { return Err("subject must be non-empty".into()); }
     if !valid_predicate(&predicate) { return Err("predicate must be snake_case verb phrase".into()); }
     if object_text.is_empty() { return Err("object_text must be non-empty".into()); }
-    if !raw.get("entity_kind").is_some_and(Value::is_string) {
-        return Err("entity_kind is required by the strict extraction schema".into());
-    }
-    let entity_kind = {
-        let k = get("entity_kind");
-        if valid_entity_kind(&k) { k } else { return Err("entity_kind is invalid".into()); }
+    let entity_kind = match raw.get("entity_kind") {
+        None => "other".to_string(),
+        Some(Value::String(_)) => {
+            let k = get("entity_kind").to_ascii_lowercase();
+            if valid_entity_kind(&k) { k } else { return Err("entity_kind is invalid".into()); }
+        }
+        _ => return Err("entity_kind must be a string when present".into()),
     };
     let cardinality = get("slot_cardinality");
     if !matches!(cardinality.as_str(), "single"|"multi") { return Err("slot_cardinality must be single or multi".into()); }
@@ -260,8 +264,7 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
     let span_end = span_start + quote.len();
     let span_digest = sha256_hex(quote.as_bytes())[..24].to_string();
     let aliases: Vec<String> = match raw.get("subject_aliases") {
-        Some(Value::Null) => return Err("subject_aliases must be an array of strings".into()),
-        None => return Err("subject_aliases is required by the strict extraction schema".into()),
+        None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => arr.iter().filter_map(Value::as_str).map(str::to_string).collect(),
         _ => return Err("subject_aliases must be an array of strings".into()),
     };
@@ -350,11 +353,21 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
             return 2;
         }
     }
+    let nonempty_env = |name: &str| std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false);
+    if apply && mode == "direct" && !nonempty_env("GANESH_REST_URL") {
+        eprintln!("error: GANESH_REST_URL is required in direct mode");
+        return 2;
+    }
+    if apply && mode == "direct" && !nonempty_env("GANESH_API_KEY") {
+        eprintln!("error: GANESH_API_KEY is required in direct mode — writes authenticate by key and an empty key owns no projects");
+        return 2;
+    }
     let sessions = match load_sessions(parsed) {
         Ok(v)=>v,
         Err(e)=>{eprintln!("error: {e}");return 2}
     };
     let mut totals = Totals::default();
+    let mut session_errors = Vec::new();
     let delay_ms: u64 = parsed.get("rpm-delay-ms").and_then(|v|v.parse().ok()).unwrap_or(0);
     let mut all_facts = Vec::new();
     for (idx, session) in sessions.iter().enumerate() {
@@ -368,17 +381,16 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
             parse_and_ground(project, session, &raw, &mut totals, &extractor)
         }) {
             Ok(facts) => all_facts.extend(facts),
-            Err(_) => totals.sessions_failed += 1,
+            Err(e) => {
+                totals.sessions_failed += 1;
+                session_errors.push(json!({"session_id": session.session_id.as_str(), "error": e}));
+            }
         }
     }
     let mut write_errors = Vec::new();
     if apply {
         let rest = std::env::var("GANESH_REST_URL").unwrap_or_default();
         let key = std::env::var("GANESH_API_KEY").unwrap_or_default();
-        if rest.is_empty() || key.is_empty() {
-            eprintln!("error: GANESH_REST_URL and GANESH_API_KEY are required for --apply --mode direct");
-            return 2;
-        }
         for fact in &all_facts {
             match post_fact(&rest, &key, fact) {
                 Ok(status) if status == "inserted" => totals.inserted += 1,
@@ -395,6 +407,7 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
         "project": project,
         "sessions_attempted": totals.sessions_attempted,
         "sessions_failed": totals.sessions_failed,
+        "session_errors": session_errors,
         "proposed": totals.proposed,
         "locally_valid": totals.locally_valid,
         "locally_rejected": totals.locally_rejected,
@@ -428,6 +441,38 @@ mod tests {
         assert_eq!(facts[0]["supports"][0]["span_start"].as_u64().unwrap(), 0);
         assert_eq!(facts[0]["supports"][0]["span_end"].as_u64().unwrap(), 20);
         assert_eq!(t.locally_valid, 1);
+    }
+
+    #[test]
+    fn llm_schema_variants_are_normalized_without_weakening_grounding() {
+        let s = fixture();
+        let mut t = Totals::default();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[
+            {"subject":"Alice","predicate":"Lives In","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"},
+            {"subject":"Alice","subject_aliases":null,"entity_kind":"PERSON","predicate":"likes-tea","object_text":"tea","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"p1","quote":"likes tea"}
+        ]}"#, &mut t, "test-extractor").unwrap();
+        assert_eq!(facts.len(), 2, "missing/null aliases, omitted kind, and mutable predicate case/separators normalize");
+        assert_eq!(facts[0]["subject_aliases"], json!([]));
+        assert_eq!(facts[0]["entity_kind"], "other");
+        assert_eq!(facts[0]["predicate"], "lives_in");
+        assert_eq!(facts[1]["entity_kind"], "person");
+        assert_eq!(facts[1]["predicate"], "likes_tea");
+        assert_eq!(t.locally_valid, 2);
+    }
+
+    #[test]
+    fn malformed_alias_kind_and_predicate_shapes_remain_fail_closed() {
+        let s = fixture();
+        let mut t = Totals::default();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[
+            {"subject":"Alice","subject_aliases":{"name":"Al"},"entity_kind":"person","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"},
+            {"subject":"Alice","subject_aliases":[],"entity_kind":"human","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"},
+            {"subject":"Alice","subject_aliases":[],"entity_kind":null,"predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"},
+            {"subject":"Alice","subject_aliases":["Al",7],"entity_kind":"person","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"},
+            {"subject":"Alice","subject_aliases":[],"entity_kind":"person","predicate":"lives/in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"}
+        ]}"#, &mut t, "test-extractor").unwrap();
+        assert!(facts.is_empty());
+        assert_eq!(t.locally_rejected, 5);
     }
 
     #[test]
