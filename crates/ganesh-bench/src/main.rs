@@ -74,6 +74,7 @@ mod lifecheck;
 mod locomo;
 mod longmemeval;
 mod mcpx;
+mod memorylifecycle;
 mod mode2;
 mod mode2consolidate;
 mod webaccept;
@@ -105,6 +106,13 @@ fn main() {
             }
         }
         std::process::exit(lifecycle::run_lifecycle(&cdir));
+    }
+    if args.len() >= 2 && args[1] == "memory-lifecycle" {
+        if args.len() != 2 {
+            eprintln!("memory-lifecycle takes no arguments: the 10/50/200-session gate is deterministic");
+            std::process::exit(2);
+        }
+        std::process::exit(memorylifecycle::run_memory_lifecycle());
     }
     if args.len() >= 2 && args[1] == "scale" {
         // ganesh-bench scale --passages N --queries Q --writes W

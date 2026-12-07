@@ -27,24 +27,27 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
     // is NOT part of this project's brief — publication is the explicit act.
     let mut rows: Vec<(String, String, String, String, String, String, i64)> = Vec::new(); // revision, kind, category, verification_status, payload, project, rowid
     let mut stmt = store.conn.prepare(
-        "SELECT t.revision, t.record_kind, t.category, t.verification_status, t.payload_json, r.project, r.audience, r.scope, r.occurred_at, r.author, r.authority, r.rowid
+        "SELECT t.revision, t.record_kind, t.category, t.verification_status, t.payload_json, r.project, r.scope, r.occurred_at, r.author, r.authority, r.rowid
          FROM tier2_meta t JOIN revisions r ON t.revision = r.revision"
     )?;
     let mapped = stmt.query_map(params![], |row| {
         Ok((
             row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get::<_, String>(8).unwrap_or_default(),
-            row.get::<_, String>(9)?, row.get::<_, i64>(10)?, row.get::<_, i64>(11)?,
+            row.get::<_, String>(6)?, row.get::<_, String>(7).unwrap_or_default(),
+            row.get::<_, String>(8)?, row.get::<_, i64>(9)?, row.get::<_, i64>(10)?,
         ))
     })?;
     for r in mapped {
         let r = r?;
-        let (rev, kind, category, vstatus, payload, home, audience, rscope, _occ, _auth, _authz, rowid) = &r;
+        let (rev, kind, category, vstatus, payload, home, rscope, _occ, _auth, _authz, rowid) = &r;
         let rowid = *rowid;
         if !analysis.eligible.contains_key(rev) {
             continue;
         }
+        // The publication audience is the normalized join-table projection
+        // carried in RevisionMeta — never the legacy CSV storage column.
+        let audience = analysis.eligible.get(rev).map(|m| m.audience.as_str()).unwrap_or("");
         let belongs = if kind == "checkpoint" {
             home == project
         } else {

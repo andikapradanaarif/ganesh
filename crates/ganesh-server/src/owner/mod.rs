@@ -39,7 +39,7 @@ pub struct OwnerAuth {
 
 
 /// Owner authorization: the resolved key must carry `owner: true` in policy.
-fn authorize(state: &AppState, key: Option<&str>) -> Result<OwnerAuth, (StatusCode, Json<Value>)> {
+pub(crate) fn authorize(state: &AppState, key: Option<&str>) -> Result<OwnerAuth, (StatusCode, Json<Value>)> {
     let Some(k) = key else {
         return Err((StatusCode::FORBIDDEN, Json(json!({"error": "owner credential required"}))));
     };

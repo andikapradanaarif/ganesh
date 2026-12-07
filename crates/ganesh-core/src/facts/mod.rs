@@ -1,0 +1,260 @@
+//! Durable Tier-2 entities and facts: project-scoped entity resolution,
+//! byte-span-grounded belief records, deterministic belief revision and
+//! fail-closed visibility derived from immutable Tier-1 passage support.
+//!
+//! The tables in this module are durable application state, not derived
+//! retrieval state. `rebuild_index` may rebuild `facts_fts` and fill missing
+//! embeddings, but it must never delete or rewrite the canonical rows here.
+
+use crate::store::StoreError;
+
+pub(crate) mod ground;
+pub mod lifecycle;
+pub mod query;
+pub mod write;
+#[cfg(test)]
+mod tests;
+
+pub use lifecycle::*;
+pub use query::*;
+pub use write::*;
+
+/// SHA-256 truncation used for write-time span grounding. Twenty-four hex
+/// chars ( twelve bytes ) matches the citation-token truncation discipline:
+/// enough collision resistance for immutable local evidence while staying
+/// compact in receipts and tests.
+pub const SPAN_DIGEST_HEX_LEN: usize = 24;
+
+pub fn sha256_span_prefix(bytes: &[u8]) -> String {
+    crate::citation::sha256_hex(bytes)[..SPAN_DIGEST_HEX_LEN].to_string()
+}
+
+pub(crate) fn invalid_fact(detail: impl Into<String>) -> StoreError {
+    StoreError::InvalidFact { detail: detail.into() }
+}
+
+/// Normalize entity names and aliases for project-local lookup. The stored
+/// canonical display name keeps its original casing; this normalized form is
+/// only an identity key, so punctuation-insensitive search never mutates the
+/// owner-visible entity label.
+pub fn normalize_entity_key(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// Normalize object text for zero-LLM duplicate folding. This deliberately
+/// does not stem or semanticize: exact textual equivalence is fully
+/// deterministic, and embeddings are the separate optional fuzzy arm.
+pub fn normalize_object_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// One immutable Tier-1 byte-span anchor. No quote text is stored here or in
+/// the database row it becomes: offsets plus the digest are sufficient to
+/// verify grounding at write time and disappear cleanly under retention.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FactSupportInput {
+    pub passage_id: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub span_digest: String,
+}
+
+/// Typed fact write accepted by the core and forwarded verbatim by REST.
+/// Entity names resolve inside `project` only; `claim_slot` is always derived
+/// server-side and is never caller-controlled.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FactWriteSpec {
+    pub idempotency_key: String,
+    pub project: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(alias = "subject_name")]
+    pub subject: String,
+    #[serde(default)]
+    pub subject_aliases: Vec<String>,
+    #[serde(default)]
+    pub entity_kind: String,
+    pub predicate: String,
+    #[serde(alias = "object")]
+    pub object_text: String,
+    #[serde(default)]
+    pub object_entity: Option<String>,
+    #[serde(default)]
+    pub object_entity_aliases: Vec<String>,
+    #[serde(default = "default_slot_cardinality")]
+    pub slot_cardinality: String,
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub authority: i64,
+    #[serde(default = "default_extractor_id")]
+    pub extractor_id: String,
+    #[serde(default)]
+    pub supports: Vec<FactSupportInput>,
+}
+
+fn default_slot_cardinality() -> String {
+    "multi".to_string()
+}
+fn default_extractor_id() -> String {
+    "manual".to_string()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FactWriteReceipt {
+    /// inserted | merged | already_present
+    pub status: String,
+    pub fact_id: String,
+    #[allow(dead_code)]
+    pub idempotency_key: String,
+    pub subject_entity_id: String,
+    pub object_entity_id: Option<String>,
+    pub claim_slot: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct FactHit {
+    pub fact_id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    pub slot_cardinality: String,
+    pub valid_from: String,
+    pub valid_until: Option<String>,
+    pub status: String,
+    pub staleness_tier: String,
+    pub scope: String,
+    pub claim_slot: String,
+    /// Citation tokens of the currently eligible Tier-1 support passages.
+    /// They are tokens into the immutable verbatim ledger, never copied text.
+    pub citations: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct FactSearchResponse {
+    /// ok | insufficient_context | conflicting_evidence
+    pub status: String,
+    pub query: String,
+    pub facts: Vec<FactHit>,
+    pub effective_time: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StalenessPolicy {
+    pub as_of: String,
+    pub stale_after_days: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ArchiveReport {
+    pub status: String,
+    pub as_of: String,
+    pub stale_after_days: u32,
+    pub scanned: usize,
+    pub archived: usize,
+}
+
+/// Canonical fact row used internally by write, query and lifecycle code.
+/// Keeping the projection in one place prevents SQL column drift without
+/// exposing rusqlite outside the core crate.
+#[derive(Debug, Clone)]
+pub(crate) struct FactRow {
+    pub fact_id: String,
+    #[allow(dead_code)]
+    pub idempotency_key: String,
+    pub project: String,
+    pub scope: String,
+    pub subject_entity_id: String,
+    pub predicate: String,
+    pub object_text: String,
+    pub object_entity_id: Option<String>,
+    pub slot_cardinality: String,
+    pub claim_slot: String,
+    pub valid_from: String,
+    pub valid_from_epoch: i64,
+    pub valid_until: Option<String>,
+    pub valid_until_epoch: Option<i64>,
+    pub last_confirmed_at: String,
+    pub authority: i64,
+    pub status: String,
+    #[allow(dead_code)]
+    pub supersedes_fact_id: Option<String>,
+    pub staleness_tier: String,
+    pub extractor_id: String,
+    #[allow(dead_code)]
+    pub created_at: String,
+    pub embedding: Option<Vec<u8>>,
+}
+
+pub(crate) fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
+    Ok(FactRow {
+        fact_id: row.get(0)?,
+        idempotency_key: row.get(1)?,
+        project: row.get(2)?,
+        scope: row.get(3)?,
+        subject_entity_id: row.get(4)?,
+        predicate: row.get(5)?,
+        object_text: row.get(6)?,
+        object_entity_id: row.get(7)?,
+        slot_cardinality: row.get(8)?,
+        claim_slot: row.get(9)?,
+        valid_from: row.get(10)?,
+        valid_from_epoch: row.get(11)?,
+        valid_until: row.get(12)?,
+        valid_until_epoch: row.get(13)?,
+        last_confirmed_at: row.get(14)?,
+        authority: row.get(15)?,
+        status: row.get(16)?,
+        supersedes_fact_id: row.get(17)?,
+        staleness_tier: row.get(18)?,
+        extractor_id: row.get(19)?,
+        created_at: row.get(20)?,
+        embedding: row.get(21)?,
+    })
+}
+
+pub(crate) const FACT_COLUMNS: &str = "fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, extractor_id, created_at, embedding";
+
+/// Parse the repository's two accepted ISO chronology forms (YYYY-MM-DD and
+/// RFC3339 UTC) into Unix seconds. Bare dates mean midnight UTC, matching the
+/// half-open valid-time intervals used by belief revision.
+pub fn unix_seconds_from_iso(value: &str) -> Option<i64> {
+    if !crate::types::valid_occurred_at(value) {
+        return None;
+    }
+    let date = &value[..10];
+    let year: i64 = date[0..4].parse().ok()?;
+    let month: i64 = date[5..7].parse().ok()?;
+    let day: i64 = date[8..10].parse().ok()?;
+    let mut secs = crate::temporal::days_from_civil(year, month, day) * 86_400;
+    if value.len() == 20 {
+        let h: i64 = value[11..13].parse().ok()?;
+        let m: i64 = value[14..16].parse().ok()?;
+        let s: i64 = value[17..19].parse().ok()?;
+        secs += h * 3600 + m * 60 + s;
+    }
+    Some(secs)
+}
+
+pub(crate) fn fact_id_for(project: &str, idempotency_key: &str) -> String {
+    let input = format!("ganesh-fact-v1|{project}|{idempotency_key}");
+    format!("fact-{}", &crate::citation::sha256_hex(input.as_bytes())[..24])
+}
+
+pub(crate) fn entity_id_for(project: &str, canonical_norm: &str) -> String {
+    let input = format!("ganesh-entity-v1|{project}|{canonical_norm}");
+    format!("ent-{}", &crate::citation::sha256_hex(input.as_bytes())[..24])
+}
+
+pub(crate) fn encode_vector(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+pub(crate) fn decode_vector(blob: &[u8]) -> Option<Vec<f32>> {
+    if !blob.len().is_multiple_of(4) {
+        return None;
+    }
+    Some(
+        blob.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+    )
+}

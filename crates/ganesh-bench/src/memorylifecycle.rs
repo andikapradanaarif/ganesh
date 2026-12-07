@@ -1,0 +1,481 @@
+//! Deterministic 200-session durable-memory lifecycle gate. All memory writes
+//! and reads flow through the real REST service; every read is repeated
+//! through the real MCP stdio bridge. Direct store opens are used only for
+//! storage accounting (support rows, hot cardinality, quote residue), never
+//! to mutate or retrieve benchmark answers.
+
+use crate::benchutil::{post_json, spawn_server};
+use crate::mcpx::Mcp;
+use ganesh_core::facts::{fact_storage_stats, sha256_span_prefix};
+use serde_json::{json, Value};
+
+const PROJECT: &str = "alpha";
+const KEY: &str = "key-alpha";
+const SESSIONS: usize = 200;
+const UPDATE_SESSIONS: &[usize] = &[1, 21, 41, 61, 81, 101, 121, 141, 161, 181];
+const CITIES: &[&str] = &["Paris", "Berlin", "Lisbon", "Tokyo", "Oslo", "Cairo", "Madrid", "Vienna", "Seoul", "Perth"];
+const JOBS: &[&str] = &["Engineer", "Architect", "Manager", "Researcher", "Founder", "Consultant", "Director", "Analyst", "Operator", "Fellow"];
+const DBS: &[&str] = &["Postgres", "SQLite", "MySQL", "RocksDB", "DuckDB", "Cassandra", "Scylla", "TiKV", "Neo4j", "ClickHouse"];
+
+#[derive(Default)]
+struct Score {
+    total: [usize; 7],
+    ok: [usize; 7],
+    citations_total: usize,
+    citations_ok: usize,
+    adapter_total: usize,
+    adapter_ok: usize,
+    checkpoints: Vec<Value>,
+}
+
+impl Score {
+    fn check(&mut self, invariant: usize, name: &str, ok: bool, detail: impl Into<String>) {
+        self.total[invariant] += 1;
+        if ok {
+            self.ok[invariant] += 1;
+        }
+        let mark = if ok { "PASS" } else { "FAIL" };
+        println!("  [{mark}] i{} {name} — {}", invariant + 1, detail.into());
+    }
+    fn parity(&mut self, name: &str, rest: &Value, mcp: &Value) -> bool {
+        self.adapter_total += 1;
+        let ok = rest == mcp;
+        if ok {
+            self.adapter_ok += 1;
+        } else {
+            println!("  [FAIL] parity {name} — REST {} MCP {}", rest, mcp);
+        }
+        ok
+    }
+}
+
+fn date_plus(days: i64) -> String {
+    let z = ganesh_core::temporal::days_from_civil(2026, 1, 1) + days;
+    let (y, m, d) = ganesh_core::temporal::civil_from_days(z);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn session_date(session: usize) -> String {
+    date_plus(session as i64 - 1)
+}
+
+fn update_index_for(session: usize) -> usize {
+    UPDATE_SESSIONS.iter().filter(|s| **s <= session).count().saturating_sub(1)
+}
+
+fn get_json(url: &str) -> Result<Value, String> {
+    match ureq::get(url).set("X-Ganesh-Key", KEY).call() {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("decode GET {url}: {e}")),
+        Err(ureq::Error::Status(code, resp)) => Err(format!("http {code} GET {url}: {}", resp.into_json::<Value>().ok().unwrap_or(json!({})))),
+        Err(e) => Err(format!("transport GET {url}: {e}")),
+    }
+}
+
+struct Evidence {
+    revision: String,
+    passage_id: String,
+    text: String,
+}
+
+fn write_evidence(rest: &str, event_id: &str, occurred_at: &str, lines: &[String]) -> Evidence {
+    let body = json!({
+        "event_id": event_id,
+        "article_id": format!("memory-{event_id}"),
+        "title": format!("Memory session {event_id}"),
+        "project": PROJECT,
+        "source_type": "session_log",
+        "occurred_at": occurred_at,
+        "text": lines.join("\n"),
+    });
+    let receipt = post_json(rest, KEY, "/v1/evidence", body).expect("evidence write");
+    assert_eq!(receipt["status"].as_str(), Some("accepted"), "evidence receipt {receipt}");
+    let revision = receipt["revision"].as_str().expect("revision").to_string();
+    let detail = get_json(&format!("{rest}/v1/revisions/{revision}")).expect("revision detail");
+    let first = detail["passages"].as_array().and_then(|p| p.first()).expect("one passage").clone();
+    Evidence {
+        revision,
+        passage_id: first["passage_id"].as_str().expect("passage id").to_string(),
+        text: first["text"].as_str().expect("passage text").to_string(),
+    }
+}
+
+fn support(evidence: &Evidence, needle: &str) -> Value {
+    let start = evidence.text.find(needle).unwrap_or_else(|| panic!("needle {needle:?} absent from {}", evidence.text));
+    let end = start + needle.len();
+    json!({
+        "passage_id": evidence.passage_id,
+        "span_start": start,
+        "span_end": end,
+        "span_digest": sha256_span_prefix(&evidence.text.as_bytes()[start..end]),
+    })
+}
+
+fn fact_body(key: &str, subject: &str, predicate: &str, object: &str, cardinality: &str, valid_from: &str, support: Value) -> Value {
+    json!({
+        "idempotency_key": key,
+        "project": PROJECT,
+        "subject": subject,
+        "subject_aliases": [],
+        "entity_kind": "person",
+        "predicate": predicate,
+        "object_text": object,
+        "slot_cardinality": cardinality,
+        "valid_from": valid_from,
+        "authority": 0,
+        "extractor_id": "memory-lifecycle",
+        "supports": [support],
+    })
+}
+
+fn write_fact(rest: &str, body: Value) -> Value {
+    let out = post_json(rest, KEY, "/v1/facts", body).expect("fact write");
+    assert!(matches!(out["status"].as_str(), Some("inserted" | "merged" | "already_present")), "fact receipt {out}");
+    out
+}
+
+fn search_rest(rest: &str, query: &str, as_of: &str, include_archived: bool) -> Value {
+    post_json(rest, KEY, "/v1/facts/search", json!({
+        "query": query, "as_of": as_of, "include_archived": include_archived, "top_k": 50,
+    })).unwrap_or_else(|e| json!({"status":"rest_error","error":e,"facts":[]}))
+}
+
+fn search_mcp(mcp: &mut Mcp, query: &str, as_of: &str, include_archived: bool) -> Value {
+    mcp.tool("search_facts", json!({
+        "query": query, "as_of": as_of, "include_archived": include_archived, "top_k": 50,
+    }))
+}
+
+fn objects(response: &Value, predicate: &str) -> Vec<String> {
+    fact_rows(response, predicate).iter()
+        .filter_map(|f| f["object"].as_str().map(String::from))
+        .collect()
+}
+
+fn fact_rows(response: &Value, predicate: &str) -> Vec<Value> {
+    response["facts"].as_array().cloned().unwrap_or_default().into_iter()
+        .filter(|f| f["predicate"].as_str() == Some(predicate))
+        .collect()
+}
+
+fn subject_rows(response: &Value, subject: &str, predicate: &str) -> Vec<Value> {
+    fact_rows(response, predicate).into_iter()
+        .filter(|f| f["subject"].as_str() == Some(subject))
+        .collect()
+}
+
+fn verify_citations(score: &mut Score, rest: &str, mcp: &mut Mcp, response: &Value) {
+    let mut tokens = std::collections::BTreeSet::new();
+    for f in response["facts"].as_array().cloned().unwrap_or_default() {
+        for c in f["citations"].as_array().cloned().unwrap_or_default() {
+            if let Some(t) = c.as_str() {
+                tokens.insert(t.to_string());
+            }
+        }
+    }
+    for token in tokens {
+        score.citations_total += 1;
+        let ropen = get_json(&format!("{rest}/v1/citations/{token}")).unwrap_or(json!({}));
+        let mopen = mcp.open(&token);
+        let ok = !ropen["passage_id"].as_str().unwrap_or("").is_empty()
+            && ropen["passage_id"] == mopen["passage_id"]
+            && ropen["revision"] == mopen["revision"]
+            && ropen["text"] == mopen["text"];
+        if ok {
+            score.citations_ok += 1;
+        } else {
+            println!("  [FAIL] citation {token} — REST {} MCP {}", ropen, mopen);
+        }
+    }
+}
+
+fn target_query(predicate: &str) -> String {
+    format!("Alice {}", predicate.replace('_', " "))
+}
+
+fn check_latest(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize) {
+    let idx = update_index_for(session);
+    let as_of = session_date(session);
+    for (predicate, values) in [("lives_in", CITIES), ("current_job", JOBS), ("primary_db", DBS)] {
+        let query = target_query(predicate);
+        let r = search_rest(rest, &query, &as_of, false);
+        let m = search_mcp(mcp, &query, &as_of, false);
+        let parity = score.parity(&format!("latest-{predicate}-{session}"), &r, &m);
+        let rows = subject_rows(&r, "Alice", predicate);
+        let active: Vec<&Value> = rows.iter().filter(|f| f["status"].as_str() == Some("active")).collect();
+        let ok = parity
+            && r["status"].as_str() == Some("ok")
+            && active.len() == 1
+            && active[0]["object"].as_str() == Some(values[idx]);
+        score.check(0, &format!("latest-{predicate}-s{session}"), ok, format!("objects {:?} expected {}", objects(&r, predicate), values[idx]));
+        verify_citations(score, rest, mcp, &r);
+    }
+}
+
+fn check_history(score: &mut Score, rest: &str, mcp: &mut Mcp) {
+    for (k, start_session) in UPDATE_SESSIONS.iter().enumerate() {
+        let as_of = date_plus(*start_session as i64 + 9);
+        for (predicate, values) in [("lives_in", CITIES), ("current_job", JOBS), ("primary_db", DBS)] {
+            let query = target_query(predicate);
+            let r = search_rest(rest, &query, &as_of, false);
+            let m = search_mcp(mcp, &query, &as_of, false);
+            let parity = score.parity(&format!("history-{predicate}-{k}"), &r, &m);
+            let objs: Vec<String> = subject_rows(&r, "Alice", predicate).iter()
+                .filter_map(|f| f["object"].as_str().map(String::from)).collect();
+            let ok = parity && objs.len() == 1 && objs[0] == values[k];
+            score.check(1, &format!("historical-{predicate}-{k}"), ok, format!("as_of {as_of} objects {:?} expected {}", objs, values[k]));
+        }
+    }
+}
+
+fn check_multi(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, multi: &std::collections::BTreeMap<String, Vec<(usize, String)>>) {
+    let as_of = session_date(session);
+    for (predicate, values) in multi {
+        let samples: Vec<(usize, String)> = [values.first(), values.last()].into_iter().flatten().cloned().collect();
+        for (written_session, object) in samples {
+            let query = format!("Alice {} {}", predicate.replace('_', " "), object);
+            let r = search_rest(rest, &query, &as_of, true);
+            let m = search_mcp(mcp, &query, &as_of, true);
+            let parity = score.parity(&format!("multi-{predicate}-{written_session}"), &r, &m);
+            let rows = fact_rows(&r, predicate);
+            let hit = rows.iter().find(|f| f["object"].as_str() == Some(object.as_str()));
+            let ok = parity && hit.is_some_and(|f| f["status"].as_str() == Some("active"));
+            score.check(2, &format!("multi-{predicate}-{written_session}"), ok, format!("object {object} rows {}", rows.len()));
+            verify_citations(score, rest, mcp, &r);
+        }
+    }
+}
+
+fn check_conflict(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize) {
+    let as_of = session_date(session);
+    let r = search_rest(rest, "ConflictCase lives in", &as_of, false);
+    let m = search_mcp(mcp, "ConflictCase lives in", &as_of, false);
+    let parity = score.parity("conflict", &r, &m);
+    let rows = subject_rows(&r, "ConflictCase", "lives_in");
+    let mut objs: Vec<String> = rows.iter().filter_map(|f| f["object"].as_str().map(String::from)).collect();
+    objs.sort();
+    let ok = parity
+        && r["status"].as_str() == Some("conflicting_evidence")
+        && objs == vec!["ConflictNorth".to_string(), "ConflictSouth".to_string()]
+        && rows.iter().filter(|f| f["status"].as_str() == Some("conflicted")).count() == 2
+        && rows.iter().all(|f| !f["citations"].as_array().cloned().unwrap_or_default().is_empty());
+    score.check(3, "conflict-detection", ok, format!("status {} objects {:?}", r["status"].as_str().unwrap_or(""), objs));
+    verify_citations(score, rest, mcp, &r);
+}
+
+fn check_duplicate(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, duplicate_mentions: usize) {
+    let as_of = session_date(session);
+    let r = search_rest(rest, "DuplicateCase favorite tea chamomile", &as_of, true);
+    let m = search_mcp(mcp, "DuplicateCase favorite tea chamomile", &as_of, true);
+    let parity = score.parity("duplicate", &r, &m);
+    let rows = fact_rows(&r, "favorite_tea");
+    let citations = rows.first().map(|f| f["citations"].as_array().map(|c| c.len()).unwrap_or(0)).unwrap_or(0);
+    let ok = parity && rows.len() == 1 && citations == duplicate_mentions;
+    score.check(4, "near-duplicate-fold", ok, format!("rows {} citations {} mentions {}", rows.len(), citations, duplicate_mentions));
+}
+
+fn checkpoint(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, multi: &std::collections::BTreeMap<String, Vec<(usize, String)>>, duplicate_mentions: usize, db: &std::path::Path) {
+    println!("CHECKPOINT {session} sessions");
+    let before_adapter = (score.adapter_ok, score.adapter_total);
+    let before_latest = (score.ok[0], score.total[0]);
+    check_latest(score, rest, mcp, session);
+    check_multi(score, rest, mcp, session, multi);
+    check_conflict(score, rest, mcp, session);
+    check_duplicate(score, rest, mcp, session, duplicate_mentions);
+    let store = ganesh_core::store::Store::open(db).expect("open stats store");
+    let stats = fact_storage_stats(&store).expect("fact stats");
+    let precision_ok = score.ok[0] - before_latest.0;
+    let precision_total = score.total[0] - before_latest.1;
+    let adapter_ok = score.adapter_ok - before_adapter.0;
+    let adapter_total = score.adapter_total - before_adapter.1;
+    score.checkpoints.push(json!({
+        "sessions": session,
+        "target_precision": if precision_total == 0 { 1.0 } else { precision_ok as f64 / precision_total as f64 },
+        "adapter_parity": if adapter_total == 0 { 1.0 } else { adapter_ok as f64 / adapter_total as f64 },
+        "hot_active_facts": stats.hot_active,
+        "facts_total": stats.facts_total,
+    }));
+}
+
+fn write_target_update(rest: &str, session: usize, idx: usize, key_prefix: &str) {
+    let date = session_date(session);
+    let lines = vec![
+        format!("Alice lives in {}.", CITIES[idx]),
+        format!("Alice works as {}.", JOBS[idx]),
+        format!("Alice uses {} as primary database.", DBS[idx]),
+    ];
+    let ev = write_evidence(rest, &format!("{key_prefix}-{session}"), &date, &lines);
+    for (predicate, object, needle) in [
+        ("lives_in", CITIES[idx], lines[0].trim_end_matches('.')),
+        ("current_job", JOBS[idx], lines[1].trim_end_matches('.')),
+        ("primary_db", DBS[idx], lines[2].trim_end_matches('.')),
+    ] {
+        write_fact(rest, fact_body(
+            &format!("{key_prefix}-{session}-{predicate}"), "Alice", predicate, object, "single", &date, support(&ev, needle),
+        ));
+    }
+}
+
+fn write_duplicate(rest: &str, session: usize) {
+    let date = session_date(session);
+    let line = "DuplicateCase favorite tea is chamomile.".to_string();
+    let ev = write_evidence(rest, &format!("duplicate-{session}"), &date, std::slice::from_ref(&line));
+    write_fact(rest, fact_body(
+        &format!("duplicate-{session}"), "DuplicateCase", "favorite_tea", "chamomile", "single", &date,
+        support(&ev, line.trim_end_matches('.')),
+    ));
+}
+
+fn archive_and_reconfirm(rest: &str, session: usize) {
+    let report = post_json(rest, KEY, "/v1/facts/archive-stale", json!({
+        "as_of": "2030-01-01", "stale_after_days": 0, "project": PROJECT,
+    })).expect("archive stale facts");
+    println!("  archival at session {session}: {} archived of {}", report["archived"], report["scanned"]);
+    write_target_update(rest, session, update_index_for(session), "reconfirm");
+}
+
+fn revocation_and_purge_checks(score: &mut Score, rest: &str, mcp: &mut Mcp) {
+    let date = "2026-01-01";
+    for (subject, object, label) in [("RevokeCase", "RevokedCity", "revoke"), ("PurgeCase", "PurgedCity", "purge")] {
+        let line = format!("{subject} lives in {object}.");
+        let ev = write_evidence(rest, &format!("retention-{label}"), date, std::slice::from_ref(&line));
+        write_fact(rest, fact_body(
+            &format!("retention-{label}"), subject, "lives_in", object, "single", date,
+            support(&ev, line.trim_end_matches('.')),
+        ));
+        let q = format!("{subject} lives in");
+        let before = search_rest(rest, &q, date, false);
+        assert_eq!(before["status"].as_str(), Some("ok"), "{label} control must be visible first");
+        if label == "revoke" {
+            post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev.revision), json!({"project": PROJECT, "reason": "memory lifecycle gate"})).expect("revoke");
+        } else {
+            let req = ureq::delete(&format!("{rest}/v1/revisions/{}", ev.revision)).set("X-Ganesh-Key", KEY);
+            match req.call() {
+                Ok(_) => {}
+                Err(e) => panic!("delete revision failed: {e}"),
+            }
+        }
+        let r = search_rest(rest, &q, date, false);
+        let m = search_mcp(mcp, &q, date, false);
+        let parity = score.parity(&format!("retention-{label}"), &r, &m);
+        let ok = parity && r["status"].as_str() == Some("insufficient_context") && fact_rows(&r, "lives_in").is_empty();
+        score.check(5, &format!("fail-closed-{label}"), ok, format!("status {}", r["status"].as_str().unwrap_or("")));
+    }
+}
+
+pub fn run_memory_lifecycle() -> i32 {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let db = tmp.path().join("memory-lifecycle.db");
+    let policy = tmp.path().join("policy.json");
+    std::fs::write(&policy, json!({
+        "keys": {
+            KEY: {"installation":"memory-lifecycle-owner","projects":[PROJECT],"owner":true,"publish_targets":[]},
+            "key-outsider": {"installation":"outsider","projects":["beta"],"owner":false,"publish_targets":[]}
+        }
+    }).to_string()).expect("write policy");
+    // The initial Store::open happens inside the spawned server; no fixture
+    // corpus is needed because every fact is grounded in session evidence
+    // written through the authenticated REST write surface.
+    let server = spawn_server(&db, &policy);
+    let mut mcp = Mcp::spawn(&server.rest, KEY);
+    let mut score = Score::default();
+
+    revocation_and_purge_checks(&mut score, &server.rest, &mut mcp);
+
+    // Dedicated equal-time/equal-authority contradiction. Both supports are
+    // immutable Tier-1 session evidence; neither may silently win.
+    let conflict_lines = vec![
+        "ConflictCase lives in ConflictNorth.".to_string(),
+        "ConflictCase lives in ConflictSouth.".to_string(),
+    ];
+    let cev = write_evidence(&server.rest, "conflict-evidence", "2026-01-01", &conflict_lines);
+    for (key, object, line) in [("conflict-n", "ConflictNorth", &conflict_lines[0]), ("conflict-s", "ConflictSouth", &conflict_lines[1])] {
+        write_fact(&server.rest, fact_body(key, "ConflictCase", "lives_in", object, "single", "2026-01-01", support(&cev, line.trim_end_matches('.'))));
+    }
+
+    let mut multi: std::collections::BTreeMap<String, Vec<(usize, String)>> = std::collections::BTreeMap::new();
+    let mut duplicate_mentions = 0usize;
+    let multi_predicates = ["attended_event", "visited_place", "hobby"];
+    for session in 1..=SESSIONS {
+        if matches!(session, 50 | 100 | 150) {
+            archive_and_reconfirm(&server.rest, session);
+        }
+        if UPDATE_SESSIONS.contains(&session) {
+            write_target_update(&server.rest, session, update_index_for(session), "target");
+        }
+        let date = session_date(session);
+        let noise_subject = format!("NoiseUser{:03}", (session - 1) % 17 + 1);
+        let noise_object = format!("noise-value-{session:04}");
+        let noise_line = format!("{noise_subject} transient note {noise_object}.");
+        let predicate = multi_predicates[(session - 1) % multi_predicates.len()];
+        let object = match predicate {
+            "attended_event" => format!("event-{session:04}"),
+            "visited_place" => format!("place-{session:04}"),
+            _ => format!("hobby-{session:04}"),
+        };
+        let multi_line = format!("Alice {} {}.", predicate.replace('_', " "), object);
+        let ev = write_evidence(&server.rest, &format!("session-{session:04}"), &date, &[noise_line.clone(), multi_line.clone()]);
+        write_fact(&server.rest, fact_body(
+            &format!("noise-{session:04}"), &noise_subject, "transient_note", &noise_object, "single", &date,
+            support(&ev, noise_line.trim_end_matches('.')),
+        ));
+        write_fact(&server.rest, fact_body(
+            &format!("multi-{session:04}"), "Alice", predicate, &object, "multi", &date,
+            support(&ev, multi_line.trim_end_matches('.')),
+        ));
+        multi.entry(predicate.to_string()).or_default().push((session, object));
+        if session == 1 || session % 50 == 0 {
+            write_duplicate(&server.rest, session);
+            duplicate_mentions += 1;
+        }
+        if matches!(session, 10 | 50 | 200) {
+            checkpoint(&mut score, &server.rest, &mut mcp, session, &multi, duplicate_mentions, &db);
+        }
+    }
+
+    println!("HISTORICAL VALID-TIME MATRIX");
+    check_history(&mut score, &server.rest, &mut mcp);
+
+    let store = ganesh_core::store::Store::open(&db).expect("open stats store");
+    let stats = fact_storage_stats(&store).expect("fact stats");
+    let hot_ok = stats.hot_active <= 80;
+    score.check(6, "hot-fact-count-bounded", hot_ok, format!("{} hot active facts (bound 80)", stats.hot_active));
+    let precision_flat = score.checkpoints.iter().all(|c| c["target_precision"].as_f64() == Some(1.0));
+    score.check(6, "precision-flat-10-50-200", precision_flat, format!("checkpoints {}", serde_json::to_string(&score.checkpoints).unwrap_or_default()));
+    let citation_ok = score.citations_total > 0 && score.citations_ok == score.citations_total;
+    score.check(6, "tier1-citations-rest-mcp", citation_ok, format!("{}/{} citations verify through both adapters", score.citations_ok, score.citations_total));
+    let residue_ok = stats.quote_text_residue == 0;
+    score.check(5, "fact-support-zero-quote-residue", residue_ok, format!("{} residue rows/columns", stats.quote_text_residue));
+
+    let names = [
+        "latest_belief_accuracy", "historical_as_of_accuracy", "multi_slot_preservation",
+        "conflict_detection", "near_duplicate_folding", "fail_closed_revocation_and_purge",
+        "anti_bloat_stability",
+    ];
+    let mut all = true;
+    let mut invariants = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let pct = if score.total[i] == 0 { 0.0 } else { score.ok[i] as f64 * 100.0 / score.total[i] as f64 };
+        let pass = score.total[i] > 0 && score.ok[i] == score.total[i];
+        all &= pass;
+        invariants.push(json!({"name": name, "passed": score.ok[i], "total": score.total[i], "percent": pct, "status": if pass {"PASS"} else {"FAIL"}}));
+    }
+    let parity_pct = if score.adapter_total == 0 { 0.0 } else { score.adapter_ok as f64 * 100.0 / score.adapter_total as f64 };
+    all &= score.adapter_total > 0 && score.adapter_ok == score.adapter_total;
+    let result = json!({
+        "kind": "memory-lifecycle-result.v1",
+        "sessions": [10, 50, 200],
+        "invariants": invariants,
+        "adapter_parity": {"passed": score.adapter_ok, "total": score.adapter_total, "percent": parity_pct},
+        "citations": {"verified": score.citations_ok, "total": score.citations_total},
+        "storage": stats,
+        "provider_calls": 0,
+        "status": if all {"PASS"} else {"FAIL"},
+    });
+    let precision_path = score.checkpoints.iter()
+        .map(|c| format!("{:.0}%", c["target_precision"].as_f64().unwrap_or(0.0) * 100.0))
+        .collect::<Vec<_>>().join("/");
+    println!("memory-lifecycle: {} (target precision {} at 10/50/200 sessions, REST=MCP {}/{}, citations {}/{})",
+        if all { "PASS" } else { "FAIL" }, precision_path, score.adapter_ok, score.adapter_total, score.citations_ok, score.citations_total);
+    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+    if all { 0 } else { 1 }
+}

@@ -33,7 +33,8 @@ impl Store {
                supersedes TEXT,
                supersede_mode TEXT NOT NULL DEFAULT '',
                claim_key TEXT NOT NULL DEFAULT '',
-               audience TEXT NOT NULL DEFAULT ''
+               audience TEXT NOT NULL DEFAULT '',
+               revision_url TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS audit_events (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,6 +107,58 @@ impl Store {
                project TEXT NOT NULL,
                actor TEXT NOT NULL,
                detail TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS revision_audiences (
+               revision TEXT NOT NULL REFERENCES revisions(revision),
+               project TEXT NOT NULL,
+               PRIMARY KEY (revision, project)
+             );
+             CREATE TABLE IF NOT EXISTS entities (
+               entity_id TEXT PRIMARY KEY,
+               project TEXT NOT NULL,
+               canonical_name TEXT NOT NULL,
+               entity_kind TEXT NOT NULL DEFAULT 'other',
+               first_seen_at TEXT NOT NULL DEFAULT '',
+               last_seen_at TEXT NOT NULL DEFAULT '',
+               UNIQUE(project, canonical_name)
+             );
+             CREATE TABLE IF NOT EXISTS entity_aliases (
+               entity_id TEXT NOT NULL REFERENCES entities(entity_id),
+               project TEXT NOT NULL,
+               alias_norm TEXT NOT NULL,
+               PRIMARY KEY (project, alias_norm, entity_id)
+             );
+             CREATE TABLE IF NOT EXISTS facts (
+               fact_id TEXT PRIMARY KEY,
+               idempotency_key TEXT NOT NULL UNIQUE,
+               project TEXT NOT NULL,
+               scope TEXT NOT NULL DEFAULT '',
+               subject_entity_id TEXT NOT NULL REFERENCES entities(entity_id),
+               predicate TEXT NOT NULL,
+               object_text TEXT NOT NULL,
+               object_entity_id TEXT REFERENCES entities(entity_id),
+               slot_cardinality TEXT NOT NULL DEFAULT 'multi',
+               claim_slot TEXT NOT NULL,
+               valid_from TEXT NOT NULL,
+               valid_from_epoch INTEGER NOT NULL,
+               valid_until TEXT,
+               valid_until_epoch INTEGER,
+               last_confirmed_at TEXT NOT NULL,
+               authority INTEGER NOT NULL DEFAULT 0,
+               status TEXT NOT NULL DEFAULT 'active',
+               supersedes_fact_id TEXT REFERENCES facts(fact_id),
+               staleness_tier TEXT NOT NULL DEFAULT 'hot',
+               extractor_id TEXT NOT NULL DEFAULT 'manual',
+               created_at TEXT NOT NULL,
+               embedding BLOB
+             );
+             CREATE TABLE IF NOT EXISTS fact_supports (
+               fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               passage_id TEXT NOT NULL REFERENCES passages(id),
+               span_start INTEGER NOT NULL,
+               span_end INTEGER NOT NULL,
+               span_digest TEXT NOT NULL,
+               PRIMARY KEY (fact_id, passage_id, span_start, span_end)
              );",
         )?;
         // Derived retrieval state and hot-path indexes are created up front so
@@ -119,6 +172,7 @@ impl Store {
         // so results are bit-identical — only the scan cost changes.
         conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(passage_id UNINDEXED, index_text);
+             CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(fact_id UNINDEXED, index_text);
              CREATE TABLE IF NOT EXISTS passage_entities(entity TEXT NOT NULL, passage_id TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS idx_passage_entities_entity ON passage_entities(entity);
              CREATE INDEX IF NOT EXISTS idx_revisions_article ON revisions(article_id);
@@ -127,7 +181,14 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_supports_support ON supports(support_revision);
              CREATE INDEX IF NOT EXISTS idx_revocations_rev_project ON revocations(revision, project);
              CREATE INDEX IF NOT EXISTS idx_tier2_meta_revision ON tier2_meta(revision);
-             CREATE INDEX IF NOT EXISTS idx_usage_events_revision ON usage_events(revision);",
+             CREATE INDEX IF NOT EXISTS idx_usage_events_revision ON usage_events(revision);
+             CREATE INDEX IF NOT EXISTS idx_revision_audiences_project ON revision_audiences(project, revision);
+             CREATE INDEX IF NOT EXISTS idx_entities_project ON entities(project, canonical_name);
+             CREATE INDEX IF NOT EXISTS idx_entity_aliases_lookup ON entity_aliases(project, alias_norm);
+             CREATE INDEX IF NOT EXISTS idx_facts_project_hot ON facts(project, staleness_tier, status);
+             CREATE INDEX IF NOT EXISTS idx_facts_slot ON facts(claim_slot, status, valid_from_epoch);
+             CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject_entity_id, status);
+             CREATE INDEX IF NOT EXISTS idx_fact_supports_passage ON fact_supports(passage_id);",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
         // columns and would otherwise silently degrade every read.
@@ -143,6 +204,17 @@ impl Store {
                 detail: "revisions table predates the M2 lifecycle schema; rebuild the store from snapshots".to_string(),
             });
         }
+        // Additive M3.5-B migration: revision-specific citation URLs are
+        // mutable manifest metadata carried per revision, unlike the source
+        // row's first-write fallback. Existing databases gain the column in
+        // place; fresh databases already have it in the CREATE TABLE above.
+        if !cols.is_empty() && !cols.iter().any(|c| c == "revision_url") {
+            conn.execute("ALTER TABLE revisions ADD COLUMN revision_url TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        // Normalize legacy CSV audiences into the join table on every open.
+        // INSERT OR IGNORE makes the backfill idempotent; the CSV column
+        // remains only the write-input compatibility representation.
+        backfill_revision_audiences(&conn)?;
         // Tombstone-identity migration: pre-hardening tombstones carry no
         // digest/byte-length, so reimport exactness is unverifiable for them
         // and those ids stay burned (fail-closed). All later deletions record
@@ -171,4 +243,38 @@ impl Store {
             dense_cache: std::cell::RefCell::new(None),
         })
     }
+}
+
+
+/// Write the normalized audience grants for one revision inside the caller's
+/// transaction. `audience_csv` remains the transport/write-input encoding;
+/// eligibility readers never parse it and use only these rows.
+pub(crate) fn sync_revision_audiences_tx(
+    conn: &Connection,
+    revision: &str,
+    audience_csv: &str,
+) -> Result<(), StoreError> {
+    for project in audience_csv.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        conn.execute(
+            "INSERT OR IGNORE INTO revision_audiences (revision, project) VALUES (?1, ?2)",
+            rusqlite::params![revision, project],
+        )?;
+    }
+    Ok(())
+}
+
+/// Idempotent upgrade backfill for databases written before the normalized
+/// audience table existed. Rows are derived exclusively from live revisions;
+/// deletion purges join rows with the revision, so tombstones never recreate
+/// grants.
+fn backfill_revision_audiences(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("SELECT revision, audience FROM revisions")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (revision, audience) = row?;
+        sync_revision_audiences_tx(conn, &revision, &audience)?;
+    }
+    Ok(())
 }

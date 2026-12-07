@@ -1,0 +1,131 @@
+//! Durable fact API: authenticated writes, credential-derived reads and
+//! owner-only staleness maintenance. Handlers stay thin; every memory,
+//! grounding and visibility decision is made in ganesh-core.
+
+use axum::{extract::State, http::StatusCode, Json};
+use ganesh_core::facts::{self, FactSearchResponse, FactWriteSpec};
+use ganesh_core::store::StoreError;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use crate::AppState;
+
+fn fact_error(e: StoreError) -> (StatusCode, Json<Value>) {
+    match e {
+        StoreError::InvalidFact { detail } => (StatusCode::BAD_REQUEST, Json(json!({"error": detail}))),
+        other => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {other}")}))),
+    }
+}
+
+/// POST /v1/facts: project ownership is credential-derived. A request may
+/// carry `key` for backward compatibility, but headers are authoritative and
+/// no self-asserted caller/project field can widen mutation authority.
+pub async fn write_fact_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let key = crate::key_from_headers(&headers, body.get("key").and_then(Value::as_str));
+    let spec: FactWriteSpec = serde_json::from_value(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("malformed fact spec: {e}")}))))?;
+    let owned = state.policy.owned_projects(key.as_deref());
+    if key.is_none() || !owned.iter().any(|p| p == &spec.project) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({
+            "error": format!("credential is not authorized to write facts in project {:?}", spec.project)
+        }))));
+    }
+    let mut guard = crate::lock_store(&state)?;
+    let receipt = facts::upsert_fact(&mut guard, &spec).map_err(fact_error)?;
+    state.qcache.clear();
+    Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct FactSearchHttpRequest {
+    pub query: String,
+    #[serde(default)]
+    pub as_of: Option<String>,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// POST /v1/facts/search: read visibility is exactly the credential-resolved
+/// project set used by passage search; there is no request-controlled project
+/// override. Fact-level visibility additionally requires live Tier-1 support.
+pub async fn search_facts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<FactSearchHttpRequest>,
+) -> Result<Json<FactSearchResponse>, (StatusCode, Json<Value>)> {
+    let key = crate::key_from_headers(&headers, req.key.as_deref());
+    let projects = state.policy.resolve(key.as_deref());
+    let as_of = req.as_of.clone().unwrap_or_else(ganesh_core::types::now_iso);
+    if !ganesh_core::types::valid_calendar_date(&as_of) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid as_of: expected YYYY-MM-DD"}))));
+    }
+    if req.query.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "query must be non-empty"}))));
+    }
+    let guard = crate::lock_store(&state)?;
+    facts::search_facts(
+        &guard,
+        &projects,
+        &req.query,
+        &as_of,
+        &req.scope,
+        req.include_archived,
+        req.top_k.unwrap_or(10),
+    )
+    .map(Json)
+    .map_err(fact_error)
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ArchiveHttpRequest {
+    pub as_of: String,
+    pub stale_after_days: u32,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// POST /v1/facts/archive-stale: owner-only maintenance. The operation is
+/// constrained to projects owned by the presenting owner credential; an owner
+/// key with no owned projects is never allowed to mean "all projects".
+pub async fn archive_stale_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ArchiveHttpRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let key = crate::key_from_headers(&headers, req.key.as_deref());
+    let auth = crate::owner::authorize(&state, key.as_deref())?;
+    if auth.owned.is_empty() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"error": "owner credential owns no projects"}))));
+    }
+    let projects = match req.project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(project) => {
+            if !auth.owned.iter().any(|p| p == project) {
+                return Err((StatusCode::FORBIDDEN, Json(json!({
+                    "error": format!("owner credential does not own project {project:?}")
+                }))));
+            }
+            vec![project.to_string()]
+        }
+        None => auth.owned.clone(),
+    };
+    if !ganesh_core::types::valid_calendar_date(&req.as_of) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid as_of: expected YYYY-MM-DD"}))));
+    }
+    let policy = facts::StalenessPolicy { as_of: req.as_of, stale_after_days: req.stale_after_days };
+    let guard = crate::lock_store(&state)?;
+    let report = facts::archive_stale_facts_in_projects(&guard, &policy, &projects).map_err(fact_error)?;
+    state.qcache.clear();
+    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"status":"ok"}))))
+}

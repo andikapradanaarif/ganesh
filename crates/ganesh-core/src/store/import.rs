@@ -184,15 +184,19 @@ pub fn import_rows_tx(tx: &Connection, entry: &ManifestEntry, bytes: &[u8], extr
         // line means exactness was proven above.
         tx.execute("DELETE FROM revision_tombstones WHERE revision = ?1", params![entry.revision])?;
         tx.execute(
-            "INSERT INTO revisions (revision, article_id, digest, bytes, effective_from, effective_until, occurred_at, ingested_at, author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO revisions (revision, article_id, digest, bytes, effective_from, effective_until, occurred_at, ingested_at, author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience, revision_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 entry.revision, entry.article_id, actual, bytes.len() as i64,
                 entry.effective_from, entry.effective_until, entry.occurred_at, now,
                 entry.author, entry.source_type, entry.project, entry.scope, entry.authority,
                 entry.supersedes, entry.supersede_mode, entry.claim_key, entry.audience,
+                entry.revision_url,
             ],
         )?;
+        // The CSV column is only the write-input representation. Readers use
+        // the normalized join rows written atomically with the revision.
+        super::schema::sync_revision_audiences_tx(tx, &entry.revision, &entry.audience)?;
         tx.execute(
             "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'import', ?2, ?3)",
             params![now, entry.revision, format!("article {} digest {}", entry.article_id, &actual[..12])],
@@ -528,6 +532,8 @@ impl Store {
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS passages_fts;
              CREATE VIRTUAL TABLE passages_fts USING fts5(passage_id UNINDEXED, index_text);
+             DROP TABLE IF EXISTS facts_fts;
+             CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, index_text);
              DROP TABLE IF EXISTS passage_entities;
              CREATE TABLE passage_entities(entity TEXT NOT NULL, passage_id TEXT NOT NULL);
              CREATE INDEX idx_passage_entities_entity ON passage_entities(entity);",
@@ -561,6 +567,7 @@ impl Store {
             )?;
             count += 1;
         }
+        crate::facts::write::rebuild_facts_fts_conn(&self.conn)?;
         // Rebuild dense embeddings alongside FTS so the two stay in sync.
         // Passage text is immutable and the embedder deterministic, so rows
         // that already carry a vector are correct by construction — only
@@ -688,6 +695,7 @@ impl Store {
                 }
             }
         }
+        crate::facts::write::fill_missing_fact_embeddings_conn(&self.conn)?;
         Ok(())
     }
 }

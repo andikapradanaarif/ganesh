@@ -100,6 +100,10 @@ pub enum StoreError {
     /// Embedder loaded but inference returned nothing during rebuild — the
     /// table stays incomplete and the caller must not treat repair as done.
     EmbeddingInferenceFailed { detail: String },
+    /// A durable fact/entity write or read violates grounding, identity,
+    /// temporal or cardinality invariants. These are deterministic client
+    /// validation failures, never silent no-ops.
+    InvalidFact { detail: String },
     Utf8(std::str::Utf8Error),
 }
 
@@ -126,6 +130,7 @@ impl fmt::Display for StoreError {
             }
             StoreError::InvalidTier2Meta { detail } => write!(f, "invalid tier2 metadata: {detail}"),
             StoreError::EmbeddingInferenceFailed { detail } => write!(f, "embedding inference failed: {detail}"),
+            StoreError::InvalidFact { detail } => write!(f, "invalid fact: {detail}"),
             StoreError::Utf8(e) => write!(f, "utf8: {e}"),
         }
     }

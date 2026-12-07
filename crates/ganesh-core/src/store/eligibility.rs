@@ -123,11 +123,35 @@ pub(crate) fn visible_to_with_revocations(
 }
 
 
-/// Every revision row in the store with its lifecycle metadata.
+/// Bulk-load normalized audience grants. The legacy revisions.audience CSV
+/// is write input/backfill compatibility only; this join table is the one
+/// authorization representation every eligibility reader consumes. Loading
+/// it once also preserves the batch-eligibility cost model — no per-row SQL.
+pub(crate) fn load_revision_audiences(store: &Store) -> Result<std::collections::HashMap<String, Vec<String>>, StoreError> {
+    let mut stmt = store
+        .conn
+        .prepare("SELECT revision, project FROM revision_audiences ORDER BY revision, project")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for row in rows {
+        let (revision, project) = row?;
+        let vals = out.entry(revision).or_default();
+        if !vals.contains(&project) {
+            vals.push(project);
+        }
+    }
+    Ok(out)
+}
+
+
+/// Every revision row in the store with its lifecycle metadata. The returned
+/// `audience` string is a sequence-safe presentation encoding synthesized
+/// FROM `revision_audiences`; it is never read from the legacy CSV column.
 pub fn all_revision_meta(store: &Store) -> Result<Vec<RevisionMeta>, StoreError> {
+    let audiences = load_revision_audiences(store)?;
     let mut stmt = store.conn.prepare(
         "SELECT revision, article_id, effective_from, effective_until, occurred_at,
-                author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key, audience
+                author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key
          FROM revisions",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -145,7 +169,10 @@ pub fn all_revision_meta(store: &Store) -> Result<Vec<RevisionMeta>, StoreError>
             supersedes: row.get(10)?,
             supersede_mode: row.get::<_, String>(11)?,
             claim_key: row.get::<_, String>(12)?,
-            audience: row.get::<_, String>(13)?,
+            audience: {
+                let revision = row.get::<_, String>(0)?;
+                audiences.get(&revision).cloned().unwrap_or_default().join(",")
+            },
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -618,7 +645,7 @@ impl Store {
     pub fn open_citation_for_projects(&self, token: &str, projects: &[String]) -> Result<Option<CitationOpen>, StoreError> {
         let row = match self.conn.query_row(
             "SELECT p.id, p.revision, p.section, p.text, r.article_id,
-                    s.title, s.publisher, s.url, s.revision_url, s.license
+                    s.title, s.publisher, s.url, COALESCE(NULLIF(r.revision_url, ''), s.revision_url), s.license
              FROM citations c
              JOIN passages p ON c.passage_id = p.id
              JOIN revisions r ON p.revision = r.revision
