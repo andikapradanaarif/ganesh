@@ -9,11 +9,11 @@ pub(crate) fn evaluate_full_context(
     acct: &mut ProviderAccounting,
 ) -> Mode2QuestionOutcome {
     let payload = full_context_payload(input.question, input.as_of, transcript, truncated);
-    let reader = invoke_reader(runtime, &payload, acct);
+    let reader = invoke_reader(runtime, &payload, acct, input.session_id);
     let judge = if let Some(err) = &reader.error {
         JudgeOutcome { correct: false, verdict: "UNSCORED".into(), reason: format!("reader instrumentation error: {err}"), error: None }
     } else {
-        invoke_judge(runtime, input.question, input.gold_answer, &reader.answer, input.is_adversarial, input.category, acct)
+        invoke_judge(runtime, &input, &reader.answer, acct)
     };
     Mode2QuestionOutcome {
         answer: reader.answer,
@@ -36,11 +36,11 @@ pub(crate) fn evaluate_question_dual(
     acct: &mut ProviderAccounting,
 ) -> Mode2QuestionOutcome {
     let payload = reader_payload_with_facts(input.question, input.as_of, response, brief, facts_response);
-    let reader = invoke_reader(runtime, &payload, acct);
+    let reader = invoke_reader(runtime, &payload, acct, input.session_id);
     let judge = if let Some(err) = &reader.error {
         JudgeOutcome { correct: false, verdict: "UNSCORED".into(), reason: format!("reader instrumentation error: {err}"), error: None }
     } else {
-        invoke_judge(runtime, input.question, input.gold_answer, &reader.answer, input.is_adversarial, input.category, acct)
+        invoke_judge(runtime, &input, &reader.answer, acct)
     };
     Mode2QuestionOutcome {
         answer: reader.answer,

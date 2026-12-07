@@ -155,6 +155,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     for (qi, &di) in selection.iter().enumerate() {
         let q = &data[di];
         let qid = q["question_id"].as_str().unwrap_or("q");
+        let route_session = m2.session_header.as_ref().map(|_| format!("ganesh-lme-{}", mode2::session_component(qid)));
         let qtype = q["question_type"].as_str().unwrap_or("?");
         let is_abs = qid.ends_with("_abs");
         let question = q["question"].as_str().unwrap_or("");
@@ -504,7 +505,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             } else {
                 mode2::evaluate_question(
                     m2,
-                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate, session_id: route_session.as_deref() },
                     &reader_resp,
                     &brief,
                     &mut acct,
@@ -522,7 +523,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 } else {
                     mode2::evaluate_question(
                         m2,
-                        mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                        mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate, session_id: route_session.as_deref() },
                         &resp,
                         &brief,
                         &mut acct,
@@ -540,7 +541,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 }
                 let full_out = mode2::evaluate_full_context(
                     m2,
-                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate, session_id: route_session.as_deref() },
                     &transcript,
                     truncated,
                     &mut acct,
@@ -564,6 +565,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     owner_key: "owner-key",
                     min_date: &min_date,
                     max_date: &max_date,
+                    session_id: route_session.as_deref(),
                 },
                 &mut acct,
             ) {
@@ -613,7 +615,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 } else {
                     mode2::evaluate_question_dual(
                         m2,
-                        mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: if is_abs { "_abs" } else { qtype }, as_of: &qdate },
+                        mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: if is_abs { "_abs" } else { qtype }, as_of: &qdate, session_id: route_session.as_deref() },
                         &resp2,
                         &brief,
                         facts_resp.as_ref(),

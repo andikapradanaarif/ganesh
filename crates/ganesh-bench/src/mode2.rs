@@ -28,6 +28,7 @@ pub(crate) struct Mode2Config {
     pub rpm_delay_ms: u64,
     pub strict_control: bool,
     pub full_context_control: bool,
+    pub session_header: String,
 }
 
 
@@ -79,6 +80,7 @@ pub(crate) fn parse_flag(cfg: &mut Mode2Config, args: &[String], i: usize) -> Re
             cfg.full_context_control = true;
             return Ok(Some(1));
         }
+        "--session-header" => return string_flag(&mut cfg.session_header, flag).map(Some),
         // Credential hygiene is a CLI contract, not documentation: keys must
         // come from the environment. Exact key-bearing argv flags are rejected
         // explicitly rather than falling through as merely "unknown".
@@ -94,6 +96,8 @@ pub(crate) fn parse_flag(cfg: &mut Mode2Config, args: &[String], i: usize) -> Re
     }
     Ok(None)
 }
+
+pub(crate) use crate::benchutil::{session_component, validate_header_name};
 
 fn validate_env_name(name: &str, flag: &str) -> Result<(), String> {
     let mut chars = name.chars();
@@ -159,6 +163,7 @@ pub(crate) struct Mode2Runtime {
     pub rpm_delay_ms: u64,
     pub strict_control: bool,
     pub full_context_control: bool,
+    pub session_header: Option<String>,
 }
 
 impl Default for Mode2Runtime {
@@ -171,6 +176,7 @@ impl Default for Mode2Runtime {
             rpm_delay_ms: 0,
             strict_control: false,
             full_context_control: false,
+            session_header: None,
         }
     }
 }
@@ -268,6 +274,12 @@ pub(crate) fn validate_config(cfg: &Mode2Config) -> Result<Mode2Runtime, String>
     if reader.is_none() && judge.is_some() {
         return Err("a judge without a reader is not a runnable Mode-2 configuration".to_string());
     }
+    let session_header = if cfg.session_header.is_empty() {
+        None
+    } else {
+        validate_header_name(&cfg.session_header, "--session-header")?;
+        Some(cfg.session_header.clone())
+    };
     let consolidate_profile = if cfg.consolidate_profile.is_empty() {
         "facts".to_string()
     } else {
@@ -284,6 +296,7 @@ pub(crate) fn validate_config(cfg: &Mode2Config) -> Result<Mode2Runtime, String>
         rpm_delay_ms: cfg.rpm_delay_ms,
         strict_control: cfg.strict_control,
         full_context_control: cfg.full_context_control,
+        session_header,
     })
 }
 
@@ -314,6 +327,7 @@ pub(crate) fn runtime_json(runtime: &Mode2Runtime) -> Value {
         "rpm_delay_ms": runtime.rpm_delay_ms,
         "strict_control": runtime.strict_control,
         "full_context_control": runtime.full_context_control,
+        "session_header": runtime.session_header,
     })
 }
 
@@ -378,11 +392,11 @@ fn usage_from_openai(v: &Value) -> (u64, u64) {
     )
 }
 
-pub(crate) fn openai_chat(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str)->Result<(String,u64,u64),String>{
- openai_chat_with_delay(url,model,key_env,system,user,0)
+pub(crate) fn openai_chat(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str,session:Option<(&str,&str)>)->Result<(String,u64,u64),String>{
+ openai_chat_with_delay(url,model,key_env,system,user,0,session)
 }
 
-pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str,rpm_delay_ms:u64)->Result<(String,u64,u64),String>{
+pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str,rpm_delay_ms:u64,session:Option<(&str,&str)>)->Result<(String,u64,u64),String>{
  let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
  let mut key=None;
  if let Some(env_var)=key_env{let k=std::env::var(env_var).map_err(|_|format!("environment variable {env_var} is not set"))?;if k.is_empty(){return Err(format!("environment variable {env_var} is empty"))}key=Some(k)}
@@ -390,7 +404,8 @@ pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,sy
  let mut last=String::new();
  if rpm_delay_ms > 0 { std::thread::sleep(Duration::from_millis(rpm_delay_ms)); }
  for attempt in 0..3{
-  let mut req=agent.post(url).set("Content-Type","application/json");
+  let mut req=agent.post(url).set("Content-Type","application/json").set("User-Agent","ganesh-bench/0.1");
+  if let Some((header,session_id))=session{req=req.set(header,session_id)}
   if let Some(k)=&key{req=req.set("Authorization",&format!("Bearer {k}"))}
   let result=req.send_json(body.clone());
   let retry_after_ms = match &result {
@@ -415,7 +430,7 @@ pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,sy
  Err(last)
 }
 
-fn invoke_transport(transport: &Transport, system: &str, stdin_payload: &Value, usage: &mut ComponentUsage, rpm_delay_ms: u64) -> Result<String, String> {
+fn invoke_transport(transport: &Transport, system: &str, stdin_payload: &Value, usage: &mut ComponentUsage, rpm_delay_ms: u64, session: Option<(&str,&str)>) -> Result<String, String> {
     match transport {
         Transport::Command(cmd) => {
             usage.calls += 1;
@@ -424,7 +439,7 @@ fn invoke_transport(transport: &Transport, system: &str, stdin_payload: &Value, 
         Transport::OpenAi { url, model, api_key_env } => {
             usage.calls += 1;
             let user = serde_json::to_string_pretty(stdin_payload).unwrap_or_else(|_| stdin_payload.to_string());
-            let (content, prompt, completion) = openai_chat_with_delay(url, model, api_key_env.as_deref(), system, &user, rpm_delay_ms)?;
+            let (content, prompt, completion) = openai_chat_with_delay(url, model, api_key_env.as_deref(), system, &user, rpm_delay_ms, session)?;
             usage.add_usage(prompt, completion);
             Ok(content)
         }
@@ -539,11 +554,12 @@ pub(crate) fn full_context_payload(question: &str, as_of: &str, transcript: &str
     })
 }
 
-pub(crate) fn invoke_reader(runtime: &Mode2Runtime, payload: &Value, acct: &mut ProviderAccounting) -> ReaderOutcome {
+pub(crate) fn invoke_reader(runtime: &Mode2Runtime, payload: &Value, acct: &mut ProviderAccounting, session_id: Option<&str>) -> ReaderOutcome {
     let Some(transport) = &runtime.reader else {
         return ReaderOutcome { answer: String::new(), abstained: false, error: None };
     };
-    match invoke_transport(transport, READER_SYSTEM, payload, &mut acct.reader, runtime.rpm_delay_ms) {
+    let session = runtime.session_header.as_deref().zip(session_id);
+    match invoke_transport(transport, READER_SYSTEM, payload, &mut acct.reader, runtime.rpm_delay_ms, session) {
         Ok(raw) => match parse_reader_output(&raw) {
             Ok(o) => o,
             Err(e) => ReaderOutcome { answer: String::new(), abstained: false, error: Some(e) },
@@ -666,13 +682,15 @@ fn judge_error(reason: String) -> JudgeOutcome {
 
 pub(crate) fn invoke_judge(
     runtime: &Mode2Runtime,
-    question: &str,
-    gold: &str,
+    input: &Mode2QuestionInput<'_>,
     prediction: &str,
-    adversarial: bool,
-    category: &str,
     acct: &mut ProviderAccounting,
 ) -> JudgeOutcome {
+    let question = input.question;
+    let gold = input.gold_answer;
+    let adversarial = input.is_adversarial;
+    let category = input.category;
+    let session_id = input.session_id;
     let Some(judge) = &runtime.judge else {
         return JudgeOutcome { correct: false, verdict: "UNSCORED".into(), reason: "no judge configured".into(), error: None };
     };
@@ -710,7 +728,8 @@ pub(crate) fn invoke_judge(
         JudgeTransport::OpenAi { url, model, api_key_env } => {
             acct.judge.calls += 1;
             let prompt = judge_prompt(question, gold, prediction, adversarial, category);
-            match openai_chat_with_delay(url, model, api_key_env.as_deref(), "You are a careful benchmark judge. Follow the user's rubric exactly.", &prompt, runtime.rpm_delay_ms) {
+            let session = runtime.session_header.as_deref().zip(session_id);
+            match openai_chat_with_delay(url, model, api_key_env.as_deref(), "You are a careful benchmark judge. Follow the user's rubric exactly.", &prompt, runtime.rpm_delay_ms, session) {
                 Err(e) => judge_error(e),
                 Ok((raw, prompt_t, completion_t)) => {
                     acct.judge.add_usage(prompt_t, completion_t);
@@ -758,6 +777,7 @@ pub(crate) struct Mode2QuestionInput<'a> {
     pub is_adversarial: bool,
     pub category: &'a str,
     pub as_of: &'a str,
+    pub session_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -779,19 +799,11 @@ pub(crate) fn evaluate_question(
     acct: &mut ProviderAccounting,
 ) -> Mode2QuestionOutcome {
     let payload = reader_payload(input.question, input.as_of, response, brief);
-    let reader = invoke_reader(runtime, &payload, acct);
+    let reader = invoke_reader(runtime, &payload, acct, input.session_id);
     let judge = if let Some(err) = &reader.error {
         JudgeOutcome { correct: false, verdict: "UNSCORED".into(), reason: format!("reader instrumentation error: {err}"), error: None }
     } else {
-        invoke_judge(
-            runtime,
-            input.question,
-            input.gold_answer,
-            &reader.answer,
-            input.is_adversarial,
-            input.category,
-            acct,
-        )
+        invoke_judge(runtime, &input, &reader.answer, acct)
     };
     Mode2QuestionOutcome {
         answer: reader.answer,

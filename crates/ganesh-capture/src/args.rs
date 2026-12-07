@@ -104,3 +104,39 @@ pub(crate) const KIND_FLAGS: &[(&str, &[&str])] = &[
     ("lesson", &["category", "scope", "use-when", "check-locally", "what-was-tried", "outcome", "verification-status", "audience", "supports", "supersedes", "claim-key", "occurred-at"]),
     ("evidence", &["article-id", "title", "occurred-at", "text", "text-file", "scope", "source-type", "supersedes", "claim-key"]),
 ];
+
+pub(crate) fn validate_header_name(name: &str, flag: &str) -> Result<(), String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("{flag} must be an ASCII header token using only [A-Za-z0-9-]"));
+    }
+    let lower = name.to_ascii_lowercase();
+    let auth_or_reserved = lower.contains("authorization")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower == "auth"
+        || lower.starts_with("x-auth")
+        || matches!(lower.as_str(), "cookie" | "set-cookie" | "content-type" | "user-agent" | "host" | "content-length");
+    if auth_or_reserved {
+        return Err(format!("{flag} must not override authentication or reserved HTTP headers"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_session_id(value: &str, flag: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 200 || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("{flag} must be 1-200 ASCII characters using only [A-Za-z0-9-]"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_session_flags(parsed: &Args) -> Result<(), String> {
+    match (parsed.get("session-header"), parsed.get("session-id")) {
+        (Some(header), Some(id)) => {
+            validate_header_name(header, "--session-header")?;
+            validate_session_id(id, "--session-id")?;
+            Ok(())
+        }
+        (None, None) => Ok(()),
+        _ => Err("--session-header and --session-id must be provided together".to_string()),
+    }
+}

@@ -169,6 +169,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         std::fs::create_dir_all(&facts_dir).unwrap();
         let c = &conv["conversation"];
         let sample_id = conv["sample_id"].as_str().unwrap_or("conv");
+        let route_session = m2.session_header.as_ref().map(|_| format!("ganesh-locomo-{}", mode2::session_component(sample_id)));
         let ingest_key = locomo_ingest_key(conv, win_words_env);
         let spk_a = c["speaker_a"].as_str().unwrap_or("");
         let spk_b = c["speaker_b"].as_str().unwrap_or("");
@@ -518,6 +519,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                             is_adversarial: adversarial,
                             category: &label,
                             as_of: &max_date,
+                            session_id: route_session.as_deref(),
                         },
                         &reader_resp,
                         &brief_a,
@@ -532,7 +534,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     let strict_out = if !valid_response {
                         mode2::instrumentation_outcome("search instrumentation error: no valid strict retrieval response".to_string())
                     } else {
-                        mode2::evaluate_question(m2, mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date }, &resp, &brief_a, &mut acct)
+                        mode2::evaluate_question(m2, mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date, session_id: route_session.as_deref() }, &resp, &brief_a, &mut acct)
                     };
                     if arm_strict.record_outcome(&label, adversarial, &strict_out) { failed_questions.insert((ci, qi)); }
                     mode2_row["strict-verbatim"] = mode2::outcome_json(&strict_out);
@@ -546,7 +548,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     }
                     let full_out = mode2::evaluate_full_context(
                         m2,
-                        mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date },
+                        mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date, session_id: route_session.as_deref() },
                         &transcript,
                         truncated,
                         &mut acct,
@@ -588,6 +590,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     owner_key: "owner-key",
                     min_date: &min_date,
                     max_date: &max_date,
+                    session_id: route_session.as_deref(),
                 },
                 &mut acct,
             ) {
@@ -648,6 +651,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                             is_adversarial: adversarial,
                             category: &label,
                             as_of: &max_date,
+                            session_id: route_session.as_deref(),
                         },
                         &resp,
                         &brief_b,

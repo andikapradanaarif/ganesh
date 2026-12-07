@@ -17,6 +17,7 @@ pub(crate) struct AgentConfig {
     pub url: String,
     pub model: String,
     pub api_key_env: String,
+    pub session_header: String,
 }
 
 pub(crate) fn validate_agent_config(c: &AgentConfig) -> Result<(), String> {
@@ -38,6 +39,9 @@ pub(crate) fn validate_agent_config(c: &AgentConfig) -> Result<(), String> {
         if !ok {
             return Err("--agent-api-key-env must name an environment variable; raw keys are forbidden in argv".into());
         }
+    }
+    if !c.session_header.is_empty() {
+        mode2::validate_header_name(&c.session_header, "--session-header")?;
     }
     Ok(())
 }
@@ -177,7 +181,7 @@ fn parse_agent_action(raw: &str) -> Value {
     json!({"final": t})
 }
 
-fn external_step(cfg: &AgentConfig, payload: &Value, acct: &mut ProviderAccounting) -> Result<Value, String> {
+fn external_step(cfg: &AgentConfig, payload: &Value, acct: &mut ProviderAccounting, session_id: Option<&str>) -> Result<Value, String> {
     let system = "You are a fresh software-agent under evaluation. Use only the supplied task, brief and tool results. Reply ONLY with raw JSON, never markdown fences, as compact JSON: {\"final\":\"answer\"} or {\"tool\":\"search_context\",\"arguments\":{\"query\":\"...\"}} or {\"tool\":\"open_citation\",\"arguments\":{\"citation\":\"...\"}}. Never invent missing rules. When a brief entry only lists a trigger or summary and you need its full verbatim outcome or check, call open_citation on its citation token before final. If no applicable rule exists in memory, reply {\"final\":\"INSUFFICIENT_CONTEXT\"}.";
     let raw = if !cfg.cmd.is_empty() {
         acct.agent.calls += 1;
@@ -185,7 +189,8 @@ fn external_step(cfg: &AgentConfig, payload: &Value, acct: &mut ProviderAccounti
     } else {
         acct.agent.calls += 1;
         let user = serde_json::to_string_pretty(payload).unwrap_or_default();
-        let (text, p, c) = mode2::openai_chat(&cfg.url, &cfg.model, if cfg.api_key_env.is_empty() { None } else { Some(cfg.api_key_env.as_str()) }, system, &user)?;
+        let session = if cfg.session_header.is_empty() { None } else { Some((cfg.session_header.as_str(), session_id.unwrap_or("agent"))) };
+        let (text, p, c) = mode2::openai_chat(&cfg.url, &cfg.model, if cfg.api_key_env.is_empty() { None } else { Some(cfg.api_key_env.as_str()) }, system, &user, session)?;
         acct.agent.add_usage(p, c);
         text
     };
@@ -212,12 +217,17 @@ fn run_agent(
     let mut results: Vec<Value> = Vec::new();
     let mut citations = BTreeSet::new();
     let mut mcp = mcp;
+    let session_id = if cfg.session_header.is_empty() {
+        None
+    } else {
+        Some(format!("ganesh-agent-{}", mode2::session_component(scenario["id"].as_str().unwrap_or("agent"))))
+    };
     for _step in 0..6 {
         let action = if cfg.mock {
             mock_step(task, arm, brief, &results)
         } else {
             let payload = json!({"task":task,"brief":brief,"tool_results":results});
-            match external_step(cfg, &payload, acct) {
+            match external_step(cfg, &payload, acct, session_id.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return AgentRun { answer: String::new(), tool_steps: results.len(), tool_results: results, citations, error: Some(e) },
             }

@@ -56,6 +56,7 @@ pub(crate) struct ConsolidationContext<'a> {
     pub owner_key: &'a str,
     pub min_date: &'a str,
     pub max_date: &'a str,
+    pub session_id: Option<&'a str>,
 }
 
 pub(crate) fn consolidate_direct(
@@ -77,6 +78,9 @@ pub(crate) fn consolidate_direct(
         .arg("--project").arg(project)
         .arg("--profile").arg(&runtime.consolidate_profile)
         .arg("--rpm-delay-ms").arg(runtime.rpm_delay_ms.to_string());
+    if let (Some(header), Some(session_id)) = (runtime.session_header.as_deref(), cx.session_id) {
+        cmd.arg("--session-header").arg(header).arg("--session-id").arg(session_id);
+    }
     if runtime.consolidate_profile == "facts" {
         let dir = cx.facts_sessions_dir.ok_or("facts consolidation profile requires exported per-session JSON directory")?;
         cmd.arg("--source-dir").arg(dir);
