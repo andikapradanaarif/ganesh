@@ -84,15 +84,17 @@ fn stratified_sample(data: &[Value], target: usize) -> Vec<usize> {
     picked
 }
 
-fn ingestion_cache_digest(raw: &str) -> u64 {
-    // FNV-1a over the dataset bytes plus every input that changes ingestion.
-    // This is cache identity, not a security digest.
+fn ingestion_cache_digest(question: &Value) -> u64 {
+    // FNV-1a over the canonical question row plus every input that changes
+    // ingestion. Question-row identity (rather than whole-dataset bytes) lets
+    // disjoint benchmark shards populate one shared cache safely. This is
+    // cache identity, not a security digest.
     let mut h = 0xcbf29ce484222325u64;
     let mut mix = |bytes: &[u8]| {
         for b in bytes { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
     };
-    mix(b"lme-ingest-v1\0");
-    mix(raw.as_bytes());
+    mix(b"lme-ingest-v2\0");
+    mix(&serde_json::to_vec(question).unwrap_or_default());
     for var in ["GANESH_LME_WIN_WORDS", "GANESH_EMBEDDER_MODEL_DIR", "GANESH_RERANKER_MODEL_DIR", "GANESH_QA_VERIFIER_MODEL_DIR"] {
         mix(var.as_bytes());
         mix(std::env::var(var).unwrap_or_default().as_bytes());
@@ -111,8 +113,6 @@ fn ingestion_cache_digest(raw: &str) -> u64 {
 pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read longmemeval data");
     let data: Vec<Value> = serde_json::from_str(&raw).expect("parse longmemeval");
-    let cache_digest = ingestion_cache_digest(&raw);
-
     let selection: Vec<usize> = if max_questions == 0 || max_questions >= data.len() {
         (0..data.len()).collect()
     } else {
@@ -134,6 +134,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let mut acct = mode2::ProviderAccounting::default();
     let mut arm_a = mode2::ArmStats::default();
     let mut arm_b = mode2::ArmStats::default();
+    let mut arm_strict = mode2::ArmStats::default();
+    let mut arm_full = mode2::ArmStats::default();
     let mut consolidation_rows: Vec<Value> = Vec::new();
     let mut type_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut lat_all: Vec<f64> = Vec::new();
@@ -174,6 +176,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         // stride-3 windows, relative dates anchored to the session date.
         let snap_dir = tmp.path().join(format!("snaps-{qi}"));
         std::fs::create_dir_all(&snap_dir).unwrap();
+        let facts_dir = tmp.path().join(format!("facts-{qi}"));
+        std::fs::create_dir_all(&facts_dir).unwrap();
         let mut entries: Vec<ManifestEntry> = Vec::new();
         let mut consolidation_text = String::new();
         let mut min_date = String::new();
@@ -308,6 +312,15 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 sid.clone()
             };
             seen_entries.insert(sid.clone(), sha.clone());
+            let revision = format!("{eff_sid}-a1");
+            let fact_passages: Vec<Value> = ganesh_core::segment::segment(&text)
+                .iter()
+                .map(|p| json!({"passage_id": format!("{revision}#p{}", p.seq), "text": p.text}))
+                .collect();
+            std::fs::write(
+                facts_dir.join(format!("{eff_sid}.json")),
+                json!({"session_id": eff_sid, "occurred_at": date, "passages": fact_passages}).to_string(),
+            ).unwrap();
             let fname = format!("{eff_sid}.txt");
             std::fs::write(snap_dir.join(&fname), &bytes).unwrap();
             entries.push(ManifestEntry {
@@ -350,7 +363,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             json!({"keys": {"owner-key": {"installation": "bench-owner", "projects": [qid], "owner": true}, "agent-key": {"installation": "bench-agent", "projects": [qid]}}}).to_string(),
         )
         .unwrap();
-        let cache_key = format!("{}-{:016x}", qid.replace(['/', '\\'], "_"), cache_digest);
+        let cache_key = format!("{}-{:016x}", qid.replace(['/', '\\'], "_"), ingestion_cache_digest(q));
         let cached = if cache_dir.is_empty() {
             None
         } else {
@@ -501,6 +514,42 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 failed_questions.insert(qid.to_string());
             }
             mode2_row.insert("verbatim-only".into(), mode2::outcome_json(&out));
+            if m2.strict_control {
+                let strict_out = if !valid_response {
+                    mode2::instrumentation_outcome("search instrumentation error: no valid strict retrieval response".to_string())
+                } else if let Some(err) = &brief_error {
+                    mode2::instrumentation_outcome(format!("brief instrumentation error: {err}"))
+                } else {
+                    mode2::evaluate_question(
+                        m2,
+                        mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                        &resp,
+                        &brief,
+                        &mut acct,
+                    )
+                };
+                if arm_strict.record_outcome(eval_cat, is_abs, &strict_out) { failed_questions.insert(qid.to_string()); }
+                mode2_row.insert("strict-verbatim".into(), mode2::outcome_json(&strict_out));
+            }
+            if m2.full_context_control {
+                let mut transcript = consolidation_text.clone();
+                let mut truncated = false;
+                if transcript.split_whitespace().count() > 24000 {
+                    transcript = transcript.split_whitespace().take(24000).collect::<Vec<_>>().join(" ");
+                    truncated = true;
+                }
+                let full_out = mode2::evaluate_full_context(
+                    m2,
+                    mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: eval_cat, as_of: &qdate },
+                    &transcript,
+                    truncated,
+                    &mut acct,
+                );
+                if arm_full.record_outcome(eval_cat, is_abs, &full_out) { failed_questions.insert(qid.to_string()); }
+                let mut fj = mode2::outcome_json(&full_out);
+                fj["truncated"] = json!(truncated);
+                mode2_row.insert("full-context-control".into(), fj);
+            }
         }
         if m2.consolidator.is_some() {
             let mut consolidation_error: Option<String> = None;
@@ -508,6 +557,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 &mode2consolidate::ConsolidationContext {
                     runtime: m2,
                     input_path: &consolidation_path,
+                    facts_sessions_dir: Some(&facts_dir),
                     project: qid,
                     rest: &server.rest,
                     writer_key: "agent-key",
@@ -546,16 +596,27 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 let gold = q["answer"].as_str().unwrap_or("");
                 let resp2_status = resp2["status"].as_str().unwrap_or("error");
                 let resp2_valid = matches!(resp2_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let facts_resp = if m2.consolidate_profile == "facts" {
+                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate));
+                    let (fc, fo) = benchutil::verify_fact_citations(&server.rest, "owner-key", &fr);
+                    cites_checked += fc;
+                    cites_ok += fo;
+                    Some(fr)
+                } else { None };
+                let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
                 let out = if !resp2_valid {
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
+                } else if !facts_valid {
+                    mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
                 } else if let Some(err) = &brief_error {
                     mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
                 } else {
-                    mode2::evaluate_question(
+                    mode2::evaluate_question_dual(
                         m2,
                         mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: if is_abs { "_abs" } else { qtype }, as_of: &qdate },
                         &resp2,
                         &brief,
+                        facts_resp.as_ref(),
                         &mut acct,
                     )
                 };
@@ -598,7 +659,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let p50 = lat_all.get(lat_all.len() / 2).copied().unwrap_or(0.0);
     let p95 = lat_all.get((lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
 
-    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors;
+    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors + arm_strict.instrument_errors + arm_full.instrument_errors;
     let mut report = json!({
         "mode": if m2.reader.is_some() { "longmemeval-s-mode2-reader-judge" } else if mode2_active { "longmemeval-s-mode2-consolidation-write-only" } else { "longmemeval-s-mode1-offline-retrieval" },
         "top_k": top_k,
@@ -638,6 +699,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let mut arms = serde_json::Map::new();
         if m2.reader.is_some() { arms.insert("verbatim-only".into(), arm_json(&arm_a)); }
         if m2.reader.is_some() && m2.consolidator.is_some() { arms.insert("consolidated+verbatim".into(), arm_json(&arm_b)); }
+        if m2.strict_control { arms.insert("strict-verbatim".into(), arm_json(&arm_strict)); }
+        if m2.full_context_control { arms.insert("full-context-control".into(), arm_json(&arm_full)); }
         report["mode2"] = json!({"arms": arms, "consolidation": consolidation_rows, "transports": mode2::runtime_json(m2)});
     }
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
@@ -696,7 +759,7 @@ if 'asteroid' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT
 else: print(json.dumps({'answer':'mint tea','abstained':False}))
 "#).unwrap();
         std::fs::set_permissions(&reader_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None };
+        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None , ..Default::default() };
         let out1 = dir.path().join("m1.json");
         assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out1.to_str().unwrap(), "", &m1), 0);
         let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
@@ -710,13 +773,18 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
             reader: Some(Transport::Command(reader_path.to_string_lossy().to_string())),
             judge: Some(JudgeTransport::Exact),
             consolidator: None,
+            strict_control: true,
+            full_context_control: true,
+            ..Default::default()
         };
         let out2 = dir.path().join("m2.json");
         assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out2.to_str().unwrap(), "", &m2rt), 0);
         let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
-        assert_eq!(r2["provider_calls"]["reader_calls"], json!(2));
+        assert_eq!(r2["provider_calls"]["reader_calls"], json!(6), "soft, strict, and full-context arms each evaluate both questions");
         assert_eq!(r2["provider_calls"]["judge_calls"], json!(0));
         assert_eq!(r2["mode2"]["arms"]["verbatim-only"]["abs_abstention"]["total"], json!(1));
+        assert!(r2["mode2"]["arms"]["strict-verbatim"].is_object(), "strict control arm reported");
+        assert!(r2["mode2"]["arms"]["full-context-control"].is_object(), "full-context control arm reported");
     }
     #[test]
     fn stratified_sample_reaches_requested_target_deterministically() {

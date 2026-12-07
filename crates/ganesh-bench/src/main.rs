@@ -77,6 +77,7 @@ mod mcpx;
 mod memorylifecycle;
 mod mode2;
 mod mode2consolidate;
+mod mode2eval;
 mod webaccept;
 mod probe;
 mod run;

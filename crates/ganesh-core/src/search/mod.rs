@@ -5,6 +5,7 @@ use crate::types::SearchResponse;
 pub mod tokenize;
 pub mod recall;
 pub mod select;
+pub(crate) mod multipart;
 mod select_date;
 mod select_finish;
 mod select_hits;

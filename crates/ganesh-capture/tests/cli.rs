@@ -772,6 +772,238 @@ fn direct_mode_rejects_malformed_acceptance_receipts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+#[test]
+fn facts_profile_direct_round_trip_grounding_rejection_and_idempotent_replay() {
+    let dir = tmpdir("facts-roundtrip");
+    let server = spawn_server(&dir);
+    let evidence_text = "Alice lives in Paris. She likes tea.";
+    let (code, receipt) = post(&server.rest, "/v1/evidence", "gk-e2e-agent", json!({
+        "event_id": "ev-facts-1",
+        "article_id": "session-s1",
+        "title": "session s1",
+        "project": "proj-a",
+        "source_type": "conversation",
+        "occurred_at": "2026-01-02",
+        "text": evidence_text,
+    }));
+    assert_eq!(code, 200, "evidence write accepted: {receipt}");
+    let revision = receipt["revision"].as_str().expect("evidence revision");
+    let passage_id = format!("{revision}#p1");
+
+    let session = dir.join("session.json");
+    std::fs::write(&session, json!({
+        "session_id": "s1",
+        "occurred_at": "2026-01-02",
+        "passages": [{"passage_id": passage_id, "text": evidence_text}],
+    }).to_string()).unwrap();
+    let extraction = format!(r#"{{
+      "facts": [
+        {{"subject":"Alice","subject_aliases":["Al"],"entity_kind":"person","predicate":"lives_in","object_text":"Paris","object_entity":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"{passage_id}","quote":"Alice lives in Paris"}},
+        {{"subject":"Alice","entity_kind":"person","predicate":"likes","object_text":"tea","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"{passage_id}","quote":"Alice drinks tea"}}
+      ]
+    }}"#);
+    let proc = write_mock_processor(&dir, "facts-proc.sh", &extraction);
+    let args = [
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", session.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--apply", "--mode", "direct",
+    ];
+    let (code1, out1, err1) = capture_env(&dir, &args, &[("GANESH_REST_URL", &server.rest), ("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(code1, 0, "facts direct apply succeeds: {err1}\n{out1}");
+    let report1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(report1["sessions_attempted"], 1);
+    assert_eq!(report1["sessions_failed"], 0);
+    assert_eq!(report1["proposed"], 2);
+    assert_eq!(report1["locally_valid"], 1);
+    assert_eq!(report1["locally_rejected"], 1, "non-verbatim quote is rejected locally");
+    assert_eq!(report1["inserted"], 1);
+    assert_eq!(report1["server_rejected"], 0);
+    assert_eq!(report1["provider_calls"], 1);
+
+    let (code2, out2, err2) = capture_env(&dir, &args, &[("GANESH_REST_URL", &server.rest), ("GANESH_API_KEY", "gk-e2e-agent")]);
+    assert_eq!(code2, 0, "facts replay succeeds: {err2}\n{out2}");
+    let report2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(report2["inserted"], 0);
+    assert_eq!(report2["already_present"], 1, "deterministic key replays idempotently");
+
+    let (_, search) = post(&server.rest, "/v1/facts/search", "gk-e2e-agent", json!({
+        "query": "Alice lives_in", "as_of": "2026-01-03", "top_k": 5,
+    }));
+    assert_eq!(search["status"], "ok", "facts search: {search}");
+    assert_eq!(search["facts"][0]["object"], "Paris");
+    assert!(!search["facts"][0]["citations"].as_array().unwrap().is_empty(), "fact carries Tier-1 citations");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn facts_profile_source_dir_processes_each_session_and_malformed_json_counts_failure() {
+    let dir = tmpdir("facts-source-dir");
+    let sessions = dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for name in ["a.json", "b.json"] {
+        std::fs::write(sessions.join(name), json!({
+            "session_id": name.trim_end_matches(".json"),
+            "occurred_at": "2026-01-02",
+            "passages": [{"passage_id": "p1", "text": "Alice likes tea."}],
+        }).to_string()).unwrap();
+    }
+    let proc = write_mock_processor(&dir, "facts-proc.sh", r#"{"facts":[]}"#);
+    let (code, out, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--source-dir", sessions.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "dry source-dir run succeeds: {err}\n{out}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["sessions_attempted"], 2);
+    assert_eq!(report["provider_calls"], 2, "one bounded processor call per session");
+
+    let bad = write_mock_processor(&dir, "bad-facts.sh", "not json");
+    let (code2, out2, _) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", sessions.join("a.json").to_str().unwrap(), "--processor-cmd", bad.to_str().unwrap(),
+    ]);
+    assert_eq!(code2, 1, "malformed extraction fails cleanly");
+    let report2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(report2["sessions_failed"], 1);
+    assert_eq!(report2["session_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(report2["session_errors"][0]["session_id"], "a");
+    assert!(report2["session_errors"][0]["error"].as_str().unwrap().contains("malformed extraction JSON"), "per-session diagnostic retained: {report2}");
+    assert_eq!(report2["proposed"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn facts_profile_since_filters_sessions_by_occurred_at_before_processor() {
+    let dir = tmpdir("facts-since");
+    let sessions = dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for (name, id, date) in [("a.json", "old", "2026-01-01"), ("b.json", "new", "2026-01-03")] {
+        std::fs::write(sessions.join(name), json!({
+            "session_id": id,
+            "occurred_at": date,
+            "passages": [{"passage_id": "p1", "text": "Alice likes tea."}],
+        }).to_string()).unwrap();
+    }
+    let invocations = dir.join("invocations.jsonl");
+    let proc = dir.join("facts-proc.sh");
+    std::fs::write(&proc, format!(
+        "#!/bin/sh
+cat >> {}
+printf '%s' '{{\"facts\":[]}}'
+",
+        invocations.display()
+    )).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&proc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (code, out, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--source-dir", sessions.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--since", "2026-01-02",
+    ]);
+    assert_eq!(code, 0, "valid since filter succeeds: {err}
+{out}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["sessions_attempted"], 1);
+    assert_eq!(report["sessions_excluded_by_since"], 1);
+    assert_eq!(report["provider_calls"], 1);
+    let invoked = std::fs::read_to_string(&invocations).unwrap();
+    assert!(invoked.contains("\"session_id\":\"new\""), "new session reached processor: {invoked}");
+    assert!(!invoked.contains("\"session_id\":\"old\""), "excluded session never reached processor: {invoked}");
+
+    let _ = std::fs::remove_file(&invocations);
+    let (code2, out2, err2) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--source-dir", sessions.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--since", "2999-01-01",
+    ]);
+    assert_eq!(code2, 0, "all sessions may be filtered out honestly: {err2}
+{out2}");
+    let report2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(report2["sessions_attempted"], 0);
+    assert_eq!(report2["sessions_excluded_by_since"], 2);
+    assert_eq!(report2["provider_calls"], 0);
+    assert!(!invocations.exists(), "processor never ran when every session is excluded");
+
+    let (code3, _, err3) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--source-dir", sessions.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--since", "2026-02-31",
+    ]);
+    assert_eq!(code3, 2, "impossible facts --since date exits 2: {err3}");
+    assert!(err3.contains("--since"), "diagnostic names --since: {err3}");
+    assert!(!invocations.exists(), "processor never ran for invalid since");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn facts_profile_direct_preflight_is_zero_spend_before_input_or_processor() {
+    let dir = tmpdir("facts-preflight");
+    let session = dir.join("session.json");
+    std::fs::write(&session, json!({
+        "session_id": "s1",
+        "occurred_at": "2026-01-02",
+        "passages": [{"passage_id": "p1", "text": "Alice likes tea."}],
+    }).to_string()).unwrap();
+    let marker = dir.join("processor-ran");
+    let proc = dir.join("facts-proc.sh");
+    std::fs::write(&proc, format!(
+        "#!/bin/sh
+cat > /dev/null
+touch {}
+printf '%s' '{{\"facts\":[]}}'
+",
+        marker.display()
+    )).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&proc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let missing = dir.join("missing.json");
+    let (code, _, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", missing.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--apply", "--mode", "direct",
+    ]);
+    assert_eq!(code, 2, "missing URL preflight exit 2: {err}");
+    assert!(err.contains("GANESH_REST_URL is required"), "URL diagnostic first: {err}");
+    assert!(!marker.exists(), "processor never ran without URL");
+
+    let (code2, _, err2) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", session.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", "http://127.0.0.1:9")]);
+    assert_eq!(code2, 2, "missing key preflight exit 2: {err2}");
+    assert!(err2.contains("GANESH_API_KEY is required"), "key diagnostic: {err2}");
+    assert!(!marker.exists(), "processor never ran without key");
+
+    let (code3, _, err3) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", session.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", ""), ("GANESH_API_KEY", "gk-x")]);
+    assert_eq!(code3, 2, "empty URL preflight exit 2: {err3}");
+    assert!(err3.contains("GANESH_REST_URL is required"), "empty URL diagnostic: {err3}");
+    assert!(!marker.exists(), "processor never ran with empty URL");
+
+    let (code4, _, err4) = capture_env(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", session.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--apply", "--mode", "direct",
+    ], &[("GANESH_REST_URL", "http://127.0.0.1:9"), ("GANESH_API_KEY", "")]);
+    assert_eq!(code4, 2, "empty key preflight exit 2: {err4}");
+    assert!(err4.contains("GANESH_API_KEY is required"), "empty key diagnostic: {err4}");
+    assert!(!marker.exists(), "processor never ran with empty key");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn init_memory_layout_is_private() {
     // Round-3 finding 3: keys at 0600 mean little when memory contents are

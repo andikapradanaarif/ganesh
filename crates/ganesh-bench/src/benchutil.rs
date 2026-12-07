@@ -218,6 +218,29 @@ pub(crate) fn verify_brief_citations(rest: &str, key: &str, brief: &Value) -> (u
 /// opened passage identity to match the returned passage identity. HTTP 200
 /// alone is not integrity: a token resolving to a different revision is still
 /// a failure. Returns (checked, ok).
+pub(crate) fn facts_search(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>) -> Value {
+    let mut body = json!({"query": question, "top_k": top_k});
+    if let Some(a) = as_of.filter(|s| !s.is_empty()) {
+        body["as_of"] = json!(a);
+    }
+    post_json(rest, key, "/v1/facts/search", body).unwrap_or(json!({"status": "error", "facts": []}))
+}
+
+pub(crate) fn verify_fact_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
+    let mut checked = 0usize;
+    let mut ok = 0usize;
+    for f in response["facts"].as_array().cloned().unwrap_or_default() {
+        for token in f["citations"].as_array().cloned().unwrap_or_default() {
+            let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
+            checked += 1;
+            if ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() {
+                ok += 1;
+            }
+        }
+    }
+    (checked, ok)
+}
+
 pub(crate) fn verify_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
     let mut checked = 0usize;
     let mut ok = 0usize;
@@ -279,7 +302,6 @@ mod tests {
             );
             stream.write_all(response.as_bytes()).expect("write response");
             stream.flush().expect("flush response");
-            let _ = stream.shutdown(std::net::Shutdown::Both);
         });
         (format!("http://{addr}"), handle)
     }
