@@ -1,10 +1,15 @@
 //! Read-side fact retrieval: deterministic recall over project-local entity
 //! identity, derived BM25 text and optional dense vectors, followed by the
 //! fail-closed temporal/support visibility filter.
+//!
+//! Visibility is determined before recall truncation. BM25 and dense candidate
+//! limits are performance devices only; a private or otherwise ineligible fact
+//! must never consume a recall slot that belongs to caller-visible evidence.
 
 use super::*;
 use crate::store::{Store, StoreError};
 use rusqlite::params;
+use std::collections::{HashMap, HashSet};
 
 fn phrase_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -36,19 +41,17 @@ fn fts_query(terms: &[String]) -> String {
 
 fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
     // Fact visibility is deliberately support-derived rather than a second
-    // fact-level audience/project policy. Recall therefore considers durable
-    // rows globally; the authoritative filter below keeps exactly those with
-    // a currently eligible Tier-1 support. This is what lets public or
-    // explicitly shared evidence carry the derived fact — and makes loss of
-    // that support withdraw it everywhere without deleting durable history.
+    // fact-level audience/project policy. Recall therefore starts from durable
+    // rows globally, but the authoritative support filter is evaluated before
+    // any BM25/dense truncation below.
     let sql = format!("SELECT {FACT_COLUMNS} FROM facts ORDER BY fact_id");
     let mut stmt = store.conn.prepare(&sql)?;
     let rows = stmt.query_map([], fact_from_row)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<std::collections::HashMap<String, Vec<(String, String)>>, StoreError> {
-    let mut out: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
+fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<HashMap<String, Vec<(String, String)>>, StoreError> {
+    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
     if fact_ids.is_empty() {
         return Ok(out);
     }
@@ -81,8 +84,8 @@ fn citation_exists(store: &Store, passage_id: &str, token: &str) -> Result<bool,
     }
 }
 
-fn entity_names(store: &Store, ids: &[String]) -> Result<std::collections::HashMap<String, String>, StoreError> {
-    let mut out = std::collections::HashMap::new();
+fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>, StoreError> {
+    let mut out = HashMap::new();
     for id in ids {
         let name: String = store.conn.query_row(
             "SELECT canonical_name FROM entities WHERE entity_id = ?1",
@@ -92,6 +95,66 @@ fn entity_names(store: &Store, ids: &[String]) -> Result<std::collections::HashM
         out.insert(id.clone(), name);
     }
     Ok(out)
+}
+
+fn logical_slot(fact: &FactRow) -> (String, String, String) {
+    // Scope is intentionally excluded: scoped beliefs are overlays of the same
+    // logical claim, not independent truths. The stored claim_slot retains its
+    // durable scope suffix for write-time exact-slot lineage and auditing.
+    (fact.project.clone(), fact.subject_entity_id.clone(), fact.predicate.clone())
+}
+
+fn dominance_key(fact: &FactRow) -> (i64, i64) {
+    (fact.valid_from_epoch, fact.authority)
+}
+
+fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) -> bool {
+    if fact.valid_from_epoch > as_of_epoch {
+        return false;
+    }
+    if let Some(until) = fact.valid_until_epoch {
+        if as_of_epoch >= until {
+            return false;
+        }
+    }
+    let historical_valid_archived = fact.staleness_tier == "archived"
+        && fact.valid_until_epoch.is_some_and(|until| as_of_epoch < until);
+    include_archived || fact.staleness_tier == "hot" || historical_valid_archived
+}
+
+/// Scoped single-valued reads resolve overlays rather than reporting an
+/// unscoped base belief and a scoped correction as independent simultaneous
+/// truths. At equal valid time and authority both remain visible so conflict
+/// reporting can fail closed; otherwise only the dominant assertion answers.
+fn apply_scope_overlay(
+    visible: Vec<(FactRow, f64, Vec<String>)>,
+    scope: &str,
+) -> Vec<(FactRow, f64, Vec<String>)> {
+    if scope.is_empty() {
+        return visible;
+    }
+    let mut best: HashMap<(String, String, String), (i64, i64)> = HashMap::new();
+    for (fact, _, _) in &visible {
+        if fact.slot_cardinality != "single" {
+            continue;
+        }
+        let key = logical_slot(fact);
+        let dominance = dominance_key(fact);
+        best.entry(key)
+            .and_modify(|old| {
+                if dominance > *old {
+                    *old = dominance;
+                }
+            })
+            .or_insert(dominance);
+    }
+    visible
+        .into_iter()
+        .filter(|(fact, _, _)| {
+            fact.slot_cardinality != "single"
+                || best.get(&logical_slot(fact)).is_none_or(|best_key| dominance_key(fact) == *best_key)
+        })
+        .collect()
 }
 
 /// Search durable facts without altering the frozen passage-retrieval
@@ -116,17 +179,14 @@ pub fn search_facts(
     let facts = load_all_facts(store)?;
     let query_terms = crate::search::query_terms(query);
     let query_tokens = phrase_tokens(query);
-    let mut scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
 
     // Entity/alias recall. Exact contiguous token-phrase matching avoids both
     // substring false positives ("cat" in "concatenate") and any cross-project
     // alias leakage: entity rows outside caller projects are never loaded.
-    let mut entity_hit_ids = std::collections::HashSet::new();
+    let mut entity_hit_ids = HashSet::new();
     if !caller_projects.is_empty() {
         let marks = caller_projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT entity_id, canonical_name FROM entities WHERE project IN ({marks})"
-        );
+        let sql = format!("SELECT entity_id, canonical_name FROM entities WHERE project IN ({marks})");
         let mut stmt = store.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(caller_projects.iter()), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -134,9 +194,7 @@ pub fn search_facts(
         let mut entities: Vec<(String, String)> = rows.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         let mut aliases: Vec<(String, String)> = Vec::new();
-        let sql = format!(
-            "SELECT entity_id, alias_norm FROM entity_aliases WHERE project IN ({marks})"
-        );
+        let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE project IN ({marks})");
         let mut stmt = store.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(caller_projects.iter()), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -156,7 +214,53 @@ pub fn search_facts(
             }
         }
     }
+
+    // Determine fact admissibility before recall truncation. A fact is
+    // admissible only when its temporal interval, staleness tier, requested
+    // fact scope, entity constraint and at least one currently eligible Tier-1
+    // support all pass. This set — not the lexical/dense recall ordering — is
+    // the security boundary.
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let support_rows = supports_by_fact(store, &all_ids)?;
+    let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
+    let mut admissible = HashSet::new();
+    let mut citations_by_fact: HashMap<String, Vec<String>> = HashMap::new();
     for fact in &facts {
+        if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
+            continue;
+        }
+        if !temporally_visible(fact, as_of_epoch, include_archived) {
+            continue;
+        }
+        if constrain_to_mentioned_entities
+            && !entity_hit_ids.contains(&fact.subject_entity_id)
+            && !fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
+        {
+            continue;
+        }
+        let mut citations = Vec::new();
+        if let Some(rows) = support_rows.get(&fact.fact_id) {
+            for (passage, revision) in rows {
+                if eligible.contains_key(revision) {
+                    let token = crate::citation::token_for(passage);
+                    if citation_exists(store, passage, &token)? && !citations.contains(&token) {
+                        citations.push(token);
+                    }
+                }
+            }
+        }
+        if citations.is_empty() {
+            continue;
+        }
+        admissible.insert(fact.fact_id.clone());
+        citations_by_fact.insert(fact.fact_id.clone(), citations);
+    }
+
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    for fact in &facts {
+        if !admissible.contains(&fact.fact_id) {
+            continue;
+        }
         if entity_hit_ids.contains(&fact.subject_entity_id)
             || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
         {
@@ -164,34 +268,49 @@ pub fn search_facts(
         }
         // Exact object-text mention is a deterministic precision feature. BM25
         // is intentionally an OR recall mechanism, so without this signal a
-        // query naming one value ("event-0049") can be crowded out by dozens of
-        // structurally identical facts that merely share subject/predicate.
+        // query naming one value can be crowded out by structurally identical
+        // facts that merely share subject/predicate.
         if phrase_contained(&query_tokens, &phrase_tokens(&fact.object_text)) {
             *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 60.0;
         }
     }
 
-    // BM25 recall over the derived fact index. FTS supplies recall only;
-    // canonical visibility filtering below is authoritative.
+    // BM25 recall over the derived fact index. There is deliberately no SQL
+    // LIMIT here: ineligible rows are discarded first, then the first 64
+    // admissible matches are scored. FTS failures are propagated fail-closed.
     if !query_terms.is_empty() {
         let q = fts_query(&query_terms);
-        if let Ok(mut stmt) = store.conn.prepare(
-            "SELECT fact_id, bm25(facts_fts) AS score FROM facts_fts WHERE facts_fts MATCH ?1 ORDER BY score ASC, fact_id ASC LIMIT 64",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![q], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))) {
-                for (rank, row) in rows.enumerate() {
-                    let (fact_id, bm) = row?;
-                    *scores.entry(fact_id).or_insert(0.0) += 20.0 + (64.0 - rank as f64) / 64.0 - bm.min(0.0) * 0.001;
-                }
+        let mut stmt = store.conn.prepare(
+            "SELECT fact_id, bm25(facts_fts) AS score FROM facts_fts WHERE facts_fts MATCH ?1 ORDER BY score ASC, fact_id ASC",
+        )?;
+        let rows = stmt.query_map(params![q], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })?;
+        let mut rank = 0usize;
+        for row in rows {
+            let (fact_id, bm) = row?;
+            if !admissible.contains(&fact_id) {
+                continue;
+            }
+            *scores.entry(fact_id).or_insert(0.0) +=
+                20.0 + (64.0 - rank as f64) / 64.0 - bm.min(0.0) * 0.001;
+            rank += 1;
+            if rank == 64 {
+                break;
             }
         }
     }
 
     // Optional dense recall. Cosine contributes ranking evidence, never
-    // visibility: the support filter below is applied to every candidate.
+    // visibility. The dense shortlist is likewise drawn only after the support
+    // eligibility filter, so private dense neighbors cannot crowd out visible
+    // facts before take(24).
     if let Some(qv) = crate::embed::embed_query(query) {
         let mut dense: Vec<(String, f32)> = Vec::new();
-        for fact in facts.iter().filter(|f| f.staleness_tier == "hot") {
+        for fact in facts
+            .iter()
+            .filter(|f| admissible.contains(&f.fact_id) && f.staleness_tier == "hot")
+        {
             if let Some(v) = fact.embedding.as_deref().and_then(decode_vector) {
                 let sim = crate::embed::dot(&qv, &v);
                 if sim > 0.15 {
@@ -205,81 +324,38 @@ pub fn search_facts(
         }
     }
 
-    let mut candidates: Vec<(FactRow, f64)> = Vec::new();
-    let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
+    let mut visible: Vec<(FactRow, f64, Vec<String>)> = Vec::new();
     for fact in facts {
-        if constrain_to_mentioned_entities
-            && !entity_hit_ids.contains(&fact.subject_entity_id)
-            && !fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
-        {
-            // A query that names a known entity is about that entity. Dense
-            // recall is deliberately broad and would otherwise import
-            // structurally similar facts about other people — including an
-            // unrelated conflicted pair — into both the result set and its
-            // conflict status.
+        if !admissible.contains(&fact.fact_id) {
             continue;
         }
         let Some(score) = scores.get(&fact.fact_id).copied() else { continue };
-        if fact.valid_from_epoch > as_of_epoch {
-            continue;
-        }
-        if let Some(until) = fact.valid_until_epoch {
-            if as_of_epoch >= until {
-                continue;
-            }
-        }
-        let historical_valid_archived = fact.staleness_tier == "archived"
-            && fact.valid_until_epoch.is_some_and(|until| as_of_epoch < until);
-        if !include_archived && fact.staleness_tier != "hot" && !historical_valid_archived {
-            continue;
-        }
-        candidates.push((fact, score));
-    }
-
-    let fact_ids: Vec<String> = candidates.iter().map(|(f, _)| f.fact_id.clone()).collect();
-    let supports = supports_by_fact(store, &fact_ids)?;
-    let mut names_needed = Vec::new();
-    let mut visible: Vec<(FactRow, f64, Vec<String>)> = Vec::new();
-    for (fact, score) in candidates {
-        let mut citations = Vec::new();
-        if let Some(rows) = supports.get(&fact.fact_id) {
-            for (passage, revision) in rows {
-                if eligible.contains_key(revision) {
-                    let token = crate::citation::token_for(passage);
-                    if citation_exists(store, passage, &token)? && !citations.contains(&token) {
-                        citations.push(token);
-                    }
-                }
-            }
-        }
-        if citations.is_empty() {
-            // Fail closed: no currently eligible Tier-1 support means the
-            // durable fact is invisible regardless of lexical or dense score.
-            continue;
-        }
-        names_needed.push(fact.subject_entity_id.clone());
+        let citations = citations_by_fact.get(&fact.fact_id).cloned().unwrap_or_default();
         visible.push((fact, score, citations));
     }
-    names_needed.sort();
-    names_needed.dedup();
-    let names = entity_names(store, &names_needed)?;
+    visible = apply_scope_overlay(visible, scope);
 
     visible.sort_by(|a, b| {
         b.1.total_cmp(&a.1)
             .then(b.0.valid_from_epoch.cmp(&a.0.valid_from_epoch))
             .then(a.0.fact_id.cmp(&b.0.fact_id))
     });
-    let limit = top_k.clamp(1, 50);
-    visible.truncate(limit);
 
+    // Conflict detection is a property of the eligible slot, not of the display
+    // window. In particular top_k = 1 cannot hide a known contradiction.
     let mut conflict = false;
     for i in 0..visible.len() {
         for j in i + 1..visible.len() {
             let a = &visible[i].0;
             let b = &visible[j].0;
-            if a.slot_cardinality == "single"
+            let same_claim = if scope.is_empty() {
+                a.claim_slot == b.claim_slot
+            } else {
+                logical_slot(a) == logical_slot(b)
+            };
+            if same_claim
+                && a.slot_cardinality == "single"
                 && b.slot_cardinality == "single"
-                && a.claim_slot == b.claim_slot
                 && matches!(a.status.as_str(), "active" | "conflicted")
                 && matches!(b.status.as_str(), "active" | "conflicted")
                 && normalize_object_text(&a.object_text) != normalize_object_text(&b.object_text)
@@ -288,6 +364,13 @@ pub fn search_facts(
             }
         }
     }
+
+    let limit = top_k.clamp(1, 50);
+    visible.truncate(limit);
+    let mut names_needed: Vec<String> = visible.iter().map(|(f, _, _)| f.subject_entity_id.clone()).collect();
+    names_needed.sort();
+    names_needed.dedup();
+    let names = entity_names(store, &names_needed)?;
 
     let hits: Vec<FactHit> = visible
         .into_iter()

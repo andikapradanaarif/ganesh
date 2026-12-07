@@ -11,6 +11,7 @@ use crate::store::StoreError;
 pub(crate) mod ground;
 pub mod lifecycle;
 pub mod query;
+pub(crate) mod timeline;
 pub mod write;
 #[cfg(test)]
 mod tests;

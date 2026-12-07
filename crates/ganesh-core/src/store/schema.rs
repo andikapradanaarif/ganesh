@@ -130,7 +130,7 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS facts (
                fact_id TEXT PRIMARY KEY,
-               idempotency_key TEXT NOT NULL UNIQUE,
+               idempotency_key TEXT NOT NULL,
                project TEXT NOT NULL,
                scope TEXT NOT NULL DEFAULT '',
                subject_entity_id TEXT NOT NULL REFERENCES entities(entity_id),
@@ -150,7 +150,16 @@ impl Store {
                staleness_tier TEXT NOT NULL DEFAULT 'hot',
                extractor_id TEXT NOT NULL DEFAULT 'manual',
                created_at TEXT NOT NULL,
-               embedding BLOB
+               embedding BLOB,
+               UNIQUE(project, idempotency_key)
+             );
+             CREATE TABLE IF NOT EXISTS fact_idempotency_keys (
+               project TEXT NOT NULL,
+               idempotency_key TEXT NOT NULL,
+               fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               payload_hash TEXT NOT NULL,
+               created_at TEXT NOT NULL,
+               PRIMARY KEY (project, idempotency_key)
              );
              CREATE TABLE IF NOT EXISTS fact_supports (
                fact_id TEXT NOT NULL REFERENCES facts(fact_id),
@@ -161,6 +170,59 @@ impl Store {
                PRIMARY KEY (fact_id, passage_id, span_start, span_end)
              );",
         )?;
+
+        // SQLite cannot drop a column-level UNIQUE constraint in place. Facts
+        // are new in M3.5-B, but stores created by an early revision of this
+        // branch may already carry the global-idempotency shape; rebuild that
+        // table once into project-scoped uniqueness while preserving every
+        // durable row. Dependent fact_supports rows reference the table by
+        // name, so the standard rename/copy/rename migration retains them.
+        let facts_ddl: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'facts'", [], |r| r.get(0))
+            .ok();
+        if facts_ddl.as_deref().is_some_and(|sql| sql.contains("idempotency_key TEXT NOT NULL UNIQUE")) {
+            let foreign_keys_were_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 0;
+            conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+            let migration = conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 DROP TABLE IF EXISTS facts_new;
+                 CREATE TABLE facts_new (
+                   fact_id TEXT PRIMARY KEY,
+                   idempotency_key TEXT NOT NULL,
+                   project TEXT NOT NULL,
+                   scope TEXT NOT NULL DEFAULT '',
+                   subject_entity_id TEXT NOT NULL REFERENCES entities(entity_id),
+                   predicate TEXT NOT NULL,
+                   object_text TEXT NOT NULL,
+                   object_entity_id TEXT REFERENCES entities(entity_id),
+                   slot_cardinality TEXT NOT NULL DEFAULT 'multi',
+                   claim_slot TEXT NOT NULL,
+                   valid_from TEXT NOT NULL,
+                   valid_from_epoch INTEGER NOT NULL,
+                   valid_until TEXT,
+                   valid_until_epoch INTEGER,
+                   last_confirmed_at TEXT NOT NULL,
+                   authority INTEGER NOT NULL DEFAULT 0,
+                   status TEXT NOT NULL DEFAULT 'active',
+                   supersedes_fact_id TEXT REFERENCES facts(fact_id),
+                   staleness_tier TEXT NOT NULL DEFAULT 'hot',
+                   extractor_id TEXT NOT NULL DEFAULT 'manual',
+                   created_at TEXT NOT NULL,
+                   embedding BLOB,
+                   UNIQUE(project, idempotency_key)
+                 );
+                 INSERT INTO facts_new SELECT * FROM facts;
+                 DROP TABLE facts;
+                 ALTER TABLE facts_new RENAME TO facts;
+                 COMMIT;",
+            );
+            if let Err(err) = migration {
+                let _ = conn.execute_batch("ROLLBACK");
+                conn.execute_batch(if foreign_keys_were_on { "PRAGMA foreign_keys=ON" } else { "PRAGMA foreign_keys=OFF" })?;
+                return Err(err.into());
+            }
+            conn.execute_batch(if foreign_keys_were_on { "PRAGMA foreign_keys=ON" } else { "PRAGMA foreign_keys=OFF" })?;
+        }
         // Derived retrieval state and hot-path indexes are created up front so
         // incremental write-time indexing (issue #228) always has its target
         // tables ready — the write transaction cannot fail halfway through

@@ -212,20 +212,22 @@ fn project_scoped_entities_do_not_leak_across_projects() {
 
 
 #[test]
-fn fact_scope_does_not_override_tier1_support_eligibility() {
+fn fact_scope_is_enforced_independently_of_tier1_support_eligibility() {
     let (_d, mut store) = test_store();
-    // Unscoped Tier-1 evidence is eligible in every scoped read. It can ground
-    // a scoped fact, and visibility afterward remains support-derived rather
-    // than becoming a second fact-local scope policy.
+    // Unscoped Tier-1 evidence is eligible in every scoped read and may ground
+    // a scoped fact, but the derived fact itself is admitted only for its own
+    // scope (or, when unscoped, as the base belief for every scope).
     imp(&mut store, entry("rs-global", "scope-article", "alpha", "2026-01-01"), "Alice uses Postgres.");
     let (pid, text) = passage(&store, "rs-global");
     let mut sp = spec("scoped-fact", "Postgres", "single", "2026-01-01", vec![support(&pid, &text, "Alice uses Postgres")]);
     sp.predicate = "primary_db".into();
     sp.scope = "prod".into();
     upsert_fact(&mut store, &sp).unwrap();
-    let out = search_facts(&store, &projects(), "Alice primary_db", "2026-01-15", "staging", false, 10).unwrap();
-    assert_eq!(out.status, "ok", "globally eligible support remains visible in every read scope");
-    assert_eq!(out.facts[0].scope, "prod");
+    let staging = search_facts(&store, &projects(), "Alice primary_db", "2026-01-15", "staging", false, 10).unwrap();
+    assert_eq!(staging.status, "insufficient_context", "a prod fact must not leak into staging merely because its evidence is unscoped");
+    let prod = search_facts(&store, &projects(), "Alice primary_db", "2026-01-15", "prod", false, 10).unwrap();
+    assert_eq!(prod.status, "ok");
+    assert_eq!(prod.facts[0].scope, "prod");
 }
 
 #[test]
@@ -320,4 +322,261 @@ fn audience_write_is_normalized_and_schema_reopen_is_idempotent() {
     assert_eq!(reopened.conn.query_row(
         "SELECT COUNT(*) FROM revision_audiences WHERE revision = 'ra'", [], |r| r.get::<_, i64>(0),
     ).unwrap(), 2);
+}
+
+#[test]
+fn scoped_correction_overlays_base_belief_without_retracting_other_scopes() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("scp", "scope-correction", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin.");
+    let (pid, text) = passage(&store, "scp");
+    upsert_fact(&mut store, &spec("base", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    let mut correction = spec("prod-correction", "Berlin", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Berlin")]);
+    correction.scope = "prod".into();
+    upsert_fact(&mut store, &correction).unwrap();
+
+    let prod = search_facts(&store, &projects(), "Alice lives_in", "2026-02-15", "prod", false, 10).unwrap();
+    assert_eq!(prod.status, "ok");
+    assert_eq!(prod.facts.len(), 1, "scoped correction must overlay the base belief, got {:?}", prod.facts);
+    assert_eq!(prod.facts[0].object, "Berlin");
+
+    let staging = search_facts(&store, &projects(), "Alice lives_in", "2026-02-15", "staging", false, 10).unwrap();
+    assert_eq!(staging.status, "ok");
+    assert_eq!(staging.facts.len(), 1);
+    assert_eq!(staging.facts[0].object, "Paris", "prod-only correction must not retract staging truth");
+
+    imp(&mut store, entry("scp-global", "scope-global-correction", "alpha", "2026-03-01"), "Alice lives in Madrid.");
+    let (pg, tg) = passage(&store, "scp-global");
+    upsert_fact(&mut store, &spec("global-correction", "Madrid", "single", "2026-03-01", vec![support(&pg, &tg, "Alice lives in Madrid")])).unwrap();
+    for read_scope in ["prod", "staging"] {
+        let current = search_facts(&store, &projects(), "Alice lives_in", "2026-03-15", read_scope, false, 10).unwrap();
+        assert_eq!(current.facts.len(), 1);
+        assert_eq!(current.facts[0].object, "Madrid", "a newer unscoped correction applies in every scope");
+    }
+}
+
+#[test]
+fn out_of_order_write_repairs_preceding_valid_interval() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ooo", "out-of-order", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Rome. Alice lives in Berlin.");
+    let (pid, text) = passage(&store, "ooo");
+    upsert_fact(&mut store, &spec("paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    upsert_fact(&mut store, &spec("berlin", "Berlin", "single", "2026-03-01", vec![support(&pid, &text, "Alice lives in Berlin")])).unwrap();
+    upsert_fact(&mut store, &spec("rome", "Rome", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Rome")])).unwrap();
+
+    let feb = search_facts(&store, &projects(), "Alice lives_in", "2026-02-15", "", false, 10).unwrap();
+    assert_eq!(feb.status, "ok");
+    assert_eq!(feb.facts.len(), 1, "overlapping intervals leaked: {:?}", feb.facts);
+    assert_eq!(feb.facts[0].object, "Rome");
+    assert_eq!(feb.facts[0].valid_until.as_deref(), Some("2026-03-01"));
+    let jan = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(jan.facts[0].valid_until.as_deref(), Some("2026-02-01"), "Paris must end at Rome, not Berlin");
+}
+
+#[test]
+fn closed_conflict_interval_survives_resolution_and_later_update() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("conf", "conflict-line", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin. Alice lives in Rome. Alice lives in Madrid.");
+    let (pid, text) = passage(&store, "conf");
+    upsert_fact(&mut store, &spec("c-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    upsert_fact(&mut store, &spec("c-berlin", "Berlin", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Berlin")])).unwrap();
+    upsert_fact(&mut store, &spec("c-rome", "Rome", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Rome")])).unwrap();
+    upsert_fact(&mut store, &spec("c-madrid", "Madrid", "single", "2026-03-01", vec![support(&pid, &text, "Alice lives in Madrid")])).unwrap();
+
+    let t15 = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(t15.status, "conflicting_evidence");
+    assert_eq!(t15.facts.len(), 2);
+    assert!(t15.facts.iter().all(|f| f.valid_until.as_deref() == Some("2026-02-01")), "conflict closure was overwritten: {:?}", t15.facts);
+    let t25 = search_facts(&store, &projects(), "Alice lives_in", "2026-02-15", "", false, 10).unwrap();
+    assert_eq!(t25.facts.len(), 1);
+    assert_eq!(t25.facts[0].object, "Rome");
+    assert_eq!(t25.facts[0].valid_until.as_deref(), Some("2026-03-01"));
+    let t35 = search_facts(&store, &projects(), "Alice lives_in", "2026-03-15", "", false, 10).unwrap();
+    assert_eq!(t35.facts.len(), 1);
+    assert_eq!(t35.facts[0].object, "Madrid");
+    assert_eq!(t35.facts[0].status, "active");
+}
+
+#[test]
+fn late_arriving_fact_can_ground_superseded_historical_evidence() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("hist1", "history", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let mut e2 = entry("hist2", "history", "alpha", "2026-03-01");
+    e2.effective_from = Some("2026-03-01".into());
+    e2.supersedes = Some("hist1".into());
+    e2.supersede_mode = "full".into();
+    imp(&mut store, e2, "Alice lives in Berlin.");
+    let (p1, t1) = passage(&store, "hist1");
+    let (p2, t2) = passage(&store, "hist2");
+    upsert_fact(&mut store, &spec("hist-new", "Berlin", "single", "2026-03-01", vec![support(&p2, &t2, "Alice lives in Berlin")])).unwrap();
+    // The correction is already current when this older fact is written. Its
+    // January evidence is nevertheless valid historical evidence at January.
+    upsert_fact(&mut store, &spec("hist-old", "Paris", "single", "2026-01-01", vec![support(&p1, &t1, "Alice lives in Paris")])).unwrap();
+    let jan = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(jan.facts.len(), 1);
+    assert_eq!(jan.facts[0].object, "Paris");
+    let mar = search_facts(&store, &projects(), "Alice lives_in", "2026-03-15", "", false, 10).unwrap();
+    assert_eq!(mar.facts[0].object, "Berlin");
+}
+
+#[test]
+fn idempotency_is_project_scoped_and_payload_covers_aliases() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ia", "idem-a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("ib", "idem-b", "beta", "2026-01-01"), "Alice lives in Rome.");
+    let (pa, ta) = passage(&store, "ia");
+    let (pb, tb) = passage(&store, "ib");
+    let alpha = spec("same-key", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Alice lives in Paris")]);
+    let mut beta = spec("same-key", "Rome", "single", "2026-01-01", vec![support(&pb, &tb, "Alice lives in Rome")]);
+    beta.project = "beta".into();
+    assert_eq!(upsert_fact(&mut store, &alpha).unwrap().status, "inserted");
+    assert_eq!(upsert_fact(&mut store, &beta).unwrap().status, "inserted", "same key in another project must be independent");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 2);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM fact_idempotency_keys"), 2);
+
+    let mut changed = alpha.clone();
+    changed.subject_aliases = vec!["Alfred".into()];
+    assert!(matches!(upsert_fact(&mut store, &changed), Err(StoreError::InvalidFact { .. })), "alias inputs are meaningful idempotency payload");
+}
+
+#[test]
+fn duplicate_merge_replays_are_durable_and_do_not_refresh_staleness() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("dm1", "dup1", "alpha", "2026-01-01"), "Alice visited Paris.");
+    imp(&mut store, entry("dm2", "dup2", "alpha", "2026-01-02"), "Alice visited Paris again.");
+    let (p1, t1) = passage(&store, "dm1");
+    let (p2, t2) = passage(&store, "dm2");
+    let mut first = spec("dm-original", "Paris", "multi", "2026-01-01", vec![support(&p1, &t1, "Alice visited Paris")]);
+    first.predicate = "visited_place".into();
+    let mut duplicate = spec("dm-merged", "Paris", "multi", "2026-01-02", vec![support(&p2, &t2, "Alice visited Paris")]);
+    duplicate.predicate = "visited_place".into();
+    let first_receipt = upsert_fact(&mut store, &first).unwrap();
+    let merged = upsert_fact(&mut store, &duplicate).unwrap();
+    assert_eq!(merged.status, "merged");
+    assert_eq!(merged.fact_id, first_receipt.fact_id);
+
+    assert_eq!(upsert_fact(&mut store, &first).unwrap().status, "already_present", "original write must replay even after merge added a support");
+    store.conn.execute("UPDATE facts SET last_confirmed_at = '2000-01-01T00:00:00Z' WHERE fact_id = ?1", params![first_receipt.fact_id]).unwrap();
+    let replay = upsert_fact(&mut store, &duplicate).unwrap();
+    assert_eq!(replay.status, "already_present", "a folded write needs its own durable idempotency receipt");
+    let confirmed: String = store.conn.query_row("SELECT last_confirmed_at FROM facts WHERE fact_id = ?1", params![first_receipt.fact_id], |r| r.get(0)).unwrap();
+    assert_eq!(confirmed, "2000-01-01T00:00:00Z", "replaying a merged write must not refresh staleness");
+}
+
+#[test]
+fn conflict_status_is_computed_before_top_k_truncation() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("tk", "topk-conflict", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin.");
+    let (pid, text) = passage(&store, "tk");
+    upsert_fact(&mut store, &spec("tk1", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    upsert_fact(&mut store, &spec("tk2", "Berlin", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Berlin")])).unwrap();
+    let out = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 1).unwrap();
+    assert_eq!(out.status, "conflicting_evidence");
+    assert_eq!(out.facts.len(), 1, "display truncation still applies even though status sees both facts");
+}
+
+#[test]
+fn broken_facts_fts_fails_closed_instead_of_silent_bm25_loss() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("fts", "fts", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "fts");
+    upsert_fact(&mut store, &spec("fts1", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    store.conn.execute("DROP TABLE facts_fts", []).unwrap();
+    assert!(search_facts(&store, &projects(), "lives_in", "2026-01-15", "", false, 10).is_err());
+}
+
+#[test]
+fn ineligible_cross_project_facts_cannot_crowd_out_bm25_recall() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("crowd-a", "crowd-a", "alpha", "2026-01-01"), "Alpha evidence mentions relational storage.");
+    imp(&mut store, entry("crowd-b", "crowd-b", "beta", "2026-01-01"), "Beta evidence mentions relational storage.");
+    let (pa, ta) = passage(&store, "crowd-a");
+    let (pb, tb) = passage(&store, "crowd-b");
+    let beta_support = support(&pb, &tb, "relational storage");
+    for i in 0..80 {
+        let mut sp = spec(&format!("beta-crowd-{i}"), "PostgreSQL", "multi", "2026-01-01", vec![beta_support.clone()]);
+        sp.project = "beta".into();
+        sp.subject = format!("Person{i:03}");
+        sp.subject_aliases = vec![];
+        sp.predicate = "primary database choice".into();
+        upsert_fact(&mut store, &sp).unwrap();
+    }
+    let mut alpha = spec("alpha-target", "SQLite", "multi", "2026-01-01", vec![support(&pa, &ta, "relational storage")]);
+    alpha.predicate = "primary database choice".into();
+    alpha.subject = "Zzz alpha subject".into();
+    alpha.subject_aliases = vec![];
+    upsert_fact(&mut store, &alpha).unwrap();
+
+    let out = search_facts(&store, &projects(), "primary database choice", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(out.status, "ok", "private beta facts crowded out the alpha fact: {out:?}");
+    assert_eq!(out.facts.len(), 1);
+    assert_eq!(out.facts[0].object, "SQLite");
+}
+
+#[test]
+fn embedder_model_swap_invalidates_and_refreshes_fact_embeddings() {
+    if !crate::embed::available() {
+        return;
+    }
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("emb", "emb", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "emb");
+    upsert_fact(&mut store, &spec("emb1", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    let dim = crate::embed::model_dim();
+    assert!(dim > 0);
+    let original_len: i64 = store.conn.query_row("SELECT length(embedding) FROM facts", [], |r| r.get(0)).unwrap();
+    assert_eq!(original_len as usize, dim * 4);
+
+    let stale_but_wellformed = vec![7u8; dim * 4];
+    store.conn.execute("UPDATE facts SET embedding = ?1", params![stale_but_wellformed]).unwrap();
+    store.conn.execute("INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('embed_model', 'foreign-model')", []).unwrap();
+    store.rebuild_index().unwrap();
+    let refreshed: Vec<u8> = store.conn.query_row("SELECT embedding FROM facts", [], |r| r.get(0)).unwrap();
+    assert_eq!(refreshed.len(), dim * 4, "stale fact embedding must be nulled and re-embedded");
+    assert_ne!(refreshed, vec![7u8; dim * 4], "a well-formed-width foreign-model vector must not survive model invalidation");
+}
+
+#[test]
+fn legacy_global_fact_idempotency_table_is_rebuilt_project_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE facts (
+               fact_id TEXT PRIMARY KEY,
+               idempotency_key TEXT NOT NULL UNIQUE,
+               project TEXT NOT NULL,
+               scope TEXT NOT NULL DEFAULT '',
+               subject_entity_id TEXT NOT NULL,
+               predicate TEXT NOT NULL,
+               object_text TEXT NOT NULL,
+               object_entity_id TEXT,
+               slot_cardinality TEXT NOT NULL DEFAULT 'multi',
+               claim_slot TEXT NOT NULL,
+               valid_from TEXT NOT NULL,
+               valid_from_epoch INTEGER NOT NULL,
+               valid_until TEXT,
+               valid_until_epoch INTEGER,
+               last_confirmed_at TEXT NOT NULL,
+               authority INTEGER NOT NULL DEFAULT 0,
+               status TEXT NOT NULL DEFAULT 'active',
+               supersedes_fact_id TEXT,
+               staleness_tier TEXT NOT NULL DEFAULT 'hot',
+               extractor_id TEXT NOT NULL DEFAULT 'manual',
+               created_at TEXT NOT NULL,
+               embedding BLOB
+             );
+             INSERT INTO facts VALUES (
+               'f-old','same-key','alpha','','e1','lives_in','Paris',NULL,'single','alpha|e1|lives_in|',
+               '2026-01-01',1767225600,NULL,NULL,'2026-01-01T00:00:00Z',0,'active',NULL,'hot','test','2026-01-01T00:00:00Z',NULL
+             );",
+        ).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let ddl: String = store.conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'facts'", [], |r| r.get(0),
+    ).unwrap();
+    assert!(!ddl.contains("idempotency_key TEXT NOT NULL UNIQUE"));
+    assert!(ddl.contains("UNIQUE(project, idempotency_key)"));
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts WHERE fact_id = 'f-old'"), 1);
 }

@@ -6,6 +6,7 @@ use super::*;
 use crate::store::{Store, StoreError};
 use rusqlite::{params, Connection};
 use super::ground::validate_supports;
+use super::timeline::apply_belief_revision_tx;
 
 fn display_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -155,6 +156,65 @@ fn normalized_input_supports(spec: &FactWriteSpec) -> Vec<(String, i64, i64, Str
     v
 }
 
+fn supports_subset(stored: &[(String, i64, i64, String)], requested: &[(String, i64, i64, String)]) -> bool {
+    requested.iter().all(|support| stored.contains(support))
+}
+
+fn sorted_norm_aliases(values: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = values.iter().map(|v| normalize_entity_key(v)).filter(|v| !v.is_empty()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Canonical replay payload. Idempotency covers every meaningful write input
+/// — including aliases and entity kind — while entity IDs remain derived
+/// implementation details. Supports are sorted byte-span tuples, never text.
+fn fact_payload_hash(spec: &FactWriteSpec) -> String {
+    let supports: Vec<serde_json::Value> = normalized_input_supports(spec)
+        .into_iter()
+        .map(|(passage_id, start, end, digest)| serde_json::json!([passage_id, start, end, digest]))
+        .collect();
+    let payload = serde_json::json!({
+        "project": spec.project,
+        "scope": spec.scope,
+        "subject": normalize_entity_key(&spec.subject),
+        "subject_aliases": sorted_norm_aliases(&spec.subject_aliases),
+        "entity_kind": display_name(&spec.entity_kind),
+        "predicate": spec.predicate,
+        "object_text": spec.object_text,
+        "object_entity": spec.object_entity.as_deref().map(normalize_entity_key),
+        "object_entity_aliases": sorted_norm_aliases(&spec.object_entity_aliases),
+        "slot_cardinality": spec.slot_cardinality,
+        "valid_from": spec.valid_from,
+        "authority": spec.authority,
+        "extractor_id": spec.extractor_id,
+        "supports": supports,
+    });
+    crate::citation::sha256_hex(payload.to_string().as_bytes())
+}
+
+fn load_fact_key_mapping_tx(conn: &Connection, project: &str, key: &str) -> Result<Option<(String, String)>, StoreError> {
+    match conn.query_row(
+        "SELECT fact_id, payload_hash FROM fact_idempotency_keys WHERE project = ?1 AND idempotency_key = ?2",
+        params![project, key],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ) {
+        Ok(row) => Ok(Some(row)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn insert_fact_key_mapping_tx(conn: &Connection, project: &str, key: &str, fact_id: &str, payload_hash: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO fact_idempotency_keys (project, idempotency_key, fact_id, payload_hash, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![project, key, fact_id, payload_hash, crate::types::now_rfc3339()],
+    )?;
+    Ok(())
+}
+
 fn load_fact_tx(conn: &Connection, fact_id: &str) -> Result<Option<FactRow>, StoreError> {
     let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE fact_id = ?1");
     match conn.query_row(&sql, params![fact_id], fact_from_row) {
@@ -164,9 +224,9 @@ fn load_fact_tx(conn: &Connection, fact_id: &str) -> Result<Option<FactRow>, Sto
     }
 }
 
-fn load_fact_by_key_tx(conn: &Connection, idempotency_key: &str) -> Result<Option<FactRow>, StoreError> {
-    let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE idempotency_key = ?1");
-    match conn.query_row(&sql, params![idempotency_key], fact_from_row) {
+fn load_fact_by_key_tx(conn: &Connection, project: &str, idempotency_key: &str) -> Result<Option<FactRow>, StoreError> {
+    let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE project = ?1 AND idempotency_key = ?2");
+    match conn.query_row(&sql, params![project, idempotency_key], fact_from_row) {
         Ok(row) => Ok(Some(row)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
@@ -311,7 +371,7 @@ fn insert_supports_tx(conn: &Connection, fact_id: &str, supports: &[FactSupportI
     Ok(())
 }
 
-fn audit_fact_tx(conn: &Connection, fact_id: &str, event: &str, detail: &str) -> Result<(), StoreError> {
+pub(crate) fn audit_fact_tx(conn: &Connection, fact_id: &str, event: &str, detail: &str) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
         params![crate::types::now_iso(), event, format!("fact:{fact_id}"), detail],
@@ -367,102 +427,6 @@ fn duplicate_match(
     None
 }
 
-fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) -> Result<(), StoreError> {
-    if new_fact.slot_cardinality != "single" {
-        return Ok(());
-    }
-    let sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND fact_id != ?2 AND status IN ('active','conflicted')
-         ORDER BY valid_from_epoch DESC, authority DESC, fact_id ASC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![new_fact.claim_slot, new_fact.fact_id], fact_from_row)?;
-    let existing: Vec<FactRow> = rows.collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-    if existing.is_empty() {
-        return Ok(());
-    }
-    let max_epoch = existing.iter().map(|r| r.valid_from_epoch).max().unwrap_or(i64::MIN);
-    let max_authority = existing
-        .iter()
-        .filter(|r| r.valid_from_epoch == max_epoch)
-        .map(|r| r.authority)
-        .max()
-        .unwrap_or(i64::MIN);
-    let newer_wins = new_fact.valid_from_epoch > max_epoch
-        || (new_fact.valid_from_epoch == max_epoch && new_fact.authority > max_authority);
-    if newer_wins {
-        let predecessor = existing[0].fact_id.clone();
-        for old in &existing {
-            let next_status = if old.status == "active" { "superseded" } else { old.status.as_str() };
-            conn.execute(
-                "UPDATE facts SET status = ?2, valid_until = ?3, valid_until_epoch = ?4, staleness_tier = 'archived'
-                 WHERE fact_id = ?1",
-                params![old.fact_id, next_status, new_fact.valid_from, new_fact.valid_from_epoch],
-            )?;
-            audit_fact_tx(conn, &old.fact_id, "fact-superseded", &format!("superseded by {} in claim slot {}", new_fact.fact_id, new_fact.claim_slot))?;
-        }
-        conn.execute(
-            "UPDATE facts SET supersedes_fact_id = ?2 WHERE fact_id = ?1",
-            params![new_fact.fact_id, predecessor],
-        )?;
-        return Ok(());
-    }
-
-    if new_fact.valid_from_epoch == max_epoch && new_fact.authority == max_authority {
-        let contradicts = existing
-            .iter()
-            .any(|old| normalize_object_text(&old.object_text) != normalize_object_text(&new_fact.object_text));
-        if contradicts {
-            for old in &existing {
-                if normalize_object_text(&old.object_text) != normalize_object_text(&new_fact.object_text) {
-                    conn.execute(
-                        "UPDATE facts SET status = 'conflicted' WHERE fact_id = ?1",
-                        params![old.fact_id],
-                    )?;
-                    audit_fact_tx(conn, &old.fact_id, "fact-conflicted", &format!("contradicted by {} in claim slot {}", new_fact.fact_id, new_fact.claim_slot))?;
-                }
-            }
-            conn.execute(
-                "UPDATE facts SET status = 'conflicted' WHERE fact_id = ?1",
-                params![new_fact.fact_id],
-            )?;
-            audit_fact_tx(conn, &new_fact.fact_id, "fact-conflicted", &format!("contradicts concurrent evidence in claim slot {}", new_fact.claim_slot))?;
-        }
-        return Ok(());
-    }
-
-    // Late-arriving older or lower-authority evidence is retained as
-    // queryable history but never displaces the already-known newer belief.
-    let mut successors: Vec<FactRow> = existing
-        .iter()
-        .filter(|r| {
-            r.valid_from_epoch > new_fact.valid_from_epoch
-                || (r.valid_from_epoch == new_fact.valid_from_epoch && r.authority > new_fact.authority)
-        })
-        .cloned()
-        .collect();
-    successors.sort_by(|a, b| {
-        a.valid_from_epoch
-            .cmp(&b.valid_from_epoch)
-            .then(b.authority.cmp(&a.authority))
-            .then(a.fact_id.cmp(&b.fact_id))
-    });
-    if let Some(successor) = successors.first() {
-        conn.execute(
-            "UPDATE facts SET status = 'superseded', valid_until = ?2, valid_until_epoch = ?3, staleness_tier = 'archived'
-             WHERE fact_id = ?1",
-            params![new_fact.fact_id, successor.valid_from, successor.valid_from_epoch],
-        )?;
-        conn.execute(
-            "UPDATE facts SET supersedes_fact_id = ?2 WHERE fact_id = ?1 AND supersedes_fact_id IS NULL",
-            params![successor.fact_id, new_fact.fact_id],
-        )?;
-        audit_fact_tx(conn, &new_fact.fact_id, "fact-superseded", &format!("already superseded by {} in claim slot {}", successor.fact_id, new_fact.claim_slot))?;
-    }
-    Ok(())
-}
-
 /// Grounded durable fact upsert. The write is atomic: entity rows, fact row,
 /// byte-span supports, belief-revision transitions, derived FTS row, embedding
 /// and audit records commit together or not at all.
@@ -497,6 +461,8 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         .ok_or_else(|| invalid_fact(format!("valid_from must be valid ISO chronology, got {valid_from:?}")))?;
     let mut normalized_spec = spec.clone();
     normalized_spec.valid_from = Some(valid_from.clone());
+    let payload_hash = fact_payload_hash(&normalized_spec);
+    let input_supports = normalized_input_supports(&normalized_spec);
 
     let duplicate_texts = [normalized_spec.object_text.clone()];
     let duplicate_vector = crate::embed::embed_batch(&duplicate_texts).and_then(|v| v.into_iter().next());
@@ -519,11 +485,9 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     };
     let claim_slot = format!("{}|{}|{}|{}", spec.project, subject_id, spec.predicate, spec.scope);
 
-    if let Some(existing) = load_fact_by_key_tx(&tx, &spec.idempotency_key)? {
-        let identity_matches = existing.fact_id == fact_id
-            && same_fact_identity(&existing, &normalized_spec, &subject_id, object_id.as_deref())
-            && support_set_tx(&tx, &existing.fact_id)? == normalized_input_supports(&normalized_spec);
-        if !identity_matches {
+    if let Some((mapped_fact_id, expected_hash)) = load_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key)? {
+        let stored_supports = support_set_tx(&tx, &mapped_fact_id)?;
+        if expected_hash != payload_hash || !supports_subset(&stored_supports, &input_supports) {
             return Err(invalid_fact(format!(
                 "idempotency_key {:?} already exists with different fact payload",
                 spec.idempotency_key
@@ -531,7 +495,34 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         }
         return Ok(FactWriteReceipt {
             status: "already_present".to_string(),
-            fact_id,
+            fact_id: mapped_fact_id,
+            idempotency_key: spec.idempotency_key.clone(),
+            subject_entity_id: subject_id,
+            object_entity_id: object_id,
+            claim_slot,
+        });
+    }
+    // Compatibility with rows written before the separate receipt table
+    // existed: exact original writes may still be looked up from facts itself.
+    // The subset check is deliberate — later duplicate folds may have added
+    // supports without making the original replay a different write.
+    if let Some(existing) = load_fact_by_key_tx(&tx, &spec.project, &spec.idempotency_key)? {
+        let stored_supports = support_set_tx(&tx, &existing.fact_id)?;
+        let identity_matches = existing.fact_id == fact_id
+            && same_fact_identity(&existing, &normalized_spec, &subject_id, object_id.as_deref())
+            && supports_subset(&stored_supports, &input_supports);
+        if !identity_matches {
+            return Err(invalid_fact(format!(
+                "idempotency_key {:?} already exists with different fact payload",
+                spec.idempotency_key
+            )));
+        }
+        insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
+        tx.commit()?;
+        store.note_content_mutation();
+        return Ok(FactWriteReceipt {
+            status: "already_present".to_string(),
+            fact_id: existing.fact_id,
             idempotency_key: spec.idempotency_key.clone(),
             subject_entity_id: subject_id,
             object_entity_id: object_id,
@@ -540,7 +531,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     }
 
     let sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND status IN ('active','conflicted')
+        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND status IN ('active','conflicted') AND valid_until_epoch IS NULL
          ORDER BY valid_from_epoch DESC, authority DESC, fact_id ASC"
     );
     let mut stmt = tx.prepare(&sql)?;
@@ -565,6 +556,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             params![existing.fact_id, now],
         )?;
         refresh_fact_index_tx(&tx, &existing.fact_id)?;
+        insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
         audit_fact_tx(&tx, &existing.fact_id, "fact-merged", &format!("merged duplicate write {} into {}", spec.idempotency_key, existing.fact_id))?;
         tx.commit()?;
         store.note_content_mutation();
@@ -605,6 +597,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             fact_vector.as_deref().map(encode_vector),
         ],
     )?;
+    insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &fact_id, &payload_hash)?;
     insert_supports_tx(&tx, &fact_id, &normalized_spec.supports)?;
     let inserted = load_fact_tx(&tx, &fact_id)?.ok_or_else(|| invalid_fact("inserted fact could not be reloaded"))?;
     apply_belief_revision_tx(&tx, &inserted)?;

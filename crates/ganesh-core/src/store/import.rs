@@ -614,6 +614,11 @@ impl Store {
             let stale = dim_stored != Some(dim_now) || model_stored.as_deref() != Some(model_now.as_str());
             if stale && dim_now > 0 {
                 self.conn.execute("DELETE FROM embeddings", [])?;
+                // Fact embeddings are derived from the same embedder identity
+                // even though they live on durable fact rows. Nulling only the
+                // derived vector preserves the durable belief while forcing a
+                // refresh through fill_missing_fact_embeddings_conn below.
+                self.conn.execute("UPDATE facts SET embedding = NULL", [])?;
                 // The validity watermark is written ONLY after all rows are
                 // present below — writing it here would let a crash mid-batch
                 // leave correct-looking watermarks over partial embeddings

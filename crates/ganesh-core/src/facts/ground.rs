@@ -1,6 +1,6 @@
 //! Deterministic write-time byte-span grounding validation. Supports are
-//! accepted only when they anchor into immutable, currently eligible Tier-1
-//! passages in the fact's own project/scope context.
+//! accepted only when they anchor into immutable Tier-1 passages eligible at
+//! the fact's valid time in the fact's own project/scope context.
 
 use super::*;
 use crate::store::{Store, StoreError};
@@ -15,10 +15,8 @@ pub(crate) fn validate_supports(store: &Store, spec: &FactWriteSpec) -> Result<V
         return Err(invalid_fact("ungrounded fact: at least one byte-span support is required"));
     }
     let projects = vec![spec.project.clone()];
-    let as_of = crate::types::now_iso();
-    // Write/read parity: grounding means the support is not merely visible
-    // but currently eligible in exactly the dependent fact's scope.
-    let eligible = crate::store::eligible_revisions(store, &projects, &as_of, &spec.scope)?;
+    let now = crate::types::now_iso();
+    let mut eligibility_cache: std::collections::HashMap<String, std::collections::HashMap<String, crate::store::RevisionMeta>> = std::collections::HashMap::new();
     let mut out = Vec::new();
     for input in &spec.supports {
         let row = match store.conn.query_row(
@@ -41,10 +39,31 @@ pub(crate) fn validate_supports(store: &Store, spec: &FactWriteSpec) -> Result<V
                 input.passage_id
             )));
         }
+        // Historical writes are evaluated at the fact's valid time (or, when
+        // valid_from is being defaulted, at the supporting revision's own
+        // occurred_at). A correction that becomes effective later therefore
+        // does not make older evidence impossible to ground, while revocations,
+        // deletions and project invisibility remain fail-closed because they
+        // are not resurrected by an earlier as_of.
+        let grounding_as_of = spec
+            .valid_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| occurred_at.clone())
+            .unwrap_or_else(|| now.clone());
+        if !eligibility_cache.contains_key(&grounding_as_of) {
+            let eligible = crate::store::eligible_revisions(store, &projects, &grounding_as_of, &spec.scope)?;
+            eligibility_cache.insert(grounding_as_of.clone(), eligible);
+        }
+        let eligible = eligibility_cache
+            .get(&grounding_as_of)
+            .ok_or_else(|| invalid_fact("internal grounding eligibility cache miss"))?;
         if !eligible.contains_key(&revision) {
             return Err(invalid_fact(format!(
-                "support passage {} is not currently eligible in project {} and scope {:?}",
-                input.passage_id, spec.project, spec.scope
+                "support passage {} is not eligible in project {} and scope {:?} at fact valid time {}",
+                input.passage_id, spec.project, spec.scope, grounding_as_of
             )));
         }
         if input.span_start >= input.span_end || input.span_end > text.len() {
