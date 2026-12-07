@@ -210,3 +210,24 @@ fn same_time_duplicate_does_not_attach_to_later_reinstated_value() {
     let mar = search_facts(&store, &caller, "Alice lives_in", "2026-03-15", "", false, 10).unwrap();
     assert_eq!(mar.facts.iter().find(|f| f.fact_id == march.fact_id).unwrap().citations.len(), 1);
 }
+
+#[test]
+fn cross_project_alias_collision_does_not_hide_shared_fact() {
+    let (_d, mut store) = test_store();
+    let mut shared = entry("alias-shared-r", "alias-shared", "alpha", "2026-01-01");
+    shared.audience = "beta".into();
+    imp(&mut store, shared, "Alice lives in Paris.");
+    let (pa, ta) = passage(&store, "alias-shared-r");
+    upsert_fact(&mut store, &spec("alias-shared-fact", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Alice lives in Paris")])).unwrap();
+
+    imp(&mut store, entry("alias-beta-r", "alias-beta-local", "beta", "2026-01-01"), "Alice likes coffee.");
+    let (pb, tb) = passage(&store, "alias-beta-r");
+    let mut local = spec("alias-beta-local-fact", "coffee", "multi", "2026-01-01", vec![support(&pb, &tb, "Alice likes coffee")]);
+    local.project = "beta".into();
+    local.predicate = "likes".into();
+    upsert_fact(&mut store, &local).unwrap();
+
+    let beta = vec!["beta".to_string()];
+    let out = search_facts(&store, &beta, "Al lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert!(out.facts.iter().any(|f| f.object == "Paris"), "shared alpha fact hidden by beta-local Al alias: {out:?}");
+}

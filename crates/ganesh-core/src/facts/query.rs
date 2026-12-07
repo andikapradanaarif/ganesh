@@ -143,21 +143,6 @@ fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) 
     include_archived || fact.staleness_tier == "hot" || historical_valid_archived
 }
 
-fn fact_matches_query_entity_text(
-    fact: &FactRow,
-    names: &HashMap<String, String>,
-    query_tokens: &[String],
-) -> bool {
-    names
-        .get(&fact.subject_entity_id)
-        .is_some_and(|name| phrase_contained(query_tokens, &phrase_tokens(name)))
-        || fact.object_entity_id.as_ref().is_some_and(|id| {
-            names
-                .get(id)
-                .is_some_and(|name| phrase_contained(query_tokens, &phrase_tokens(name)))
-        })
-}
-
 /// Search durable facts without altering the frozen passage-retrieval
 /// surface. Project containment is enforced first; support eligibility then
 /// remains necessary for every returned fact, so revocation, supersession,
@@ -281,32 +266,26 @@ pub fn search_facts(
         .collect();
 
     // Display admissibility is narrower than belief-state admissibility: it
-    // applies staleness and the entity constraint. When a caller-local entity
-    // is mentioned, also accept the canonical display names of support-visible
-    // entities. Shared Tier-1 evidence can legitimately expose a fact whose
-    // project-local entity row belongs to another project; treating the
-    // caller-local ID match as the only possible identity would let a local
-    // namesake hide that shared fact.
-    let mut entity_ids_needed: Vec<String> = Vec::new();
-    for (fact, _) in &belief_rows {
-        entity_ids_needed.push(fact.subject_entity_id.clone());
-        if let Some(id) = &fact.object_entity_id {
-            entity_ids_needed.push(id.clone());
-        }
-    }
-    entity_ids_needed.sort();
-    entity_ids_needed.dedup();
-    let candidate_entity_names = entity_names(store, &entity_ids_needed)?;
+    // applies staleness and, for caller-home projects only, the project-local
+    // entity constraint. Entity IDs and aliases are deliberately project-local,
+    // so they are a precision constraint only where the caller owns that
+    // identity namespace. They must never be a hard visibility constraint for
+    // a foreign-project fact whose Tier-1 support was explicitly shared and is
+    // already caller-visible; otherwise an unrelated same-name local entity
+    // (or alias) can hide legitimate cross-project memory. Foreign-project
+    // entity matches remain ranking evidence through normal fact text recall,
+    // never an authorization decision.
     let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
     let mut admissible = HashSet::new();
     for (fact, _) in &belief_rows {
         if !temporally_visible(fact, as_of_epoch, include_archived) {
             continue;
         }
+        let caller_home_fact = caller_projects.iter().any(|project| project == &fact.project);
         if constrain_to_mentioned_entities
+            && caller_home_fact
             && !entity_hit_ids.contains(&fact.subject_entity_id)
             && !fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
-            && !fact_matches_query_entity_text(fact, &candidate_entity_names, &query_tokens)
         {
             continue;
         }
