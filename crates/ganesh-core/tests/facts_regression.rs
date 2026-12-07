@@ -2,7 +2,7 @@ use ganesh_core::facts::{
     archive_stale_facts, search_facts, sha256_span_prefix, upsert_fact, FactSupportInput,
     FactWriteSpec, StalenessPolicy,
 };
-use ganesh_core::store::{revision_passages, Store};
+use ganesh_core::store::{revision_passages, revoke, Store};
 use ganesh_core::types::ManifestEntry;
 
 fn entry(revision: &str, article: &str, project: &str, occurred_at: &str) -> ManifestEntry {
@@ -144,4 +144,69 @@ fn conflict_detection_does_not_depend_on_query_recall() {
     upsert_fact(&mut store, &spec("recall-c2", "Berlin", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Berlin")])).unwrap();
     let out = search_facts(&store, &["alpha".to_string()], "Paris", "2026-01-15", "", false, 10).unwrap();
     assert_eq!(out.status, "conflicting_evidence", "non-recalled conflict mate was invisible to status: {out:?}");
+}
+
+#[test]
+fn late_duplicate_merges_support_into_closed_historical_canonical_fact() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("paris-r1", "paris-one", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("berlin-r", "berlin", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+    imp(&mut store, entry("paris-r2", "paris-two", "alpha", "2026-01-01"), "Independent evidence: Alice lives in Paris.");
+
+    let (p1, t1) = passage(&store, "paris-r1");
+    let (pb, tb) = passage(&store, "berlin-r");
+    let (p2, t2) = passage(&store, "paris-r2");
+    let first = upsert_fact(
+        &mut store,
+        &spec("paris-original", "Paris", "single", "2026-01-01", vec![support(&p1, &t1, "Alice lives in Paris")]),
+    ).unwrap();
+    upsert_fact(
+        &mut store,
+        &spec("berlin-correction", "Berlin", "single", "2026-02-01", vec![support(&pb, &tb, "Alice lives in Berlin")]),
+    ).unwrap();
+
+    let late = upsert_fact(
+        &mut store,
+        &spec("paris-independent-late", "Paris", "single", "2026-01-01", vec![support(&p2, &t2, "Alice lives in Paris")]),
+    ).unwrap();
+    assert_eq!(late.status, "merged", "late same-time duplicate must not create a zero-length duplicate row");
+    assert_eq!(late.fact_id, first.fact_id);
+
+    let caller = ["alpha".to_string()];
+    let historical = search_facts(&store, &caller, "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    let paris = historical.facts.iter().find(|f| f.object == "Paris").expect("historical Paris fact");
+    assert_eq!(paris.citations.len(), 2, "independent late support must reinforce the canonical historical fact: {historical:?}");
+
+    revoke(&store, "paris-r1", "alpha").unwrap();
+    let after_revoke = search_facts(&store, &caller, "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    let paris = after_revoke.facts.iter().find(|f| f.object == "Paris").expect("independent support must keep historical fact visible");
+    assert_eq!(paris.citations.len(), 1, "revoking one support must leave the independent support: {after_revoke:?}");
+}
+
+#[test]
+fn same_time_duplicate_does_not_attach_to_later_reinstated_value() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cycle-p1", "cycle-p1", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("cycle-b", "cycle-b", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+    imp(&mut store, entry("cycle-p3", "cycle-p3", "alpha", "2026-03-01"), "Alice lives in Paris again.");
+    imp(&mut store, entry("cycle-p1-late", "cycle-p1-late", "alpha", "2026-01-01"), "Independent evidence: Alice lives in Paris.");
+
+    let (p1, t1) = passage(&store, "cycle-p1");
+    let (pb, tb) = passage(&store, "cycle-b");
+    let (p3, t3) = passage(&store, "cycle-p3");
+    let (pl, tl) = passage(&store, "cycle-p1-late");
+    let january = upsert_fact(&mut store, &spec("cycle-jan", "Paris", "single", "2026-01-01", vec![support(&p1, &t1, "Alice lives in Paris")])).unwrap();
+    upsert_fact(&mut store, &spec("cycle-feb", "Berlin", "single", "2026-02-01", vec![support(&pb, &tb, "Alice lives in Berlin")])).unwrap();
+    let march = upsert_fact(&mut store, &spec("cycle-mar", "Paris", "single", "2026-03-01", vec![support(&p3, &t3, "Alice lives in Paris again")])).unwrap();
+    assert_ne!(january.fact_id, march.fact_id);
+
+    let late = upsert_fact(&mut store, &spec("cycle-jan-late", "Paris", "single", "2026-01-01", vec![support(&pl, &tl, "Alice lives in Paris")])).unwrap();
+    assert_eq!(late.status, "merged");
+    assert_eq!(late.fact_id, january.fact_id, "January evidence must not reinforce the distinct March Paris interval");
+
+    let caller = ["alpha".to_string()];
+    let jan = search_facts(&store, &caller, "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(jan.facts.iter().find(|f| f.fact_id == january.fact_id).unwrap().citations.len(), 2);
+    let mar = search_facts(&store, &caller, "Alice lives_in", "2026-03-15", "", false, 10).unwrap();
+    assert_eq!(mar.facts.iter().find(|f| f.fact_id == march.fact_id).unwrap().citations.len(), 1);
 }

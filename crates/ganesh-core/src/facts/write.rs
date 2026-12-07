@@ -371,6 +371,47 @@ fn insert_supports_tx(conn: &Connection, fact_id: &str, supports: &[FactSupportI
     Ok(())
 }
 
+fn merge_duplicate_into_fact_tx(
+    conn: &Connection,
+    existing: &FactRow,
+    normalized_spec: &FactWriteSpec,
+    fact_vector: Option<&[f32]>,
+    payload_hash: &str,
+    now: &str,
+) -> Result<(), StoreError> {
+    insert_supports_tx(conn, &existing.fact_id, &normalized_spec.supports)?;
+    if existing.embedding.is_none() && fact_vector.is_some() {
+        conn.execute(
+            "UPDATE facts SET embedding = ?2 WHERE fact_id = ?1",
+            params![existing.fact_id, fact_vector.map(encode_vector)],
+        )?;
+    }
+    // Closed historical intervals remain archived even when independent
+    // evidence arrives later: the merge reinforces the historical belief, it
+    // does not reopen or extend its valid-time interval. Open beliefs keep the
+    // existing reconfirmation semantics and become hot again.
+    if existing.valid_until_epoch.is_none() {
+        conn.execute(
+            "UPDATE facts SET last_confirmed_at = ?2, staleness_tier = 'hot' WHERE fact_id = ?1",
+            params![existing.fact_id, now],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE facts SET last_confirmed_at = ?2 WHERE fact_id = ?1",
+            params![existing.fact_id, now],
+        )?;
+    }
+    refresh_fact_index_tx(conn, &existing.fact_id)?;
+    insert_fact_key_mapping_tx(conn, &normalized_spec.project, &normalized_spec.idempotency_key, &existing.fact_id, payload_hash)?;
+    audit_fact_tx(
+        conn,
+        &existing.fact_id,
+        "fact-merged",
+        &format!("merged duplicate write {} into {}", normalized_spec.idempotency_key, existing.fact_id),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn audit_fact_tx(conn: &Connection, fact_id: &str, event: &str, detail: &str) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
@@ -543,21 +584,48 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         let texts: Vec<String> = current.iter().map(|row| row.object_text.clone()).collect();
         crate::embed::embed_batch(&texts)
     });
-    if let Some(existing) = duplicate_match(&current, &normalized_spec, duplicate_vector.as_deref(), object_vectors.as_deref()) {
-        insert_supports_tx(&tx, &existing.fact_id, &normalized_spec.supports)?;
-        if existing.embedding.is_none() && fact_vector.is_some() {
-            tx.execute(
-                "UPDATE facts SET embedding = ?2 WHERE fact_id = ?1",
-                params![existing.fact_id, fact_vector.as_deref().map(encode_vector)],
-            )?;
-        }
-        tx.execute(
-            "UPDATE facts SET last_confirmed_at = ?2, staleness_tier = 'hot' WHERE fact_id = ?1",
-            params![existing.fact_id, now],
+    // A same-valid-time duplicate takes precedence over any open same-object
+    // row. This matters after a value returns (Paris in January, Berlin in
+    // February, Paris again in March): evidence explicitly valid in January
+    // reinforces the closed January interval rather than being misattributed
+    // to the currently open March interval. Closed rows are included because
+    // historical beliefs can be reinforced after supersession. Zero-length
+    // rows are authority/duplicate losers, never canonical merge targets;
+    // ordering mirrors timeline canonicalization so legacy databases converge
+    // on the surviving winner.
+    let same_time_sql = format!(
+        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND valid_from_epoch = ?2
+         ORDER BY authority DESC, fact_id ASC"
+    );
+    let mut stmt = tx.prepare(&same_time_sql)?;
+    let rows = stmt.query_map(params![claim_slot, valid_from_epoch], fact_from_row)?;
+    let same_time: Vec<FactRow> = rows.collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|row| row.valid_until_epoch != Some(row.valid_from_epoch))
+        .collect();
+    drop(stmt);
+    let same_time_vectors = duplicate_vector.as_ref().and_then(|_| {
+        let texts: Vec<String> = same_time.iter().map(|row| row.object_text.clone()).collect();
+        crate::embed::embed_batch(&texts)
+    });
+    let mut duplicate_target = duplicate_match(
+        &same_time,
+        &normalized_spec,
+        duplicate_vector.as_deref(),
+        same_time_vectors.as_deref(),
+    );
+    if duplicate_target.is_none() {
+        duplicate_target = duplicate_match(&current, &normalized_spec, duplicate_vector.as_deref(), object_vectors.as_deref());
+    }
+    if let Some(existing) = duplicate_target {
+        merge_duplicate_into_fact_tx(
+            &tx,
+            &existing,
+            &normalized_spec,
+            fact_vector.as_deref(),
+            &payload_hash,
+            &now,
         )?;
-        refresh_fact_index_tx(&tx, &existing.fact_id)?;
-        insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
-        audit_fact_tx(&tx, &existing.fact_id, "fact-merged", &format!("merged duplicate write {} into {}", spec.idempotency_key, existing.fact_id))?;
         tx.commit()?;
         store.note_content_mutation();
         return Ok(FactWriteReceipt {

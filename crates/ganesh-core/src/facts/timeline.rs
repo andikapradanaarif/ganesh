@@ -8,6 +8,21 @@ use crate::store::StoreError;
 use rusqlite::{params, Connection};
 use super::write::audit_fact_tx;
 
+fn copy_supports_to_canonical_tx(conn: &Connection, from_fact: &str, canonical_fact: &str) -> Result<(), StoreError> {
+    if from_fact == canonical_fact {
+        return Ok(());
+    }
+    // Byte-span rows contain no quote text, so consolidating them is a pure
+    // evidence-preserving normalization. INSERT OR IGNORE makes repeated
+    // timeline recomputation idempotent.
+    conn.execute(
+        "INSERT OR IGNORE INTO fact_supports (fact_id, passage_id, span_start, span_end, span_digest)
+         SELECT ?2, passage_id, span_start, span_end, span_digest FROM fact_supports WHERE fact_id = ?1",
+        params![from_fact, canonical_fact],
+    )?;
+    Ok(())
+}
+
 fn update_timeline_row_tx(
     conn: &Connection,
     row: &FactRow,
@@ -97,10 +112,13 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
         // for the same belief. Keep one deterministic canonical row; distinct
         // objects at the same time/authority are the conflict set.
         let mut seen_objects = std::collections::HashSet::new();
+        let mut winner_by_object = std::collections::HashMap::new();
         let mut winners: Vec<FactRow> = Vec::new();
         let mut duplicates: Vec<FactRow> = Vec::new();
         for row in contenders {
-            if seen_objects.insert(normalize_object_text(&row.object_text)) {
+            let normalized = normalize_object_text(&row.object_text);
+            if seen_objects.insert(normalized.clone()) {
+                winner_by_object.insert(normalized, row.fact_id.clone());
                 winners.push(row);
             } else {
                 duplicates.push(row);
@@ -108,6 +126,11 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
         }
         let conflict = winners.len() > 1;
         let zero_until = group.first().map(|r| r.valid_from.clone());
+        for duplicate in &duplicates {
+            if let Some(canonical) = winner_by_object.get(&normalize_object_text(&duplicate.object_text)) {
+                copy_supports_to_canonical_tx(conn, &duplicate.fact_id, canonical)?;
+            }
+        }
         for loser in losers.iter().chain(duplicates.iter()) {
             update_timeline_row_tx(
                 conn,
