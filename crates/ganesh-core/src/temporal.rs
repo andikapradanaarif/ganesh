@@ -406,20 +406,19 @@ fn find_iso_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
     let bytes = lower.as_bytes();
     let mut i = 0usize;
     while i + 10 <= bytes.len() {
-        let seg = &lower[i..i + 10];
-        let b = seg.as_bytes();
+        let b = &bytes[i..i + 10];
         if b[4] == b'-' && b[7] == b'-'
             && b[0..4].iter().all(|c| c.is_ascii_digit())
             && b[5..7].iter().all(|c| c.is_ascii_digit())
             && b[8..10].iter().all(|c| c.is_ascii_digit())
         {
-            let m: u32 = seg[5..7].parse().ok()?;
-            let d: u32 = seg[8..10].parse().ok()?;
+            let m: u32 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
+            let d: u32 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
             if (1..=12).contains(&m) && (1..=31).contains(&d) {
                 let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
                 let after_ok = i + 10 >= bytes.len() || !bytes[i + 10].is_ascii_digit();
                 if before_ok && after_ok {
-                    let y = seg[0..4].parse().ok()?;
+                    let y = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
                     return Some((y, m, d, i));
                 }
             }
@@ -553,5 +552,12 @@ mod tests {
         assert_eq!(anchor_relative_dates("Yesterday we met", "2023-05-08"), "Yesterday [2023-05-07] we met");
         // "yesterdays" is not a word-boundary match
         assert_eq!(anchor_relative_dates("yesterdays news", "2023-05-08"), "yesterdays news");
+    }
+
+    #[test]
+    fn utf8_text_before_iso_date_does_not_panic() {
+        let text = "I’m anxious about travel before 2023-05-20";
+        let found = find_iso_date(&text.to_lowercase());
+        assert_eq!(found.map(|(y, m, d, _)| (y, m, d)), Some((2023, 5, 20)));
     }
 }
