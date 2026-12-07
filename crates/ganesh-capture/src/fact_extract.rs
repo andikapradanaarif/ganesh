@@ -353,6 +353,14 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
             return 2;
         }
     }
+    let since = match parsed.get("since") {
+        Some(s) if crate::proposal::parse_date_unix(s).is_some() => Some(s.to_string()),
+        Some(s) => {
+            eprintln!("error: --since must be a valid calendar date YYYY-MM-DD, got {s:?}");
+            return 2;
+        }
+        None => None,
+    };
     let nonempty_env = |name: &str| std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false);
     if apply && mode == "direct" && !nonempty_env("GANESH_REST_URL") {
         eprintln!("error: GANESH_REST_URL is required in direct mode");
@@ -362,10 +370,16 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
         eprintln!("error: GANESH_API_KEY is required in direct mode — writes authenticate by key and an empty key owns no projects");
         return 2;
     }
-    let sessions = match load_sessions(parsed) {
+    let mut sessions = match load_sessions(parsed) {
         Ok(v)=>v,
         Err(e)=>{eprintln!("error: {e}");return 2}
     };
+    let mut sessions_excluded_by_since = 0u64;
+    if let Some(cutoff) = &since {
+        let before = sessions.len() as u64;
+        sessions.retain(|session| session.occurred_at.as_str() >= cutoff.as_str());
+        sessions_excluded_by_since = before - sessions.len() as u64;
+    }
     let mut totals = Totals::default();
     let mut session_errors = Vec::new();
     let delay_ms: u64 = parsed.get("rpm-delay-ms").and_then(|v|v.parse().ok()).unwrap_or(0);
@@ -406,6 +420,7 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
         "profile": "facts",
         "project": project,
         "sessions_attempted": totals.sessions_attempted,
+        "sessions_excluded_by_since": sessions_excluded_by_since,
         "sessions_failed": totals.sessions_failed,
         "session_errors": session_errors,
         "proposed": totals.proposed,

@@ -96,16 +96,28 @@ for p in d['passages']:
         break
 print(json.dumps(out))
 "#);
-        let facts_reader = write_exe(dir.path(), "facts_reader.py", r#"#!/usr/bin/env python3
+        let payload_log = dir.path().join("reader-payloads.jsonl");
+        let facts_reader_body = r#"#!/usr/bin/env python3
 import sys,json
 d=json.load(sys.stdin)
+with open('__PAYLOAD_LOG__','a') as log:
+    log.write(json.dumps({
+        'retrieval_status':d.get('retrieval_status'),
+        'passage_count':len(d.get('passages',[])),
+        'passage_ids':[p.get('passage_id') for p in d.get('passages',[])],
+        'has_full_context':'full_context' in d,
+    })+'\n')
 if 'facts' in d:
     assert d['facts'], 'facts profile must deliver grounded facts when present'
     assert d['passages'], 'facts must never displace verbatim passages'
     assert d['facts'][0]['citations'], 'facts must carry citation tokens'
+if d.get('retrieval_status') == 'full_context_control':
+    assert d['passages'] == [], 'full-context control must not disguise the transcript as a passage'
+    assert isinstance(d.get('full_context'), str) and 'red bicycle' in d['full_context'], 'full-context control carries the transcript'
 if 'alien' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT_CONTEXT','abstained':True}))
 else: print(json.dumps({'answer':'red bicycle','abstained':False}))
-"#);
+"#.replace("__PAYLOAD_LOG__", payload_log.to_str().unwrap());
+        let facts_reader = write_exe(dir.path(), "facts_reader.py", &facts_reader_body);
         let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None , ..Default::default() };
         let out1 = dir.path().join("m1.json");
         assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out1.to_str().unwrap(), "", &m1), 0);
@@ -163,5 +175,10 @@ else: print(json.dumps({'answer':'red bicycle','abstained':False}))
         assert_eq!(r4["mode2"]["consolidation"][0]["result"]["report"]["inserted"], json!(1));
         assert!(r4["mode2"]["arms"]["strict-verbatim"].is_object(), "strict control arm reported");
         assert!(r4["mode2"]["arms"]["full-context-control"].is_object(), "full-context control arm reported");
+        let payloads: Vec<Value> = std::fs::read_to_string(&payload_log).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let full: Vec<&Value> = payloads.iter().filter(|p| p["retrieval_status"] == "full_context_control").collect();
+        assert_eq!(full.len(), 2, "one shared-schema full-context reader call per question: {payloads:?}");
+        assert!(full.iter().all(|p| p["passage_count"] == 0 && p["has_full_context"] == true), "full-control payload contract: {full:?}");
+        assert!(payloads.iter().all(|p| !p["passage_ids"].as_array().unwrap().iter().any(|id| id == "full-context")), "transcript is never wrapped in a fake retrieved passage: {payloads:?}");
         assert_eq!(r4["aggregate"]["citations_ok"], r4["aggregate"]["citations_checked"], "every passage and fact citation verifies");
     }

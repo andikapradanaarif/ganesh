@@ -302,7 +302,6 @@ mod tests {
             );
             stream.write_all(response.as_bytes()).expect("write response");
             stream.flush().expect("flush response");
-            let _ = stream.shutdown(std::net::Shutdown::Both);
         });
         (format!("http://{addr}"), handle)
     }

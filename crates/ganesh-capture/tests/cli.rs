@@ -874,6 +874,73 @@ fn facts_profile_source_dir_processes_each_session_and_malformed_json_counts_fai
 }
 
 #[test]
+fn facts_profile_since_filters_sessions_by_occurred_at_before_processor() {
+    let dir = tmpdir("facts-since");
+    let sessions = dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for (name, id, date) in [("a.json", "old", "2026-01-01"), ("b.json", "new", "2026-01-03")] {
+        std::fs::write(sessions.join(name), json!({
+            "session_id": id,
+            "occurred_at": date,
+            "passages": [{"passage_id": "p1", "text": "Alice likes tea."}],
+        }).to_string()).unwrap();
+    }
+    let invocations = dir.join("invocations.jsonl");
+    let proc = dir.join("facts-proc.sh");
+    std::fs::write(&proc, format!(
+        "#!/bin/sh
+cat >> {}
+printf '%s' '{{\"facts\":[]}}'
+",
+        invocations.display()
+    )).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&proc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (code, out, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--source-dir", sessions.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--since", "2026-01-02",
+    ]);
+    assert_eq!(code, 0, "valid since filter succeeds: {err}
+{out}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["sessions_attempted"], 1);
+    assert_eq!(report["sessions_excluded_by_since"], 1);
+    assert_eq!(report["provider_calls"], 1);
+    let invoked = std::fs::read_to_string(&invocations).unwrap();
+    assert!(invoked.contains("\"session_id\":\"new\""), "new session reached processor: {invoked}");
+    assert!(!invoked.contains("\"session_id\":\"old\""), "excluded session never reached processor: {invoked}");
+
+    let _ = std::fs::remove_file(&invocations);
+    let (code2, out2, err2) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--source-dir", sessions.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--since", "2999-01-01",
+    ]);
+    assert_eq!(code2, 0, "all sessions may be filtered out honestly: {err2}
+{out2}");
+    let report2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(report2["sessions_attempted"], 0);
+    assert_eq!(report2["sessions_excluded_by_since"], 2);
+    assert_eq!(report2["provider_calls"], 0);
+    assert!(!invocations.exists(), "processor never ran when every session is excluded");
+
+    let (code3, _, err3) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--source-dir", sessions.to_str().unwrap(), "--processor-cmd", proc.to_str().unwrap(),
+        "--since", "2026-02-31",
+    ]);
+    assert_eq!(code3, 2, "impossible facts --since date exits 2: {err3}");
+    assert!(err3.contains("--since"), "diagnostic names --since: {err3}");
+    assert!(!invocations.exists(), "processor never ran for invalid since");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn facts_profile_direct_preflight_is_zero_spend_before_input_or_processor() {
     let dir = tmpdir("facts-preflight");
     let session = dir.join("session.json");

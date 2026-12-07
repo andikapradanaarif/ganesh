@@ -61,7 +61,8 @@ pub(crate) fn usage(code: i32) -> ! {
   ganesh-capture consolidate --project <p> (--input <file> | --source-dir <dir>)
       (--processor-cmd <cmd> | --openai-compat-url <url> --model <name> [--api-key-env <var>])
       [--since <YYYY-MM-DD>] [--mode spool|direct] [--spool <dir>] [--apply] [--allow-cross-project]
-      [--profile coding|facts] [--rpm-delay-ms <ms>]"
+      [--profile coding|facts] [--rpm-delay-ms <ms>]
+      (--since uses transcript file mtime for coding inputs and session occurred_at for facts sessions)"
     );
     std::process::exit(code)
 }

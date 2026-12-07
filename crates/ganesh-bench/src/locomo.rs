@@ -544,8 +544,13 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                         transcript = transcript.split_whitespace().take(24000).collect::<Vec<_>>().join(" ");
                         truncated = true;
                     }
-                    let control_resp = json!({"status":"ok","confidence":"full-context-control","passages":[{"rank":1,"passage_id":"full-context","revision":"full-context","section":"","occurred_at":max_date,"citation":"","text":transcript}]});
-                    let full_out = mode2::evaluate_question(m2, mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date }, &control_resp, &json!(null), &mut acct);
+                    let full_out = mode2::evaluate_full_context(
+                        m2,
+                        mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date },
+                        &transcript,
+                        truncated,
+                        &mut acct,
+                    );
                     if arm_full.record_outcome(&label, adversarial, &full_out) { failed_questions.insert((ci, qi)); }
                     let mut fj = mode2::outcome_json(&full_out);
                     fj["truncated"] = json!(truncated);
