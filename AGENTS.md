@@ -12,7 +12,7 @@ tokens, or an explicit `insufficient_context`, with zero model-provider calls
 - **M1** (the README) is the frozen benchmark milestone: import a frozen
   Wikipedia corpus into SQLite, segment it, retrieve with FTS5/BM25, abstain,
   issue and resolve citations.
-- **M2** (most of the current code, see `EVALUATION-m2-phase1.md`) adds a
+- **M2** (most of the current code, see `evaluations/EVALUATION-m2-phase1.md`) adds a
   bi-temporal revision lifecycle (effective windows, supersession, scoped
   visibility, revocation, multi-source support) and hybrid retrieval
   (BM25 + dense embeddings fused by RRF, cross-encoder reranking, QA
@@ -20,8 +20,7 @@ tokens, or an explicit `insufficient_context`, with zero model-provider calls
 
 `docs/personal-second-memory-roadmap.md` is the requirements authority:
 milestone acceptance criteria (§5), the benchmark and decision rules (§7), and
-the implementation instruction (§8). The `EVALUATION-*.md` files at the repo
-root are the authoritative record of what actually passed. When README and
+the implementation instruction (§8). The `evaluations/EVALUATION-*.md` files in `evaluations/` are the authoritative record of what actually passed. When README and
 code disagree, trust the code plus the newest evaluation doc.
 
 ## Layout
@@ -256,7 +255,7 @@ socially and by tests, and breaking them invalidates results.
   that informed a fix becomes development evidence, and any improvement claim
   then needs a freshly frozen set. Evaluation docs therefore record pinned
   candidate and reference commits plus the environment flags for each arm.
-- **Never rewrite history in `evidence/` or `EVALUATION-*.md`.** They are
+- **Never rewrite history in `evidence/` or `evaluations/EVALUATION-*.md`.** They are
   evidence. Supersede with a new document and say what changed.
 - Keys are scorer input only: never import them into the index or feed them to
   the retrieval path. `probe` joins the key on the evaluator side only.
@@ -337,4 +336,4 @@ socially and by tests, and breaking them invalidates results.
 | Lifecycle scenarios | `crates/ganesh-bench/src/lifecycle.rs`, `lifecheck.rs`, `fixtures/m2-lifecycle/` |
 | Model wiring and guards | `crates/ganesh-core/src/{embed,rerank,qa_verify}.rs` |
 | Milestone requirements | `docs/personal-second-memory-roadmap.md` §5, §7, §8 |
-| What passed and why | `EVALUATION-m2-phase1.md`, `EVALUATION-v6.md`, `evidence/` |
+| What passed and why | `evaluations/EVALUATION-m2-phase1.md`, `evaluations/EVALUATION-v6.md`, `evidence/` |

@@ -43,7 +43,7 @@ frozen adversarial gates plus the full LoCoMo and LongMemEval-S benchmarks.
 
 Alternative rerankers (MiniLM-L-6, jina-reranker-turbo) are env-selectable via
 `GANESH_RERANKER_MODEL_DIR`; the trade-off measurements are documented in
-`EVALUATION-m2-final.md`. Model weights are gitignored and must be placed in
+`evaluations/EVALUATION-m2-final.md`. Model weights are gitignored and must be placed in
 `fixtures/embedder-model/`, `fixtures/reranker-model/` and
 `fixtures/qa-verifier-model/`; with the fail-loud guards on (recommended),
 the system refuses to silently degrade when weights are absent:
@@ -83,17 +83,17 @@ target/release/ganesh-bench lifecycle     # 37/37 PASS on main
 
 The full evaluation protocol, per-question evidence, model A/B measurements
 and honest remaining gaps are documented in
-[`EVALUATION-m2-final.md`](EVALUATION-m2-final.md) (frozen measurement record);
+[`evaluations/EVALUATION-m2-final.md`](evaluations/EVALUATION-m2-final.md) (frozen measurement record);
 current operational status is in
-[`EVALUATION-m2-correctness-final.md`](EVALUATION-m2-correctness-final.md).
+[`evaluations/EVALUATION-m2-correctness-final.md`](evaluations/EVALUATION-m2-correctness-final.md).
 The latest conversational-memory consolidation evidence is in
-[`EVALUATION-m3-final.md`](EVALUATION-m3-final.md).
+[`evaluations/EVALUATION-m3-final.md`](evaluations/EVALUATION-m3-final.md).
 
 ## Verified results (M2 final, zero provider calls)
 
 Measured on synchronized `--release` binaries with all fail-loud model guards
 on; serial execution; full methodology and per-question rows in
-`EVALUATION-m2-final.md`.
+`evaluations/EVALUATION-m2-final.md`.
 
 ### Frozen gates (hits + insufficient-correct, confident leaks)
 
@@ -152,12 +152,12 @@ GANESH_REST_URL=http://127.0.0.1:4315 target/release/ganesh-mcp   # stdio JSON-R
 
 - `docs/personal-second-memory-roadmap.md` — approved product direction and
   stage gates.
-- `EVALUATION-m2-final.md` — authoritative model inventory, full
+- `evaluations/EVALUATION-m2-final.md` — authoritative model inventory, full
   before/after scorecards, benchmark evidence, root-cause analyses and the
   honest remaining-gaps list (frozen measurement record).
-- `EVALUATION-m2-security-final.md` — security-round record: verification
+- `evaluations/EVALUATION-m2-security-final.md` — security-round record: verification
   matrix, decision notes, upgrade remediation behavior.
-- `EVALUATION-m2-correctness-final.md` — current operational status:
+- `evaluations/EVALUATION-m2-correctness-final.md` — current operational status:
   verification matrix, correctness-round decision notes, pipeline invariants.
 
 ## Verification properties under test

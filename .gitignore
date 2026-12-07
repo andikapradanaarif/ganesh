@@ -10,3 +10,5 @@ fixtures/benchmarks/
 /flush.err
 evidence/*/*.log
 evidence/*/*.rc
+
+/.crush/
