@@ -49,6 +49,7 @@ fn date10(s: &str) -> &str {
 pub(crate) struct ConsolidationContext<'a> {
     pub runtime: &'a Mode2Runtime,
     pub input_path: &'a std::path::Path,
+    pub facts_sessions_dir: Option<&'a std::path::Path>,
     pub project: &'a str,
     pub rest: &'a str,
     pub writer_key: &'a str,
@@ -74,8 +75,15 @@ pub(crate) fn consolidate_direct(
     let mut cmd = Command::new(benchutil::sibling_binary("ganesh-capture"));
     cmd.arg("consolidate")
         .arg("--project").arg(project)
-        .arg("--input").arg(cx.input_path)
-        .arg("--apply")
+        .arg("--profile").arg(&runtime.consolidate_profile)
+        .arg("--rpm-delay-ms").arg(runtime.rpm_delay_ms.to_string());
+    if runtime.consolidate_profile == "facts" {
+        let dir = cx.facts_sessions_dir.ok_or("facts consolidation profile requires exported per-session JSON directory")?;
+        cmd.arg("--source-dir").arg(dir);
+    } else {
+        cmd.arg("--input").arg(cx.input_path);
+    }
+    cmd.arg("--apply")
         .arg("--mode").arg("direct")
         .env("GANESH_REST_URL", rest)
         .env("GANESH_API_KEY", cx.writer_key)
@@ -138,6 +146,15 @@ pub(crate) fn consolidate_direct(
     }
     if report["project"].as_str() != Some(project) {
         return Err(format!("consolidator project mismatch: expected {project}, report says {:?}", report["project"]));
+    }
+    if runtime.consolidate_profile == "facts" {
+        if report["sessions_failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(format!("facts consolidation had session failures: {}", report["sessions_failed"]));
+        }
+        if report["server_rejected"].as_u64().unwrap_or(0) > 0 {
+            return Err(format!("server rejected fact writes: {}", report["server_rejections"]));
+        }
+        return Ok(json!({"report": report, "verification": {"facts_profile": true, "generated_records": report["inserted"].as_u64().unwrap_or(0) + report["merged"].as_u64().unwrap_or(0) + report["already_present"].as_u64().unwrap_or(0), "violations": []}}));
     }
     if report["rejected_by_server"].as_array().is_some_and(|a| !a.is_empty()) {
         return Err(format!("server rejected consolidated records: {}", report["rejected_by_server"]));

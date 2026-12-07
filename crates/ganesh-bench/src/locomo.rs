@@ -110,11 +110,15 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let tmp = tempfile::tempdir().expect("tmpdir");
     let snap_dir = tmp.path().join("snapshots");
     std::fs::create_dir_all(&snap_dir).unwrap();
+    let facts_dir = tmp.path().join("facts-sessions");
+    std::fs::create_dir_all(&facts_dir).unwrap();
 
     let mode2_active = m2.reader.is_some() || m2.consolidator.is_some();
     let mut acct = mode2::ProviderAccounting::default();
     let mut arm_a = mode2::ArmStats::default();
     let mut arm_b = mode2::ArmStats::default();
+    let mut arm_strict = mode2::ArmStats::default();
+    let mut arm_full = mode2::ArmStats::default();
     let mut consolidation_rows: Vec<Value> = Vec::new();
     let mut report = if mode2_active {
         json!({
@@ -279,6 +283,15 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     text.push('\n');
                 }
             }
+            let revision = format!("{sample_id}-{sk}-a1");
+            let fact_passages: Vec<Value> = ganesh_core::segment::segment(&text)
+                .iter()
+                .map(|p| json!({"passage_id": format!("{revision}#p{}", p.seq), "text": p.text}))
+                .collect();
+            std::fs::write(
+                facts_dir.join(format!("{sample_id}-{sk}.json")),
+                json!({"session_id": format!("{sample_id}-{sk}"), "occurred_at": date, "passages": fact_passages}).to_string(),
+            ).unwrap();
             let file = format!("snapshots/{sample_id}-{sk}.txt");
             let bytes = text.as_bytes().to_vec();
             std::fs::write(snap_dir.join(format!("{sample_id}-{sk}.txt")), &bytes).unwrap();
@@ -503,7 +516,31 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 if arm_a.record_outcome(&label, adversarial, &out) {
                     failed_questions.insert((ci, qi));
                 }
-                row["mode2"] = json!({"verbatim-only": mode2::outcome_json(&out)});
+                let mut mode2_row = json!({"verbatim-only": mode2::outcome_json(&out)});
+                if m2.strict_control {
+                    let strict_out = if !valid_response {
+                        mode2::instrumentation_outcome("search instrumentation error: no valid strict retrieval response".to_string())
+                    } else {
+                        mode2::evaluate_question(m2, mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date }, &resp, &brief_a, &mut acct)
+                    };
+                    if arm_strict.record_outcome(&label, adversarial, &strict_out) { failed_questions.insert((ci, qi)); }
+                    mode2_row["strict-verbatim"] = mode2::outcome_json(&strict_out);
+                }
+                if m2.full_context_control {
+                    let mut transcript = consolidation_text.clone();
+                    let mut truncated = false;
+                    if transcript.split_whitespace().count() > 24000 {
+                        transcript = transcript.split_whitespace().take(24000).collect::<Vec<_>>().join(" ");
+                        truncated = true;
+                    }
+                    let control_resp = json!({"status":"ok","confidence":"full-context-control","passages":[{"rank":1,"passage_id":"full-context","revision":"full-context","section":"","occurred_at":max_date,"citation":"","text":transcript}]});
+                    let full_out = mode2::evaluate_question(m2, mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date }, &control_resp, &json!(null), &mut acct);
+                    if arm_full.record_outcome(&label, adversarial, &full_out) { failed_questions.insert((ci, qi)); }
+                    let mut fj = mode2::outcome_json(&full_out);
+                    fj["truncated"] = json!(truncated);
+                    mode2_row["full-context-control"] = fj;
+                }
+                row["mode2"] = mode2_row;
             }
             if !valid_response {
                 row["instrument_error"] = json!("invalid retrieval response");
@@ -528,6 +565,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 &mode2consolidate::ConsolidationContext {
                     runtime: m2,
                     input_path: &consolidation_path,
+                    facts_sessions_dir: Some(&facts_dir),
                     project: sample_id,
                     rest: &server.rest,
                     writer_key: "agent-key",
@@ -571,12 +609,22 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 let gold = gold_answer(&qa["answer"]);
                 let resp_status = resp["status"].as_str().unwrap_or("error");
                 let resp_valid = matches!(resp_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let facts_resp = if m2.consolidate_profile == "facts" {
+                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, top_k.max(10), Some(&max_date));
+                    let (fc, fo) = benchutil::verify_fact_citations(&server.rest, "owner-key", &fr);
+                    cites_checked += fc;
+                    cites_ok += fo;
+                    Some(fr)
+                } else { None };
+                let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
                 let out = if !resp_valid {
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
+                } else if !facts_valid {
+                    mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
                 } else if let Some(err) = &brief_b_error {
                     mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
                 } else {
-                    mode2::evaluate_question(
+                    mode2::evaluate_question_dual(
                         m2,
                         mode2::Mode2QuestionInput {
                             question,
@@ -587,6 +635,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                         },
                         &resp,
                         &brief_b,
+                        facts_resp.as_ref(),
                         &mut acct,
                     )
                 };
@@ -660,6 +709,12 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         }
         if m2.reader.is_some() && m2.consolidator.is_some() {
             arms.insert("consolidated+verbatim".into(), { let mut v=locomo_arm_json(&arm_b); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
+        }
+        if m2.strict_control {
+            arms.insert("strict-verbatim".into(), { let mut v=locomo_arm_json(&arm_strict); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
+        }
+        if m2.full_context_control {
+            arms.insert("full-context-control".into(), { let mut v=locomo_arm_json(&arm_full); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
         }
         report["mode2"] = json!({
             "arms": arms,
@@ -768,7 +823,7 @@ print(json.dumps({
  'lessons':[{'category':'task','scope':'convtest','use_when':'Use when asked what Alice bought','check_locally':'check the bicycle transcript','what_was_tried':'answering without memory','outcome':'Alice bought a red bicycle','verification_status':'observed','audience':[],'occurred_at':'2023-05-08','supports_evidence_indices':[0]}]
 }))
 "#);
-        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None };
+        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None , ..Default::default() };
         let out1 = dir.path().join("m1.json");
         assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out1.to_str().unwrap(), "", &m1), 0);
         let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
@@ -783,6 +838,7 @@ print(json.dumps({
             reader: Some(Transport::Command(reader.clone())),
             judge: Some(JudgeTransport::Command(judge.clone())),
             consolidator: None,
+            ..Default::default()
         };
         let out2 = dir.path().join("m2a.json");
         assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out2.to_str().unwrap(), "", &runtime), 0);
@@ -796,6 +852,8 @@ print(json.dumps({
             reader: Some(Transport::Command(reader)),
             judge: Some(JudgeTransport::Command(judge)),
             consolidator: Some(Transport::Command(proc)),
+            consolidate_profile: "coding".into(),
+            ..Default::default()
         };
         let out3 = dir.path().join("m2b.json");
         assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out3.to_str().unwrap(), "", &runtime_b), 0);

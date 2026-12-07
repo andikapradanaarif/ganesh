@@ -1,0 +1,208 @@
+
+    use super::*;
+        #[test]
+    fn verbose_judge_final_verdict_accepted() {
+        assert_eq!(verdict_from_text("reasoning first\nWRONG"), Some((false, "WRONG".to_string())));
+    }
+fn cfg() -> Mode2Config {
+        Mode2Config::default()
+    }
+    #[test]
+    fn reader_without_judge_fails_closed() {
+        let mut c = cfg();
+        c.reader_cmd = "cat".into();
+        let err = validate_config(&c).unwrap_err();
+        assert!(err.contains("requires a judge"), "{err}");
+    }
+    #[test]
+    fn raw_api_key_flags_are_explicitly_rejected() {
+        let mut c = cfg();
+        let err = parse_flag(&mut c, &["--reader-api-key".into(), "sk-live".into()], 0).unwrap_err();
+        assert!(err.contains("raw keys"), "{err}");
+    }
+    #[test]
+    fn env_key_names_must_be_env_names_not_keys() {
+        assert!(validate_env_name("OPENAI_API_KEY", "--reader-api-key-env").is_ok());
+        assert!(validate_env_name("sk-test-key", "--reader-api-key-env").is_err());
+    }
+    #[test]
+    fn credential_embedded_urls_are_rejected() {
+        assert!(validate_url("http://127.0.0.1:11434/v1/chat/completions", "--reader-url").is_ok());
+        assert!(validate_url("http://key@127.0.0.1/v1/chat/completions", "--reader-url").is_err());
+        assert!(validate_url("https://api.example/v1/chat/completions?api_key=abc", "--reader-url").is_err());
+    }
+    #[test]
+    fn reader_and_judge_commands_execute_without_a_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock.sh");
+        std::fs::write(&script, r#"#!/usr/bin/env python3
+import json, sys
+d = json.load(sys.stdin)
+if "gold_answer" in d:
+    print("```json\n"+json.dumps({"verdict": "CORRECT", "reason": "mock judge"})+"\n```")
+else:
+    print(json.dumps({"answer": "Paris", "abstained": False}))
+"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let raw = run_command_json(script.to_str().unwrap(), &json!({"question":"capital?"})).unwrap();
+        let out = parse_reader_output(&raw).unwrap();
+        assert_eq!(out.answer, "Paris");
+        let runtime = Mode2Runtime { reader: None, judge: Some(JudgeTransport::Command(script.to_string_lossy().to_string())), consolidator: None , ..Default::default() };
+        let mut acct = ProviderAccounting::default();
+        let verdict = invoke_judge(&runtime, "capital?", "Paris", "Paris", false, "cat4", &mut acct);
+        assert!(verdict.correct);
+        assert_eq!(acct.judge.calls, 1);
+    }
+    #[test]
+    fn malformed_reader_json_fails_closed_but_plain_text_fallback_works() {
+        assert!(parse_reader_output("{\"answer\":").is_err());
+        let plain = parse_reader_output("INSUFFICIENT_CONTEXT").unwrap();
+        assert!(plain.abstained);
+        let json = parse_reader_output(r#"{"answer":"Paris","abstained":false}"#).unwrap();
+        assert_eq!(json.answer, "Paris");
+    }
+    #[test]
+    fn soft_abstained_reader_payload_preserves_evidence_and_reasons() {
+        let response = json!({
+            "status": "insufficient_context",
+            "confidence": "insufficient_context",
+            "abstention_reasons": ["idf-coverage 0.40 < 0.75"],
+            "passages": [{
+                "rank": 1,
+                "revision": "r1",
+                "section": "session",
+                "occurred_at": "2023-05-08",
+                "citation": "cit",
+                "text": "[D1] [2023-05-08] Alice: The bicycle is red."
+            }]
+        });
+        let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!({"entries": []}));
+        assert_eq!(payload["retrieval_status"], json!("insufficient_context"));
+        assert_eq!(payload["confidence"], json!("insufficient_context"));
+        assert_eq!(payload["passages"].as_array().map(|p| p.len()), Some(1));
+        assert_eq!(payload["passages"][0]["occurred_at"], json!("2023-05-08"));
+        assert_eq!(payload["abstention_reasons"][0], json!("idf-coverage 0.40 < 0.75"));
+    }
+
+    #[test]
+    fn reader_system_and_transport_evaluate_soft_abstained_passages() {
+        assert!(READER_SYSTEM.contains("even when retrieval_status is \"insufficient_context\""));
+        assert!(READER_SYSTEM.contains("Resolve relative dates"));
+        assert!(READER_SYSTEM.contains("grounded deductions"));
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("soft_reader.py");
+        std::fs::write(&script, r#"#!/usr/bin/env python3
+import json, sys
+d = json.load(sys.stdin)
+assert d["retrieval_status"] == "insufficient_context"
+assert len(d["passages"]) == 1
+assert "red" in d["passages"][0]["text"]
+print(json.dumps({"answer": "red", "abstained": False}))
+"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = Mode2Runtime { reader: Some(Transport::Command(script.to_string_lossy().to_string())), judge: None, consolidator: None , ..Default::default() };
+        let mut acct = ProviderAccounting::default();
+        let response = json!({
+            "status": "insufficient_context",
+            "confidence": "insufficient_context",
+            "passages": [{"rank":1,"revision":"r","section":"","occurred_at":"2023-05-08","citation":"c","text":"The bicycle is red."}]
+        });
+        let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!(null));
+        let out = invoke_reader(&runtime, &payload, &mut acct);
+        assert_eq!(out.answer, "red");
+        assert!(!out.abstained);
+        assert!(out.error.is_none(), "{:?}", out.error);
+    }
+
+    #[test]
+    fn exact_judge_handles_containment_and_abstention() {
+        assert!(exact_judge("q", "15 days", "I spent 15 days there", false).correct);
+        assert!(!exact_judge("q", "15 days", "about two weeks", false).correct);
+        assert!(exact_judge("q", "missing", "INSUFFICIENT_CONTEXT", true).correct);
+        assert!(!exact_judge("q", "missing", "probably yes", true).correct);
+    }
+    #[test]
+    fn arm_stats_records_category_and_adversarial_rates() {
+        let mut s = ArmStats::default();
+        s.record("cat4", false, true);
+        s.record("cat5", true, false);
+        assert_eq!(s.total, 2);
+        assert_eq!(s.per_category["cat4"], (1, 1));
+        assert_eq!(s.adversarial_wrong, 1);
+    }
+    #[test]
+    fn instrumentation_errors_are_not_scored_as_subject_failures() {
+        let runtime = Mode2Runtime { reader: Some(Transport::Command("/nonexistent-reader".into())), judge: Some(JudgeTransport::Exact), consolidator: None , ..Default::default() };
+        let mut acct = ProviderAccounting::default();
+        let out = evaluate_question(
+            &runtime,
+            Mode2QuestionInput { question: "q", gold_answer: "gold", is_adversarial: false, category: "cat4", as_of: "2024-01-01" },
+            &json!({"status":"ok","passages":[]}),
+            &json!({}),
+            &mut acct,
+        );
+        assert!(out.reader_error.is_some());
+        assert_eq!(out.verdict, "UNSCORED");
+        assert_eq!(acct.judge.calls, 0);
+        let mut arm = ArmStats::default();
+        arm.record_outcome("cat4", false, &out);
+        assert_eq!(arm.total, 0);
+        assert_eq!(arm.correct, 0);
+        assert_eq!(arm.instrument_errors, 1);
+    }
+
+    #[test]
+    fn instrumentation_outcome_is_counted_but_never_scored() {
+        let out = instrumentation_outcome("brief instrumentation error: test".to_string());
+        assert_eq!(out.verdict, "UNSCORED");
+        let mut arm = ArmStats::default();
+        assert!(arm.record_outcome("cat4", false, &out));
+        assert_eq!(arm.total, 0);
+        assert_eq!(arm.correct, 0);
+        assert_eq!(arm.instrument_errors, 1);
+    }
+
+    #[test]
+    fn exact_smoke_judge_rejects_immediately_negated_gold() {
+        assert!(!exact_judge("q", "Paris", "not Paris", false).correct);
+        assert!(exact_judge("q", "Paris", "the answer is Paris", false).correct);
+    }
+    #[test]
+    fn command_transport_drains_verbose_output_while_writing_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("verbose.py");
+        std::fs::write(&script, r#"#!/usr/bin/env python3
+import json,sys
+json.load(sys.stdin)
+print('x'*200000)
+print(json.dumps({'answer':'ok','abstained':False}))
+"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let raw = run_command_json(script.to_str().unwrap(), &json!({"large":"y".repeat(100000)})).unwrap();
+        assert!(raw.contains(r#"{"answer": "ok", "abstained": false}"#) || raw.contains("ok"));
+    }
+    #[test]
+    fn encoded_credential_query_names_are_rejected() {
+        assert!(validate_url("https://api.example/x?access_token=abc", "--reader-url").is_err()); assert!(validate_url("https://api.example/x?api%5fkey=abc", "--reader-url").is_err());
+    }
+    #[test]
+    fn judge_command_rejects_model_and_key_env() {
+        let mut c = cfg();
+        c.reader_cmd = "cat".into(); c.judge_cmd = "cat".into(); c.judge_model = "ignored".into(); assert!(validate_config(&c).is_err());
+    }    #[test]
+    fn fenced_reader_and_judge_json_are_unwrapped() {
+        let r=parse_reader_output("```json\n{\"answer\":\"Paris\",\"abstained\":false}\n```").unwrap();assert_eq!(r.answer,"Paris");
+        assert!(abstention_text("I cannot answer because there is no information about that."));
+    }

@@ -14,6 +14,7 @@ mod args;
 mod sha256;
 mod capture;
 mod consolidate;
+mod fact_extract;
 mod proposal;
 mod schema;
 mod flush;

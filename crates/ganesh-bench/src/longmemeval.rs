@@ -174,6 +174,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         // stride-3 windows, relative dates anchored to the session date.
         let snap_dir = tmp.path().join(format!("snaps-{qi}"));
         std::fs::create_dir_all(&snap_dir).unwrap();
+        let facts_dir = tmp.path().join(format!("facts-{qi}"));
+        std::fs::create_dir_all(&facts_dir).unwrap();
         let mut entries: Vec<ManifestEntry> = Vec::new();
         let mut consolidation_text = String::new();
         let mut min_date = String::new();
@@ -308,6 +310,15 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 sid.clone()
             };
             seen_entries.insert(sid.clone(), sha.clone());
+            let revision = format!("{eff_sid}-a1");
+            let fact_passages: Vec<Value> = ganesh_core::segment::segment(&text)
+                .iter()
+                .map(|p| json!({"passage_id": format!("{revision}#p{}", p.seq), "text": p.text}))
+                .collect();
+            std::fs::write(
+                facts_dir.join(format!("{eff_sid}.json")),
+                json!({"session_id": eff_sid, "occurred_at": date, "passages": fact_passages}).to_string(),
+            ).unwrap();
             let fname = format!("{eff_sid}.txt");
             std::fs::write(snap_dir.join(&fname), &bytes).unwrap();
             entries.push(ManifestEntry {
@@ -508,6 +519,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 &mode2consolidate::ConsolidationContext {
                     runtime: m2,
                     input_path: &consolidation_path,
+                    facts_sessions_dir: Some(&facts_dir),
                     project: qid,
                     rest: &server.rest,
                     writer_key: "agent-key",
@@ -546,16 +558,27 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 let gold = q["answer"].as_str().unwrap_or("");
                 let resp2_status = resp2["status"].as_str().unwrap_or("error");
                 let resp2_valid = matches!(resp2_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let facts_resp = if m2.consolidate_profile == "facts" {
+                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate));
+                    let (fc, fo) = benchutil::verify_fact_citations(&server.rest, "owner-key", &fr);
+                    cites_checked += fc;
+                    cites_ok += fo;
+                    Some(fr)
+                } else { None };
+                let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
                 let out = if !resp2_valid {
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
+                } else if !facts_valid {
+                    mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
                 } else if let Some(err) = &brief_error {
                     mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
                 } else {
-                    mode2::evaluate_question(
+                    mode2::evaluate_question_dual(
                         m2,
                         mode2::Mode2QuestionInput { question, gold_answer: gold, is_adversarial: is_abs, category: if is_abs { "_abs" } else { qtype }, as_of: &qdate },
                         &resp2,
                         &brief,
+                        facts_resp.as_ref(),
                         &mut acct,
                     )
                 };
@@ -696,7 +719,7 @@ if 'asteroid' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT
 else: print(json.dumps({'answer':'mint tea','abstained':False}))
 "#).unwrap();
         std::fs::set_permissions(&reader_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None };
+        let m1 = Mode2Runtime { reader: None, judge: None, consolidator: None , ..Default::default() };
         let out1 = dir.path().join("m1.json");
         assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out1.to_str().unwrap(), "", &m1), 0);
         let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
@@ -710,6 +733,7 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
             reader: Some(Transport::Command(reader_path.to_string_lossy().to_string())),
             judge: Some(JudgeTransport::Exact),
             consolidator: None,
+            ..Default::default()
         };
         let out2 = dir.path().join("m2.json");
         assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out2.to_str().unwrap(), "", &m2rt), 0);

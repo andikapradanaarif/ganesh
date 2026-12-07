@@ -223,6 +223,8 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
         rerank_order = Some(scored.into_iter().map(|(i, _)| i).collect());
     }
 
+    let multipart = if cfg.top_k >= 2 { crate::search::multipart::detect(query) } else { None };
+
     // Complementary selection: keep the best BM25 candidate, then add the
     // candidate with the largest weighted marginal coverage of query terms not
     // already covered. When no candidate adds a term, fill by original rank.
@@ -251,6 +253,42 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
             .and_then(|v| v.parse().ok())
             .unwrap_or(2);
         let mut rev_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        // Structural multi-part questions reserve the best available evidence
+        // for each clause before ordinary greedy filling. This is query-shape
+        // driven (never top_k flipping): a clause-A crowd-out cannot make the
+        // clause-B answer invisible merely because it reranks below several
+        // near-duplicates of clause A.
+        if let Some(mp) = &multipart {
+            for clause_terms in &mp.clauses {
+                if selected.len() >= want {
+                    break;
+                }
+                for &idx in order.iter() {
+                    if selected.contains(&idx) {
+                        continue;
+                    }
+                    if !clause_terms.iter().any(|t| term_present(t, &candidate_texts[idx].1)) {
+                        continue;
+                    }
+                    let dup = selected
+                        .iter()
+                        .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
+                    if dup {
+                        continue;
+                    }
+                    if diversity_mode && !rev_cap_admits(&mut rev_counts, &view.candidates[idx].revision, max_per_rev) {
+                        continue;
+                    }
+                    for t in &terms {
+                        if term_present(t, &candidate_texts[idx].1) {
+                            covered.insert(t.clone());
+                        }
+                    }
+                    selected.push(idx);
+                    break;
+                }
+            }
+        }
         for &idx in order.iter() {
             if selected.len() >= want.saturating_sub(1) || selected.len() >= want {
                 break;

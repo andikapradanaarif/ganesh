@@ -115,13 +115,93 @@ fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &
     (ids, types, mask)
 }
 
+
+fn lexical_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Highest-overlap trailing 300-word window for a long passage, or None when
+/// no later window carries query evidence. Window 0 is always scored
+/// separately; this helper chooses at most one additional window.
+fn best_late_window(question: &str, passage: &str) -> Option<String> {
+    let words: Vec<&str> = passage.split_whitespace().collect();
+    if words.len() <= 300 {
+        return None;
+    }
+    let query_terms: std::collections::HashSet<String> = lexical_tokens(question).into_iter().collect();
+    if query_terms.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    let mut start = 150usize;
+    while start < words.len() {
+        let end = (start + 300).min(words.len());
+        let overlap = words[start..end]
+            .iter()
+            .filter_map(|w| lexical_tokens(w).into_iter().next())
+            .filter(|tok| query_terms.contains(tok))
+            .count();
+        if overlap > 0 && best.map(|(_, score)| overlap > score).unwrap_or(true) {
+            best = Some((start, overlap));
+        }
+        start += 150;
+    }
+    best.map(|(start, _)| {
+        let end = (start + 300).min(words.len());
+        words[start..end].join(" ")
+    })
+}
+
+fn merge_late_window_scores(
+    backend: &dyn crate::models::Reranker,
+    question: &str,
+    passages: &[String],
+) -> Option<Vec<f32>> {
+    // First score the exact original batch. Short passages therefore retain
+    // bit-identical batch composition, padding and backend behavior.
+    let mut out = backend.score_batch(question, passages)?;
+    let mut late_passages = Vec::new();
+    let mut late_positions = Vec::new();
+    for (idx, passage) in passages.iter().enumerate() {
+        if let Some(window) = best_late_window(question, passage) {
+            late_positions.push(idx);
+            late_passages.push(window);
+        }
+    }
+    if late_passages.is_empty() {
+        return Some(out);
+    }
+    // Long-passage windows are a trailing micro-batch, never mixed into the
+    // original short-passage batch where padding composition could perturb
+    // frozen INT8 scores.
+    let late = backend.score_batch(question, &late_passages)?;
+    for (pos, score) in late_positions.into_iter().zip(late) {
+        if score > out[pos] {
+            out[pos] = score;
+        }
+    }
+    Some(out)
+}
+
 /// Score a batch of (question, passage) pairs sharing one question in a
 /// single padded forward pass. None when the model is unavailable.
 pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
     if let Some(backend) = crate::models::reranker_override() {
-        return backend.score_batch(question, passages);
+        return merge_late_window_scores(backend.as_ref(), question, passages);
     }
-    crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages)
+    merge_late_window_scores(MODEL.get_or_init(load).as_ref()?, question, passages)
 }
 
 impl crate::models::Reranker for LocalReranker {
@@ -310,4 +390,33 @@ mod tests {
             "explicitly-loaded instance must certify ITS artifact, not the process default"
         );
     }
+    struct FrontOnlyReranker;
+    impl crate::models::Reranker for FrontOnlyReranker {
+        fn score_batch(&self, _question: &str, passages: &[String]) -> Option<Vec<f32>> {
+            Some(passages.iter().map(|p| {
+                if p.split_whitespace().count() <= 310 && p.contains("needle answer") { 10.0 } else { 0.0 }
+            }).collect())
+        }
+        fn identity(&self) -> String { "front-only-test".into() }
+    }
+
+    #[test]
+    fn long_passage_late_window_supplements_front_score() {
+        let filler = "filler ".repeat(520);
+        let long = format!("{} needle answer appears here", filler);
+        assert!(long.split_whitespace().count() > 500);
+        let backend = FrontOnlyReranker;
+        let base = backend.score_batch("needle answer", std::slice::from_ref(&long)).unwrap()[0];
+        assert_eq!(base, 0.0, "control: the front-only window must miss the answer");
+        let merged = merge_late_window_scores(&backend, "needle answer", &[long]).unwrap();
+        assert_eq!(merged[0], 10.0, "late overlapping window must promote the long passage");
+    }
+
+    #[test]
+    fn short_passages_do_not_invoke_late_window_path() {
+        let backend = FrontOnlyReranker;
+        let passages = vec!["short needle answer".to_string()];
+        assert_eq!(merge_late_window_scores(&backend, "needle", &passages).unwrap(), vec![10.0]);
+    }
+
 }
