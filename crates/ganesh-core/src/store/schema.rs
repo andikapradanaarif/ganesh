@@ -307,6 +307,64 @@ impl Store {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotStats {
+    pub revisions: usize,
+    pub passages: usize,
+    pub facts: usize,
+}
+
+impl Store {
+    pub fn snapshot_database(src: &std::path::Path, dst: &std::path::Path) -> Result<(), StoreError> {
+        if dst.exists() {
+            return Err(StoreError::SchemaMismatch { detail: format!("snapshot destination already exists: {}", dst.display()) });
+        }
+        let target = dst.to_str().ok_or_else(|| StoreError::SchemaMismatch { detail: format!("snapshot path is not utf-8: {}", dst.display()) })?;
+        let escaped = target.replace('\'', "''");
+        let conn = Connection::open(src)?;
+        conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
+        Ok(())
+    }
+
+    pub fn validate_snapshot(path: &std::path::Path) -> Result<SnapshotStats, StoreError> {
+        if !path.is_file() {
+            return Err(StoreError::SchemaMismatch { detail: format!("snapshot is not a file: {}", path.display()) });
+        }
+        let conn = Connection::open(path)?;
+        let integrity: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+            let rows = stmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            rows
+        };
+        if integrity.len() != 1 || integrity[0] != "ok" {
+            return Err(StoreError::SchemaMismatch { detail: format!("sqlite integrity_check failed for {}: {}", path.display(), integrity.join("; ")) });
+        }
+        for table in [
+            "sources", "revisions", "audit_events", "revocations", "supports", "kv_meta",
+            "embeddings", "passages", "citations", "revision_tombstones", "idempotency_events",
+            "tier2_meta", "usage_events", "revision_audiences", "entities", "entity_aliases",
+            "facts", "fact_idempotency_keys", "fact_supports", "passages_fts", "facts_fts",
+            "passage_entities",
+        ] {
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                return Err(StoreError::SchemaMismatch { detail: format!("snapshot {} is missing required table {table}", path.display()) });
+            }
+        }
+        let revisions: i64 = conn.query_row("SELECT COUNT(*) FROM revisions", [], |row| row.get(0))?;
+        let passages: i64 = conn.query_row("SELECT COUNT(*) FROM passages", [], |row| row.get(0))?;
+        let facts: i64 = conn.query_row("SELECT COUNT(*) FROM facts", [], |row| row.get(0))?;
+        if revisions == 0 || passages == 0 {
+            return Err(StoreError::SchemaMismatch { detail: format!("snapshot {} has no populated corpus rows", path.display()) });
+        }
+        Ok(SnapshotStats { revisions: revisions as usize, passages: passages as usize, facts: facts as usize })
+    }
+}
+
 
 /// Write the normalized audience grants for one revision inside the caller's
 /// transaction. `audience_csv` remains the transport/write-input encoding;

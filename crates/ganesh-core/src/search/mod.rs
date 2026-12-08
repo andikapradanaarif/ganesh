@@ -226,9 +226,14 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
     }
     let projects = vec!["public".to_string()];
     let now = crate::types::now_iso();
-    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "")? {
+    let mut cfg2 = cfg.clone();
+    cfg2.top_k = cfg2.top_k.clamp(1, 24);
+    if cfg2.top_k > 3 {
+        cfg2.candidate_limit = plan::planned_candidate_limit(query, cfg2.top_k, cfg2.candidate_limit);
+    }
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, &projects, &now, "")? {
         Some(view) => {
-            let (mut r, d) = evaluate(&view, query, caller, cfg, "");
+            let (mut r, d) = evaluate(&view, query, caller, &cfg2, &now);
             r.effective_time = now;
             Ok((r, d))
         }

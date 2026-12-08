@@ -458,6 +458,23 @@ fn find_textual_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
 }
 
 
+fn contains_bounded_phrase(lower: &str, phrase: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while start <= bytes.len() {
+        let Some(off) = lower[start..].find(phrase) else { return false };
+        let i = start + off;
+        let end = i + phrase.len();
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = i + 1;
+    }
+    false
+}
+
 /// Parse an explicit temporal constraint first; if the query is only relative
 /// ("last week", "N days ago"), resolve it against an effective `as_of` date.
 /// The returned windows are intentionally padded and are meant for soft ranking,
@@ -474,19 +491,19 @@ pub fn parse_temporal_query_as_of(query: &str, as_of: &str) -> Option<TemporalWi
         let (ey, em, ed) = civil_from_days(end_days);
         Some(TemporalWindow { start: fmt_iso(sy, sm, sd), end: fmt_iso(ey, em, ed), kind })
     };
-    if lower.contains("yesterday") {
+    if contains_bounded_phrase(&lower, "yesterday") {
         return mk(rdays - 2, rdays, "relative_day");
     }
-    if lower.contains("last week") {
+    if contains_bounded_phrase(&lower, "last week") {
         return mk(rdays - 10, rdays - 4, "relative_week");
     }
-    if lower.contains("last month") {
+    if contains_bounded_phrase(&lower, "last month") {
         let (py, pm, _) = add_months(ry, rm, 1, -1);
         let start = days_from_civil(py, pm, 1);
         let end = days_from_civil(py, pm, days_in_month(py, pm));
         return mk(start, end, "relative_month");
     }
-    if lower.contains("last year") {
+    if contains_bounded_phrase(&lower, "last year") {
         let start = days_from_civil(ry - 1, 1, 1);
         let end = days_from_civil(ry - 1, 12, 31);
         return mk(start, end, "relative_year");
@@ -530,6 +547,15 @@ mod relative_window_tests {
         assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-04-20", "2023-04-28"));
         let w = parse_temporal_query_as_of("what happened last month?", "2023-05-08").unwrap();
         assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-04-01", "2023-04-30"));
+    }
+
+    #[test]
+    fn relative_phrases_require_word_boundaries() {
+        assert!(parse_temporal_query_as_of("what happened last weekend?", "2023-05-08").is_none());
+        assert!(parse_temporal_query_as_of("yesterdays news", "2023-05-08").is_none());
+        assert!(parse_temporal_query_as_of("what happened last-year?", "2023-05-08").is_none());
+        let w = parse_temporal_query_as_of("what happened (last week)?", "2023-05-08").unwrap();
+        assert_eq!(w.kind, "relative_week");
     }
 
     #[test]
