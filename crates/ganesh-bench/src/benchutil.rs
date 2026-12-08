@@ -316,19 +316,23 @@ pub(crate) fn session_component(raw: &str) -> String {
 /// when those exact citation tokens are not already present in the retrieved
 /// passage set. Uses the authenticated citation-open endpoint, so ACLs and
 /// token verification remain server-enforced. Best-effort and bounded.
-pub(crate) fn bridge_fact_citations(rest: &str, key: &str, response: &Value, facts_response: Option<&Value>) -> Value {
-    let Some(fr) = facts_response else { return response.clone() };
+pub(crate) fn bridge_fact_citations(rest: &str, key: &str, response: &Value, facts_response: Option<&Value>) -> (Value, usize, usize) {
+    let Some(fr) = facts_response else { return (response.clone(), 0, 0) };
     let mut out = response.clone();
     let mut passages = out["passages"].as_array().cloned().unwrap_or_default();
     let mut have: std::collections::BTreeSet<String> = passages.iter().filter_map(|p| p["citation"].as_str().map(str::to_string)).collect();
     let mut added = 0usize;
+    let mut checked = 0usize;
+    let mut ok = 0usize;
     for fact in fr["facts"].as_array().cloned().unwrap_or_default() {
         if !matches!(fact["status"].as_str().unwrap_or(""), "active" | "conflicted") { continue; }
         for tok in fact["citations"].as_array().cloned().unwrap_or_default().iter().filter_map(Value::as_str) {
             if added >= 6 || tok.is_empty() || have.contains(tok) { continue; }
+            checked += 1;
             let opened = ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call()
                 .ok().and_then(|r| r.into_json::<Value>().ok());
             let Some(v) = opened else { continue };
+            ok += 1;
             let rank = passages.len() as u64 + 1;
             passages.push(json!({
                 "rank": rank,
@@ -345,7 +349,7 @@ pub(crate) fn bridge_fact_citations(rest: &str, key: &str, response: &Value, fac
         }
     }
     out["passages"] = json!(passages);
-    out
+    (out, checked, ok)
 }
 
 #[cfg(test)]

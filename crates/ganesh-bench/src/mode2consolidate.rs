@@ -154,7 +154,10 @@ pub(crate) fn consolidate_direct(
                 report["server_rejections"].to_string().chars().take(300).collect::<String>(),
                 stdout.chars().take(160).collect::<String>(),
                 stderr.chars().take(240).collect::<String>());
-            if report["sessions_failed"].as_u64().unwrap_or(0) > 0 || report["server_rejected"].as_u64().unwrap_or(0) > 0 {
+            let tolerable_partial_rejections = report["locally_rejected"].as_u64().unwrap_or(0) > 0
+                && report["sessions_failed"].as_u64().unwrap_or(0) == 0
+                && report["server_rejected"].as_u64().unwrap_or(0) == 0;
+            if !tolerable_partial_rejections {
                 return Err(format!("facts consolidation failed: {detail}"));
             }
         }

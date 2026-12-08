@@ -82,7 +82,7 @@ else:
         });
         let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!({"entries": []}));
         assert_eq!(payload["retrieval_status"], json!("soft_evidence"));
-        assert_eq!(payload["confidence"], json!("insufficient_context"));
+        assert_eq!(payload["confidence"], json!("soft_evidence"));
         assert_eq!(payload["passages"].as_array().map(|p| p.len()), Some(1));
         assert_eq!(payload["passages"][0]["occurred_at"], json!("2023-05-08"));
         assert!(payload.get("abstention_reasons").is_none());
@@ -383,6 +383,7 @@ mod header_tests {
         assert!(!request.contains("x-opencode-session"), "{request}");
         assert!(request.contains(r#""type":"noul""#), "{request}");
         assert!(request.contains("question: capital?"), "{request}");
+        assert!(!request.contains("reply with exactly one word"), "{request}");
     }
 
     #[test]

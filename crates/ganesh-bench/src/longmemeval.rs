@@ -14,6 +14,8 @@ use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "facts-cache-v1";
+
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
@@ -404,8 +406,15 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         std::fs::write(&consolidation_path, &consolidation_text).unwrap();
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
-        let ckey = format!("{cache_key}.facts-{}-{}-{}.db", m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"), m2.consolidate_concurrency, m2.consolidator.as_ref().map(|_| "model").unwrap_or("none"));
-        let consolidated_cache = if cache_dir.is_empty() { None } else { let p=std::path::PathBuf::from(cache_dir).join(&ckey); sqlite_cache_exists(&p).then_some(p) };
+        let transport_id = match &m2.consolidator {
+            Some(crate::mode2::Transport::Command(cmd)) => format!("cmd:{cmd}"),
+            Some(crate::mode2::Transport::OpenAi { url, model, .. }) => format!("openai:{url}:{model}"),
+            None => "none".to_string(),
+        };
+        let cache_material = format!("{FACTS_EXTRACTOR_PROMPT_VERSION}|{cache_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
+        let chash = ganesh_core::citation::sha256_hex(cache_material.as_bytes());
+        let ckey = format!("{}.facts-{}.db", cache_key, &chash[..16]);
+        let consolidated_cache = if cache_dir.is_empty() || m2.consolidate_profile != "facts" { None } else { let p=std::path::PathBuf::from(cache_dir).join(&ckey); sqlite_cache_exists(&p).then_some(p) };
         let preconsolidated = consolidated_cache.is_some();
         if let Some(p) = &consolidated_cache { copy_sqlite_cache(p, &db_path); }
         let mut server = benchutil::spawn_server(&db_path, &policy_path);
@@ -414,7 +423,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let t = Instant::now();
         questions_attempted += 1;
         let resp = ureq::post(&format!("{}/v1/search", server.rest))
-            .send_json(json!({"query": question, "key": "owner-key", "top_k": ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), "as_of": qdate}))
+            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
             .ok()
             .and_then(|r| r.into_json::<Value>().ok())
             .unwrap_or(json!({"status": "error"}));
@@ -629,7 +638,9 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     Some(fr)
                 } else { None };
                 let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
-                let resp2 = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp2, facts_resp.as_ref());
+                let (resp2, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp2, facts_resp.as_ref());
+                cites_checked += bc;
+                cites_ok += bo;
                 let out = if !resp2_valid {
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
                 } else if !facts_valid {

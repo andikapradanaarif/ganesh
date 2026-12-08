@@ -376,16 +376,26 @@ pub fn search_facts(
     }
 
     if crate::rerank::available() && !visible.is_empty() {
-        let mut ranked: Vec<(usize, String)> = visible
+        // Choose the top scored candidates before neural reranking. The row
+        // order at this point is fact_id order, not relevance order.
+        visible.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then(b.0.valid_from_epoch.cmp(&a.0.valid_from_epoch))
+                .then(a.0.fact_id.cmp(&b.0.fact_id))
+        });
+        let top_n = visible.len().min(32);
+        let subject_ids: Vec<String> = visible.iter().take(top_n).map(|(f, _, _)| f.subject_entity_id.clone()).collect();
+        let names = entity_names(store, &subject_ids)?;
+        let ranked: Vec<(usize, String)> = visible
             .iter()
+            .take(top_n)
             .enumerate()
-            .map(|(i, (fact, _score, _))| {
-                let text = format!("{} {} {} ({})", fact.subject_entity_id, fact.predicate.replace('_', " "), fact.object_text, fact.valid_from);
+            .map(|(i, (fact, _, _))| {
+                let subject_name = names.get(&fact.subject_entity_id).cloned().unwrap_or_else(|| fact.subject_entity_id.clone());
+                let text = format!("{} {} {} ({})", subject_name, fact.predicate.replace('_', " "), fact.object_text, fact.valid_from);
                 (i, text)
             })
             .collect();
-        ranked.sort_by_key(|(i, _)| *i);
-        ranked.truncate(32);
         let passages: Vec<String> = ranked.iter().map(|(_, t)| t.clone()).collect();
         if let Some(scores_ce) = crate::rerank::score_batch(query, &passages) {
             for ((i, _), ce) in ranked.iter().zip(scores_ce.iter()) {

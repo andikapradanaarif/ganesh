@@ -540,12 +540,14 @@ pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brie
             .then(a["rank"].as_u64().unwrap_or(0).cmp(&b["rank"].as_u64().unwrap_or(0)))
     });
     let raw_status = response["status"].as_str().unwrap_or("error");
-    let retrieval_status = if raw_status == "insufficient_context" && !passages.is_empty() { "soft_evidence" } else { raw_status };
+    let soft = raw_status == "insufficient_context" && !passages.is_empty();
+    let retrieval_status = if soft { "soft_evidence" } else { raw_status };
+    let confidence = if soft { "soft_evidence" } else { response["confidence"].as_str().unwrap_or("") };
     let mut out = json!({
         "question": question,
         "as_of": as_of,
         "retrieval_status": retrieval_status,
-        "confidence": response["confidence"].as_str().unwrap_or(""),
+        "confidence": confidence,
         "passages": passages,
         "brief": brief,
     });
@@ -576,20 +578,22 @@ pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &
             if !matches!(f["status"].as_str().unwrap_or(""), "active" | "conflicted") { continue; }
             let subject = f["subject"].as_str().unwrap_or("").to_string();
             if subject.is_empty() { continue; }
-            let cite = f["citations"].as_array().and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("");
-            let line = format!("{}: {} ({}) [{}]", f["predicate"].as_str().unwrap_or(""), f["object"].as_str().unwrap_or(""), f["valid_from"].as_str().unwrap_or(""), cite);
+            let cites = f["citations"].as_array().cloned().unwrap_or_default().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+            let line = format!("{}: {} ({}) [{}]", f["predicate"].as_str().unwrap_or(""), f["object"].as_str().unwrap_or(""), f["valid_from"].as_str().unwrap_or(""), cites);
             let rows = profiles.entry(subject).or_default();
             if rows.len() < 20 { rows.push(line); }
         }
         let mut entity_profiles = Vec::new();
         let mut budget = 0usize;
-        'outer: for (subject, rows) in profiles {
+        'profile_budget: for (subject, rows) in profiles {
+            let mut kept = Vec::new();
             for line in rows {
-                let add = line.len() + subject.len() + 3;
-                if budget + add > 2400 { break 'outer; }
+                let add = line.len() + subject.len() + 8;
+                if budget + add > 2400 { break 'profile_budget; }
                 budget += add;
-                entity_profiles.push(json!({"subject": subject, "fact": line}));
+                kept.push(line);
             }
+            entity_profiles.push(json!({"subject": subject, "facts": kept}));
         }
         payload["facts"] = json!(facts);
         payload["entity_profiles"] = json!(entity_profiles);
@@ -720,6 +724,23 @@ pub(crate) fn judge_prompt(question: &str, gold: &str, prediction: &str, adversa
     }
 }
 
+pub(crate) fn systemone_judge_instructions(adversarial: bool, category: &str) -> &'static str {
+    if adversarial {
+        return "Grade whether the predicted answer correctly identifies the question as unanswerable or insufficiently supported. Correct requires clear abstention or a statement that the asked information is unavailable; any concrete speculative answer is incorrect.";
+    }
+    let cat = category.trim_matches('"');
+    if cat == "temporal-reasoning" {
+        return "Grade whether the predicted answer contains the correct answer or all intermediate steps needed to derive it. Equivalent answers are correct; partial subsets are incorrect. Do not penalize off-by-one errors for day/week/month counts.";
+    }
+    if cat == "knowledge-update" {
+        return "Grade whether the predicted answer contains the required updated answer. It may mention previous information only if the updated answer is clearly present.";
+    }
+    if cat == "single-session-preference" {
+        return "Grade whether the predicted answer satisfies the personalization rubric and correctly recalls or uses the user's personal information. It need not include every rubric point.";
+    }
+    "Grade whether the predicted answer is semantically equivalent to the gold answer and addresses the question. Be generous about paraphrase and formatting, but incorrect if it contradicts the gold answer, hallucinates, omits the central fact, or is only a partial subset."
+}
+
 fn is_systemone_judge(url: &str, api: &str) -> bool {
     api == "systemone" || url.trim_end_matches('/').ends_with("/systemone")
 }
@@ -768,10 +789,12 @@ fn systemone_decision_with_delay(
             let v:Value=resp.into_json().map_err(|e|format!("parse systemone response: {e}"))?;
             let usage=usage_from_systemone(&v);
             if let Some(prob)=v.pointer("/answers/is_correct/noul").and_then(Value::as_f64){
-                return Ok((prob,usage.0,usage.1))
-            }
+                if prob.is_finite() && (0.0..=1.0).contains(&prob) { return Ok((prob,usage.0,usage.1)) }
+                last=format!("systemone noul probability out of range: {prob}");
+            } else {
             let preview:String=v.to_string().chars().take(200).collect::<String>();
             last=format!("systemone response missing answers.is_correct.noul after attempt {}; response={preview}",attempt+1);
+            }
         }
         if attempt<2{
             std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt])))
@@ -847,7 +870,7 @@ pub(crate) fn invoke_judge(
             acct.judge.calls += 1;
             let prompt = judge_prompt(question, gold, prediction, adversarial, category);
             if is_systemone_judge(url, &runtime.judge_api) {
-                match systemone_decision_with_delay(url, model, api_key_env.as_deref(), question, gold, prediction, &prompt, runtime.rpm_delay_ms) {
+                match systemone_decision_with_delay(url, model, api_key_env.as_deref(), question, gold, prediction, systemone_judge_instructions(adversarial, category), runtime.rpm_delay_ms) {
                     Err(e) => judge_error(e),
                     Ok((prob, input_t, output_t)) => {
                         acct.judge.add_usage(input_t, output_t);

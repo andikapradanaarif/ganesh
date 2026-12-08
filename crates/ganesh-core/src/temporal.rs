@@ -495,7 +495,7 @@ pub fn parse_temporal_query_as_of(query: &str, as_of: &str) -> Option<TemporalWi
     if toks.len() >= 3 {
         for w in toks.windows(3) {
             if w[2] == "ago" {
-                let n: i64 = w[0].parse().ok().or_else(|| NUMWORDS.iter().find(|(x, _)| *x == w[0]).map(|(_, v)| *v))?;
+                let Some(n) = w[0].parse().ok().or_else(|| NUMWORDS.iter().find(|(x, _)| *x == w[0]).map(|(_, v)| *v)) else { continue };
                 let target = match w[1].trim_end_matches('s') {
                     "day" => rdays - n,
                     "week" => rdays - 7 * n,
@@ -537,6 +537,8 @@ mod relative_window_tests {
         let w = parse_temporal_query_as_of("what happened in May 2023?", "2024-01-01").unwrap();
         assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-05-01", "2023-05-31"));
         assert!(parse_temporal_query_as_of("capital of France?", "2024-01-01").is_none());
+        let w = parse_temporal_query_as_of("a long time ago, what did I do two weeks ago?", "2023-05-08").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-04-20", "2023-04-28"));
     }
 }
 

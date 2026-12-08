@@ -636,7 +636,9 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     Some(fr)
                 } else { None };
                 let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
-                let resp = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp, facts_resp.as_ref());
+                let (resp, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp, facts_resp.as_ref());
+                cites_checked += bc;
+                cites_ok += bo;
                 let out = if !resp_valid {
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
                 } else if !facts_valid {

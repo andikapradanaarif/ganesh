@@ -164,17 +164,18 @@ fn command_processor(cmd: &str, session: &SessionInput) -> Result<(String,u64,u6
 fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInput) -> Result<(String,u64,u64,u64), String> {
     let model = parsed.get("model").unwrap().to_string();
     let key = parsed.get("api-key-env").map(|name| std::env::var(name).map_err(|_| format!("env var {name} is not set"))).transpose()?;
-    let make_body = |with_format: bool| {
+    let make_body = |with_format: bool, with_effort: bool| {
         let mut b = json!({"model":model,"messages":[
             {"role":"system","content":"You extract only verbatim-grounded durable facts. Return strict JSON."},
             {"role":"user","content":extraction_prompt(session)}
         ],"temperature":0});
         if with_format { b["response_format"] = json!({"type":"json_object"}); }
-        if let Some(effort) = parsed.get("reasoning-effort") { b["reasoning_effort"] = json!(effort); }
+        if with_effort { if let Some(effort) = parsed.get("reasoning-effort") { b["reasoning_effort"] = json!(effort); } }
         b
     };
     let timeout = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(180);
     let mut with_format = true;
+    let mut with_effort = parsed.get("reasoning-effort").is_some();
     let mut calls = 0u64;
     let mut prompt_tokens = 0u64;
     let mut completion_tokens = 0u64;
@@ -187,7 +188,7 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
         }
         if let Some(k) = &key { req = req.set("Authorization",&format!("Bearer {k}")); }
         calls += 1;
-        match req.send_json(make_body(with_format)) {
+        match req.send_json(make_body(with_format, with_effort)) {
             Ok(resp) => {
                 let v: Value = resp.into_json().map_err(|e| format!("parse openai response: {e}"))?;
                 prompt_tokens += v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -197,14 +198,29 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
                 }
                 last = "response missing choices[0].message.content".into();
             }
-            Err(ureq::Error::Status(400, resp)) if with_format => {
+            Err(ureq::Error::Status(400, resp)) if with_format || with_effort => {
                 let v = resp.into_json::<Value>().unwrap_or_else(|_| json!({}));
                 let msg = v.to_string().to_ascii_lowercase();
-                if !(msg.contains("response_format") || msg.contains("json_object") || msg.contains("unsupported parameter")) {
+                if with_effort && msg.contains("reasoning_effort") {
+                    with_effort = false;
+                    last = "endpoint rejected reasoning_effort; retrying without it".into();
+                    continue;
+                }
+                let names_response_format = msg.contains("response_format") || msg.contains("json_object");
+                let generic_unsupported = msg.contains("unsupported parameter") || msg.contains("unknown parameter");
+                if !names_response_format && !generic_unsupported {
                     return Err(format!("openai-compat HTTP 400: {}", v["error"].as_str().unwrap_or("bad request")));
                 }
-                with_format = false;
-                last = "endpoint rejected response_format; retrying without it".into();
+                if names_response_format && with_format {
+                    with_format = false;
+                    last = "endpoint rejected response_format; retrying without it".into();
+                } else if with_effort {
+                    with_effort = false;
+                    last = "endpoint rejected reasoning_effort; retrying without it".into();
+                } else {
+                    with_format = false;
+                    last = "endpoint rejected response_format; retrying without it".into();
+                }
                 continue;
             }
             Err(ureq::Error::Status(code, resp)) if matches!(code,429|500|502|503|504) => {
@@ -363,6 +379,18 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
             return 2;
         }
     }
+    if let Some(v) = parsed.get("reasoning-effort") {
+        if !matches!(v, "low"|"medium"|"high"|"none") {
+            eprintln!("error: --reasoning-effort must be low, medium, high, or none");
+            return 2;
+        }
+    }
+    if let Some(v) = parsed.get("concurrency") {
+        match v.parse::<usize>() { Ok(n) if (1..=8).contains(&n) => {}, _ => {
+            eprintln!("error: --concurrency must be an integer from 1 through 8");
+            return 2;
+        }}
+    }
     let since = match parsed.get("since") {
         Some(s) if crate::proposal::parse_date_unix(s).is_some() => Some(s.to_string()),
         Some(s) => {
@@ -403,7 +431,8 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
         }
     } else {
         let indexed: Vec<(usize, &SessionInput)> = sessions.iter().enumerate().collect();
-        for chunk in indexed.chunks(concurrency) {
+        for (chunk_idx, chunk) in indexed.chunks(concurrency).enumerate() {
+            if chunk_idx > 0 && delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
             let mut chunk_results = Vec::new();
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
