@@ -27,6 +27,7 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
     let known = [
         "project", "source-dir", "input", "since", "processor-cmd", "openai-compat-url", "model", "api-key-env",
         "apply", "mode", "spool", "allow-cross-project", "profile", "rpm-delay-ms",
+        "session-header", "session-id",
     ];
     for flag in parsed.map.keys() {
         if !known.contains(&flag.as_str()) {
@@ -67,6 +68,10 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
     let profile = parsed.get("profile").unwrap_or("coding").to_string();
     if profile != "coding" && profile != "facts" {
         eprintln!("error: --profile must be coding or facts");
+        return 2;
+    }
+    if let Err(e) = crate::args::validate_session_flags(&parsed) {
+        eprintln!("error: {e}");
         return 2;
     }
     if profile == "facts" {
@@ -355,7 +360,12 @@ fn run_processor(
     }
     let url = compat_url.clone().unwrap();
     let model = parsed.get("model").unwrap().to_string();
-    let mut req = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(std::env::var("GANESH_CONSOLIDATE_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(900))).build().post(&url).set("Content-Type", "application/json");
+    let mut req = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(std::env::var("GANESH_CONSOLIDATE_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(900))).build().post(&url)
+        .set("Content-Type", "application/json")
+        .set("User-Agent", "ganesh-capture/0.1");
+    if let (Some(header), Some(session_id)) = (parsed.get("session-header"), parsed.get("session-id")) {
+        req = req.set(header, session_id);
+    }
     // Secret hygiene: the API key comes from an environment variable, never
     // CLI argv where `ps` exposes it to every process on the machine.
     if let Some(env_var) = parsed.get("api-key-env") {

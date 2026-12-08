@@ -178,7 +178,10 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
     let mut last = String::new();
     for attempt in 0..4 {
         let mut req = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout)).build()
-            .post(url).set("Content-Type","application/json");
+            .post(url).set("Content-Type","application/json").set("User-Agent","ganesh-capture/0.1");
+        if let (Some(header), Some(session_id)) = (parsed.get("session-header"), parsed.get("session-id")) {
+            req = req.set(header, session_id);
+        }
         if let Some(k) = &key { req = req.set("Authorization",&format!("Bearer {k}")); }
         calls += 1;
         match req.send_json(make_body(with_format)) {
@@ -341,6 +344,10 @@ fn post_fact(rest: &str, key: &str, fact: &Value) -> Result<String, String> {
 }
 
 pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i32 {
+    if let Err(e) = crate::args::validate_session_flags(parsed) {
+        eprintln!("error: {e}");
+        return 2;
+    }
     let apply = parsed.has("apply");
     let mode = parsed.get("mode").unwrap_or("spool");
     if apply && mode != "direct" {
@@ -576,4 +583,79 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
     fn markdown_fence_is_stripped() {
         assert_eq!(strip_fence("```json\n{\"facts\":[]}\n```"), "{\"facts\":[]}");
     }
+    fn write_header_capture_exe(dir: &std::path::Path, name: &str) -> String {
+        write_exe(dir, name, r#"#!/usr/bin/env python3
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get('content-length', '0')))
+        with open(sys.argv[2], 'w') as f:
+            f.write('\n'.join(f'{k}: {v}' for k, v in self.headers.items()))
+        content = json.dumps({'facts': []})
+        data = json.dumps({'choices': [{'message': {'content': content}}], 'usage': {'prompt_tokens': 1, 'completion_tokens': 1}}).encode()
+        self.send_response(200)
+        self.send_header('content-type', 'application/json')
+        self.send_header('content-length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def log_message(self, *args):
+        pass
+HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+"#)
+    }
+
+    #[test]
+    fn openai_processor_sends_user_agent_and_session_route() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ganesh-fact-headers-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = write_header_capture_exe(&dir, "header_capture.py");
+        let headers_path = dir.join("headers.txt");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut child = std::process::Command::new(server).arg(port.to_string()).arg(headers_path.to_string_lossy().as_ref()).spawn().unwrap();
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let args = crate::args::parse(&[
+            "--model".into(), "mock-model".into(),
+            "--session-header".into(), "x-opencode-session".into(),
+            "--session-id".into(), "ganesh-lme-question-1".into(),
+        ], &[]).unwrap();
+        let session = SessionInput { session_id: "s".into(), occurred_at: "2026-01-02".into(), passages: vec![("p".into(), "Alice lives in Paris.".into())] };
+        let (raw, calls, pt, ct) = openai_processor(&args, &format!("http://127.0.0.1:{port}/v1/chat/completions"), &session).unwrap();
+        assert_eq!(raw, r#"{"facts": []}"#);
+        assert_eq!((calls, pt, ct), (1, 1, 1));
+        let headers = std::fs::read_to_string(&headers_path).unwrap().to_ascii_lowercase();
+        assert!(headers.contains("user-agent: ganesh-capture/0.1"), "{headers}");
+        assert!(headers.contains("x-opencode-session: ganesh-lme-question-1"), "{headers}");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn session_header_flags_reject_auth_and_invalid_names() {
+        let bad = crate::args::parse(&[
+            "--session-header".into(), "authorization".into(),
+            "--session-id".into(), "ganesh-test".into(),
+        ], &[]).unwrap();
+        assert!(crate::args::validate_session_flags(&bad).is_err());
+        let bad = crate::args::parse(&[
+            "--session-header".into(), "x-api-key".into(),
+            "--session-id".into(), "ganesh-test".into(),
+        ], &[]).unwrap();
+        assert!(crate::args::validate_session_flags(&bad).is_err());
+        let mismatch = crate::args::parse(&["--session-header".into(), "x-opencode-session".into()], &[]).unwrap();
+        assert!(crate::args::validate_session_flags(&mismatch).is_err());
+        assert_eq!(run_facts_profile(&mismatch, "p"), 2, "facts profile rejects an unpaired session route before loading sessions");
+        let ok = crate::args::parse(&[
+            "--session-header".into(), "x-opencode-session".into(),
+            "--session-id".into(), "ganesh-locomo-conv-26".into(),
+        ], &[]).unwrap();
+        assert!(crate::args::validate_session_flags(&ok).is_ok());
+    }
+
 }

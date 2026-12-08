@@ -278,6 +278,40 @@ pub(crate) fn norm_text(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
 
+
+pub(crate) fn validate_header_name(name: &str, flag: &str) -> Result<(), String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("{flag} must be an ASCII header token using only [A-Za-z0-9-]"));
+    }
+    let lower = name.to_ascii_lowercase();
+    let auth_or_reserved = lower.contains("authorization")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower == "auth"
+        || lower.starts_with("x-auth")
+        || matches!(lower.as_str(), "cookie" | "set-cookie" | "content-type" | "user-agent" | "host" | "content-length");
+    if auth_or_reserved {
+        return Err(format!("{flag} must not override authentication or reserved HTTP headers"));
+    }
+    Ok(())
+}
+
+pub(crate) fn session_component(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() { "x".to_string() } else { trimmed.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

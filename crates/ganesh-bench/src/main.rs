@@ -151,6 +151,7 @@ fn main() {
                 "--agent-url" => { acfg.url = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--agent-url requires a value"); std::process::exit(2); }); j += 2; }
                 "--agent-model" => { acfg.model = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--agent-model requires a value"); std::process::exit(2); }); j += 2; }
                 "--agent-api-key-env" => { acfg.api_key_env = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--agent-api-key-env requires a value"); std::process::exit(2); }); j += 2; }
+                "--session-header" => { acfg.session_header = args.get(j + 1).cloned().unwrap_or_else(|| { eprintln!("--session-header requires a value"); std::process::exit(2); }); j += 2; }
                 "--agent-api-key" => { eprintln!("--agent-api-key is forbidden: use --agent-api-key-env"); std::process::exit(2); }
                 other => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
             }

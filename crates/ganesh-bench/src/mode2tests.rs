@@ -53,7 +53,7 @@ else:
         assert_eq!(out.answer, "Paris");
         let runtime = Mode2Runtime { reader: None, judge: Some(JudgeTransport::Command(script.to_string_lossy().to_string())), consolidator: None , ..Default::default() };
         let mut acct = ProviderAccounting::default();
-        let verdict = invoke_judge(&runtime, "capital?", "Paris", "Paris", false, "cat4", &mut acct);
+        let verdict = invoke_judge(&runtime, &Mode2QuestionInput { question: "capital?", gold_answer: "Paris", is_adversarial: false, category: "cat4", as_of: "2024-01-01", session_id: None }, "Paris", &mut acct);
         assert!(verdict.correct);
         assert_eq!(acct.judge.calls, 1);
     }
@@ -116,7 +116,7 @@ print(json.dumps({"answer": "red", "abstained": False}))
             "passages": [{"rank":1,"revision":"r","section":"","occurred_at":"2023-05-08","citation":"c","text":"The bicycle is red."}]
         });
         let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!(null));
-        let out = invoke_reader(&runtime, &payload, &mut acct);
+        let out = invoke_reader(&runtime, &payload, &mut acct, None);
         assert_eq!(out.answer, "red");
         assert!(!out.abstained);
         assert!(out.error.is_none(), "{:?}", out.error);
@@ -144,7 +144,7 @@ print(json.dumps({"answer": "red", "abstained": False}))
         let mut acct = ProviderAccounting::default();
         let out = evaluate_question(
             &runtime,
-            Mode2QuestionInput { question: "q", gold_answer: "gold", is_adversarial: false, category: "cat4", as_of: "2024-01-01" },
+            Mode2QuestionInput { question: "q", gold_answer: "gold", is_adversarial: false, category: "cat4", as_of: "2024-01-01", session_id: None },
             &json!({"status":"ok","passages":[]}),
             &json!({}),
             &mut acct,
@@ -228,3 +228,125 @@ print(json.dumps({'answer':'ok','abstained':False}))
         let args = vec!["--rpm-delay-ms".to_string(), "fast".to_string()];
         assert!(parse_flag(&mut bad, &args, 0).is_err());
     }
+
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf).expect("read request");
+            if n == 0 { break; }
+            data.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&data).to_string();
+            if let Some(pos) = text.find("\r\n\r\n") {
+                let headers = &text[..pos];
+                let content_length = headers.lines()
+                    .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()))
+                    .unwrap_or(0);
+                if data.len() >= pos + 4 + content_length { break; }
+            }
+        }
+        String::from_utf8_lossy(&data).to_string()
+    }
+
+    fn capture_chat_request() -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_http_request(&mut stream);
+            let body = r#"{"choices":[{"message":{"content":"CORRECT"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            stream.write_all(response.as_bytes()).expect("write response");
+            stream.flush().expect("flush response");
+            request
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn openai_chat_sends_user_agent_and_validated_session_route() {
+        let (url, handle) = capture_chat_request();
+        let (content, prompt, completion) = openai_chat_with_delay(
+            &url,
+            "deepseek-v4.1-flash",
+            None,
+            "system",
+            "user",
+            0,
+            Some(("x-opencode-session", "ganesh-locomo-conv-26")),
+        ).expect("chat request");
+        assert_eq!(content, "CORRECT");
+        assert_eq!((prompt, completion), (1, 1));
+        let request = handle.join().expect("request thread").to_ascii_lowercase();
+        assert!(request.contains("user-agent: ganesh-bench/0.1"), "{request}");
+        assert!(request.contains("x-opencode-session: ganesh-locomo-conv-26"), "{request}");
+        assert!(!request.contains("authorization:"), "{request}");
+    }
+
+    #[test]
+    fn session_header_validation_rejects_auth_and_reserved_names() {
+        assert!(validate_header_name("x-opencode-session", "--session-header").is_ok());
+        for bad in ["", "bad header", "authorization", "proxy-authorization", "x-api-key", "api_key", "cookie", "user-agent", "content-type"] {
+            assert!(validate_header_name(bad, "--session-header").is_err(), "{bad}");
+        }
+        let mut c = cfg();
+        c.reader_url = "http://127.0.0.1/v1/chat/completions".into();
+        c.reader_model = "m".into();
+        c.judge_url = "http://127.0.0.1/v1/chat/completions".into();
+        c.judge_model = "m".into();
+        c.session_header = "x-api-key".into();
+        assert!(validate_config(&c).is_err());
+        let mut c = cfg();
+        let args = vec!["--session-header".to_string(), "x-opencode-session".to_string()];
+        assert_eq!(parse_flag(&mut c, &args, 0).unwrap(), Some(2));
+        assert_eq!(c.session_header, "x-opencode-session");
+    }
+
+    #[test]
+    fn reader_and_judge_forward_the_same_session_route() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                requests.push(read_http_request(&mut stream));
+                let content = if i == 0 { "Paris" } else { "CORRECT" };
+                let body = format!(r#"{{"choices":[{{"message":{{"content":"{content}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":1,"completion_tokens":1}}}}"#);
+                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+                stream.write_all(response.as_bytes()).expect("write response");
+                stream.flush().expect("flush response");
+            }
+            requests
+        });
+        let runtime = Mode2Runtime {
+            reader: Some(Transport::OpenAi { url: url.clone(), model: "m".into(), api_key_env: None }),
+            judge: Some(JudgeTransport::OpenAi { url, model: "m".into(), api_key_env: None }),
+            consolidator: None,
+            session_header: Some("x-opencode-session".into()),
+            ..Default::default()
+        };
+        let mut acct = ProviderAccounting::default();
+        let out = evaluate_question(
+            &runtime,
+            Mode2QuestionInput { question: "capital?", gold_answer: "Paris", is_adversarial: false, category: "cat4", as_of: "2024-01-01", session_id: Some("ganesh-locomo-conv-26") },
+            &json!({"status":"ok","passages":[]}),
+            &json!({}),
+            &mut acct,
+        );
+        assert!(out.correct, "{:?}", out.judge_reason);
+        let requests = server.join().expect("server thread").into_iter().map(|r| r.to_ascii_lowercase()).collect::<Vec<_>>();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert!(request.contains("user-agent: ganesh-bench/0.1"), "{request}");
+            assert!(request.contains("x-opencode-session: ganesh-locomo-conv-26"), "{request}");
+        }
+    }
+
+}
