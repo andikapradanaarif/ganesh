@@ -110,6 +110,19 @@ fn ingestion_cache_digest(question: &Value) -> u64 {
     h
 }
 
+fn copy_sqlite_cache(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::copy(src, dst).ok();
+    for suffix in ["-wal", "-shm"] {
+        let sp = std::path::PathBuf::from(format!("{}{suffix}", src.display()));
+        let dp = std::path::PathBuf::from(format!("{}{suffix}", dst.display()));
+        if sp.exists() { std::fs::copy(sp, dp).ok(); } else { std::fs::remove_file(dp).ok(); }
+    }
+}
+
+fn sqlite_cache_exists(path: &std::path::Path) -> bool {
+    path.exists()
+}
+
 pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read longmemeval data");
     let data: Vec<Value> = serde_json::from_str(&raw).expect("parse longmemeval");
@@ -391,13 +404,17 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         std::fs::write(&consolidation_path, &consolidation_text).unwrap();
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
+        let ckey = format!("{cache_key}.facts-{}-{}-{}.db", m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"), m2.consolidate_concurrency, m2.consolidator.as_ref().map(|_| "model").unwrap_or("none"));
+        let consolidated_cache = if cache_dir.is_empty() { None } else { let p=std::path::PathBuf::from(cache_dir).join(&ckey); sqlite_cache_exists(&p).then_some(p) };
+        let preconsolidated = consolidated_cache.is_some();
+        if let Some(p) = &consolidated_cache { copy_sqlite_cache(p, &db_path); }
         let mut server = benchutil::spawn_server(&db_path, &policy_path);
 
         let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
         let t = Instant::now();
         questions_attempted += 1;
         let resp = ureq::post(&format!("{}/v1/search", server.rest))
-            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
+            .send_json(json!({"query": question, "key": "owner-key", "top_k": ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), "as_of": qdate}))
             .ok()
             .and_then(|r| r.into_json::<Value>().ok())
             .unwrap_or(json!({"status": "error"}));
@@ -406,7 +423,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         // Keep the measured Mode-1 retrieval strict; the reader arm alone
         // opts into soft abstention through a separate request.
         let reader_resp = if m2.reader.is_some() {
-            benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate), true)
+            benchutil::search_soft(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true)
         } else {
             resp.clone()
         };
@@ -552,8 +569,13 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 mode2_row.insert("full-context-control".into(), fj);
             }
         }
+        let mut consolidation_succeeded = false;
         if m2.consolidator.is_some() {
             let mut consolidation_error: Option<String> = None;
+            if preconsolidated {
+                consolidation_rows.push(json!({"question_id": qid, "cache": "consolidated-hit"}));
+                consolidation_succeeded = true;
+            } else {
             match mode2consolidate::consolidate_direct(
                 &mode2consolidate::ConsolidationContext {
                     runtime: m2,
@@ -569,7 +591,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 },
                 &mut acct,
             ) {
-                Ok(v) => consolidation_rows.push(json!({"question_id": qid, "result": v})),
+                Ok(v) => { consolidation_succeeded = true; consolidation_rows.push(json!({"question_id": qid, "result": v})) },
                 Err(e) => {
                     eprintln!("longmemeval consolidation failed for {qid}: {e}");
                     consolidation_rows.push(json!({"question_id": qid, "error": e}));
@@ -577,6 +599,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     failed_questions.insert(qid.to_string());
                     consolidation_error = Some(e);
                 }
+            }
             }
             if m2.reader.is_some() && consolidation_error.is_none() {
                 let (brief, brief_error) = match benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate)) {
@@ -591,7 +614,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                         (Value::Null, Some(e))
                     }
                 };
-                let resp2 = benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate), true);
+                let resp2 = benchutil::search_soft(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true);
                 let (c2, o2) = benchutil::verify_citations(&server.rest, "owner-key", &resp2);
                 cites_checked += c2;
                 cites_ok += o2;
@@ -599,13 +622,14 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 let resp2_status = resp2["status"].as_str().unwrap_or("error");
                 let resp2_valid = matches!(resp2_status, "ok" | "insufficient_context" | "conflicting_evidence");
                 let facts_resp = if m2.consolidate_profile == "facts" {
-                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate));
+                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate));
                     let (fc, fo) = benchutil::verify_fact_citations(&server.rest, "owner-key", &fr);
                     cites_checked += fc;
                     cites_ok += fo;
                     Some(fr)
                 } else { None };
                 let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
+                let resp2 = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp2, facts_resp.as_ref());
                 let out = if !resp2_valid {
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
                 } else if !facts_valid {
@@ -648,7 +672,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         qrows.push(qrow);
         peak_rss_kb = peak_rss_kb.max(rss_kb(server.child.id()));
         server.child.kill().ok();
-        server.child.wait().ok();
+        let _ = server.child.wait();
+        if consolidation_succeeded && !preconsolidated && !cache_dir.is_empty() {
+            std::fs::create_dir_all(cache_dir).ok();
+            copy_sqlite_cache(&db_path, &std::path::PathBuf::from(cache_dir).join(&ckey));
+        }
         std::fs::remove_dir_all(&snap_dir).ok();
 
         if (qi + 1) % 10 == 0 || qi + 1 == selection.len() {

@@ -21,6 +21,8 @@ struct ExtractedFact {
     fact: Value,
 }
 
+type ProcessorResult = Result<(String,u64,u64,u64), String>;
+
 #[derive(Default)]
 struct Totals {
     sessions_attempted: u64,
@@ -168,6 +170,7 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
             {"role":"user","content":extraction_prompt(session)}
         ],"temperature":0});
         if with_format { b["response_format"] = json!({"type":"json_object"}); }
+        if let Some(effort) = parsed.get("reasoning-effort") { b["reasoning_effort"] = json!(effort); }
         b
     };
     let timeout = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(180);
@@ -390,11 +393,36 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
     let mut totals = Totals::default();
     let mut session_errors = Vec::new();
     let delay_ms: u64 = parsed.get("rpm-delay-ms").and_then(|v|v.parse().ok()).unwrap_or(0);
+    let concurrency: usize = parsed.get("concurrency").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8);
+    totals.sessions_attempted = sessions.len() as u64;
+    let mut raw_results: Vec<(usize, ProcessorResult)> = Vec::new();
+    if concurrency == 1 {
+        for (idx, session) in sessions.iter().enumerate() {
+            if idx > 0 && delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
+            raw_results.push((idx, invoke_processor(parsed, session)));
+        }
+    } else {
+        let indexed: Vec<(usize, &SessionInput)> = sessions.iter().enumerate().collect();
+        for chunk in indexed.chunks(concurrency) {
+            let mut chunk_results = Vec::new();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (idx, session) in chunk {
+                    handles.push(scope.spawn(move || (*idx, invoke_processor(parsed, session))));
+                }
+                for h in handles {
+                    chunk_results.push(h.join().unwrap_or_else(|_| (usize::MAX, Err("extraction worker panicked".into()))));
+                }
+            });
+            raw_results.extend(chunk_results);
+        }
+        raw_results.sort_by_key(|(idx, _)| *idx);
+    }
     let mut all_facts = Vec::new();
-    for (idx, session) in sessions.iter().enumerate() {
-        totals.sessions_attempted += 1;
-        if idx > 0 && delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
-        match invoke_processor(parsed, session).and_then(|(raw,calls,pt,ct)| {
+    for (idx, result) in raw_results {
+        if idx == usize::MAX { totals.sessions_failed += 1; session_errors.push(json!({"session_id":"unknown","error":"extraction worker panicked"})); continue; }
+        let session = &sessions[idx];
+        match result.and_then(|(raw,calls,pt,ct)| {
             totals.provider_calls += calls;
             totals.prompt_tokens += pt;
             totals.completion_tokens += ct;

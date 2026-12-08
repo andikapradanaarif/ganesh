@@ -312,6 +312,42 @@ pub(crate) fn session_component(raw: &str) -> String {
     if trimmed.is_empty() { "x".to_string() } else { trimmed.to_string() }
 }
 
+/// Mode-2B grounding bridge: append cited supporting passages for active facts
+/// when those exact citation tokens are not already present in the retrieved
+/// passage set. Uses the authenticated citation-open endpoint, so ACLs and
+/// token verification remain server-enforced. Best-effort and bounded.
+pub(crate) fn bridge_fact_citations(rest: &str, key: &str, response: &Value, facts_response: Option<&Value>) -> Value {
+    let Some(fr) = facts_response else { return response.clone() };
+    let mut out = response.clone();
+    let mut passages = out["passages"].as_array().cloned().unwrap_or_default();
+    let mut have: std::collections::BTreeSet<String> = passages.iter().filter_map(|p| p["citation"].as_str().map(str::to_string)).collect();
+    let mut added = 0usize;
+    for fact in fr["facts"].as_array().cloned().unwrap_or_default() {
+        if !matches!(fact["status"].as_str().unwrap_or(""), "active" | "conflicted") { continue; }
+        for tok in fact["citations"].as_array().cloned().unwrap_or_default().iter().filter_map(Value::as_str) {
+            if added >= 6 || tok.is_empty() || have.contains(tok) { continue; }
+            let opened = ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call()
+                .ok().and_then(|r| r.into_json::<Value>().ok());
+            let Some(v) = opened else { continue };
+            let rank = passages.len() as u64 + 1;
+            passages.push(json!({
+                "rank": rank,
+                "passage_id": v["passage_id"].as_str().unwrap_or(""),
+                "revision": v["revision"].as_str().unwrap_or(""),
+                "section": v["section"].as_str().unwrap_or(""),
+                "occurred_at": v["occurred_at"].as_str().unwrap_or(""),
+                "citation": tok,
+                "text": v["text"].as_str().unwrap_or(""),
+                "grounded_by_fact": fact["fact_id"].as_str().unwrap_or(""),
+            }));
+            have.insert(tok.to_string());
+            added += 1;
+        }
+    }
+    out["passages"] = json!(passages);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,8 +363,20 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
+            let mut data = Vec::new();
             let mut buf = [0u8; 8192];
-            let _ = stream.read(&mut buf);
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 { break; }
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data);
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let len = text[..pos].lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()))
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + len { break; }
+                }
+            }
             let reason = if status == 200 { "OK" } else { "Internal Server Error" };
             let response = format!(
                 "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -336,6 +384,7 @@ mod tests {
             );
             stream.write_all(response.as_bytes()).expect("write response");
             stream.flush().expect("flush response");
+            let _ = stream.shutdown(std::net::Shutdown::Both);
         });
         (format!("http://{addr}"), handle)
     }

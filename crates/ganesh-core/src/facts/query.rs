@@ -276,17 +276,23 @@ pub fn search_facts(
     // entity matches remain ranking evidence through normal fact text recall,
     // never an authorization decision.
     let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
+    let query_content_terms: HashSet<String> = query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_string).collect();
     let mut admissible = HashSet::new();
     for (fact, _) in &belief_rows {
         if !temporally_visible(fact, as_of_epoch, include_archived) {
             continue;
         }
         let caller_home_fact = caller_projects.iter().any(|project| project == &fact.project);
-        if constrain_to_mentioned_entities
-            && caller_home_fact
-            && !entity_hit_ids.contains(&fact.subject_entity_id)
-            && !fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
-        {
+        let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id));
+        // Entity identity remains a precision filter only when the fact text
+        // itself has no lexical overlap with the query. The object-text rescue
+        // keeps values such as "olive oil at Costco" discoverable even when no
+        // object entity row exists; unrelated same-subject facts do not crowd
+        // out the asked slot.
+        let object_lc = fact.object_text.to_ascii_lowercase();
+        let object_overlap = query_content_terms.iter().any(|t| object_lc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == t));
+        if constrain_to_mentioned_entities && caller_home_fact && !entity_matched && !object_overlap {
             continue;
         }
         admissible.insert(fact.fact_id.clone());
@@ -367,6 +373,27 @@ pub fn search_facts(
         }
         let Some(score) = scores.get(&fact.fact_id).copied() else { continue };
         visible.push((fact.clone(), score, citations.clone()));
+    }
+
+    if crate::rerank::available() && !visible.is_empty() {
+        let mut ranked: Vec<(usize, String)> = visible
+            .iter()
+            .enumerate()
+            .map(|(i, (fact, _score, _))| {
+                let text = format!("{} {} {} ({})", fact.subject_entity_id, fact.predicate.replace('_', " "), fact.object_text, fact.valid_from);
+                (i, text)
+            })
+            .collect();
+        ranked.sort_by_key(|(i, _)| *i);
+        ranked.truncate(32);
+        let passages: Vec<String> = ranked.iter().map(|(_, t)| t.clone()).collect();
+        if let Some(scores_ce) = crate::rerank::score_batch(query, &passages) {
+            for ((i, _), ce) in ranked.iter().zip(scores_ce.iter()) {
+                if let Some(row) = visible.get_mut(*i) {
+                    row.1 += (*ce as f64) * 20.0;
+                }
+            }
+        }
     }
 
     visible.sort_by(|a, b| {

@@ -457,6 +457,89 @@ fn find_textual_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
     None
 }
 
+
+/// Parse an explicit temporal constraint first; if the query is only relative
+/// ("last week", "N days ago"), resolve it against an effective `as_of` date.
+/// The returned windows are intentionally padded and are meant for soft ranking,
+/// never hard filtering.
+pub fn parse_temporal_query_as_of(query: &str, as_of: &str) -> Option<TemporalWindow> {
+    if let Some(w) = parse_temporal_query(query) {
+        return Some(w);
+    }
+    let (ry, rm, rd) = parse_iso(as_of.get(..10).unwrap_or(as_of))?;
+    let rdays = days_from_civil(ry, rm, rd);
+    let lower = query.to_ascii_lowercase();
+    let mk = |start_days: i64, end_days: i64, kind: &'static str| {
+        let (sy, sm, sd) = civil_from_days(start_days);
+        let (ey, em, ed) = civil_from_days(end_days);
+        Some(TemporalWindow { start: fmt_iso(sy, sm, sd), end: fmt_iso(ey, em, ed), kind })
+    };
+    if lower.contains("yesterday") {
+        return mk(rdays - 2, rdays, "relative_day");
+    }
+    if lower.contains("last week") {
+        return mk(rdays - 10, rdays - 4, "relative_week");
+    }
+    if lower.contains("last month") {
+        let (py, pm, _) = add_months(ry, rm, 1, -1);
+        let start = days_from_civil(py, pm, 1);
+        let end = days_from_civil(py, pm, days_in_month(py, pm));
+        return mk(start, end, "relative_month");
+    }
+    if lower.contains("last year") {
+        let start = days_from_civil(ry - 1, 1, 1);
+        let end = days_from_civil(ry - 1, 12, 31);
+        return mk(start, end, "relative_year");
+    }
+    let toks: Vec<String> = lower.split_whitespace().map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()).collect();
+    if toks.len() >= 3 {
+        for w in toks.windows(3) {
+            if w[2] == "ago" {
+                let n: i64 = w[0].parse().ok().or_else(|| NUMWORDS.iter().find(|(x, _)| *x == w[0]).map(|(_, v)| *v))?;
+                let target = match w[1].trim_end_matches('s') {
+                    "day" => rdays - n,
+                    "week" => rdays - 7 * n,
+                    "month" => {
+                        let (y, m, d) = add_months(ry, rm, rd, -n);
+                        days_from_civil(y, m, d)
+                    }
+                    "year" => {
+                        let (y, m, d) = add_months(ry, rm, rd, -12 * n);
+                        days_from_civil(y, m, d)
+                    }
+                    _ => continue,
+                };
+                return mk(target - 4, target + 4, "relative_ago");
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod relative_window_tests {
+    use super::*;
+
+    #[test]
+    fn relative_windows_resolve_against_as_of() {
+        let w = parse_temporal_query_as_of("what did I do last week?", "2023-05-08").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-04-28", "2023-05-04"));
+        let w = parse_temporal_query_as_of("what happened yesterday?", "2023-05-08").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-05-06", "2023-05-08"));
+        let w = parse_temporal_query_as_of("what happened two weeks ago?", "2023-05-08").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-04-20", "2023-04-28"));
+        let w = parse_temporal_query_as_of("what happened last month?", "2023-05-08").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-04-01", "2023-04-30"));
+    }
+
+    #[test]
+    fn explicit_windows_still_win() {
+        let w = parse_temporal_query_as_of("what happened in May 2023?", "2024-01-01").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-05-01", "2023-05-31"));
+        assert!(parse_temporal_query_as_of("capital of France?", "2024-01-01").is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

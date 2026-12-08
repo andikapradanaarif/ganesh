@@ -84,6 +84,16 @@ pub fn verify_pair(question: &str, passage: &str) -> Option<QaVerdict> {
     crate::models::QaVerifier::verify_pair(MODEL.get_or_init(load).as_ref()?, question, passage)
 }
 
+/// Wide conversational retrieval latency guard: same verifier, but caps the
+/// sliding-window rescans. Used only when the final selection itself is wider
+/// than the frozen top_k=3 contract, so M1 gates remain bit-identical.
+pub fn verify_pair_window_cap(question: &str, passage: &str, cap: usize) -> Option<QaVerdict> {
+    if crate::models::verifier_override().is_some() || cap == usize::MAX {
+        return verify_pair(question, passage);
+    }
+    score_with_cap(MODEL.get_or_init(load).as_ref()?, question, passage, cap).ok()
+}
+
 impl crate::models::QaVerifier for LocalQaVerifier {
     fn verify_pair(&self, question: &str, passage: &str) -> Option<QaVerdict> {
         score_with(self, question, passage).ok()
@@ -156,8 +166,12 @@ fn windows_for(question: &str, passage: &str) -> Vec<String> {
 }
 
 fn score_with(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Result<QaVerdict> {
+    score_with_cap(m, question, passage, usize::MAX)
+}
+
+fn score_with_cap(m: &LocalQaVerifier, question: &str, passage: &str, cap: usize) -> ort::Result<QaVerdict> {
     let mut best: Option<QaVerdict> = None;
-    for window_text in windows_for(question, passage) {
+    for window_text in windows_for(question, passage).into_iter().take(cap) {
         let v = score_window(m, question, &window_text)?;
         let better = best.as_ref().map(|b| v.margin > b.margin).unwrap_or(true);
         if better {

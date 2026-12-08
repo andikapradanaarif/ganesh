@@ -78,6 +78,8 @@ pub(crate) fn consolidate_direct(
         .arg("--project").arg(project)
         .arg("--profile").arg(&runtime.consolidate_profile)
         .arg("--rpm-delay-ms").arg(runtime.rpm_delay_ms.to_string());
+    if let Some(effort) = &runtime.consolidate_reasoning_effort { cmd.arg("--reasoning-effort").arg(effort); }
+    cmd.arg("--concurrency").arg(runtime.consolidate_concurrency.to_string());
     if let (Some(header), Some(session_id)) = (runtime.session_header.as_deref(), cx.session_id) {
         cmd.arg("--session-header").arg(header).arg("--session-id").arg(session_id);
     }
@@ -145,7 +147,18 @@ pub(crate) fn consolidate_direct(
     if child_calls > 1 {
         acct.consolidator.calls += child_calls - 1;
     }
-    if !out.status.success() {
+    if runtime.consolidate_profile == "facts" {
+        if !out.status.success() {
+            let detail = format!("session_errors={} server_rejections={} stdout={} stderr={}",
+                report["session_errors"].to_string().chars().take(300).collect::<String>(),
+                report["server_rejections"].to_string().chars().take(300).collect::<String>(),
+                stdout.chars().take(160).collect::<String>(),
+                stderr.chars().take(240).collect::<String>());
+            if report["sessions_failed"].as_u64().unwrap_or(0) > 0 || report["server_rejected"].as_u64().unwrap_or(0) > 0 {
+                return Err(format!("facts consolidation failed: {detail}"));
+            }
+        }
+    } else if !out.status.success() {
         let local_rejections = report["rejected_locally"].as_array().map(|a| a.len()).unwrap_or(0);
         let landed = report["accepted"].as_u64().unwrap_or(0) + report["already_accepted"].as_u64().unwrap_or(0);
         let server_rejections = report["rejected_by_server"].as_array().map(|a| a.len()).unwrap_or(0);
