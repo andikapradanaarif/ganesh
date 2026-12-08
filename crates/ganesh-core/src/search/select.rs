@@ -6,7 +6,7 @@ use super::*;
 
 pub use super::select_date::*;
 
-pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig) -> (SearchResponse, SearchDebug) {
+pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str) -> (SearchResponse, SearchDebug) {
     let mut debug = SearchDebug {
         union_coverage: 0.0,
         top_coverage: 0.0,
@@ -191,7 +191,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
         // rerank bonus. Undated passages are untouched (neutral), hard as_of
         // eligibility is unaffected (it already ran in fetch), and queries
         // without a temporal parse — every undated doc corpus — are inert.
-        let temporal_window = crate::temporal::parse_temporal_query(query);
+        let temporal_window = crate::temporal::parse_temporal_query_as_of(query, as_of);
         let temporal_boost: f32 = std::env::var("GANESH_TEMPORAL_BOOST")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -248,10 +248,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
         // passages per revision; over-cap candidates are skipped here and
         // naturally backfilled by the final fill pass below in rerank order.
         let diversity_mode = cfg.top_k > 3;
-        let max_per_rev: usize = std::env::var("GANESH_MAX_PER_REV")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2);
+        let max_per_rev: usize = crate::search::plan::planned_max_per_rev(query, cfg.top_k);
         let mut rev_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         // Structural multi-part questions reserve the best available evidence
         // for each clause before ordinary greedy filling. This is query-shape

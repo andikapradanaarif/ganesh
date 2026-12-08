@@ -3,6 +3,7 @@ use crate::store::{permitted, Store, StoreError};
 use crate::types::SearchResponse;
 
 pub mod tokenize;
+pub mod plan;
 pub mod recall;
 pub mod select;
 pub(crate) mod multipart;
@@ -92,7 +93,7 @@ pub struct SearchDebug {
 /// Evaluate a query against a pre-fetched corpus view. Pure compute: no
 /// SQLite access, safe to run outside any store lock.
 pub fn evaluate_view(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig) -> (SearchResponse, SearchDebug) {
-    evaluate(view, query, caller, cfg)
+    evaluate(view, query, caller, cfg, "")
 }
 
 
@@ -117,7 +118,10 @@ pub fn fetch_phase(
     cfg: &RetrievalConfig,
 ) -> Result<(Option<CorpusView>, RetrievalConfig), StoreError> {
     let mut cfg2 = cfg.clone();
-    cfg2.top_k = top_k.clamp(1, 15);
+    cfg2.top_k = top_k.clamp(1, 24);
+    if cfg2.top_k > 3 {
+        cfg2.candidate_limit = plan::planned_candidate_limit(query, cfg2.top_k, cfg2.candidate_limit);
+    }
     let terms = query_terms(query);
     if terms.is_empty() {
         return Ok((None, cfg2));
@@ -135,7 +139,7 @@ pub fn fetch_phase(
 /// view, no store access: reranking, QA verification and acceptance run
 /// lock-free.
 pub fn evaluate_phase(view: &CorpusView, query: &str, as_of: &str, cfg: &RetrievalConfig) -> SearchResponse {
-    let (mut resp, _dbg) = evaluate(view, query, "", cfg);
+    let (mut resp, _dbg) = evaluate(view, query, "", cfg, as_of);
     resp.effective_time = as_of.to_string();
     resp
 }
@@ -153,7 +157,10 @@ pub fn search_full(
     cfg: &RetrievalConfig,
 ) -> Result<SearchResponse, StoreError> {
     let mut cfg2 = cfg.clone();
-    cfg2.top_k = top_k.clamp(1, 15);
+    cfg2.top_k = top_k.clamp(1, 24);
+    if cfg2.top_k > 3 {
+        cfg2.candidate_limit = plan::planned_candidate_limit(query, cfg2.top_k, cfg2.candidate_limit);
+    }
     let terms = query_terms(query);
     if terms.is_empty() {
         return Ok(SearchResponse {
@@ -219,9 +226,14 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
     }
     let projects = vec!["public".to_string()];
     let now = crate::types::now_iso();
-    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), cfg, &projects, &now, "")? {
+    let mut cfg2 = cfg.clone();
+    cfg2.top_k = cfg2.top_k.clamp(1, 24);
+    if cfg2.top_k > 3 {
+        cfg2.candidate_limit = plan::planned_candidate_limit(query, cfg2.top_k, cfg2.candidate_limit);
+    }
+    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, &projects, &now, "")? {
         Some(view) => {
-            let (mut r, d) = evaluate(&view, query, caller, cfg);
+            let (mut r, d) = evaluate(&view, query, caller, &cfg2, &now);
             r.effective_time = now;
             Ok((r, d))
         }

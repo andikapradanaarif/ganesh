@@ -27,6 +27,7 @@ pub fn project_name_invalid(project: &str) -> bool {
 }
 
 pub use import::Tier2MetaWrite;
+pub use schema::SnapshotStats;
 pub use eligibility::{
     all_revision_meta, chain_ancestors, eligibility_analysis, eligible_revisions, permitted, visible_to,
     EligibilityAnalysis, RevisionMeta,

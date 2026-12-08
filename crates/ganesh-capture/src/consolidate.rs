@@ -27,7 +27,7 @@ pub(crate) fn consolidate_cmd(args: &[String]) -> i32 {
     let known = [
         "project", "source-dir", "input", "since", "processor-cmd", "openai-compat-url", "model", "api-key-env",
         "apply", "mode", "spool", "allow-cross-project", "profile", "rpm-delay-ms",
-        "session-header", "session-id",
+        "session-header", "session-id", "reasoning-effort", "concurrency",
     ];
     for flag in parsed.map.keys() {
         if !known.contains(&flag.as_str()) {

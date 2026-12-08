@@ -120,7 +120,8 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
             // pseudo-title is load-bearing calibration, not a bug.
             let article = pid.split('-').next().unwrap_or("");
             let text = format!("{article} — {section}\n{verbatim}");
-            if let Some(v) = crate::qa_verify::verify_pair(input.query, &text) {
+            let qa_window_cap = if input.passages.len() > 3 { 1 } else { usize::MAX };
+            if let Some(v) = crate::qa_verify::verify_pair_window_cap(input.query, &text, qa_window_cap) {
                 // No mention exemption: vocative address ("Thanks, Melanie!",
                 // "That's gorgeous, Caroline!") saturates conversational turns
                 // with the other participant's name, so mention-based

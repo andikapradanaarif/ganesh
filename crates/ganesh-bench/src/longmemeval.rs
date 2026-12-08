@@ -14,6 +14,8 @@ use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "facts-cache-v1";
+
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
@@ -108,6 +110,67 @@ fn ingestion_cache_digest(question: &Value) -> u64 {
         }
     }
     h
+}
+
+fn sqlite_sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+fn remove_sqlite_sidecars(path: &std::path::Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        std::fs::remove_file(sqlite_sidecar(path, suffix)).ok();
+    }
+}
+
+fn sqlite_tmp_path(path: &std::path::Path, label: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = path.file_name().map(|s| s.to_string_lossy()).unwrap_or_else(|| "db".into());
+    let name = format!("{base}.{label}-{nanos}.tmp");
+    path.with_file_name(name)
+}
+
+fn validate_sqlite_cache(path: &std::path::Path, expected_revisions: usize) -> Result<ganesh_core::store::SnapshotStats, String> {
+    let stats = Store::validate_snapshot(path).map_err(|e| format!("invalid sqlite cache {}: {e}", path.display()))?;
+    if stats.revisions != expected_revisions {
+        return Err(format!("invalid sqlite cache {}: revisions={} expected={}", path.display(), stats.revisions, expected_revisions));
+    }
+    Ok(stats)
+}
+
+fn save_sqlite_cache(src: &std::path::Path, dst: &std::path::Path, expected_revisions: usize) -> Result<(), String> {
+    let tmp = sqlite_tmp_path(dst, "save");
+    std::fs::remove_file(&tmp).ok();
+    let result = (|| {
+        Store::snapshot_database(src, &tmp).map_err(|e| format!("sqlite snapshot {} -> {}: {e}", src.display(), tmp.display()))?;
+        validate_sqlite_cache(&tmp, expected_revisions)?;
+        std::fs::rename(&tmp, dst).map_err(|e| format!("atomic cache publish {} -> {}: {e}", tmp.display(), dst.display()))?;
+        remove_sqlite_sidecars(dst);
+        Ok(())
+    })();
+    if result.is_err() {
+        std::fs::remove_file(&tmp).ok();
+    }
+    result
+}
+
+fn restore_sqlite_cache(src: &std::path::Path, dst: &std::path::Path, expected_revisions: usize) -> Result<bool, String> {
+    if !src.exists() {
+        return Ok(false);
+    }
+    validate_sqlite_cache(src, expected_revisions)?;
+    let tmp = sqlite_tmp_path(dst, "restore");
+    std::fs::remove_file(&tmp).ok();
+    let result = (|| {
+        Store::snapshot_database(src, &tmp).map_err(|e| format!("sqlite snapshot {} -> {}: {e}", src.display(), tmp.display()))?;
+        validate_sqlite_cache(&tmp, expected_revisions)?;
+        std::fs::rename(&tmp, dst).map_err(|e| format!("atomic cache restore {} -> {}: {e}", tmp.display(), dst.display()))?;
+        remove_sqlite_sidecars(dst);
+        Ok(true)
+    })();
+    if result.is_err() {
+        std::fs::remove_file(&tmp).ok();
+    }
+    result
 }
 
 pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
@@ -365,16 +428,18 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         )
         .unwrap();
         let cache_key = format!("{}-{:016x}", qid.replace(['/', '\\'], "_"), ingestion_cache_digest(q));
-        let cached = if cache_dir.is_empty() {
-            None
-        } else {
-            let p = std::path::PathBuf::from(cache_dir).join(format!("{cache_key}.db"));
-            if p.exists() {
-                std::fs::copy(&p, &db_path).expect("copy cached db");
-                Some(p)
-            } else { None }
+        let ingest_cache_path = if cache_dir.is_empty() { None } else { Some(std::path::PathBuf::from(cache_dir).join(format!("{cache_key}.db"))) };
+        let cached = match &ingest_cache_path {
+            Some(p) => match restore_sqlite_cache(p, &db_path, entries.len()) {
+                Ok(hit) => hit,
+                Err(e) => {
+                    eprintln!("longmemeval ingest cache restore failed for {qid}: {e}");
+                    false
+                }
+            },
+            None => false,
         };
-        if cached.is_none() {
+        if !cached {
             let mut store = Store::open(&db_path).expect("open");
             for entry in &entries {
                 let bytes = std::fs::read(snap_dir.join(&entry.file)).unwrap();
@@ -382,15 +447,36 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             }
             store.rebuild_index().expect("rebuild");
             drop(store);
-            if !cache_dir.is_empty() {
+            if let Some(p) = &ingest_cache_path {
                 std::fs::create_dir_all(cache_dir).ok();
-                std::fs::copy(&db_path, std::path::PathBuf::from(cache_dir).join(format!("{cache_key}.db"))).ok();
+                if let Err(e) = save_sqlite_cache(&db_path, p, entries.len()) {
+                    eprintln!("longmemeval ingest cache save failed for {qid}: {e}");
+                }
             }
         }
         let consolidation_path = tmp.path().join(format!("consolidation-{qi}.txt"));
         std::fs::write(&consolidation_path, &consolidation_text).unwrap();
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
+        let transport_id = match &m2.consolidator {
+            Some(crate::mode2::Transport::Command(cmd)) => format!("cmd:{cmd}"),
+            Some(crate::mode2::Transport::OpenAi { url, model, .. }) => format!("openai:{url}:{model}"),
+            None => "none".to_string(),
+        };
+        let cache_material = format!("{FACTS_EXTRACTOR_PROMPT_VERSION}|{cache_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
+        let chash = ganesh_core::citation::sha256_hex(cache_material.as_bytes());
+        let ckey = format!("{}.facts-{}.db", cache_key, &chash[..16]);
+        let consolidated_cache = if cache_dir.is_empty() || m2.consolidate_profile != "facts" { None } else { Some(std::path::PathBuf::from(cache_dir).join(&ckey)) };
+        let mut preconsolidated = false;
+        if let Some(p) = &consolidated_cache {
+            match restore_sqlite_cache(p, &db_path, entries.len()) {
+                Ok(hit) => preconsolidated = hit,
+                Err(e) => {
+                    eprintln!("longmemeval consolidated cache restore failed for {qid}: {e}");
+                    consolidation_rows.push(json!({"question_id": qid, "cache": "consolidated-restore-failed", "error": e}));
+                }
+            }
+        }
         let mut server = benchutil::spawn_server(&db_path, &policy_path);
 
         let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
@@ -406,7 +492,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         // Keep the measured Mode-1 retrieval strict; the reader arm alone
         // opts into soft abstention through a separate request.
         let reader_resp = if m2.reader.is_some() {
-            benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate), true)
+            benchutil::search_soft(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true)
         } else {
             resp.clone()
         };
@@ -552,8 +638,13 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 mode2_row.insert("full-context-control".into(), fj);
             }
         }
+        let mut consolidation_succeeded = false;
         if m2.consolidator.is_some() {
             let mut consolidation_error: Option<String> = None;
+            if preconsolidated {
+                consolidation_rows.push(json!({"question_id": qid, "cache": "consolidated-hit"}));
+                consolidation_succeeded = true;
+            } else {
             match mode2consolidate::consolidate_direct(
                 &mode2consolidate::ConsolidationContext {
                     runtime: m2,
@@ -569,7 +660,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 },
                 &mut acct,
             ) {
-                Ok(v) => consolidation_rows.push(json!({"question_id": qid, "result": v})),
+                Ok(v) => { consolidation_succeeded = true; consolidation_rows.push(json!({"question_id": qid, "result": v})) },
                 Err(e) => {
                     eprintln!("longmemeval consolidation failed for {qid}: {e}");
                     consolidation_rows.push(json!({"question_id": qid, "error": e}));
@@ -577,6 +668,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     failed_questions.insert(qid.to_string());
                     consolidation_error = Some(e);
                 }
+            }
             }
             if m2.reader.is_some() && consolidation_error.is_none() {
                 let (brief, brief_error) = match benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate)) {
@@ -591,7 +683,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                         (Value::Null, Some(e))
                     }
                 };
-                let resp2 = benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate), true);
+                let resp2 = benchutil::search_soft(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true);
                 let (c2, o2) = benchutil::verify_citations(&server.rest, "owner-key", &resp2);
                 cites_checked += c2;
                 cites_ok += o2;
@@ -599,13 +691,16 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 let resp2_status = resp2["status"].as_str().unwrap_or("error");
                 let resp2_valid = matches!(resp2_status, "ok" | "insufficient_context" | "conflicting_evidence");
                 let facts_resp = if m2.consolidate_profile == "facts" {
-                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, top_k.max(10), Some(&qdate));
+                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate));
                     let (fc, fo) = benchutil::verify_fact_citations(&server.rest, "owner-key", &fr);
                     cites_checked += fc;
                     cites_ok += fo;
                     Some(fr)
                 } else { None };
                 let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
+                let (resp2, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp2, facts_resp.as_ref());
+                cites_checked += bc;
+                cites_ok += bo;
                 let out = if !resp2_valid {
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
                 } else if !facts_valid {
@@ -648,7 +743,15 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         qrows.push(qrow);
         peak_rss_kb = peak_rss_kb.max(rss_kb(server.child.id()));
         server.child.kill().ok();
-        server.child.wait().ok();
+        let _ = server.child.wait();
+        if consolidation_succeeded && !preconsolidated && !cache_dir.is_empty() {
+            std::fs::create_dir_all(cache_dir).ok();
+            let cache_path = std::path::PathBuf::from(cache_dir).join(&ckey);
+            if let Err(e) = save_sqlite_cache(&db_path, &cache_path, entries.len()) {
+                eprintln!("longmemeval consolidated cache save failed for {qid}: {e}");
+                consolidation_rows.push(json!({"question_id": qid, "cache": "consolidated-save-failed", "error": e}));
+            }
+        }
         std::fs::remove_dir_all(&snap_dir).ok();
 
         if (qi + 1) % 10 == 0 || qi + 1 == selection.len() {
@@ -723,6 +826,62 @@ mod tests {
     use super::*;
     use crate::mode2::{JudgeTransport, Transport};
     use std::os::unix::fs::PermissionsExt;
+
+    fn cache_test_entry(text: &str) -> ManifestEntry {
+        serde_json::from_value(json!({
+            "article_id": "cache-article",
+            "title": "cache article",
+            "revision": "cache-r1",
+            "bytes": text.len(),
+            "sha256": ganesh_core::citation::sha256_hex(text.as_bytes()),
+            "file": "cache.txt",
+            "project": "public",
+            "occurred_at": "2026-01-01"
+        })).unwrap()
+    }
+
+    fn populated_cache_db(path: &std::path::Path) {
+        let mut store = Store::open(path).unwrap();
+        let text = "Alice likes mint tea.";
+        store.import_snapshot(&cache_test_entry(text), text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn sqlite_cache_restore_validates_and_never_clobbers_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let cache = dir.path().join("cache.db");
+        let restored = dir.path().join("restored.db");
+        populated_cache_db(&source);
+
+        std::fs::write(&cache, b"").unwrap();
+        save_sqlite_cache(&source, &cache, 1).unwrap();
+        assert_eq!(Store::validate_snapshot(&cache).unwrap().revisions, 1);
+        assert!(!sqlite_sidecar(&cache, "-wal").exists());
+        assert!(!sqlite_sidecar(&cache, "-shm").exists());
+
+        assert!(restore_sqlite_cache(&cache, &restored, 1).unwrap());
+        assert_eq!(Store::validate_snapshot(&restored).unwrap().revisions, 1);
+        std::fs::write(sqlite_sidecar(&restored, "-wal"), b"stale").unwrap();
+        assert!(restore_sqlite_cache(&cache, &restored, 1).unwrap());
+        assert!(!sqlite_sidecar(&restored, "-wal").exists());
+
+        std::fs::write(&cache, b"").unwrap();
+        assert!(restore_sqlite_cache(&cache, &restored, 1).is_err());
+        assert_eq!(Store::validate_snapshot(&restored).unwrap().revisions, 1);
+    }
+
+    #[test]
+    fn sqlite_cache_rejects_wrong_revision_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let cache = dir.path().join("cache.db");
+        let restored = dir.path().join("restored.db");
+        populated_cache_db(&source);
+        save_sqlite_cache(&source, &cache, 1).unwrap();
+        assert!(restore_sqlite_cache(&cache, &restored, 2).is_err());
+        assert!(!restored.exists());
+    }
 
     #[test]
     fn longmemeval_cli_unknown_flag_exits_two() {

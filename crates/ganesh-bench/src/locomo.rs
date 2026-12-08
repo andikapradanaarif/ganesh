@@ -465,7 +465,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             // soft search only when a reader is active rather than changing
             // the Mode-1 measurement.
             let reader_resp = if m2.reader.is_some() {
-                benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&max_date), true)
+                benchutil::search_soft(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date), true)
             } else {
                 resp.clone()
             };
@@ -618,7 +618,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             for (qi, qa) in conv["qa"].as_array().unwrap().iter().enumerate() {
                 let question = qa["question"].as_str().unwrap_or("");
                 let t = Instant::now();
-                let resp = benchutil::search_soft(&server.rest, "owner-key", question, top_k.max(10), Some(&max_date), true);
+                let resp = benchutil::search_soft(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date), true);
                 conv_lat.push(t.elapsed().as_secs_f64() * 1000.0);
                 let (c, o) = benchutil::verify_citations(&server.rest, "owner-key", &resp);
                 cites_checked += c;
@@ -629,13 +629,16 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 let resp_status = resp["status"].as_str().unwrap_or("error");
                 let resp_valid = matches!(resp_status, "ok" | "insufficient_context" | "conflicting_evidence");
                 let facts_resp = if m2.consolidate_profile == "facts" {
-                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, top_k.max(10), Some(&max_date));
+                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date));
                     let (fc, fo) = benchutil::verify_fact_citations(&server.rest, "owner-key", &fr);
                     cites_checked += fc;
                     cites_ok += fo;
                     Some(fr)
                 } else { None };
                 let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
+                let (resp, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp, facts_resp.as_ref());
+                cites_checked += bc;
+                cites_ok += bo;
                 let out = if !resp_valid {
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
                 } else if !facts_valid {

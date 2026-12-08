@@ -81,16 +81,16 @@ else:
             }]
         });
         let payload = reader_payload("What color is the bicycle?", "2023-05-09", &response, &json!({"entries": []}));
-        assert_eq!(payload["retrieval_status"], json!("insufficient_context"));
-        assert_eq!(payload["confidence"], json!("insufficient_context"));
+        assert_eq!(payload["retrieval_status"], json!("soft_evidence"));
+        assert_eq!(payload["confidence"], json!("soft_evidence"));
         assert_eq!(payload["passages"].as_array().map(|p| p.len()), Some(1));
         assert_eq!(payload["passages"][0]["occurred_at"], json!("2023-05-08"));
-        assert_eq!(payload["abstention_reasons"][0], json!("idf-coverage 0.40 < 0.75"));
+        assert!(payload.get("abstention_reasons").is_none());
     }
 
     #[test]
     fn reader_system_and_transport_evaluate_soft_abstained_passages() {
-        assert!(READER_SYSTEM.contains("even when retrieval_status is \"insufficient_context\""));
+        assert!(READER_SYSTEM.contains("even when retrieval_status is \"soft_evidence\""));
         assert!(READER_SYSTEM.contains("Resolve relative dates"));
         assert!(READER_SYSTEM.contains("grounded deductions"));
         let dir = tempfile::tempdir().unwrap();
@@ -98,7 +98,7 @@ else:
         std::fs::write(&script, r#"#!/usr/bin/env python3
 import json, sys
 d = json.load(sys.stdin)
-assert d["retrieval_status"] == "insufficient_context"
+assert d["retrieval_status"] == "soft_evidence"
 assert len(d["passages"]) == 1
 assert "red" in d["passages"][0]["text"]
 print(json.dumps({"answer": "red", "abstained": False}))
@@ -347,6 +347,85 @@ mod header_tests {
             assert!(request.contains("user-agent: ganesh-bench/0.1"), "{request}");
             assert!(request.contains("x-opencode-session: ganesh-locomo-conv-26"), "{request}");
         }
+    }
+
+    #[test]
+    fn systemone_request_and_threshold_parsing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/systemone", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_http_request(&mut stream);
+            let body = r#"{"answers":{"is_correct":{"noul":0.73}},"usage":{"input_tokens":11,"output_tokens":0}}"#;
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            stream.write_all(response.as_bytes()).expect("write response");
+            stream.flush().expect("flush response");
+            request
+        });
+        let runtime = Mode2Runtime {
+            reader: None,
+            judge: Some(JudgeTransport::OpenAi { url, model: "gemini-decision-1".into(), api_key_env: None }),
+            judge_api: "systemone".into(),
+            ..Default::default()
+        };
+        let mut acct = ProviderAccounting::default();
+        let out = invoke_judge(
+            &runtime,
+            &Mode2QuestionInput { question: "capital?", gold_answer: "Paris", is_adversarial: false, category: "cat4", as_of: "2024-01-01", session_id: Some("conv") },
+            "Paris",
+            &mut acct,
+        );
+        assert!(out.correct, "{:?}", out);
+        assert_eq!(out.reason, "noul=0.730");
+        assert_eq!((acct.judge.prompt_tokens, acct.judge.completion_tokens), (11, 0));
+        let request = server.join().expect("server").to_ascii_lowercase();
+        assert!(request.contains("user-agent: ganesh-bench/0.1"), "{request}");
+        assert!(!request.contains("x-opencode-session"), "{request}");
+        assert!(request.contains(r#""type":"noul""#), "{request}");
+        assert!(request.contains("question: capital?"), "{request}");
+        assert!(!request.contains("reply with exactly one word"), "{request}");
+    }
+
+    #[test]
+    fn systemone_url_autodetects_and_noul_below_half_is_wrong() {
+        assert!(is_systemone_judge("https://example/systemone", "openai"));
+        assert!(!is_systemone_judge("https://example/v1/chat/completions", "openai"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/systemone", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_http_request(&mut stream);
+            let body = r#"{"answers":{"is_correct":{"noul":0.49}},"usage":{"input_tokens":3,"output_tokens":0}}"#;
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            stream.write_all(response.as_bytes()).expect("write response");
+        });
+        let runtime = Mode2Runtime { reader: None, judge: Some(JudgeTransport::OpenAi { url, model: "m".into(), api_key_env: None }), ..Default::default() };
+        let mut acct = ProviderAccounting::default();
+        let out = invoke_judge(&runtime, &Mode2QuestionInput { question: "q", gold_answer: "g", is_adversarial: false, category: "cat4", as_of: "", session_id: None }, "p", &mut acct);
+        assert!(!out.correct);
+        assert_eq!(out.verdict, "WRONG");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn systemone_malformed_response_is_instrumentation_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/systemone", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = read_http_request(&mut stream);
+                let body = r#"{"answers":{}}"#;
+                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+                stream.write_all(response.as_bytes()).expect("write response");
+            }
+        });
+        let runtime = Mode2Runtime { reader: None, judge: Some(JudgeTransport::OpenAi { url, model: "m".into(), api_key_env: None }), ..Default::default() };
+        let mut acct = ProviderAccounting::default();
+        let out = invoke_judge(&runtime, &Mode2QuestionInput { question: "q", gold_answer: "g", is_adversarial: false, category: "cat4", as_of: "", session_id: None }, "p", &mut acct);
+        assert_eq!(out.verdict, "ERROR");
+        assert!(out.error.unwrap().contains("answers.is_correct.noul"));
+        server.join().expect("server");
     }
 
 }

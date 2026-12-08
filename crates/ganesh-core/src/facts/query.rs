@@ -276,17 +276,23 @@ pub fn search_facts(
     // entity matches remain ranking evidence through normal fact text recall,
     // never an authorization decision.
     let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
+    let query_content_terms: HashSet<String> = query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_string).collect();
     let mut admissible = HashSet::new();
     for (fact, _) in &belief_rows {
         if !temporally_visible(fact, as_of_epoch, include_archived) {
             continue;
         }
         let caller_home_fact = caller_projects.iter().any(|project| project == &fact.project);
-        if constrain_to_mentioned_entities
-            && caller_home_fact
-            && !entity_hit_ids.contains(&fact.subject_entity_id)
-            && !fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
-        {
+        let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id));
+        // Entity identity remains a precision filter only when the fact text
+        // itself has no lexical overlap with the query. The object-text rescue
+        // keeps values such as "olive oil at Costco" discoverable even when no
+        // object entity row exists; unrelated same-subject facts do not crowd
+        // out the asked slot.
+        let object_lc = fact.object_text.to_ascii_lowercase();
+        let object_overlap = query_content_terms.iter().any(|t| object_lc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == t));
+        if constrain_to_mentioned_entities && caller_home_fact && !entity_matched && !object_overlap {
             continue;
         }
         admissible.insert(fact.fact_id.clone());
@@ -367,6 +373,37 @@ pub fn search_facts(
         }
         let Some(score) = scores.get(&fact.fact_id).copied() else { continue };
         visible.push((fact.clone(), score, citations.clone()));
+    }
+
+    if crate::rerank::available() && !visible.is_empty() {
+        // Choose the top scored candidates before neural reranking. The row
+        // order at this point is fact_id order, not relevance order.
+        visible.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then(b.0.valid_from_epoch.cmp(&a.0.valid_from_epoch))
+                .then(a.0.fact_id.cmp(&b.0.fact_id))
+        });
+        let top_n = visible.len().min(32);
+        let subject_ids: Vec<String> = visible.iter().take(top_n).map(|(f, _, _)| f.subject_entity_id.clone()).collect();
+        let names = entity_names(store, &subject_ids)?;
+        let ranked: Vec<(usize, String)> = visible
+            .iter()
+            .take(top_n)
+            .enumerate()
+            .map(|(i, (fact, _, _))| {
+                let subject_name = names.get(&fact.subject_entity_id).cloned().unwrap_or_else(|| fact.subject_entity_id.clone());
+                let text = format!("{} {} {} ({})", subject_name, fact.predicate.replace('_', " "), fact.object_text, fact.valid_from);
+                (i, text)
+            })
+            .collect();
+        let passages: Vec<String> = ranked.iter().map(|(_, t)| t.clone()).collect();
+        if let Some(scores_ce) = crate::rerank::score_batch(query, &passages) {
+            for ((i, _), ce) in ranked.iter().zip(scores_ce.iter()) {
+                if let Some(row) = visible.get_mut(*i) {
+                    row.1 += (*ce as f64) * 20.0;
+                }
+            }
+        }
     }
 
     visible.sort_by(|a, b| {
