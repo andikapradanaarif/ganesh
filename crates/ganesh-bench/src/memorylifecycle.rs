@@ -362,7 +362,7 @@ fn revocation_and_purge_checks(score: &mut Score, rest: &str, mcp: &mut Mcp) {
     }
 }
 
-pub fn run_memory_lifecycle() -> i32 {
+pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     let tmp = tempfile::tempdir().expect("tmpdir");
     let db = tmp.path().join("memory-lifecycle.db");
     let policy = tmp.path().join("policy.json");
@@ -476,6 +476,11 @@ pub fn run_memory_lifecycle() -> i32 {
         .collect::<Vec<_>>().join("/");
     println!("memory-lifecycle: {} (target precision {} at 10/50/200 sessions, REST=MCP {}/{}, citations {}/{})",
         if all { "PASS" } else { "FAIL" }, precision_path, score.adapter_ok, score.adapter_total, score.citations_ok, score.citations_total);
-    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+    let rendered = serde_json::to_string_pretty(&result).unwrap_or_default();
+    if let Some(path) = out_path {
+        if let Some(parent) = std::path::Path::new(path).parent() { std::fs::create_dir_all(parent).ok(); }
+        std::fs::write(path, format!("{rendered}\n")).expect("write memory-lifecycle report");
+    }
+    println!("{rendered}");
     if all { 0 } else { 1 }
 }

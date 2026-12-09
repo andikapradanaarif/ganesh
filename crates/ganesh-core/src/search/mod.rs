@@ -130,7 +130,12 @@ pub fn fetch_phase(
     // taken (ONNX inference under the lock would serialize every search
     // against citation opens and defeat the concurrency split). fetch_phase
     // only consumes the vector.
-    let view = CorpusView::fetch(store, &terms, qvec, &cfg2, projects, as_of, query_scope)?;
+    let temporal_window = if cfg2.top_k > 3 {
+        crate::temporal::parse_temporal_query_as_of(query, as_of)
+    } else {
+        None
+    };
+    let view = CorpusView::fetch_with_temporal(store, &terms, qvec, &cfg2, projects, as_of, query_scope, temporal_window.as_ref())?;
     Ok((view, cfg2))
 }
 
@@ -176,7 +181,8 @@ pub fn search_full(
             abstention_reasons: vec![],
         });
     }
-    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope)? {
+    let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, as_of) } else { None };
+    match CorpusView::fetch_with_temporal(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope, temporal_window.as_ref())? {
         Some(view) => Ok(evaluate_phase(&view, query, as_of, &cfg2)),
         None => Ok(SearchResponse {
             status: "insufficient_context".to_string(),
@@ -231,7 +237,8 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
     if cfg2.top_k > 3 {
         cfg2.candidate_limit = plan::planned_candidate_limit(query, cfg2.top_k, cfg2.candidate_limit);
     }
-    match CorpusView::fetch(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, &projects, &now, "")? {
+    let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, &now) } else { None };
+    match CorpusView::fetch_with_temporal(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, &projects, &now, "", temporal_window.as_ref())? {
         Some(view) => {
             let (mut r, d) = evaluate(&view, query, caller, &cfg2, &now);
             r.effective_time = now;

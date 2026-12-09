@@ -8,6 +8,14 @@
 use super::*;
 
 pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTrace) {
+    if input.skip_qa_verifier {
+        // Soft wide reads are passage-delivery reads: selected passages are
+        // returned regardless of verifier abstention. Eliding the model here
+        // leaves qa_margin unset, caps confidence at "uncertain", and makes
+        // the semantic coverage override inert by construction.
+        return;
+    }
+    let qa_timer = crate::profiling::timer(crate::profiling::Stage::QaVerify);
     // ---- SQuAD 2.0 extractive unanswerability verification -------------------
     // Activation: extractive wh-/factual questions only (yes/no state questions
     // are carried by the deterministic checks). Frozen threshold tau = 0.0 —
@@ -122,6 +130,7 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
             let text = format!("{article} — {section}\n{verbatim}");
             let qa_window_cap = if input.passages.len() > 3 { 1 } else { usize::MAX };
             if let Some(v) = crate::qa_verify::verify_pair_window_cap(input.query, &text, qa_window_cap) {
+                crate::profiling::record_qa_verifier_call();
                 // No mention exemption: vocative address ("Thanks, Melanie!",
                 // "That's gorgeous, Caroline!") saturates conversational turns
                 // with the other participant's name, so mention-based
@@ -212,6 +221,7 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
         }
 
     }
+    drop(qa_timer);
 }
 
 pub(crate) fn check_transition(input: &DecideInput, trace: &mut AcceptanceTrace, qenv_stems: &std::collections::BTreeSet<String>) {

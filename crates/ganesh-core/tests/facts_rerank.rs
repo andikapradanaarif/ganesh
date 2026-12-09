@@ -69,7 +69,7 @@ fn fact_rerank_uses_top_scored_candidates_and_canonical_entity_names() {
     let mut store = Store::open(&dir.path().join("facts.db")).unwrap();
 
     // k1 hashes after all 32 filler keys in fact_id order. Its object is the
-    // only exact query match, so score ordering must put it inside the top 32
+    // only exact query match, so score ordering must put it inside the top 20
     // even though raw fact_id ordering would exclude it as row 33.
     let low_keys = [
         "k19","k30","k40","k48","k79","k85","k91","k122","k150","k166","k167","k197",
@@ -93,7 +93,7 @@ fn fact_rerank_uses_top_scored_candidates_and_canonical_entity_names() {
     assert_eq!(out.status, "ok");
 
     let inputs = mock.inputs.lock().unwrap();
-    assert_eq!(inputs.len(), 32, "reranker must receive exactly the top-32 scored fact candidates");
+    assert_eq!(inputs.len(), 20, "reranker must receive exactly the top-20 scored fact candidates");
     assert!(inputs[0].contains("zzztokentarget"), "highest-scored fact must be present despite its late fact_id; inputs: {:?}", &inputs[..3]);
     assert!(inputs.iter().all(|s| s.starts_with("Alice uses ")), "reranker inputs must use canonical subject names, not opaque entity ids: {:?}", &inputs[..3]);
     assert!(!inputs.iter().any(|s| s.starts_with("ent-")), "opaque entity id leaked into reranker input");

@@ -14,7 +14,7 @@
 
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
 pub struct LocalReranker {
@@ -29,6 +29,113 @@ pub struct LocalReranker {
     /// review): hashing the process-default directory instead certifies the
     /// wrong weights for cascade stages loaded via load_reranker_from.
     artifact_hash: String,
+}
+
+static PARALLEL_MODEL: OnceLock<Option<ParallelLocalReranker>> = OnceLock::new();
+
+pub(crate) fn wide_precise_rerank_n() -> usize {
+    std::env::var("GANESH_WIDE_PRECISE_RERANK_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12)
+        .max(1)
+}
+
+/// Exact-model wide-retrieval reranker. It uses the same MiniLM weights and
+/// scoring function but distributes independent batches across a few
+/// single-threaded model sessions. This backend is reachable only through
+/// `score_batch_wide`; frozen top_k = 3 retrieval continues to use the
+/// one-session `score_batch` path unchanged.
+struct ParallelLocalReranker {
+    workers: Vec<Arc<LocalReranker>>,
+}
+
+fn load_parallel() -> Option<ParallelLocalReranker> {
+    let n: usize = std::env::var("GANESH_RERANK_WIDE_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6)
+        .clamp(1, 8);
+    if n == 1 {
+        return None;
+    }
+    let dir = model_dir();
+    let mut workers = Vec::new();
+    for _ in 0..n {
+        workers.push(Arc::new(load_from_dir_with_threads(&dir, 1)?));
+    }
+    Some(ParallelLocalReranker { workers })
+}
+
+impl crate::models::Reranker for ParallelLocalReranker {
+    fn score_batch(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+        if passages.len() <= 8 || self.workers.len() == 1 {
+            return self.workers.first()?.score_batch(question, passages);
+        }
+        // Wide retrieval already has a deterministic lexical/dense RRF first
+        // stage. Profiling showed precise MiniLM rescoring dominates wall time
+        // linearly with pool width, so the wide path acts as a cascade: the
+        // first-stage ordering admits a bounded precise set and the same
+        // MiniLM model rescored those candidates exactly. Unrescored rows stay
+        // in deterministic fusion order strictly below every precise score;
+        // selection can still backfill breadth without synthetic rows ever
+        // outranking model-scored evidence.
+        let precise_n = wide_precise_rerank_n();
+        let score_n = passages.len().min(precise_n);
+        let worker_count = self.workers.len().min(score_n).max(1);
+        let chunk_size = score_n.div_ceil(worker_count);
+        let mut length_order: Vec<usize> = (0..score_n).collect();
+        length_order.sort_by_key(|&i| passages[i].split_whitespace().count());
+        let ordered: Vec<(usize, String)> = length_order
+            .into_iter()
+            .map(|i| (i, passages[i].clone()))
+            .collect();
+        let assignments: Vec<Vec<(usize, String)>> = ordered
+            .chunks(chunk_size)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (wi, chunk) in assignments.into_iter().enumerate() {
+                let worker = Arc::clone(&self.workers[wi % worker_count]);
+                handles.push((chunk.clone(), scope.spawn(move || {
+                    let texts: Vec<String> = chunk.iter().map(|(_, p)| p.clone()).collect();
+                    worker.score_batch(question, &texts)
+                })));
+            }
+            let mut out = vec![f32::MIN; passages.len()];
+            let mut min_scored = f32::INFINITY;
+            for (chunk, handle) in handles {
+                let scores = handle.join().ok().flatten()?;
+                if scores.len() != chunk.len() {
+                    return None;
+                }
+                for ((orig, _), score) in chunk.into_iter().zip(scores) {
+                    min_scored = min_scored.min(score);
+                    out[orig] = score;
+                }
+            }
+            if score_n < passages.len() {
+                let temporal_boost: f32 = std::env::var("GANESH_TEMPORAL_BOOST")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1.5);
+                let floor = min_scored - 1.0 - temporal_boost.max(0.0);
+                for (offset, val) in out.iter_mut().skip(score_n).enumerate() {
+                    *val = floor - (offset + 1) as f32 * 1e-4;
+                }
+            }
+            Some(out)
+        })
+    }
+
+    fn identity(&self) -> String {
+        format!(
+            "parallel-wide({}, workers={})",
+            self.workers.first().map(|w| w.identity()).unwrap_or_default(),
+            self.workers.len()
+        )
+    }
 }
 
 static MODEL: OnceLock<Option<LocalReranker>> = OnceLock::new();
@@ -63,6 +170,13 @@ fn load() -> Option<LocalReranker> {
 }
 
 fn load_from_dir(dir: &str) -> Option<LocalReranker> {
+    load_from_dir_with_threads(
+        dir,
+        std::env::var("GANESH_ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS),
+    )
+}
+
+fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker> {
     let dir = dir.to_string();
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/model-int8.onnx");
@@ -71,7 +185,7 @@ fn load_from_dir(dir: &str) -> Option<LocalReranker> {
     }
     let session = Session::builder().ok()?
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
-        .with_intra_threads(std::env::var("GANESH_ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
+        .with_intra_threads(threads).ok()?
         .commit_from_file(weights).ok()?;
     let has_types = session.inputs.iter().any(|i| i.name == "token_type_ids");
     // Model positional capacity: ms-marco MiniLM families cap at 512 while
@@ -157,17 +271,49 @@ fn merge_late_window_scores(
     question: &str,
     passages: &[String],
 ) -> Option<Vec<f32>> {
+    merge_late_window_scores_cap(backend, question, passages, None)
+}
+
+fn merge_late_window_scores_cap(
+    backend: &dyn crate::models::Reranker,
+    question: &str,
+    passages: &[String],
+    late_window_cap: Option<usize>,
+) -> Option<Vec<f32>> {
+    crate::profiling::record_rerank_batch(passages.len());
     // First score the exact original batch. Short passages therefore retain
     // bit-identical batch composition, padding and backend behavior; long
     // passages retain the frozen front-truncated baseline score as window 0.
+    let base_timer = crate::profiling::timer(crate::profiling::Stage::RerankBase);
     let mut out = backend.score_batch(question, passages)?;
+    drop(base_timer);
+    let late_timer = crate::profiling::timer(crate::profiling::Stage::RerankLateWindow);
     let mut late_passages = Vec::new();
     let mut late_positions = Vec::new();
     for (idx, passage) in passages.iter().enumerate() {
+        if passage.split_whitespace().count() > 300 {
+            crate::profiling::record_rerank_long_passage();
+        }
         if let Some(window) = best_late_window(question, passage) {
+            crate::profiling::record_rerank_late_window();
             late_positions.push(idx);
             late_passages.push(window);
         }
+    }
+    if let Some(cap) = late_window_cap {
+        let mut base_order: Vec<usize> = (0..out.len()).collect();
+        base_order.sort_by(|&a, &b| out[b].total_cmp(&out[a]).then(a.cmp(&b)));
+        let allowed: std::collections::HashSet<usize> = base_order.into_iter().take(cap).collect();
+        let mut kept_positions = Vec::new();
+        let mut kept_passages = Vec::new();
+        for (pos, window) in late_positions.into_iter().zip(late_passages) {
+            if allowed.contains(&pos) {
+                kept_positions.push(pos);
+                kept_passages.push(window);
+            }
+        }
+        late_positions = kept_positions;
+        late_passages = kept_passages;
     }
     if late_passages.is_empty() {
         return Some(out);
@@ -181,6 +327,7 @@ fn merge_late_window_scores(
             out[pos] = score;
         }
     }
+    drop(late_timer);
     Some(out)
 }
 
@@ -191,6 +338,30 @@ pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
         return merge_late_window_scores(backend.as_ref(), question, passages);
     }
     merge_late_window_scores(MODEL.get_or_init(load).as_ref()?, question, passages)
+}
+
+/// Initialize the wide backend outside a measured query path. Server startup
+/// uses this when requested so per-question benchmark latency measures
+/// retrieval, not lazy construction of the worker sessions.
+pub fn prewarm_wide() {
+    if crate::models::reranker_override().is_none() {
+        let _ = PARALLEL_MODEL.get_or_init(load_parallel);
+    }
+}
+
+/// Wide-retrieval scoring entry point. It is intentionally separate from
+/// `score_batch` so the frozen top_k = 3 path cannot accidentally acquire
+/// parallel scheduling or any future wide-pool latency heuristic.
+pub fn score_batch_wide(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    if let Some(backend) = crate::models::reranker_override() {
+        return merge_late_window_scores(backend.as_ref(), question, passages);
+    }
+    if passages.len() > 8 {
+        if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
+            return merge_late_window_scores_cap(backend, question, passages, Some(wide_precise_rerank_n()));
+        }
+    }
+    score_batch(question, passages)
 }
 
 impl crate::models::Reranker for LocalReranker {

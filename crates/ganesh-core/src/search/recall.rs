@@ -76,6 +76,40 @@ pub(crate) fn rev_cap_admits(counts: &mut std::collections::HashMap<String, usiz
     true
 }
 
+type FusionRow = (String, f64, usize, Option<usize>, f64);
+
+/// Wide temporal precision ordering. Direct protected hits keep all slots
+/// before the small temporal reserve, so every reserved temporal candidate
+/// lands strictly inside `0..precise_n`. Frozen top_k <= 3 retrieval uses
+/// the historical quota ordering unchanged.
+fn temporal_precision_order(
+    quota: Vec<FusionRow>,
+    temporalq: Vec<FusionRow>,
+    hop2q: Vec<FusionRow>,
+    rest: Vec<FusionRow>,
+    top_k: usize,
+    precise_n: usize,
+) -> Vec<FusionRow> {
+    if top_k <= 3 || temporalq.is_empty() {
+        let mut out = quota;
+        out.extend(temporalq);
+        out.extend(hop2q);
+        out.extend(rest);
+        return out;
+    }
+    let reserve = 4.min(precise_n / 3);
+    let head = precise_n.saturating_sub(reserve);
+    let mut quota_iter = quota.into_iter();
+    let mut temporal_iter = temporalq.into_iter();
+    let mut out: Vec<FusionRow> = quota_iter.by_ref().take(head).collect();
+    out.extend(temporal_iter.by_ref().take(reserve));
+    out.extend(quota_iter);
+    out.extend(temporal_iter);
+    out.extend(hop2q);
+    out.extend(rest);
+    out
+}
+
 
 /// Deterministic salient-entity extraction for hop-2 expansion: capitalized
 /// mid-sentence tokens (skipping sentence-initial position heuristically),
@@ -121,6 +155,24 @@ impl CorpusView {
         as_of: &str,
         query_scope: &str,
     ) -> Result<Option<CorpusView>, StoreError> {
+        Self::fetch_with_temporal(store, terms, qvec, cfg, projects, as_of, query_scope, None)
+    }
+
+    /// Fetch with an optional soft temporal recall window. The window only
+    /// reserves already lexical/dense-matched candidates for reranking; it is
+    /// never a hard filter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_with_temporal(
+        store: &Store,
+        terms: &[String],
+        qvec: Option<&[f32]>,
+        cfg: &RetrievalConfig,
+        projects: &[String],
+        as_of: &str,
+        query_scope: &str,
+        temporal_window: Option<&crate::temporal::TemporalWindow>,
+    ) -> Result<Option<CorpusView>, StoreError> {
+        let recall_timer = crate::profiling::timer(crate::profiling::Stage::FetchFtsDense);
         let eligible_revs = crate::store::eligible_revisions(store, projects, as_of, query_scope)?;
         if eligible_revs.is_empty() {
             return Ok(None);
@@ -134,6 +186,15 @@ impl CorpusView {
         // Iteration breaks only after enough ELIGIBLE winners fill the
         // candidate budget; it is not a capped pre-filtered SQL scan.
         let q = fts_query(terms);
+        // Temporal queries overfetch the lexical stream so an in-window hit
+        // ranked just beyond the selected candidate budget can still claim
+        // its small reserve below. Wide-only: frozen top_k = 3 never parses
+        // a temporal window, so its candidate stream is unchanged.
+        let bm25_budget = if cfg.top_k > 3 && temporal_window.is_some() {
+            cfg.candidate_limit.saturating_mul(4).max(cfg.candidate_limit)
+        } else {
+            cfg.candidate_limit
+        };
         let mut stmt = store.conn.prepare(
             "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
              JOIN passages p ON p.id = f.passage_id
@@ -150,7 +211,7 @@ impl CorpusView {
             if eligible_revs.contains_key(&row.2) {
                 bm25_rev.insert(row.0.clone(), row.2.clone());
                 bm25_hits.push((row.0, row.1));
-                if bm25_hits.len() >= cfg.candidate_limit {
+                if bm25_hits.len() >= bm25_budget {
                     break;
                 }
             }
@@ -192,6 +253,8 @@ impl CorpusView {
                 }
             }
         }
+
+        drop(recall_timer);
 
         // ---- lightweight local 2-hop entity expansion (workstream 2D) ----
         // Conversational/multi-hop mode only (top_k > 3, so strict top_k = 3
@@ -399,22 +462,53 @@ impl CorpusView {
         // cross-encoder still decides whether they matter — recall is what
         // the quota protects.
         const HOP2_RESERVE: usize = 6;
+        const TEMPORAL_RESERVE: usize = 8;
         let hop2_set: std::collections::HashSet<String> = hop2_pids.iter().cloned().collect();
+        let mut temporal_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if cfg.top_k > 3 {
+            if let Some(window) = temporal_window {
+                let ids: Vec<String> = fused.iter().map(|x| x.0.clone()).collect();
+                if !ids.is_empty() {
+                    let mut occurred: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                    for chunk in ids.chunks(500) {
+                        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                        let sql = format!("SELECT p.id, COALESCE(r.occurred_at,'') FROM passages p JOIN revisions r ON r.revision = p.revision WHERE p.id IN ({marks})");
+                        let mut stmt = store.conn.prepare(&sql)?;
+                        let params: Vec<&dyn rusqlite::types::ToSql> = chunk.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+                        let rows = stmt.query_map(params.as_slice(), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+                        for row in rows {
+                            let (pid, occ) = row?;
+                            occurred.insert(pid, occ);
+                        }
+                    }
+                    // `fused` is already score-ranked by the RRF/BM25/dense
+                    // fusion order, so taking in-window candidates in that
+                    // order is the soft quota's score ranking.
+                    for item in &fused {
+                        if temporal_set.len() >= TEMPORAL_RESERVE { break; }
+                        if occurred.get(&item.0).is_some_and(|occ| crate::search::temporal_in_window(occ, window)) {
+                            temporal_set.insert(item.0.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut quota: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        let mut temporalq: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
         let mut hop2q: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
         let mut rest: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
         for item in fused.into_iter() {
             if protected.contains(&item.0) {
                 quota.push(item);
+            } else if temporal_set.contains(&item.0) {
+                temporalq.push(item);
             } else if hop2_set.contains(&item.0) && hop2q.len() < HOP2_RESERVE {
                 hop2q.push(item);
             } else {
                 rest.push(item);
             }
         }
-        let mut fused = quota;
-        fused.extend(hop2q);
-        fused.extend(rest);
+        let mut fused = temporal_precision_order(quota, temporalq, hop2q, rest, cfg.top_k, crate::rerank::wide_precise_rerank_n());
         fused.truncate(cfg.candidate_limit);
         if fused.is_empty() {
             return Ok(None);
@@ -551,5 +645,50 @@ impl CorpusView {
             df.insert(term.clone(), count);
         }
         Ok(Some(CorpusView { candidates, sources, df, npass }))
+    }
+}
+
+#[cfg(test)]
+mod temporal_precision_order_tests {
+    use super::{temporal_precision_order, FusionRow};
+
+    fn row(id: &str) -> FusionRow {
+        (id.to_string(), 0.0, usize::MAX, None, 0.0)
+    }
+
+    fn rows(prefix: &str, n: usize) -> Vec<FusionRow> {
+        (0..n).map(|i| row(&format!("{prefix}{i}"))).collect()
+    }
+
+    fn ids(rows: &[FusionRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.0.as_str()).collect()
+    }
+
+    #[test]
+    fn wide_temporal_hits_enter_precise_window_after_quota_head() {
+        for precise_n in [12, 6] {
+            let ordered = temporal_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 10, precise_n);
+            let ids = ids(&ordered);
+            let reserve = 4.min(precise_n / 3);
+            let head = precise_n - reserve;
+            for (i, id) in ids.iter().enumerate().take(head) {
+                assert_eq!(*id, format!("q{i}"));
+            }
+            for k in 0..reserve {
+                assert_eq!(ids[head + k], format!("t{k}"));
+            }
+            let temporal_pos = ids.iter().position(|id| *id == "t0").unwrap();
+            assert!(temporal_pos < precise_n, "temporal hit must enter positions 0..{precise_n}: {ids:?}");
+            assert_eq!(ids[precise_n], format!("q{head}"));
+        }
+    }
+
+    #[test]
+    fn frozen_topk3_order_is_unchanged() {
+        let ordered = temporal_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 3, 12);
+        let ids = ids(&ordered);
+        assert_eq!(ids.iter().position(|id| *id == "t0"), Some(20));
+        assert_eq!(ids.iter().position(|id| *id == "h0"), Some(25));
+        assert_eq!(ids.iter().position(|id| *id == "r0"), Some(27));
     }
 }

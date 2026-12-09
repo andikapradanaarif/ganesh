@@ -251,6 +251,9 @@ async fn main() {
     // GANESH_RERANK_FAST_MODEL_DIR is set; default single-reranker behavior
     // is bit-identical either way.
     ganesh_core::cascade::install_from_env();
+    if std::env::var("GANESH_PREWARM_WIDE").ok().as_deref() == Some("1") {
+        ganesh_core::rerank::prewarm_wide();
+    }
     let model_identities = format!(
         "{}|{}|{}",
         ganesh_core::embed::model_hash(),

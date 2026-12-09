@@ -71,6 +71,10 @@ pub struct DecideInput<'a> {
     /// Experiment E (issue #169): positive support must be action-exact or a
     /// justified equivalent for the same subject and scope.
     pub action_check: bool,
+    /// Soft conversational wide reads deliver selected passages regardless
+    /// of verifier abstention, so the expensive extractive verifier is skipped
+    /// there. Strict reads and all frozen top_k <= 3 reads keep it enabled.
+    pub skip_qa_verifier: bool,
     /// M2 phase 2: wider retrieval-pool context passages scanned ONLY by the
     /// epistemic guards — disqualifying evidence ("undecided", "exempt",
     /// "rejected") is decision-relevant wherever it surfaces in the pool,

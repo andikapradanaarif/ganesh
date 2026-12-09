@@ -80,6 +80,7 @@ mod mode2consolidate;
 mod mode2eval;
 mod webaccept;
 mod probe;
+mod profile;
 mod run;
 mod scale;
 
@@ -109,11 +110,15 @@ fn main() {
         std::process::exit(lifecycle::run_lifecycle(&cdir));
     }
     if args.len() >= 2 && args[1] == "memory-lifecycle" {
-        if args.len() != 2 {
-            eprintln!("memory-lifecycle takes no arguments: the 10/50/200-session gate is deterministic");
-            std::process::exit(2);
+        let mut out: Option<String> = None;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--out" => { out = args.get(j + 1).cloned(); j += 2; }
+                other => { eprintln!("unknown memory-lifecycle argument: {other}"); std::process::exit(2); }
+            }
         }
-        std::process::exit(memorylifecycle::run_memory_lifecycle());
+        std::process::exit(memorylifecycle::run_memory_lifecycle(out.as_deref()));
     }
     if args.len() >= 2 && args[1] == "scale" {
         // ganesh-bench scale --passages N --queries Q --writes W
@@ -157,6 +162,33 @@ fn main() {
             }
         }
         std::process::exit(agenteval::run_agent_eval(&fixture, &out, &acfg));
+    }
+    if args.len() >= 2 && args[1] == "profile-retrieval" {
+        let mut mode = String::new();
+        let mut data = String::new();
+        let mut cache = String::new();
+        let mut out = ".local/retrieval-profile.json".to_string();
+        let mut maxq = 0usize;
+        let mut soft = true;
+        let mut facts = true;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--mode" => { mode = args.get(j + 1).cloned().unwrap_or_default(); j += 2; }
+                "--data" => { data = args.get(j + 1).cloned().unwrap_or_default(); j += 2; }
+                "--cache-dir" => { cache = args.get(j + 1).cloned().unwrap_or_default(); j += 2; }
+                "--out" => { out = args.get(j + 1).cloned().unwrap_or_default(); j += 2; }
+                "--max-queries" => { maxq = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(0); j += 2; }
+                "--no-soft" => { soft = false; j += 1; }
+                "--no-facts" => { facts = false; j += 1; }
+                other => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
+            }
+        }
+        if !matches!(mode.as_str(), "locomo" | "longmemeval") || data.is_empty() || cache.is_empty() {
+            eprintln!("profile-retrieval requires --mode locomo|longmemeval --data <json> --cache-dir <dir>");
+            std::process::exit(2);
+        }
+        std::process::exit(profile::run_profile(&mode, &data, &cache, &out, maxq, soft, facts));
     }
     if args.len() >= 2 && args[1] == "longmemeval" {
         // ganesh-bench longmemeval --data <longmemeval_s_cleaned.json> [--top-k 10] [--max-questions N] [--out report.json] [Mode-2 flags]

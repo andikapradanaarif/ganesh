@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use ganesh_core::citation::sha256_hex;
-use ganesh_core::search::{evaluate_phase, fetch_phase, search_debug, RetrievalConfig};
+use ganesh_core::search::{evaluate_phase, fetch_phase, search_debug, search_full, RetrievalConfig};
 use ganesh_core::store::Store;
 use ganesh_core::types::ManifestEntry;
 
@@ -83,4 +83,38 @@ fn search_debug_uses_planned_candidate_limit() {
     let cfg = RetrievalConfig { top_k: 10, candidate_limit: 32, ..RetrievalConfig::default() };
     let (_resp, debug) = search_debug(&store, "what activities did Alice do?", "public", &cfg).unwrap();
     assert!(debug.candidates.len() > 32, "search_debug must honor expanded intent-aware recall: {}", debug.candidates.len());
+}
+
+#[test]
+fn temporal_reserve_is_preserved_across_all_wide_entry_points() {
+    missing_local_models();
+    let now = ganesh_core::types::now_iso();
+    let parts: Vec<i64> = now[..10].split('-').map(|p| p.parse().unwrap()).collect();
+    let jan_year = if parts[1] > 1 { parts[0] } else { parts[0] - 1 };
+    let in_date = format!("{jan_year:04}-01-15");
+    let out_date = format!("{jan_year:04}-02-15");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("wide-temporal.db")).unwrap();
+    for i in 0..15 {
+        let text = format!("zephyr happened january zephyr happened january direct-{i}");
+        imp(&mut store, &format!("direct{i:02}"), &out_date, &text);
+    }
+    imp(&mut store, "window", &in_date, "zephyr happened january in-window-passage");
+    store.rebuild_index().unwrap();
+
+    let cfg = RetrievalConfig { top_k: 14, candidate_limit: 12, ..RetrievalConfig::default() };
+    let projects = vec!["public".to_string()];
+    let query = "what zephyr happened in January?";
+    let (view, _) = fetch_phase(&store, query, None, &projects, &now, 14, "", &cfg).unwrap();
+    let view_ids: Vec<String> = view.unwrap().candidates.iter().map(|c| c.passage_id.clone()).collect();
+    let window_pos = view_ids.iter().position(|p| p == "window#p1").expect("temporal reserve candidate");
+    assert!(window_pos < 12, "temporal candidate must enter precise window: {view_ids:?}");
+
+    let full = search_full(&store, query, &projects, &now, 14, "", &cfg).unwrap();
+    assert!(full.passages.iter().any(|p| p.passage_id == "window#p1"), "search_full dropped temporal reserve");
+
+    let (_resp, debug) = search_debug(&store, query, "public", &cfg).unwrap();
+    let debug_pos = debug.candidates.iter().position(|p| p.0 == "window#p1").expect("debug temporal candidate");
+    assert_eq!(debug_pos, window_pos, "search_debug changed temporal reserve ordering");
 }

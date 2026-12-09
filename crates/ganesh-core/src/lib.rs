@@ -5,6 +5,7 @@ pub mod citation;
 pub mod embed;
 pub mod facts;
 pub mod models;
+pub mod profiling;
 pub mod qa_verify;
 pub mod rerank;
 pub mod search;

@@ -347,7 +347,10 @@ pub fn search_facts(
     // visibility. The dense shortlist is likewise drawn only after the support
     // eligibility filter, so private dense neighbors cannot crowd out visible
     // facts before take(24).
-    if let Some(qv) = crate::embed::embed_query(query) {
+    let facts_embed_timer = crate::profiling::timer(crate::profiling::Stage::FactsEmbed);
+    let facts_qv = crate::embed::embed_query(query);
+    drop(facts_embed_timer);
+    if let Some(qv) = facts_qv {
         let mut dense: Vec<(String, f32)> = Vec::new();
         for fact in facts
             .iter()
@@ -383,7 +386,7 @@ pub fn search_facts(
                 .then(b.0.valid_from_epoch.cmp(&a.0.valid_from_epoch))
                 .then(a.0.fact_id.cmp(&b.0.fact_id))
         });
-        let top_n = visible.len().min(32);
+        let top_n = visible.len().min(20);
         let subject_ids: Vec<String> = visible.iter().take(top_n).map(|(f, _, _)| f.subject_entity_id.clone()).collect();
         let names = entity_names(store, &subject_ids)?;
         let ranked: Vec<(usize, String)> = visible
@@ -397,7 +400,11 @@ pub fn search_facts(
             })
             .collect();
         let passages: Vec<String> = ranked.iter().map(|(_, t)| t.clone()).collect();
-        if let Some(scores_ce) = crate::rerank::score_batch(query, &passages) {
+        crate::profiling::record_facts_rerank_candidates(passages.len());
+        let facts_rerank_timer = crate::profiling::timer(crate::profiling::Stage::FactsRerank);
+        let scores_ce_opt = crate::rerank::score_batch(query, &passages);
+        drop(facts_rerank_timer);
+        if let Some(scores_ce) = scores_ce_opt {
             for ((i, _), ce) in ranked.iter().zip(scores_ce.iter()) {
                 if let Some(row) = visible.get_mut(*i) {
                     row.1 += (*ce as f64) * 20.0;
