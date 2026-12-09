@@ -76,6 +76,36 @@ pub(crate) fn rev_cap_admits(counts: &mut std::collections::HashMap<String, usiz
     true
 }
 
+type FusionRow = (String, f64, usize, Option<usize>, f64);
+
+/// Wide temporal precision ordering. Direct protected hits keep the first ten
+/// slots, then a small temporal reserve enters the precise-rerank window.
+/// Frozen top_k <= 3 retrieval uses the historical quota ordering unchanged.
+fn temporal_precision_order(
+    quota: Vec<FusionRow>,
+    temporalq: Vec<FusionRow>,
+    hop2q: Vec<FusionRow>,
+    rest: Vec<FusionRow>,
+    top_k: usize,
+) -> Vec<FusionRow> {
+    if top_k <= 3 || temporalq.is_empty() {
+        let mut out = quota;
+        out.extend(temporalq);
+        out.extend(hop2q);
+        out.extend(rest);
+        return out;
+    }
+    let mut quota_iter = quota.into_iter();
+    let mut temporal_iter = temporalq.into_iter();
+    let mut out: Vec<FusionRow> = quota_iter.by_ref().take(10).collect();
+    out.extend(temporal_iter.by_ref().take(4));
+    out.extend(quota_iter);
+    out.extend(temporal_iter);
+    out.extend(hop2q);
+    out.extend(rest);
+    out
+}
+
 
 /// Deterministic salient-entity extraction for hop-2 expansion: capitalized
 /// mid-sentence tokens (skipping sentence-initial position heuristically),
@@ -463,10 +493,7 @@ impl CorpusView {
                 rest.push(item);
             }
         }
-        let mut fused = quota;
-        fused.extend(temporalq);
-        fused.extend(hop2q);
-        fused.extend(rest);
+        let mut fused = temporal_precision_order(quota, temporalq, hop2q, rest, cfg.top_k);
         fused.truncate(cfg.candidate_limit);
         if fused.is_empty() {
             return Ok(None);
@@ -603,5 +630,44 @@ impl CorpusView {
             df.insert(term.clone(), count);
         }
         Ok(Some(CorpusView { candidates, sources, df, npass }))
+    }
+}
+
+#[cfg(test)]
+mod temporal_precision_order_tests {
+    use super::{temporal_precision_order, FusionRow};
+
+    fn row(id: &str) -> FusionRow {
+        (id.to_string(), 0.0, usize::MAX, None, 0.0)
+    }
+
+    fn rows(prefix: &str, n: usize) -> Vec<FusionRow> {
+        (0..n).map(|i| row(&format!("{prefix}{i}"))).collect()
+    }
+
+    fn ids(rows: &[FusionRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.0.as_str()).collect()
+    }
+
+    #[test]
+    fn wide_temporal_hits_enter_precise_window_after_top_ten_direct_hits() {
+        let ordered = temporal_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 10);
+        let ids = ids(&ordered);
+        for (i, id) in ids.iter().enumerate().take(10) {
+            assert_eq!(*id, format!("q{i}"));
+        }
+        assert_eq!(&ids[10..14], &["t0", "t1", "t2", "t3"]);
+        let temporal_pos = ids.iter().position(|id| *id == "t0").unwrap();
+        assert!(temporal_pos < 14, "temporal hit must enter precise positions 0..14: {ids:?}");
+        assert_eq!(ids.iter().position(|id| *id == "q10"), Some(14));
+    }
+
+    #[test]
+    fn frozen_topk3_order_is_unchanged() {
+        let ordered = temporal_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 3);
+        let ids = ids(&ordered);
+        assert_eq!(ids.iter().position(|id| *id == "t0"), Some(20));
+        assert_eq!(ids.iter().position(|id| *id == "h0"), Some(25));
+        assert_eq!(ids.iter().position(|id| *id == "r0"), Some(27));
     }
 }

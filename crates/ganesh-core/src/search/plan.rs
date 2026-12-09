@@ -91,13 +91,13 @@ pub fn plan_query(query: &str, top_k: usize) -> QueryPlan {
     }
 }
 
-pub fn planned_max_per_rev(query: &str, top_k: usize) -> usize {
+pub fn planned_max_per_rev(_query: &str, _top_k: usize) -> usize {
     if let Ok(v) = std::env::var("GANESH_MAX_PER_REV") {
         if let Ok(n) = v.parse::<usize>() {
             return n.max(1);
         }
     }
-    if plan_query(query, top_k).expanded_recall { 1 } else { 2 }
+    2
 }
 
 pub fn planned_candidate_limit(query: &str, top_k: usize, configured: usize) -> usize {
@@ -138,6 +138,6 @@ mod tests {
         assert_eq!(planned_max_per_rev("Which cities has Jon visited?", 3), 2);
         assert!(plan_query("Which cities has Jon visited?", 10).expanded_recall);
         assert_eq!(planned_candidate_limit("Which cities has Jon visited?", 10, 32), 64);
-        assert_eq!(planned_max_per_rev("Which cities has Jon visited?", 10), 1);
+        assert_eq!(planned_max_per_rev("Which cities has Jon visited?", 10), 2);
     }
 }
