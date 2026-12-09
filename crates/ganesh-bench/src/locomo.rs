@@ -412,18 +412,19 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         // and embedder, none of which change during decision-boundary
         // calibration — reuse a previously ingested store when present.
         // Invalidate manually by deleting the cache dir.
-        let cached = if cache_dir.is_empty() {
+        let ingest_cache = if cache_dir.is_empty() {
             None
         } else {
-            let p = std::path::PathBuf::from(cache_dir).join(format!("{sample_id}-{ingest_key}.db"));
-            if p.exists() {
-                std::fs::copy(&p, &db_path).expect("copy cached db");
-                Some(p)
-            } else {
-                None
-            }
+            Some(std::path::PathBuf::from(cache_dir).join(format!("{sample_id}-{ingest_key}.db")))
         };
-        if cached.is_none() {
+        let cached = ingest_cache.as_ref().is_some_and(|p| match restore_sqlite_cache(p, &db_path, entries.len()) {
+            Ok(hit) => hit,
+            Err(e) => {
+                eprintln!("locomo ingest cache restore failed for {sample_id}: {e}");
+                false
+            }
+        });
+        if !cached {
             let mut store = Store::open(&db_path).expect("open");
             for entry in &entries {
                 let bytes = std::fs::read(snap_dir.join(entry.file.trim_start_matches("snapshots/"))).unwrap();
@@ -431,9 +432,11 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             }
             store.rebuild_index().expect("rebuild");
             drop(store);
-            if !cache_dir.is_empty() {
+            if let Some(p) = &ingest_cache {
                 std::fs::create_dir_all(cache_dir).ok();
-                std::fs::copy(&db_path, std::path::PathBuf::from(cache_dir).join(format!("{sample_id}-{ingest_key}.db"))).ok();
+                if let Err(e) = save_sqlite_cache(&db_path, p, entries.len()) {
+                    eprintln!("locomo ingest cache save failed for {sample_id}: {e}");
+                }
             }
         } else {
             println!("conv {sample_id}: using cached ingest");

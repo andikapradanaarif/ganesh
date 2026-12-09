@@ -182,6 +182,15 @@ impl CorpusView {
         // Iteration breaks only after enough ELIGIBLE winners fill the
         // candidate budget; it is not a capped pre-filtered SQL scan.
         let q = fts_query(terms);
+        // Temporal queries overfetch the lexical stream so an in-window hit
+        // ranked just beyond the selected candidate budget can still claim
+        // its small reserve below. Wide-only: frozen top_k = 3 never parses
+        // a temporal window, so its candidate stream is unchanged.
+        let bm25_budget = if cfg.top_k > 3 && temporal_window.is_some() {
+            cfg.candidate_limit.saturating_mul(4).max(cfg.candidate_limit)
+        } else {
+            cfg.candidate_limit
+        };
         let mut stmt = store.conn.prepare(
             "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
              JOIN passages p ON p.id = f.passage_id
@@ -198,7 +207,7 @@ impl CorpusView {
             if eligible_revs.contains_key(&row.2) {
                 bm25_rev.insert(row.0.clone(), row.2.clone());
                 bm25_hits.push((row.0, row.1));
-                if bm25_hits.len() >= cfg.candidate_limit {
+                if bm25_hits.len() >= bm25_budget {
                     break;
                 }
             }

@@ -172,6 +172,7 @@ reports can reproduce a pinned arm by unsetting them.
 | `GANESH_RERANK_WIDE_WORKERS` | 6 | Worker sessions used only by `top_k > 3` parallel wide reranking |
 | `GANESH_WIDE_PRECISE_RERANK_N` | 12 | Fusion-ordered wide candidates precisely rescored before deterministic backfill |
 | `GANESH_PREWARM_WIDE` | off | Initialize wide-rerank workers before the server readiness line (used for per-query benchmark latency) |
+| soft wide reads | opt-in | `include_abstained_passages && top_k > 3` skips the SQuAD QA verifier for latency: `qa_margin` is `None`, `ok` confidence caps at `uncertain`, and the semantic coverage override is inert; strict and `top_k <= 3` reads keep verification |
 | `GANESH_QUANTITY_BINDING` | on | Quantity answers must bind a digit/number word to a measured property in one sentence |
 | `GANESH_TRANSITION_CHECK` | on | State/transition questions need cue-class, polarity and environment-compatible evidence |
 | `GANESH_PROPOSITION_CHECK` | on | Explicit contradiction of the asked predicate settles yes/no questions |

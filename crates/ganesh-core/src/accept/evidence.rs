@@ -9,6 +9,10 @@ use super::*;
 
 pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTrace) {
     if input.skip_qa_verifier {
+        // Soft wide reads are passage-delivery reads: selected passages are
+        // returned regardless of verifier abstention. Eliding the model here
+        // leaves qa_margin unset, caps confidence at "uncertain", and makes
+        // the semantic coverage override inert by construction.
         return;
     }
     let qa_timer = crate::profiling::timer(crate::profiling::Stage::QaVerify);

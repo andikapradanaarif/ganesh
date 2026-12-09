@@ -33,6 +33,14 @@ pub struct LocalReranker {
 
 static PARALLEL_MODEL: OnceLock<Option<ParallelLocalReranker>> = OnceLock::new();
 
+fn wide_precise_rerank_n() -> usize {
+    std::env::var("GANESH_WIDE_PRECISE_RERANK_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12)
+        .max(1)
+}
+
 /// Exact-model wide-retrieval reranker. It uses the same MiniLM weights and
 /// scoring function but distributes independent batches across a few
 /// single-threaded model sessions. This backend is reachable only through
@@ -72,11 +80,7 @@ impl crate::models::Reranker for ParallelLocalReranker {
         // in deterministic fusion order strictly below every precise score;
         // selection can still backfill breadth without synthetic rows ever
         // outranking model-scored evidence.
-        let precise_n: usize = std::env::var("GANESH_WIDE_PRECISE_RERANK_N")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(12)
-            .max(1);
+        let precise_n = wide_precise_rerank_n();
         let score_n = passages.len().min(precise_n);
         let worker_count = self.workers.len().min(score_n).max(1);
         let chunk_size = score_n.div_ceil(worker_count);
@@ -354,7 +358,7 @@ pub fn score_batch_wide(question: &str, passages: &[String]) -> Option<Vec<f32>>
     }
     if passages.len() > 8 {
         if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
-            return merge_late_window_scores_cap(backend, question, passages, Some(12));
+            return merge_late_window_scores_cap(backend, question, passages, Some(wide_precise_rerank_n()));
         }
     }
     score_batch(question, passages)

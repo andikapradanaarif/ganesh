@@ -28,7 +28,8 @@ fn lexical_tokens(query: &str) -> Vec<String> {
 
 fn pluralish(token: &str) -> bool {
     matches!(token, "people" | "men" | "women" | "children" | "data" | "criteria")
-        || (token.len() > 3 && token.ends_with('s') && !token.ends_with("ss") && !token.ends_with("us") && !token.ends_with("is"))
+        || (token.len() > 3 && token.ends_with('s') && !token.ends_with("ss") && !token.ends_with("us") && !token.ends_with("is")
+            && !matches!(token, "does" | "makes" | "means" | "says" | "gives" | "takes" | "gets" | "goes" | "uses" | "sees" | "likes" | "loves" | "wants" | "needs" | "feels" | "thinks" | "knows" | "looks" | "seems" | "comes" | "keeps" | "holds" | "shows" | "calls" | "works" | "lives" | "plays" | "runs" | "owns" | "prefers" | "enjoys" | "happens" | "becomes" | "belongs" | "reminds" | "stands" | "symbolizes" | "represents" | "describes" | "helps" | "brings" | "tells" | "asks" | "tries" | "starts" | "stops" | "leaves" | "moves" | "stays" | "turns"))
 }
 
 fn structural_list_or_count(query: &str, lower: &str) -> bool {
@@ -59,7 +60,10 @@ fn structural_list_or_count(query: &str, lower: &str) -> bool {
         if toks.get(i + 1).is_some_and(|t| t == "kinds") && toks.get(i + 2).is_some_and(|t| t == "of") {
             return true;
         }
-        for tok in toks.iter().take((i + 3).min(toks.len().saturating_sub(1)) + 1).skip(i + 1) {
+        for tok in toks.iter().skip(i + 1).take(3) {
+            if matches!(tok.as_str(), "does" | "did" | "do" | "is" | "was" | "were" | "are" | "has" | "have" | "had" | "will" | "would" | "can" | "could" | "should" | "might" | "may") {
+                break;
+            }
             if pluralish(tok) {
                 return true;
             }
@@ -127,6 +131,9 @@ mod tests {
         assert_eq!(plan_query("Where has Melanie camped?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What has Melanie painted?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What was the page count of the two novels?", 10).intent, QueryIntent::ListOrCount);
+        assert_eq!(plan_query("What does Alice like?", 10).intent, QueryIntent::Single);
+        assert_eq!(plan_query("What makes Jon a good mentor?", 10).intent, QueryIntent::Single);
+        assert_eq!(plan_query("What does Melanie's necklace symbolize?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("What color is the car?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("When did she paint the sunrise?", 10).intent, QueryIntent::Single);
     }

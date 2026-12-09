@@ -74,7 +74,7 @@ fn cache_files(cache_dir: &str) -> Vec<(String, PathBuf)> {
 
 fn pick_cache(files: &[(String, PathBuf)], prefix: &str) -> Option<PathBuf> {
     let mut matches: Vec<&(String, PathBuf)> = files.iter().filter(|(n, _)| n.starts_with(&format!("{prefix}-"))).collect();
-    matches.sort_by_key(|(n, _)| if n.contains(".facts-") { 0 } else { 1 });
+    matches.sort_by_key(|(n, _)| (if n.contains(".facts-") { 0 } else { 1 }, n.as_str()));
     matches.first().map(|(_, p)| (*p).clone())
 }
 
@@ -113,7 +113,7 @@ fn workloads(mode: &str, data_path: &str, cache_dir: &str, max_queries: usize) -
             });
         }
     } else {
-        let per_conv = max_queries.div_ceil(2);
+        let mut convs = Vec::new();
         for conv in &data {
             let sid = conv["sample_id"].as_str().unwrap_or("");
             let Some(db) = pick_cache(&files, sid) else { continue };
@@ -126,13 +126,22 @@ fn workloads(mode: &str, data_path: &str, cache_dir: &str, max_queries: usize) -
                 }
             }
             let qa = conv["qa"].as_array().cloned().unwrap_or_default();
-            let idxs = spaced_indices(qa.len(), per_conv.max(1));
+            convs.push((sid.to_string(), db, max_date, qa));
+        }
+        let matched = convs.len();
+        for (ci, (sid, db, max_date, qa)) in convs.into_iter().enumerate() {
+            let quota = if max_queries == 0 {
+                qa.len()
+            } else {
+                max_queries / matched + usize::from(ci < max_queries % matched)
+            };
+            let idxs = spaced_indices(qa.len(), quota);
             let queries = idxs.into_iter().map(|qi| QueryRow {
                 id: format!("{sid}-q{qi}"),
                 question: qa[qi]["question"].as_str().unwrap_or("").to_string(),
                 as_of: max_date.clone(),
             }).collect();
-            out.push(Workload { label: sid.to_string(), db, project: sid.to_string(), queries });
+            out.push(Workload { label: sid.to_string(), db, project: sid, queries });
         }
     }
     if max_queries > 0 && mode == "longmemeval" { out.truncate(max_queries); }
