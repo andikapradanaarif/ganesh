@@ -4,13 +4,13 @@ Ganesh gives the owner's coding and general assistant agents a shared, local vie
 
 **First product demonstration.** An agent on a laptop leaves a checkpoint in Project A. A fresh agent on a server, working on A, retrieves the last verified action, blocker and next step. Later, while working on Project B, an agent receives one permitted lesson from A, including its applicability limits. The source repository stays private. When A corrects the lesson or the owner revokes sharing, the next server read reflects the change.
 
-**Current stage.** Planned. First measure whether Ganesh returns sufficient, current, authorized evidence through its normal read path. The earlier S0 evaluation ended incomplete at 0/108 formal held-out answers. Its protocol, research and conditional engineering designs are preserved in the [historical roadmap](https://github.com/andikapradanaarif/ganesh/blob/2fddc9d2abfe288e85b9f5f5dceedc20d89ef27f/docs/personal-second-memory-roadmap.md).
+**Current stage.** M1 (frozen corpus retrieval, citations, abstention, REST/MCP parity) is **complete**. M2 (bi-temporal revisions, supersession, scoped sharing, revocation, hybrid BM25 + dense + cross-encoder retrieval with a QA verifier, owner UI/API) is **complete**. M3 (local capture spool, startup brief, automatic handoff, Mode-2 conversational evaluation and the Tier-2 structured belief memory) is **core complete; the M3 quality-maturation track is active** — M3.5 is complete on `main`, and M3.6 is in progress to bring conversational and structured-memory quality and truth maintenance to production-grade parity before M3 closes. Measurement records: [EVALUATION-m2-final](../evaluations/EVALUATION-m2-final.md), [EVALUATION-m3-final](../evaluations/EVALUATION-m3-final.md) and [EVALUATION-m3-errata](../evaluations/EVALUATION-m3-errata.md); module map in [docs/architecture.md](architecture.md). The earlier S0 evaluation ended incomplete at 0/108 formal held-out answers; its protocol, research and conditional engineering designs are preserved in the [historical roadmap](https://github.com/andikapradanaarif/ganesh/blob/2fddc9d2abfe288e85b9f5f5dceedc20d89ef27f/docs/personal-second-memory-roadmap.md).
 
 **Recommendation for review.** Start with a server that can answer a question by returning an exact passage from a frozen public article. Add source revisions and permissions, then connect the laptop and server. This order lets us locate a failure in retrieval, upkeep, delivery or agent use. A hosted memory product that passes the same workflow with less operational work would also satisfy the goal. The proposed first investment is M1. M2 and M3 each have their own demonstration before expansion.
 
 **Implementation language.** The owner selected Rust for Ganesh. Use Rust and Cargo for the service core, REST and MCP adapters, local capture, importer, developer tools and offline benchmark harness. This decision supersedes the earlier language choice in the historical roadmap and working instructions.
 
-**Start here in a fresh session.** Sections 1–3 describe the workflows, evidence contract and owner controls. Section 4 gives the research and retrieval evaluation method. Sections 5–7 cover milestones, component reuse, implementation and benchmark targets. [Section 8](#8-instruction-for-the-implementing-agent) gives the first implementation task and required report. The targets are proposed, and the current milestone is planned.
+**Start here in a fresh session.** Sections 1–3 describe the workflows, evidence contract and owner controls. Section 4 gives the research and retrieval evaluation method. Sections 5–7 cover milestones, component reuse, implementation and benchmark targets. [Section 8](#8-instruction-for-the-implementing-agent) gives the first implementation task and required report. The targets remain the published record of what each milestone must prove; current status is summarized above.
 
 ## 1. The information an agent needs
 
@@ -81,11 +81,42 @@ The [earlier research catalog](https://github.com/andikapradanaarif/ganesh/blob/
 
 ## 5. Delivery milestones
 
-| Milestone | Build | Evidence required to finish |
-| --- | --- | --- |
-| M1 · Evidence retrieval from a fixed corpus | Import frozen public passages and revision metadata. Implement the shared query function, REST read and thin MCP bridge. Start with the simplest ranking method that can be replayed. | A repeatable offline run over a frozen roster returns sufficient passages, citations and explicit insufficient-context outcomes. Both adapters agree. Publish counts, failures and the predeclared pass bar. |
-| M2 · Updates and scoped sharing | Add supersession, historical reads, a permitted publication from A to B, revocation and invalidation of dependent views. | On a two-project fixture, every correction, partial correction, conflict, late-arrival and historical case returns the expected revision or status. B can read the permitted lesson. Denied and revoked reads expose zero restricted passages or metadata, including after restart and through cached views. |
-| M3 · Automatic handoff between installations | Connect one selected agent client on one local machine and one server. Capture permitted checkpoints and lessons during ordinary work and deliver a brief on resume or query. | Run the first product demonstration above. Record the source event, revision accepted, actual content served, receiving agent's next action, changes after correction or revocation, and any owner intervention. An owner-written summary cannot fill a capture gap. |
+| Milestone | Status | Build | Evidence required to finish |
+| --- | --- | --- | --- |
+| M1 · Evidence retrieval from a fixed corpus | **Complete** | Import frozen public passages and revision metadata. Implement the shared query function, REST read and thin MCP bridge. Start with the simplest ranking method that can be replayed. | A repeatable offline run over a frozen roster returns sufficient passages, citations and explicit insufficient-context outcomes. Both adapters agree. Publish counts, failures and the predeclared pass bar. |
+| M2 · Updates and scoped sharing | **Complete** | Add supersession, historical reads, a permitted publication from A to B, revocation and invalidation of dependent views. | On a two-project fixture, every correction, partial correction, conflict, late-arrival and historical case returns the expected revision or status. B can read the permitted lesson. Denied and revoked reads expose zero restricted passages or metadata, including after restart and through cached views. |
+| M3 · Automatic handoff between installations | **Core complete · M3.5 done · M3.6 active** | Connect one selected agent client on one local machine and one server. Capture permitted checkpoints and lessons during ordinary work and deliver a brief on resume or query. | Run the first product demonstration above. Record the source event, revision accepted, actual content served, receiving agent's next action, changes after correction or revocation, and any owner intervention. An owner-written summary cannot fill a capture gap. |
+
+### M3 structured-memory & retrieval-quality track (M3.5–M3.6)
+
+The M3.5–M3.6 sub-milestones are part of finishing M3 — they raise the
+conversational and structured-memory quality bar inside the same single-store
+architecture before M3 closes. No milestone beyond M3 is implied.
+
+- **M3.5 (Complete on `main`).** Single-SQLite bi-temporal structured fact
+  store (`entities`, `facts`, `fact_supports`; `POST /v1/facts` and
+  `POST /v1/facts/search`; the `memory-lifecycle` gate at
+  100%/100%/100%); opt-in soft wide retrieval
+  (`include_abstained_passages`) preserving strict default abstention;
+  deterministic query planning (`search/plan.rs`); relative and bare-month
+  temporal parsing (`temporal.rs`); Mode-2B fact-citation grounding and
+  SystemOne decision judging; sub-second parallel wide MiniLM reranking
+  (< 1 s p50 on CPU) with zero read-time LLM calls in core.
+- **M3.6 (Active — the final M3 quality and certification track).**
+  - `M3.6-A` — Zero-LLM hybrid semantic + structural intent-conditioned
+    ranking: `bge-small` intent prototypes reusing `qvec`, pure-dense
+    paraphrase and hop-2 precision-window rescue, `CurrentState` recency
+    tie-breaker, `PreferenceInference` routing and parallel fact reranking.
+  - `M3.6-B` — Upgraded write-time consolidation: self-contained narrative
+    episodic facts with multi-span verbatim grounding, semantic concept
+    tags and deterministic citation-grounded entity profiles.
+  - `M3.6-C` — Single-SQLite dependency truth maintenance (`fact_edges`),
+    zero-LLM read-time stale-premise interception and bounded user-feedback
+    belief correction.
+  - `M3.6-D` — Optional Mode-2C multi-round agentic reader evaluation and a
+    single-shot untuned certified held-out evaluation
+    (`evaluations/EVALUATION-m3.6-final.md`) across full LoCoMo-10,
+    LongMemEval-S, the frozen M1 gates and `memory-lifecycle` to close M3.
 
 The owner chooses the two installations, client, permitted projects, sharing rule and processor permissions before real enrollment. M1 can start with frozen public material. Record retrieval latency, storage and model use where applicable. Adopt richer ranking, extraction or storage only after a measured failure justifies the change.
 
@@ -193,6 +224,8 @@ These numbers are an engineering decision for a small fixture. Report counts wit
 **M3 product decision.** A successful handoff needs evidence of automatic capture, a service receipt, the exact revision delivered on a second installation, and the observed next action. Repeat for a cross-project lesson under a standing permission. Change the supporting source with the owner signed out and inspect the next read. If the agent receives the right passage and ignores it, record delivery as successful and use as unobserved or declined according to the trace. Only describe owner time saved or better agent outcomes when separately measured. No historical S0 score or literature benchmark supplies that evidence.
 
 ## 8. Instruction for the implementing agent
+
+*Original M1 kickoff specification — now completed; preserved unchanged as the requirements record.*
 
 Once the owner accepts the roadmap, open one M1 implementation issue against the evidence-retrieval milestone. Put the corpus permissions, sampling method, development split, proposed pass counts and exact replay command in the issue before the held-out run. Use Cargo to build the Rust importer, passage search, citation resolver, REST/MCP adapters and offline evaluation command on an issue branch. Keep retrieval, revision selection and access decisions in a shared library so the benchmark exercises the same behavior as the service. Include a known lookup and an insufficient-context case that another developer can replay from a clean checkout.
 
