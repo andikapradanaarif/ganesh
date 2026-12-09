@@ -70,6 +70,7 @@ mod sufficiency_tests {
             proposition_check: false,
             context_chain: true,
             action_check: false,
+            skip_qa_verifier: false,
             pool_context: &[],
         };
         decide(&input)
@@ -213,6 +214,7 @@ mod sufficiency_tests {
             proposition_check: false,
             context_chain: true,
             action_check: false,
+            skip_qa_verifier: false,
             pool_context: &[],
         };
         let tr = decide(&input);
@@ -243,6 +245,7 @@ mod sufficiency_tests {
             proposition_check: false,
             context_chain: true,
             action_check: false,
+            skip_qa_verifier: false,
             pool_context: &[],
         };
         let tr = decide(&input);
@@ -347,6 +350,7 @@ mod surgical_fix_tests {
             proposition_check: false,
             context_chain: true,
             action_check: false,
+            skip_qa_verifier: false,
             pool_context: &[],
         };
         let mut trace = AcceptanceTrace::default();
@@ -447,6 +451,7 @@ mod m2p2_guard_tests {
             proposition_check: false,
             context_chain: true,
             action_check: false,
+            skip_qa_verifier: false,
             pool_context: &[],
         };
         decide(&input)
@@ -591,6 +596,7 @@ mod m2p2_guard_tests {
             proposition_check: false,
             context_chain: true,
             action_check: false,
+            skip_qa_verifier: false,
             pool_context: &[],
         };
         let tr = decide(&input);

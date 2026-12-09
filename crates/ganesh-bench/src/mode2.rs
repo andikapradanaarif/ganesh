@@ -31,6 +31,7 @@ pub(crate) struct Mode2Config {
     pub rpm_delay_ms: u64,
     pub strict_control: bool,
     pub full_context_control: bool,
+    pub full_context_max_words: usize,
     pub session_header: String,
 }
 
@@ -85,6 +86,11 @@ pub(crate) fn parse_flag(cfg: &mut Mode2Config, args: &[String], i: usize) -> Re
         "--full-context-control" => {
             cfg.full_context_control = true;
             return Ok(Some(1));
+        }
+        "--full-context-max-words" => {
+            let v = value(flag)?;
+            cfg.full_context_max_words = v.parse::<usize>().map_err(|_| "--full-context-max-words requires a numeric word count".to_string())?;
+            return Ok(Some(2));
         }
         "--session-header" => return string_flag(&mut cfg.session_header, flag).map(Some),
         // Credential hygiene is a CLI contract, not documentation: keys must
@@ -172,6 +178,7 @@ pub(crate) struct Mode2Runtime {
     pub rpm_delay_ms: u64,
     pub strict_control: bool,
     pub full_context_control: bool,
+    pub full_context_max_words: usize,
     pub session_header: Option<String>,
 }
 
@@ -188,6 +195,7 @@ impl Default for Mode2Runtime {
             rpm_delay_ms: 0,
             strict_control: false,
             full_context_control: false,
+            full_context_max_words: 150000,
             session_header: None,
         }
     }
@@ -317,6 +325,7 @@ pub(crate) fn validate_config(cfg: &Mode2Config) -> Result<Mode2Runtime, String>
         rpm_delay_ms: cfg.rpm_delay_ms,
         strict_control: cfg.strict_control,
         full_context_control: cfg.full_context_control,
+        full_context_max_words: if cfg.full_context_max_words == 0 { 150000 } else { cfg.full_context_max_words },
         session_header,
     })
 }
@@ -351,6 +360,7 @@ pub(crate) fn runtime_json(runtime: &Mode2Runtime) -> Value {
         "rpm_delay_ms": runtime.rpm_delay_ms,
         "strict_control": runtime.strict_control,
         "full_context_control": runtime.full_context_control,
+        "full_context_max_words": runtime.full_context_max_words,
         "session_header": runtime.session_header,
     })
 }
@@ -518,7 +528,7 @@ fn parse_reader_output(raw: &str) -> Result<ReaderOutcome, String> {
     Ok(ReaderOutcome { answer: trimmed.to_string(), abstained: abstention_text(trimmed), error: None })
 }
 
-const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer in 1-2 concise sentences using ONLY the retrieved passages, facts, entity_profiles and brief supplied in the JSON input. When a facts array is present, those are structured beliefs grounded in the same cited passages; if facts_status is conflicting_evidence, inspect the passages carefully. When full_context is present, this is the explicit no-retrieval control arm: use that transcript directly. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"soft_evidence\" or \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. For entity-swap, false-premise, or unmentioned-person questions, begin with INSUFFICIENT_CONTEXT when the asked person/entity did not do the action or have the attribute, even if another person in the passages did. You may make straightforward grounded deductions from explicit cited facts, preferences and traits, but never invent unmentioned personal events. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. For counting/list questions, briefly enumerate distinct dated occurrences before the final count or list.";
+const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer in 1-2 concise sentences using ONLY the retrieved passages, facts and brief supplied in the JSON input. When a facts array is present, those are structured beliefs grounded in the same cited passages; if facts_status is conflicting_evidence, inspect the passages carefully. When full_context is present, this is the explicit no-retrieval control arm: use that transcript directly. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"soft_evidence\" or \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. For entity-swap, false-premise, unmentioned-person, or qualifier questions, begin exactly with INSUFFICIENT_CONTEXT when the specific asked entity, event, or qualifier is not supported, even if a related entity or event appears. You may make straightforward grounded deductions from explicit cited facts, preferences and traits, but never invent unmentioned personal events. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. When dated passages or facts show a state, count, or preference changing over time, treat the later-dated record as the current updated answer unless the question asks for a cumulative total or an earlier date. For numeric total/count questions across multiple items, compute and state the final summed total as well as the dated items. For counting/list questions, briefly enumerate distinct dated occurrences before the final count or list.";
 
 pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brief: &Value) -> Value {
     let mut passages = response["passages"]
@@ -573,31 +583,12 @@ pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &
             a["valid_from"].as_str().unwrap_or("").cmp(b["valid_from"].as_str().unwrap_or(""))
                 .then(a["subject"].as_str().unwrap_or("").cmp(b["subject"].as_str().unwrap_or("")))
         });
-        let mut profiles: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
-        for f in &facts {
-            if !matches!(f["status"].as_str().unwrap_or(""), "active" | "conflicted") { continue; }
-            let subject = f["subject"].as_str().unwrap_or("").to_string();
-            if subject.is_empty() { continue; }
-            let cites = f["citations"].as_array().cloned().unwrap_or_default().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
-            let line = format!("{}: {} ({}) [{}]", f["predicate"].as_str().unwrap_or(""), f["object"].as_str().unwrap_or(""), f["valid_from"].as_str().unwrap_or(""), cites);
-            let rows = profiles.entry(subject).or_default();
-            if rows.len() < 20 { rows.push(line); }
-        }
-        let mut entity_profiles = Vec::new();
-        let mut budget = 0usize;
-        'profile_budget: for (subject, rows) in profiles {
-            let mut kept = Vec::new();
-            for line in rows {
-                let add = line.len() + subject.len() + 8;
-                if budget + add > 2400 { break 'profile_budget; }
-                budget += add;
-                kept.push(line);
-            }
-            entity_profiles.push(json!({"subject": subject, "facts": kept}));
-        }
         payload["facts"] = json!(facts);
-        payload["entity_profiles"] = json!(entity_profiles);
-        payload["facts_status"] = fr["status"].clone();
+        let passages_nonempty = payload["passages"].as_array().is_some_and(|p| !p.is_empty());
+        let facts_status = fr["status"].as_str().unwrap_or("");
+        if !(passages_nonempty && facts_status == "insufficient_context") {
+            payload["facts_status"] = fr["status"].clone();
+        }
     }
     payload
 }

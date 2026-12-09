@@ -121,6 +121,24 @@ impl CorpusView {
         as_of: &str,
         query_scope: &str,
     ) -> Result<Option<CorpusView>, StoreError> {
+        Self::fetch_with_temporal(store, terms, qvec, cfg, projects, as_of, query_scope, None)
+    }
+
+    /// Fetch with an optional soft temporal recall window. The window only
+    /// reserves already lexical/dense-matched candidates for reranking; it is
+    /// never a hard filter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_with_temporal(
+        store: &Store,
+        terms: &[String],
+        qvec: Option<&[f32]>,
+        cfg: &RetrievalConfig,
+        projects: &[String],
+        as_of: &str,
+        query_scope: &str,
+        temporal_window: Option<&crate::temporal::TemporalWindow>,
+    ) -> Result<Option<CorpusView>, StoreError> {
+        let recall_timer = crate::profiling::timer(crate::profiling::Stage::FetchFtsDense);
         let eligible_revs = crate::store::eligible_revisions(store, projects, as_of, query_scope)?;
         if eligible_revs.is_empty() {
             return Ok(None);
@@ -192,6 +210,8 @@ impl CorpusView {
                 }
             }
         }
+
+        drop(recall_timer);
 
         // ---- lightweight local 2-hop entity expansion (workstream 2D) ----
         // Conversational/multi-hop mode only (top_k > 3, so strict top_k = 3
@@ -399,13 +419,44 @@ impl CorpusView {
         // cross-encoder still decides whether they matter — recall is what
         // the quota protects.
         const HOP2_RESERVE: usize = 6;
+        const TEMPORAL_RESERVE: usize = 8;
         let hop2_set: std::collections::HashSet<String> = hop2_pids.iter().cloned().collect();
+        let mut temporal_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if cfg.top_k > 3 {
+            if let Some(window) = temporal_window {
+                let ids: Vec<String> = fused.iter().map(|x| x.0.clone()).collect();
+                if !ids.is_empty() {
+                    let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                    let sql = format!("SELECT p.id, COALESCE(r.occurred_at,'') FROM passages p JOIN revisions r ON r.revision = p.revision WHERE p.id IN ({marks})");
+                    let mut stmt = store.conn.prepare(&sql)?;
+                    let params: Vec<&dyn rusqlite::types::ToSql> = ids.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+                    let rows = stmt.query_map(params.as_slice(), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+                    let mut occurred: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                    for row in rows {
+                        let (pid, occ) = row?;
+                        occurred.insert(pid, occ);
+                    }
+                    // `fused` is already score-ranked by the RRF/BM25/dense
+                    // fusion order, so taking in-window candidates in that
+                    // order is the soft quota's score ranking.
+                    for item in &fused {
+                        if temporal_set.len() >= TEMPORAL_RESERVE { break; }
+                        if occurred.get(&item.0).is_some_and(|occ| crate::search::temporal_in_window(occ, window)) {
+                            temporal_set.insert(item.0.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut quota: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
+        let mut temporalq: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
         let mut hop2q: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
         let mut rest: Vec<(String, f64, usize, Option<usize>, f64)> = Vec::new();
         for item in fused.into_iter() {
             if protected.contains(&item.0) {
                 quota.push(item);
+            } else if temporal_set.contains(&item.0) {
+                temporalq.push(item);
             } else if hop2_set.contains(&item.0) && hop2q.len() < HOP2_RESERVE {
                 hop2q.push(item);
             } else {
@@ -413,6 +464,7 @@ impl CorpusView {
             }
         }
         let mut fused = quota;
+        fused.extend(temporalq);
         fused.extend(hop2q);
         fused.extend(rest);
         fused.truncate(cfg.candidate_limit);

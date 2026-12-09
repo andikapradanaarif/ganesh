@@ -130,7 +130,12 @@ pub fn fetch_phase(
     // taken (ONNX inference under the lock would serialize every search
     // against citation opens and defeat the concurrency split). fetch_phase
     // only consumes the vector.
-    let view = CorpusView::fetch(store, &terms, qvec, &cfg2, projects, as_of, query_scope)?;
+    let temporal_window = if cfg2.top_k > 3 {
+        crate::temporal::parse_temporal_query_as_of(query, as_of)
+    } else {
+        None
+    };
+    let view = CorpusView::fetch_with_temporal(store, &terms, qvec, &cfg2, projects, as_of, query_scope, temporal_window.as_ref())?;
     Ok((view, cfg2))
 }
 

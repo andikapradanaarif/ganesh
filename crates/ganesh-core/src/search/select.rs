@@ -196,10 +196,15 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.5);
-        if let Some(sc) = crate::rerank::score_batch(query, &passages) {
+        let rerank_scores = if cfg.top_k > 3 {
+            crate::rerank::score_batch_wide(query, &passages)
+        } else {
+            crate::rerank::score_batch(query, &passages)
+        };
+        if let Some(sc) = rerank_scores {
             for ((i, _), s) in contexts.iter().zip(sc.iter()) {
                 let mut v = *s;
-                if let Some(w) = &temporal_window {
+                if let Some(w) = temporal_window.as_ref().filter(|w| cfg.top_k > 3 || w.kind != "relative_months") {
                     let occ = view
                         .candidates
                         .iter()
@@ -629,6 +634,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
         proposition_check: cfg.proposition_check,
         context_chain: cfg.context_chain,
         action_check: cfg.action_check,
+        skip_qa_verifier: cfg.include_abstained_passages && cfg.top_k > 3,
         pool_context: &pool_context,
     };
     let trace = accept::decide(&input);

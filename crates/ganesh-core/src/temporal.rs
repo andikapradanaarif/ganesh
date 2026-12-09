@@ -530,6 +530,32 @@ pub fn parse_temporal_query_as_of(query: &str, as_of: &str) -> Option<TemporalWi
             }
         }
     }
+    // Bare calendar months (no explicit year) resolve to their most recent
+    // calendar occurrence at or before as_of. "may" is doubly ambiguous as a
+    // modal verb, so it is a month only after an explicit temporal connector.
+    let mut months: Vec<(i64, i64)> = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        let Some((_, mon)) = MONTHS.iter().find(|(name, _)| *name == tok) else { continue };
+        if tok == "may" {
+            let temporal_connector = i > 0 && matches!(toks[i - 1].as_str(),
+                "in" | "during" | "before" | "after" | "since" | "until" | "from" | "between" | "of" | "and");
+            if !temporal_connector { continue; }
+        }
+        let mon = i64::from(*mon);
+        let year = if mon > rm { ry - 1 } else { ry };
+        if !months.iter().any(|(y, m)| *y == year && *m == mon) {
+            months.push((year, mon));
+        }
+    }
+    if !months.is_empty() {
+        let mut spans: Vec<(i64, i64)> = months.iter().map(|(y, m)| {
+            (days_from_civil(*y, *m, 1), days_from_civil(*y, *m, days_in_month(*y, *m)))
+        }).collect();
+        spans.sort_unstable();
+        let start = spans.first().map(|x| x.0).unwrap();
+        let end = spans.last().map(|x| x.1).unwrap();
+        return mk(start, end, "relative_months");
+    }
     None
 }
 
@@ -563,6 +589,16 @@ mod relative_window_tests {
         let w = parse_temporal_query_as_of("what happened in May 2023?", "2024-01-01").unwrap();
         assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-05-01", "2023-05-31"));
         assert!(parse_temporal_query_as_of("capital of France?", "2024-01-01").is_none());
+        let w = parse_temporal_query_as_of("what were the two novels I finished in January and March?", "2023-05-30").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str(), w.kind), ("2023-01-01", "2023-03-31", "relative_months"));
+        let w = parse_temporal_query_as_of("what happened in December?", "2023-03-15").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2022-12-01", "2022-12-31"));
+        assert!(parse_temporal_query_as_of("may I borrow the book?", "2023-05-30").is_none());
+        assert!(parse_temporal_query_as_of("she may have finished it", "2023-05-30").is_none());
+        assert!(parse_temporal_query_as_of("it may be finished", "2023-05-30").is_none());
+        assert!(parse_temporal_query_as_of("we went marching together", "2023-05-30").is_none());
+        let w = parse_temporal_query_as_of("what happened in May?", "2023-06-02").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-05-01", "2023-05-31"));
         let w = parse_temporal_query_as_of("a long time ago, what did I do two weeks ago?", "2023-05-08").unwrap();
         assert_eq!((w.start.as_str(), w.end.as_str()), ("2023-04-20", "2023-04-28"));
     }

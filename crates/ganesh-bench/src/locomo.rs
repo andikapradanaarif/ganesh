@@ -15,6 +15,62 @@ use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "facts-cache-v1";
+
+fn sqlite_sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+fn remove_sqlite_sidecars(path: &std::path::Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        std::fs::remove_file(sqlite_sidecar(path, suffix)).ok();
+    }
+}
+
+fn sqlite_tmp_path(path: &std::path::Path, label: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = path.file_name().map(|s| s.to_string_lossy()).unwrap_or_else(|| "db".into());
+    path.with_file_name(format!("{base}.{label}-{nanos}.tmp"))
+}
+
+fn validate_sqlite_cache(path: &std::path::Path, expected_revisions: usize) -> Result<(), String> {
+    let stats = Store::validate_snapshot(path).map_err(|e| format!("invalid sqlite cache {}: {e}", path.display()))?;
+    if stats.revisions != expected_revisions {
+        return Err(format!("invalid sqlite cache {}: revisions={} expected={}", path.display(), stats.revisions, expected_revisions));
+    }
+    Ok(())
+}
+
+fn save_sqlite_cache(src: &std::path::Path, dst: &std::path::Path, expected_revisions: usize) -> Result<(), String> {
+    let tmp = sqlite_tmp_path(dst, "save");
+    std::fs::remove_file(&tmp).ok();
+    let result = (|| {
+        Store::snapshot_database(src, &tmp).map_err(|e| format!("sqlite snapshot: {e}"))?;
+        validate_sqlite_cache(&tmp, expected_revisions)?;
+        std::fs::rename(&tmp, dst).map_err(|e| format!("atomic cache publish: {e}"))?;
+        remove_sqlite_sidecars(dst);
+        Ok(())
+    })();
+    if result.is_err() { std::fs::remove_file(&tmp).ok(); }
+    result
+}
+
+fn restore_sqlite_cache(src: &std::path::Path, dst: &std::path::Path, expected_revisions: usize) -> Result<bool, String> {
+    if !src.exists() { return Ok(false); }
+    validate_sqlite_cache(src, expected_revisions)?;
+    let tmp = sqlite_tmp_path(dst, "restore");
+    std::fs::remove_file(&tmp).ok();
+    let result = (|| {
+        Store::snapshot_database(src, &tmp).map_err(|e| format!("sqlite snapshot: {e}"))?;
+        validate_sqlite_cache(&tmp, expected_revisions)?;
+        std::fs::rename(&tmp, dst).map_err(|e| format!("atomic cache restore: {e}"))?;
+        remove_sqlite_sidecars(dst);
+        Ok(true)
+    })();
+    if result.is_err() { std::fs::remove_file(&tmp).ok(); }
+    result
+}
+
 /// "1:56 pm on 8 May, 2023" -> "2023-05-08"
 fn normalize_date(s: &str) -> String {
     let months = [("january", "01"), ("february", "02"), ("march", "03"), ("april", "04"), ("may", "05"), ("june", "06"), ("july", "07"), ("august", "08"), ("september", "09"), ("october", "10"), ("november", "11"), ("december", "12")];
@@ -146,6 +202,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     };
     let mut cat_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut global_lat: Vec<f64> = Vec::new();
+    let mut consolidated_cache_hits = 0usize;
     let mut ingest_total_ms = 0.0f64;
     let mut store_bytes_total = 0u64;
     let mut peak_rss_kb = 0u64;
@@ -384,6 +441,26 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         ingest_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
         store_bytes_total += std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
+        let transport_id = match &m2.consolidator {
+            Some(crate::mode2::Transport::Command(cmd)) => format!("cmd:{cmd}"),
+            Some(crate::mode2::Transport::OpenAi { url, model, .. }) => format!("openai:{url}:{model}"),
+            None => "none".to_string(),
+        };
+        let cache_material = format!("{FACTS_EXTRACTOR_PROMPT_VERSION}|{sample_id}-{ingest_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
+        let chash = ganesh_core::citation::sha256_hex(cache_material.as_bytes());
+        let ckey = format!("{sample_id}-{ingest_key}.facts-{}.db", &chash[..16]);
+        let consolidated_cache = if cache_dir.is_empty() || m2.consolidate_profile != "facts" { None } else { Some(std::path::PathBuf::from(cache_dir).join(&ckey)) };
+        let mut preconsolidated = false;
+        if let Some(p) = &consolidated_cache {
+            match restore_sqlite_cache(p, &db_path, entries.len()) {
+                Ok(hit) => { preconsolidated = hit; if hit { consolidated_cache_hits += 1; } }
+                Err(e) => {
+                    eprintln!("locomo consolidated cache restore failed for {sample_id}: {e}");
+                    consolidation_rows.push(json!({"sample_id": sample_id, "cache": "consolidated-restore-failed", "error": e}));
+                }
+            }
+        }
+
         let mut server = benchutil::spawn_server(&db_path, &policy_path);
         let (brief_a, brief_a_error) = if m2.reader.is_some() {
             match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
@@ -542,8 +619,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 if m2.full_context_control {
                     let mut transcript = consolidation_text.clone();
                     let mut truncated = false;
-                    if transcript.split_whitespace().count() > 24000 {
-                        transcript = transcript.split_whitespace().take(24000).collect::<Vec<_>>().join(" ");
+                    if transcript.split_whitespace().count() > m2.full_context_max_words {
+                        transcript = transcript.split_whitespace().take(m2.full_context_max_words).collect::<Vec<_>>().join(" ");
                         truncated = true;
                     }
                     let full_out = mode2::evaluate_full_context(
@@ -578,26 +655,35 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             }
         }
 
+        let mut consolidation_succeeded = preconsolidated;
+        if preconsolidated {
+            consolidation_rows.push(json!({"sample_id": sample_id, "cache": "consolidated-hit"}));
+        }
         if let Some(_cons) = &m2.consolidator {
-            match mode2consolidate::consolidate_direct(
-                &mode2consolidate::ConsolidationContext {
-                    runtime: m2,
-                    input_path: &consolidation_path,
-                    facts_sessions_dir: Some(&facts_dir),
-                    project: sample_id,
-                    rest: &server.rest,
-                    writer_key: "agent-key",
-                    owner_key: "owner-key",
-                    min_date: &min_date,
-                    max_date: &max_date,
-                    session_id: route_session.as_deref(),
-                },
-                &mut acct,
-            ) {
-                Ok(v) => consolidation_rows.push(json!({"sample_id": sample_id, "result": v})),
-                Err(e) => {
-                    eprintln!("locomo consolidation failed for {sample_id}: {e}");
-                    return 1;
+            if !preconsolidated {
+                match mode2consolidate::consolidate_direct(
+                    &mode2consolidate::ConsolidationContext {
+                        runtime: m2,
+                        input_path: &consolidation_path,
+                        facts_sessions_dir: Some(&facts_dir),
+                        project: sample_id,
+                        rest: &server.rest,
+                        writer_key: "agent-key",
+                        owner_key: "owner-key",
+                        min_date: &min_date,
+                        max_date: &max_date,
+                        session_id: route_session.as_deref(),
+                    },
+                    &mut acct,
+                ) {
+                    Ok(v) => {
+                        consolidation_succeeded = true;
+                        consolidation_rows.push(json!({"sample_id": sample_id, "result": v}));
+                    }
+                    Err(e) => {
+                        eprintln!("locomo consolidation failed for {sample_id}: {e}");
+                        return 1;
+                    }
                 }
             }
         }
@@ -672,6 +758,15 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         peak_rss_kb = peak_rss_kb.max(benchutil::rss_kb(server.child.id()));
         server.child.kill().ok();
         server.child.wait().ok();
+        if consolidation_succeeded && !preconsolidated {
+            if let Some(cache_path) = &consolidated_cache {
+                std::fs::create_dir_all(cache_dir).ok();
+                if let Err(e) = save_sqlite_cache(&db_path, cache_path, entries.len()) {
+                    eprintln!("locomo consolidated cache save failed for {sample_id}: {e}");
+                    consolidation_rows.push(json!({"sample_id": sample_id, "cache": "consolidated-save-failed", "error": e}));
+                }
+            }
+        }
 
         global_lat.extend(conv_lat.iter().cloned());
         for (cat, tot) in &conv_totals {
@@ -742,6 +837,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         report["mode2"] = json!({
             "arms": arms,
             "consolidation": consolidation_rows,
+            "cache_hits": consolidated_cache_hits,
             "transports": mode2::runtime_json(m2),
             "notes": "verbatim-only is measured before consolidation writes; consolidated+verbatim is the same questions re-run after PR-2B direct consolidation. Cat-5 is always reported separately so 4-category paper comparisons cannot hide adversarial hallucinations.",
         });

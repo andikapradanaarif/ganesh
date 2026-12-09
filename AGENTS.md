@@ -169,6 +169,9 @@ reports can reproduce a pinned arm by unsetting them.
 | --- | --- | --- |
 | `GANESH_RERANK_POOL` | 32 | Candidates pulled from recall before reranking (`candidate_limit`) |
 | `GANESH_ORT_THREADS` | 6 | ONNX Runtime intra-op threads for all three models |
+| `GANESH_RERANK_WIDE_WORKERS` | 6 | Worker sessions used only by `top_k > 3` parallel wide reranking |
+| `GANESH_WIDE_PRECISE_RERANK_N` | 12 | Fusion-ordered wide candidates precisely rescored before deterministic backfill |
+| `GANESH_PREWARM_WIDE` | off | Initialize wide-rerank workers before the server readiness line (used for per-query benchmark latency) |
 | `GANESH_QUANTITY_BINDING` | on | Quantity answers must bind a digit/number word to a measured property in one sentence |
 | `GANESH_TRANSITION_CHECK` | on | State/transition questions need cue-class, polarity and environment-compatible evidence |
 | `GANESH_PROPOSITION_CHECK` | on | Explicit contradiction of the asked predicate settles yes/no questions |

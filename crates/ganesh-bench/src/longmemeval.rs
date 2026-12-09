@@ -215,6 +215,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let mut uncertain_cnt = 0usize;
 
     let mut qrows: Vec<Value> = Vec::new();
+    let mut consolidated_cache_hits = 0usize;
     for (qi, &di) in selection.iter().enumerate() {
         let q = &data[di];
         let qid = q["question_id"].as_str().unwrap_or("q");
@@ -470,7 +471,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         let mut preconsolidated = false;
         if let Some(p) = &consolidated_cache {
             match restore_sqlite_cache(p, &db_path, entries.len()) {
-                Ok(hit) => preconsolidated = hit,
+                Ok(hit) => { preconsolidated = hit; if hit { consolidated_cache_hits += 1; } }
                 Err(e) => {
                     eprintln!("longmemeval consolidated cache restore failed for {qid}: {e}");
                     consolidation_rows.push(json!({"question_id": qid, "cache": "consolidated-restore-failed", "error": e}));
@@ -621,8 +622,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             if m2.full_context_control {
                 let mut transcript = consolidation_text.clone();
                 let mut truncated = false;
-                if transcript.split_whitespace().count() > 24000 {
-                    transcript = transcript.split_whitespace().take(24000).collect::<Vec<_>>().join(" ");
+                if transcript.split_whitespace().count() > m2.full_context_max_words {
+                    transcript = transcript.split_whitespace().take(m2.full_context_max_words).collect::<Vec<_>>().join(" ");
                     truncated = true;
                 }
                 let full_out = mode2::evaluate_full_context(
@@ -806,7 +807,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         if m2.reader.is_some() && m2.consolidator.is_some() { arms.insert("consolidated+verbatim".into(), arm_json(&arm_b)); }
         if m2.strict_control { arms.insert("strict-verbatim".into(), arm_json(&arm_strict)); }
         if m2.full_context_control { arms.insert("full-context-control".into(), arm_json(&arm_full)); }
-        report["mode2"] = json!({"arms": arms, "consolidation": consolidation_rows, "transports": mode2::runtime_json(m2)});
+        report["mode2"] = json!({"arms": arms, "consolidation": consolidation_rows, "cache_hits": consolidated_cache_hits, "transports": mode2::runtime_json(m2)});
     }
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
     if mode2_active && m2.reader.is_some() {

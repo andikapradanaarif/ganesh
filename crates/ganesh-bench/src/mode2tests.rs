@@ -428,4 +428,39 @@ mod header_tests {
         server.join().expect("server");
     }
 
+    #[test]
+    fn facts_payload_suppresses_empty_fact_abstention_when_passages_exist() {
+        let response = serde_json::json!({
+            "status":"ok",
+            "confidence":"supported",
+            "passages":[{"rank":1,"revision":"r1","section":"s","occurred_at":"2023-01-01","citation":"c","text":"evidence"}],
+            "abstention_reasons":[]
+        });
+        let facts = serde_json::json!({
+            "status":"insufficient_context",
+            "facts":[{"subject":"Melanie","predicate":"count","object":"five","valid_from":"2023-10-30","valid_until":"","status":"active","citations":["c"]}]
+        });
+        let payload = reader_payload_with_facts("q", "2023-11-01", &response, &serde_json::Value::Null, Some(&facts));
+        assert!(payload.get("facts_status").is_none(), "raw fact-query insufficiency must not prime reader abstention: {payload}");
+        assert!(payload.get("entity_profiles").is_none(), "duplicate grouped facts are omitted");
+        assert_eq!(payload["facts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn facts_payload_preserves_insufficient_status_when_no_passages_exist() {
+        let response = serde_json::json!({"status":"insufficient_context","confidence":"","passages":[],"abstention_reasons":["none"]});
+        let facts = serde_json::json!({"status":"insufficient_context","facts":[]});
+        let payload = reader_payload_with_facts("q", "2023-11-01", &response, &serde_json::Value::Null, Some(&facts));
+        assert_eq!(payload["facts_status"], "insufficient_context");
+    }
+
+    #[test]
+    fn full_context_max_words_flag_is_shared_mode2_config() {
+        let mut c = cfg();
+        let consumed = parse_flag(&mut c, &["--full-context-max-words".into(), "150000".into()], 0).unwrap();
+        assert_eq!(consumed, Some(2));
+        assert_eq!(c.full_context_max_words, 150000);
+        assert!(parse_flag(&mut c, &["--full-context-max-words".into(), "nan".into()], 0).is_err());
+    }
+
 }
