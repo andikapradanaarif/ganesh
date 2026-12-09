@@ -19,6 +19,10 @@ pub struct CorpusView {
     pub df: std::collections::HashMap<String, usize>,
     /// Total passage count backing `df`.
     pub npass: usize,
+    /// The exact hybrid intent plan that sized and ordered this recall pool.
+    /// Carrying it in the snapshot keeps fetch, evaluation, debugging and the
+    /// server adapter in parity without embedding the query a second time.
+    pub plan: crate::search::plan::QueryPlan,
 }
 
 
@@ -78,35 +82,93 @@ pub(crate) fn rev_cap_admits(counts: &mut std::collections::HashMap<String, usiz
 
 type FusionRow = (String, f64, usize, Option<usize>, f64);
 
-/// Wide temporal precision ordering. Direct protected hits keep all slots
-/// before the small temporal reserve, so every reserved temporal candidate
-/// lands strictly inside `0..precise_n`. Frozen top_k <= 3 retrieval uses
-/// the historical quota ordering unchanged.
-fn temporal_precision_order(
+/// Wide precision-window ordering. The leading fused hits keep the head of
+/// the precise MiniLM window, while the remaining slots rescue a bounded mix
+/// of evidence classes that RRF systematically strands below it: strong
+/// pure-dense paraphrases, temporal-window reserve rows, and intent-relevant
+/// hop-2 bridges. Frozen top_k <= 3 retrieval uses the historical quota
+/// ordering unchanged, bit for bit.
+fn wide_precision_order(
     quota: Vec<FusionRow>,
     temporalq: Vec<FusionRow>,
     hop2q: Vec<FusionRow>,
     rest: Vec<FusionRow>,
     top_k: usize,
     precise_n: usize,
+    plan: &crate::search::plan::QueryPlan,
 ) -> Vec<FusionRow> {
-    if top_k <= 3 || temporalq.is_empty() {
+    if top_k <= 3 {
         let mut out = quota;
         out.extend(temporalq);
         out.extend(hop2q);
         out.extend(rest);
         return out;
     }
-    let reserve = 4.min(precise_n / 3);
-    let head = precise_n.saturating_sub(reserve);
-    let mut quota_iter = quota.into_iter();
-    let mut temporal_iter = temporalq.into_iter();
-    let mut out: Vec<FusionRow> = quota_iter.by_ref().take(head).collect();
-    out.extend(temporal_iter.by_ref().take(reserve));
-    out.extend(quota_iter);
-    out.extend(temporal_iter);
-    out.extend(hop2q);
-    out.extend(rest);
+
+    let head_n = (precise_n / 2).max(1).min(quota.len());
+    let mut quota_rest = quota;
+    let head: Vec<FusionRow> = quota_rest.drain(..head_n).collect();
+    let mut seen: std::collections::HashSet<String> = head.iter().map(|r| r.0.clone()).collect();
+
+    let dense_candidates: Vec<FusionRow> = quota_rest
+        .iter()
+        .filter(|r| r.3.is_some_and(|rank| rank < 4) && !seen.contains(&r.0))
+        .take(2)
+        .cloned()
+        .collect();
+    let temporal_candidates: Vec<FusionRow> = temporalq
+        .iter()
+        .filter(|r| !seen.contains(&r.0))
+        .take(3)
+        .cloned()
+        .collect();
+    let hop_candidates: Vec<FusionRow> = if matches!(
+        plan.intent,
+        crate::search::plan::QueryIntent::MultiHop
+            | crate::search::plan::QueryIntent::ListOrCount
+            | crate::search::plan::QueryIntent::PreferenceInference
+    ) {
+        hop2q.iter().filter(|r| !seen.contains(&r.0)).take(2).cloned().collect()
+    } else {
+        Vec::new()
+    };
+
+    let slots = precise_n.saturating_sub(head.len());
+    let mut promoted: Vec<FusionRow> = Vec::new();
+    // Round-robin in priority order guarantees one slot for each available
+    // rescue class before any class takes a second. Repetition then fills up
+    // to dense=2, temporal=3, hop=2, truncated to the precise window.
+    for round in 0..3 {
+        for class in 0..3 {
+            if promoted.len() >= slots {
+                break;
+            }
+            let (source, limit) = match class {
+                0 => (&dense_candidates, 2),
+                1 => (&temporal_candidates, 3),
+                _ => (&hop_candidates, 2),
+            };
+            let used = promoted.iter().filter(|r| source.iter().any(|s| s.0 == r.0)).count();
+            if used > round || round >= limit {
+                continue;
+            }
+            if let Some(row) = source.get(round) {
+                if seen.insert(row.0.clone()) {
+                    promoted.push(row.clone());
+                }
+            }
+        }
+    }
+
+    let mut out = head;
+    out.extend(promoted);
+    for group in [quota_rest, temporalq, hop2q, rest] {
+        for row in group {
+            if seen.insert(row.0.clone()) {
+                out.push(row);
+            }
+        }
+    }
     out
 }
 
@@ -155,7 +217,7 @@ impl CorpusView {
         as_of: &str,
         query_scope: &str,
     ) -> Result<Option<CorpusView>, StoreError> {
-        Self::fetch_with_temporal(store, terms, qvec, cfg, projects, as_of, query_scope, None)
+        Self::fetch_with_temporal(store, terms, qvec, cfg, projects, as_of, query_scope, None, crate::search::plan::QueryPlan::narrow())
     }
 
     /// Fetch with an optional soft temporal recall window. The window only
@@ -171,6 +233,7 @@ impl CorpusView {
         as_of: &str,
         query_scope: &str,
         temporal_window: Option<&crate::temporal::TemporalWindow>,
+        plan: crate::search::plan::QueryPlan,
     ) -> Result<Option<CorpusView>, StoreError> {
         let recall_timer = crate::profiling::timer(crate::profiling::Stage::FetchFtsDense);
         let eligible_revs = crate::store::eligible_revisions(store, projects, as_of, query_scope)?;
@@ -452,7 +515,12 @@ impl CorpusView {
         for (pid, _) in bm25_hits.iter().take(PROTECT) {
             protected.insert(pid.clone());
         }
-        for pid in dense_order.iter().take(PROTECT) {
+        let dense_protect = if cfg.top_k > 3 && plan.intent == crate::search::plan::QueryIntent::PreferenceInference {
+            20
+        } else {
+            PROTECT
+        };
+        for pid in dense_order.iter().take(dense_protect) {
             protected.insert(pid.clone());
         }
         // Hop-2 expansion passages carry a small reserved quota of their own:
@@ -508,7 +576,7 @@ impl CorpusView {
                 rest.push(item);
             }
         }
-        let mut fused = temporal_precision_order(quota, temporalq, hop2q, rest, cfg.top_k, crate::rerank::wide_precise_rerank_n());
+        let mut fused = wide_precision_order(quota, temporalq, hop2q, rest, cfg.top_k, crate::rerank::wide_precise_rerank_n(), &plan);
         fused.truncate(cfg.candidate_limit);
         if fused.is_empty() {
             return Ok(None);
@@ -644,16 +712,21 @@ impl CorpusView {
             }
             df.insert(term.clone(), count);
         }
-        Ok(Some(CorpusView { candidates, sources, df, npass }))
+        Ok(Some(CorpusView { candidates, sources, df, npass, plan }))
     }
 }
 
 #[cfg(test)]
-mod temporal_precision_order_tests {
-    use super::{temporal_precision_order, FusionRow};
+mod wide_precision_order_tests {
+    use super::{wide_precision_order, FusionRow};
+    use crate::search::plan::{plan_query, QueryPlan};
 
     fn row(id: &str) -> FusionRow {
         (id.to_string(), 0.0, usize::MAX, None, 0.0)
+    }
+
+    fn dense_row(id: &str, dense_rank: usize) -> FusionRow {
+        (id.to_string(), 0.0, usize::MAX, Some(dense_rank), 0.0)
     }
 
     fn rows(prefix: &str, n: usize) -> Vec<FusionRow> {
@@ -667,25 +740,53 @@ mod temporal_precision_order_tests {
     #[test]
     fn wide_temporal_hits_enter_precise_window_after_quota_head() {
         for precise_n in [12, 6] {
-            let ordered = temporal_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 10, precise_n);
+            let ordered = wide_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 10, precise_n, &QueryPlan::narrow());
             let ids = ids(&ordered);
-            let reserve = 4.min(precise_n / 3);
-            let head = precise_n - reserve;
+            let head = precise_n / 2;
             for (i, id) in ids.iter().enumerate().take(head) {
                 assert_eq!(*id, format!("q{i}"));
             }
-            for k in 0..reserve {
+            for k in 0..3usize.min(precise_n - head) {
                 assert_eq!(ids[head + k], format!("t{k}"));
             }
             let temporal_pos = ids.iter().position(|id| *id == "t0").unwrap();
             assert!(temporal_pos < precise_n, "temporal hit must enter positions 0..{precise_n}: {ids:?}");
-            assert_eq!(ids[precise_n], format!("q{head}"));
+            assert_eq!(ids[precise_n], format!("q{}", precise_n - 3));
         }
     }
 
     #[test]
+    fn dense_paraphrase_and_intent_hop_bridge_land_inside_precise_window() {
+        let mut quota = rows("q", 20);
+        quota[10] = dense_row("q10", 0);
+        quota[11] = dense_row("q11", 2);
+        let plan = plan_query("what activities did they do?", 10);
+        assert_eq!(plan.intent, crate::search::plan::QueryIntent::ListOrCount);
+        let ordered = wide_precision_order(quota, rows("t", 2), rows("h", 3), rows("r", 2), 10, 12, &plan);
+        let ids = ids(&ordered);
+        for id in ["q10", "q11", "t0", "t1", "h0", "h1"] {
+            let pos = ids.iter().position(|x| *x == id).unwrap_or_else(|| panic!("missing {id}: {ids:?}"));
+            assert!(pos < 12, "{id} must receive a real MiniLM score inside positions 0..12, got {pos}: {ids:?}");
+        }
+        assert_eq!(&ids[..6], ["q0", "q1", "q2", "q3", "q4", "q5"], "core fused head stays first");
+        assert!(ids.iter().position(|x| *x == "t0").unwrap() < 12, "temporal reserve invariant remains");
+    }
+
+    #[test]
+    fn head_dense_hit_is_not_duplicated() {
+        let mut quota = rows("q", 20);
+        quota[2] = dense_row("q2", 0);
+        let plan = plan_query("what activities did they do?", 10);
+        let ordered = wide_precision_order(quota, vec![], rows("h", 2), vec![], 10, 12, &plan);
+        let count = ordered.iter().filter(|r| r.0 == "q2").count();
+        assert_eq!(count, 1, "a protected dense hit already in the head must not be duplicated");
+        assert_eq!(ordered.len(), 22);
+    }
+
+    #[test]
     fn frozen_topk3_order_is_unchanged() {
-        let ordered = temporal_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 3, 12);
+        let plan = plan_query("what activities did they do?", 3);
+        let ordered = wide_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 3, 12, &plan);
         let ids = ids(&ordered);
         assert_eq!(ids.iter().position(|id| *id == "t0"), Some(20));
         assert_eq!(ids.iter().position(|id| *id == "h0"), Some(25));

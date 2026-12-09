@@ -50,6 +50,54 @@ struct ParallelLocalReranker {
     workers: Vec<Arc<LocalReranker>>,
 }
 
+impl ParallelLocalReranker {
+    /// Exact parallel scoring with no wide-cascade floor. Fact strings are
+    /// short and capped by the caller, so every row receives a real MiniLM
+    /// score; unlike passage retrieval there is no large unrescored tail
+    /// whose deterministic backfill order must be preserved.
+    fn score_batch_exact(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+        if passages.is_empty() {
+            return Some(Vec::new());
+        }
+        if passages.len() <= 8 || self.workers.len() == 1 {
+            return crate::models::Reranker::score_batch(self.workers.first()?.as_ref(), question, passages);
+        }
+        let worker_count = self.workers.len().min(passages.len()).max(1);
+        let chunk_size = passages.len().div_ceil(worker_count);
+        let mut length_order: Vec<usize> = (0..passages.len()).collect();
+        length_order.sort_by_key(|&i| passages[i].split_whitespace().count());
+        let ordered: Vec<(usize, String)> = length_order
+            .into_iter()
+            .map(|i| (i, passages[i].clone()))
+            .collect();
+        let assignments: Vec<Vec<(usize, String)>> = ordered
+            .chunks(chunk_size)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (wi, chunk) in assignments.into_iter().enumerate() {
+                let worker = Arc::clone(&self.workers[wi % worker_count]);
+                handles.push((chunk.clone(), scope.spawn(move || {
+                    let texts: Vec<String> = chunk.iter().map(|(_, p)| p.clone()).collect();
+                    crate::models::Reranker::score_batch(worker.as_ref(), question, &texts)
+                })));
+            }
+            let mut out = vec![f32::MIN; passages.len()];
+            for (chunk, handle) in handles {
+                let scores = handle.join().ok().flatten()?;
+                if scores.len() != chunk.len() {
+                    return None;
+                }
+                for ((orig, _), score) in chunk.into_iter().zip(scores) {
+                    out[orig] = score;
+                }
+            }
+            Some(out)
+        })
+    }
+}
+
 fn load_parallel() -> Option<ParallelLocalReranker> {
     let n: usize = std::env::var("GANESH_RERANK_WIDE_WORKERS")
         .ok()
@@ -362,6 +410,22 @@ pub fn score_batch_wide(question: &str, passages: &[String]) -> Option<Vec<f32>>
         }
     }
     score_batch(question, passages)
+}
+
+/// Exact fact-reranking entry point. Fact strings are already short, so this
+/// path performs no front-window/late-window rescue and no wide precision
+/// truncation: every supplied row (the caller caps the shortlist at 20) gets
+/// a genuine cross-encoder score. When the parallel workers are available it
+/// reuses their prewarmed sessions; the frozen passage `score_batch` path is
+/// untouched.
+pub fn score_batch_facts(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    if let Some(backend) = crate::models::reranker_override() {
+        return backend.score_batch(question, passages);
+    }
+    if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
+        return backend.score_batch_exact(question, passages);
+    }
+    crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages)
 }
 
 impl crate::models::Reranker for LocalReranker {

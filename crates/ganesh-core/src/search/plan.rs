@@ -1,6 +1,10 @@
-//! Zero-LLM structural query planning for conversational retrieval. This is
-//! deliberately lexical and deterministic; it only changes recall breadth in
-//! top_k > 3 mode and is completely inert for the frozen top_k = 3 gates.
+//! Hybrid structural/semantic query planning for conversational retrieval.
+//! Structural rules remain deterministic anchors; dense intent centroids only
+//! arbitrate queries whose surface grammar is structurally ambiguous. Planning
+//! changes recall breadth solely in top_k > 3 mode and is completely inert for
+//! the frozen top_k = 3 gates.
+
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryIntent {
@@ -9,12 +13,82 @@ pub enum QueryIntent {
     MultiHop,
     Temporal,
     CurrentState,
+    PreferenceInference,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl QueryIntent {
+    fn weight(self, weights: &IntentWeights) -> f32 {
+        match self {
+            QueryIntent::Single => weights.single,
+            QueryIntent::ListOrCount => weights.list_or_count,
+            QueryIntent::MultiHop => weights.multi_hop,
+            QueryIntent::Temporal => weights.temporal,
+            QueryIntent::CurrentState => weights.current_state,
+            QueryIntent::PreferenceInference => weights.preference_inference,
+        }
+    }
+
+    fn set_weight(self, weights: &mut IntentWeights, value: f32) {
+        match self {
+            QueryIntent::Single => weights.single = value,
+            QueryIntent::ListOrCount => weights.list_or_count = value,
+            QueryIntent::MultiHop => weights.multi_hop = value,
+            QueryIntent::Temporal => weights.temporal = value,
+            QueryIntent::CurrentState => weights.current_state = value,
+            QueryIntent::PreferenceInference => weights.preference_inference = value,
+        }
+    }
+}
+
+/// Soft intent evidence used for auditing and wide-mode routing. Non-Single
+/// semantic scores are scaled margins over the Single centroid; the Single
+/// score is the reverse margin over the strongest non-Single centroid. A
+/// structural anchor raises its own score to 1.0 because an explicit grammar
+/// cue is stronger evidence than a dense-prototype margin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IntentWeights {
+    pub single: f32,
+    pub list_or_count: f32,
+    pub multi_hop: f32,
+    pub temporal: f32,
+    pub current_state: f32,
+    pub preference_inference: f32,
+    pub semantic_used: bool,
+}
+
+impl Default for IntentWeights {
+    fn default() -> Self {
+        Self {
+            single: 0.0,
+            list_or_count: 0.0,
+            multi_hop: 0.0,
+            temporal: 0.0,
+            current_state: 0.0,
+            preference_inference: 0.0,
+            semantic_used: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QueryPlan {
     pub intent: QueryIntent,
     pub expanded_recall: bool,
+    pub intent_weights: IntentWeights,
+}
+
+impl QueryPlan {
+    /// Compatibility plan for low-level fetch paths that receive only stemmed
+    /// terms and therefore cannot classify the raw query. It is deliberately
+    /// narrow; production fetch_phase/search_full/search_debug all pass a real
+    /// query plan computed before recall sizing.
+    pub fn narrow() -> Self {
+        Self {
+            intent: QueryIntent::Single,
+            expanded_recall: false,
+            intent_weights: IntentWeights::default(),
+        }
+    }
 }
 
 fn has_any(lower: &str, needles: &[&str]) -> bool {
@@ -43,6 +117,7 @@ fn auxiliary(token: &str) -> bool {
 fn structural_list_or_count(query: &str, lower: &str) -> bool {
     if has_any(lower, &[
         "how many", "in what ways", "list all", "list every", "all of the", "what kinds", "which kinds",
+        "tell me everything", "everything she", "everything he", "everything they",
     ]) {
         return true;
     }
@@ -84,14 +159,46 @@ fn structural_list_or_count(query: &str, lower: &str) -> bool {
     false
 }
 
-pub fn plan_query(query: &str, top_k: usize) -> QueryPlan {
+fn structural_preference_inference(query: &str, lower: &str) -> bool {
+    if has_any(lower, &[
+        "favorite", "favourite", "prefer", "preference", "personality", "political leaning",
+        "political values", "values", "what kind of", "what kinds of",
+    ]) {
+        return true;
+    }
+    let modal = has_any(lower, &["would", "might", "could"]);
+    let comparative_idiom = has_any(lower, &["look like", "looks like", "looked like", "sound like", "sounds like", "seem like", "seems like"]);
+    if modal && !comparative_idiom && has_any(lower, &[
+        " likely", " enjoy", " want", " pursue", " prefer", " like", " get into", " be into", " interested in",
+    ]) {
+        return true;
+    }
+    // Direct preference questions ("what does X like/enjoy?") are profile
+    // questions even without a hypothetical modal. The look-like comparative
+    // idiom is explicitly excluded because it asks for resemblance, not taste.
+    let toks = lexical_tokens(query);
+    if let Some(last) = toks.last() {
+        if matches!(last.as_str(), "like" | "enjoy" | "love" | "prefer")
+            && toks.iter().any(|t| matches!(t.as_str(), "do" | "does" | "did"))
+            && !toks.iter().any(|t| matches!(t.as_str(), "look" | "looks" | "looked" | "sound" | "sounds" | "seem" | "seems"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn structural_intent(query: &str) -> QueryIntent {
     let l = query.to_ascii_lowercase();
     let list = structural_list_or_count(query, &l);
     let multihop = has_any(&l, &[" both ", " in common", "compare", "compared to", "same as", "difference between"]);
     let temporal = has_any(&l, &["yesterday", "last week", "last month", "last year", " ago", "before ", "after ", "since "]);
-    let current = has_any(&l, &["current", "currently", " now", "latest", "still ", "most recent"]);
-    let intent = if multihop {
+    let current = has_any(&l, &["current", "currently", " now", "latest", "still ", "most recent", "these days", "nowadays", "at present"]);
+    let preference = structural_preference_inference(query, &l);
+    if multihop {
         QueryIntent::MultiHop
+    } else if preference {
+        QueryIntent::PreferenceInference
     } else if list {
         QueryIntent::ListOrCount
     } else if temporal {
@@ -100,11 +207,235 @@ pub fn plan_query(query: &str, top_k: usize) -> QueryPlan {
         QueryIntent::CurrentState
     } else {
         QueryIntent::Single
+    }
+}
+
+const INTENTS: [QueryIntent; 6] = [
+    QueryIntent::Single,
+    QueryIntent::ListOrCount,
+    QueryIntent::MultiHop,
+    QueryIntent::Temporal,
+    QueryIntent::CurrentState,
+    QueryIntent::PreferenceInference,
+];
+
+/// Domain-neutral semantic prototypes. They intentionally contain no dataset
+/// names, people, hobbies, locations, or benchmark-specific vocabulary: the
+/// bank models query shape and epistemic intent, not evaluation answers.
+const INTENT_EXEMPLARS: [[&str; 5]; 6] = [
+    [
+        "What is the capital of the country?",
+        "Who wrote this book?",
+        "What color is the car?",
+        "Where did she leave the keys?",
+        "What did the report say?",
+    ],
+    [
+        "What kinds of activities has she tried?",
+        "How many places did they visit?",
+        "List all the projects he worked on.",
+        "Which items did they mention?",
+        "Tell me everything she has created.",
+    ],
+    [
+        "What do these two people have in common?",
+        "How are the two events connected?",
+        "Compare their careers and achievements.",
+        "What is the relationship between the author and the composer?",
+        "Which interest do both friends share?",
+    ],
+    [
+        "What did I have for lunch following my workout?",
+        "What happened before the journey began?",
+        "What did we talk about last week?",
+        "What has changed since last month?",
+        "What did she do earlier that morning?",
+    ],
+    [
+        "Where am I living at present?",
+        "What is my current occupation?",
+        "Where is he staying nowadays?",
+        "What is her most recent project?",
+        "Which team does she play for currently?",
+    ],
+    [
+        "Would she probably enjoy orchestral music?",
+        "Could he develop an interest in improvisational music?",
+        "What kind of books would she like?",
+        "Which hobbies are his favorites?",
+        "Does she prefer calm or adventurous activities?",
+    ],
+];
+
+struct IntentCentroids {
+    dim: usize,
+    vectors: [Vec<f32>; 6],
+}
+
+static CENTROIDS: OnceLock<Mutex<std::collections::HashMap<String, Arc<IntentCentroids>>>> = OnceLock::new();
+
+fn normalized_mean(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
+    let dim = vectors.first()?.len();
+    if dim == 0 || vectors.iter().any(|v| v.len() != dim) {
+        return None;
+    }
+    let mut out = vec![0.0f32; dim];
+    for v in vectors {
+        for (o, x) in out.iter_mut().zip(v.iter()) {
+            *o += *x / vectors.len() as f32;
+        }
+    }
+    let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm <= f32::EPSILON {
+        return None;
+    }
+    for x in &mut out {
+        *x /= norm;
+    }
+    Some(out)
+}
+
+fn compute_centroids() -> Option<IntentCentroids> {
+    let mut texts = Vec::with_capacity(30);
+    for exemplars in &INTENT_EXEMPLARS {
+        texts.extend(exemplars.iter().map(|s| s.to_string()));
+    }
+    let embedded = crate::embed::embed_batch(&texts)?;
+    if embedded.len() != texts.len() {
+        return None;
+    }
+    let mut grouped: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 6];
+    for (idx, vector) in embedded.into_iter().enumerate() {
+        grouped[idx / 5].push(vector);
+    }
+    let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(6);
+    for group in &grouped {
+        vectors.push(normalized_mean(group)?);
+    }
+    let dim = vectors.first()?.len();
+    let vectors: [Vec<f32>; 6] = vectors.try_into().ok()?;
+    Some(IntentCentroids { dim, vectors })
+}
+
+fn centroids_for(dim: usize) -> Option<Arc<IntentCentroids>> {
+    // Static caching is safe only for the process-local model whose identity
+    // is a bundle hash. Test/remote overrides are allowed to share or change
+    // identity strings out from under that assumption, so the override path
+    // deliberately recomputes rather than risking a stale foreign centroid.
+    let override_active = crate::models::embedder_override().is_some();
+    let key = crate::embed::model_hash();
+    if !override_active {
+        let cache = CENTROIDS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Some(hit) = cache.lock().ok()?.get(&key) {
+            if hit.dim == dim {
+                return Some(Arc::clone(hit));
+            }
+        }
+    }
+    let computed = Arc::new(compute_centroids()?);
+    if computed.dim != dim {
+        return None;
+    }
+    if !override_active {
+        let cache = CENTROIDS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        cache.lock().ok()?.insert(key, Arc::clone(&computed));
+    }
+    Some(computed)
+}
+
+// Measured margins of bge-small intent prototypes are small even when their
+// ordering is unambiguous; 0.05 maps a clear 2.25-point cosine margin to the
+// routing threshold 0.45 without letting sub-noise ties dominate. This is a
+// soft routing weight, not a probability calibration.
+const SEMANTIC_MARGIN_SCALE: f32 = 0.05;
+const SEMANTIC_ACTIVATION_WEIGHT: f32 = 0.45;
+/// Runner-up separation required for semantic-only routing. Prototype families
+/// are deliberately close in embedding space (all six are questions), so a
+/// winner barely ahead of another non-Single family is treated as topical
+/// similarity noise rather than an intent signal.
+const SEMANTIC_MIN_SEPARATION: f32 = 0.01;
+
+struct SemanticScorecard {
+    weights: IntentWeights,
+    best_non_single: QueryIntent,
+    best_margin: f32,
+    best_separation: f32,
+}
+
+fn semantic_scorecard(qvec: &[f32]) -> SemanticScorecard {
+    let mut out = IntentWeights::default();
+    let empty = SemanticScorecard {
+        weights: out,
+        best_non_single: QueryIntent::Single,
+        best_margin: 0.0,
+        best_separation: 0.0,
     };
+    let Some(centroids) = centroids_for(qvec.len()) else {
+        return empty;
+    };
+    if centroids.dim != qvec.len() {
+        return empty;
+    }
+    let sims: Vec<f32> = centroids.vectors.iter().map(|c| crate::embed::dot(qvec, c)).collect();
+    let single_sim = sims[0];
+    let mut best_non_single_sim = f32::MIN;
+    let mut runner_up_sim = f32::MIN;
+    let mut best_non_single = QueryIntent::Single;
+    for (idx, intent) in INTENTS.iter().enumerate() {
+        if *intent == QueryIntent::Single {
+            continue;
+        }
+        if sims[idx] > best_non_single_sim {
+            runner_up_sim = best_non_single_sim;
+            best_non_single_sim = sims[idx];
+            best_non_single = *intent;
+        } else {
+            runner_up_sim = runner_up_sim.max(sims[idx]);
+        }
+        let margin = ((sims[idx] - single_sim) / SEMANTIC_MARGIN_SCALE).clamp(0.0, 1.0);
+        intent.set_weight(&mut out, margin);
+    }
+    out.single = ((single_sim - best_non_single_sim) / SEMANTIC_MARGIN_SCALE).clamp(0.0, 1.0);
+    out.semantic_used = true;
+    SemanticScorecard {
+        weights: out,
+        best_non_single,
+        best_margin: best_non_single_sim - single_sim,
+        best_separation: best_non_single_sim - runner_up_sim,
+    }
+}
+
+/// Plan with an optional already-computed query embedding. The embedding is
+/// consumed only for cosine comparisons against cached exemplar centroids; no
+/// additional per-query ONNX invocation is made here.
+pub fn plan_query_with_embedding(query: &str, top_k: usize, qvec: Option<&[f32]>) -> QueryPlan {
+    let structural = structural_intent(query);
+    let scorecard = qvec.map(semantic_scorecard);
+    let mut weights = scorecard.as_ref().map(|s| s.weights).unwrap_or_default();
+    let mut intent = structural;
+    if structural != QueryIntent::Single {
+        structural.set_weight(&mut weights, 1.0);
+    } else if let Some(card) = scorecard.as_ref().filter(|s| s.weights.semantic_used) {
+        let best_weight = card.best_non_single.weight(&weights);
+        if best_weight >= SEMANTIC_ACTIVATION_WEIGHT
+            && card.best_margin > 0.0
+            && card.best_separation >= SEMANTIC_MIN_SEPARATION
+        {
+            intent = card.best_non_single;
+        }
+    }
     QueryPlan {
         intent,
-        expanded_recall: top_k > 3 && matches!(intent, QueryIntent::ListOrCount | QueryIntent::MultiHop),
+        expanded_recall: top_k > 3 && matches!(intent, QueryIntent::ListOrCount | QueryIntent::MultiHop | QueryIntent::PreferenceInference),
+        intent_weights: weights,
     }
+}
+
+/// Structural-only compatibility wrapper. Production retrieval uses
+/// [`plan_query_with_embedding`] with the query vector it already computed for
+/// dense recall, so parity never requires a second query embedding.
+pub fn plan_query(query: &str, top_k: usize) -> QueryPlan {
+    plan_query_with_embedding(query, top_k, None)
 }
 
 /// Deliberately returns 2: c6b8523 restored this after 1 dropped LoCoMo
@@ -119,8 +450,12 @@ pub fn planned_max_per_rev(_query: &str, _top_k: usize) -> usize {
     2
 }
 
+pub fn planned_candidate_limit_with_plan(plan: &QueryPlan, configured: usize) -> usize {
+    if plan.expanded_recall { configured.max(64) } else { configured }
+}
+
 pub fn planned_candidate_limit(query: &str, top_k: usize, configured: usize) -> usize {
-    if plan_query(query, top_k).expanded_recall { configured.max(64) } else { configured }
+    planned_candidate_limit_with_plan(&plan_query(query, top_k), configured)
 }
 
 pub fn planned_top_k(query: &str, top_k: usize) -> usize {
@@ -142,7 +477,7 @@ mod tests {
         assert_eq!(plan_query("What is my current job?", 10).intent, QueryIntent::CurrentState);
         assert_eq!(plan_query("Where does Alice live?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("What LGBTQ+ events did Melanie attend?", 10).intent, QueryIntent::ListOrCount);
-        assert_eq!(plan_query("What personality traits does she value?", 10).intent, QueryIntent::ListOrCount);
+        assert_eq!(plan_query("What personality traits does she value?", 10).intent, QueryIntent::PreferenceInference);
         assert_eq!(plan_query("Where has Melanie camped?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What has Melanie painted?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What was the page count of the two novels?", 10).intent, QueryIntent::ListOrCount);
@@ -152,20 +487,38 @@ mod tests {
         assert_eq!(plan_query("What works did Mozart compose?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What plays did she see?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What means did they use?", 10).intent, QueryIntent::ListOrCount);
-        assert_eq!(plan_query("What does Alice like?", 10).intent, QueryIntent::Single);
+        assert_eq!(plan_query("What does Alice like?", 10).intent, QueryIntent::PreferenceInference);
         assert_eq!(plan_query("What makes Jon a good mentor?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("What does Melanie's necklace symbolize?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("What color is the car?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("When did she paint the sunrise?", 10).intent, QueryIntent::Single);
+        assert_eq!(plan_query("Could she look like her sister?", 10).intent, QueryIntent::Single);
+        assert_eq!(plan_query("Would she likely enjoy a quiet concert?", 10).intent, QueryIntent::PreferenceInference);
+        assert_eq!(plan_query("Could she get into improvised music?", 10).intent, QueryIntent::PreferenceInference);
+        assert_eq!(plan_query("Where is he living these days?", 10).intent, QueryIntent::CurrentState);
+        assert_eq!(plan_query("Tell me everything she's painted", 10).intent, QueryIntent::ListOrCount);
     }
 
     #[test]
     fn expansion_is_inert_for_frozen_topk3() {
         assert!(!plan_query("Which cities has Jon visited?", 3).expanded_recall);
+        assert!(!plan_query("What does Alice like?", 3).expanded_recall);
         assert_eq!(planned_candidate_limit("Which cities has Jon visited?", 3, 32), 32);
+        assert_eq!(planned_candidate_limit("What does Alice like?", 3, 32), 32);
         assert_eq!(planned_max_per_rev("Which cities has Jon visited?", 3), 2);
         assert!(plan_query("Which cities has Jon visited?", 10).expanded_recall);
+        assert!(plan_query("What does Alice like?", 10).expanded_recall);
         assert_eq!(planned_candidate_limit("Which cities has Jon visited?", 10, 32), 64);
+        assert_eq!(planned_candidate_limit("What does Alice like?", 10, 32), 64);
         assert_eq!(planned_max_per_rev("Which cities has Jon visited?", 10), 2);
+    }
+
+
+    #[test]
+    fn structural_only_plans_have_no_semantic_bit() {
+        let plan = plan_query("What is my current job?", 10);
+        assert_eq!(plan.intent, QueryIntent::CurrentState);
+        assert!(!plan.intent_weights.semantic_used);
+        assert_eq!(plan.intent_weights.current_state, 1.0);
     }
 }

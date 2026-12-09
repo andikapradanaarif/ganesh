@@ -111,6 +111,17 @@ fn logical_slot(fact: &FactRow) -> (String, String, String) {
     (fact.project.clone(), fact.subject_entity_id.clone(), fact.predicate.clone())
 }
 
+fn preference_profile_fact(fact: &FactRow) -> bool {
+    let predicate = fact.predicate.replace('_', " ").to_ascii_lowercase();
+    let object = fact.object_text.to_ascii_lowercase();
+    const PROFILE_CUES: &[&str] = &[
+        "preference", "prefer", "favorite", "favourite", "hobby", "hobbies", "interest",
+        "trait", "personality", "career", "job", "occupation", "goal", "aspiration",
+        "value", "values", "belief", "like", "love", "enjoy", "passion", "talent", "skill",
+    ];
+    PROFILE_CUES.iter().any(|cue| predicate.contains(cue) || object.contains(cue))
+}
+
 fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
     // Within one scoped read, scope specificity is the final tie-breaker: a
     // scoped correction is a partial override of the unscoped base belief,
@@ -350,14 +361,15 @@ pub fn search_facts(
     let facts_embed_timer = crate::profiling::timer(crate::profiling::Stage::FactsEmbed);
     let facts_qv = crate::embed::embed_query(query);
     drop(facts_embed_timer);
-    if let Some(qv) = facts_qv {
+    let fact_plan = crate::search::plan::plan_query_with_embedding(query, top_k, facts_qv.as_deref());
+    if let Some(qv) = facts_qv.as_deref() {
         let mut dense: Vec<(String, f32)> = Vec::new();
         for fact in facts
             .iter()
             .filter(|f| admissible.contains(&f.fact_id) && f.staleness_tier == "hot")
         {
             if let Some(v) = fact.embedding.as_deref().and_then(decode_vector) {
-                let sim = crate::embed::dot(&qv, &v);
+                let sim = crate::embed::dot(qv, &v);
                 if sim > 0.15 {
                     dense.push((fact.fact_id.clone(), sim));
                 }
@@ -366,6 +378,29 @@ pub fn search_facts(
         dense.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         for (rank, (fact_id, sim)) in dense.into_iter().take(24).enumerate() {
             *scores.entry(fact_id).or_insert(0.0) += sim as f64 * 8.0 + (24.0 - rank as f64) / 24.0;
+        }
+    }
+
+    // Intent-conditioned routing is a soft ordering signal only. It runs after
+    // visibility/belief-state admissibility has been fixed and before the
+    // top-20 neural shortlist, so it can diversify which visible facts reach
+    // MiniLM but can never resurrect hidden, stale, unsupported or superseded
+    // rows. The constants are deliberately modest relative to entity (+100),
+    // exact-object (+60), lexical (roughly +20) and CE (20x) evidence.
+    if fact_plan.intent == crate::search::plan::QueryIntent::PreferenceInference && !entity_hit_ids.is_empty() {
+        for fact in facts.iter().filter(|f| admissible.contains(&f.fact_id)) {
+            let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
+                || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id));
+            if entity_matched && preference_profile_fact(fact) {
+                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 12.0;
+            }
+        }
+    }
+    if fact_plan.intent == crate::search::plan::QueryIntent::CurrentState {
+        for fact in facts.iter().filter(|f| admissible.contains(&f.fact_id)) {
+            if fact.status == "active" && fact.slot_cardinality == "single" {
+                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 4.0;
+            }
         }
     }
 
@@ -402,7 +437,7 @@ pub fn search_facts(
         let passages: Vec<String> = ranked.iter().map(|(_, t)| t.clone()).collect();
         crate::profiling::record_facts_rerank_candidates(passages.len());
         let facts_rerank_timer = crate::profiling::timer(crate::profiling::Stage::FactsRerank);
-        let scores_ce_opt = crate::rerank::score_batch(query, &passages);
+        let scores_ce_opt = crate::rerank::score_batch_facts(query, &passages);
         drop(facts_rerank_timer);
         if let Some(scores_ce) = scores_ce_opt {
             for ((i, _), ce) in ranked.iter().zip(scores_ce.iter()) {

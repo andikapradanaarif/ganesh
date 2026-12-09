@@ -67,7 +67,7 @@ fn view(candidates: Vec<CandidateRow>) -> CorpusView {
             *df.entry(t.to_string()).or_insert(0) += 1;
         }
     }
-    CorpusView { npass: candidates.len(), candidates, sources: vec![], df }
+    CorpusView { npass: candidates.len(), candidates, sources: vec![], df, plan: ganesh_core::search::plan::QueryPlan::narrow() }
 }
 
 fn cfg(top_k: usize) -> RetrievalConfig {
