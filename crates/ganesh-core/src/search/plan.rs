@@ -26,10 +26,18 @@ fn lexical_tokens(query: &str) -> Vec<String> {
     query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_string).collect()
 }
 
+const DUAL_NOUN_VERB_PLURALS: &[&str] = &[
+    "works", "plays", "means", "shows", "runs", "calls", "turns", "moves", "starts", "stops",
+];
+
 fn pluralish(token: &str) -> bool {
     matches!(token, "people" | "men" | "women" | "children" | "data" | "criteria")
         || (token.len() > 3 && token.ends_with('s') && !token.ends_with("ss") && !token.ends_with("us") && !token.ends_with("is")
-            && !matches!(token, "does" | "makes" | "means" | "says" | "gives" | "takes" | "gets" | "goes" | "uses" | "sees" | "likes" | "loves" | "wants" | "needs" | "feels" | "thinks" | "knows" | "looks" | "seems" | "comes" | "keeps" | "holds" | "shows" | "calls" | "works" | "lives" | "plays" | "runs" | "owns" | "prefers" | "enjoys" | "happens" | "becomes" | "belongs" | "reminds" | "stands" | "symbolizes" | "represents" | "describes" | "helps" | "brings" | "tells" | "asks" | "tries" | "starts" | "stops" | "leaves" | "moves" | "stays" | "turns"))
+            && !matches!(token, "does" | "makes" | "says" | "gives" | "takes" | "gets" | "goes" | "uses" | "sees" | "likes" | "loves" | "wants" | "needs" | "feels" | "thinks" | "knows" | "looks" | "seems" | "comes" | "keeps" | "holds" | "lives" | "owns" | "prefers" | "enjoys" | "happens" | "becomes" | "belongs" | "reminds" | "stands" | "symbolizes" | "represents" | "describes" | "helps" | "brings" | "tells" | "asks" | "tries" | "leaves" | "stays"))
+}
+
+fn auxiliary(token: &str) -> bool {
+    matches!(token, "does" | "did" | "do" | "is" | "was" | "were" | "are" | "has" | "have" | "had" | "will" | "would" | "can" | "could" | "should" | "might" | "may")
 }
 
 fn structural_list_or_count(query: &str, lower: &str) -> bool {
@@ -60,11 +68,15 @@ fn structural_list_or_count(query: &str, lower: &str) -> bool {
         if toks.get(i + 1).is_some_and(|t| t == "kinds") && toks.get(i + 2).is_some_and(|t| t == "of") {
             return true;
         }
-        for tok in toks.iter().skip(i + 1).take(3) {
-            if matches!(tok.as_str(), "does" | "did" | "do" | "is" | "was" | "were" | "are" | "has" | "have" | "had" | "will" | "would" | "can" | "could" | "should" | "might" | "may") {
+        let plural_copula = toks.get(i + 1).is_some_and(|t| matches!(t.as_str(), "are" | "were"));
+        let scan_start = if plural_copula { i + 2 } else { i + 1 };
+        for (j, tok) in toks.iter().enumerate().skip(scan_start).take(3) {
+            if auxiliary(tok) {
                 break;
             }
-            if pluralish(tok) {
+            let dual_allowed = plural_copula
+                || toks.get(j + 1).is_some_and(|t| matches!(t.as_str(), "did" | "does" | "has" | "have" | "had" | "do" | "can" | "could" | "would" | "will" | "should" | "are" | "were"));
+            if pluralish(tok) && (!DUAL_NOUN_VERB_PLURALS.contains(&tok.as_str()) || dual_allowed) {
                 return true;
             }
         }
@@ -95,6 +107,9 @@ pub fn plan_query(query: &str, top_k: usize) -> QueryPlan {
     }
 }
 
+/// Deliberately returns 2: c6b8523 restored this after 1 dropped LoCoMo
+/// r10 from 238/304 to 232/304 (cat1 17→14, cat4 106→103).
+/// `GANESH_MAX_PER_REV` remains the explicit override.
 pub fn planned_max_per_rev(_query: &str, _top_k: usize) -> usize {
     if let Ok(v) = std::env::var("GANESH_MAX_PER_REV") {
         if let Ok(n) = v.parse::<usize>() {
@@ -131,6 +146,12 @@ mod tests {
         assert_eq!(plan_query("Where has Melanie camped?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What has Melanie painted?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What was the page count of the two novels?", 10).intent, QueryIntent::ListOrCount);
+        assert_eq!(plan_query("What are the benefits?", 10).intent, QueryIntent::ListOrCount);
+        assert_eq!(plan_query("Which are the options?", 10).intent, QueryIntent::ListOrCount);
+        assert_eq!(plan_query("What are some good restaurants?", 10).intent, QueryIntent::ListOrCount);
+        assert_eq!(plan_query("What works did Mozart compose?", 10).intent, QueryIntent::ListOrCount);
+        assert_eq!(plan_query("What plays did she see?", 10).intent, QueryIntent::ListOrCount);
+        assert_eq!(plan_query("What means did they use?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What does Alice like?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("What makes Jon a good mentor?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("What does Melanie's necklace symbolize?", 10).intent, QueryIntent::Single);

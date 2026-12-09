@@ -33,7 +33,7 @@ pub struct LocalReranker {
 
 static PARALLEL_MODEL: OnceLock<Option<ParallelLocalReranker>> = OnceLock::new();
 
-fn wide_precise_rerank_n() -> usize {
+pub(crate) fn wide_precise_rerank_n() -> usize {
     std::env::var("GANESH_WIDE_PRECISE_RERANK_N")
         .ok()
         .and_then(|v| v.parse().ok())

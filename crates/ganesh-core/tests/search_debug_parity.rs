@@ -109,7 +109,7 @@ fn temporal_reserve_is_preserved_across_all_wide_entry_points() {
     let (view, _) = fetch_phase(&store, query, None, &projects, &now, 14, "", &cfg).unwrap();
     let view_ids: Vec<String> = view.unwrap().candidates.iter().map(|c| c.passage_id.clone()).collect();
     let window_pos = view_ids.iter().position(|p| p == "window#p1").expect("temporal reserve candidate");
-    assert!(window_pos < 14, "temporal candidate must enter precise window: {view_ids:?}");
+    assert!(window_pos < 12, "temporal candidate must enter precise window: {view_ids:?}");
 
     let full = search_full(&store, query, &projects, &now, 14, "", &cfg).unwrap();
     assert!(full.passages.iter().any(|p| p.passage_id == "window#p1"), "search_full dropped temporal reserve");

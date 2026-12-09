@@ -537,8 +537,11 @@ pub fn parse_temporal_query_as_of(query: &str, as_of: &str) -> Option<TemporalWi
     for (i, tok) in toks.iter().enumerate() {
         let Some((_, mon)) = MONTHS.iter().find(|(name, _)| *name == tok) else { continue };
         if matches!(tok.as_str(), "may" | "march" | "august") {
-            let temporal_connector = i > 0 && matches!(toks[i - 1].as_str(),
-                "in" | "during" | "before" | "after" | "since" | "until" | "from" | "between" | "of" | "and");
+            let temporal_connector = i > 0 && match toks[i - 1].as_str() {
+                "and" => !months.is_empty(),
+                "in" | "during" | "before" | "after" | "since" | "until" | "from" | "between" | "of" => true,
+                _ => false,
+            };
             if !temporal_connector { continue; }
         }
         let mon = i64::from(*mon);
@@ -595,6 +598,7 @@ mod relative_window_tests {
         assert_eq!((w.start.as_str(), w.end.as_str()), ("2022-12-01", "2022-12-31"));
         assert!(parse_temporal_query_as_of("may I borrow the book?", "2023-05-30").is_none());
         assert!(parse_temporal_query_as_of("when will we march?", "2023-05-30").is_none());
+        assert!(parse_temporal_query_as_of("when do we drill and march?", "2023-05-30").is_none());
         assert!(parse_temporal_query_as_of("an august institution", "2023-05-30").is_none());
         assert!(parse_temporal_query_as_of("she may have finished it", "2023-05-30").is_none());
         assert!(parse_temporal_query_as_of("it may be finished", "2023-05-30").is_none());
