@@ -257,3 +257,22 @@ markers survive QA-span writes; negative QA margins graduate to uncertainty
 instead of suppressing evidence; diversity capping preserves exact top-3
 gate behavior. `cargo test` covers these plus the retrieval, temporal,
 conflict-resolution and lifecycle units — 410 tests, all passing in the current verification run.
+
+## License
+
+Source code is licensed under the **Elastic License 2.0 (ELv2)** — see
+[`LICENSE`](LICENSE) for the authoritative terms.
+
+**Non-binding summary:** ELv2 allows royalty-free personal use, research, and
+internal company use, subject to the terms in [`LICENSE`](LICENSE). You may
+not offer Ganesh to third parties as a hosted or managed service that gives
+them access to a substantial set of its features or functionality. You may
+not tamper with license-key functionality, remove or obscure features
+protected by a license key, or alter, remove, or obscure the licensor's
+notices. Contact the repository owner if you need a separate license,
+including for a hosted offering not permitted by ELv2.
+
+Frozen public Wikipedia snapshots under `fixtures/` remain licensed under
+**CC BY-SA 4.0** (see the per-corpus `NOTICE` files). Gitignored local ONNX
+model weights are governed by their respective upstream HuggingFace model
+licenses.
