@@ -50,6 +50,32 @@ struct ParallelLocalReranker {
     workers: Vec<Arc<LocalReranker>>,
 }
 
+fn cost_balanced_assignments(lengths: &[usize], score_n: usize, worker_count: usize) -> Vec<Vec<usize>> {
+    let worker_count = worker_count.min(score_n).max(1);
+    let mut order: Vec<usize> = (0..score_n).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(lengths[i]));
+    let mut batches: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
+    let mut max_lens = vec![0usize; worker_count];
+    for i in order {
+        let len = lengths[i];
+        let mut best = 0usize;
+        let mut best_cost = usize::MAX;
+        for w in 0..worker_count {
+            let new_len = batches[w].len() + 1;
+            let new_max = max_lens[w].max(len);
+            let cost = new_len.saturating_mul(new_max).saturating_mul(new_max);
+            if cost < best_cost {
+                best_cost = cost;
+                best = w;
+            }
+        }
+        max_lens[best] = max_lens[best].max(len);
+        batches[best].push(i);
+    }
+    batches.retain(|batch| !batch.is_empty());
+    batches
+}
+
 impl ParallelLocalReranker {
     /// Exact parallel scoring with no wide-cascade floor. Fact strings are
     /// short and capped by the caller, so every row receives a real MiniLM
@@ -63,23 +89,17 @@ impl ParallelLocalReranker {
             return crate::models::Reranker::score_batch(self.workers.first()?.as_ref(), question, passages);
         }
         let worker_count = self.workers.len().min(passages.len()).max(1);
-        let chunk_size = passages.len().div_ceil(worker_count);
-        let mut length_order: Vec<usize> = (0..passages.len()).collect();
-        length_order.sort_by_key(|&i| passages[i].split_whitespace().count());
-        let ordered: Vec<(usize, String)> = length_order
-            .into_iter()
-            .map(|i| (i, passages[i].clone()))
+        let lengths: Vec<usize> = passages
+            .iter()
+            .map(|p| p.split_whitespace().count().min(384) + 32)
             .collect();
-        let assignments: Vec<Vec<(usize, String)>> = ordered
-            .chunks(chunk_size)
-            .map(|chunk| chunk.to_vec())
-            .collect();
+        let assignments = cost_balanced_assignments(&lengths, passages.len(), worker_count);
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for (wi, chunk) in assignments.into_iter().enumerate() {
                 let worker = Arc::clone(&self.workers[wi % worker_count]);
                 handles.push((chunk.clone(), scope.spawn(move || {
-                    let texts: Vec<String> = chunk.iter().map(|(_, p)| p.clone()).collect();
+                    let texts: Vec<String> = chunk.iter().map(|&i| passages[i].clone()).collect();
                     crate::models::Reranker::score_batch(worker.as_ref(), question, &texts)
                 })));
             }
@@ -89,7 +109,7 @@ impl ParallelLocalReranker {
                 if scores.len() != chunk.len() {
                     return None;
                 }
-                for ((orig, _), score) in chunk.into_iter().zip(scores) {
+                for (orig, score) in chunk.into_iter().zip(scores) {
                     out[orig] = score;
                 }
             }
@@ -102,15 +122,17 @@ fn load_parallel() -> Option<ParallelLocalReranker> {
     let n: usize = std::env::var("GANESH_RERANK_WIDE_WORKERS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(6)
+        .unwrap_or(8)
         .clamp(1, 8);
     if n == 1 {
         return None;
     }
     let dir = model_dir();
     let mut workers = Vec::new();
+    let logical_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(DEFAULT_THREADS);
+    let worker_threads = (logical_threads / n).clamp(1, 2);
     for _ in 0..n {
-        workers.push(Arc::new(load_from_dir_with_threads(&dir, 1)?));
+        workers.push(Arc::new(load_from_dir_with_threads(&dir, worker_threads)?));
     }
     Some(ParallelLocalReranker { workers })
 }
@@ -131,23 +153,35 @@ impl crate::models::Reranker for ParallelLocalReranker {
         let precise_n = wide_precise_rerank_n();
         let score_n = passages.len().min(precise_n);
         let worker_count = self.workers.len().min(score_n).max(1);
+        let first = self.workers.first()?;
         let chunk_size = score_n.div_ceil(worker_count);
-        let mut length_order: Vec<usize> = (0..score_n).collect();
-        length_order.sort_by_key(|&i| passages[i].split_whitespace().count());
-        let ordered: Vec<(usize, String)> = length_order
-            .into_iter()
-            .map(|i| (i, passages[i].clone()))
-            .collect();
-        let assignments: Vec<Vec<(usize, String)>> = ordered
-            .chunks(chunk_size)
-            .map(|chunk| chunk.to_vec())
-            .collect();
+        let lengths = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for start in (0..score_n).step_by(chunk_size) {
+                let end = (start + chunk_size).min(score_n);
+                let tokenizer = &first.tokenizer;
+                let max_positions = first.max_positions;
+                handles.push(scope.spawn(move || {
+                    (start..end)
+                        .map(|i| (i, encode_pair(tokenizer, max_positions, question, &passages[i]).0.len()))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut lengths = vec![0usize; score_n];
+            for handle in handles {
+                for (i, len) in handle.join().ok()? {
+                    lengths[i] = len;
+                }
+            }
+            Some(lengths)
+        })?;
+        let assignments = cost_balanced_assignments(&lengths, score_n, worker_count);
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for (wi, chunk) in assignments.into_iter().enumerate() {
                 let worker = Arc::clone(&self.workers[wi % worker_count]);
                 handles.push((chunk.clone(), scope.spawn(move || {
-                    let texts: Vec<String> = chunk.iter().map(|(_, p)| p.clone()).collect();
+                    let texts: Vec<String> = chunk.iter().map(|&i| passages[i].clone()).collect();
                     worker.score_batch(question, &texts)
                 })));
             }
@@ -158,7 +192,7 @@ impl crate::models::Reranker for ParallelLocalReranker {
                 if scores.len() != chunk.len() {
                     return None;
                 }
-                for ((orig, _), score) in chunk.into_iter().zip(scores) {
+                for (orig, score) in chunk.into_iter().zip(scores) {
                     min_scored = min_scored.min(score);
                     out[orig] = score;
                 }
@@ -339,6 +373,9 @@ fn merge_late_window_scores_cap(
     let mut late_passages = Vec::new();
     let mut late_positions = Vec::new();
     for (idx, passage) in passages.iter().enumerate() {
+        if late_window_cap.is_some_and(|cap| idx >= cap) {
+            continue;
+        }
         if passage.split_whitespace().count() > 300 {
             crate::profiling::record_rerank_long_passage();
         }
@@ -422,8 +459,13 @@ pub fn score_batch_facts(question: &str, passages: &[String]) -> Option<Vec<f32>
     if let Some(backend) = crate::models::reranker_override() {
         return backend.score_batch(question, passages);
     }
+    if passages.len() <= 10 {
+        return crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages);
+    }
     if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
-        return backend.score_batch_exact(question, passages);
+        if let Some(scores) = backend.score_batch_exact(question, passages) {
+            return Some(scores);
+        }
     }
     crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages)
 }
@@ -641,6 +683,29 @@ mod tests {
         let backend = FrontOnlyReranker;
         let passages = vec!["short needle answer".to_string()];
         assert_eq!(merge_late_window_scores(&backend, "needle", &passages).unwrap(), vec![10.0]);
+    }
+
+    #[test]
+    fn cost_balanced_partition_separates_long_stragglers_and_preserves_positions() {
+        let mut passages = vec![
+            "long-a ".repeat(390),
+            "long-b ".repeat(380),
+        ];
+        passages.extend((0..10).map(|i| format!("short{i}")));
+        let lengths: Vec<usize> = passages.iter().map(|p| p.split_whitespace().count().min(384) + 32).collect();
+        let batches = cost_balanced_assignments(&lengths, passages.len(), 6);
+        let worker_of = |target: usize| batches
+            .iter()
+            .position(|batch| batch.contains(&target))
+            .expect("long row assigned");
+        assert_ne!(worker_of(0), worker_of(1), "the two longest rows must not share a straggler worker");
+        let mut positions: Vec<usize> = batches
+            .iter()
+            .flat_map(|batch| batch.iter().copied())
+            .collect();
+        positions.sort_unstable();
+        assert_eq!(positions.len(), passages.len());
+        assert_eq!(positions, (0..passages.len()).collect::<Vec<_>>(), "every original output position is preserved exactly once");
     }
 
 }

@@ -45,7 +45,7 @@ impl QueryIntent {
 /// score is the reverse margin over the strongest non-Single centroid. A
 /// structural anchor raises its own score to 1.0 because an explicit grammar
 /// cue is stronger evidence than a dense-prototype margin.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct IntentWeights {
     pub single: f32,
     pub list_or_count: f32,
@@ -54,20 +54,6 @@ pub struct IntentWeights {
     pub current_state: f32,
     pub preference_inference: f32,
     pub semantic_used: bool,
-}
-
-impl Default for IntentWeights {
-    fn default() -> Self {
-        Self {
-            single: 0.0,
-            list_or_count: 0.0,
-            multi_hop: 0.0,
-            temporal: 0.0,
-            current_state: 0.0,
-            preference_inference: 0.0,
-            semantic_used: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,20 +153,25 @@ fn structural_preference_inference(query: &str, lower: &str) -> bool {
         return true;
     }
     let modal = has_any(lower, &["would", "might", "could"]);
-    let comparative_idiom = has_any(lower, &["look like", "looks like", "looked like", "sound like", "sounds like", "seem like", "seems like"]);
-    if modal && !comparative_idiom && has_any(lower, &[
-        " likely", " enjoy", " want", " pursue", " prefer", " like", " get into", " be into", " interested in",
-    ]) {
+    let comparative_idiom = has_any(lower, &[
+        "look like", "looks like", "looked like", "sound like", "sounds like", "sounded like",
+        "seem like", "seems like", "seemed like", "taste like", "tastes like", "tasted like",
+        "smell like", "smells like", "smelled like", "feel like", "feels like", "felt like",
+    ]);
+    let toks = lexical_tokens(query);
+    let like_token = toks.iter().any(|t| t == "like");
+    if modal && !comparative_idiom && (like_token || has_any(lower, &[
+        " likely", " enjoy", " want", " pursue", " prefer", " get into", " be into", " interested in",
+    ])) {
         return true;
     }
     // Direct preference questions ("what does X like/enjoy?") are profile
     // questions even without a hypothetical modal. The look-like comparative
     // idiom is explicitly excluded because it asks for resemblance, not taste.
-    let toks = lexical_tokens(query);
     if let Some(last) = toks.last() {
         if matches!(last.as_str(), "like" | "enjoy" | "love" | "prefer")
             && toks.iter().any(|t| matches!(t.as_str(), "do" | "does" | "did"))
-            && !toks.iter().any(|t| matches!(t.as_str(), "look" | "looks" | "looked" | "sound" | "sounds" | "seem" | "seems"))
+            && !toks.iter().any(|t| matches!(t.as_str(), "look" | "looks" | "looked" | "sound" | "sounds" | "sounded" | "seem" | "seems" | "seemed" | "taste" | "tastes" | "tasted" | "smell" | "smells" | "smelled" | "feel" | "feels" | "felt"))
         {
             return true;
         }
@@ -493,6 +484,8 @@ mod tests {
         assert_eq!(plan_query("What color is the car?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("When did she paint the sunrise?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("Could she look like her sister?", 10).intent, QueryIntent::Single);
+        assert_eq!(plan_query("What does the soup taste like?", 10).intent, QueryIntent::Single);
+        assert_eq!(plan_query("Would they look alike?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("Would she likely enjoy a quiet concert?", 10).intent, QueryIntent::PreferenceInference);
         assert_eq!(plan_query("Could she get into improvised music?", 10).intent, QueryIntent::PreferenceInference);
         assert_eq!(plan_query("Where is he living these days?", 10).intent, QueryIntent::CurrentState);
@@ -512,7 +505,6 @@ mod tests {
         assert_eq!(planned_candidate_limit("What does Alice like?", 10, 32), 64);
         assert_eq!(planned_max_per_rev("Which cities has Jon visited?", 10), 2);
     }
-
 
     #[test]
     fn structural_only_plans_have_no_semantic_bit() {

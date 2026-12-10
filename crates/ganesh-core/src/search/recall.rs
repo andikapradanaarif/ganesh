@@ -84,10 +84,12 @@ type FusionRow = (String, f64, usize, Option<usize>, f64);
 
 /// Wide precision-window ordering. The leading fused hits keep the head of
 /// the precise MiniLM window, while the remaining slots rescue a bounded mix
-/// of evidence classes that RRF systematically strands below it: strong
-/// pure-dense paraphrases, temporal-window reserve rows, and intent-relevant
-/// hop-2 bridges. Frozen top_k <= 3 retrieval uses the historical quota
-/// ordering unchanged, bit for bit.
+/// of evidence classes that RRF systematically strands below it: up to two
+/// strong pure-dense paraphrases, up to three temporal-window reserve rows,
+/// and up to two MultiHop/PreferenceInference hop-2 bridges. Those class caps
+/// share one total rescue budget of at most precise_n / 3 rows. Frozen
+/// top_k <= 3 retrieval uses the historical quota ordering unchanged, bit for
+/// bit.
 fn wide_precision_order(
     quota: Vec<FusionRow>,
     temporalq: Vec<FusionRow>,
@@ -105,59 +107,62 @@ fn wide_precision_order(
         return out;
     }
 
-    let head_n = (precise_n / 2).max(1).min(quota.len());
-    let mut quota_rest = quota;
-    let head: Vec<FusionRow> = quota_rest.drain(..head_n).collect();
-    let mut seen: std::collections::HashSet<String> = head.iter().map(|r| r.0.clone()).collect();
-
-    let dense_candidates: Vec<FusionRow> = quota_rest
+    let dense_candidates: Vec<FusionRow> = quota
         .iter()
-        .filter(|r| r.3.is_some_and(|rank| rank < 4) && !seen.contains(&r.0))
-        .take(2)
+        .filter(|r| r.2 == usize::MAX && r.3.is_some_and(|rank| rank < 3))
         .cloned()
         .collect();
-    let temporal_candidates: Vec<FusionRow> = temporalq
-        .iter()
-        .filter(|r| !seen.contains(&r.0))
-        .take(3)
-        .cloned()
-        .collect();
+    let temporal_candidates: Vec<FusionRow> = temporalq.iter().take(3).cloned().collect();
     let hop_candidates: Vec<FusionRow> = if matches!(
         plan.intent,
         crate::search::plan::QueryIntent::MultiHop
-            | crate::search::plan::QueryIntent::ListOrCount
             | crate::search::plan::QueryIntent::PreferenceInference
     ) {
-        hop2q.iter().filter(|r| !seen.contains(&r.0)).take(2).cloned().collect()
+        hop2q.iter().take(2).cloned().collect()
     } else {
         Vec::new()
     };
 
-    let slots = precise_n.saturating_sub(head.len());
+    let rescue_cap = precise_n / 3;
+    let mut quota_rest = quota;
     let mut promoted: Vec<FusionRow> = Vec::new();
-    // Round-robin in priority order guarantees one slot for each available
-    // rescue class before any class takes a second. Repetition then fills up
-    // to dense=2, temporal=3, hop=2, truncated to the precise window.
-    for round in 0..3 {
-        for class in 0..3 {
-            if promoted.len() >= slots {
-                break;
-            }
-            let (source, limit) = match class {
-                0 => (&dense_candidates, 2),
-                1 => (&temporal_candidates, 3),
-                _ => (&hop_candidates, 2),
-            };
-            let used = promoted.iter().filter(|r| source.iter().any(|s| s.0 == r.0)).count();
-            if used > round || round >= limit {
-                continue;
-            }
-            if let Some(row) = source.get(round) {
-                if seen.insert(row.0.clone()) {
-                    promoted.push(row.clone());
+    let head: Vec<FusionRow>;
+    loop {
+        let head_n = precise_n.saturating_sub(promoted.len()).min(quota_rest.len());
+        let candidate_head: Vec<FusionRow> = quota_rest[..head_n].to_vec();
+        let head_ids: std::collections::HashSet<&str> = candidate_head.iter().map(|r| r.0.as_str()).collect();
+        let mut next: Vec<FusionRow> = Vec::new();
+        for round in 0..3 {
+            for class in 0..3 {
+                if next.len() >= rescue_cap {
+                    break;
+                }
+                let (source, limit) = match class {
+                    0 => (&dense_candidates, 2),
+                    1 => (&temporal_candidates, 3),
+                    _ => (&hop_candidates, 2),
+                };
+                if round >= limit {
+                    continue;
+                }
+                if let Some(row) = source.iter().filter(|r| !head_ids.contains(r.0.as_str())).nth(round) {
+                    if !next.iter().any(|r| r.0 == row.0) {
+                        next.push(row.clone());
+                    }
                 }
             }
         }
+        if next.iter().map(|r| r.0.as_str()).eq(promoted.iter().map(|r| r.0.as_str())) {
+            head = candidate_head;
+            break;
+        }
+        promoted = next;
+    }
+    let head_len = head.len();
+    quota_rest.drain(..head_len);
+    let mut seen: std::collections::HashSet<String> = head.iter().map(|r| r.0.clone()).collect();
+    for row in &promoted {
+        seen.insert(row.0.clone());
     }
 
     let mut out = head;
@@ -171,7 +176,6 @@ fn wide_precision_order(
     }
     out
 }
-
 
 /// Deterministic salient-entity extraction for hop-2 expansion: capitalized
 /// mid-sentence tokens (skipping sentence-initial position heuristically),
@@ -729,6 +733,10 @@ mod wide_precision_order_tests {
         (id.to_string(), 0.0, usize::MAX, Some(dense_rank), 0.0)
     }
 
+    fn weak_bm_dense_row(id: &str, dense_rank: usize) -> FusionRow {
+        (id.to_string(), 0.0, 5, Some(dense_rank), 0.0)
+    }
+
     fn rows(prefix: &str, n: usize) -> Vec<FusionRow> {
         (0..n).map(|i| row(&format!("{prefix}{i}"))).collect()
     }
@@ -742,34 +750,54 @@ mod wide_precision_order_tests {
         for precise_n in [12, 6] {
             let ordered = wide_precision_order(rows("q", 20), rows("t", 5), rows("h", 2), rows("r", 2), 10, precise_n, &QueryPlan::narrow());
             let ids = ids(&ordered);
-            let head = precise_n / 2;
+            let reserve = (precise_n / 3).min(3);
+            let head = precise_n - reserve;
             for (i, id) in ids.iter().enumerate().take(head) {
                 assert_eq!(*id, format!("q{i}"));
             }
-            for k in 0..3usize.min(precise_n - head) {
+            for k in 0..reserve {
                 assert_eq!(ids[head + k], format!("t{k}"));
             }
             let temporal_pos = ids.iter().position(|id| *id == "t0").unwrap();
             assert!(temporal_pos < precise_n, "temporal hit must enter positions 0..{precise_n}: {ids:?}");
-            assert_eq!(ids[precise_n], format!("q{}", precise_n - 3));
+            assert_eq!(ids[precise_n], format!("q{head}"));
         }
     }
 
     #[test]
-    fn dense_paraphrase_and_intent_hop_bridge_land_inside_precise_window() {
+    fn dense_paraphrase_temporal_and_multihop_bridge_land_inside_precise_window() {
         let mut quota = rows("q", 20);
         quota[10] = dense_row("q10", 0);
         quota[11] = dense_row("q11", 2);
-        let plan = plan_query("what activities did they do?", 10);
-        assert_eq!(plan.intent, crate::search::plan::QueryIntent::ListOrCount);
+        let plan = plan_query("what do both friends enjoy?", 10);
+        assert_eq!(plan.intent, crate::search::plan::QueryIntent::MultiHop);
         let ordered = wide_precision_order(quota, rows("t", 2), rows("h", 3), rows("r", 2), 10, 12, &plan);
         let ids = ids(&ordered);
-        for id in ["q10", "q11", "t0", "t1", "h0", "h1"] {
+        for id in ["q10", "q11", "t0", "h0"] {
             let pos = ids.iter().position(|x| *x == id).unwrap_or_else(|| panic!("missing {id}: {ids:?}"));
             assert!(pos < 12, "{id} must receive a real MiniLM score inside positions 0..12, got {pos}: {ids:?}");
         }
-        assert_eq!(&ids[..6], ["q0", "q1", "q2", "q3", "q4", "q5"], "core fused head stays first");
-        assert!(ids.iter().position(|x| *x == "t0").unwrap() < 12, "temporal reserve invariant remains");
+        assert_eq!(&ids[..8], ["q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7"], "core fused head stays first");
+    }
+
+    #[test]
+    fn list_without_rescue_preserves_full_precision_window_quota() {
+        let plan = plan_query("what activities did they do?", 10);
+        assert_eq!(plan.intent, crate::search::plan::QueryIntent::ListOrCount);
+        let ordered = wide_precision_order(rows("q", 20), vec![], rows("h", 3), rows("r", 2), 10, 12, &plan);
+        let ids = ids(&ordered);
+        let expected: Vec<String> = (0..12).map(|i| format!("q{i}")).collect();
+        assert_eq!(&ids[..12], expected.iter().map(String::as_str).collect::<Vec<_>>(), "ListOrCount must not evict top RRF hits for hop-2 rows");
+    }
+
+    #[test]
+    fn weak_bm25_dense_pair_is_not_pure_dense_rescue() {
+        let mut quota = rows("q", 20);
+        quota[15] = weak_bm_dense_row("q15", 0);
+        let plan = plan_query("what activities did they do?", 10);
+        let ordered = wide_precision_order(quota, vec![], vec![], vec![], 10, 12, &plan);
+        let ids = ids(&ordered);
+        assert_eq!(ids.iter().position(|x| *x == "q15"), Some(15), "a hit with BM25 support must keep ordinary RRF position");
     }
 
     #[test]

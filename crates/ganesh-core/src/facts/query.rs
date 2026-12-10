@@ -79,27 +79,48 @@ pub(crate) fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<Has
     Ok(out)
 }
 
-fn citation_exists(store: &Store, passage_id: &str, token: &str) -> Result<bool, StoreError> {
-    match store.conn.query_row(
-        "SELECT 1 FROM citations WHERE passage_id = ?1 AND token = ?2",
-        params![passage_id, token],
-        |_| Ok(()),
-    ) {
-        Ok(()) => Ok(true),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-        Err(e) => Err(e.into()),
+fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashSet<(String, String)>, StoreError> {
+    let mut out = HashSet::new();
+    if passage_ids.is_empty() {
+        return Ok(out);
     }
+    for chunk in passage_ids.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT passage_id, token FROM citations WHERE passage_id IN ({marks})"
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            out.insert(row?);
+        }
+    }
+    Ok(out)
 }
 
 fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>, StoreError> {
+    let mut unique: Vec<String> = ids.to_vec();
+    unique.sort();
+    unique.dedup();
     let mut out = HashMap::new();
-    for id in ids {
-        let name: String = store.conn.query_row(
-            "SELECT canonical_name FROM entities WHERE entity_id = ?1",
-            params![id],
-            |row| row.get(0),
-        )?;
-        out.insert(id.clone(), name);
+    for chunk in unique.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT entity_id, canonical_name FROM entities WHERE entity_id IN ({marks})");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, name) = row?;
+            out.insert(id, name);
+        }
+    }
+    for id in &unique {
+        if !out.contains_key(id) {
+            return Err(invalid_fact(format!("entity {id} referenced by fact is missing")));
+        }
     }
     Ok(out)
 }
@@ -222,7 +243,15 @@ pub fn search_facts(
     // an obsolete belief in a scoped read.
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
     let support_rows = supports_by_fact(store, &all_ids)?;
-    let mut valid_rows: Vec<(FactRow, Vec<String>)> = Vec::new();
+    let support_passage_ids: Vec<String> = support_rows
+        .values()
+        .flatten()
+        .map(|(passage, _)| passage.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
+    let mut valid_rows: Vec<(&FactRow, Vec<String>)> = Vec::new();
     for fact in &facts {
         if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
             continue;
@@ -235,7 +264,7 @@ pub fn search_facts(
             for (passage, revision) in rows {
                 if eligible.contains_key(revision) {
                     let token = crate::citation::token_for(passage);
-                    if citation_exists(store, passage, &token)? && !citations.contains(&token) {
+                    if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
                         citations.push(token);
                     }
                 }
@@ -244,7 +273,7 @@ pub fn search_facts(
         if citations.is_empty() {
             continue;
         }
-        valid_rows.push((fact.clone(), citations));
+        valid_rows.push((fact, citations));
     }
 
     let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
@@ -265,7 +294,7 @@ pub fn search_facts(
                 .or_insert(dominance);
         }
     }
-    let belief_rows: Vec<(FactRow, Vec<String>)> = valid_rows
+    let belief_rows: Vec<(&FactRow, Vec<String>)> = valid_rows
         .into_iter()
         .filter(|(fact, _)| {
             scope.is_empty()
@@ -368,8 +397,8 @@ pub fn search_facts(
             .iter()
             .filter(|f| admissible.contains(&f.fact_id) && f.staleness_tier == "hot")
         {
-            if let Some(v) = fact.embedding.as_deref().and_then(decode_vector) {
-                let sim = crate::embed::dot(qv, &v);
+            if let Some(blob) = fact.embedding.as_deref() {
+                let sim = crate::embed::dot_le_bytes(qv, blob);
                 if sim > 0.15 {
                     dense.push((fact.fact_id.clone(), sim));
                 }
@@ -410,7 +439,7 @@ pub fn search_facts(
             continue;
         }
         let Some(score) = scores.get(&fact.fact_id).copied() else { continue };
-        visible.push((fact.clone(), score, citations.clone()));
+        visible.push(((*fact).clone(), score, citations.clone()));
     }
 
     if crate::rerank::available() && !visible.is_empty() {
