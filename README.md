@@ -263,11 +263,14 @@ conflict-resolution and lifecycle units — 410 tests, all passing in the curren
 Source code is licensed under the **Elastic License 2.0 (ELv2)** — see
 [`LICENSE`](LICENSE) for the authoritative terms.
 
-Plain-English summary (non-binding; `LICENSE` governs): Ganesh is free for
-personal use, research, and internal company use. You may not provide Ganesh
-to third parties as a hosted or managed service, circumvent license
-restrictions, or remove copyright or license notices. Contact the repository
-owner for commercial or hosted-service licensing.
+**Non-binding summary:** ELv2 allows royalty-free personal use, research, and
+internal company use, subject to the terms in [`LICENSE`](LICENSE). You may
+not offer Ganesh to third parties as a hosted or managed service that gives
+them access to a substantial set of its features or functionality. You may
+not tamper with license-key functionality, remove or obscure features
+protected by a license key, or alter, remove, or obscure the licensor's
+notices. Contact the repository owner if you need a separate license,
+including for a hosted offering not permitted by ELv2.
 
 Frozen public Wikipedia snapshots under `fixtures/` remain licensed under
 **CC BY-SA 4.0** (see the per-corpus `NOTICE` files). Gitignored local ONNX
