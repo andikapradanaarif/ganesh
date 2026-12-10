@@ -87,6 +87,8 @@ pub struct SearchDebug {
     pub selected: Vec<String>,
     pub trace: AcceptanceTrace,
     pub rerank_scores: Vec<(String, f32)>,
+    pub intent: plan::QueryIntent,
+    pub intent_weights: plan::IntentWeights,
 }
 
 
@@ -119,8 +121,9 @@ pub fn fetch_phase(
 ) -> Result<(Option<CorpusView>, RetrievalConfig), StoreError> {
     let mut cfg2 = cfg.clone();
     cfg2.top_k = top_k.clamp(1, 24);
+    let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec);
     if cfg2.top_k > 3 {
-        cfg2.candidate_limit = plan::planned_candidate_limit(query, cfg2.top_k, cfg2.candidate_limit);
+        cfg2.candidate_limit = plan::planned_candidate_limit_with_plan(&query_plan, cfg2.candidate_limit);
     }
     let terms = query_terms(query);
     if terms.is_empty() {
@@ -135,7 +138,7 @@ pub fn fetch_phase(
     } else {
         None
     };
-    let view = CorpusView::fetch_with_temporal(store, &terms, qvec, &cfg2, projects, as_of, query_scope, temporal_window.as_ref())?;
+    let view = CorpusView::fetch_with_temporal(store, &terms, qvec, &cfg2, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
     Ok((view, cfg2))
 }
 
@@ -163,9 +166,6 @@ pub fn search_full(
 ) -> Result<SearchResponse, StoreError> {
     let mut cfg2 = cfg.clone();
     cfg2.top_k = top_k.clamp(1, 24);
-    if cfg2.top_k > 3 {
-        cfg2.candidate_limit = plan::planned_candidate_limit(query, cfg2.top_k, cfg2.candidate_limit);
-    }
     let terms = query_terms(query);
     if terms.is_empty() {
         return Ok(SearchResponse {
@@ -181,8 +181,16 @@ pub fn search_full(
             abstention_reasons: vec![],
         });
     }
+    // One query embedding serves dense recall and semantic intent planning;
+    // the plan is computed before recall sizing and then travels inside the
+    // CorpusView so evaluation can never observe a different routing decision.
+    let qvec = crate::embed::embed_query(query);
+    let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec.as_deref());
+    if cfg2.top_k > 3 {
+        cfg2.candidate_limit = plan::planned_candidate_limit_with_plan(&query_plan, cfg2.candidate_limit);
+    }
     let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, as_of) } else { None };
-    match CorpusView::fetch_with_temporal(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, projects, as_of, query_scope, temporal_window.as_ref())? {
+    match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)? {
         Some(view) => Ok(evaluate_phase(&view, query, as_of, &cfg2)),
         None => Ok(SearchResponse {
             status: "insufficient_context".to_string(),
@@ -202,18 +210,23 @@ pub fn search_full(
 
 pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -> Result<(SearchResponse, SearchDebug), StoreError> {
     let terms = query_terms(query);
-    let empty_debug = |terms: &[String]| SearchDebug {
-        union_coverage: 0.0,
-        top_coverage: 0.0,
-        idf_union_coverage: 0.0,
-        idf_top_coverage: 0.0,
-        idf2_union_coverage: 0.0,
-        terms: terms.to_vec(),
-        unmatched_terms: vec![],
-        candidates: vec![],
-        selected: vec![],
-        trace: AcceptanceTrace::default(),
-        rerank_scores: vec![],
+    let empty_debug = |terms: &[String]| {
+        let empty_plan = plan::plan_query(query, cfg.top_k.clamp(1, 24));
+        SearchDebug {
+            union_coverage: 0.0,
+            top_coverage: 0.0,
+            idf_union_coverage: 0.0,
+            idf_top_coverage: 0.0,
+            idf2_union_coverage: 0.0,
+            terms: terms.to_vec(),
+            unmatched_terms: vec![],
+            candidates: vec![],
+            selected: vec![],
+            trace: AcceptanceTrace::default(),
+            rerank_scores: vec![],
+            intent: empty_plan.intent,
+            intent_weights: empty_plan.intent_weights,
+        }
     };
     let empty = SearchResponse {
         status: "insufficient_context".to_string(),
@@ -234,11 +247,13 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
     let now = crate::types::now_iso();
     let mut cfg2 = cfg.clone();
     cfg2.top_k = cfg2.top_k.clamp(1, 24);
+    let qvec = crate::embed::embed_query(query);
+    let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec.as_deref());
     if cfg2.top_k > 3 {
-        cfg2.candidate_limit = plan::planned_candidate_limit(query, cfg2.top_k, cfg2.candidate_limit);
+        cfg2.candidate_limit = plan::planned_candidate_limit_with_plan(&query_plan, cfg2.candidate_limit);
     }
     let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, &now) } else { None };
-    match CorpusView::fetch_with_temporal(store, &terms, crate::embed::embed_query(query).as_deref(), &cfg2, &projects, &now, "", temporal_window.as_ref())? {
+    match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, &projects, &now, "", temporal_window.as_ref(), query_plan)? {
         Some(view) => {
             let (mut r, d) = evaluate(&view, query, caller, &cfg2, &now);
             r.effective_time = now;

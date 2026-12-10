@@ -250,12 +250,3 @@ pub(crate) fn entity_id_for(project: &str, canonical_norm: &str) -> String {
 pub(crate) fn encode_vector(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
-
-pub(crate) fn decode_vector(blob: &[u8]) -> Option<Vec<f32>> {
-    if !blob.len().is_multiple_of(4) {
-        return None;
-    }
-    Some(
-        blob.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
-    )
-}

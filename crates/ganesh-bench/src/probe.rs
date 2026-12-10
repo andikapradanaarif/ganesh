@@ -28,6 +28,15 @@ pub(crate) fn probe(questions_path: &str, corpus_dir: &str) {
     for q in &key.questions {
         let (resp, dbg) = search_debug(&store, &q.question, "probe", &cfg).expect("probe store read");
         println!("== {} [{}] expect={} got={}", q.id, q.question, q.expected_status, resp.status);
+        println!("   intent:     {:?} weights s:{:.2} l:{:.2} m:{:.2} t:{:.2} c:{:.2} p:{:.2} semantic={}",
+            dbg.intent,
+            dbg.intent_weights.single,
+            dbg.intent_weights.list_or_count,
+            dbg.intent_weights.multi_hop,
+            dbg.intent_weights.temporal,
+            dbg.intent_weights.current_state,
+            dbg.intent_weights.preference_inference,
+            dbg.intent_weights.semantic_used);
         let cands: Vec<String> = dbg.candidates.iter().take(10).map(|(id, s)| format!("{id}({s:.2})")).collect();
         println!("   candidates: {}", cands.join(" "));
         println!("   selected:   {}", dbg.selected.join(" "));

@@ -79,27 +79,48 @@ pub(crate) fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<Has
     Ok(out)
 }
 
-fn citation_exists(store: &Store, passage_id: &str, token: &str) -> Result<bool, StoreError> {
-    match store.conn.query_row(
-        "SELECT 1 FROM citations WHERE passage_id = ?1 AND token = ?2",
-        params![passage_id, token],
-        |_| Ok(()),
-    ) {
-        Ok(()) => Ok(true),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-        Err(e) => Err(e.into()),
+fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashSet<(String, String)>, StoreError> {
+    let mut out = HashSet::new();
+    if passage_ids.is_empty() {
+        return Ok(out);
     }
+    for chunk in passage_ids.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT passage_id, token FROM citations WHERE passage_id IN ({marks})"
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            out.insert(row?);
+        }
+    }
+    Ok(out)
 }
 
 fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>, StoreError> {
+    let mut unique: Vec<String> = ids.to_vec();
+    unique.sort();
+    unique.dedup();
     let mut out = HashMap::new();
-    for id in ids {
-        let name: String = store.conn.query_row(
-            "SELECT canonical_name FROM entities WHERE entity_id = ?1",
-            params![id],
-            |row| row.get(0),
-        )?;
-        out.insert(id.clone(), name);
+    for chunk in unique.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT entity_id, canonical_name FROM entities WHERE entity_id IN ({marks})");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, name) = row?;
+            out.insert(id, name);
+        }
+    }
+    for id in &unique {
+        if !out.contains_key(id) {
+            return Err(invalid_fact(format!("entity {id} referenced by fact is missing")));
+        }
     }
     Ok(out)
 }
@@ -109,6 +130,17 @@ fn logical_slot(fact: &FactRow) -> (String, String, String) {
     // logical claim, not independent truths. The stored claim_slot retains its
     // durable scope suffix for write-time exact-slot lineage and auditing.
     (fact.project.clone(), fact.subject_entity_id.clone(), fact.predicate.clone())
+}
+
+fn preference_profile_fact(fact: &FactRow) -> bool {
+    let predicate = fact.predicate.replace('_', " ").to_ascii_lowercase();
+    let object = fact.object_text.to_ascii_lowercase();
+    const PROFILE_CUES: &[&str] = &[
+        "preference", "prefer", "favorite", "favourite", "hobby", "hobbies", "interest",
+        "trait", "personality", "career", "job", "occupation", "goal", "aspiration",
+        "value", "values", "belief", "like", "love", "enjoy", "passion", "talent", "skill",
+    ];
+    PROFILE_CUES.iter().any(|cue| predicate.contains(cue) || object.contains(cue))
 }
 
 fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
@@ -211,7 +243,15 @@ pub fn search_facts(
     // an obsolete belief in a scoped read.
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
     let support_rows = supports_by_fact(store, &all_ids)?;
-    let mut valid_rows: Vec<(FactRow, Vec<String>)> = Vec::new();
+    let support_passage_ids: Vec<String> = support_rows
+        .values()
+        .flatten()
+        .map(|(passage, _)| passage.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
+    let mut valid_rows: Vec<(&FactRow, Vec<String>)> = Vec::new();
     for fact in &facts {
         if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
             continue;
@@ -224,7 +264,7 @@ pub fn search_facts(
             for (passage, revision) in rows {
                 if eligible.contains_key(revision) {
                     let token = crate::citation::token_for(passage);
-                    if citation_exists(store, passage, &token)? && !citations.contains(&token) {
+                    if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
                         citations.push(token);
                     }
                 }
@@ -233,7 +273,7 @@ pub fn search_facts(
         if citations.is_empty() {
             continue;
         }
-        valid_rows.push((fact.clone(), citations));
+        valid_rows.push((fact, citations));
     }
 
     let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
@@ -254,7 +294,7 @@ pub fn search_facts(
                 .or_insert(dominance);
         }
     }
-    let belief_rows: Vec<(FactRow, Vec<String>)> = valid_rows
+    let belief_rows: Vec<(&FactRow, Vec<String>)> = valid_rows
         .into_iter()
         .filter(|(fact, _)| {
             scope.is_empty()
@@ -350,14 +390,15 @@ pub fn search_facts(
     let facts_embed_timer = crate::profiling::timer(crate::profiling::Stage::FactsEmbed);
     let facts_qv = crate::embed::embed_query(query);
     drop(facts_embed_timer);
-    if let Some(qv) = facts_qv {
+    let fact_plan = crate::search::plan::plan_query_with_embedding(query, top_k, facts_qv.as_deref());
+    if let Some(qv) = facts_qv.as_deref() {
         let mut dense: Vec<(String, f32)> = Vec::new();
         for fact in facts
             .iter()
             .filter(|f| admissible.contains(&f.fact_id) && f.staleness_tier == "hot")
         {
-            if let Some(v) = fact.embedding.as_deref().and_then(decode_vector) {
-                let sim = crate::embed::dot(&qv, &v);
+            if let Some(blob) = fact.embedding.as_deref() {
+                let sim = crate::embed::dot_le_bytes(qv, blob);
                 if sim > 0.15 {
                     dense.push((fact.fact_id.clone(), sim));
                 }
@@ -369,13 +410,36 @@ pub fn search_facts(
         }
     }
 
+    // Intent-conditioned routing is a soft ordering signal only. It runs after
+    // visibility/belief-state admissibility has been fixed and before the
+    // top-20 neural shortlist, so it can diversify which visible facts reach
+    // MiniLM but can never resurrect hidden, stale, unsupported or superseded
+    // rows. The constants are deliberately modest relative to entity (+100),
+    // exact-object (+60), lexical (roughly +20) and CE (20x) evidence.
+    if fact_plan.intent == crate::search::plan::QueryIntent::PreferenceInference && !entity_hit_ids.is_empty() {
+        for fact in facts.iter().filter(|f| admissible.contains(&f.fact_id)) {
+            let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
+                || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id));
+            if entity_matched && preference_profile_fact(fact) {
+                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 12.0;
+            }
+        }
+    }
+    if fact_plan.intent == crate::search::plan::QueryIntent::CurrentState {
+        for fact in facts.iter().filter(|f| admissible.contains(&f.fact_id)) {
+            if fact.status == "active" && fact.slot_cardinality == "single" {
+                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 4.0;
+            }
+        }
+    }
+
     let mut visible: Vec<(FactRow, f64, Vec<String>)> = Vec::new();
     for (fact, citations) in &belief_rows {
         if !admissible.contains(&fact.fact_id) {
             continue;
         }
         let Some(score) = scores.get(&fact.fact_id).copied() else { continue };
-        visible.push((fact.clone(), score, citations.clone()));
+        visible.push(((*fact).clone(), score, citations.clone()));
     }
 
     if crate::rerank::available() && !visible.is_empty() {
@@ -402,7 +466,7 @@ pub fn search_facts(
         let passages: Vec<String> = ranked.iter().map(|(_, t)| t.clone()).collect();
         crate::profiling::record_facts_rerank_candidates(passages.len());
         let facts_rerank_timer = crate::profiling::timer(crate::profiling::Stage::FactsRerank);
-        let scores_ce_opt = crate::rerank::score_batch(query, &passages);
+        let scores_ce_opt = crate::rerank::score_batch_facts(query, &passages);
         drop(facts_rerank_timer);
         if let Some(scores_ce) = scores_ce_opt {
             for ((i, _), ce) in ranked.iter().zip(scores_ce.iter()) {

@@ -169,7 +169,7 @@ reports can reproduce a pinned arm by unsetting them.
 | --- | --- | --- |
 | `GANESH_RERANK_POOL` | 32 | Candidates pulled from recall before reranking (`candidate_limit`) |
 | `GANESH_ORT_THREADS` | 6 | ONNX Runtime intra-op threads for all three models |
-| `GANESH_RERANK_WIDE_WORKERS` | 6 | Worker sessions used only by `top_k > 3` parallel wide reranking |
+| `GANESH_RERANK_WIDE_WORKERS` | 8 | Worker sessions used only by `top_k > 3` parallel wide reranking |
 | `GANESH_WIDE_PRECISE_RERANK_N` | 12 | Fusion-ordered wide candidates precisely rescored before deterministic backfill |
 | `GANESH_PREWARM_WIDE` | off | Initialize wide-rerank workers before the server readiness line (used for per-query benchmark latency) |
 | soft wide reads | opt-in | `include_abstained_passages && top_k > 3` skips the SQuAD QA verifier for latency: `qa_margin` is `None`, `ok` confidence caps at `uncertain`, and the semantic coverage override is inert; strict and `top_k <= 3` reads keep verification |

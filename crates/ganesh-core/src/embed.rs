@@ -230,6 +230,16 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+pub fn dot_le_bytes(a: &[f32], blob: &[u8]) -> f32 {
+    if !blob.len().is_multiple_of(4) || a.len() != blob.len() / 4 {
+        return 0.0;
+    }
+    a.iter()
+        .zip(blob.as_chunks::<4>().0.iter())
+        .map(|(x, c)| *x * f32::from_le_bytes(*c))
+        .sum()
+}
+
 /// Hidden width of the active embedder (0 when unavailable) — the store
 /// keys its embedding table validity on this.
 pub fn model_dim() -> usize {
@@ -395,5 +405,14 @@ mod tests {
         assert_eq!(super::dot(&a, &b), 0.0, "mismatched widths must not produce a partial dot");
         let c = vec![1.0f32, 0.0, 0.0];
         assert!((super::dot(&a, &c) - 1.0).abs() < 1e-6, "matched widths still compute the real dot");
+    }
+
+    #[test]
+    fn dot_le_bytes_matches_decoded_dot() {
+        let a = vec![0.5f32, -1.25, 2.0];
+        let b = vec![2.0f32, 4.0, -0.25];
+        let blob: Vec<u8> = b.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(super::dot_le_bytes(&a, &blob), super::dot(&a, &b));
+        assert_eq!(super::dot_le_bytes(&a, &blob[..blob.len() - 1]), 0.0);
     }
 }

@@ -28,6 +28,8 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
         selected: vec![],
         trace: AcceptanceTrace::default(),
         rerank_scores: vec![],
+        intent: view.plan.intent,
+        intent_weights: view.plan.intent_weights,
     };
     let empty = |status: &str| SearchResponse {
         status: status.to_string(),
@@ -205,6 +207,37 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.5);
+        // Current-state soft recency (wide conversational reads only): a
+        // bounded sub-point tie-breaker lets a newer short state update edge
+        // out an older verbose state when the cross-encoder is nearly tied,
+        // without ever becoming a hard visibility or date-filtering rule.
+        // Explicit temporal-window queries are excluded because their window
+        // boost is the intended chronology signal. Undated rows stay neutral.
+        let current_weight = view.plan.intent_weights.current_state;
+        let recency_active = cfg.top_k > 3
+            && temporal_window.is_none()
+            && current_weight > 0.0
+            && (view.plan.intent == crate::search::plan::QueryIntent::CurrentState || current_weight >= 0.45);
+        let mut recency_bonus: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+        if recency_active {
+            let mut min_epoch = i64::MAX;
+            let mut max_epoch = i64::MIN;
+            let mut epochs: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
+            for &(i, _) in &contexts {
+                if let Some(epoch) = crate::facts::unix_seconds_from_iso(&view.candidates[i].occurred_at) {
+                    epochs.insert(i, epoch);
+                    min_epoch = min_epoch.min(epoch);
+                    max_epoch = max_epoch.max(epoch);
+                }
+            }
+            if max_epoch > min_epoch {
+                let width = (max_epoch - min_epoch) as f32;
+                let amplitude = 0.6 * current_weight.clamp(0.0, 1.0);
+                for (i, epoch) in epochs {
+                    recency_bonus.insert(i, amplitude * ((epoch - min_epoch) as f32 / width));
+                }
+            }
+        }
         let rerank_scores = if cfg.top_k > 3 {
             crate::rerank::score_batch_wide(query, &passages)
         } else {
@@ -224,6 +257,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
                         v += temporal_boost;
                     }
                 }
+                v += recency_bonus.get(i).copied().unwrap_or(0.0);
                 scores.insert(*i, v);
             }
         }
