@@ -149,6 +149,8 @@ fn structural_preference_inference(query: &str, lower: &str) -> bool {
     if has_any(lower, &[
         "favorite", "favourite", "prefer", "preference", "personality", "political leaning",
         "political values", "values", "what kind of", "what kinds of",
+        "recommend", "recommendation", "suggest", "suggestion", "tailored to my",
+        "my current setup", "might find interesting",
     ]) {
         return true;
     }
@@ -469,6 +471,7 @@ mod tests {
         assert_eq!(plan_query("Where does Alice live?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("What LGBTQ+ events did Melanie attend?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What personality traits does she value?", 10).intent, QueryIntent::PreferenceInference);
+        assert_eq!(plan_query("Can you recommend video editing resources?", 10).intent, QueryIntent::PreferenceInference);
         assert_eq!(plan_query("Where has Melanie camped?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What has Melanie painted?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What was the page count of the two novels?", 10).intent, QueryIntent::ListOrCount);
@@ -496,6 +499,7 @@ mod tests {
     fn expansion_is_inert_for_frozen_topk3() {
         assert!(!plan_query("Which cities has Jon visited?", 3).expanded_recall);
         assert!(!plan_query("What does Alice like?", 3).expanded_recall);
+        assert!(!plan_query("Can you recommend video editing resources?", 3).expanded_recall);
         assert_eq!(planned_candidate_limit("Which cities has Jon visited?", 3, 32), 32);
         assert_eq!(planned_candidate_limit("What does Alice like?", 3, 32), 32);
         assert_eq!(planned_max_per_rev("Which cities has Jon visited?", 3), 2);

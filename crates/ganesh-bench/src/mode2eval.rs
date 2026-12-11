@@ -33,9 +33,10 @@ pub(crate) fn evaluate_question_dual(
     response: &Value,
     brief: &Value,
     facts_response: Option<&Value>,
+    profile_response: Option<&Value>,
     acct: &mut ProviderAccounting,
 ) -> Mode2QuestionOutcome {
-    let payload = reader_payload_with_facts(input.question, input.as_of, response, brief, facts_response);
+    let payload = reader_payload_with_facts(input.question, input.as_of, response, brief, facts_response, profile_response);
     let reader = invoke_reader(runtime, &payload, acct, input.session_id);
     let judge = if let Some(err) = &reader.error {
         JudgeOutcome { correct: false, verdict: "UNSCORED".into(), reason: format!("reader instrumentation error: {err}"), error: None }

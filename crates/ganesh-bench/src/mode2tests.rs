@@ -440,7 +440,7 @@ mod header_tests {
             "status":"insufficient_context",
             "facts":[{"subject":"Melanie","predicate":"count","object":"five","valid_from":"2023-10-30","valid_until":"","status":"active","citations":["c"]}]
         });
-        let payload = reader_payload_with_facts("q", "2023-11-01", &response, &serde_json::Value::Null, Some(&facts));
+        let payload = reader_payload_with_facts("q", "2023-11-01", &response, &serde_json::Value::Null, Some(&facts), None);
         assert!(payload.get("facts_status").is_none(), "raw fact-query insufficiency must not prime reader abstention: {payload}");
         assert!(payload.get("entity_profiles").is_none(), "duplicate grouped facts are omitted");
         assert_eq!(payload["facts"].as_array().unwrap().len(), 1);
@@ -450,7 +450,7 @@ mod header_tests {
     fn facts_payload_preserves_insufficient_status_when_no_passages_exist() {
         let response = serde_json::json!({"status":"insufficient_context","confidence":"","passages":[],"abstention_reasons":["none"]});
         let facts = serde_json::json!({"status":"insufficient_context","facts":[]});
-        let payload = reader_payload_with_facts("q", "2023-11-01", &response, &serde_json::Value::Null, Some(&facts));
+        let payload = reader_payload_with_facts("q", "2023-11-01", &response, &serde_json::Value::Null, Some(&facts), None);
         assert_eq!(payload["facts_status"], "insufficient_context");
     }
 

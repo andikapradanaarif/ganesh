@@ -15,7 +15,7 @@ use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
 use std::time::Instant;
 
-const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "facts-cache-v1";
+const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v2";
 
 fn sqlite_sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}{suffix}", path.display()))
@@ -202,6 +202,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     };
     let mut cat_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut global_lat: Vec<f64> = Vec::new();
+    let mut global_profile_lat: Vec<f64> = Vec::new();
     let mut consolidated_cache_hits = 0usize;
     let mut ingest_total_ms = 0.0f64;
     let mut store_bytes_total = 0u64;
@@ -480,6 +481,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             }
         } else { (Value::Null, None) };
         let mut conv_lat: Vec<f64> = Vec::new();
+        let mut conv_profile_lat: Vec<f64> = Vec::new();
         let mut conv_hits: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut conv_totals: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut abstain_correct = 0usize;
@@ -725,6 +727,20 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     Some(fr)
                 } else { None };
                 let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
+                // Profile resolution itself determines whether query-matched
+                // entities exist. The endpoint is local SQLite/ONNX only, so
+                // probing every wide Mode-2B question is cheaper than missing
+                // an entity whose facts fell outside lexical recall.
+                let (profile_resp, profile_valid) = if m2.consolidate_profile == "facts" {
+                    let tp = Instant::now();
+                    let pr = benchutil::facts_profile(&server.rest, "owner-key", question, Some(&max_date), 80);
+                    conv_profile_lat.push(tp.elapsed().as_secs_f64() * 1000.0);
+                    let (pc, po) = benchutil::verify_profile_citations(&server.rest, "owner-key", &pr);
+                    cites_checked += pc;
+                    cites_ok += po;
+                    let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pc == po;
+                    (Some(pr), valid)
+                } else { (None, true) };
                 let (resp, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp, facts_resp.as_ref());
                 cites_checked += bc;
                 cites_ok += bo;
@@ -732,6 +748,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
                 } else if !facts_valid {
                     mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
+                } else if !profile_valid {
+                    mode2::instrumentation_outcome("entity profile instrumentation error: invalid response or citation".to_string())
                 } else if let Some(err) = &brief_b_error {
                     mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
                 } else {
@@ -748,6 +766,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                         &resp,
                         &brief_b,
                         facts_resp.as_ref(),
+                        profile_resp.as_ref(),
                         &mut acct,
                     )
                 };
@@ -772,6 +791,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         }
 
         global_lat.extend(conv_lat.iter().cloned());
+        global_profile_lat.extend(conv_profile_lat.iter().cloned());
         for (cat, tot) in &conv_totals {
             let e = cat_stats.entry(cat.clone()).or_insert(json!({"total":0,"r3":0,"r5":0,"r10":0}));
             e["total"] = json!(e["total"].as_u64().unwrap_or(0) + *tot as u64);
@@ -801,6 +821,10 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let mean = global_lat.iter().sum::<f64>() / global_lat.len().max(1) as f64;
     let p50 = global_lat.get(global_lat.len() / 2).copied().unwrap_or(0.0);
     let p95 = global_lat.get((global_lat.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
+    global_profile_lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let profile_mean = global_profile_lat.iter().sum::<f64>() / global_profile_lat.len().max(1) as f64;
+    let profile_p50 = global_profile_lat.get(global_profile_lat.len() / 2).copied().unwrap_or(0.0);
+    let profile_p95 = global_profile_lat.get((global_profile_lat.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
     let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors + arm_strict.instrument_errors + arm_full.instrument_errors;
     report["aggregate"] = json!({
         "categories": cat_stats,
@@ -813,6 +837,9 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         "latency_mean_ms": mean,
         "latency_p50_ms": p50,
         "latency_p95_ms": p95,
+        "profile_latency_mean_ms": profile_mean,
+        "profile_latency_p50_ms": profile_p50,
+        "profile_latency_p95_ms": profile_p95,
         "ingest_total_ms": ingest_total_ms,
         "store_bytes_total": store_bytes_total,
         "peak_rss_mb": peak_rss_kb as f64 / 1024.0,

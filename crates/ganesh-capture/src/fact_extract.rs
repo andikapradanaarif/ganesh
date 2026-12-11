@@ -109,8 +109,17 @@ fn load_sessions(parsed: &crate::args::Args) -> Result<Vec<SessionInput>, String
 fn extraction_prompt(session: &SessionInput) -> String {
     let passages: Vec<Value> = session.passages.iter().map(|(passage_id,text)| json!({"passage_id":passage_id,"text":text})).collect();
     json!({
-        "task": "Extract concise durable fact tuples. Every quote MUST be copied exactly and contiguously from the referenced passage; never paraphrase. Resolve relative dates against occurred_at. Return only JSON matching the requested schema.",
-        "schema": {"facts":[{"subject":"string","subject_aliases":["string"],"entity_kind":"person|project|org|place|tool|topic|other","predicate":"snake_case_verb_phrase","object_text":"concise canonical value","object_entity":"optional string or null","slot_cardinality":"single|multi","valid_from":"YYYY-MM-DD","passage_id":"exact passage_id from input","quote":"exact verbatim substring copied from that passage"}]},
+        "task": "Extract concise durable fact tuples for long-term memory. Every quote MUST be copied exactly and contiguously from its referenced passage; never paraphrase. Resolve relative dates against occurred_at. Return only JSON matching the requested schema.",
+        "extraction_rules": [
+            "Keep canonical person/actor names as subject; do not fragment possessive descriptions into separate people. Use User for first-person user statements in user/assistant dialogue.",
+            "For multi-slot episodic facts, write self-contained concise object_text preserving concrete specifics: what, where, with whom, why, item/title/brand/number/date.",
+            "Extract every distinct concrete place visited, activity/hobby/sport, event attended, item bought/made/gifted, book/music/media item, symbol/value, tool/gear/software preference, career/business action, and plan/goal.",
+            "In user-assistant dialogues, also extract concrete assistant-supplied reference facts such as recommended venues, resources, schedule entries, named items, colors, or attributes under the relevant topic/entity with tag assistant_ref.",
+            "Prefer clean reusable predicates such as visited, did_activity, attended_event, bought_item, created, read_book, uses_tool, prefers, lives_in, works_at, plans, and recommended rather than one-off verbose verb phrases.",
+            "Keep strict canonical single-slot facts for current beliefs and updates. Use multi-slot facts for episodic events, lists, and experiences.",
+            "Tags are optional but important semantic bridges: choose only applicable lowercase snake_case concepts from exercise, food, travel, hobbies, art, events, family, friends, work, career, purchases, books_media, health, music, preferences, beliefs, pets, residence, tools, plans, assistant_ref."
+        ],
+        "schema": {"facts":[{"subject":"string","subject_aliases":["string"],"entity_kind":"person|project|org|place|tool|topic|other","predicate":"snake_case_verb_phrase","object_text":"concise canonical value","object_entity":"optional string or null","slot_cardinality":"single|multi","valid_from":"YYYY-MM-DD","tags":["optional semantic concept"],"passage_id":"exact passage_id from input","quote":"exact verbatim substring copied from that passage","extra_quotes":[{"passage_id":"optional exact passage_id","quote":"optional exact verbatim substring"}]}]},
         "session_id": session.session_id,
         "occurred_at": session.occurred_at,
         "passages": passages,
@@ -147,7 +156,7 @@ fn command_processor(cmd: &str, session: &SessionInput) -> Result<(String,u64,u6
     let mut stdout_pipe = child.stdout.take().ok_or("missing stdout")?;
     let (tx,rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || { let mut v=Vec::new(); let r=stdout_pipe.read_to_end(&mut v).map(|_|v); let _=tx.send(r); });
-    let secs = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(180);
+    let secs = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(300);
     let deadline = std::time::Instant::now()+Duration::from_secs(secs);
     let status = loop {
         match child.try_wait().map_err(|e| format!("wait processor: {e}"))? {
@@ -181,7 +190,10 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
     let mut completion_tokens = 0u64;
     let mut last = String::new();
     for attempt in 0..4 {
-        let mut req = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout)).build()
+        let mut req = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(30))
+                .timeout_read(Duration::from_secs(timeout))
+                .build()
             .post(url).set("Content-Type","application/json").set("User-Agent","ganesh-capture/0.1");
         if let (Some(header), Some(session_id)) = (parsed.get("session-header"), parsed.get("session-id")) {
             req = req.set(header, session_id);
@@ -190,13 +202,30 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
         calls += 1;
         match req.send_json(make_body(with_format, with_effort)) {
             Ok(resp) => {
-                let v: Value = resp.into_json().map_err(|e| format!("parse openai response: {e}"))?;
+                let body = match resp.into_string() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        last = format!("reading openai response failed: {e}");
+                        std::thread::sleep(Duration::from_millis(retry_delay_ms(None, attempt)));
+                        continue;
+                    }
+                };
+                let v: Value = match serde_json::from_str(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let tail: String = body.chars().rev().take(120).collect::<String>().chars().rev().collect();
+                        last = format!("parse openai response failed: {e}; body_len={} tail={tail:?}", body.len());
+                        std::thread::sleep(Duration::from_millis(retry_delay_ms(None, attempt)));
+                        continue;
+                    }
+                };
                 prompt_tokens += v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
                 completion_tokens += v.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(c) = v["choices"][0]["message"]["content"].as_str() {
+                if let Some(c) = v["choices"][0]["message"]["content"].as_str().filter(|c| !c.is_empty()) {
                     return Ok((c.to_string(),calls,prompt_tokens,completion_tokens));
                 }
-                last = "response missing choices[0].message.content".into();
+                let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
+                last = format!("response missing choices[0].message.content; finish_reason={finish_reason}");
             }
             Err(ureq::Error::Status(400, resp)) if with_format || with_effort => {
                 let v = resp.into_json::<Value>().unwrap_or_else(|_| json!({}));
@@ -295,6 +324,35 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
             return Err("object_entity must be a string or null".into());
         }
     }
+    let tags: Vec<String> = match raw.get("tags") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) if arr.len() <= 8 && arr.iter().all(Value::is_string) => {
+            arr.iter().filter_map(Value::as_str).map(str::to_string).collect()
+        }
+        _ => return Err("tags must be an array of at most 8 strings".into()),
+    };
+    let mut supports = vec![json!({"passage_id": passage_id, "span_start": span_start, "span_end": span_end, "span_digest": span_digest})];
+    match raw.get("extra_quotes") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            if arr.len() > 2 { return Err("extra_quotes may add at most two additional supports".into()); }
+            for extra in arr {
+                let epid = extra["passage_id"].as_str().unwrap_or("").trim();
+                let equote = extra["quote"].as_str().unwrap_or("").trim();
+                if epid.is_empty() || equote.is_empty() { return Err("extra_quotes require passage_id and quote".into()); }
+                let Some((_, ptext)) = session.passages.iter().find(|(pid,_)| pid == epid) else {
+                    return Err(format!("extra quote passage_id {epid:?} is not present in session"));
+                };
+                let Some(estart) = ptext.find(equote) else {
+                    return Err("extra quote is not an exact verbatim substring of the referenced passage".into());
+                };
+                let eend = estart + equote.len();
+                supports.push(json!({"passage_id": epid, "span_start": estart, "span_end": eend, "span_digest": sha256_hex(equote.as_bytes())[..24]}));
+            }
+        }
+        _ => return Err("extra_quotes must be an array".into()),
+    }
+    if supports.len() > 3 { return Err("a fact may carry at most three supports".into()); }
     let idem_src = format!("{project}|{}|{subject}|{predicate}|{object_text}|{passage_id}|{span_start}|{span_end}", session.session_id);
     let idempotency_key = format!("fx-{}", &sha256_hex(idem_src.as_bytes())[..32]);
     let extractor = std::env::var("GANESH_FACT_EXTRACTOR_ID").unwrap_or_else(|_| extractor_default.to_string());
@@ -310,7 +368,8 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
         "slot_cardinality": cardinality,
         "valid_from": valid_from,
         "extractor_id": extractor,
-        "supports": [{"passage_id": passage_id, "span_start": span_start, "span_end": span_end, "span_digest": span_digest}],
+        "tags": tags,
+        "supports": supports,
     });
     let _ = (span_start, span_end, span_digest);
     Ok(ExtractedFact { fact })
@@ -360,6 +419,49 @@ fn post_fact(rest: &str, key: &str, fact: &Value) -> Result<String, String> {
         }
         Err(e) => Err(format!("fact write transport: {e}")),
     }
+}
+
+fn run_indexed_jobs<T, F, P>(len: usize, concurrency: usize, delay_ms: u64, job: F, on_panic: P) -> Vec<(usize, T)>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+    P: Fn() -> T + Sync,
+{
+    let mut out = Vec::new();
+    if concurrency == 1 || len == 0 {
+        for idx in 0..len {
+            if idx > 0 && delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
+            out.push((idx, job(idx)));
+        }
+        return out;
+    }
+    let workers = concurrency.min(len);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let next = &next;
+            let job = &job;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= len { break; }
+                    if !local.is_empty() && delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
+                    local.push((idx, job(idx)));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => out.extend(local),
+                Err(_) => out.push((usize::MAX, on_panic())),
+            }
+        }
+    });
+    out.sort_by_key(|(idx, _)| *idx);
+    out
 }
 
 pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i32 {
@@ -423,30 +525,13 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
     let delay_ms: u64 = parsed.get("rpm-delay-ms").and_then(|v|v.parse().ok()).unwrap_or(0);
     let concurrency: usize = parsed.get("concurrency").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8);
     totals.sessions_attempted = sessions.len() as u64;
-    let mut raw_results: Vec<(usize, ProcessorResult)> = Vec::new();
-    if concurrency == 1 {
-        for (idx, session) in sessions.iter().enumerate() {
-            if idx > 0 && delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
-            raw_results.push((idx, invoke_processor(parsed, session)));
-        }
-    } else {
-        let indexed: Vec<(usize, &SessionInput)> = sessions.iter().enumerate().collect();
-        for (chunk_idx, chunk) in indexed.chunks(concurrency).enumerate() {
-            if chunk_idx > 0 && delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
-            let mut chunk_results = Vec::new();
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (idx, session) in chunk {
-                    handles.push(scope.spawn(move || (*idx, invoke_processor(parsed, session))));
-                }
-                for h in handles {
-                    chunk_results.push(h.join().unwrap_or_else(|_| (usize::MAX, Err("extraction worker panicked".into()))));
-                }
-            });
-            raw_results.extend(chunk_results);
-        }
-        raw_results.sort_by_key(|(idx, _)| *idx);
-    }
+    let raw_results: Vec<(usize, ProcessorResult)> = run_indexed_jobs(
+        sessions.len(),
+        concurrency,
+        delay_ms,
+        |idx| invoke_processor(parsed, &sessions[idx]),
+        || Err("extraction worker panicked".into()),
+    );
     let mut all_facts = Vec::new();
     for (idx, result) in raw_results {
         if idx == usize::MAX { totals.sessions_failed += 1; session_errors.push(json!({"session_id":"unknown","error":"extraction worker panicked"})); continue; }
@@ -582,6 +667,65 @@ mod tests {
     }
 
     #[test]
+    fn extraction_work_queue_preserves_session_order_with_slow_job() {
+        let out = run_indexed_jobs(
+            7,
+            3,
+            0,
+            |idx| {
+                if idx == 0 { std::thread::sleep(Duration::from_millis(30)); }
+                idx
+            },
+            || usize::MAX,
+        );
+        assert_eq!(out.iter().map(|(idx, value)| (*idx, *value)).collect::<Vec<_>>(), (0..7).map(|i| (i, i)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn openai_processor_retries_truncated_response_body() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ganesh-fact-truncated-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = write_exe(&dir, "truncated_mock.py", r#"#!/usr/bin/env python3
+import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class H(BaseHTTPRequestHandler):
+    n = 0
+    def do_POST(self):
+        type(self).n += 1
+        self.rfile.read(int(self.headers.get('content-length', '0')))
+        if type(self).n == 1:
+            data = b'{"choices":[{"message":{"content":"truncated'
+        else:
+            content = json.dumps({'facts': []})
+            data = json.dumps({'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 3, 'completion_tokens': 2}}).encode()
+        self.send_response(200)
+        self.send_header('content-type', 'application/json')
+        self.send_header('content-length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def log_message(self, *args):
+        pass
+ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+"#);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut child = std::process::Command::new(server).arg(port.to_string()).spawn().unwrap();
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let args = crate::args::parse(&["--model".into(), "mock-model".into()], &[]).unwrap();
+        let session = SessionInput { session_id: "s".into(), occurred_at: "2026-01-02".into(), passages: vec![("p".into(), "Alice lives in Paris.".into())] };
+        let (raw, calls, pt, ct) = openai_processor(&args, &format!("http://127.0.0.1:{port}/v1/chat/completions"), &session).unwrap();
+        assert_eq!(raw, r#"{"facts": []}"#);
+        assert_eq!((calls, pt, ct), (2, 3, 2));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
     fn openai_processor_retries_response_format_and_retry_after() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("ganesh-fact-openai-{}-{nanos}", std::process::id()));
@@ -637,13 +781,36 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
     }
 
     #[test]
+    fn tags_and_extra_quotes_are_grounded_into_multiple_supports() {
+        let s = parse_session(r#"{"session_id":"s1","occurred_at":"2026-01-02","passages":[{"passage_id":"p1","text":"I ran five miles and ate oatmeal."},{"passage_id":"p2","text":"The run was five miles."}]}"#, "fixture").unwrap();
+        let mut t = Totals::default();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"User","predicate":"did_activity","object_text":"ran five miles and ate oatmeal","slot_cardinality":"multi","valid_from":"2026-01-02","tags":["Exercise","food"],"passage_id":"p1","quote":"I ran five miles and ate oatmeal","extra_quotes":[{"passage_id":"p2","quote":"The run was five miles"}]}]}"#, &mut t, "test-extractor").unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["tags"], json!(["Exercise", "food"]));
+        assert_eq!(facts[0]["supports"].as_array().unwrap().len(), 2);
+        assert_eq!(facts[0]["supports"][1]["passage_id"], "p2");
+    }
+
+    #[test]
+    fn malformed_tags_and_ungrounded_extra_quotes_fail_closed() {
+        let s = parse_session(r#"{"session_id":"s1","occurred_at":"2026-01-02","passages":[{"passage_id":"p1","text":"I ran five miles."}]}"#, "fixture").unwrap();
+        let mut t = Totals::default();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[
+          {"subject":"User","predicate":"did_activity","object_text":"ran","slot_cardinality":"multi","valid_from":"2026-01-02","tags":"exercise","passage_id":"p1","quote":"I ran five miles"},
+          {"subject":"User","predicate":"did_activity","object_text":"ran","slot_cardinality":"multi","valid_from":"2026-01-02","tags":["exercise"],"passage_id":"p1","quote":"I ran five miles","extra_quotes":[{"passage_id":"p1","quote":"paraphrased"}]}
+        ]}"#, &mut t, "test-extractor").unwrap();
+        assert!(facts.is_empty());
+        assert_eq!(t.locally_rejected, 2);
+    }
+
+    #[test]
     fn markdown_fence_is_stripped() {
         assert_eq!(strip_fence("```json\n{\"facts\":[]}\n```"), "{\"facts\":[]}");
     }
     fn write_header_capture_exe(dir: &std::path::Path, name: &str) -> String {
         write_exe(dir, name, r#"#!/usr/bin/env python3
 import json, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('content-length', '0')))
@@ -658,7 +825,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def log_message(self, *args):
         pass
-HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
 "#)
     }
 

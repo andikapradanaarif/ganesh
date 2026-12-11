@@ -11,7 +11,7 @@ use crate::store::{Store, StoreError};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
-fn phrase_tokens(text: &str) -> Vec<String> {
+pub(crate) fn phrase_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
@@ -27,7 +27,7 @@ fn phrase_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn phrase_contained(haystack: &[String], needle: &[String]) -> bool {
+pub(crate) fn phrase_contained(haystack: &[String], needle: &[String]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
@@ -39,7 +39,7 @@ fn fts_query(terms: &[String]) -> String {
         .join(" OR ")
 }
 
-fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
+pub(crate) fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
     // Fact visibility is deliberately support-derived rather than a second
     // fact-level audience/project policy. Recall therefore starts from durable
     // rows globally, but the authoritative support filter is evaluated before
@@ -79,7 +79,7 @@ pub(crate) fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<Has
     Ok(out)
 }
 
-fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashSet<(String, String)>, StoreError> {
+pub(crate) fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashSet<(String, String)>, StoreError> {
     let mut out = HashSet::new();
     if passage_ids.is_empty() {
         return Ok(out);
@@ -100,7 +100,7 @@ fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashS
     Ok(out)
 }
 
-fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>, StoreError> {
+pub(crate) fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>, StoreError> {
     let mut unique: Vec<String> = ids.to_vec();
     unique.sort();
     unique.dedup();
@@ -125,7 +125,7 @@ fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>
     Ok(out)
 }
 
-fn logical_slot(fact: &FactRow) -> (String, String, String) {
+pub(crate) fn logical_slot(fact: &FactRow) -> (String, String, String) {
     // Scope is intentionally excluded: scoped beliefs are overlays of the same
     // logical claim, not independent truths. The stored claim_slot retains its
     // durable scope suffix for write-time exact-slot lineage and auditing.
@@ -143,7 +143,7 @@ fn preference_profile_fact(fact: &FactRow) -> bool {
     PROFILE_CUES.iter().any(|cue| predicate.contains(cue) || object.contains(cue))
 }
 
-fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
+pub(crate) fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
     // Within one scoped read, scope specificity is the final tie-breaker: a
     // scoped correction is a partial override of the unscoped base belief,
     // not an equally general simultaneous claim. Facts in the exact same
@@ -154,7 +154,7 @@ fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
     (fact.valid_from_epoch, fact.authority, scoped_override)
 }
 
-fn valid_time_contains(fact: &FactRow, as_of_epoch: i64) -> bool {
+pub(crate) fn valid_time_contains(fact: &FactRow, as_of_epoch: i64) -> bool {
     if fact.valid_from_epoch > as_of_epoch {
         return false;
     }
@@ -166,7 +166,7 @@ fn valid_time_contains(fact: &FactRow, as_of_epoch: i64) -> bool {
     true
 }
 
-fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) -> bool {
+pub(crate) fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) -> bool {
     if !valid_time_contains(fact, as_of_epoch) {
         return false;
     }
@@ -202,14 +202,15 @@ pub fn search_facts(
     // substring false positives ("cat" in "concatenate") and any cross-project
     // alias leakage: entity rows outside caller projects are never loaded.
     let mut entity_hit_ids = HashSet::new();
+    let mut secondary_entity_hit_ids = HashSet::new();
     if !caller_projects.is_empty() {
         let marks = caller_projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT entity_id, canonical_name FROM entities WHERE project IN ({marks})");
+        let sql = format!("SELECT entity_id, project, canonical_name, entity_kind FROM entities WHERE project IN ({marks})");
         let mut stmt = store.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(caller_projects.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
         })?;
-        let mut entities: Vec<(String, String)> = rows.collect::<Result<Vec<_>, _>>()?;
+        let entities: Vec<(String, String, String, String)> = rows.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         let mut aliases: Vec<(String, String)> = Vec::new();
         let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE project IN ({marks})");
@@ -221,14 +222,50 @@ pub fn search_facts(
             aliases.push(row?);
         }
         drop(stmt);
-        for (id, name) in entities.drain(..) {
-            if phrase_contained(&query_tokens, &phrase_tokens(&name)) {
-                entity_hit_ids.insert(id);
+        for (id, _project, name, _) in &entities {
+            if phrase_contained(&query_tokens, &phrase_tokens(name)) {
+                entity_hit_ids.insert(id.clone());
             }
         }
         for (id, alias) in aliases {
             if phrase_contained(&query_tokens, &phrase_tokens(&alias)) {
                 entity_hit_ids.insert(id);
+            }
+        }
+
+        // First-person conversational queries refer to the user profile when
+        // no explicit person is named. Entity identity remains project-local;
+        // this only adds ranking/precision evidence for caller-visible rows.
+        let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"|"recommend"|"recommendation"|"suggest"|"suggestion"));
+        let explicit_person = entities.iter().any(|(id, _, _, kind)| entity_hit_ids.contains(id) && kind == "person" && !id.is_empty());
+        if first_person && !explicit_person {
+            for (id, _project, name, _) in &entities {
+                if name.eq_ignore_ascii_case("user") {
+                    entity_hit_ids.insert(id.clone());
+                }
+            }
+        }
+
+        // Project-local possessive and compound sub-entities are linked at a
+        // lower score than the primary entity. The check is token/contiguous-
+        // text based and never crosses caller-project boundaries.
+        for (base_id, base_project, base_name, _) in &entities {
+            if !entity_hit_ids.contains(base_id) {
+                continue;
+            }
+            let base = base_name.to_ascii_lowercase();
+            for (candidate_id, candidate_project, candidate_name, _) in &entities {
+                if candidate_id == base_id || candidate_project != base_project || entity_hit_ids.contains(candidate_id) {
+                    continue;
+                }
+                let candidate = candidate_name.to_ascii_lowercase();
+                let possessive = candidate.starts_with(&format!("{base}'s "))
+                    || candidate.starts_with(&format!("{base}s' "));
+                let compound = candidate.starts_with(&format!("{base} and "))
+                    || candidate.ends_with(&format!(" and {base}"));
+                if possessive || compound {
+                    secondary_entity_hit_ids.insert(candidate_id.clone());
+                }
             }
         }
     }
@@ -324,7 +361,9 @@ pub fn search_facts(
         }
         let caller_home_fact = caller_projects.iter().any(|project| project == &fact.project);
         let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
-            || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id));
+            || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
+            || secondary_entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| secondary_entity_hit_ids.contains(id));
         // Entity identity remains a precision filter only when the fact text
         // itself has no lexical overlap with the query. The object-text rescue
         // keeps values such as "olive oil at Costco" discoverable even when no
@@ -347,6 +386,10 @@ pub fn search_facts(
             || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
         {
             *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 100.0;
+        } else if secondary_entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| secondary_entity_hit_ids.contains(id))
+        {
+            *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 50.0;
         }
         // Exact object-text mention is a deterministic precision feature. BM25
         // is intentionally an OR recall mechanism, so without this signal a
@@ -419,7 +462,9 @@ pub fn search_facts(
     if fact_plan.intent == crate::search::plan::QueryIntent::PreferenceInference && !entity_hit_ids.is_empty() {
         for fact in facts.iter().filter(|f| admissible.contains(&f.fact_id)) {
             let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
-                || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id));
+                || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
+                || secondary_entity_hit_ids.contains(&fact.subject_entity_id)
+                || fact.object_entity_id.as_ref().is_some_and(|id| secondary_entity_hit_ids.contains(id));
             if entity_matched && preference_profile_fact(fact) {
                 *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 12.0;
             }
@@ -459,7 +504,7 @@ pub fn search_facts(
             .enumerate()
             .map(|(i, (fact, _, _))| {
                 let subject_name = names.get(&fact.subject_entity_id).cloned().unwrap_or_else(|| fact.subject_entity_id.clone());
-                let text = format!("{} {} {} ({})", subject_name, fact.predicate.replace('_', " "), fact.object_text, fact.valid_from);
+                let text = format!("{} {} {} [{}] ({})", subject_name, fact.predicate.replace('_', " "), fact.object_text, fact.tags.join(" "), fact.valid_from);
                 (i, text)
             })
             .collect();
@@ -533,6 +578,7 @@ pub fn search_facts(
             staleness_tier: fact.staleness_tier,
             scope: fact.scope,
             claim_slot: fact.claim_slot,
+            tags: fact.tags,
             fact_id: fact.fact_id,
             citations,
         })

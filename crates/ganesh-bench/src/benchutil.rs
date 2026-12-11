@@ -226,6 +226,114 @@ pub(crate) fn facts_search(rest: &str, key: &str, question: &str, top_k: usize, 
     post_json(rest, key, "/v1/facts/search", body).unwrap_or(json!({"status": "error", "facts": []}))
 }
 
+pub(crate) fn facts_profile(rest: &str, key: &str, question: &str, as_of: Option<&str>, max_facts_per_entity: usize) -> Value {
+    let mut body = json!({"query": question, "max_facts_per_entity": max_facts_per_entity});
+    if let Some(a) = as_of.filter(|s| !s.is_empty()) {
+        body["as_of"] = json!(a);
+    }
+    post_json(rest, key, "/v1/facts/profile", body).unwrap_or(json!({"status": "error", "entity_profiles": []}))
+}
+
+pub(crate) fn verify_profile_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
+    let mut checked = 0usize;
+    let mut ok = 0usize;
+    for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default() {
+        for category in profile["categories"].as_array().cloned().unwrap_or_default() {
+            for item in category["items"].as_array().cloned().unwrap_or_default() {
+                for token in item["citations"].as_array().cloned().unwrap_or_default() {
+                    let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
+                    checked += 1;
+                    if ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() {
+                        ok += 1;
+                    }
+                }
+            }
+        }
+    }
+    (checked, ok)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = text.chars().take(max_chars).collect::<String>();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Compact profiles for the reader without inventing or copying evidence. The
+/// endpoint order is already query-prioritized; this greedy deterministic
+/// projection keeps whole structured entries within an approximate character
+/// budget and preserves citation tokens for auditability.
+pub(crate) fn compact_entity_profiles(response: &Value, budget: usize) -> Vec<Value> {
+    let mut profiles = Vec::new();
+    let mut used = 24usize;
+    'profiles: for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default() {
+        let entity = profile["entity"].as_str().unwrap_or("");
+        let mut categories = Vec::new();
+        for category in profile["categories"].as_array().cloned().unwrap_or_default() {
+            let mut items = Vec::new();
+            for item in category["items"].as_array().cloned().unwrap_or_default() {
+                let compact = json!({
+                    "subject": truncate_chars(item["subject"].as_str().unwrap_or(""), 48),
+                    "predicate": item["predicate"].as_str().unwrap_or(""),
+                    "object": truncate_chars(item["object"].as_str().unwrap_or(""), 180),
+                    "valid_from": item["valid_from"].as_str().unwrap_or(""),
+                    "tags": item["tags"].as_array().cloned().unwrap_or_default(),
+                    "citations": item["citations"].as_array().cloned().unwrap_or_default(),
+                });
+                let cost = compact.to_string().len() + 24;
+                if used + cost > budget {
+                    break;
+                }
+                used += cost;
+                items.push(compact);
+            }
+            if !items.is_empty() {
+                categories.push(json!({"name": category["name"].as_str().unwrap_or(""), "items": items}));
+            }
+        }
+        if categories.is_empty() {
+            continue;
+        }
+        let compact_profile = json!({"entity": entity, "categories": categories});
+        used += entity.len() + 24;
+        if used > budget {
+            break 'profiles;
+        }
+        profiles.push(compact_profile);
+    }
+    // The greedy item accounting is intentionally conservative but approximate
+    // because category/entity envelopes add overhead. Enforce the hard outer
+    // bound by dropping tail items in reverse priority order; citations are
+    // never partially truncated.
+    while serde_json::to_string(&profiles).map(|x| x.len()).unwrap_or(0) > budget {
+        let mut removed = false;
+        'drop_tail: for profile in profiles.iter_mut().rev() {
+            if let Some(categories) = profile["categories"].as_array_mut() {
+                for category in categories.iter_mut().rev() {
+                    if let Some(items) = category["items"].as_array_mut() {
+                        if items.pop().is_some() {
+                            removed = true;
+                            break 'drop_tail;
+                        }
+                    }
+                }
+            }
+        }
+        if !removed {
+            break;
+        }
+        for profile in profiles.iter_mut() {
+            if let Some(categories) = profile["categories"].as_array_mut() {
+                categories.retain(|category| category["items"].as_array().is_some_and(|items| !items.is_empty()));
+            }
+        }
+        profiles.retain(|profile| profile["categories"].as_array().is_some_and(|categories| !categories.is_empty()));
+    }
+    profiles
+}
+
 pub(crate) fn verify_fact_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
     let mut checked = 0usize;
     let mut ok = 0usize;

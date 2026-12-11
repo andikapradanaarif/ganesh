@@ -53,7 +53,7 @@ fn spec(key: &str, object: &str, cardinality: &str, valid_from: &str, supports: 
         subject: "Alice".into(), subject_aliases: vec!["Al".into()], entity_kind: "person".into(),
         predicate: "lives_in".into(), object_text: object.into(), object_entity: None,
         object_entity_aliases: vec![], slot_cardinality: cardinality.into(),
-        valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(), supports,
+        valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(), tags: Vec::new(), supports,
     }
 }
 

@@ -105,11 +105,12 @@ pub(crate) fn resolve_or_create_entity_tx(
         id.clone()
     } else if alias_matches.len() == 1 {
         alias_matches[0].clone()
-    } else if alias_matches.len() > 1 {
-        return Err(invalid_fact(format!(
-            "alias {display:?} is ambiguous within project {project:?}; use the canonical entity name"
-        )));
     } else {
+        // Zero or several prior entities may carry this canonical string as
+        // an alias. Since there is no exact canonical owner, silently picking
+        // one of several alias owners would corrupt attribution. Creating the
+        // exact canonical entity is the deterministic non-merging resolution;
+        // future writes then hit the exact-canonical branch above.
         let id = entity_id_for(project, &canonical_norm);
         let now = crate::types::now_rfc3339();
         conn.execute(
@@ -175,7 +176,7 @@ fn fact_payload_hash(spec: &FactWriteSpec) -> String {
         .into_iter()
         .map(|(passage_id, start, end, digest)| serde_json::json!([passage_id, start, end, digest]))
         .collect();
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "project": spec.project,
         "scope": spec.scope,
         "subject": normalize_entity_key(&spec.subject),
@@ -191,6 +192,13 @@ fn fact_payload_hash(spec: &FactWriteSpec) -> String {
         "extractor_id": spec.extractor_id,
         "supports": supports,
     });
+    // Empty tags are the pre-M3.6-B write shape. Omitting them preserves
+    // replay compatibility for existing idempotency receipts; non-empty tags
+    // become part of payload identity only when they carry new information.
+    let tags = normalize_tags(&spec.tags);
+    if !tags.is_empty() {
+        payload["tags"] = serde_json::json!(tags);
+    }
     crate::citation::sha256_hex(payload.to_string().as_bytes())
 }
 
@@ -244,6 +252,7 @@ fn same_fact_identity(row: &FactRow, spec: &FactWriteSpec, subject_id: &str, obj
         && row.valid_from == spec.valid_from.as_deref().unwrap_or(&row.valid_from)
         && row.authority == spec.authority
         && row.extractor_id == spec.extractor_id
+        && row.tags == normalize_tags(&spec.tags)
 }
 
 pub(crate) fn fact_text_tx(conn: &Connection, fact_id: &str) -> Result<(String, String), StoreError> {
@@ -276,18 +285,19 @@ pub(crate) fn fact_text_tx(conn: &Connection, fact_id: &str) -> Result<(String, 
         }
     }
     let lexical = format!(
-        "{} {} {} {} {} {}",
+        "{} {} {} {} {} {} {}",
         subject,
         row.predicate,
         row.object_text,
         object_entity,
         row.scope,
+        row.tags.join(" "),
         aliases.join(" ")
     );
     let semantic = if object_entity.is_empty() {
-        format!("{} {} {}", subject, row.predicate.replace('_', " "), row.object_text)
+        format!("{} {} {} [{}]", subject, row.predicate.replace('_', " "), row.object_text, row.tags.join(" "))
     } else {
-        format!("{} {} {} ({})", subject, row.predicate.replace('_', " "), row.object_text, object_entity)
+        format!("{} {} {} ({}) [{}]", subject, row.predicate.replace('_', " "), row.object_text, object_entity, row.tags.join(" "))
     };
     Ok((lexical, semantic))
 }
@@ -380,7 +390,29 @@ fn merge_duplicate_into_fact_tx(
     now: &str,
 ) -> Result<(), StoreError> {
     insert_supports_tx(conn, &existing.fact_id, &normalized_spec.supports)?;
-    if existing.embedding.is_none() && fact_vector.is_some() {
+    let mut merged_tags = existing.tags.clone();
+    for tag in &normalized_spec.tags {
+        if !merged_tags.contains(tag) {
+            merged_tags.push(tag.clone());
+        }
+    }
+    merged_tags = normalize_tags(&merged_tags);
+    if merged_tags != existing.tags {
+        conn.execute(
+            "UPDATE facts SET tags = ?2 WHERE fact_id = ?1",
+            params![existing.fact_id, tags_blob(&merged_tags)],
+        )?;
+        // Tags participate in the derived semantic string, so a broadened tag
+        // union invalidates the old vector even when the canonical object was
+        // otherwise a duplicate. The replacement vector is still derived and
+        // does not rewrite the durable fact identity.
+        if let Some(vector) = fact_vector {
+            conn.execute(
+                "UPDATE facts SET embedding = ?2 WHERE fact_id = ?1",
+                params![existing.fact_id, encode_vector(vector)],
+            )?;
+        }
+    } else if existing.embedding.is_none() && fact_vector.is_some() {
         conn.execute(
             "UPDATE facts SET embedding = ?2 WHERE fact_id = ?1",
             params![existing.fact_id, fact_vector.map(encode_vector)],
@@ -507,7 +539,8 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
 
     let duplicate_texts = [normalized_spec.object_text.clone()];
     let duplicate_vector = crate::embed::embed_batch(&duplicate_texts).and_then(|v| v.into_iter().next());
-    let seed_semantic = format!("{} {} {}", normalized_spec.subject, normalized_spec.predicate.replace('_', " "), normalized_spec.object_text);
+    normalized_spec.tags = normalize_tags(&normalized_spec.tags);
+    let seed_semantic = format!("{} {} {} [{}]", normalized_spec.subject, normalized_spec.predicate.replace('_', " "), normalized_spec.object_text, normalized_spec.tags.join(" "));
     let fact_vector = crate::embed::embed_batch(&[seed_semantic]).and_then(|v| v.into_iter().next());
 
     let fact_id = fact_id_for(&spec.project, &spec.idempotency_key);
@@ -643,8 +676,8 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
            fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text,
            object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch,
            valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id,
-           staleness_tier, extractor_id, created_at, embedding
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,NULL,?13,?14,'active',NULL,'hot',?15,?16,?17)",
+           staleness_tier, extractor_id, created_at, embedding, tags
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,NULL,?13,?14,'active',NULL,'hot',?15,?16,?17,?18)",
         params![
             fact_id,
             spec.idempotency_key,
@@ -663,6 +696,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             spec.extractor_id,
             now,
             fact_vector.as_deref().map(encode_vector),
+            tags_blob(&spec.tags),
         ],
     )?;
     insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &fact_id, &payload_hash)?;
