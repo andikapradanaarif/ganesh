@@ -39,6 +39,18 @@ fn fts_query(terms: &[String]) -> String {
         .join(" OR ")
 }
 
+pub(crate) fn assertion_time_for_supports(
+    rows: &[(String, String)],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    fallback: &str,
+) -> String {
+    rows.iter()
+        .filter_map(|(_, revision)| eligible.get(revision).and_then(|meta| meta.occurred_at.as_deref()))
+        .max()
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 pub(crate) fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
     // Fact visibility is deliberately support-derived rather than a second
     // fact-level audience/project policy. Recall therefore starts from durable
@@ -236,7 +248,7 @@ pub fn search_facts(
         // First-person conversational queries refer to the user profile when
         // no explicit person is named. Entity identity remains project-local;
         // this only adds ranking/precision evidence for caller-visible rows.
-        let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"|"recommend"|"recommendation"|"suggest"|"suggestion"));
+        let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"));
         let explicit_person = entities.iter().any(|(id, _, _, kind)| entity_hit_ids.contains(id) && kind == "person" && !id.is_empty());
         if first_person && !explicit_person {
             for (id, _project, name, _) in &entities {
@@ -288,7 +300,7 @@ pub fn search_facts(
         .into_iter()
         .collect();
     let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
-    let mut valid_rows: Vec<(&FactRow, Vec<String>)> = Vec::new();
+    let mut valid_rows: Vec<(&FactRow, Vec<String>, String)> = Vec::new();
     for fact in &facts {
         if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
             continue;
@@ -297,9 +309,11 @@ pub fn search_facts(
             continue;
         }
         let mut citations = Vec::new();
+        let mut assertion_rows = Vec::new();
         if let Some(rows) = support_rows.get(&fact.fact_id) {
             for (passage, revision) in rows {
                 if eligible.contains_key(revision) {
+                    assertion_rows.push((passage.clone(), revision.clone()));
                     let token = crate::citation::token_for(passage);
                     if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
                         citations.push(token);
@@ -310,12 +324,12 @@ pub fn search_facts(
         if citations.is_empty() {
             continue;
         }
-        valid_rows.push((fact, citations));
+        valid_rows.push((fact, citations, assertion_time_for_supports(&assertion_rows, &eligible, &fact.valid_from)));
     }
 
     let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
     if !scope.is_empty() {
-        for (fact, _) in &valid_rows {
+        for (fact, _, _) in &valid_rows {
             if fact.slot_cardinality != "single" {
                 continue;
             }
@@ -331,9 +345,9 @@ pub fn search_facts(
                 .or_insert(dominance);
         }
     }
-    let belief_rows: Vec<(&FactRow, Vec<String>)> = valid_rows
+    let belief_rows: Vec<(&FactRow, Vec<String>, String)> = valid_rows
         .into_iter()
-        .filter(|(fact, _)| {
+        .filter(|(fact, _, _)| {
             scope.is_empty()
                 || fact.slot_cardinality != "single"
                 || overlay_best
@@ -355,7 +369,7 @@ pub fn search_facts(
     let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
     let query_content_terms: HashSet<String> = query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_string).collect();
     let mut admissible = HashSet::new();
-    for (fact, _) in &belief_rows {
+    for (fact, _, _) in &belief_rows {
         if !temporally_visible(fact, as_of_epoch, include_archived) {
             continue;
         }
@@ -478,13 +492,13 @@ pub fn search_facts(
         }
     }
 
-    let mut visible: Vec<(FactRow, f64, Vec<String>)> = Vec::new();
-    for (fact, citations) in &belief_rows {
+    let mut visible: Vec<(FactRow, f64, Vec<String>, String)> = Vec::new();
+    for (fact, citations, assertion) in &belief_rows {
         if !admissible.contains(&fact.fact_id) {
             continue;
         }
         let Some(score) = scores.get(&fact.fact_id).copied() else { continue };
-        visible.push(((*fact).clone(), score, citations.clone()));
+        visible.push(((*fact).clone(), score, citations.clone(), assertion.clone()));
     }
 
     if crate::rerank::available() && !visible.is_empty() {
@@ -496,13 +510,13 @@ pub fn search_facts(
                 .then(a.0.fact_id.cmp(&b.0.fact_id))
         });
         let top_n = visible.len().min(20);
-        let subject_ids: Vec<String> = visible.iter().take(top_n).map(|(f, _, _)| f.subject_entity_id.clone()).collect();
+        let subject_ids: Vec<String> = visible.iter().take(top_n).map(|(f, _, _, _)| f.subject_entity_id.clone()).collect();
         let names = entity_names(store, &subject_ids)?;
         let ranked: Vec<(usize, String)> = visible
             .iter()
             .take(top_n)
             .enumerate()
-            .map(|(i, (fact, _, _))| {
+            .map(|(i, (fact, _, _, _))| {
                 let subject_name = names.get(&fact.subject_entity_id).cloned().unwrap_or_else(|| fact.subject_entity_id.clone());
                 let text = format!("{} {} {} [{}] ({})", subject_name, fact.predicate.replace('_', " "), fact.object_text, fact.tags.join(" "), fact.valid_from);
                 (i, text)
@@ -532,7 +546,7 @@ pub fn search_facts(
     // recall or the display window. If query evidence recalls one member of a
     // contradictory slot, the non-recalled mate still contributes to status;
     // and top_k = 1 cannot hide the contradiction either.
-    let visible_ids: HashSet<String> = visible.iter().map(|(fact, _, _)| fact.fact_id.clone()).collect();
+    let visible_ids: HashSet<String> = visible.iter().map(|(fact, _, _, _)| fact.fact_id.clone()).collect();
     let mut conflict = false;
     for i in 0..belief_rows.len() {
         for j in i + 1..belief_rows.len() {
@@ -560,19 +574,20 @@ pub fn search_facts(
 
     let limit = top_k.clamp(1, 50);
     visible.truncate(limit);
-    let mut names_needed: Vec<String> = visible.iter().map(|(f, _, _)| f.subject_entity_id.clone()).collect();
+    let mut names_needed: Vec<String> = visible.iter().map(|(f, _, _, _)| f.subject_entity_id.clone()).collect();
     names_needed.sort();
     names_needed.dedup();
     let names = entity_names(store, &names_needed)?;
 
     let hits: Vec<FactHit> = visible
         .into_iter()
-        .map(|(fact, _, citations)| FactHit {
+        .map(|(fact, _, citations, asserted_at)| FactHit {
             subject: names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
             predicate: fact.predicate,
             object: fact.object_text,
             slot_cardinality: fact.slot_cardinality,
             valid_from: fact.valid_from,
+            asserted_at,
             valid_until: fact.valid_until,
             status: fact.status,
             staleness_tier: fact.staleness_tier,

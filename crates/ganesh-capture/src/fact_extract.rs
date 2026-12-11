@@ -16,9 +16,9 @@ const VALID_FACT_TAGS: &[&str] = &[
 ];
 
 const SINGLE_PREDICATES: &[&str] = &[
-    "lives_in", "moved_to", "works_at", "job_title", "role", "relationship_status", "marital_status",
-    "hometown", "birth_date", "birthday", "age", "current_location", "current_status", "current_plan",
-    "approval_policy", "deployment_mode",
+    "current_residence", "current_employer", "current_role", "current_job_title", "primary_role",
+    "relationship_status", "marital_status", "hometown", "birth_date", "birthday", "age",
+    "current_location", "current_status", "current_plan", "approval_policy", "deployment_mode",
 ];
 
 fn ontology_slot_cardinality(predicate: &str) -> &'static str {
@@ -142,9 +142,9 @@ fn extraction_prompt(session: &SessionInput) -> String {
             "Keep canonical person/actor names as subject; do not fragment possessive descriptions into separate people. Use User for first-person user statements in user/assistant dialogue.",
             "For multi-slot episodic facts, write self-contained concise object_text preserving concrete specifics: what, where, with whom, why, item/title/brand/number/date.",
             "Extract every distinct concrete place visited, activity/hobby/sport, event attended, item bought/made/gifted, book/music/media item, symbol/value, tool/gear/software preference, career/business action, and plan/goal.",
-            "In user-assistant dialogues, also extract concrete assistant-supplied reference facts such as recommended venues, resources, schedule entries, named items, colors, or attributes under the relevant topic/entity with tag assistant_ref.",
+            "In user-assistant dialogues, also extract concrete assistant-supplied reference facts such as recommended venues, resources, schedule entries, named items, colors, or attributes under the relevant topic/entity with tag assistant_ref. Assistant-supplied recommendations MUST NEVER use subject User with active predicate recommended. Use either subject Assistant + predicate recommended (naming User or the topic in object_text) or passive subject User + predicate was_recommended; both carry tag assistant_ref.",
             "Prefer clean reusable predicates such as visited, did_activity, attended_event, bought_item, created, read_book, uses_tool, prefers, lives_in, works_at, plans, and recommended rather than one-off verbose verb phrases.",
-            "Use slot_cardinality single only for relations with a true uniqueness constraint, such as lives_in, moved_to, works_at, job_title, role, relationship_status, marital_status, hometown, birth_date, birthday, age, or current_/primary_/favorite_/latest_ predicates. Use multi for episodic events, lists, experiences, preferences, recommendations, tools, plans, activities, purchases, pets, relationships, and every other repeatable relation.",
+            "Use slot_cardinality single only for relations with a true uniqueness constraint on the current/intrinsic slot: current_residence, current_employer, current_role, current_job_title, primary_role, relationship_status, marital_status, hometown, birth_date, birthday, age, approval_policy, deployment_mode, or current_/primary_/favorite_/favourite_/latest_ predicates. Historical or date-ranged jobs, roles, residences and moves are multi: use works_at/worked_at/lived_in/moved_to/role rather than swallowing concurrent or sequential episodes. Use multi for episodic events, lists, experiences, preferences, recommendations, tools, plans, activities, purchases, pets, relationships, and every other repeatable relation. Explicitly capture relationship/marital status, distinct concrete activities/hobbies/sports, books/media, purchases, and personal symbols/values.",
             "Tags are optional but important semantic bridges: choose only applicable lowercase snake_case concepts from exercise, food, travel, hobbies, art, events, family, friends, work, career, purchases, books_media, health, music, preferences, beliefs, pets, residence, tools, plans, assistant_ref."
         ],
         "schema": {"facts":[{"subject":"string","subject_aliases":["string"],"entity_kind":"person|project|org|place|tool|topic|other","predicate":"snake_case_verb_phrase","object_text":"concise canonical value","object_entity":"optional string or null","slot_cardinality":"single|multi","valid_from":"YYYY-MM-DD","tags":["optional semantic concept"],"passage_id":"exact passage_id from input","quote":"exact verbatim substring copied from that passage","extra_quotes":[{"passage_id":"optional exact passage_id","quote":"optional exact verbatim substring"}]}]},
@@ -342,10 +342,16 @@ fn normalized_entity_key(raw: &str) -> String {
 fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_default: &str) -> Result<ExtractedFact, String> {
     let get = |k: &str| raw[k].as_str().unwrap_or("").trim().to_string();
     let subject = get("subject");
-    let predicate = get("predicate")
+    let mut predicate = get("predicate")
         .chars()
         .map(|c| if c == ' ' || c == '-' { '_' } else { c.to_ascii_lowercase() })
         .collect::<String>();
+    let raw_has_assistant_ref = raw.get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().filter_map(Value::as_str).map(normalize_extracted_tag).any(|t| t == "assistant_ref"));
+    if raw_has_assistant_ref && subject.eq_ignore_ascii_case("user") && predicate == "recommended" {
+        predicate = "was_recommended".to_string();
+    }
     let object_text = get("object_text");
     let passage_id = get("passage_id");
     let quote = get("quote");
@@ -731,6 +737,16 @@ mod tests {
         assert_eq!(facts[1]["entity_kind"], "person");
         assert_eq!(facts[1]["predicate"], "likes_tea");
         assert_eq!(t.locally_valid, 2);
+    }
+
+    #[test]
+    fn assistant_user_recommendation_is_normalized_to_passive_attribution() {
+        let s = fixture();
+        let mut t = Totals::default();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"User","predicate":"recommended","object_text":"mint tea","slot_cardinality":"multi","valid_from":"2026-01-02","tags":["assistant_ref"],"passage_id":"p1","quote":"likes tea"}]}"#, &mut t, "test-extractor").unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["predicate"], "was_recommended");
+        assert_eq!(facts[0]["slot_cardinality"], "multi");
     }
 
     #[test]

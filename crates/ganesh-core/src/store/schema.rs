@@ -301,6 +301,7 @@ impl Store {
         // INSERT OR IGNORE makes the backfill idempotent; the CSV column
         // remains only the write-input compatibility representation.
         backfill_revision_audiences(&conn)?;
+        repair_pre_m36b_multi_timelines(&conn)?;
         // Tombstone-identity migration: pre-hardening tombstones carry no
         // digest/byte-length, so reimport exactness is unverifiable for them
         // and those ids stay burned (fail-closed). All later deletions record
@@ -404,6 +405,106 @@ pub(crate) fn sync_revision_audiences_tx(
             rusqlite::params![revision, project],
         )?;
     }
+    Ok(())
+}
+
+
+/// Idempotent repair for the pre-PR-#246 cardinality bug that applied
+/// singleton belief-revision transitions to episodic multi rows. Corrupted
+/// multi rows are restored as active open episodes. Rows that were already
+/// active and carry an explicit closed valid_until interval are legitimate
+/// episodic history and are deliberately preserved. Cross-cardinality
+/// duplicate folds from those databases cannot be split retroactively without
+/// re-extraction; this migration repairs timeline state only.
+fn repair_pre_m36b_multi_timelines(conn: &Connection) -> Result<(), StoreError> {
+    let done: Option<String> = conn.query_row(
+        "SELECT value FROM kv_meta WHERE key = 'multi_timeline_repaired_v1'",
+        [],
+        |row| row.get(0),
+    ).ok();
+    if done.as_deref() == Some("1") {
+        return Ok(());
+    }
+    // The migration is atomic: any failure partway through rolls back every
+    // row repair and audit write, so a crash cannot leave a half-repaired
+    // timeline with the completion marker unset (which would re-corrupt on
+    // the next open) or set (which would never heal).
+    conn.execute_batch("SAVEPOINT repair_multi_timelines")?;
+    let result = repair_pre_m36b_multi_timelines_inner(conn);
+    match result {
+        Ok(()) => {
+            conn.execute_batch("RELEASE repair_multi_timelines")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO repair_multi_timelines");
+            let _ = conn.execute_batch("RELEASE repair_multi_timelines");
+            Err(e)
+        }
+    }
+}
+
+fn repair_pre_m36b_multi_timelines_inner(conn: &Connection) -> Result<(), StoreError> {
+    let affected_slots: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT claim_slot FROM facts WHERE slot_cardinality = 'multi'
+             AND (status IN ('conflicted','superseded') OR supersedes_fact_id IS NOT NULL)"
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let changed = conn.execute(
+        "UPDATE facts SET status = 'active', supersedes_fact_id = NULL,
+            valid_until = NULL, valid_until_epoch = NULL, staleness_tier = 'hot'
+         WHERE slot_cardinality = 'multi'
+           AND (status IN ('conflicted','superseded') OR supersedes_fact_id IS NOT NULL)",
+        [],
+    )?;
+    if changed > 0 {
+        conn.execute(
+            "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![crate::types::now_iso(), "fact-timeline-repaired", "facts:multi", format!("repaired {changed} pre-M3.6-B corrupted multi rows")],
+        )?;
+    }
+    // Recompute singleton siblings in contaminated slots. A single call is
+    // sufficient because apply_belief_revision_tx reloads the complete slot.
+    for slot in affected_slots {
+        let single_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single'",
+            rusqlite::params![slot],
+            |row| row.get(0),
+        )?;
+        if single_count == 1 {
+            // apply_belief_revision_tx returns early for a lone single row
+            // (rows.len() <= 1), so a singleton contaminated by the old
+            // cross-cardinality bug would never heal through recomputation.
+            // A lone row has no competitors: active/open is the only correct
+            // state for it.
+            let healed = conn.execute(
+                "UPDATE facts SET status = 'active', valid_until = NULL, valid_until_epoch = NULL,
+                    supersedes_fact_id = NULL, staleness_tier = 'hot'
+                 WHERE claim_slot = ?1 AND slot_cardinality = 'single'
+                   AND (status IN ('conflicted','superseded') OR supersedes_fact_id IS NOT NULL)",
+                rusqlite::params![slot],
+            )?;
+            if healed > 0 {
+                conn.execute(
+                    "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![crate::types::now_iso(), "fact-timeline-repaired", format!("facts:{}", slot), format!("repaired {healed} lone contaminated singleton rows")],
+                )?;
+            }
+            continue;
+        }
+        let sql = format!("SELECT {} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single' ORDER BY valid_from_epoch, fact_id LIMIT 1", crate::facts::FACT_COLUMNS);
+        let row = conn.query_row(&sql, rusqlite::params![slot], crate::facts::fact_from_row).ok();
+        if let Some(row) = row {
+            crate::facts::timeline::apply_belief_revision_tx(conn, &row)?;
+        }
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('multi_timeline_repaired_v1', '1')",
+        [],
+    )?;
     Ok(())
 }
 

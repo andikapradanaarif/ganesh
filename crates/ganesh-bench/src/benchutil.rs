@@ -253,77 +253,229 @@ pub(crate) fn verify_profile_citations(rest: &str, key: &str, response: &Value) 
     (checked, ok)
 }
 
+
+/// Reader-visible entity profile compaction budget, shared by payload
+/// construction and post-compaction instrumentation so both measure the
+/// exact same bytes.
+pub(crate) const PROFILE_COMPACTION_BUDGET: usize = 4000;
+
+/// Count items in an endpoint (uncompacted) entity-profiles response.
+pub(crate) fn endpoint_profile_items(response: &Value) -> usize {
+    response["entity_profiles"].as_array().cloned().unwrap_or_default()
+        .iter()
+        .flat_map(|p| p["categories"].as_array().cloned().unwrap_or_default())
+        .map(|c| c["items"].as_array().map(|i| i.len()).unwrap_or(0))
+        .sum()
+}
+
+/// Count items in a compacted profile vector (the exact reader-visible shape).
+pub(crate) fn compacted_profile_items(compacted: &[Value]) -> usize {
+    compacted
+        .iter()
+        .flat_map(|p| p["categories"].as_array().cloned().unwrap_or_default())
+        .map(|c| c["items"].as_array().map(|i| i.len()).unwrap_or(0))
+        .sum()
+}
+
+/// Verify citations of the compacted reader-visible profile items. This is
+/// deliberately separate from endpoint verification: a citation that survives
+/// compaction must resolve through the real citation endpoint exactly like a
+/// passage citation.
+pub(crate) fn verify_compacted_profile_citations(rest: &str, key: &str, compacted: &[Value]) -> (usize, usize) {
+    let mut checked = 0usize;
+    let mut ok = 0usize;
+    for profile in compacted {
+        for category in profile["categories"].as_array().cloned().unwrap_or_default() {
+            for item in category["items"].as_array().cloned().unwrap_or_default() {
+                for token in item["citations"].as_array().cloned().unwrap_or_default() {
+                    let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
+                    checked += 1;
+                    if ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() {
+                        ok += 1;
+                    }
+                }
+            }
+        }
+    }
+    (checked, ok)
+}
+
+/// Accumulator for post-compaction profile instrumentation across one benchmark run.
+#[derive(Debug, Default)]
+pub(crate) struct ProfileCompactionTotals {
+    pub nonempty_queries: u64,
+    pub dropped_by_compaction: u64,
+    pub items_total: u64,
+    pub bytes: Vec<f64>,
+    pub citations_checked: u64,
+    pub citations_ok: u64,
+}
+
+impl ProfileCompactionTotals {
+    /// Measure one query. Compaction is deterministic, so the vector measured
+    /// here is byte-identical to the one `reader_payload_with_facts` embeds in
+    /// the reader payload for the same endpoint response.
+    pub(crate) fn record(&mut self, rest: &str, key: &str, endpoint_response: &Value, budget: usize) {
+        let endpoint_items = endpoint_profile_items(endpoint_response);
+        if endpoint_items == 0 {
+            return;
+        }
+        let compacted = compact_entity_profiles(endpoint_response, budget);
+        let compacted_items = compacted_profile_items(&compacted);
+        if compacted_items == 0 {
+            self.dropped_by_compaction += 1;
+        } else {
+            self.nonempty_queries += 1;
+        }
+        self.items_total += compacted_items as u64;
+        self.bytes.push(serde_json::to_string(&compacted).map(|s| s.len()).unwrap_or(0) as f64);
+        let (checked, ok) = verify_compacted_profile_citations(rest, key, &compacted);
+        self.citations_checked += checked as u64;
+        self.citations_ok += ok as u64;
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        let mut bytes = self.bytes.clone();
+        bytes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = bytes.iter().sum::<f64>() / bytes.len().max(1) as f64;
+        let p50 = bytes.get(bytes.len() / 2).copied().unwrap_or(0.0);
+        let max = bytes.last().copied().unwrap_or(0.0);
+        json!({
+            "profiles_nonempty_queries": self.nonempty_queries,
+            "profiles_dropped_by_compaction": self.dropped_by_compaction,
+            "compacted_profile_items_total": self.items_total,
+            "compacted_profile_bytes_mean": mean,
+            "compacted_profile_bytes_p50": p50,
+            "compacted_profile_bytes_max": max,
+            "post_compaction_profile_citations_checked": self.citations_checked,
+            "post_compaction_profile_citations_ok": self.citations_ok,
+        })
+    }
+}
+
+pub(crate) fn artifact_provenance() -> Value {
+    let git = |args: &[&str]| {
+        Command::new("git").args(args).output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    };
+    let digest = |name: &str| {
+        let path = sibling_binary(name);
+        std::fs::read(&path).map(|bytes| ganesh_core::citation::sha256_hex(&bytes)).unwrap_or_default()
+    };
+    json!({
+        "git_head": git(&["rev-parse", "HEAD"]),
+        "git_dirty": !git(&["status", "--porcelain"]).is_empty(),
+        "bench_binary_sha256": std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).map(|b| ganesh_core::citation::sha256_hex(&b)).unwrap_or_default(),
+        "server_binary_sha256": digest("ganesh-server"),
+        "mcp_binary_sha256": digest("ganesh-mcp"),
+        "capture_binary_sha256": digest("ganesh-capture"),
+    })
+}
+
 /// Compact profiles for the reader without inventing or copying evidence. The
 /// endpoint order is already query-prioritized; this greedy deterministic
 /// projection keeps whole structured entries within an approximate character
 /// budget and preserves citation tokens for auditability.
 pub(crate) fn compact_entity_profiles(response: &Value, budget: usize) -> Vec<Value> {
-    let mut profiles = Vec::new();
-    let mut used = 24usize;
-    'profiles: for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default() {
-        let entity = profile["entity"].as_str().unwrap_or("");
-        let mut categories = Vec::new();
-        for category in profile["categories"].as_array().cloned().unwrap_or_default() {
-            let mut items = Vec::new();
+    #[derive(Clone)]
+    struct Candidate {
+        entity: String,
+        category: String,
+        relevance_rank: usize,
+        sequence: usize,
+        value: Value,
+    }
+
+    let mut candidates = Vec::new();
+    let mut sequence = 0usize;
+    for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default().into_iter() {
+        let entity = profile["entity"].as_str().unwrap_or("").to_string();
+        for category in profile["categories"].as_array().cloned().unwrap_or_default().into_iter() {
+            let cat = category["name"].as_str().unwrap_or("").to_string();
             for item in category["items"].as_array().cloned().unwrap_or_default() {
                 let compact = json!({
                     "subject": item["subject"].as_str().unwrap_or(""),
                     "predicate": item["predicate"].as_str().unwrap_or(""),
                     "object": item["object"].as_str().unwrap_or(""),
                     "valid_from": item["valid_from"].as_str().unwrap_or(""),
+                    "asserted_at": item["asserted_at"].as_str().unwrap_or(""),
+                    "relevance_rank": item["relevance_rank"].as_u64().unwrap_or(0),
                     "tags": item["tags"].as_array().cloned().unwrap_or_default(),
                     "citations": item["citations"].as_array().cloned().unwrap_or_default(),
                 });
-                let cost = compact.to_string().len() + 24;
-                if used + cost > budget {
-                    continue;
-                }
-                used += cost;
-                items.push(compact);
+                candidates.push(Candidate {
+                    entity: entity.clone(),
+                    category: cat.clone(),
+                    relevance_rank: item["relevance_rank"].as_u64().filter(|&r| r > 0).unwrap_or(usize::MAX as u64) as usize,
+                    sequence,
+                    value: compact,
+                });
+                sequence += 1;
             }
-            if !items.is_empty() {
-                categories.push(json!({"name": category["name"].as_str().unwrap_or(""), "items": items}));
-            }
         }
-        if categories.is_empty() {
-            continue;
-        }
-        let compact_profile = json!({"entity": entity, "categories": categories});
-        used += entity.len() + 24;
-        if used > budget {
-            break 'profiles;
-        }
-        profiles.push(compact_profile);
     }
-    // The greedy item accounting is intentionally conservative but approximate
-    // because category/entity envelopes add overhead. Enforce the hard outer
-    // bound by dropping tail items in reverse priority order; citations are
-    // never partially truncated.
-    while serde_json::to_string(&profiles).map(|x| x.len()).unwrap_or(0) > budget {
-        let mut removed = false;
-        'drop_tail: for profile in profiles.iter_mut().rev() {
+    // Select globally by query relevance, not chronology. The endpoint already
+    // assigns rank before category regrouping; rank zero/absent is legacy data
+    // and falls behind explicitly ranked current responses.
+    candidates.sort_by(|a, b| {
+        a.relevance_rank.cmp(&b.relevance_rank)
+            .then(a.sequence.cmp(&b.sequence))
+    });
+
+    fn render(selected: &[Candidate]) -> Vec<Value> {
+        let mut out = Vec::<Value>::new();
+        let mut entity_positions = std::collections::HashMap::<String, usize>::new();
+        for item in selected {
+            let entity_pos = match entity_positions.get(&item.entity) {
+                Some(pos) => *pos,
+                None => {
+                    out.push(json!({"entity": item.entity, "categories": []}));
+                    entity_positions.insert(item.entity.clone(), out.len() - 1);
+                    out.len() - 1
+                }
+            };
+            let categories = out[entity_pos]["categories"].as_array_mut().expect("categories array");
+            let cat_pos = categories.iter().position(|c| c["name"].as_str().unwrap_or("") == item.category);
+            let cat_pos = match cat_pos {
+                Some(pos) => pos,
+                None => {
+                    categories.push(json!({"name": item.category, "items": []}));
+                    categories.len() - 1
+                }
+            };
+            categories[cat_pos]["items"].as_array_mut().expect("items array").push(item.value.clone());
+        }
+        // Presentation remains chronological inside each category; selection was
+        // already global-rank based, so reordering whole immutable items cannot
+        // truncate citations or alter the selection contract.
+        for profile in &mut out {
             if let Some(categories) = profile["categories"].as_array_mut() {
-                for category in categories.iter_mut().rev() {
+                categories.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+                for category in categories {
                     if let Some(items) = category["items"].as_array_mut() {
-                        if items.pop().is_some() {
-                            removed = true;
-                            break 'drop_tail;
-                        }
+                        items.sort_by(|a, b| a["valid_from"].as_str().unwrap_or("").cmp(b["valid_from"].as_str().unwrap_or("")));
                     }
                 }
             }
         }
-        if !removed {
-            break;
-        }
-        for profile in profiles.iter_mut() {
-            if let Some(categories) = profile["categories"].as_array_mut() {
-                categories.retain(|category| category["items"].as_array().is_some_and(|items| !items.is_empty()));
-            }
-        }
-        profiles.retain(|profile| profile["categories"].as_array().is_some_and(|categories| !categories.is_empty()));
+        out
     }
-    profiles
+
+    let mut selected: Vec<Candidate> = Vec::new();
+    for candidate in candidates {
+        let mut trial = selected.clone();
+        trial.push(candidate);
+        // Whole-item transactional fitting: if this item's complete JSON plus
+        // its entity/category envelopes crosses the hard byte bound, it is not
+        // selected at all. Lower-rank items are still tried afterward, and an
+        // already selected item is never evicted by a later envelope surprise.
+        if serde_json::to_string(&render(&trial)).map(|s| s.len()).unwrap_or(usize::MAX) <= budget {
+            selected = trial;
+        }
+    }
+    render(&selected)
 }
 
 pub(crate) fn verify_fact_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
@@ -478,6 +630,31 @@ mod tests {
         assert!(retained.iter().all(|i| !i["subject"].as_str().unwrap().ends_with('…') && !i["object"].as_str().unwrap().ends_with('…')));
         assert!(!retained.iter().any(|i| i["object"].as_str().unwrap() == long_object), "over-budget whole item must be dropped, not truncated");
         assert!(retained.iter().any(|i| i["object"] == "Paris"), "the intact fitting item remains complete");
+    }
+
+    #[test]
+    fn compact_entity_profiles_never_drops_profile_when_one_item_fits() {
+        let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"work","items":[
+            {"subject":"Alice","predicate":"uses_tool","object":"camera","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
+        ]}]}]});
+        let full = compact_entity_profiles(&response, 10000);
+        let exact_len = serde_json::to_string(&full).unwrap().len();
+        let compact = compact_entity_profiles(&response, exact_len);
+        assert!(!compact.is_empty());
+        assert!(serde_json::to_string(&compact).unwrap().len() <= exact_len);
+    }
+
+    #[test]
+    fn compact_entity_profiles_selects_query_relevant_items_before_chronology() {
+        let mut items = Vec::new();
+        for i in 0..55 {
+            let (obj, rank) = if i == 50 { ("books".to_string(), 1) } else { (format!("swimming {i}"), i + 2) };
+            items.push(json!({"subject":"Alice","predicate":"did_activity","object":obj,"valid_from":format!("2026-01-{:02}", (i%28)+1),"relevance_rank":rank,"tags":[],"citations":["abc"]}));
+        }
+        let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"activities","items":items}]}]});
+        let compact = compact_entity_profiles(&response, 1200);
+        let retained = compact.iter().flat_map(|p| p["categories"].as_array().unwrap().iter()).flat_map(|c| c["items"].as_array().unwrap().iter()).collect::<Vec<_>>();
+        assert!(retained.iter().any(|i| i["object"] == "books"), "rank-1 book item retained before earlier swimming chronology");
     }
 
     #[test]

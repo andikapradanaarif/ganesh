@@ -397,10 +397,10 @@ fn merge_duplicate_into_fact_tx(
     conn: &Connection,
     existing: &FactRow,
     normalized_spec: &FactWriteSpec,
-    fact_vector: Option<&[f32]>,
+    object_id: Option<&str>,
     payload_hash: &str,
     now: &str,
-) -> Result<(), StoreError> {
+) -> Result<Option<String>, StoreError> {
     insert_supports_tx(conn, &existing.fact_id, &normalized_spec.supports)?;
     let mut merged_tags = existing.tags.clone();
     for tag in &normalized_spec.tags {
@@ -409,18 +409,41 @@ fn merge_duplicate_into_fact_tx(
         }
     }
     merged_tags = normalize_tags(&merged_tags);
+    let mut metadata_changed = merged_tags != existing.tags;
     if merged_tags != existing.tags {
         conn.execute(
             "UPDATE facts SET tags = ?2 WHERE fact_id = ?1",
             params![existing.fact_id, tags_blob(&merged_tags)],
         )?;
-        // Tags participate in the derived semantic string, so a broadened tag
-        // union invalidates the old vector even when the canonical object was
-        // otherwise a duplicate. Reload the canonical row after the tag union
-        // and embed THAT post-merge text: the incoming write's pre-merge vector
-        // lacks tags carried only by the existing fact. Inference failure must
-        // retire the derived vector explicitly; leaving the old one in place
-        // would serve semantics for a fact text that no longer exists.
+    }
+    // Merge-time enrichment is one-way metadata completion: a previously
+    // unresolved object can gain its resolved entity, but an existing resolved
+    // object is never overwritten by a duplicate fold.
+    let post_merge_object_id = match (existing.object_entity_id.as_deref(), object_id) {
+        (None, Some(incoming)) => {
+            conn.execute(
+                "UPDATE facts SET object_entity_id = ?2 WHERE fact_id = ?1",
+                params![existing.fact_id, incoming],
+            )?;
+            metadata_changed = true;
+            Some(incoming.to_string())
+        }
+        (Some(existing_id), _) => Some(existing_id.to_string()),
+        (None, None) => None,
+    };
+    // Entity kind is monotonic metadata: a specific incoming kind upgrades the
+    // generic `other` bucket, but specific kinds are never overwritten sideways.
+    if normalized_spec.entity_kind != "other" {
+        conn.execute(
+            "UPDATE entities SET entity_kind = ?2 WHERE entity_id = ?1 AND entity_kind = 'other'",
+            params![existing.subject_entity_id, normalized_spec.entity_kind],
+        )?;
+    }
+    // Tags and object identity participate in the derived semantic string, so
+    // either change invalidates the old vector. Missing embeddings are repaired
+    // from the canonical post-merge row as well, never by stamping the incoming
+    // pre-merge vector onto a row whose tags/object metadata may differ.
+    if metadata_changed || existing.embedding.is_none() {
         let (_, merged_semantic) = fact_text_tx(conn, &existing.fact_id)?;
         let replacement = crate::embed::embed_batch(&[merged_semantic]).and_then(|mut vectors| {
             if vectors.len() == 1 { vectors.pop() } else { None }
@@ -436,11 +459,6 @@ fn merge_duplicate_into_fact_tx(
                 params![existing.fact_id],
             )?;
         }
-    } else if existing.embedding.is_none() && fact_vector.is_some() {
-        conn.execute(
-            "UPDATE facts SET embedding = ?2 WHERE fact_id = ?1",
-            params![existing.fact_id, fact_vector.map(encode_vector)],
-        )?;
     }
     // Closed historical intervals remain archived even when independent
     // evidence arrives later: the merge reinforces the historical belief, it
@@ -465,6 +483,56 @@ fn merge_duplicate_into_fact_tx(
         "fact-merged",
         &format!("merged duplicate write {} into {}", normalized_spec.idempotency_key, existing.fact_id),
     )?;
+    Ok(post_merge_object_id)
+}
+
+
+fn certify_fact_embedding_watermark_tx(conn: &Connection) -> Result<(), StoreError> {
+    if !crate::embed::available() {
+        return Ok(());
+    }
+    let active_dim = crate::embed::model_dim();
+    if active_dim == 0 {
+        return Ok(());
+    }
+    let active_model = crate::embed::model_hash();
+    let expected = format!("fact-semantic-v3|{active_model}");
+    let existing: Option<String> = conn.query_row(
+        "SELECT value FROM kv_meta WHERE key = 'fact_embed_text'",
+        [],
+        |row| row.get(0),
+    ).ok();
+    match existing.as_deref() {
+        // Already certified for this exact vector space and semantic format:
+        // O(1) fast path, no table scan on the hot write path.
+        Some(wm) if wm == expected => return Ok(()),
+        // A stale v1/v2 watermark certifies rows the incremental writer cannot
+        // vouch for. Never overwrite it here — the derived-index rebuild is
+        // the only path allowed to regenerate every row and re-certify.
+        Some(_) => return Ok(()),
+        None => {}
+    }
+    // The incremental path may only certify a store whose ENTIRE fact table
+    // is the row just written in this transaction. For any larger pre-existing
+    // table, one new valid embedding says nothing about the semantic format of
+    // the other rows, so certification stays with rebuild_index.
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM facts", [], |row| row.get(0))?;
+    if total != 1 {
+        return Ok(());
+    }
+    let bad: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM facts WHERE embedding IS NULL OR length(embedding) != ?1",
+        params![(active_dim * 4) as i64],
+        |row| row.get(0),
+    )?;
+    if bad == 0 {
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_embed_text', ?1)",
+            params![expected],
+        )?;
+        conn.execute("INSERT OR IGNORE INTO kv_meta (key, value) VALUES ('embed_dim', ?1)", params![active_dim.to_string()])?;
+        conn.execute("INSERT OR IGNORE INTO kv_meta (key, value) VALUES ('embed_model', ?1)", params![active_model])?;
+    }
     Ok(())
 }
 
@@ -503,18 +571,43 @@ fn numeric_identity_differs(a: &str, b: &str) -> bool {
 fn duplicate_match(
     rows: &[FactRow],
     spec: &FactWriteSpec,
+    object_id: Option<&str>,
+    valid_from_epoch: i64,
     duplicate_vector: Option<&[f32]>,
     object_vectors: Option<&[Vec<f32>]>,
 ) -> Option<FactRow> {
     let normalized = normalize_object_text(&spec.object_text);
+    let compatible = |row: &FactRow| {
+        // Resolved object identity is stronger than lexical or dense object
+        // similarity. Two explicitly different entities must never collapse
+        // into one memory merely because their display text is identical.
+        if let (Some(a), Some(b)) = (row.object_entity_id.as_deref(), object_id) {
+            if a != b {
+                return false;
+            }
+        }
+        // Equal valid-time rows are duplicate/reinforcement candidates. For an
+        // open singleton, later evidence is a reconfirmation of the existing
+        // onset, but earlier evidence must remain a distinct timeline row so
+        // belief revision can order the onset correctly. Open multi rows keep
+        // the established episodic reinforcement contract across dates.
+        if row.valid_from_epoch == valid_from_epoch {
+            return true;
+        }
+        if spec.slot_cardinality == "single" && row.valid_until_epoch.is_none() {
+            return valid_from_epoch > row.valid_from_epoch;
+        }
+        spec.slot_cardinality == "multi" && row.valid_until_epoch.is_none()
+    };
     for row in rows {
-        if normalize_object_text(&row.object_text) == normalized {
+        if compatible(row) && normalize_object_text(&row.object_text) == normalized {
             return Some(row.clone());
         }
     }
     if let (Some(newv), Some(old_vectors)) = (duplicate_vector, object_vectors) {
         for (row, oldv) in rows.iter().zip(old_vectors.iter()) {
-            if crate::embed::dot(newv, oldv) >= 0.92
+            if compatible(row)
+                && crate::embed::dot(newv, oldv) >= 0.92
                 && !numeric_identity_differs(&row.object_text, &spec.object_text)
             {
                 return Some(row.clone());
@@ -687,21 +780,24 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     let mut duplicate_target = duplicate_match(
         &same_time,
         &normalized_spec,
+        object_id.as_deref(),
+        valid_from_epoch,
         duplicate_vector.as_deref(),
         same_time_vectors.as_deref(),
     );
     if duplicate_target.is_none() {
-        duplicate_target = duplicate_match(&current, &normalized_spec, duplicate_vector.as_deref(), object_vectors.as_deref());
+        duplicate_target = duplicate_match(&current, &normalized_spec, object_id.as_deref(), valid_from_epoch, duplicate_vector.as_deref(), object_vectors.as_deref());
     }
     if let Some(existing) = duplicate_target {
-        merge_duplicate_into_fact_tx(
+        let merged_object_id = merge_duplicate_into_fact_tx(
             &tx,
             &existing,
             &normalized_spec,
-            fact_vector.as_deref(),
+            object_id.as_deref(),
             &payload_hash,
             &now,
         )?;
+        certify_fact_embedding_watermark_tx(&tx)?;
         tx.commit()?;
         store.note_content_mutation();
         return Ok(FactWriteReceipt {
@@ -709,7 +805,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             fact_id: existing.fact_id,
             idempotency_key: spec.idempotency_key.clone(),
             subject_entity_id: subject_id,
-            object_entity_id: object_id,
+            object_entity_id: merged_object_id,
             claim_slot,
         });
     }
@@ -748,6 +844,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     apply_belief_revision_tx(&tx, &inserted)?;
     refresh_fact_index_tx(&tx, &fact_id)?;
     audit_fact_tx(&tx, &fact_id, "fact-written", &format!("fact written in claim slot {claim_slot}"))?;
+    certify_fact_embedding_watermark_tx(&tx)?;
     tx.commit()?;
     store.note_content_mutation();
     Ok(FactWriteReceipt {

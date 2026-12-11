@@ -163,6 +163,8 @@ pub struct FactHit {
     pub object: String,
     pub slot_cardinality: String,
     pub valid_from: String,
+    #[serde(default)]
+    pub asserted_at: String,
     pub valid_until: Option<String>,
     pub status: String,
     pub staleness_tier: String,

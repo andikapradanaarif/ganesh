@@ -4,13 +4,14 @@
 
 use super::query::{
     dominance_key, entity_names, existing_citation_keys, logical_slot, phrase_tokens,
-    supports_by_fact, temporally_visible, valid_time_contains,
+    assertion_time_for_supports, supports_by_fact, temporally_visible, valid_time_contains,
 };
 use super::{fact_from_row, load_all_facts, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
 use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
 
-type ScoredProfileFact = (f64, FactRow, Vec<String>);
+type ScoredProfileFact = (f64, FactRow, Vec<String>, String, usize);
+type DedupedProfileFact = (FactRow, Vec<String>, String);
 type CategoryFacts = HashMap<&'static str, Vec<ScoredProfileFact>>;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -19,6 +20,10 @@ pub struct EntityProfileItem {
     pub predicate: String,
     pub object: String,
     pub valid_from: String,
+    #[serde(default)]
+    pub asserted_at: String,
+    #[serde(default)]
+    pub relevance_rank: usize,
     #[serde(default)]
     pub tags: Vec<String>,
     pub citations: Vec<String>,
@@ -114,7 +119,7 @@ fn visible_facts(
     scope: &str,
     include_archived: bool,
     candidate_entity_ids: Option<&HashSet<String>>,
-) -> Result<Vec<(FactRow, Vec<String>)>, StoreError> {
+) -> Result<Vec<(FactRow, Vec<String>, String)>, StoreError> {
     let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
     let facts: Vec<FactRow> = match candidate_entity_ids {
         Some(ids) => load_facts_for_entity_ids(store, ids)?,
@@ -139,9 +144,11 @@ fn visible_facts(
             continue;
         }
         let mut citations = Vec::new();
+        let mut assertion_rows = Vec::new();
         if let Some(rows) = support_rows.get(&fact.fact_id) {
             for (passage, revision) in rows {
                 if eligible.contains_key(revision) {
+                    assertion_rows.push((passage.clone(), revision.clone()));
                     let token = crate::citation::token_for(passage);
                     if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
                         citations.push(token);
@@ -152,13 +159,14 @@ fn visible_facts(
         if citations.is_empty() {
             continue;
         }
-        valid_rows.push((fact, citations));
+        let asserted_at = assertion_time_for_supports(&assertion_rows, &eligible, &fact.valid_from);
+        valid_rows.push((fact, citations, asserted_at));
     }
 
     // Scoped overlays dominate base beliefs exactly as in fact search.
     if !scope.is_empty() {
         let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
-        for (fact, _) in &valid_rows {
+        for (fact, _, _) in &valid_rows {
             if fact.slot_cardinality != "single" {
                 continue;
             }
@@ -172,7 +180,7 @@ fn visible_facts(
                 })
                 .or_insert(dominance);
         }
-        valid_rows.retain(|(fact, _)| {
+        valid_rows.retain(|(fact, _, _)| {
             fact.slot_cardinality != "single"
                 || overlay_best
                     .get(&logical_slot(fact))
@@ -182,7 +190,7 @@ fn visible_facts(
     // Belief-state resolution deliberately happens before display staleness:
     // an archived scoped correction can still suppress the older base belief.
     // Profiles then expose only active, display-visible rows.
-    valid_rows.retain(|(fact, _)| {
+    valid_rows.retain(|(fact, _, _)| {
         (fact.status == "active"
             || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
             && temporally_visible(fact, as_of_epoch, include_archived)
@@ -316,7 +324,7 @@ pub fn build_entity_profiles(
             }
         }
         let explicit_person = home_entities.iter().any(|e| ids.contains(&e.id) && e.kind == "person");
-        let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"|"recommend"|"recommendation"|"suggest"|"suggestion"));
+        let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"));
         if first_person && !explicit_person {
             for e in &home_entities {
                 if e.name.eq_ignore_ascii_case("user") {
@@ -334,7 +342,7 @@ pub fn build_entity_profiles(
     };
     let rows = visible_facts(store, caller_projects, as_of_epoch, as_of, scope, include_archived, candidate_ids.as_ref())?;
     let mut referenced_ids = HashSet::new();
-    for (fact, _) in &rows {
+    for (fact, _, _) in &rows {
         referenced_ids.insert(fact.subject_entity_id.clone());
         if let Some(id) = &fact.object_entity_id {
             referenced_ids.insert(id.clone());
@@ -357,7 +365,7 @@ pub fn build_entity_profiles(
         }
     }
     let explicit_person = entities.iter().any(|e| primary_ids.contains(&e.id) && e.kind == "person");
-    let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"|"recommend"|"recommendation"|"suggest"|"suggestion"));
+    let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"));
     if first_person && !explicit_person {
         for e in &entities {
             if e.name.eq_ignore_ascii_case("user") {
@@ -377,7 +385,7 @@ pub fn build_entity_profiles(
         .collect();
     primary_ids.retain(|id| !linked_ids.contains(id));
 
-    let names_needed: Vec<String> = rows.iter().map(|(f, _)| f.subject_entity_id.clone()).collect();
+    let names_needed: Vec<String> = rows.iter().map(|(f, _, _)| f.subject_entity_id.clone()).collect();
     let names = entity_names(store, &names_needed)?;
     let qwords = norm_words(query);
     let qvec = crate::embed::embed_query(query);
@@ -389,8 +397,8 @@ pub fn build_entity_profiles(
         let linked = linked_subentities(primary, &entities);
         ids.extend(linked.iter().map(|e| e.id.clone()));
         let idset: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let mut by_category: HashMap<&'static str, HashMap<String, (FactRow, Vec<String>)>> = HashMap::new();
-        for (fact, citations) in &rows {
+        let mut by_category: HashMap<&'static str, HashMap<String, DedupedProfileFact>> = HashMap::new();
+        for (fact, citations, asserted_at) in &rows {
             let matched = idset.contains(fact.subject_entity_id.as_str())
                 || fact.object_entity_id.as_deref().is_some_and(|id| idset.contains(id));
             if !matched {
@@ -408,7 +416,7 @@ pub fn build_entity_profiles(
             let entry = by_category.entry(category).or_default();
             entry
                 .entry(key)
-                .and_modify(|(old, old_cites)| {
+                .and_modify(|(old, old_cites, old_asserted)| {
                     if fact.valid_from_epoch > old.valid_from_epoch {
                         let mut merged = old_cites.clone();
                         for token in citations {
@@ -418,23 +426,25 @@ pub fn build_entity_profiles(
                         }
                         *old = fact.clone();
                         *old_cites = merged;
+                        if asserted_at.as_str() > old_asserted.as_str() { *old_asserted = asserted_at.clone(); }
                     } else {
                         for token in citations {
                             if !old_cites.contains(token) {
                                 old_cites.push(token.clone());
                             }
                         }
+                        if asserted_at.as_str() > old_asserted.as_str() { *old_asserted = asserted_at.clone(); }
                     }
                 })
-                .or_insert_with(|| (fact.clone(), citations.clone()));
+                .or_insert_with(|| (fact.clone(), citations.clone(), asserted_at.clone()));
         }
 
         // Apply the caller's bound per entity, not per category. Query-relevant
         // and recent facts win globally, then presentation regroups them by
         // category and orders entries chronologically.
-        let mut scored: Vec<(f64, &'static str, FactRow, Vec<String>)> = Vec::new();
+        let mut scored: Vec<(f64, &'static str, FactRow, Vec<String>, String)> = Vec::new();
         for (name, facts) in by_category {
-            for (fact, citations) in facts.into_values() {
+            for (fact, citations, asserted_at) in facts.into_values() {
                 let mut words = norm_words(&fact.predicate.replace('_', " "));
                 words.extend(norm_words(&fact.object_text));
                 words.extend(fact.tags.iter().cloned());
@@ -443,7 +453,7 @@ pub fn build_entity_profiles(
                     .zip(fact.embedding.as_deref())
                     .map(|(qv, blob)| crate::embed::dot_le_bytes(qv, blob).max(0.0) as f64 * 2.0)
                     .unwrap_or(0.0);
-                scored.push((lexical + dense, name, fact, citations));
+                scored.push((lexical + dense, name, fact, citations, asserted_at));
             }
         }
         scored.sort_by(|a, b| {
@@ -453,20 +463,22 @@ pub fn build_entity_profiles(
         });
         scored.truncate(max_facts);
         let mut grouped: CategoryFacts = HashMap::new();
-        for (score, name, fact, citations) in scored {
-            grouped.entry(name).or_default().push((score, fact, citations));
+        for (rank, (score, name, fact, citations, asserted_at)) in scored.into_iter().enumerate() {
+            grouped.entry(name).or_default().push((score, fact, citations, asserted_at, rank + 1));
         }
         let mut categories = Vec::new();
         for (name, mut rows) in grouped {
-            let relevance = rows.iter().map(|(score, _, _)| *score).sum::<f64>();
+            let relevance = rows.iter().map(|(score, _, _, _, _)| *score).sum::<f64>();
             rows.sort_by(|a, b| a.1.valid_from_epoch.cmp(&b.1.valid_from_epoch).then(a.1.fact_id.cmp(&b.1.fact_id)));
             let items = rows
                 .into_iter()
-                .map(|(_, fact, citations)| EntityProfileItem {
+                .map(|(_, fact, citations, asserted_at, relevance_rank)| EntityProfileItem {
                     subject: names.get(&fact.subject_entity_id).cloned().unwrap_or_else(|| fact.subject_entity_id.clone()),
                     predicate: fact.predicate,
                     object: fact.object_text,
                     valid_from: fact.valid_from,
+                    asserted_at,
+                    relevance_rank,
                     tags: fact.tags,
                     citations,
                 })

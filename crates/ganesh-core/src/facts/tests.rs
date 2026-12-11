@@ -1101,3 +1101,187 @@ fn ambiguous_alias_canonical_write_creates_and_reuses_exact_entity() {
     assert_eq!(subject2, canonical_id, "exact canonical owner must win over ambiguous aliases");
     assert_eq!(count(&store, "SELECT COUNT(*) FROM entities WHERE project = 'alpha'"), 3);
 }
+
+#[test]
+fn asserted_at_uses_visible_support_occurred_at_with_backdated_valid_from() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("assert-r", "assert", "alpha", "2023-10-30"), "Alice attended five sessions last year.");
+    let (pid, text) = passage(&store, "assert-r");
+    let mut f = spec("asserted-backdated", "five sessions last year", "multi", "2022-10-30", vec![support(&pid, &text, "five sessions last year")]);
+    f.predicate = "attended".into();
+    upsert_fact(&mut store, &f).unwrap();
+    let out = search_facts(&store, &projects(), "Alice sessions", "2023-10-31", "", false, 10).unwrap();
+    assert_eq!(out.facts[0].valid_from, "2022-10-30");
+    assert_eq!(out.facts[0].asserted_at, "2023-10-30");
+    let profile = crate::facts::profile::build_entity_profiles(&store, &projects(), "Alice sessions", "2023-10-31", "", false, 10).unwrap();
+    let item = profile.entity_profiles[0].categories.iter().flat_map(|c| c.items.iter()).next().unwrap();
+    assert_eq!(item.asserted_at, "2023-10-30");
+}
+
+#[test]
+fn first_person_profile_matching_is_pronoun_based_not_recommendation_based() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("fp-r", "fp", "alpha", "2026-01-01"), "User bought a Sony A7R IV camera.");
+    let (pid, text) = passage(&store, "fp-r");
+    let mut f = spec("fp-sony", "Sony A7R IV camera", "multi", "2026-01-01", vec![support(&pid, &text, "Sony A7R IV camera")]);
+    f.subject = "User".into();
+    f.subject_aliases = vec![];
+    f.predicate = "uses_tool".into();
+    f.tags = vec!["tools".into()];
+    upsert_fact(&mut store, &f).unwrap();
+    let mine = crate::facts::profile::build_entity_profiles(&store, &projects(), "Can you suggest some accessories that would complement my current photography setup?", "2026-01-15", "", false, 20).unwrap();
+    assert_eq!(mine.status, "ok");
+    assert!(mine.entity_profiles.iter().any(|p| p.entity == "User"));
+    assert!(mine.entity_profiles.iter().flat_map(|p| p.categories.iter()).flat_map(|c| c.items.iter()).any(|i| i.object.contains("Sony A7R IV")));
+    for query in ["What restaurant did John recommend?", "Suggest a book for Alice"] {
+        let out = crate::facts::profile::build_entity_profiles(&store, &projects(), query, "2026-01-15", "", false, 20).unwrap();
+        assert!(out.entity_profiles.is_empty(), "{query} must not inject User");
+    }
+}
+
+#[test]
+fn duplicate_merge_enriches_object_entity_kind_alias_tags_and_canonical_embedding() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("enrich-r", "enrich", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "enrich-r");
+    let sup = support(&pid, &text, "Alice lives in Paris");
+    let mut base = spec("enrich-base", "Paris", "multi", "2026-01-01", vec![sup.clone()]);
+    base.subject_aliases = vec![];
+    base.entity_kind = "other".into();
+    base.predicate = "lives_in".into();
+    upsert_fact(&mut store, &base).unwrap();
+    let mut enriched = spec("enrich-more", "Paris", "multi", "2026-01-01", vec![sup]);
+    enriched.subject_aliases = vec!["Ally".into()];
+    enriched.entity_kind = "person".into();
+    enriched.predicate = "lives_in".into();
+    enriched.object_entity = Some("Paris".into());
+    enriched.tags = vec!["residence".into()];
+    let receipt = upsert_fact(&mut store, &enriched).unwrap();
+    assert_eq!(receipt.status, "merged");
+    assert!(receipt.object_entity_id.is_some(), "receipt exposes post-merge object entity");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts WHERE object_entity_id IS NOT NULL AND tags LIKE '%residence%'"), 1);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM entities WHERE canonical_name = 'Alice' AND entity_kind = 'person'"), 1);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM entity_aliases WHERE alias_norm = 'ally'"), 1);
+}
+
+#[test]
+fn distinct_object_entities_never_merge_and_earlier_single_onset_is_distinct() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("obj-r", "obj", "alpha", "2026-01-01"), "Alice visited Paris. Alice lived in Paris.");
+    let (pid, text) = passage(&store, "obj-r");
+    let mut a = spec("obj-a", "Paris", "multi", "2026-01-01", vec![support(&pid, &text, "Alice visited Paris")]);
+    a.predicate = "visited".into();
+    a.object_entity = Some("Paris".into());
+    upsert_fact(&mut store, &a).unwrap();
+    let mut b = spec("obj-b", "Paris", "multi", "2026-01-01", vec![support(&pid, &text, "Alice visited Paris")]);
+    b.predicate = "visited".into();
+    b.object_entity = Some("City of Paris".into());
+    let rb = upsert_fact(&mut store, &b).unwrap();
+    assert_eq!(rb.status, "inserted", "distinct resolved object entities must not merge");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts WHERE predicate = 'visited'"), 2);
+
+    let mut later = spec("time-later", "Paris", "single", "2026-02-01", vec![support(&pid, &text, "Alice lived in Paris")]);
+    later.predicate = "current_residence".into();
+    upsert_fact(&mut store, &later).unwrap();
+    let mut earlier = spec("time-earlier", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lived in Paris")]);
+    earlier.predicate = "current_residence".into();
+    let re = upsert_fact(&mut store, &earlier).unwrap();
+    assert_eq!(re.status, "inserted", "earlier onset must not be swallowed by later open singleton");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts WHERE predicate = 'current_residence'"), 2);
+}
+
+#[test]
+fn incremental_fact_writes_certify_embedding_watermark_after_reopen() {
+    if !crate::embed::available() { return; }
+    let (d, mut store) = test_store();
+    imp(&mut store, entry("wm-inc-r", "wm-inc", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "wm-inc-r");
+    upsert_fact(&mut store, &spec("wm-inc", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    drop(store);
+    let reopened = Store::open(&d.path().join("facts.db")).unwrap();
+    assert!(!crate::store::fact_embeddings_need_rebuild(&reopened, crate::embed::model_dim(), &crate::embed::model_hash()));
+}
+
+#[test]
+fn incremental_write_never_certifies_preexisting_multirow_store() {
+    if !crate::embed::available() { return; }
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("wm-pre-r", "wm-pre", "alpha", "2026-01-01"), "Alice lives in Paris. Alice likes tea. Alice owns cameras.");
+    let (pid, text) = passage(&store, "wm-pre-r");
+    upsert_fact(&mut store, &spec("wm-pre-1", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    upsert_fact(&mut store, &spec("wm-pre-2", "tea", "multi", "2026-01-01", vec![support(&pid, &text, "Alice likes tea")])).unwrap();
+    // Simulate a legacy store: no semantic watermark at all, multiple rows.
+    store.conn.execute("DELETE FROM kv_meta WHERE key = 'fact_embed_text'", []).unwrap();
+    upsert_fact(&mut store, &spec("wm-pre-3", "cameras", "multi", "2026-01-01", vec![support(&pid, &text, "Alice owns cameras")])).unwrap();
+    assert!(
+        crate::store::kv_meta_get(&store, "fact_embed_text").is_none(),
+        "one incremental write must not certify a pre-existing multi-row table as fact-semantic-v3"
+    );
+    assert!(
+        crate::store::fact_embeddings_need_rebuild(&store, crate::embed::model_dim(), &crate::embed::model_hash()),
+        "missing watermark must still force rebuild certification"
+    );
+
+    // Same guard for a stale v1/v2 watermark: the incremental writer must
+    // leave it untouched rather than silently upgrading the certification.
+    store.conn.execute(
+        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_embed_text', 'fact-semantic-v1|legacy')", [],
+    ).unwrap();
+    upsert_fact(&mut store, &spec("wm-pre-4", "more tea", "multi", "2026-01-01", vec![support(&pid, &text, "Alice likes tea")])).unwrap();
+    assert_eq!(
+        crate::store::kv_meta_get(&store, "fact_embed_text").as_deref(),
+        Some("fact-semantic-v1|legacy"),
+        "stale watermark must be left for rebuild_index, never overwritten by an incremental write"
+    );
+}
+
+#[test]
+fn pre_m36b_corrupted_multi_rows_repair_once_and_closed_rows_are_preserved() {
+    let (d, mut store) = test_store();
+    imp(&mut store, entry("repair-r", "repair", "alpha", "2026-01-01"), "Alice visited Paris. Alice visited Berlin.");
+    let (pid, text) = passage(&store, "repair-r");
+    let mut a = spec("repair-a", "Paris", "multi", "2026-01-01", vec![support(&pid, &text, "Alice visited Paris")]);
+    a.predicate = "visited".into();
+    upsert_fact(&mut store, &a).unwrap();
+    let mut b = spec("repair-b", "Berlin", "multi", "2026-01-02", vec![support(&pid, &text, "Alice visited Berlin")]);
+    b.predicate = "visited".into();
+    upsert_fact(&mut store, &b).unwrap();
+    let fa: String = store.conn.query_row("SELECT fact_id FROM facts WHERE idempotency_key='repair-a'", [], |r| r.get(0)).unwrap();
+    let fb: String = store.conn.query_row("SELECT fact_id FROM facts WHERE idempotency_key='repair-b'", [], |r| r.get(0)).unwrap();
+    // A lone singleton in the SAME claim slot: the corrupted multi rows and
+    // this single row share predicate/project/subject/scope, so the slot is
+    // "affected" and the singleton was contaminated by the old cross-
+    // cardinality bug. rows.len() <= 1 inside apply_belief_revision_tx can
+    // never heal it, so the migration must repair it directly.
+    let mut single = spec("repair-single", "Lisbon", "single", "2026-01-01", vec![support(&pid, &text, "Alice visited Paris")]);
+    single.predicate = "visited".into();
+    upsert_fact(&mut store, &single).unwrap();
+    let fs: String = store.conn.query_row("SELECT fact_id FROM facts WHERE idempotency_key='repair-single'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 3);
+
+    store.conn.execute("UPDATE facts SET status='superseded', valid_until='2026-01-02', valid_until_epoch=1767225600, supersedes_fact_id=?2 WHERE fact_id=?1", params![fa, fb]).unwrap();
+    store.conn.execute("UPDATE facts SET valid_until='2026-01-03', valid_until_epoch=1767312000, staleness_tier='archived' WHERE fact_id=?1", params![fb]).unwrap();
+    store.conn.execute("UPDATE facts SET status='superseded', valid_until='2026-01-02', valid_until_epoch=1767225600, supersedes_fact_id=?2 WHERE fact_id=?1", params![fs, fa]).unwrap();
+    store.conn.execute("DELETE FROM kv_meta WHERE key='multi_timeline_repaired_v1'", []).unwrap();
+    drop(store);
+    let path = d.path().join("facts.db");
+    let store = Store::open(&path).unwrap();
+    let (status, until): (String, Option<String>) = store.conn.query_row("SELECT status, valid_until FROM facts WHERE fact_id=?1", params![fa], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(status, "active");
+    assert_eq!(until, None);
+    let (bstatus, buntil): (String, Option<String>) = store.conn.query_row("SELECT status, valid_until FROM facts WHERE fact_id=?1", params![fb], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(bstatus, "active");
+    assert_eq!(buntil.as_deref(), Some("2026-01-03"), "valid active closed multi rows are preserved");
+    let (sstatus, suntil, ssupersede): (String, Option<String>, Option<String>) = store.conn.query_row(
+        "SELECT status, valid_until, supersedes_fact_id FROM facts WHERE fact_id=?1", params![fs],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!(sstatus, "active", "lone contaminated singleton must be restored active");
+    assert_eq!(suntil, None);
+    assert_eq!(ssupersede, None);
+    let audits: i64 = count(&store, "SELECT COUNT(*) FROM audit_events WHERE event='fact-timeline-repaired'");
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM audit_events WHERE event='fact-timeline-repaired'"), audits, "second reopen is a no-op");
+}

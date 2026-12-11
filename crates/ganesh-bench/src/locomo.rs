@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
-const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v4";
+const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v5";
 
 fn sqlite_sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}{suffix}", path.display()))
@@ -182,6 +182,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let mut acct = mode2::ProviderAccounting::default();
     let mut arm_a = mode2::ArmStats::default();
     let mut arm_b = mode2::ArmStats::default();
+    let mut arm_facts_only = mode2::ArmStats::default();
     let mut arm_strict = mode2::ArmStats::default();
     let mut arm_full = mode2::ArmStats::default();
     let mut consolidation_rows: Vec<Value> = Vec::new();
@@ -204,6 +205,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let mut cat_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut global_lat: Vec<f64> = Vec::new();
     let mut global_profile_lat: Vec<f64> = Vec::new();
+    let mut profile_compaction = benchutil::ProfileCompactionTotals::default();
     let mut consolidated_cache_hits = 0usize;
     let mut ingest_total_ms = 0.0f64;
     let mut store_bytes_total = 0u64;
@@ -743,6 +745,9 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pc == po;
                     (Some(pr), valid)
                 } else { (None, true) };
+                if let Some(pr) = profile_resp.as_ref() {
+                    profile_compaction.record(&server.rest, "owner-key", pr, benchutil::PROFILE_COMPACTION_BUDGET);
+                }
                 let (resp, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp, facts_resp.as_ref());
                 cites_checked += bc;
                 cites_ok += bo;
@@ -775,7 +780,35 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 if arm_b.record_outcome(&label, adversarial, &out) {
                     failed_questions.insert((ci, qi));
                 }
+                let facts_only_out = if !resp_valid {
+                    mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
+                } else if !facts_valid {
+                    mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
+                } else if let Some(err) = &brief_b_error {
+                    mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
+                } else {
+                    mode2::evaluate_question_dual(
+                        m2,
+                        mode2::Mode2QuestionInput {
+                            question,
+                            gold_answer: &gold,
+                            is_adversarial: adversarial,
+                            category: &label,
+                            as_of: &max_date,
+                            session_id: route_session.as_deref(),
+                        },
+                        &resp,
+                        &brief_b,
+                        facts_resp.as_ref(),
+                        None,
+                        &mut acct,
+                    )
+                };
+                if arm_facts_only.record_outcome(&label, adversarial, &facts_only_out) {
+                    failed_questions.insert((ci, qi));
+                }
                 qa_rows[qi]["mode2"]["consolidated+verbatim"] = mode2::outcome_json(&out);
+                qa_rows[qi]["mode2"]["verbatim+facts-only"] = mode2::outcome_json(&facts_only_out);
             }
         }
 
@@ -827,7 +860,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let profile_mean = global_profile_lat.iter().sum::<f64>() / global_profile_lat.len().max(1) as f64;
     let profile_p50 = global_profile_lat.get(global_profile_lat.len() / 2).copied().unwrap_or(0.0);
     let profile_p95 = global_profile_lat.get((global_profile_lat.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
-    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors + arm_strict.instrument_errors + arm_full.instrument_errors;
+    let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors + arm_facts_only.instrument_errors + arm_strict.instrument_errors + arm_full.instrument_errors;
     report["aggregate"] = json!({
         "categories": cat_stats,
         "qa_total": qa_total,
@@ -848,6 +881,9 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         "citations_checked": cites_checked,
         "citations_ok": cites_ok,
     });
+    for (k, v) in profile_compaction.json().as_object().unwrap() {
+        report["aggregate"][k] = v.clone();
+    }
     if mode2_active {
         let accounting = acct.benchmark_json();
         for (k, v) in accounting.as_object().unwrap() {
@@ -858,6 +894,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             arms.insert("verbatim-only".into(), { let mut v=locomo_arm_json(&arm_a); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
         }
         if m2.reader.is_some() && m2.consolidator.is_some() {
+            arms.insert("verbatim+facts-only".into(), { let mut v=locomo_arm_json(&arm_facts_only); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
             arms.insert("consolidated+verbatim".into(), { let mut v=locomo_arm_json(&arm_b); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
         }
         if m2.strict_control {
@@ -874,6 +911,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             "notes": "verbatim-only is measured before consolidation writes; consolidated+verbatim is the same questions re-run after PR-2B direct consolidation. Cat-5 is always reported separately so 4-category paper comparisons cannot hide adversarial hallucinations.",
         });
     }
+    report["provenance"] = benchutil::artifact_provenance();
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
     if mode2_active && m2.reader.is_some() {
         let nonadv_a = arm_a.total - arm_a.adversarial_total;
