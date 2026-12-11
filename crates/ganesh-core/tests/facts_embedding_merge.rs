@@ -90,8 +90,66 @@ fn tag_merge_embeds_post_merge_text_and_unavailable_inference_nulls_vector() {
     }
     assert_eq!(test_single_fact_embedding(&store).as_deref(), Some(&[0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64][..]));
 
+    let food_merge = write_spec("merge-food", &["food"], passage_id, passage_text);
+    assert_eq!(upsert_fact(&mut store, &food_merge).unwrap().status, "merged");
+    let merge_text = {
+        let texts = backend.texts.lock().unwrap();
+        texts.iter()
+            .filter(|text| text.starts_with("Alice lives in Paris") && text.contains("exercise") && text.contains("food") && text.contains("health"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(merge_text.len(), 1, "duplicate merge must embed exactly one canonical post-merge fact text; saw {merge_text:?}");
+
     backend.available.store(false, Ordering::SeqCst);
-    let second_merge = write_spec("merge-food", &["food"], passage_id, passage_text);
-    assert_eq!(upsert_fact(&mut store, &second_merge).unwrap().status, "merged");
+    let unavailable_merge = write_spec("merge-pets", &["pets"], passage_id, passage_text);
+    assert_eq!(upsert_fact(&mut store, &unavailable_merge).unwrap().status, "merged");
     assert_eq!(test_single_fact_embedding(&store), None, "failed inference must retire the stale pre-merge embedding");
+
+    backend.available.store(true, Ordering::SeqCst);
+    backend.texts.lock().unwrap().clear();
+    store.rebuild_index().unwrap();
+    let rebuild_text = {
+        let texts = backend.texts.lock().unwrap();
+        texts.iter()
+            .filter(|text| text.starts_with("Alice lives in Paris") && text.contains('['))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rebuild_text.len(), 1, "rebuild must embed exactly one canonical fact text; saw {rebuild_text:?}");
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut fresh = Store::open(&dir2.path().join("facts.db")).unwrap();
+    fresh.import_snapshot(&e, text.as_bytes()).unwrap();
+    let passages2 = ganesh_core::store::revision_passages(&fresh, "merge-emb-r");
+    let (passage_id2, passage_text2) = (&passages2[0].0, &passages2[0].2);
+    backend.texts.lock().unwrap().clear();
+    upsert_fact(&mut fresh, &write_spec("fresh-all-tags", &["exercise", "food", "health", "pets"], passage_id2, passage_text2)).unwrap();
+    let initial_text = {
+        let texts = backend.texts.lock().unwrap();
+        texts.iter()
+            .filter(|text| text.starts_with("Alice lives in Paris") && text.contains('['))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(initial_text.len(), 1, "initial insert must embed exactly one canonical fact text; saw {initial_text:?}");
+    assert_eq!(initial_text[0], rebuild_text[0], "initial insert and rebuild must use the identical canonical semantic string byte-for-byte");
+    assert!(initial_text[0].contains("exercise") && initial_text[0].contains("food") && initial_text[0].contains("health") && initial_text[0].contains("pets"));
+
+    let dir3 = tempfile::tempdir().unwrap();
+    let mut merge_shape = Store::open(&dir3.path().join("facts.db")).unwrap();
+    merge_shape.import_snapshot(&e, text.as_bytes()).unwrap();
+    let passages3 = ganesh_core::store::revision_passages(&merge_shape, "merge-emb-r");
+    let (passage_id3, passage_text3) = (&passages3[0].0, &passages3[0].2);
+    backend.texts.lock().unwrap().clear();
+    upsert_fact(&mut merge_shape, &write_spec("fresh-merge-shape", &["exercise", "food", "health"], passage_id3, passage_text3)).unwrap();
+    let initial_merge_shape = {
+        let texts = backend.texts.lock().unwrap();
+        texts.iter()
+            .filter(|text| text.starts_with("Alice lives in Paris") && text.contains('['))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(initial_merge_shape.len(), 1);
+    assert_eq!(initial_merge_shape[0], merge_text[0], "initial insert and duplicate merge must use the identical canonical semantic string byte-for-byte");
 }

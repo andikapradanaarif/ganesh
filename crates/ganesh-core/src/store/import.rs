@@ -705,7 +705,7 @@ impl Store {
         // survive silently; use an explicit derived-text watermark and null
         // only the derived vector column when the format changes.
         let fact_text_version = crate::embed::model_hash();
-        let fact_watermark = format!("fact-semantic-v2|{fact_text_version}");
+        let fact_watermark = format!("fact-semantic-v3|{fact_text_version}");
         let stored_fact_watermark: Option<String> = self
             .conn
             .query_row("SELECT value FROM kv_meta WHERE key = 'fact_embed_text'", [], |r| r.get::<_, String>(0))

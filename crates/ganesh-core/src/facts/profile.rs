@@ -6,7 +6,7 @@ use super::query::{
     dominance_key, entity_names, existing_citation_keys, logical_slot, phrase_tokens,
     supports_by_fact, temporally_visible, valid_time_contains,
 };
-use super::{load_all_facts, unix_seconds_from_iso, FactRow};
+use super::{fact_from_row, load_all_facts, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
 use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
 
@@ -89,6 +89,23 @@ fn category_for(fact: &FactRow) -> &'static str {
     }
 }
 
+
+fn load_facts_for_entity_ids(store: &Store, entity_ids: &HashSet<String>) -> Result<Vec<FactRow>, StoreError> {
+    if entity_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids: Vec<String> = entity_ids.iter().cloned().collect();
+    ids.sort();
+    let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT {FACT_COLUMNS} FROM facts WHERE subject_entity_id IN ({marks}) OR object_entity_id IN ({marks})"
+    );
+    let params: Vec<String> = ids.iter().chain(ids.iter()).cloned().collect();
+    let mut stmt = store.conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), fact_from_row)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 fn visible_facts(
     store: &Store,
     caller_projects: &[String],
@@ -96,9 +113,13 @@ fn visible_facts(
     as_of: &str,
     scope: &str,
     include_archived: bool,
+    candidate_entity_ids: Option<&HashSet<String>>,
 ) -> Result<Vec<(FactRow, Vec<String>)>, StoreError> {
     let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
-    let facts = load_all_facts(store)?;
+    let facts: Vec<FactRow> = match candidate_entity_ids {
+        Some(ids) => load_facts_for_entity_ids(store, ids)?,
+        None => load_all_facts(store)?,
+    };
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
     let support_rows = supports_by_fact(store, &all_ids)?;
     let support_passage_ids: Vec<String> = support_rows
@@ -270,7 +291,48 @@ pub fn build_entity_profiles(
     // Visibility is established before entity metadata is loaded. Foreign
     // entity rows are unioned in only when a fact whose citations are already
     // visible references them, preserving the no-existence-oracle boundary.
-    let rows = visible_facts(store, caller_projects, as_of_epoch, as_of, scope, include_archived)?;
+    // Same-project profiles can be narrowed before the expensive support and
+    // citation-key scans: match only caller-home entity metadata, then scan
+    // just facts touching those IDs. Explicitly shared foreign revisions make
+    // entity visibility itself support-dependent, so that cross-project case
+    // deliberately keeps the conservative unfiltered visibility pass.
+    let eligible_preview = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
+    let has_foreign_visible_revision = eligible_preview.values().any(|meta| !caller_projects.iter().any(|p| p == &meta.project));
+    let candidate_ids = if has_foreign_visible_revision {
+        None
+    } else {
+        let home_entities = load_entities(store, caller_projects, &[])?;
+        let home_aliases = load_aliases(store, caller_projects, &[])?;
+        let query_tokens = phrase_tokens(query);
+        let mut ids = HashSet::new();
+        for e in &home_entities {
+            if crate::facts::query::phrase_contained(&query_tokens, &phrase_tokens(&e.name)) {
+                ids.insert(e.id.clone());
+            }
+        }
+        for (id, alias) in &home_aliases {
+            if crate::facts::query::phrase_contained(&query_tokens, &phrase_tokens(alias)) {
+                ids.insert(id.clone());
+            }
+        }
+        let explicit_person = home_entities.iter().any(|e| ids.contains(&e.id) && e.kind == "person");
+        let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"|"recommend"|"recommendation"|"suggest"|"suggestion"));
+        if first_person && !explicit_person {
+            for e in &home_entities {
+                if e.name.eq_ignore_ascii_case("user") {
+                    ids.insert(e.id.clone());
+                }
+            }
+        }
+        let linked: HashSet<String> = home_entities
+            .iter()
+            .filter(|e| ids.contains(&e.id))
+            .flat_map(|e| linked_subentities(e, &home_entities).into_iter().map(|linked| linked.id))
+            .collect();
+        ids.extend(linked);
+        Some(ids)
+    };
+    let rows = visible_facts(store, caller_projects, as_of_epoch, as_of, scope, include_archived, candidate_ids.as_ref())?;
     let mut referenced_ids = HashSet::new();
     for (fact, _) in &rows {
         referenced_ids.insert(fact.subject_entity_id.clone());
@@ -336,10 +398,11 @@ pub fn build_entity_profiles(
             }
             let category = category_for(fact);
             let key = format!(
-                "{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}",
                 category,
                 fact.subject_entity_id,
                 if negative_predicate_polarity(&fact.predicate) { "negative" } else { "positive" },
+                fact.predicate,
                 super::normalize_object_text(&fact.object_text),
             );
             let entry = by_category.entry(category).or_default();

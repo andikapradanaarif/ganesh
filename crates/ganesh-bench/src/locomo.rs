@@ -15,7 +15,8 @@ use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
 use std::time::Instant;
 
-const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v2";
+const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
+const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v3";
 
 fn sqlite_sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}{suffix}", path.display()))
@@ -450,7 +451,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             Some(crate::mode2::Transport::OpenAi { url, model, .. }) => format!("openai:{url}:{model}"),
             None => "none".to_string(),
         };
-        let cache_material = format!("{FACTS_EXTRACTOR_PROMPT_VERSION}|{sample_id}-{ingest_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
+        let cache_material = format!("{CONSOLIDATED_CACHE_WRITE_VERSION}|{FACTS_EXTRACTOR_PROMPT_VERSION}|{sample_id}-{ingest_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
         let chash = ganesh_core::citation::sha256_hex(cache_material.as_bytes());
         let ckey = format!("{sample_id}-{ingest_key}.facts-{}.db", &chash[..16]);
         let consolidated_cache = if cache_dir.is_empty() || m2.consolidate_profile != "facts" { None } else { Some(std::path::PathBuf::from(cache_dir).join(&ckey)) };
@@ -670,6 +671,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     &mode2consolidate::ConsolidationContext {
                         runtime: m2,
                         input_path: &consolidation_path,
+                        store_path: &db_path,
                         facts_sessions_dir: Some(&facts_dir),
                         project: sample_id,
                         rest: &server.rest,

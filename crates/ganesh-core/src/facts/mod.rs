@@ -140,9 +140,10 @@ pub fn normalize_tags(tags: &[String]) -> Vec<String> {
         while tag.starts_with('_') { tag.remove(0); }
         if !tag.is_empty() && !out.contains(&tag) {
             out.push(tag);
-            if out.len() == 8 { break; }
         }
     }
+    out.sort();
+    out.truncate(8);
     out
 }
 
@@ -294,4 +295,25 @@ pub(crate) fn entity_id_for(project: &str, canonical_norm: &str) -> String {
 
 pub(crate) fn encode_vector(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Aggregate durable fact rows by write-time cardinality and belief status.
+/// Benchmarks surface these counts directly so ontology regressions that
+/// conflict multi-valued facts are visible instead of being inferred from
+/// accuracy loss.
+pub fn cardinality_status_counts(store: &crate::store::Store) -> Result<(i64, i64, i64, i64), crate::store::StoreError> {
+    let mut out = (0, 0, 0, 0);
+    let mut stmt = store.conn.prepare("SELECT slot_cardinality, status, COUNT(*) FROM facts GROUP BY slot_cardinality, status")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+    for row in rows {
+        let (cardinality, status, count) = row?;
+        match (cardinality.as_str(), status.as_str()) {
+            ("single", "active") => out.0 += count,
+            ("single", "conflicted") => out.1 += count,
+            ("multi", "active") => out.2 += count,
+            ("multi", "conflicted") => out.3 += count,
+            _ => {}
+        }
+    }
+    Ok(out)
 }

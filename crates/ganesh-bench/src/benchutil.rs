@@ -253,14 +253,6 @@ pub(crate) fn verify_profile_citations(rest: &str, key: &str, response: &Value) 
     (checked, ok)
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut out = text.chars().take(max_chars).collect::<String>();
-    if text.chars().count() > max_chars {
-        out.push('…');
-    }
-    out
-}
-
 /// Compact profiles for the reader without inventing or copying evidence. The
 /// endpoint order is already query-prioritized; this greedy deterministic
 /// projection keeps whole structured entries within an approximate character
@@ -275,16 +267,16 @@ pub(crate) fn compact_entity_profiles(response: &Value, budget: usize) -> Vec<Va
             let mut items = Vec::new();
             for item in category["items"].as_array().cloned().unwrap_or_default() {
                 let compact = json!({
-                    "subject": truncate_chars(item["subject"].as_str().unwrap_or(""), 48),
+                    "subject": item["subject"].as_str().unwrap_or(""),
                     "predicate": item["predicate"].as_str().unwrap_or(""),
-                    "object": truncate_chars(item["object"].as_str().unwrap_or(""), 180),
+                    "object": item["object"].as_str().unwrap_or(""),
                     "valid_from": item["valid_from"].as_str().unwrap_or(""),
                     "tags": item["tags"].as_array().cloned().unwrap_or_default(),
                     "citations": item["citations"].as_array().cloned().unwrap_or_default(),
                 });
                 let cost = compact.to_string().len() + 24;
                 if used + cost > budget {
-                    break;
+                    continue;
                 }
                 used += cost;
                 items.push(compact);
@@ -463,6 +455,30 @@ pub(crate) fn bridge_fact_citations(rest: &str, key: &str, response: &Value, fac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn compact_entity_profiles_drops_overbudget_items_without_truncating_text() {
+        let long_subject = format!("{}-subject", "s".repeat(120));
+        let long_object = format!("{}-object", "o".repeat(500));
+        let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"work","items":[
+            {"subject":long_subject,"predicate":"uses_tool","object":long_object,"valid_from":"2026-01-01","tags":[],"citations":["abc"]},
+            {"subject":"Alice","predicate":"lives_in","object":"Paris","valid_from":"2026-01-01","tags":[],"citations":["def"]}
+        ]}]}]});
+        let compact = compact_entity_profiles(&response, 400);
+        let mut retained = Vec::new();
+        for profile in compact {
+            for category in profile["categories"].as_array().unwrap() {
+                for item in category["items"].as_array().unwrap() {
+                    retained.push(item.clone());
+                }
+            }
+        }
+        assert!(!retained.is_empty());
+        assert!(retained.iter().all(|i| !i["subject"].as_str().unwrap().ends_with('…') && !i["object"].as_str().unwrap().ends_with('…')));
+        assert!(!retained.iter().any(|i| i["object"].as_str().unwrap() == long_object), "over-budget whole item must be dropped, not truncated");
+        assert!(retained.iter().any(|i| i["object"] == "Paris"), "the intact fitting item remains complete");
+    }
 
     #[test]
     fn norm_text_collapses_case_and_whitespace() {

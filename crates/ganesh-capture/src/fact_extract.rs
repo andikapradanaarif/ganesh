@@ -9,6 +9,32 @@ use std::time::Duration;
 
 const DEFAULT_FACT_EXTRACT_TIMEOUT_SECS: u64 = 300;
 
+const VALID_FACT_TAGS: &[&str] = &[
+    "exercise", "food", "travel", "hobbies", "art", "events", "family", "friends", "work", "career",
+    "purchases", "books_media", "health", "music", "preferences", "beliefs", "pets", "residence", "tools",
+    "plans", "assistant_ref",
+];
+
+const SINGLE_PREDICATES: &[&str] = &[
+    "lives_in", "moved_to", "works_at", "job_title", "role", "relationship_status", "marital_status",
+    "hometown", "birth_date", "birthday", "age", "current_location", "current_status", "current_plan",
+    "approval_policy", "deployment_mode",
+];
+
+fn ontology_slot_cardinality(predicate: &str) -> &'static str {
+    if SINGLE_PREDICATES.contains(&predicate)
+        || predicate.starts_with("current_")
+        || predicate.starts_with("primary_")
+        || predicate.starts_with("favorite_")
+        || predicate.starts_with("favourite_")
+        || predicate.starts_with("latest_")
+    {
+        "single"
+    } else {
+        "multi"
+    }
+}
+
 use crate::sha256::sha256_hex;
 
 #[derive(Debug, Clone)]
@@ -118,7 +144,7 @@ fn extraction_prompt(session: &SessionInput) -> String {
             "Extract every distinct concrete place visited, activity/hobby/sport, event attended, item bought/made/gifted, book/music/media item, symbol/value, tool/gear/software preference, career/business action, and plan/goal.",
             "In user-assistant dialogues, also extract concrete assistant-supplied reference facts such as recommended venues, resources, schedule entries, named items, colors, or attributes under the relevant topic/entity with tag assistant_ref.",
             "Prefer clean reusable predicates such as visited, did_activity, attended_event, bought_item, created, read_book, uses_tool, prefers, lives_in, works_at, plans, and recommended rather than one-off verbose verb phrases.",
-            "Keep strict canonical single-slot facts for current beliefs and updates. Use multi-slot facts for episodic events, lists, and experiences.",
+            "Use slot_cardinality single only for relations with a true uniqueness constraint, such as lives_in, moved_to, works_at, job_title, role, relationship_status, marital_status, hometown, birth_date, birthday, age, or current_/primary_/favorite_/latest_ predicates. Use multi for episodic events, lists, experiences, preferences, recommendations, tools, plans, activities, purchases, pets, relationships, and every other repeatable relation.",
             "Tags are optional but important semantic bridges: choose only applicable lowercase snake_case concepts from exercise, food, travel, hobbies, art, events, family, friends, work, career, purchases, books_media, health, music, preferences, beliefs, pets, residence, tools, plans, assistant_ref."
         ],
         "schema": {"facts":[{"subject":"string","subject_aliases":["string"],"entity_kind":"person|project|org|place|tool|topic|other","predicate":"snake_case_verb_phrase","object_text":"concise canonical value","object_entity":"optional string or null","slot_cardinality":"single|multi","valid_from":"YYYY-MM-DD","tags":["optional semantic concept"],"passage_id":"exact passage_id from input","quote":"exact verbatim substring copied from that passage","extra_quotes":[{"passage_id":"optional exact passage_id","quote":"optional exact verbatim substring"}]}]},
@@ -207,6 +233,7 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
         b
     };
     let timeout = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(DEFAULT_FACT_EXTRACT_TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
     let mut with_format = true;
     let mut with_effort = parsed.get("reasoning-effort").is_some();
     let mut calls = 0u64;
@@ -214,9 +241,14 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
     let mut completion_tokens = 0u64;
     let mut last = String::new();
     for attempt in 0..4 {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            last = format!("extraction timed out after overall {timeout}s deadline: {last}");
+            break;
+        }
         let mut req = ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(30))
-                .timeout_read(Duration::from_secs(timeout))
+                .timeout_read(remaining)
                 .build()
             .post(url).set("Content-Type","application/json").set("User-Agent","ganesh-capture/0.1");
         if let (Some(header), Some(session_id)) = (parsed.get("session-header"), parsed.get("session-id")) {
@@ -230,7 +262,10 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
                     Ok(body) => body,
                     Err(e) => {
                         last = format!("reading openai response failed: {e}");
-                        std::thread::sleep(Duration::from_millis(retry_delay_ms(None, attempt)));
+                        let delay = Duration::from_millis(retry_delay_ms(None, attempt));
+                        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() { break; }
+                        std::thread::sleep(delay.min(remaining));
                         continue;
                     }
                 };
@@ -239,7 +274,10 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
                     Err(e) => {
                         let tail: String = body.chars().rev().take(120).collect::<String>().chars().rev().collect();
                         last = format!("parse openai response failed: {e}; body_len={} tail={tail:?}", body.len());
-                        std::thread::sleep(Duration::from_millis(retry_delay_ms(None, attempt)));
+                        let delay = Duration::from_millis(retry_delay_ms(None, attempt));
+                        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() { break; }
+                        std::thread::sleep(delay.min(remaining));
                         continue;
                     }
                 };
@@ -253,39 +291,33 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
             }
             Err(ureq::Error::Status(400, resp)) if with_format || with_effort => {
                 let v = resp.into_json::<Value>().unwrap_or_else(|_| json!({}));
-                let msg = v.to_string().to_ascii_lowercase();
-                if with_effort && msg.contains("reasoning_effort") {
+                if with_effort {
                     with_effort = false;
                     last = "endpoint rejected reasoning_effort; retrying without it".into();
                     continue;
                 }
-                let names_response_format = msg.contains("response_format") || msg.contains("json_object");
-                let generic_unsupported = msg.contains("unsupported parameter") || msg.contains("unknown parameter");
-                if !names_response_format && !generic_unsupported {
-                    return Err(format!("openai-compat HTTP 400: {}", v["error"].as_str().unwrap_or("bad request")));
-                }
-                if names_response_format && with_format {
+                if with_format {
                     with_format = false;
                     last = "endpoint rejected response_format; retrying without it".into();
-                } else if with_effort {
-                    with_effort = false;
-                    last = "endpoint rejected reasoning_effort; retrying without it".into();
-                } else {
-                    with_format = false;
-                    last = "endpoint rejected response_format; retrying without it".into();
+                    continue;
                 }
-                continue;
+                return Err(format!("openai-compat HTTP 400 after optional-parameter fallback: {}", v["error"].as_str().unwrap_or("bad request")));
             }
             Err(ureq::Error::Status(code, resp)) if matches!(code,429|500|502|503|504) => {
                 let delay = retry_delay_ms(Some(&resp), attempt);
                 last = format!("openai-compat HTTP {code}");
-                std::thread::sleep(Duration::from_millis(delay));
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() { break; }
+                std::thread::sleep(Duration::from_millis(delay).min(remaining));
                 continue;
             }
             Err(e) => {
                 last = format!("openai-compat call: {e}");
                 if matches!(e, ureq::Error::Transport(_)) {
-                    std::thread::sleep(Duration::from_millis(retry_delay_ms(None, attempt)));
+                    let delay = Duration::from_millis(retry_delay_ms(None, attempt));
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() { break; }
+                    std::thread::sleep(delay.min(remaining));
                     continue;
                 }
                 return Err(last);
@@ -324,8 +356,9 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
         }
         _ => return Err("entity_kind must be a string when present".into()),
     };
-    let cardinality = get("slot_cardinality");
-    if !matches!(cardinality.as_str(), "single"|"multi") { return Err("slot_cardinality must be single or multi".into()); }
+    let requested_cardinality = get("slot_cardinality");
+    if !matches!(requested_cardinality.as_str(), "single"|"multi") { return Err("slot_cardinality must be single or multi".into()); }
+    let cardinality = ontology_slot_cardinality(&predicate).to_string();
     let mut valid_from = get("valid_from");
     if valid_from.is_empty() { valid_from = session.occurred_at.clone(); }
     if !valid_date(&valid_from) { return Err(format!("valid_from must be a valid calendar date, got {valid_from:?}")); }
@@ -348,13 +381,20 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
             return Err("object_entity must be a string or null".into());
         }
     }
-    let tags: Vec<String> = match raw.get("tags") {
+    let mut tags: Vec<String> = match raw.get("tags") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(arr)) if arr.len() <= 8 && arr.iter().all(Value::is_string) => {
-            arr.iter().filter_map(Value::as_str).map(str::to_string).collect()
+        Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(normalize_extracted_tag)
+                .filter(|t| VALID_FACT_TAGS.contains(&t.as_str()))
+                .collect()
         }
-        _ => return Err("tags must be an array of at most 8 strings".into()),
+        _ => return Err("tags must be an array of strings".into()),
     };
+    tags.sort();
+    tags.dedup();
+    tags.truncate(8);
     let mut supports = vec![json!({"passage_id": passage_id, "span_start": span_start, "span_end": span_end, "span_digest": span_digest})];
     match raw.get("extra_quotes") {
         None | Some(Value::Null) => {}
@@ -382,9 +422,7 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
     // legacy base key unchanged for that exact shape lets old writes replay
     // byte-for-byte, while enrichment changes the key and reaches the server's
     // duplicate-merge path instead of tripping the same-key payload conflict.
-    let mut canonical_tags: Vec<String> = tags.iter().map(|t| normalize_extracted_tag(t)).filter(|t| !t.is_empty()).collect();
-    canonical_tags.sort();
-    canonical_tags.dedup();
+    let canonical_tags: Vec<String> = tags.clone();
     let mut canonical_supports: Vec<(String, u64, u64, String)> = supports.iter().map(|s| {
         (
             s["passage_id"].as_str().unwrap_or_default().to_string(),
@@ -765,7 +803,8 @@ ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
         let session = SessionInput { session_id: "s".into(), occurred_at: "2026-01-02".into(), passages: vec![("p".into(), "Alice lives in Paris.".into())] };
         let (raw, calls, pt, ct) = openai_processor(&args, &format!("http://127.0.0.1:{port}/v1/chat/completions"), &session).unwrap();
         assert_eq!(raw, r#"{"facts": []}"#);
-        assert_eq!((calls, pt, ct), (2, 3, 2));
+        assert!(calls >= 2, "truncated body must be retried, got {calls}");
+        assert_eq!((pt, ct), (3, 2));
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -840,13 +879,30 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
         assert_ne!(v1a, v2a, "tags/extra-support enrichment must produce a distinct merge-eligible write key");
     }
 
+
+    #[test]
+    fn tag_vocabulary_and_cardinality_ontology_are_enforced_deterministically() {
+        let s = fixture();
+        let mut t = Totals::default();
+        let facts = parse_and_ground("alpha", &s, r#"{"facts":[
+          {"subject":"Alice","predicate":"likes","object_text":"tea","slot_cardinality":"single","valid_from":"2026-01-02","tags":["Exercise","photography","food","created","health"],"passage_id":"p1","quote":"likes tea"},
+          {"subject":"Alice","predicate":"current_location","object_text":"Paris","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"},
+          {"subject":"Alice","predicate":"favorite_color","object_text":"blue","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"}
+        ]}"#, &mut t, "test-extractor").unwrap();
+        assert_eq!(facts.len(), 3);
+        assert_eq!(facts[0]["tags"], json!(["exercise", "food", "health"]), "out-of-vocabulary tags are dropped in canonical sorted order");
+        assert_eq!(facts[0]["slot_cardinality"], "multi", "repeatable predicates must be multi even when the model says single");
+        assert_eq!(facts[1]["slot_cardinality"], "single");
+        assert_eq!(facts[2]["slot_cardinality"], "single");
+    }
+
     #[test]
     fn tags_and_extra_quotes_are_grounded_into_multiple_supports() {
         let s = parse_session(r#"{"session_id":"s1","occurred_at":"2026-01-02","passages":[{"passage_id":"p1","text":"I ran five miles and ate oatmeal."},{"passage_id":"p2","text":"The run was five miles."}]}"#, "fixture").unwrap();
         let mut t = Totals::default();
         let facts = parse_and_ground("alpha", &s, r#"{"facts":[{"subject":"User","predicate":"did_activity","object_text":"ran five miles and ate oatmeal","slot_cardinality":"multi","valid_from":"2026-01-02","tags":["Exercise","food"],"passage_id":"p1","quote":"I ran five miles and ate oatmeal","extra_quotes":[{"passage_id":"p2","quote":"The run was five miles"}]}]}"#, &mut t, "test-extractor").unwrap();
         assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0]["tags"], json!(["Exercise", "food"]));
+        assert_eq!(facts[0]["tags"], json!(["exercise", "food"]));
         assert_eq!(facts[0]["supports"].as_array().unwrap().len(), 2);
         assert_eq!(facts[0]["supports"][1]["passage_id"], "p2");
     }

@@ -255,6 +255,22 @@ fn same_fact_identity(row: &FactRow, spec: &FactWriteSpec, subject_id: &str, obj
         && row.tags == normalize_tags(&spec.tags)
 }
 
+pub(crate) fn canonical_fact_semantic_text(
+    subject: &str,
+    predicate: &str,
+    object_text: &str,
+    object_entity: &str,
+    tags: &[String],
+) -> String {
+    let tags = normalize_tags(tags).join(" ");
+    let redundant_object_entity = !object_entity.is_empty() && object_entity.eq_ignore_ascii_case(object_text);
+    if object_entity.is_empty() || redundant_object_entity {
+        format!("{} {} {} [{}]", subject, predicate.replace('_', " "), object_text, tags)
+    } else {
+        format!("{} {} {} ({}) [{}]", subject, predicate.replace('_', " "), object_text, object_entity, tags)
+    }
+}
+
 pub(crate) fn fact_text_tx(conn: &Connection, fact_id: &str) -> Result<(String, String), StoreError> {
     let row = load_fact_tx(conn, fact_id)?.ok_or_else(|| invalid_fact(format!("fact {fact_id} disappeared during indexing")))?;
     let entity_name = |id: &str| -> Result<String, StoreError> {
@@ -294,11 +310,7 @@ pub(crate) fn fact_text_tx(conn: &Connection, fact_id: &str) -> Result<(String, 
         row.tags.join(" "),
         aliases.join(" ")
     );
-    let semantic = if object_entity.is_empty() {
-        format!("{} {} {} [{}]", subject, row.predicate.replace('_', " "), row.object_text, row.tags.join(" "))
-    } else {
-        format!("{} {} {} ({}) [{}]", subject, row.predicate.replace('_', " "), row.object_text, object_entity, row.tags.join(" "))
-    };
+    let semantic = canonical_fact_semantic_text(&subject, &row.predicate, &row.object_text, &object_entity, &row.tags);
     Ok((lexical, semantic))
 }
 
@@ -552,8 +564,6 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     let duplicate_texts = [normalized_spec.object_text.clone()];
     let duplicate_vector = crate::embed::embed_batch(&duplicate_texts).and_then(|v| v.into_iter().next());
     normalized_spec.tags = normalize_tags(&normalized_spec.tags);
-    let seed_semantic = format!("{} {} {} [{}]", normalized_spec.subject, normalized_spec.predicate.replace('_', " "), normalized_spec.object_text, normalized_spec.tags.join(" "));
-    let fact_vector = crate::embed::embed_batch(&[seed_semantic]).and_then(|v| v.into_iter().next());
 
     let fact_id = fact_id_for(&spec.project, &spec.idempotency_key);
     let now = crate::types::now_rfc3339();
@@ -569,6 +579,27 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         Some(name) => Some(resolve_or_create_entity_tx(&tx, &spec.project, name, &spec.object_entity_aliases, "other")?),
         None => None,
     };
+    let canonical_subject: String = tx.query_row(
+        "SELECT canonical_name FROM entities WHERE entity_id = ?1",
+        params![subject_id],
+        |r| r.get(0),
+    )?;
+    let canonical_object_entity = match object_id.as_deref() {
+        Some(id) => tx.query_row(
+            "SELECT canonical_name FROM entities WHERE entity_id = ?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        )?,
+        None => String::new(),
+    };
+    let initial_semantic = canonical_fact_semantic_text(
+        &canonical_subject,
+        &spec.predicate,
+        &spec.object_text,
+        &canonical_object_entity,
+        &normalized_spec.tags,
+    );
+    let fact_vector = crate::embed::embed_batch(&[initial_semantic]).and_then(|v| v.into_iter().next());
     let claim_slot = format!("{}|{}|{}|{}", spec.project, subject_id, spec.predicate, spec.scope);
 
     if let Some((mapped_fact_id, expected_hash)) = load_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key)? {
@@ -617,11 +648,11 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     }
 
     let sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND status IN ('active','conflicted') AND valid_until_epoch IS NULL
+        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = ?2 AND status IN ('active','conflicted') AND valid_until_epoch IS NULL
          ORDER BY valid_from_epoch DESC, authority DESC, fact_id ASC"
     );
     let mut stmt = tx.prepare(&sql)?;
-    let rows = stmt.query_map(params![claim_slot], fact_from_row)?;
+    let rows = stmt.query_map(params![claim_slot, normalized_spec.slot_cardinality], fact_from_row)?;
     let current: Vec<FactRow> = rows.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
@@ -639,11 +670,11 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     // ordering mirrors timeline canonicalization so legacy databases converge
     // on the surviving winner.
     let same_time_sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND valid_from_epoch = ?2
+        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND valid_from_epoch = ?2 AND slot_cardinality = ?3
          ORDER BY authority DESC, fact_id ASC"
     );
     let mut stmt = tx.prepare(&same_time_sql)?;
-    let rows = stmt.query_map(params![claim_slot, valid_from_epoch], fact_from_row)?;
+    let rows = stmt.query_map(params![claim_slot, valid_from_epoch, normalized_spec.slot_cardinality], fact_from_row)?;
     let same_time: Vec<FactRow> = rows.collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter(|row| row.valid_until_epoch != Some(row.valid_from_epoch))
@@ -708,7 +739,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             spec.extractor_id,
             now,
             fact_vector.as_deref().map(encode_vector),
-            tags_blob(&spec.tags),
+            tags_blob(&normalized_spec.tags),
         ],
     )?;
     insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &fact_id, &payload_hash)?;

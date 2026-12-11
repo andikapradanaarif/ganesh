@@ -485,7 +485,7 @@ pub fn fact_embeddings_need_rebuild(store: &Store, active_dim: usize, active_mod
     if facts == 0 || active_dim == 0 {
         return false;
     }
-    let expected = format!("fact-semantic-v2|{active_model}");
+    let expected = format!("fact-semantic-v3|{active_model}");
     if kv_meta_get(store, "fact_embed_text").as_deref() != Some(expected.as_str()) {
         return true;
     }

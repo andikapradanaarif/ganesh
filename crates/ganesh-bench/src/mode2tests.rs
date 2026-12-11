@@ -289,6 +289,38 @@ mod header_tests {
         assert!(!request.contains("authorization:"), "{request}");
     }
 
+
+    #[test]
+    fn openai_chat_reasoning_effort_falls_back_after_http_400() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let request = read_http_request(&mut stream);
+                let body = request.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                bodies.push(body);
+                let payload = if i == 0 {
+                    r#"{"error":{"message":"unsupported parameter reasoning_effort"}}"#
+                } else {
+                    r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#
+                };
+                let status = if i == 0 { "400 Bad Request" } else { "200 OK" };
+                let response = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", payload.len(), payload);
+                stream.write_all(response.as_bytes()).expect("write response");
+                stream.flush().expect("flush response");
+            }
+            bodies
+        });
+        let (content, prompt, completion) = openai_chat_with_delay_effort(&url, "m", None, "system", "user", 0, None, Some("low")).expect("400 reasoning_effort fallback");
+        assert_eq!((content.as_str(), prompt, completion), ("ok", 2, 1));
+        let bodies = server.join().expect("server");
+        assert!(bodies[0].contains("reasoning_effort"), "first request must include effort: {}", bodies[0]);
+        assert!(!bodies[1].contains("reasoning_effort"), "fallback request must omit effort: {}", bodies[1]);
+    }
+
     #[test]
     fn session_header_validation_rejects_auth_and_reserved_names() {
         assert!(validate_header_name("x-opencode-session", "--session-header").is_ok());
