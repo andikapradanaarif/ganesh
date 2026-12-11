@@ -335,6 +335,10 @@ fn invoke_processor(parsed: &crate::args::Args, session: &SessionInput) -> Resul
     }
 }
 
+fn normalized_entity_key(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
 fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_default: &str) -> Result<ExtractedFact, String> {
     let get = |k: &str| raw[k].as_str().unwrap_or("").trim().to_string();
     let subject = get("subject");
@@ -418,10 +422,12 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
     }
     if supports.len() > 3 { return Err("a fact may carry at most three supports".into()); }
     let mut idem_src = format!("{project}|{}|{subject}|{predicate}|{object_text}|{passage_id}|{span_start}|{span_end}", session.session_id);
-    // v1 cache writes knew nothing about tags or extra supports. Keeping the
-    // legacy base key unchanged for that exact shape lets old writes replay
-    // byte-for-byte, while enrichment changes the key and reaches the server's
-    // duplicate-merge path instead of tripping the same-key payload conflict.
+    // v1 cache writes knew nothing about tags, extra supports, or entity
+    // metadata. Keep the legacy base key unchanged for that exact default
+    // shape, but cover every other payload-bearing extraction field in the
+    // enrichment digest. Otherwise two model outputs can share the base key
+    // while differing only in object_entity, aliases, kind, or valid_from; those
+    // collisions otherwise trip the server's same-key/different-payload conflict.
     let canonical_tags: Vec<String> = tags.clone();
     let mut canonical_supports: Vec<(String, u64, u64, String)> = supports.iter().map(|s| {
         (
@@ -433,12 +439,32 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
     }).collect();
     canonical_supports.sort();
     canonical_supports.dedup();
-    if !canonical_tags.is_empty() || canonical_supports.len() > 1 {
-        let canonical = json!({"tags":canonical_tags,"supports":canonical_supports}).to_string();
+    let mut canonical_aliases: Vec<String> = aliases.iter().map(|a| normalized_entity_key(a)).filter(|a| !a.is_empty()).collect();
+    canonical_aliases.sort();
+    canonical_aliases.dedup();
+    let canonical_object_entity = raw.get("object_entity")
+        .and_then(Value::as_str)
+        .map(normalized_entity_key)
+        .filter(|v| !v.is_empty());
+    let extractor = std::env::var("GANESH_FACT_EXTRACTOR_ID").unwrap_or_else(|_| extractor_default.to_string());
+    let metadata_enriched = entity_kind != "other"
+        || !canonical_aliases.is_empty()
+        || canonical_object_entity.is_some()
+        || valid_from != session.occurred_at;
+    if !canonical_tags.is_empty() || canonical_supports.len() > 1 || metadata_enriched {
+        let canonical = json!({
+            "tags": canonical_tags,
+            "supports": canonical_supports,
+            "entity_kind": entity_kind,
+            "subject_aliases": canonical_aliases,
+            "object_entity": canonical_object_entity,
+            "slot_cardinality": cardinality,
+            "valid_from": valid_from,
+            "extractor_id": extractor,
+        }).to_string();
         idem_src.push_str(&format!("|enrichment:{}", sha256_hex(canonical.as_bytes())));
     }
     let idempotency_key = format!("fx-{}", &sha256_hex(idem_src.as_bytes())[..32]);
-    let extractor = std::env::var("GANESH_FACT_EXTRACTOR_ID").unwrap_or_else(|_| extractor_default.to_string());
     let fact = json!({
         "idempotency_key": idempotency_key,
         "project": project,
@@ -894,6 +920,25 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
         assert_eq!(facts[0]["slot_cardinality"], "multi", "repeatable predicates must be multi even when the model says single");
         assert_eq!(facts[1]["slot_cardinality"], "single");
         assert_eq!(facts[2]["slot_cardinality"], "single");
+    }
+
+
+    #[test]
+    fn payload_bearing_metadata_changes_idempotency_key_deterministically() {
+        let s = parse_session(r#"{"session_id":"s1","occurred_at":"2026-01-02","passages":[{"passage_id":"p1","text":"I visited Saks."}]}"#, "fixture").unwrap();
+        let mut t = Totals::default();
+        let base = r#"{"facts":[{"subject":"User","predicate":"visited","object_text":"Saks","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"p1","quote":"I visited Saks"}]}"#;
+        let base_key = parse_and_ground("alpha", &s, base, &mut t, "test-extractor").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+        for raw in [
+            r#"{"facts":[{"subject":"User","predicate":"visited","object_text":"Saks","object_entity":"Saks","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"p1","quote":"I visited Saks"}]}"#,
+            r#"{"facts":[{"subject":"User","entity_kind":"person","predicate":"visited","object_text":"Saks","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"p1","quote":"I visited Saks"}]}"#,
+            r#"{"facts":[{"subject":"User","predicate":"visited","object_text":"Saks","slot_cardinality":"multi","valid_from":"2026-01-01","passage_id":"p1","quote":"I visited Saks"}]}"#,
+        ] {
+            let key = parse_and_ground("alpha", &s, raw, &mut t, "test-extractor").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+            assert_ne!(key, base_key, "metadata that changes write payload must not collide with the base extraction key");
+            let replay = parse_and_ground("alpha", &s, raw, &mut t, "test-extractor").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+            assert_eq!(key, replay, "canonical metadata key must be deterministic");
+        }
     }
 
     #[test]

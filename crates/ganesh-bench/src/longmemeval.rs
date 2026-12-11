@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
-const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v3";
+const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v4";
 
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
