@@ -472,6 +472,34 @@ pub fn embedding_integrity_counts(store: &Store, active_dim: usize) -> (i64, i64
     (missing, malformed)
 }
 
+/// Whether durable fact embeddings need a derived-index rebuild for the
+/// active embedder. A nonempty fact table is valid only when the semantic-text
+/// watermark matches the active vector space AND every row has a complete,
+/// correctly sized vector; passage-level watermarks say nothing about this
+/// independent durable table.
+pub fn fact_embeddings_need_rebuild(store: &Store, active_dim: usize, active_model: &str) -> bool {
+    let facts: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
+        .unwrap_or(0);
+    if facts == 0 || active_dim == 0 {
+        return false;
+    }
+    let expected = format!("fact-semantic-v2|{active_model}");
+    if kv_meta_get(store, "fact_embed_text").as_deref() != Some(expected.as_str()) {
+        return true;
+    }
+    let bad: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM facts WHERE embedding IS NULL OR length(embedding) != ?1",
+            params![(active_dim * 4) as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    bad > 0
+}
+
 /// Token-boundary exact replacement: only occurrences delimited by
 /// non-token characters count, so key-alpha does not rewrite inside
 /// key-alphabet or xkey-alpha.

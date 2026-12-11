@@ -744,6 +744,119 @@ fn entity_profile_withdraws_when_support_is_revoked() {
     assert!(out.entity_profiles.is_empty());
 }
 
+
+
+
+#[test]
+fn v1_write_then_v2_enrichment_with_distinct_key_merges_supports_and_tags() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("enrich-r1", "enrich-a", "alpha", "2026-01-01"), "Alice ran five miles.");
+    imp(&mut store, entry("enrich-r2", "enrich-b", "alpha", "2026-01-01"), "Alice ran five miles again.");
+    let (p1, t1) = passage(&store, "enrich-r1");
+    let (p2, t2) = passage(&store, "enrich-r2");
+    let mut v1 = spec("extract-v1-key", "ran five miles", "multi", "2026-01-01", vec![support(&p1, &t1, "Alice ran five miles")]);
+    v1.predicate = "did_activity".into();
+    let first = upsert_fact(&mut store, &v1).unwrap();
+    assert_eq!(first.status, "inserted");
+
+    let mut v2 = spec("extract-v2-enriched-key", "ran five miles", "multi", "2026-01-01", vec![
+        support(&p1, &t1, "Alice ran five miles"),
+        support(&p2, &t2, "Alice ran five miles"),
+    ]);
+    v2.predicate = "did_activity".into();
+    v2.tags = vec!["exercise".into()];
+    let second = upsert_fact(&mut store, &v2).unwrap();
+    assert_eq!(second.status, "merged", "distinct v2 enrichment key must reach duplicate merging, not idempotency-conflict");
+    assert_eq!(second.fact_id, first.fact_id);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM fact_supports"), 2);
+    let tags: String = store.conn.query_row("SELECT tags FROM facts WHERE fact_id = ?1", params![first.fact_id], |r| r.get(0)).unwrap();
+    assert_eq!(tags, "exercise");
+}
+
+#[test]
+fn fact_embedding_startup_validator_flags_and_repairs_missing_semantic_watermark() {
+    if !crate::embed::available() {
+        return;
+    }
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("startup-wm-r", "startup-wm", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "startup-wm-r");
+    upsert_fact(&mut store, &spec("startup-wm-fact", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    store.rebuild_index().unwrap();
+    let dim = crate::embed::model_dim();
+    let model = crate::embed::model_hash();
+    assert!(!crate::store::fact_embeddings_need_rebuild(&store, dim, &model), "freshly rebuilt fact embeddings must be valid");
+
+    store.conn.execute("DELETE FROM kv_meta WHERE key = 'fact_embed_text'", []).unwrap();
+    assert!(crate::store::fact_embeddings_need_rebuild(&store, dim, &model), "missing semantic watermark must force startup repair");
+    store.rebuild_index().unwrap();
+    assert!(!crate::store::fact_embeddings_need_rebuild(&store, dim, &model));
+    let watermark = crate::store::kv_meta_get(&store, "fact_embed_text").unwrap();
+    assert_eq!(watermark, format!("fact-semantic-v2|{model}"));
+}
+
+#[test]
+fn entity_profile_historical_as_of_returns_superseded_valid_fact() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("hist-r", "hist", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin.");
+    let (pid, text) = passage(&store, "hist-r");
+    upsert_fact(&mut store, &spec("hist-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    upsert_fact(&mut store, &spec("hist-berlin", "Berlin", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Berlin")])).unwrap();
+
+    let jan = crate::facts::profile::build_entity_profiles(&store, &projects(), "Where does Alice live?", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(jan.status, "ok");
+    let jan_objects = jan.entity_profiles.iter().flat_map(|p| p.categories.iter()).flat_map(|c| c.items.iter()).map(|i| i.object.as_str()).collect::<Vec<_>>();
+    assert_eq!(jan_objects, vec!["Paris"], "historical as_of must expose the still-valid superseded fact: {jan:?}");
+
+    let feb = crate::facts::profile::build_entity_profiles(&store, &projects(), "Where does Alice live?", "2026-02-15", "", false, 10).unwrap();
+    assert_eq!(feb.status, "ok");
+    let feb_objects = feb.entity_profiles.iter().flat_map(|p| p.categories.iter()).flat_map(|c| c.items.iter()).map(|i| i.object.as_str()).collect::<Vec<_>>();
+    assert_eq!(feb_objects, vec!["Berlin"], "current as_of must expose only the successor: {feb:?}");
+}
+
+#[test]
+fn entity_profile_uses_visibly_shared_cross_project_support_without_oracle_leak() {
+    let (_d, mut store) = test_store();
+    let mut shared = entry("shared-r", "shared", "alpha", "2026-01-01");
+    shared.audience = "beta".into();
+    imp(&mut store, shared, "Alice visited Paris.");
+    imp(&mut store, entry("private-r", "private", "alpha", "2026-01-01"), "Bob visited Rome.");
+
+    let (pid, text) = passage(&store, "shared-r");
+    let mut alice = spec("shared-alice", "Paris", "multi", "2026-01-01", vec![support(&pid, &text, "Alice visited Paris")]);
+    alice.subject = "Alice".into();
+    alice.subject_aliases = vec![];
+    alice.predicate = "visited".into();
+    upsert_fact(&mut store, &alice).unwrap();
+
+    let (ppid, ptext) = passage(&store, "private-r");
+    let mut bob = spec("private-bob", "Rome", "multi", "2026-01-01", vec![support(&ppid, &ptext, "Bob visited Rome")]);
+    bob.subject = "Bob".into();
+    bob.subject_aliases = vec![];
+    bob.predicate = "visited".into();
+    upsert_fact(&mut store, &bob).unwrap();
+
+    let beta_projects = vec!["beta".to_string()];
+    let out = crate::facts::profile::build_entity_profiles(&store, &beta_projects, "Where did Alice go?", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(out.status, "ok", "explicitly shared alpha support should make the alpha fact visible to beta");
+    assert_eq!(out.entity_profiles.len(), 1);
+    assert_eq!(out.entity_profiles[0].entity, "Alice");
+    let item = out.entity_profiles[0].categories.iter().flat_map(|c| c.items.iter()).next().unwrap();
+    assert_eq!(item.object, "Paris");
+    assert_eq!(item.citations.len(), 1);
+    let citation_rows: i64 = store.conn.query_row("SELECT COUNT(*) FROM citations WHERE token = ?1", [&item.citations[0]], |r| r.get(0)).unwrap();
+    assert_eq!(citation_rows, 1);
+
+    let oracle = crate::facts::profile::build_entity_profiles(&store, &beta_projects, "Where did Bob go?", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(oracle.status, "insufficient_context", "unshared alpha facts/entities must not become an existence oracle");
+    assert!(oracle.entity_profiles.is_empty());
+
+    revoke(&store, "shared-r", "beta").unwrap();
+    let withdrawn = crate::facts::profile::build_entity_profiles(&store, &beta_projects, "Where did Alice go?", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(withdrawn.status, "insufficient_context");
+    assert!(withdrawn.entity_profiles.is_empty(), "revoking the sharing grant must remove the foreign entity profile completely");
+}
+
 #[test]
 fn entity_profile_dedup_preserves_entity_and_polarity_boundaries_and_cap() {
     let (_d, mut store) = test_store();

@@ -238,7 +238,8 @@ async fn main() {
                 && (stored_dim != Some(active_dim)
                     || stored_model.as_deref() != Some(active_model.as_str())
                     || missing > 0
-                    || malformed > 0);
+                    || malformed > 0
+                    || ganesh_core::store::fact_embeddings_need_rebuild(&store, active_dim, &active_model));
             if invalid {
                 eprintln!(
                     "embedding validity unestablished, stale or incomplete (dim {stored_dim:?} vs {active_dim}, model {stored_model:?} vs {active_model}, missing rows {missing}, malformed rows {malformed}) — rebuilding index"

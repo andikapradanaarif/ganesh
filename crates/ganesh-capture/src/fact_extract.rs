@@ -7,6 +7,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const DEFAULT_FACT_EXTRACT_TIMEOUT_SECS: u64 = 300;
+
 use crate::sha256::sha256_hex;
 
 #[derive(Debug, Clone)]
@@ -126,6 +128,28 @@ fn extraction_prompt(session: &SessionInput) -> String {
     }).to_string()
 }
 
+fn normalize_extracted_tag(raw: &str) -> String {
+    let mut tag = String::new();
+    let mut last_us = false;
+    for c in raw.trim().chars() {
+        if c.is_ascii_uppercase() && tag.chars().last().is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit()) {
+            tag.push('_');
+            last_us = false;
+        }
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            tag.push(c);
+            last_us = false;
+        } else if !last_us && !tag.is_empty() {
+            tag.push('_');
+            last_us = true;
+        }
+    }
+    while tag.ends_with('_') { tag.pop(); }
+    while tag.starts_with('_') { tag.remove(0); }
+    tag
+}
+
 fn strip_fence(raw: &str) -> String {
     let mut t = raw.trim();
     if let Some(x) = t.strip_prefix("```json") { t = x.trim_start(); }
@@ -156,7 +180,7 @@ fn command_processor(cmd: &str, session: &SessionInput) -> Result<(String,u64,u6
     let mut stdout_pipe = child.stdout.take().ok_or("missing stdout")?;
     let (tx,rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || { let mut v=Vec::new(); let r=stdout_pipe.read_to_end(&mut v).map(|_|v); let _=tx.send(r); });
-    let secs = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(300);
+    let secs = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(DEFAULT_FACT_EXTRACT_TIMEOUT_SECS);
     let deadline = std::time::Instant::now()+Duration::from_secs(secs);
     let status = loop {
         match child.try_wait().map_err(|e| format!("wait processor: {e}"))? {
@@ -182,7 +206,7 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
         if with_effort { if let Some(effort) = parsed.get("reasoning-effort") { b["reasoning_effort"] = json!(effort); } }
         b
     };
-    let timeout = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(180);
+    let timeout = std::env::var("GANESH_FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(DEFAULT_FACT_EXTRACT_TIMEOUT_SECS);
     let mut with_format = true;
     let mut with_effort = parsed.get("reasoning-effort").is_some();
     let mut calls = 0u64;
@@ -353,7 +377,28 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
         _ => return Err("extra_quotes must be an array".into()),
     }
     if supports.len() > 3 { return Err("a fact may carry at most three supports".into()); }
-    let idem_src = format!("{project}|{}|{subject}|{predicate}|{object_text}|{passage_id}|{span_start}|{span_end}", session.session_id);
+    let mut idem_src = format!("{project}|{}|{subject}|{predicate}|{object_text}|{passage_id}|{span_start}|{span_end}", session.session_id);
+    // v1 cache writes knew nothing about tags or extra supports. Keeping the
+    // legacy base key unchanged for that exact shape lets old writes replay
+    // byte-for-byte, while enrichment changes the key and reaches the server's
+    // duplicate-merge path instead of tripping the same-key payload conflict.
+    let mut canonical_tags: Vec<String> = tags.iter().map(|t| normalize_extracted_tag(t)).filter(|t| !t.is_empty()).collect();
+    canonical_tags.sort();
+    canonical_tags.dedup();
+    let mut canonical_supports: Vec<(String, u64, u64, String)> = supports.iter().map(|s| {
+        (
+            s["passage_id"].as_str().unwrap_or_default().to_string(),
+            s["span_start"].as_u64().unwrap_or_default(),
+            s["span_end"].as_u64().unwrap_or_default(),
+            s["span_digest"].as_str().unwrap_or_default().to_string(),
+        )
+    }).collect();
+    canonical_supports.sort();
+    canonical_supports.dedup();
+    if !canonical_tags.is_empty() || canonical_supports.len() > 1 {
+        let canonical = json!({"tags":canonical_tags,"supports":canonical_supports}).to_string();
+        idem_src.push_str(&format!("|enrichment:{}", sha256_hex(canonical.as_bytes())));
+    }
     let idempotency_key = format!("fx-{}", &sha256_hex(idem_src.as_bytes())[..32]);
     let extractor = std::env::var("GANESH_FACT_EXTRACTOR_ID").unwrap_or_else(|_| extractor_default.to_string());
     let fact = json!({
@@ -778,6 +823,21 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
         assert_eq!((pt, ct), (2, 1));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn v2_enrichment_changes_idempotency_key_without_changing_legacy_v1_key() {
+        let s = parse_session(r#"{"session_id":"s1","occurred_at":"2026-01-02","passages":[{"passage_id":"p1","text":"I ran five miles and ate oatmeal."},{"passage_id":"p2","text":"The run was five miles."}]}"#, "fixture").unwrap();
+        let mut t = Totals::default();
+        let base = r#"{"facts":[{"subject":"User","predicate":"did_activity","object_text":"ran five miles and ate oatmeal","slot_cardinality":"multi","valid_from":"2026-01-02","passage_id":"p1","quote":"I ran five miles and ate oatmeal"}]}"#;
+        let v1a = parse_and_ground("alpha", &s, base, &mut t, "test-extractor").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+        let v1b = parse_and_ground("alpha", &s, base, &mut t, "test-extractor").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+        assert_eq!(v1a, v1b, "legacy tagless single-support writes must keep exact idempotent keys");
+        let enriched_raw = r#"{"facts":[{"subject":"User","predicate":"did_activity","object_text":"ran five miles and ate oatmeal","slot_cardinality":"multi","valid_from":"2026-01-02","tags":["Exercise"],"passage_id":"p1","quote":"I ran five miles and ate oatmeal","extra_quotes":[{"passage_id":"p2","quote":"The run was five miles"}]}]}"#;
+        let v2a = parse_and_ground("alpha", &s, enriched_raw, &mut t, "test-extractor").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+        let v2b = parse_and_ground("alpha", &s, enriched_raw, &mut t, "test-extractor").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+        assert_eq!(v2a, v2b, "exact v2 replay remains idempotent");
+        assert_ne!(v1a, v2a, "tags/extra-support enrichment must produce a distinct merge-eligible write key");
     }
 
     #[test]

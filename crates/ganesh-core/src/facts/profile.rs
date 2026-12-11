@@ -161,7 +161,11 @@ fn visible_facts(
     // Belief-state resolution deliberately happens before display staleness:
     // an archived scoped correction can still suppress the older base belief.
     // Profiles then expose only active, display-visible rows.
-    valid_rows.retain(|(fact, _)| fact.status == "active" && temporally_visible(fact, as_of_epoch, include_archived));
+    valid_rows.retain(|(fact, _)| {
+        (fact.status == "active"
+            || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
+            && temporally_visible(fact, as_of_epoch, include_archived)
+    });
     Ok(valid_rows)
 }
 
@@ -173,14 +177,36 @@ struct EntityRow {
     kind: String,
 }
 
-fn load_entities(store: &Store, caller_projects: &[String]) -> Result<Vec<EntityRow>, StoreError> {
-    if caller_projects.is_empty() {
-        return Ok(Vec::new());
+fn visibility_sql(caller_projects: &[String], extra_entity_ids: &[String], project_column: &str) -> Option<(String, Vec<String>)> {
+    let mut clauses = Vec::new();
+    let mut params = Vec::new();
+    if !caller_projects.is_empty() {
+        let marks = caller_projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        clauses.push(format!("{project_column} IN ({marks})"));
+        params.extend(caller_projects.iter().cloned());
     }
-    let marks = caller_projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!("SELECT entity_id, project, canonical_name, entity_kind FROM entities WHERE project IN ({marks}) ORDER BY canonical_name");
+    if !extra_entity_ids.is_empty() {
+        let marks = extra_entity_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        clauses.push(format!("entity_id IN ({marks})"));
+        params.extend(extra_entity_ids.iter().cloned());
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    Some((clauses.join(" OR "), params))
+}
+
+/// Load caller-home entities plus exactly those foreign entities already
+/// referenced by visibly grounded facts. The extra-ID union is derived only
+/// after support visibility, so this never probes for unshared foreign entity
+/// existence.
+fn load_entities(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<EntityRow>, StoreError> {
+    let Some((visibility, params)) = visibility_sql(caller_projects, extra_entity_ids, "project") else {
+        return Ok(Vec::new());
+    };
+    let sql = format!("SELECT entity_id, project, canonical_name, entity_kind FROM entities WHERE {visibility} ORDER BY canonical_name");
     let mut stmt = store.conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(caller_projects.iter()), |row| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
         Ok(EntityRow {
             id: row.get(0)?,
             project: row.get(1)?,
@@ -191,14 +217,13 @@ fn load_entities(store: &Store, caller_projects: &[String]) -> Result<Vec<Entity
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-fn load_aliases(store: &Store, caller_projects: &[String]) -> Result<Vec<(String, String)>, StoreError> {
-    if caller_projects.is_empty() {
+fn load_aliases(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
+    let Some((visibility, params)) = visibility_sql(caller_projects, extra_entity_ids, "project") else {
         return Ok(Vec::new());
-    }
-    let marks = caller_projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE project IN ({marks})");
+    };
+    let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE {visibility}");
     let mut stmt = store.conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(caller_projects.iter()), |row| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
@@ -242,8 +267,21 @@ pub fn build_entity_profiles(
     }
     let as_of_epoch = unix_seconds_from_iso(as_of)
         .ok_or_else(|| invalid_profile(format!("as_of must be valid ISO chronology, got {as_of:?}")))?;
-    let entities = load_entities(store, caller_projects)?;
-    let aliases = load_aliases(store, caller_projects)?;
+    // Visibility is established before entity metadata is loaded. Foreign
+    // entity rows are unioned in only when a fact whose citations are already
+    // visible references them, preserving the no-existence-oracle boundary.
+    let rows = visible_facts(store, caller_projects, as_of_epoch, as_of, scope, include_archived)?;
+    let mut referenced_ids = HashSet::new();
+    for (fact, _) in &rows {
+        referenced_ids.insert(fact.subject_entity_id.clone());
+        if let Some(id) = &fact.object_entity_id {
+            referenced_ids.insert(id.clone());
+        }
+    }
+    let mut referenced_ids: Vec<String> = referenced_ids.into_iter().collect();
+    referenced_ids.sort();
+    let entities = load_entities(store, caller_projects, &referenced_ids)?;
+    let aliases = load_aliases(store, caller_projects, &referenced_ids)?;
     let query_tokens = phrase_tokens(query);
     let mut primary_ids = HashSet::new();
     for e in &entities {
@@ -277,7 +315,6 @@ pub fn build_entity_profiles(
         .collect();
     primary_ids.retain(|id| !linked_ids.contains(id));
 
-    let rows = visible_facts(store, caller_projects, as_of_epoch, as_of, scope, include_archived)?;
     let names_needed: Vec<String> = rows.iter().map(|(f, _)| f.subject_entity_id.clone()).collect();
     let names = entity_names(store, &names_needed)?;
     let qwords = norm_words(query);

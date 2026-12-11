@@ -113,3 +113,12 @@ pub fn test_fts_match_count(store: &Store, token: &str) -> i64 {
         )
         .unwrap_or(0)
 }
+
+/// Read the single durable fact embedding in small fixture stores.
+#[doc(hidden)]
+pub fn test_single_fact_embedding(store: &Store) -> Option<Vec<u8>> {
+    store
+        .conn
+        .query_row("SELECT embedding FROM facts", [], |r| r.get::<_, Option<Vec<u8>>>(0))
+        .expect("fixture fact embedding read must succeed")
+}

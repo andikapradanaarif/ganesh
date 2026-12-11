@@ -404,12 +404,24 @@ fn merge_duplicate_into_fact_tx(
         )?;
         // Tags participate in the derived semantic string, so a broadened tag
         // union invalidates the old vector even when the canonical object was
-        // otherwise a duplicate. The replacement vector is still derived and
-        // does not rewrite the durable fact identity.
-        if let Some(vector) = fact_vector {
+        // otherwise a duplicate. Reload the canonical row after the tag union
+        // and embed THAT post-merge text: the incoming write's pre-merge vector
+        // lacks tags carried only by the existing fact. Inference failure must
+        // retire the derived vector explicitly; leaving the old one in place
+        // would serve semantics for a fact text that no longer exists.
+        let (_, merged_semantic) = fact_text_tx(conn, &existing.fact_id)?;
+        let replacement = crate::embed::embed_batch(&[merged_semantic]).and_then(|mut vectors| {
+            if vectors.len() == 1 { vectors.pop() } else { None }
+        });
+        if let Some(vector) = replacement {
             conn.execute(
                 "UPDATE facts SET embedding = ?2 WHERE fact_id = ?1",
-                params![existing.fact_id, encode_vector(vector)],
+                params![existing.fact_id, encode_vector(&vector)],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE facts SET embedding = NULL WHERE fact_id = ?1",
+                params![existing.fact_id],
             )?;
         }
     } else if existing.embedding.is_none() && fact_vector.is_some() {
