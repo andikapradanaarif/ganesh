@@ -743,6 +743,127 @@ fn entity_profile_withdraws_when_support_is_revoked() {
     assert_eq!(out.status, "insufficient_context");
     assert!(out.entity_profiles.is_empty());
 }
+
+#[test]
+fn entity_profile_dedup_preserves_entity_and_polarity_boundaries_and_cap() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("prof-dedup-a", "prof-dedup-a", "alpha", "2026-01-01"), "Melanie did pottery.");
+    imp(&mut store, entry("prof-dedup-b", "prof-dedup-b", "alpha", "2026-01-01"), "Melanie created pottery.");
+    imp(&mut store, entry("prof-dedup-c", "prof-dedup-c", "alpha", "2026-01-01"), "Melanie's son tried pottery.");
+    imp(&mut store, entry("prof-dedup-d", "prof-dedup-d", "alpha", "2026-01-01"), "Melanie dislikes pottery.");
+
+    let write_pottery = |store: &mut Store, key: &str, revision: &str, subject: &str, predicate: &str, valid_from: &str, quote: &str| {
+        let (pid, text) = passage(store, revision);
+        let mut sp = spec(key, "pottery", "multi", valid_from, vec![support(&pid, &text, quote)]);
+        sp.subject = subject.into();
+        sp.subject_aliases = vec![];
+        sp.predicate = predicate.into();
+        sp.tags = vec!["hobbies".into()];
+        upsert_fact(store, &sp).unwrap()
+    };
+    write_pottery(&mut store, "prof-dedup-f1", "prof-dedup-a", "Melanie", "did_activity", "2026-01-01", "Melanie did pottery");
+    write_pottery(&mut store, "prof-dedup-f2", "prof-dedup-b", "Melanie", "created", "2026-01-02", "Melanie created pottery");
+    write_pottery(&mut store, "prof-dedup-f3", "prof-dedup-c", "Melanie's son", "did_activity", "2026-01-03", "Melanie's son tried pottery");
+    write_pottery(&mut store, "prof-dedup-f4", "prof-dedup-d", "Melanie", "dislikes", "2026-01-04", "Melanie dislikes pottery");
+
+    let out = crate::facts::profile::build_entity_profiles(
+        &store, &projects(), "What pottery activities has Melanie done?", "2026-01-15", "", false, 10,
+    ).unwrap();
+    assert_eq!(out.status, "ok");
+    assert_eq!(out.entity_profiles.len(), 1);
+    let items = out.entity_profiles[0].categories.iter().flat_map(|c| c.items.iter()).collect::<Vec<_>>();
+    assert_eq!(items.len(), 3, "same-entity positives must merge, while linked subject and negative polarity survive: {items:?}");
+
+    let positive = items.iter().filter(|item| item.subject == "Melanie" && item.predicate != "dislikes").collect::<Vec<_>>();
+    assert_eq!(positive.len(), 1, "positive same-entity near-duplicates merged incorrectly: {items:?}");
+    assert_eq!(positive[0].citations.len(), 2, "merged positive item must union both citations");
+    assert!(items.iter().any(|item| item.subject == "Melanie's son" && item.citations.len() == 1),
+        "linked sub-entity fact must remain separately attributed: {items:?}");
+    assert!(items.iter().any(|item| item.subject == "Melanie" && item.predicate == "dislikes" && item.citations.len() == 1),
+        "opposite-polarity fact must not be overwritten by positive pottery facts: {items:?}");
+
+    let capped = crate::facts::profile::build_entity_profiles(
+        &store, &projects(), "What pottery activities has Melanie done?", "2026-01-15", "", false, 2,
+    ).unwrap();
+    let capped_count = capped.entity_profiles.iter()
+        .flat_map(|profile| profile.categories.iter())
+        .flat_map(|category| category.items.iter())
+        .count();
+    assert_eq!(capped_count, 2, "max_facts_per_entity must be a hard per-entity output bound");
+}
+
+#[test]
+fn multi_support_fact_persists_citations_and_fails_closed_after_full_revocation() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ms-r1", "ms-a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("ms-r2", "ms-b", "alpha", "2026-01-01"), "Alice lives in Paris, confirmed again.");
+    imp(&mut store, entry("ms-r3", "ms-c", "alpha", "2026-01-01"), "Alice lives in Paris according to records.");
+    let supports = [
+        ("ms-r1", "Alice lives in Paris"),
+        ("ms-r2", "Alice lives in Paris"),
+        ("ms-r3", "Alice lives in Paris"),
+    ].iter().map(|(revision, needle)| {
+        let (pid, text) = passage(&store, revision);
+        support(&pid, &text, needle)
+    }).collect::<Vec<_>>();
+    let receipt = upsert_fact(&mut store, &spec("multi-support", "Paris", "single", "2026-01-03", supports)).unwrap();
+    assert_eq!(receipt.status, "inserted");
+    let support_count: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM fact_supports WHERE fact_id = ?1", params![receipt.fact_id], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(support_count, 3, "all verified verbatim supports must persist");
+
+    let citations_at = |store: &Store| {
+        let out = search_facts(store, &projects(), "Where does Alice live?", "2026-01-15", "", false, 10).unwrap();
+        if out.status == "insufficient_context" {
+            assert!(out.facts.is_empty());
+            return Vec::new();
+        }
+        assert_eq!(out.status, "ok");
+        assert_eq!(out.facts.len(), 1);
+        out.facts[0].citations.clone()
+    };
+    let initial = citations_at(&store);
+    assert_eq!(initial.len(), 3, "search must expose one valid citation per live support");
+    assert_eq!(initial.iter().collect::<std::collections::HashSet<_>>().len(), 3);
+
+    revoke(&store, "ms-r1", "alpha").unwrap();
+    let after_one = citations_at(&store);
+    assert_eq!(after_one.len(), 2, "one revoked support must not hide the surviving supports");
+    assert!(after_one.iter().all(|token| initial.contains(token)));
+    revoke(&store, "ms-r2", "alpha").unwrap();
+    assert_eq!(citations_at(&store).len(), 1);
+    revoke(&store, "ms-r3", "alpha").unwrap();
+    assert!(citations_at(&store).is_empty(), "fact must fail closed after every support is revoked");
+}
+
+#[test]
+fn missing_fact_semantic_watermark_regenerates_fact_embeddings() {
+    if !crate::embed::available() {
+        return;
+    }
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("wm-r", "wm", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "wm-r");
+    upsert_fact(&mut store, &spec("wm-fact", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    let dim = crate::embed::model_dim();
+    assert!(dim > 0);
+    let original: Vec<u8> = store.conn.query_row("SELECT embedding FROM facts", [], |r| r.get(0)).unwrap();
+    assert_eq!(original.len(), dim * 4);
+
+    let legacy_but_wellformed = vec![7u8; dim * 4];
+    store.conn.execute("UPDATE facts SET embedding = ?1", params![legacy_but_wellformed]).unwrap();
+    store.conn.execute("DELETE FROM kv_meta WHERE key = 'fact_embed_text'", []).unwrap();
+    store.rebuild_index().unwrap();
+
+    let refreshed: Vec<u8> = store.conn.query_row("SELECT embedding FROM facts", [], |r| r.get(0)).unwrap();
+    assert_eq!(refreshed.len(), dim * 4);
+    assert_ne!(refreshed, vec![7u8; dim * 4], "missing fact semantic watermark must invalidate legacy vectors");
+    assert_eq!(refreshed, original, "regenerated vector should be deterministic for unchanged fact text/model");
+    let watermark: String = store.conn.query_row("SELECT value FROM kv_meta WHERE key = 'fact_embed_text'", [], |r| r.get(0)).unwrap();
+    assert!(watermark.starts_with("fact-semantic-v2|"), "unexpected watermark {watermark:?}");
+}
+
 #[test]
 fn ambiguous_alias_canonical_write_creates_and_reuses_exact_entity() {
     let (_d, mut store) = test_store();

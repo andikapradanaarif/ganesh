@@ -54,6 +54,13 @@ fn norm_words(text: &str) -> HashSet<String> {
     phrase_tokens(text).into_iter().collect()
 }
 
+fn negative_predicate_polarity(predicate: &str) -> bool {
+    let pred = predicate.to_ascii_lowercase();
+    ["not_", "has_not", "never_", "dislike", "hate", "stopped_", "avoid"]
+        .iter()
+        .any(|cue| pred.contains(cue))
+}
+
 fn category_for(fact: &FactRow) -> &'static str {
     let tags: HashSet<&str> = fact.tags.iter().map(String::as_str).collect();
     let pred = fact.predicate.as_str();
@@ -291,7 +298,13 @@ pub fn build_entity_profiles(
                 continue;
             }
             let category = category_for(fact);
-            let key = format!("{}|{}", category, fact.object_text.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
+            let key = format!(
+                "{}|{}|{}|{}",
+                category,
+                fact.subject_entity_id,
+                if negative_predicate_polarity(&fact.predicate) { "negative" } else { "positive" },
+                super::normalize_object_text(&fact.object_text),
+            );
             let entry = by_category.entry(category).or_default();
             entry
                 .entry(key)
