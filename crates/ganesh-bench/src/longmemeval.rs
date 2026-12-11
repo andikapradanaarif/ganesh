@@ -14,7 +14,8 @@ use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
 use std::time::Instant;
 
-const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "facts-cache-v1";
+const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
+const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v4";
 
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
@@ -202,6 +203,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let mut consolidation_rows: Vec<Value> = Vec::new();
     let mut type_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut lat_all: Vec<f64> = Vec::new();
+    let mut profile_lat_all: Vec<f64> = Vec::new();
     let mut ingest_total_ms = 0.0f64;
     let mut peak_rss_kb = 0u64;
     let mut cites_checked = 0usize;
@@ -464,7 +466,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             Some(crate::mode2::Transport::OpenAi { url, model, .. }) => format!("openai:{url}:{model}"),
             None => "none".to_string(),
         };
-        let cache_material = format!("{FACTS_EXTRACTOR_PROMPT_VERSION}|{cache_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
+        let cache_material = format!("{CONSOLIDATED_CACHE_WRITE_VERSION}|{FACTS_EXTRACTOR_PROMPT_VERSION}|{cache_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
         let chash = ganesh_core::citation::sha256_hex(cache_material.as_bytes());
         let ckey = format!("{}.facts-{}.db", cache_key, &chash[..16]);
         let consolidated_cache = if cache_dir.is_empty() || m2.consolidate_profile != "facts" { None } else { Some(std::path::PathBuf::from(cache_dir).join(&ckey)) };
@@ -650,6 +652,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 &mode2consolidate::ConsolidationContext {
                     runtime: m2,
                     input_path: &consolidation_path,
+                    store_path: &db_path,
                     facts_sessions_dir: Some(&facts_dir),
                     project: qid,
                     rest: &server.rest,
@@ -699,6 +702,20 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     Some(fr)
                 } else { None };
                 let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
+                // Profile resolution itself determines whether query-matched
+                // entities exist. The endpoint is local SQLite/ONNX only, so
+                // probing every wide Mode-2B question is cheaper than missing
+                // an entity whose facts fell outside lexical recall.
+                let (profile_resp, profile_valid) = if m2.consolidate_profile == "facts" {
+                    let tp = std::time::Instant::now();
+                    let pr = benchutil::facts_profile(&server.rest, "owner-key", question, Some(&qdate), 80);
+                    profile_lat_all.push(tp.elapsed().as_secs_f64() * 1000.0);
+                    let (pc, po) = benchutil::verify_profile_citations(&server.rest, "owner-key", &pr);
+                    cites_checked += pc;
+                    cites_ok += po;
+                    let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pc == po;
+                    (Some(pr), valid)
+                } else { (None, true) };
                 let (resp2, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp2, facts_resp.as_ref());
                 cites_checked += bc;
                 cites_ok += bo;
@@ -706,6 +723,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
                 } else if !facts_valid {
                     mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
+                } else if !profile_valid {
+                    mode2::instrumentation_outcome("entity profile instrumentation error: invalid response or citation".to_string())
                 } else if let Some(err) = &brief_error {
                     mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
                 } else {
@@ -715,6 +734,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                         &resp2,
                         &brief,
                         facts_resp.as_ref(),
+                        profile_resp.as_ref(),
                         &mut acct,
                     )
                 };
@@ -764,6 +784,10 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let mean = lat_all.iter().sum::<f64>() / lat_all.len().max(1) as f64;
     let p50 = lat_all.get(lat_all.len() / 2).copied().unwrap_or(0.0);
     let p95 = lat_all.get((lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
+    profile_lat_all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let profile_mean = profile_lat_all.iter().sum::<f64>() / profile_lat_all.len().max(1) as f64;
+    let profile_p50 = profile_lat_all.get(profile_lat_all.len() / 2).copied().unwrap_or(0.0);
+    let profile_p95 = profile_lat_all.get((profile_lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
 
     let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors + arm_strict.instrument_errors + arm_full.instrument_errors;
     let mut report = json!({
@@ -784,6 +808,9 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "latency_mean_ms": mean,
             "latency_p50_ms": p50,
             "latency_p95_ms": p95,
+            "profile_latency_mean_ms": profile_mean,
+            "profile_latency_p50_ms": profile_p50,
+            "profile_latency_p95_ms": profile_p95,
             "ingest_total_ms": ingest_total_ms,
             "peak_rss_mb": peak_rss_kb as f64 / 1024.0,
             "citations_checked": cites_checked,

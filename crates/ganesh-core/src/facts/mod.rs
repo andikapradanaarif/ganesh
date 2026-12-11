@@ -10,6 +10,7 @@ use crate::store::StoreError;
 
 pub(crate) mod ground;
 pub mod lifecycle;
+pub mod profile;
 pub mod query;
 pub(crate) mod timeline;
 pub mod write;
@@ -91,6 +92,8 @@ pub struct FactWriteSpec {
     #[serde(default = "default_extractor_id")]
     pub extractor_id: String,
     #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub supports: Vec<FactSupportInput>,
 }
 
@@ -113,6 +116,45 @@ pub struct FactWriteReceipt {
     pub claim_slot: String,
 }
 
+/// Normalize a semantic concept tag for deterministic indexing. Tags are
+/// lowercase snake_case, deduplicated in first-use order, and capped small so
+/// write-time noise cannot swamp object/predicate semantics.
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in tags {
+        let mut tag = String::new();
+        let mut last_us = false;
+        for c in raw.trim().chars() {
+            if c.is_ascii_uppercase() && tag.chars().last().is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit()) {
+                tag.push('_');
+                last_us = false;
+            }
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() {
+                tag.push(c); last_us = false;
+            } else if !last_us && !tag.is_empty() {
+                tag.push('_'); last_us = true;
+            }
+        }
+        while tag.ends_with('_') { tag.pop(); }
+        while tag.starts_with('_') { tag.remove(0); }
+        if !tag.is_empty() && !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    out.sort();
+    out.truncate(8);
+    out
+}
+
+pub(crate) fn tags_blob(tags: &[String]) -> String {
+    normalize_tags(tags).join(",")
+}
+
+pub(crate) fn parse_tags(blob: &str) -> Vec<String> {
+    blob.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect()
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct FactHit {
     pub fact_id: String,
@@ -126,6 +168,8 @@ pub struct FactHit {
     pub staleness_tier: String,
     pub scope: String,
     pub claim_slot: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// Citation tokens of the currently eligible Tier-1 support passages.
     /// They are tokens into the immutable verbatim ledger, never copied text.
     pub citations: Vec<String>,
@@ -185,6 +229,7 @@ pub(crate) struct FactRow {
     #[allow(dead_code)]
     pub created_at: String,
     pub embedding: Option<Vec<u8>>,
+    pub tags: Vec<String>,
 }
 
 pub(crate) fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
@@ -211,10 +256,11 @@ pub(crate) fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow
         extractor_id: row.get(19)?,
         created_at: row.get(20)?,
         embedding: row.get(21)?,
+        tags: parse_tags(&row.get::<_, String>(22)?),
     })
 }
 
-pub(crate) const FACT_COLUMNS: &str = "fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, extractor_id, created_at, embedding";
+pub(crate) const FACT_COLUMNS: &str = "fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, extractor_id, created_at, embedding, tags";
 
 /// Parse the repository's two accepted ISO chronology forms (YYYY-MM-DD and
 /// RFC3339 UTC) into Unix seconds. Bare dates mean midnight UTC, matching the
@@ -249,4 +295,25 @@ pub(crate) fn entity_id_for(project: &str, canonical_norm: &str) -> String {
 
 pub(crate) fn encode_vector(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Aggregate durable fact rows by write-time cardinality and belief status.
+/// Benchmarks surface these counts directly so ontology regressions that
+/// conflict multi-valued facts are visible instead of being inferred from
+/// accuracy loss.
+pub fn cardinality_status_counts(store: &crate::store::Store) -> Result<(i64, i64, i64, i64), crate::store::StoreError> {
+    let mut out = (0, 0, 0, 0);
+    let mut stmt = store.conn.prepare("SELECT slot_cardinality, status, COUNT(*) FROM facts GROUP BY slot_cardinality, status")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+    for row in rows {
+        let (cardinality, status, count) = row?;
+        match (cardinality.as_str(), status.as_str()) {
+            ("single", "active") => out.0 += count,
+            ("single", "conflicted") => out.1 += count,
+            ("multi", "active") => out.2 += count,
+            ("multi", "conflicted") => out.3 += count,
+            _ => {}
+        }
+    }
+    Ok(out)
 }

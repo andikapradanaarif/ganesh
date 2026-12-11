@@ -54,6 +54,7 @@ fn fact(key: &str, revision: &str, object: &str) -> FactWriteSpec {
         predicate: "uses".into(), object_text: object.into(), object_entity: None,
         object_entity_aliases: vec![], slot_cardinality: "multi".into(),
         valid_from: Some("2026-01-01".into()), authority: 0, extractor_id: "test".into(),
+        tags: Vec::new(),
         supports: vec![FactSupportInput {
             passage_id,
             span_start: start,

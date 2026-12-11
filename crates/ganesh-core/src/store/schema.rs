@@ -151,6 +151,7 @@ impl Store {
                extractor_id TEXT NOT NULL DEFAULT 'manual',
                created_at TEXT NOT NULL,
                embedding BLOB,
+               tags TEXT NOT NULL DEFAULT '',
                UNIQUE(project, idempotency_key)
              );
              CREATE TABLE IF NOT EXISTS fact_idempotency_keys (
@@ -209,9 +210,18 @@ impl Store {
                    extractor_id TEXT NOT NULL DEFAULT 'manual',
                    created_at TEXT NOT NULL,
                    embedding BLOB,
+               tags TEXT NOT NULL DEFAULT '',
                    UNIQUE(project, idempotency_key)
                  );
-                 INSERT INTO facts_new SELECT * FROM facts;
+                 INSERT INTO facts_new (
+                   fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text,
+                   object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch,
+                   valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id,
+                   staleness_tier, extractor_id, created_at, embedding
+                 ) SELECT fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text,
+                   object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch,
+                   valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id,
+                   staleness_tier, extractor_id, created_at, embedding FROM facts;
                  DROP TABLE facts;
                  ALTER TABLE facts_new RENAME TO facts;
                  COMMIT;",
@@ -272,6 +282,20 @@ impl Store {
         // place; fresh databases already have it in the CREATE TABLE above.
         if !cols.is_empty() && !cols.iter().any(|c| c == "revision_url") {
             conn.execute("ALTER TABLE revisions ADD COLUMN revision_url TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        // Additive M3.6-B migration: durable facts carry a small normalized
+        // semantic concept vocabulary used by derived FTS/embeddings. Existing
+        // databases gain an empty-tag column in place; canonical rows are never
+        // rewritten by the migration itself.
+        let fcols: Vec<String> = {
+            let mut fstmt = conn.prepare("PRAGMA table_info(facts)")?;
+            fstmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                .unwrap_or_default()
+        };
+        if !fcols.is_empty() && !fcols.iter().any(|c| c == "tags") {
+            conn.execute("ALTER TABLE facts ADD COLUMN tags TEXT NOT NULL DEFAULT ''", [])?;
         }
         // Normalize legacy CSV audiences into the join table on every open.
         // INSERT OR IGNORE makes the backfill idempotent; the CSV column

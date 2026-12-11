@@ -65,7 +65,7 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
     // nevertheless loaded separately below because repairing an out-of-order
     // insertion requires adjusting the predecessor interval that they encode.
     let open_sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1
+        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single'
          AND status IN ('active','conflicted') AND valid_until_epoch IS NULL"
     );
     let mut stmt = conn.prepare(&open_sql)?;
@@ -73,7 +73,7 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
     let mut rows: Vec<FactRow> = open_rows.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     let closed_sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1
+        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single'
          AND NOT (status IN ('active','conflicted') AND valid_until_epoch IS NULL)"
     );
     let mut stmt = conn.prepare(&closed_sql)?;

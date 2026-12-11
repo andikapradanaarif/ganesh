@@ -159,6 +159,18 @@ fn facts_rest_auth_grounding_visibility_citations_and_archival() {
     assert_eq!(st, 200);
     assert_eq!(beta["status"].as_str(), Some("insufficient_context"), "project visibility is credential-derived");
 
+    let profile_q = json!({"query":"Where does Alice live?","as_of":"2026-01-15"});
+    let (st, alpha_profile) = post(&rest, "/v1/facts/profile", "key-alpha", profile_q.clone());
+    assert_eq!(st, 200, "{alpha_profile}");
+    assert_eq!(alpha_profile["status"].as_str(), Some("ok"));
+    assert_eq!(alpha_profile["entity_profiles"][0]["entity"].as_str(), Some("Alice"));
+    let ptoken = alpha_profile["entity_profiles"][0]["categories"][0]["items"][0]["citations"][0].as_str().expect("profile citation");
+    let (ct, opened) = get(&rest, &format!("/v1/citations/{ptoken}"), "key-alpha");
+    assert_eq!(ct, 200, "profile citation opens through tier1: {opened}");
+    let (st, beta_profile) = post(&rest, "/v1/facts/profile", "key-beta", profile_q);
+    assert_eq!(st, 200);
+    assert_eq!(beta_profile["status"].as_str(), Some("insufficient_context"), "profile visibility is fail-closed: {beta_profile}");
+
     let (st, _) = post(&rest, "/v1/facts/archive-stale", "key-beta", json!({"as_of":"2035-01-01","stale_after_days":30}));
     assert_eq!(st, 403, "archive is owner-only");
     let (st, report) = post(&rest, "/v1/facts/archive-stale", "key-alpha", json!({"as_of":"2035-01-01","stale_after_days":30,"project":"alpha"}));
@@ -171,4 +183,7 @@ fn facts_rest_auth_grounding_visibility_citations_and_archival() {
     assert_eq!(st, 200);
     assert_eq!(explicit["status"].as_str(), Some("ok"));
     assert_eq!(explicit["facts"][0]["staleness_tier"].as_str(), Some("archived"));
+    let (st, hidden_profile) = post(&rest, "/v1/facts/profile", "key-alpha", json!({"query":"Alice lives in","as_of":"2035-01-02"}));
+    assert_eq!(st, 200);
+    assert_eq!(hidden_profile["status"].as_str(), Some("insufficient_context"), "archived fact hidden from default profile");
 }
