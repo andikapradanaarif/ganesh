@@ -50,6 +50,42 @@ pub fn normalize_object_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
 
+/// Canonical object identity for dedup/conflict decisions across write,
+/// timeline, profile and query code. A resolved entity ID is always a
+/// stronger identity than display text: two distinct entities that happen to
+/// share a name (`Paris, France` versus `Paris, Texas`) must never collapse
+/// into one memory. Unresolved rows fall back to normalized lexical identity,
+/// and only the write path may enrich unresolved rows into resolved ones.
+pub(crate) fn object_identity_key(object_entity_id: Option<&str>, object_text: &str) -> String {
+    match object_entity_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => format!("ent:{id}"),
+        None => format!("lit:{}", normalize_object_text(object_text)),
+    }
+}
+
+/// Default episodic/membership/state semantics when the write omits the
+/// field (the pre-M3.6-B-v6 shape) or a legacy database row carries ''.
+/// Singletons are state slots; multi rows default to durable memberships.
+/// Extraction assigns "episode" explicitly for episodic event predicates.
+pub(crate) fn default_fact_semantics(slot_cardinality: &str) -> &'static str {
+    if slot_cardinality == "single" {
+        "state"
+    } else {
+        "membership"
+    }
+}
+
+/// Normalize a stored or incoming fact_semantics value. Invalid explicit
+/// values are rejected at the write boundary; this function only maps the
+/// backwards-compatible empty value onto the cardinality default.
+pub(crate) fn normalize_fact_semantics<'a>(value: &'a str, slot_cardinality: &str) -> &'a str {
+    if value.is_empty() {
+        default_fact_semantics(slot_cardinality)
+    } else {
+        value
+    }
+}
+
 /// One immutable Tier-1 byte-span anchor. No quote text is stored here or in
 /// the database row it becomes: offsets plus the digest are sufficient to
 /// verify grounding at write time and disappear cleanly under retention.
@@ -93,6 +129,11 @@ pub struct FactWriteSpec {
     pub extractor_id: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Episodic/membership/state semantics. Empty means the pre-v6 write
+    /// shape and normalizes to the cardinality default; explicit values must
+    /// be one of state|membership|episode.
+    #[serde(default)]
+    pub fact_semantics: String,
     #[serde(default)]
     pub supports: Vec<FactSupportInput>,
 }
@@ -232,6 +273,17 @@ pub(crate) struct FactRow {
     pub created_at: String,
     pub embedding: Option<Vec<u8>>,
     pub tags: Vec<String>,
+    /// Raw stored fact_semantics ('' for pre-v6 rows). Use `fact_semantics()`
+    /// for the cardinality-normalized effective value.
+    pub fact_semantics: String,
+}
+
+impl FactRow {
+    /// Effective semantics with the cardinality-derived default applied to
+    /// legacy empty values.
+    pub(crate) fn semantics(&self) -> &str {
+        normalize_fact_semantics(&self.fact_semantics, &self.slot_cardinality)
+    }
 }
 
 pub(crate) fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
@@ -259,10 +311,11 @@ pub(crate) fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow
         created_at: row.get(20)?,
         embedding: row.get(21)?,
         tags: parse_tags(&row.get::<_, String>(22)?),
+        fact_semantics: row.get(23)?,
     })
 }
 
-pub(crate) const FACT_COLUMNS: &str = "fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, extractor_id, created_at, embedding, tags";
+pub(crate) const FACT_COLUMNS: &str = "fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, extractor_id, created_at, embedding, tags, fact_semantics";
 
 /// Parse the repository's two accepted ISO chronology forms (YYYY-MM-DD and
 /// RFC3339 UTC) into Unix seconds. Bare dates mean midnight UTC, matching the

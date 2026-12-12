@@ -199,6 +199,13 @@ fn fact_payload_hash(spec: &FactWriteSpec) -> String {
     if !tags.is_empty() {
         payload["tags"] = serde_json::json!(tags);
     }
+    // fact_semantics participates in payload identity only when it carries
+    // information beyond the cardinality default, so legacy omitted-field
+    // replays hash identically to their original writes.
+    let semantics = normalize_fact_semantics(&spec.fact_semantics, &spec.slot_cardinality);
+    if semantics != default_fact_semantics(&spec.slot_cardinality) {
+        payload["fact_semantics"] = serde_json::json!(semantics);
+    }
     crate::citation::sha256_hex(payload.to_string().as_bytes())
 }
 
@@ -253,6 +260,7 @@ fn same_fact_identity(row: &FactRow, spec: &FactWriteSpec, subject_id: &str, obj
         && row.authority == spec.authority
         && row.extractor_id == spec.extractor_id
         && row.tags == normalize_tags(&spec.tags)
+        && row.semantics() == normalize_fact_semantics(&spec.fact_semantics, &spec.slot_cardinality)
 }
 
 pub(crate) fn canonical_fact_semantic_text(
@@ -577,6 +585,7 @@ fn duplicate_match(
     object_vectors: Option<&[Vec<f32>]>,
 ) -> Option<FactRow> {
     let normalized = normalize_object_text(&spec.object_text);
+    let semantics = normalize_fact_semantics(&spec.fact_semantics, &spec.slot_cardinality);
     let compatible = |row: &FactRow| {
         // Resolved object identity is stronger than lexical or dense object
         // similarity. Two explicitly different entities must never collapse
@@ -586,18 +595,29 @@ fn duplicate_match(
                 return false;
             }
         }
-        // Equal valid-time rows are duplicate/reinforcement candidates. For an
-        // open singleton, later evidence is a reconfirmation of the existing
-        // onset, but earlier evidence must remain a distinct timeline row so
-        // belief revision can order the onset correctly. Open multi rows keep
-        // the established episodic reinforcement contract across dates.
-        if row.valid_from_epoch == valid_from_epoch {
-            return true;
+        // Semantics define what a "duplicate" is. Episodes are countable
+        // occurrences of an event: only evidence about the SAME occurrence
+        // (same valid time) folds into one row, while different dates remain
+        // distinct countable episodes. Memberships are durable traits,
+        // preferences and roles: cross-date reinforcement merges into the
+        // open row. State slots keep the singleton contract: same-instant
+        // merge plus later-date reconfirmation without swallowing an earlier
+        // onset.
+        match semantics {
+            "episode" => row.valid_from_epoch == valid_from_epoch,
+            "state" => {
+                if row.valid_from_epoch == valid_from_epoch {
+                    return true;
+                }
+                row.valid_until_epoch.is_none() && valid_from_epoch > row.valid_from_epoch
+            }
+            _ => {
+                if row.valid_from_epoch == valid_from_epoch {
+                    return true;
+                }
+                row.valid_until_epoch.is_none()
+            }
         }
-        if spec.slot_cardinality == "single" && row.valid_until_epoch.is_none() {
-            return valid_from_epoch > row.valid_from_epoch;
-        }
-        spec.slot_cardinality == "multi" && row.valid_until_epoch.is_none()
     };
     for row in rows {
         if compatible(row) && normalize_object_text(&row.object_text) == normalized {
@@ -617,6 +637,68 @@ fn duplicate_match(
     None
 }
 
+/// Bounded thread-safe object-text embedding cache. Consolidation writes in
+/// one entity slot share a small object vocabulary, but the write path embeds
+/// candidate object texts on every write; caching by (model, object_text)
+/// collapses the resulting O(N^2) inference storm to one inference per
+/// distinct object text per process. Entries are exact model outputs, so
+/// duplicate-matching semantics are bit-for-bit unchanged.
+type ObjectEmbeddingCache = std::sync::Mutex<std::collections::HashMap<(String, String), Vec<f32>>>;
+
+fn object_embedding_cache() -> &'static ObjectEmbeddingCache {
+    static CACHE: std::sync::OnceLock<ObjectEmbeddingCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const OBJECT_EMBEDDING_CACHE_CAP: usize = 8192;
+
+/// Embed object texts with cross-write reuse. Cache misses are embedded in
+/// one deduplicated batch and inserted; the returned vectors match the input
+/// order exactly. Returns None when the embedder is unavailable or inference
+/// fails, exactly like a direct embed_batch call.
+pub(crate) fn cached_object_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return Some(Vec::new());
+    }
+    let model = crate::embed::model_hash();
+    if model.is_empty() {
+        return None;
+    }
+    let mut vectors: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+    let mut misses: Vec<String> = Vec::new();
+    {
+        let cache = object_embedding_cache().lock().ok()?;
+        for (i, text) in texts.iter().enumerate() {
+            if let Some(v) = cache.get(&(model.clone(), text.clone())) {
+                vectors[i] = Some(v.clone());
+            } else if !misses.contains(text) {
+                misses.push(text.clone());
+            }
+        }
+    }
+    if !misses.is_empty() {
+        let embedded = crate::embed::embed_batch(&misses)?;
+        if embedded.len() != misses.len() {
+            return None;
+        }
+        let mut cache = object_embedding_cache().lock().ok()?;
+        if cache.len() + misses.len() > OBJECT_EMBEDDING_CACHE_CAP {
+            cache.clear();
+        }
+        let mut miss_map: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
+        for (text, vector) in misses.iter().zip(embedded) {
+            cache.insert((model.clone(), text.clone()), vector.clone());
+            miss_map.insert(text.clone(), vector);
+        }
+        for (i, text) in texts.iter().enumerate() {
+            if vectors[i].is_none() {
+                vectors[i] = miss_map.get(text).cloned();
+            }
+        }
+    }
+    vectors.into_iter().collect::<Option<Vec<_>>>()
+}
+
 /// Grounded durable fact upsert. The write is atomic: entity rows, fact row,
 /// byte-span supports, belief-revision transitions, derived FTS row, embedding
 /// and audit records commit together or not at all.
@@ -627,6 +709,9 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     }
     if !matches!(spec.slot_cardinality.as_str(), "single" | "multi") {
         return Err(invalid_fact(format!("slot_cardinality must be single|multi, got {:?}", spec.slot_cardinality)));
+    }
+    if !spec.fact_semantics.is_empty() && !matches!(spec.fact_semantics.as_str(), "state" | "membership" | "episode") {
+        return Err(invalid_fact(format!("fact_semantics must be state|membership|episode, got {:?}", spec.fact_semantics)));
     }
     if display_name(&spec.predicate).is_empty() {
         return Err(invalid_fact("predicate must be non-empty"));
@@ -651,12 +736,15 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         .ok_or_else(|| invalid_fact(format!("valid_from must be valid ISO chronology, got {valid_from:?}")))?;
     let mut normalized_spec = spec.clone();
     normalized_spec.valid_from = Some(valid_from.clone());
+    normalized_spec.tags = normalize_tags(&normalized_spec.tags);
+    // Canonicalize the stored semantics once: the cardinality default is the
+    // explicit durable form, so readers never re-derive it per row and legacy
+    // empty writes remain bit-identical through the normalization fallback.
+    if normalized_spec.fact_semantics.is_empty() {
+        normalized_spec.fact_semantics = default_fact_semantics(&normalized_spec.slot_cardinality).to_string();
+    }
     let payload_hash = fact_payload_hash(&normalized_spec);
     let input_supports = normalized_input_supports(&normalized_spec);
-
-    let duplicate_texts = [normalized_spec.object_text.clone()];
-    let duplicate_vector = crate::embed::embed_batch(&duplicate_texts).and_then(|v| v.into_iter().next());
-    normalized_spec.tags = normalize_tags(&normalized_spec.tags);
 
     let fact_id = fact_id_for(&spec.project, &spec.idempotency_key);
     let now = crate::types::now_rfc3339();
@@ -672,29 +760,11 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         Some(name) => Some(resolve_or_create_entity_tx(&tx, &spec.project, name, &spec.object_entity_aliases, "other")?),
         None => None,
     };
-    let canonical_subject: String = tx.query_row(
-        "SELECT canonical_name FROM entities WHERE entity_id = ?1",
-        params![subject_id],
-        |r| r.get(0),
-    )?;
-    let canonical_object_entity = match object_id.as_deref() {
-        Some(id) => tx.query_row(
-            "SELECT canonical_name FROM entities WHERE entity_id = ?1",
-            params![id],
-            |r| r.get::<_, String>(0),
-        )?,
-        None => String::new(),
-    };
-    let initial_semantic = canonical_fact_semantic_text(
-        &canonical_subject,
-        &spec.predicate,
-        &spec.object_text,
-        &canonical_object_entity,
-        &normalized_spec.tags,
-    );
-    let fact_vector = crate::embed::embed_batch(&[initial_semantic]).and_then(|v| v.into_iter().next());
     let claim_slot = format!("{}|{}|{}|{}", spec.project, subject_id, spec.predicate, spec.scope);
 
+    // Idempotency fast paths run before ANY neural inference: a replay of an
+    // already-recorded write is pure SQL. This ordering is what makes capture
+    // retries and cache replays cost zero ONNX calls per duplicate.
     if let Some((mapped_fact_id, expected_hash)) = load_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key)? {
         let stored_supports = support_set_tx(&tx, &mapped_fact_id)?;
         if expected_hash != payload_hash || !supports_subset(&stored_supports, &input_supports) {
@@ -749,10 +819,6 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     let current: Vec<FactRow> = rows.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
-    let object_vectors = duplicate_vector.as_ref().and_then(|_| {
-        let texts: Vec<String> = current.iter().map(|row| row.object_text.clone()).collect();
-        crate::embed::embed_batch(&texts)
-    });
     // A same-valid-time duplicate takes precedence over any open same-object
     // row. This matters after a value returns (Paris in January, Berlin in
     // February, Paris again in March): evidence explicitly valid in January
@@ -773,20 +839,62 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         .filter(|row| row.valid_until_epoch != Some(row.valid_from_epoch))
         .collect();
     drop(stmt);
-    let same_time_vectors = duplicate_vector.as_ref().and_then(|_| {
-        let texts: Vec<String> = same_time.iter().map(|row| row.object_text.clone()).collect();
-        crate::embed::embed_batch(&texts)
-    });
+
+    // Exact lexical duplicate matching is deterministic and needs no neural
+    // inference at all. Dense object vectors are computed only when the
+    // lexical pass fails, and only over the deduplicated candidate texts not
+    // already cached from earlier writes.
     let mut duplicate_target = duplicate_match(
         &same_time,
         &normalized_spec,
         object_id.as_deref(),
         valid_from_epoch,
-        duplicate_vector.as_deref(),
-        same_time_vectors.as_deref(),
+        None,
+        None,
     );
     if duplicate_target.is_none() {
-        duplicate_target = duplicate_match(&current, &normalized_spec, object_id.as_deref(), valid_from_epoch, duplicate_vector.as_deref(), object_vectors.as_deref());
+        duplicate_target = duplicate_match(&current, &normalized_spec, object_id.as_deref(), valid_from_epoch, None, None);
+    }
+    if duplicate_target.is_none() {
+        let mut all_texts: Vec<String> = vec![normalized_spec.object_text.clone()];
+        for row in same_time.iter().chain(current.iter()) {
+            if !all_texts.contains(&row.object_text) {
+                all_texts.push(row.object_text.clone());
+            }
+        }
+        let all_vectors = cached_object_embeddings(&all_texts);
+        if let Some(all_vectors) = all_vectors {
+            let duplicate_vector = all_vectors.first().cloned();
+            let vector_for = |text: &str, ordered: &[String], vectors: &[Vec<f32>]| -> Option<Vec<f32>> {
+                ordered.iter().position(|t| t == text).and_then(|pos| vectors.get(pos).cloned())
+            };
+            let same_time_vectors: Option<Vec<Vec<f32>>> = same_time
+                .iter()
+                .map(|row| vector_for(&row.object_text, &all_texts, &all_vectors))
+                .collect();
+            let object_vectors: Option<Vec<Vec<f32>>> = current
+                .iter()
+                .map(|row| vector_for(&row.object_text, &all_texts, &all_vectors))
+                .collect();
+            duplicate_target = duplicate_match(
+                &same_time,
+                &normalized_spec,
+                object_id.as_deref(),
+                valid_from_epoch,
+                duplicate_vector.as_deref(),
+                same_time_vectors.as_deref(),
+            );
+            if duplicate_target.is_none() {
+                duplicate_target = duplicate_match(
+                    &current,
+                    &normalized_spec,
+                    object_id.as_deref(),
+                    valid_from_epoch,
+                    duplicate_vector.as_deref(),
+                    object_vectors.as_deref(),
+                );
+            }
+        }
     }
     if let Some(existing) = duplicate_target {
         let merged_object_id = merge_duplicate_into_fact_tx(
@@ -810,13 +918,38 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         });
     }
 
+    // The fact embedding is deferred until insertion is certain: merge folds
+    // recompute from canonical post-merge text and never consume this vector,
+    // so computing it earlier would be pure waste on the duplicate hot path.
+    let canonical_subject: String = tx.query_row(
+        "SELECT canonical_name FROM entities WHERE entity_id = ?1",
+        params![subject_id],
+        |r| r.get(0),
+    )?;
+    let canonical_object_entity = match object_id.as_deref() {
+        Some(id) => tx.query_row(
+            "SELECT canonical_name FROM entities WHERE entity_id = ?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        )?,
+        None => String::new(),
+    };
+    let initial_semantic = canonical_fact_semantic_text(
+        &canonical_subject,
+        &spec.predicate,
+        &spec.object_text,
+        &canonical_object_entity,
+        &normalized_spec.tags,
+    );
+    let fact_vector = crate::embed::embed_batch(&[initial_semantic]).and_then(|v| v.into_iter().next());
+
     tx.execute(
         "INSERT INTO facts (
            fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text,
            object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch,
            valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id,
-           staleness_tier, extractor_id, created_at, embedding, tags
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,NULL,?13,?14,'active',NULL,'hot',?15,?16,?17,?18)",
+           staleness_tier, extractor_id, created_at, embedding, tags, fact_semantics
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,NULL,?13,?14,'active',NULL,'hot',?15,?16,?17,?18,?19)",
         params![
             fact_id,
             spec.idempotency_key,
@@ -836,6 +969,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             now,
             fact_vector.as_deref().map(encode_vector),
             tags_blob(&normalized_spec.tags),
+            normalized_spec.fact_semantics,
         ],
     )?;
     insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &fact_id, &payload_hash)?;

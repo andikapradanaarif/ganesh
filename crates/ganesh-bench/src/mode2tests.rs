@@ -322,6 +322,66 @@ mod header_tests {
     }
 
     #[test]
+    fn openai_chat_retries_non_json_gateway_response_then_succeeds() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let mut count = 0usize;
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = read_http_request(&mut stream);
+                count += 1;
+                // First attempt: a truncated gateway error page with HTTP 200 —
+                // well-formed transport, unparseable body. Must be retried.
+                let payload = if i == 0 {
+                    "<html><body>upstream gateway truncated".to_string()
+                } else {
+                    r#"{"choices":[{"message":{"content":"ok-after-retry"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#.to_string()
+                };
+                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", payload.len(), payload);
+                stream.write_all(response.as_bytes()).expect("write response");
+                stream.flush().expect("flush response");
+            }
+            count
+        });
+        let (content, _, _) = openai_chat_with_delay_effort(&url, "m", None, "system", "user", 0, None, None).expect("non-JSON gateway body must retry, not fail");
+        assert_eq!(content, "ok-after-retry");
+        assert_eq!(server.join().expect("server"), 2, "exactly one retry");
+    }
+
+    #[test]
+    fn openai_chat_retries_truncated_body_read_then_succeeds() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let mut count = 0usize;
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = read_http_request(&mut stream);
+                count += 1;
+                if i == 0 {
+                    // Declare a long body then close early: the body READ
+                    // itself fails, before any JSON parsing happens.
+                    let response = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 9999\r\nconnection: close\r\n\r\n{\"choices\":[";
+                    stream.write_all(response.as_bytes()).expect("write response");
+                    stream.flush().expect("flush response");
+                } else {
+                    let payload = r#"{"choices":[{"message":{"content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+                    let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", payload.len(), payload);
+                    stream.write_all(response.as_bytes()).expect("write response");
+                    stream.flush().expect("flush response");
+                }
+            }
+            count
+        });
+        let (content, _, _) = openai_chat_with_delay_effort(&url, "m", None, "system", "user", 0, None, None).expect("truncated body must retry, not fail");
+        assert_eq!(content, "recovered");
+        assert_eq!(server.join().expect("server"), 2, "exactly one retry");
+    }
+
+    #[test]
     fn session_header_validation_rejects_auth_and_reserved_names() {
         assert!(validate_header_name("x-opencode-session", "--session-header").is_ok());
         for bad in ["", "bad header", "authorization", "proxy-authorization", "x-api-key", "api_key", "cookie", "user-agent", "content-type"] {
@@ -444,7 +504,9 @@ mod header_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}/systemone", listener.local_addr().expect("addr"));
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            // Four attempts: a structurally valid but semantically malformed
+            // response is retried like any other transient gateway shape.
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let _ = read_http_request(&mut stream);
                 let body = r#"{"answers":{}}"#;

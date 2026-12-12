@@ -55,6 +55,7 @@ fn write_spec(key: &str, tags: &[&str], passage_id: &str, text: &str) -> FactWri
         object_entity_aliases: vec![], slot_cardinality: "single".into(),
         valid_from: Some("2026-01-01".into()), authority: 0, extractor_id: "test".into(),
         tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        fact_semantics: String::new(),
         supports: vec![FactSupportInput {
             passage_id: passage_id.into(),
             span_start: start,

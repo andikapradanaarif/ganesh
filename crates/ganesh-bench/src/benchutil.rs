@@ -256,8 +256,9 @@ pub(crate) fn verify_profile_citations(rest: &str, key: &str, response: &Value) 
 
 /// Reader-visible entity profile compaction budget, shared by payload
 /// construction and post-compaction instrumentation so both measure the
-/// exact same bytes.
-pub(crate) const PROFILE_COMPACTION_BUDGET: usize = 4000;
+/// exact same bytes. 2400 keeps profiles a cross-session supplement instead
+/// of letting them dominate the reader context window and dilute passages.
+pub(crate) const PROFILE_COMPACTION_BUDGET: usize = 2400;
 
 /// Count items in an endpoint (uncompacted) entity-profiles response.
 pub(crate) fn endpoint_profile_items(response: &Value) -> usize {
@@ -312,24 +313,24 @@ pub(crate) struct ProfileCompactionTotals {
 }
 
 impl ProfileCompactionTotals {
-    /// Measure one query. Compaction is deterministic, so the vector measured
-    /// here is byte-identical to the one `reader_payload_with_facts` embeds in
-    /// the reader payload for the same endpoint response.
-    pub(crate) fn record(&mut self, rest: &str, key: &str, endpoint_response: &Value, budget: usize) {
+    /// Measure one query from the exact compacted vector embedded in the
+    /// reader payload. The callsite compacts ONCE per question and reuses the
+    /// output for both instrumentation and the payload, so the bytes measured
+    /// here are byte-identical to what the reader saw by construction.
+    pub(crate) fn record_compacted(&mut self, rest: &str, key: &str, endpoint_response: &Value, compacted: &[Value]) {
         let endpoint_items = endpoint_profile_items(endpoint_response);
         if endpoint_items == 0 {
             return;
         }
-        let compacted = compact_entity_profiles(endpoint_response, budget);
-        let compacted_items = compacted_profile_items(&compacted);
+        let compacted_items = compacted_profile_items(compacted);
         if compacted_items == 0 {
             self.dropped_by_compaction += 1;
         } else {
             self.nonempty_queries += 1;
         }
         self.items_total += compacted_items as u64;
-        self.bytes.push(serde_json::to_string(&compacted).map(|s| s.len()).unwrap_or(0) as f64);
-        let (checked, ok) = verify_compacted_profile_citations(rest, key, &compacted);
+        self.bytes.push(serde_json::to_string(compacted).map(|s| s.len()).unwrap_or(0) as f64);
+        let (checked, ok) = verify_compacted_profile_citations(rest, key, compacted);
         self.citations_checked += checked as u64;
         self.citations_ok += ok as u64;
     }
@@ -377,36 +378,71 @@ pub(crate) fn artifact_provenance() -> Value {
 /// Compact profiles for the reader without inventing or copying evidence. The
 /// endpoint order is already query-prioritized; this greedy deterministic
 /// projection keeps whole structured entries within an approximate character
-/// budget and preserves citation tokens for auditability.
-pub(crate) fn compact_entity_profiles(response: &Value, budget: usize) -> Vec<Value> {
+/// budget and preserves citation tokens for auditability. Items duplicating a
+/// fact already present in the reader's facts array are dropped so the
+/// profile carries strictly net-new cross-session evidence.
+pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_response: Option<&Value>) -> Vec<Value> {
     #[derive(Clone)]
     struct Candidate {
         entity: String,
+        entity_id: String,
         category: String,
         relevance_rank: usize,
         sequence: usize,
         value: Value,
     }
 
+    // Facts-array duplication identity: same normalized (subject, predicate,
+    // object) means the reader already sees the evidence; repeating it in the
+    // profile only dilutes the context.
+    let fact_keys: std::collections::HashSet<String> = facts_response
+        .and_then(|fr| fr["facts"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|f| format!(
+            "{}|{}|{}",
+            norm_text(f["subject"].as_str().unwrap_or("")),
+            norm_text(f["predicate"].as_str().unwrap_or("")),
+            norm_text(f["object"].as_str().unwrap_or("")),
+        ))
+        .collect();
+
     let mut candidates = Vec::new();
     let mut sequence = 0usize;
     for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default().into_iter() {
         let entity = profile["entity"].as_str().unwrap_or("").to_string();
+        // Project-local identity is the grouping key: two projects may carry
+        // different entities with identical display names, and merging them
+        // would silently cross-attribute memories. Legacy responses without
+        // entity_id fall back to the display name.
+        let entity_id = profile["entity_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&entity).to_string();
         for category in profile["categories"].as_array().cloned().unwrap_or_default().into_iter() {
             let cat = category["name"].as_str().unwrap_or("").to_string();
             for item in category["items"].as_array().cloned().unwrap_or_default() {
+                let dup_key = format!(
+                    "{}|{}|{}",
+                    norm_text(item["subject"].as_str().unwrap_or("")),
+                    norm_text(item["predicate"].as_str().unwrap_or("")),
+                    norm_text(item["object"].as_str().unwrap_or("")),
+                );
+                if fact_keys.contains(&dup_key) {
+                    continue;
+                }
+                // relevance_rank stays internal to selection ordering; it is
+                // benchmark scaffolding, not evidence, and is never shown to
+                // the reader.
                 let compact = json!({
                     "subject": item["subject"].as_str().unwrap_or(""),
                     "predicate": item["predicate"].as_str().unwrap_or(""),
                     "object": item["object"].as_str().unwrap_or(""),
                     "valid_from": item["valid_from"].as_str().unwrap_or(""),
                     "asserted_at": item["asserted_at"].as_str().unwrap_or(""),
-                    "relevance_rank": item["relevance_rank"].as_u64().unwrap_or(0),
                     "tags": item["tags"].as_array().cloned().unwrap_or_default(),
                     "citations": item["citations"].as_array().cloned().unwrap_or_default(),
                 });
                 candidates.push(Candidate {
                     entity: entity.clone(),
+                    entity_id: entity_id.clone(),
                     category: cat.clone(),
                     relevance_rank: item["relevance_rank"].as_u64().filter(|&r| r > 0).unwrap_or(usize::MAX as u64) as usize,
                     sequence,
@@ -425,14 +461,28 @@ pub(crate) fn compact_entity_profiles(response: &Value, budget: usize) -> Vec<Va
     });
 
     fn render(selected: &[Candidate]) -> Vec<Value> {
+        // Display-name collision detection: distinct project-local entity ids
+        // sharing one display name get an id-disambiguated label so the reader
+        // never merges two different people or places.
+        let mut name_counts = std::collections::HashMap::<String, std::collections::HashSet<String>>::new();
+        for item in selected {
+            name_counts.entry(item.entity.clone()).or_default().insert(item.entity_id.clone());
+        }
+        let display_for = |entity: &str, entity_id: &str| -> String {
+            if name_counts.get(entity).is_some_and(|ids| ids.len() > 1) {
+                format!("{entity} [{entity_id}]")
+            } else {
+                entity.to_string()
+            }
+        };
         let mut out = Vec::<Value>::new();
         let mut entity_positions = std::collections::HashMap::<String, usize>::new();
         for item in selected {
-            let entity_pos = match entity_positions.get(&item.entity) {
+            let entity_pos = match entity_positions.get(&item.entity_id) {
                 Some(pos) => *pos,
                 None => {
-                    out.push(json!({"entity": item.entity, "categories": []}));
-                    entity_positions.insert(item.entity.clone(), out.len() - 1);
+                    out.push(json!({"entity": display_for(&item.entity, &item.entity_id), "entity_id": item.entity_id, "categories": []}));
+                    entity_positions.insert(item.entity_id.clone(), out.len() - 1);
                     out.len() - 1
                 }
             };
@@ -464,15 +514,25 @@ pub(crate) fn compact_entity_profiles(response: &Value, budget: usize) -> Vec<Va
     }
 
     let mut selected: Vec<Candidate> = Vec::new();
+    let mut current_len = serde_json::to_string(&render(&selected)).map(|s| s.len()).unwrap_or(0);
     for candidate in candidates {
+        // Fast skip: envelope overhead only ever ADDS bytes, so when the item
+        // alone cannot fit in the remaining budget it can never be selected —
+        // no need to re-render the whole trial vector.
+        let item_len = serde_json::to_string(&candidate.value).map(|s| s.len()).unwrap_or(usize::MAX);
+        if current_len + item_len > budget {
+            continue;
+        }
         let mut trial = selected.clone();
         trial.push(candidate);
         // Whole-item transactional fitting: if this item's complete JSON plus
         // its entity/category envelopes crosses the hard byte bound, it is not
         // selected at all. Lower-rank items are still tried afterward, and an
         // already selected item is never evicted by a later envelope surprise.
-        if serde_json::to_string(&render(&trial)).map(|s| s.len()).unwrap_or(usize::MAX) <= budget {
+        let trial_len = serde_json::to_string(&render(&trial)).map(|s| s.len()).unwrap_or(usize::MAX);
+        if trial_len <= budget {
             selected = trial;
+            current_len = trial_len;
         }
     }
     render(&selected)
@@ -617,7 +677,7 @@ mod tests {
             {"subject":long_subject,"predicate":"uses_tool","object":long_object,"valid_from":"2026-01-01","tags":[],"citations":["abc"]},
             {"subject":"Alice","predicate":"lives_in","object":"Paris","valid_from":"2026-01-01","tags":[],"citations":["def"]}
         ]}]}]});
-        let compact = compact_entity_profiles(&response, 400);
+        let compact = compact_entity_profiles(&response, 400, None);
         let mut retained = Vec::new();
         for profile in compact {
             for category in profile["categories"].as_array().unwrap() {
@@ -637,9 +697,9 @@ mod tests {
         let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"work","items":[
             {"subject":"Alice","predicate":"uses_tool","object":"camera","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
         ]}]}]});
-        let full = compact_entity_profiles(&response, 10000);
+        let full = compact_entity_profiles(&response, 10000, None);
         let exact_len = serde_json::to_string(&full).unwrap().len();
-        let compact = compact_entity_profiles(&response, exact_len);
+        let compact = compact_entity_profiles(&response, exact_len, None);
         assert!(!compact.is_empty());
         assert!(serde_json::to_string(&compact).unwrap().len() <= exact_len);
     }
@@ -652,9 +712,71 @@ mod tests {
             items.push(json!({"subject":"Alice","predicate":"did_activity","object":obj,"valid_from":format!("2026-01-{:02}", (i%28)+1),"relevance_rank":rank,"tags":[],"citations":["abc"]}));
         }
         let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"activities","items":items}]}]});
-        let compact = compact_entity_profiles(&response, 1200);
+        let compact = compact_entity_profiles(&response, 1200, None);
         let retained = compact.iter().flat_map(|p| p["categories"].as_array().unwrap().iter()).flat_map(|c| c["items"].as_array().unwrap().iter()).collect::<Vec<_>>();
         assert!(retained.iter().any(|i| i["object"] == "books"), "rank-1 book item retained before earlier swimming chronology");
+    }
+
+    #[test]
+    fn compaction_preserves_project_local_entity_identity() {
+        // Two distinct project-local entities sharing one display name must
+        // never merge in the reader payload: grouping is by entity_id, and
+        // the display label is disambiguated so the reader cannot confuse
+        // the two Alices.
+        let response = json!({"entity_profiles":[
+            {"entity":"Alice","entity_id":"ent-alpha-alice","categories":[{"name":"work","items":[
+                {"subject":"Alice","predicate":"works_at","object":"Acme","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
+            ]}]},
+            {"entity":"Alice","entity_id":"ent-beta-alice","categories":[{"name":"work","items":[
+                {"subject":"Alice","predicate":"works_at","object":"Globex","valid_from":"2026-01-01","relevance_rank":2,"tags":[],"citations":["def"]}
+            ]}]}
+        ]});
+        let compact = compact_entity_profiles(&response, 10000, None);
+        assert_eq!(compact.len(), 2, "distinct entity_ids never merge into one profile");
+        let ids: std::collections::HashSet<&str> = compact.iter().map(|p| p["entity_id"].as_str().unwrap()).collect();
+        assert!(ids.contains("ent-alpha-alice") && ids.contains("ent-beta-alice"));
+        let labels: Vec<&str> = compact.iter().map(|p| p["entity"].as_str().unwrap()).collect();
+        assert!(labels.iter().all(|l| l.contains('[') && l.contains("ent-")), "same-name entities are disambiguated, got {labels:?}");
+        // A single entity keeps its clean display name.
+        let one = json!({"entity_profiles":[
+            {"entity":"Alice","entity_id":"ent-alpha-alice","categories":[{"name":"work","items":[
+                {"subject":"Alice","predicate":"works_at","object":"Acme","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
+            ]}]}
+        ]});
+        let compact_one = compact_entity_profiles(&one, 10000, None);
+        assert_eq!(compact_one[0]["entity"].as_str().unwrap(), "Alice");
+        assert_eq!(compact_one[0]["entity_id"].as_str().unwrap(), "ent-alpha-alice");
+    }
+
+    #[test]
+    fn compaction_omits_relevance_rank_from_reader_output() {
+        let response = json!({"entity_profiles":[{"entity":"Alice","entity_id":"ent-a","categories":[{"name":"work","items":[
+            {"subject":"Alice","predicate":"uses_tool","object":"camera","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
+        ]}]}]});
+        let compact = compact_entity_profiles(&response, 10000, None);
+        let serialized = serde_json::to_string(&compact).unwrap();
+        assert!(!serialized.contains("relevance_rank"), "relevance_rank is selection scaffolding, never reader-visible: {serialized}");
+    }
+
+    #[test]
+    fn compaction_drops_items_duplicated_in_reader_facts() {
+        // The facts array already carries Alice/likes/tea; the profile copy of
+        // the same normalized triple is pure dilution and must be dropped,
+        // while the net-new coffee item survives.
+        let response = json!({"entity_profiles":[{"entity":"Alice","entity_id":"ent-a","categories":[{"name":"preferences","items":[
+            {"subject":"Alice","predicate":"likes","object":"Tea","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]},
+            {"subject":"Alice","predicate":"likes","object":"coffee","valid_from":"2026-01-02","relevance_rank":2,"tags":[],"citations":["def"]}
+        ]}]}]});
+        let facts = json!({"facts":[
+            {"subject":"alice","predicate":"Likes","object":"tea","valid_from":"2026-01-01"}
+        ]});
+        let compact = compact_entity_profiles(&response, 10000, Some(&facts));
+        let objects: Vec<&str> = compact.iter()
+            .flat_map(|p| p["categories"].as_array().unwrap().iter())
+            .flat_map(|c| c["items"].as_array().unwrap().iter())
+            .filter_map(|i| i["object"].as_str())
+            .collect();
+        assert_eq!(objects, vec!["coffee"], "normalized duplicate is dropped, net-new item survives: {objects:?}");
     }
 
     #[test]

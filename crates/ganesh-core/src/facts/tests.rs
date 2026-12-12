@@ -57,7 +57,7 @@ fn spec(key: &str, object: &str, cardinality: &str, valid_from: &str, supports: 
         subject: "Alice".into(), subject_aliases: vec!["Al".into()], entity_kind: "person".into(),
         predicate: "lives_in".into(), object_text: object.into(), object_entity: None,
         object_entity_aliases: vec![], slot_cardinality: cardinality.into(),
-        valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(), tags: Vec::new(), supports,
+        valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(), supports,
     }
 }
 
@@ -1284,4 +1284,266 @@ fn pre_m36b_corrupted_multi_rows_repair_once_and_closed_rows_are_preserved() {
     drop(store);
     let store = Store::open(&path).unwrap();
     assert_eq!(count(&store, "SELECT COUNT(*) FROM audit_events WHERE event='fact-timeline-repaired'"), audits, "second reopen is a no-op");
+}
+
+fn spec_scoped_object(key: &str, object: &str, object_entity: Option<&str>, cardinality: &str, valid_from: &str, scope: &str, supports: Vec<FactSupportInput>) -> FactWriteSpec {
+    let mut s = spec(key, object, cardinality, valid_from, supports);
+    s.object_entity = object_entity.map(str::to_string);
+    s.scope = scope.to_string();
+    s
+}
+
+#[test]
+fn profile_object_scope_correction_does_not_resurrect_base() {
+    // Alice's base location is Paris; a scoped prod correction says Berlin.
+    // Querying "Paris" under scope=prod must load the complete logical slot —
+    // including the Berlin row that never touches the Paris entity — so the
+    // scoped override suppresses the base belief exactly as in search_facts.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("sc-op", "scope-parity", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin.");
+    let (pid, text) = passage(&store, "sc-op");
+    upsert_fact(&mut store, &spec_scoped_object("base-paris", "Paris", Some("Paris"), "single", "2026-01-01", "", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    let correction = spec_scoped_object("prod-berlin", "Berlin", Some("Berlin"), "single", "2026-02-01", "prod", vec![support(&pid, &text, "Alice lives in Berlin")]);
+    upsert_fact(&mut store, &correction).unwrap();
+
+    let search = search_facts(&store, &projects(), "Paris", "2026-02-15", "prod", false, 10).unwrap();
+    assert!(
+        !search.facts.iter().any(|f| f.object == "Paris" && f.predicate == "lives_in"),
+        "search must suppress the base Paris belief under the prod overlay: {:?}", search.facts
+    );
+    let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "Paris", "2026-02-15", "prod", false, 80).unwrap();
+    let items: Vec<&crate::facts::profile::EntityProfileItem> = profiles
+        .entity_profiles
+        .iter()
+        .flat_map(|p| p.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .collect();
+    assert!(
+        !items.iter().any(|i| i.object == "Paris" && i.predicate == "lives_in"),
+        "profile must not resurrect the suppressed base belief, got {:?}", items
+    );
+}
+
+#[test]
+fn profile_search_belief_state_parity() {
+    // Across scoped overrides, supersession, archival and revocation, no item
+    // exposed in an entity profile may be a fact the same read suppresses in
+    // search. The comparison is one-directional because search additionally
+    // applies query-recall display constraints that profiles do not.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("pp1", "parity", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin. Alice likes tea. Alice likes coffee. Alice uses emacs.");
+    let (pid, text) = passage(&store, "pp1");
+    upsert_fact(&mut store, &spec_scoped_object("pb", "Paris", None, "single", "2026-01-01", "", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    let mut correction = spec_scoped_object("pc", "Berlin", None, "single", "2026-02-01", "prod", vec![support(&pid, &text, "Alice lives in Berlin")]);
+    correction.predicate = "lives_in".into();
+    upsert_fact(&mut store, &correction).unwrap();
+    let mut tea = spec("tea", "tea", "multi", "2026-01-01", vec![support(&pid, &text, "Alice likes tea")]);
+    tea.predicate = "likes".into();
+    upsert_fact(&mut store, &tea).unwrap();
+    let mut coffee = spec("coffee", "coffee", "multi", "2026-01-01", vec![support(&pid, &text, "Alice likes coffee")]);
+    coffee.predicate = "likes".into();
+    upsert_fact(&mut store, &coffee).unwrap();
+    // Revocation withdraws the emacs fact's only support: it must vanish from
+    // both read paths even though its durable row still exists.
+    imp(&mut store, entry("pp2", "parity2", "alpha", "2026-01-02"), "Alice uses emacs daily.");
+    let (p2, t2) = passage(&store, "pp2");
+    let mut emacs = spec("emacs", "emacs", "multi", "2026-01-02", vec![support(&p2, &t2, "Alice uses emacs")]);
+    emacs.predicate = "uses_tool".into();
+    upsert_fact(&mut store, &emacs).unwrap();
+    revoke(&store, "pp2", "alpha").unwrap();
+
+    for scope in ["", "prod"] {
+        let search = search_facts(&store, &projects(), "Alice", "2026-02-15", scope, false, 50).unwrap();
+        let visible: std::collections::HashSet<(String, String)> = search
+            .facts
+            .iter()
+            .map(|f| (f.predicate.clone(), f.object.clone()))
+            .collect();
+        let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "Alice", "2026-02-15", scope, false, 80).unwrap();
+        for profile in &profiles.entity_profiles {
+            for category in &profile.categories {
+                for item in &category.items {
+                    assert!(
+                        visible.contains(&(item.predicate.clone(), item.object.clone())),
+                        "profile exposes ({} {}) suppressed by search in scope {scope:?}: {:?}",
+                        item.predicate, item.object, search.facts
+                    );
+                }
+            }
+        }
+    }
+    // Sanity: the revoked fact is in neither path, the prod overlay dominates.
+    let prod = search_facts(&store, &projects(), "Alice", "2026-02-15", "prod", false, 50).unwrap();
+    assert!(!prod.facts.iter().any(|f| f.object == "emacs"));
+    assert!(!prod.facts.iter().any(|f| f.object == "Paris" && f.predicate == "lives_in"));
+    assert!(prod.facts.iter().any(|f| f.object == "Berlin"));
+}
+
+#[test]
+fn large_profile_entity_sets_respect_sql_limits() {
+    // 1,100 linked subentities exceed SQLite's 999 bound-parameter ceiling in
+    // a single IN list; chunked loading must carry the profile build without
+    // error. The possessive naming makes every one a linked subentity of
+    // Alice, so one query mention matches the whole set.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("big", "big-set", "alpha", "2026-01-01"), "Alice likes tea.");
+    let (pid, text) = passage(&store, "big");
+    let mut tea = spec("tea-big", "tea", "multi", "2026-01-01", vec![support(&pid, &text, "Alice likes tea")]);
+    tea.predicate = "likes".into();
+    upsert_fact(&mut store, &tea).unwrap();
+    let now = crate::types::now_rfc3339();
+    for i in 0..1100 {
+        let norm = format!("alice's toy{i}");
+        let id = crate::facts::entity_id_for("alpha", &norm);
+        store.conn.execute(
+            "INSERT OR IGNORE INTO entities (entity_id, project, canonical_name, entity_kind, first_seen_at, last_seen_at) VALUES (?1,'alpha',?2,'other',?3,?3)",
+            params![id, format!("Alice's toy{i}"), now],
+        ).unwrap();
+    }
+    let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "What does Alice like?", "2026-01-15", "", false, 80).unwrap();
+    assert_eq!(profiles.status, "ok");
+    assert!(profiles.entity_profiles.iter().any(|p| p.entity == "Alice"));
+}
+
+#[test]
+fn single_same_text_distinct_object_ids_conflict() {
+    // Two singleton writes with identical object_text but distinct resolved
+    // object entities at the same valid time are different beliefs: they must
+    // never collapse into one row, and the slot surfaces a conflict.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("dup-id", "dup-identity", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "dup-id");
+    let france = spec_scoped_object("paris-france", "Paris", Some("Paris, France"), "single", "2026-01-01", "", vec![support(&pid, &text, "Alice lives in Paris")]);
+    let texas = spec_scoped_object("paris-texas", "Paris", Some("Paris, Texas"), "single", "2026-01-01", "", vec![support(&pid, &text, "Alice lives in Paris")]);
+    let first = upsert_fact(&mut store, &france).unwrap();
+    let second = upsert_fact(&mut store, &texas).unwrap();
+    assert_eq!(first.status, "inserted");
+    assert_eq!(second.status, "inserted", "distinct object entities must not merge: {second:?}");
+    assert_ne!(first.fact_id, second.fact_id);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 2);
+    let out = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(out.status, "conflicting_evidence", "same-text distinct-entity singletons conflict, got {out:?}");
+}
+
+#[test]
+fn profile_preserves_distinct_object_entity_ids() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("dp", "dup-profile", "alpha", "2026-01-01"), "Alice visited Paris. Alice visited Paris again.");
+    let (pid, text) = passage(&store, "dp");
+    let mut france = spec_scoped_object("visit-france", "Paris", Some("Paris, France"), "multi", "2026-01-01", "", vec![support(&pid, &text, "Alice visited Paris")]);
+    france.predicate = "likes".into();
+    let mut texas = spec_scoped_object("visit-texas", "Paris", Some("Paris, Texas"), "multi", "2026-01-01", "", vec![support(&pid, &text, "Alice visited Paris")]);
+    texas.predicate = "likes".into();
+    upsert_fact(&mut store, &france).unwrap();
+    upsert_fact(&mut store, &texas).unwrap();
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 2);
+    let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "Alice", "2026-01-15", "", false, 80).unwrap();
+    let items: Vec<&crate::facts::profile::EntityProfileItem> = profiles
+        .entity_profiles
+        .iter()
+        .flat_map(|p| p.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .filter(|i| i.object == "Paris")
+        .collect();
+    assert_eq!(items.len(), 2, "distinct object entities with identical text remain separate profile items");
+}
+
+#[test]
+fn episode_same_object_different_occurrences_survive() {
+    // Episodic semantics: two different-dated occurrences of the same event
+    // are distinct countable episodes in both search and profile.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ep1", "episodes", "alpha", "2026-01-01"), "Alice visited Paris. Alice visited Paris again.");
+    let (pid, text) = passage(&store, "ep1");
+    let mut first = spec("ep-jan", "Paris", "multi", "2026-01-01", vec![support(&pid, &text, "Alice visited Paris")]);
+    first.predicate = "visited".into();
+    first.fact_semantics = "episode".into();
+    let mut second = spec("ep-jan10", "Paris", "multi", "2026-01-10", vec![support(&pid, &text, "Alice visited Paris again")]);
+    second.predicate = "visited".into();
+    second.fact_semantics = "episode".into();
+    let r1 = upsert_fact(&mut store, &first).unwrap();
+    let r2 = upsert_fact(&mut store, &second).unwrap();
+    assert_eq!(r1.status, "inserted");
+    assert_eq!(r2.status, "inserted", "different-dated episodes must not merge: {r2:?}");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 2);
+    let out = search_facts(&store, &projects(), "Alice visited Paris", "2026-02-01", "", false, 10).unwrap();
+    assert_eq!(out.facts.len(), 2, "both episodes visible in search: {:?}", out.facts);
+    let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "Alice visited Paris", "2026-02-01", "", false, 80).unwrap();
+    let items: Vec<&crate::facts::profile::EntityProfileItem> = profiles
+        .entity_profiles
+        .iter()
+        .flat_map(|p| p.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .filter(|i| i.predicate == "visited" && i.object == "Paris")
+        .collect();
+    assert_eq!(items.len(), 2, "both episodes visible in profile");
+}
+
+#[test]
+fn episode_reassertion_same_occurrence_merges() {
+    // Re-asserting the SAME event date reinforces one occurrence: a second
+    // passage dated later but with valid_from of the original occurrence folds
+    // citations into the existing episode row.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ep2a", "ep-a", "alpha", "2026-01-01"), "Alice visited Paris.");
+    imp(&mut store, entry("ep2b", "ep-b", "alpha", "2026-01-10"), "She mentioned the Paris trip again.");
+    let (pa, ta) = passage(&store, "ep2a");
+    let (pb, tb) = passage(&store, "ep2b");
+    let mut first = spec("ep-base", "Paris", "multi", "2026-01-01", vec![support(&pa, &ta, "Alice visited Paris")]);
+    first.predicate = "visited".into();
+    first.fact_semantics = "episode".into();
+    let mut recall = spec("ep-recall", "Paris", "multi", "2026-01-01", vec![support(&pb, &tb, "the Paris trip")]);
+    recall.predicate = "visited".into();
+    recall.fact_semantics = "episode".into();
+    upsert_fact(&mut store, &first).unwrap();
+    let r2 = upsert_fact(&mut store, &recall).unwrap();
+    assert_eq!(r2.status, "merged", "same-date re-assertion merges into one occurrence: {r2:?}");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1);
+    let out = search_facts(&store, &projects(), "Alice visited Paris", "2026-02-01", "", false, 10).unwrap();
+    assert_eq!(out.facts.len(), 1);
+    assert_eq!(out.facts[0].citations.len(), 2, "both citations reinforced into the single episode");
+}
+
+#[test]
+fn multi_slot_fifty_writes_keep_exact_duplicate_behavior() {
+    // Fifty distinct objects in one shared multi slot all insert; an exact
+    // replay of the first write is already_present and mutates nothing.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("m50", "multi-50", "alpha", "2026-01-01"), "Alice uses tool number one. Alice uses tool number fifty.");
+    let (pid, text) = passage(&store, "m50");
+    let mut first_spec = spec("m50-0", "tool-000", "multi", "2026-01-01", vec![support(&pid, &text, "Alice uses tool number one")]);
+    first_spec.predicate = "uses_tool".into();
+    let first = upsert_fact(&mut store, &first_spec).unwrap();
+    assert_eq!(first.status, "inserted");
+    for i in 1..50 {
+        let mut s = spec(&format!("m50-{i}"), &format!("tool-{i:03}"), "multi", "2026-01-01", vec![support(&pid, &text, "Alice uses tool number one")]);
+        s.predicate = "uses_tool".into();
+        let r = upsert_fact(&mut store, &s).unwrap();
+        assert_eq!(r.status, "inserted", "distinct object tool-{i:03} must insert, got {r:?}");
+    }
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 50);
+    let embedding_before: Option<Vec<u8>> = store.conn.query_row("SELECT embedding FROM facts WHERE idempotency_key='m50-0'", [], |r| r.get(0)).unwrap();
+    let replay = upsert_fact(&mut store, &first_spec).unwrap();
+    assert_eq!(replay.status, "already_present");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 50);
+    let embedding_after: Option<Vec<u8>> = store.conn.query_row("SELECT embedding FROM facts WHERE idempotency_key='m50-0'", [], |r| r.get(0)).unwrap();
+    assert_eq!(embedding_before, embedding_after, "replay must not mutate the stored embedding");
+}
+
+#[test]
+fn fact_entity_lookup_uses_object_index() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("idx", "index-check", "alpha", "2026-01-01"), "Alice likes tea.");
+    let (pid, text) = passage(&store, "idx");
+    let mut tea = spec("idx-tea", "tea", "multi", "2026-01-01", vec![support(&pid, &text, "Alice likes tea")]);
+    tea.predicate = "likes".into();
+    upsert_fact(&mut store, &tea).unwrap();
+    let mut stmt = store.conn.prepare(
+        "EXPLAIN QUERY PLAN SELECT fact_id FROM facts WHERE subject_entity_id = ?1 OR object_entity_id = ?1"
+    ).unwrap();
+    let plan: Vec<String> = stmt.query_map(params!["x"], |r| r.get::<_, String>(3)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let joined = plan.join("\n");
+    assert!(joined.contains("idx_facts_subject"), "subject lookup must use idx_facts_subject:\n{joined}");
+    assert!(joined.contains("idx_facts_object"), "object lookup must use idx_facts_object:\n{joined}");
+    assert!(!joined.lines().any(|l| l.contains("SCAN") && l.contains("facts") && !l.contains("USING") && !l.contains("idx")), "no full facts scan:\n{joined}");
 }

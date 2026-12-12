@@ -152,6 +152,7 @@ impl Store {
                created_at TEXT NOT NULL,
                embedding BLOB,
                tags TEXT NOT NULL DEFAULT '',
+               fact_semantics TEXT NOT NULL DEFAULT '',
                UNIQUE(project, idempotency_key)
              );
              CREATE TABLE IF NOT EXISTS fact_idempotency_keys (
@@ -259,7 +260,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_entity_aliases_lookup ON entity_aliases(project, alias_norm);
              CREATE INDEX IF NOT EXISTS idx_facts_project_hot ON facts(project, staleness_tier, status);
              CREATE INDEX IF NOT EXISTS idx_facts_slot ON facts(claim_slot, status, valid_from_epoch);
+             CREATE INDEX IF NOT EXISTS idx_facts_slot_card ON facts(claim_slot, slot_cardinality, valid_from_epoch);
              CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject_entity_id, status);
+             CREATE INDEX IF NOT EXISTS idx_facts_object ON facts(object_entity_id);
              CREATE INDEX IF NOT EXISTS idx_fact_supports_passage ON fact_supports(passage_id);",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
@@ -296,6 +299,13 @@ impl Store {
         };
         if !fcols.is_empty() && !fcols.iter().any(|c| c == "tags") {
             conn.execute("ALTER TABLE facts ADD COLUMN tags TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        // Additive M3.6-B episodic/membership migration: rows written before
+        // fact_semantics existed carry ''. Readers normalize '' to the
+        // cardinality-derived default (state for single, membership for
+        // multi), preserving the pre-existing write contract exactly.
+        if !fcols.is_empty() && !fcols.iter().any(|c| c == "fact_semantics") {
+            conn.execute("ALTER TABLE facts ADD COLUMN fact_semantics TEXT NOT NULL DEFAULT ''", [])?;
         }
         // Normalize legacy CSV audiences into the join table on every open.
         // INSERT OR IGNORE makes the backfill idempotent; the CSV column

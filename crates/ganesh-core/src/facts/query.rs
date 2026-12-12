@@ -44,11 +44,125 @@ pub(crate) fn assertion_time_for_supports(
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     fallback: &str,
 ) -> String {
+    // Assertion time is a real instant, not a string: mixed ISO precisions
+    // (bare dates versus RFC3339 UTC datetimes) must compare by their parsed
+    // epoch, because lexicographic ordering of mixed-precision strings is not
+    // guaranteed to reflect chronology. The original surface string of the
+    // winning instant is preserved for display.
     rows.iter()
         .filter_map(|(_, revision)| eligible.get(revision).and_then(|meta| meta.occurred_at.as_deref()))
-        .max()
+        .max_by_key(|occurred| unix_seconds_from_iso(occurred).unwrap_or(i64::MIN))
         .unwrap_or(fallback)
         .to_string()
+}
+
+/// One belief-resolved fact row with its caller-visible citation tokens and
+/// derived assertion time. This is the shared currency of fact search and
+/// entity profiles: both must agree on which rows constitute the current
+/// valid belief state before either applies its own display projection.
+pub(crate) struct BeliefRow {
+    pub fact: FactRow,
+    pub citations: Vec<String>,
+    pub asserted_at: String,
+}
+
+/// Shared deterministic belief resolution. Input rows must cover COMPLETE
+/// logical slots (project, subject_entity_id, predicate) across all scopes —
+/// scoped-overlay dominance cannot suppress a base belief it cannot see, so
+/// callers that prefilter rows by entity or query relevance before this step
+/// resurrect obsolete beliefs. The output applies, in order:
+///
+/// 1. scope visibility (a differently scoped row is invisible in scoped reads),
+/// 2. valid-time containment at as_of,
+/// 3. support visibility and citation verification against eligible revisions,
+/// 4. scoped-overlay dominance over logical slots for singleton state.
+///
+/// Staleness (`temporally_visible`) is deliberately NOT applied here: belief
+/// truth precedes display freshness, and search needs the pre-staleness set
+/// for conflict-mate detection. Consumers apply `temporally_visible` as part
+/// of their display projection, keeping search and profiles bit-identical in
+/// what they consider true.
+pub(crate) fn resolve_visible_beliefs(
+    store: &Store,
+    facts: &[FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+    scope: &str,
+) -> Result<Vec<BeliefRow>, StoreError> {
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let support_rows = supports_by_fact(store, &all_ids)?;
+    let support_passage_ids: Vec<String> = support_rows
+        .values()
+        .flatten()
+        .map(|(passage, _)| passage.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
+    let mut valid_rows: Vec<BeliefRow> = Vec::new();
+    for fact in facts {
+        if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
+            continue;
+        }
+        if !valid_time_contains(fact, as_of_epoch) {
+            continue;
+        }
+        let mut citations = Vec::new();
+        let mut assertion_rows = Vec::new();
+        if let Some(rows) = support_rows.get(&fact.fact_id) {
+            for (passage, revision) in rows {
+                if eligible.contains_key(revision) {
+                    assertion_rows.push((passage.clone(), revision.clone()));
+                    let token = crate::citation::token_for(passage);
+                    if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
+                        citations.push(token);
+                    }
+                }
+            }
+        }
+        if citations.is_empty() {
+            continue;
+        }
+        valid_rows.push(BeliefRow {
+            asserted_at: assertion_time_for_supports(&assertion_rows, eligible, &fact.valid_from),
+            citations,
+            fact: fact.clone(),
+        });
+    }
+
+    // Scoped-overlay dominance: within one scoped read, a scoped correction
+    // is a partial override of the unscoped base belief in the same logical
+    // slot. The dominance comparison ignores query relevance and display
+    // staleness entirely — an archived correction still suppresses the older
+    // base belief.
+    if scope.is_empty() {
+        return Ok(valid_rows);
+    }
+    let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
+    for row in &valid_rows {
+        if row.fact.slot_cardinality != "single" {
+            continue;
+        }
+        let key = logical_slot(&row.fact);
+        let dominance = dominance_key(&row.fact, scope);
+        overlay_best
+            .entry(key)
+            .and_modify(|old| {
+                if dominance > *old {
+                    *old = dominance;
+                }
+            })
+            .or_insert(dominance);
+    }
+    Ok(valid_rows
+        .into_iter()
+        .filter(|row| {
+            row.fact.slot_cardinality != "single"
+                || overlay_best
+                    .get(&logical_slot(&row.fact))
+                    .is_none_or(|best_key| dominance_key(&row.fact, scope) == *best_key)
+        })
+        .collect())
 }
 
 pub(crate) fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
@@ -289,70 +403,17 @@ pub fn search_facts(
     // time and support eligibility are part of belief truth; display staleness
     // is applied later. In particular an archived correction is not deleted or
     // retracted, so it still prevents an older hot duplicate from resurrecting
-    // an obsolete belief in a scoped read.
-    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let support_rows = supports_by_fact(store, &all_ids)?;
-    let support_passage_ids: Vec<String> = support_rows
-        .values()
-        .flatten()
-        .map(|(passage, _)| passage.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
-    let mut valid_rows: Vec<(&FactRow, Vec<String>, String)> = Vec::new();
-    for fact in &facts {
-        if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
-            continue;
-        }
-        if !valid_time_contains(fact, as_of_epoch) {
-            continue;
-        }
-        let mut citations = Vec::new();
-        let mut assertion_rows = Vec::new();
-        if let Some(rows) = support_rows.get(&fact.fact_id) {
-            for (passage, revision) in rows {
-                if eligible.contains_key(revision) {
-                    assertion_rows.push((passage.clone(), revision.clone()));
-                    let token = crate::citation::token_for(passage);
-                    if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
-                        citations.push(token);
-                    }
-                }
-            }
-        }
-        if citations.is_empty() {
-            continue;
-        }
-        valid_rows.push((fact, citations, assertion_time_for_supports(&assertion_rows, &eligible, &fact.valid_from)));
-    }
-
-    let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
-    if !scope.is_empty() {
-        for (fact, _, _) in &valid_rows {
-            if fact.slot_cardinality != "single" {
-                continue;
-            }
-            let key = logical_slot(fact);
-            let dominance = dominance_key(fact, scope);
-            overlay_best
-                .entry(key)
-                .and_modify(|old| {
-                    if dominance > *old {
-                        *old = dominance;
-                    }
-                })
-                .or_insert(dominance);
-        }
-    }
-    let belief_rows: Vec<(&FactRow, Vec<String>, String)> = valid_rows
-        .into_iter()
-        .filter(|(fact, _, _)| {
-            scope.is_empty()
-                || fact.slot_cardinality != "single"
-                || overlay_best
-                    .get(&logical_slot(fact))
-                    .is_none_or(|best_key| dominance_key(fact, scope) == *best_key)
+    // an obsolete belief in a scoped read. Belief resolution is shared with
+    // entity profiles through `resolve_visible_beliefs` so both read paths
+    // can never disagree about what is currently true.
+    let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope)?;
+    let facts_by_id: HashMap<&str, &FactRow> = facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
+    let belief_rows: Vec<(&FactRow, Vec<String>, String)> = resolved
+        .iter()
+        .filter_map(|row| {
+            facts_by_id
+                .get(row.fact.fact_id.as_str())
+                .map(|fact| (*fact, row.citations.clone(), row.asserted_at.clone()))
         })
         .collect();
 
@@ -565,7 +626,8 @@ pub fn search_facts(
                 && b.slot_cardinality == "single"
                 && matches!(a.status.as_str(), "active" | "conflicted")
                 && matches!(b.status.as_str(), "active" | "conflicted")
-                && normalize_object_text(&a.object_text) != normalize_object_text(&b.object_text)
+                && object_identity_key(a.object_entity_id.as_deref(), &a.object_text)
+                    != object_identity_key(b.object_entity_id.as_deref(), &b.object_text)
             {
                 conflict = true;
             }

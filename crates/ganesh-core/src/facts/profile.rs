@@ -1,18 +1,27 @@
 //! Deterministic citation-grounded entity profiles. Profiles aggregate only
 //! facts whose Tier-1 support is visible to the caller at the requested
 //! effective time; they copy no passage text and make no model-provider calls.
+//!
+//! Belief resolution is shared with fact search through
+//! `resolve_visible_beliefs`: profiles load COMPLETE logical slots across all
+//! scopes before dominance, so a scoped correction can never be invisible to
+//! the profile while suppressing the same base belief in search.
 
 use super::query::{
-    dominance_key, entity_names, existing_citation_keys, logical_slot, phrase_tokens,
-    assertion_time_for_supports, supports_by_fact, temporally_visible, valid_time_contains,
+    assertion_time_for_supports, entity_names, logical_slot, phrase_tokens, resolve_visible_beliefs,
+    temporally_visible, BeliefRow,
 };
-use super::{fact_from_row, load_all_facts, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
+use super::{fact_from_row, load_all_facts, object_identity_key, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
 use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
 
 type ScoredProfileFact = (f64, FactRow, Vec<String>, String, usize);
 type DedupedProfileFact = (FactRow, Vec<String>, String);
 type CategoryFacts = HashMap<&'static str, Vec<ScoredProfileFact>>;
+
+/// SQLite's bound-parameter limit is 999 in modern builds; chunk well below
+/// it so large entity sets never hit the ceiling regardless of build flags.
+const SQL_PARAM_CHUNK: usize = 400;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct EntityProfileItem {
@@ -69,133 +78,82 @@ fn negative_predicate_polarity(predicate: &str) -> bool {
 fn category_for(fact: &FactRow) -> &'static str {
     let tags: HashSet<&str> = fact.tags.iter().map(String::as_str).collect();
     let pred = fact.predicate.as_str();
-    let text = format!("{} {}", pred.replace('_', " "), fact.object_text.to_ascii_lowercase());
+    let words = norm_words(&format!("{} {}", pred.replace('_', " "), fact.object_text.to_ascii_lowercase()));
     let has = |xs: &[&str]| xs.iter().any(|x| tags.contains(x));
-    if has(&["travel", "residence"]) || matches!(pred, "visited" | "lives_in" | "moved_to") {
+    // Word-boundary token checks replace the old substring heuristics: "ate"
+    // as a substring matches "created"/"plated", corrupting categories with
+    // false food/health attributions.
+    let word = |w: &str| words.contains(w);
+    if has(&["travel", "residence"]) || matches!(pred, "visited" | "visited_place" | "lives_in" | "lived_in" | "moved_to" | "traveled_to") {
         "places_travel"
-    } else if has(&["exercise", "hobbies", "art", "music"]) || matches!(pred, "did_activity" | "plays" | "created") {
+    } else if has(&["exercise", "hobbies", "art", "music"]) || matches!(pred, "did_activity" | "plays" | "created" | "ran" | "performed") {
         "activities_hobbies"
     } else if has(&["events"]) || pred.contains("attend") || pred.contains("event") {
         "events"
-    } else if has(&["work", "career", "tools"]) || matches!(pred, "works_at" | "uses_tool") || text.contains("project") {
+    } else if has(&["work", "career", "tools"]) || matches!(pred, "works_at" | "worked_at" | "uses_tool" | "job_title" | "role" | "current_employer" | "current_role" | "current_job_title" | "primary_role") || word("project") {
         "work_projects"
     } else if has(&["preferences", "beliefs"]) || pred.starts_with("prefer") || pred == "likes" {
         "preferences_tools"
-    } else if has(&["purchases"]) || matches!(pred, "bought_item" | "gifted" | "made_item") || text.contains("bought") {
+    } else if has(&["purchases"]) || matches!(pred, "bought_item" | "bought" | "purchased" | "gifted" | "made_item") || word("bought") {
         "items_purchases"
-    } else if has(&["family", "friends", "pets"]) || text.contains("family") || text.contains("friend") {
+    } else if has(&["family", "friends", "pets"]) || word("family") || word("friend") {
         "people_family"
-    } else if has(&["health", "food"]) || text.contains("ate") || text.contains("doctor") || text.contains("health") {
+    } else if has(&["health", "food"]) || word("ate") || word("doctor") || word("health") {
         "health_food"
-    } else if has(&["plans"]) || pred.starts_with("plan") || text.contains("goal") {
+    } else if has(&["plans"]) || pred.starts_with("plan") || word("goal") {
         "plans_goals"
     } else {
         "other"
     }
 }
 
-
+/// Chunked fact loading by entity reference. Every IN list stays below the
+/// SQLite bound-parameter ceiling regardless of entity-set size.
 fn load_facts_for_entity_ids(store: &Store, entity_ids: &HashSet<String>) -> Result<Vec<FactRow>, StoreError> {
     if entity_ids.is_empty() {
         return Ok(Vec::new());
     }
     let mut ids: Vec<String> = entity_ids.iter().cloned().collect();
     ids.sort();
-    let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE subject_entity_id IN ({marks}) OR object_entity_id IN ({marks})"
-    );
-    let params: Vec<String> = ids.iter().chain(ids.iter()).cloned().collect();
-    let mut stmt = store.conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), fact_from_row)?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for chunk in ids.chunks(SQL_PARAM_CHUNK / 2) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT {FACT_COLUMNS} FROM facts WHERE subject_entity_id IN ({marks}) OR object_entity_id IN ({marks})"
+        );
+        let params: Vec<String> = chunk.iter().chain(chunk.iter()).cloned().collect();
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), fact_from_row)?;
+        for row in rows {
+            let row = row?;
+            if seen.insert(row.fact_id.clone()) {
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
 }
 
-fn visible_facts(
-    store: &Store,
-    caller_projects: &[String],
-    as_of_epoch: i64,
-    as_of: &str,
-    scope: &str,
-    include_archived: bool,
-    candidate_entity_ids: Option<&HashSet<String>>,
-) -> Result<Vec<(FactRow, Vec<String>, String)>, StoreError> {
-    let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
-    let facts: Vec<FactRow> = match candidate_entity_ids {
-        Some(ids) => load_facts_for_entity_ids(store, ids)?,
-        None => load_all_facts(store)?,
-    };
-    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let support_rows = supports_by_fact(store, &all_ids)?;
-    let support_passage_ids: Vec<String> = support_rows
-        .values()
-        .flatten()
-        .map(|(passage, _)| passage.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
-    let mut valid_rows = Vec::new();
-    for fact in facts {
-        if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
-            continue;
-        }
-        if !valid_time_contains(&fact, as_of_epoch) {
-            continue;
-        }
-        let mut citations = Vec::new();
-        let mut assertion_rows = Vec::new();
-        if let Some(rows) = support_rows.get(&fact.fact_id) {
-            for (passage, revision) in rows {
-                if eligible.contains_key(revision) {
-                    assertion_rows.push((passage.clone(), revision.clone()));
-                    let token = crate::citation::token_for(passage);
-                    if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
-                        citations.push(token);
-                    }
-                }
+/// Load every fact whose subject is one of `subject_ids`, chunked. Callers
+/// filter to exact logical slots afterward; the subject index keeps the scan
+/// proportional to touched slots rather than the whole facts table.
+fn load_facts_for_subject_ids(store: &Store, subject_ids: &[String]) -> Result<Vec<FactRow>, StoreError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for chunk in subject_ids.chunks(SQL_PARAM_CHUNK) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE subject_entity_id IN ({marks})");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), fact_from_row)?;
+        for row in rows {
+            let row = row?;
+            if seen.insert(row.fact_id.clone()) {
+                out.push(row);
             }
         }
-        if citations.is_empty() {
-            continue;
-        }
-        let asserted_at = assertion_time_for_supports(&assertion_rows, &eligible, &fact.valid_from);
-        valid_rows.push((fact, citations, asserted_at));
     }
-
-    // Scoped overlays dominate base beliefs exactly as in fact search.
-    if !scope.is_empty() {
-        let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
-        for (fact, _, _) in &valid_rows {
-            if fact.slot_cardinality != "single" {
-                continue;
-            }
-            let dominance = dominance_key(fact, scope);
-            overlay_best
-                .entry(logical_slot(fact))
-                .and_modify(|old| {
-                    if dominance > *old {
-                        *old = dominance;
-                    }
-                })
-                .or_insert(dominance);
-        }
-        valid_rows.retain(|(fact, _, _)| {
-            fact.slot_cardinality != "single"
-                || overlay_best
-                    .get(&logical_slot(fact))
-                    .is_none_or(|best| dominance_key(fact, scope) == *best)
-        });
-    }
-    // Belief-state resolution deliberately happens before display staleness:
-    // an archived scoped correction can still suppress the older base belief.
-    // Profiles then expose only active, display-visible rows.
-    valid_rows.retain(|(fact, _, _)| {
-        (fact.status == "active"
-            || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
-            && temporally_visible(fact, as_of_epoch, include_archived)
-    });
-    Ok(valid_rows)
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -228,34 +186,70 @@ fn visibility_sql(caller_projects: &[String], extra_entity_ids: &[String], proje
 /// Load caller-home entities plus exactly those foreign entities already
 /// referenced by visibly grounded facts. The extra-ID union is derived only
 /// after support visibility, so this never probes for unshared foreign entity
-/// existence.
+/// existence. IN lists are chunked against the SQLite bound-parameter limit.
 fn load_entities(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<EntityRow>, StoreError> {
-    let Some((visibility, params)) = visibility_sql(caller_projects, extra_entity_ids, "project") else {
-        return Ok(Vec::new());
-    };
-    let sql = format!("SELECT entity_id, project, canonical_name, entity_kind FROM entities WHERE {visibility} ORDER BY canonical_name");
-    let mut stmt = store.conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-        Ok(EntityRow {
-            id: row.get(0)?,
-            project: row.get(1)?,
-            name: row.get(2)?,
-            kind: row.get(3)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    // Chunk the extra-id list; caller projects are few in practice but are
+    // chunked uniformly by the same wrapper.
+    let mut chunks: Vec<Vec<String>> = vec![Vec::new()];
+    for id in extra_entity_ids {
+        if chunks.last().map(|c| c.len()).unwrap_or(0) >= SQL_PARAM_CHUNK / 2 {
+            chunks.push(Vec::new());
+        }
+        chunks.last_mut().expect("non-empty chunks").push(id.clone());
+    }
+    for extra_chunk in chunks {
+        let Some((visibility, params)) = visibility_sql(caller_projects, &extra_chunk, "project") else {
+            continue;
+        };
+        let sql = format!("SELECT entity_id, project, canonical_name, entity_kind FROM entities WHERE {visibility} ORDER BY canonical_name");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok(EntityRow {
+                id: row.get(0)?,
+                project: row.get(1)?,
+                name: row.get(2)?,
+                kind: row.get(3)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            if seen.insert(row.id.clone()) {
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn load_aliases(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
-    let Some((visibility, params)) = visibility_sql(caller_projects, extra_entity_ids, "project") else {
-        return Ok(Vec::new());
-    };
-    let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE {visibility}");
-    let mut stmt = store.conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut chunks: Vec<Vec<String>> = vec![Vec::new()];
+    for id in extra_entity_ids {
+        if chunks.last().map(|c| c.len()).unwrap_or(0) >= SQL_PARAM_CHUNK / 2 {
+            chunks.push(Vec::new());
+        }
+        chunks.last_mut().expect("non-empty chunks").push(id.clone());
+    }
+    for extra_chunk in chunks {
+        let Some((visibility, params)) = visibility_sql(caller_projects, &extra_chunk, "project") else {
+            continue;
+        };
+        let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE {visibility}");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let row = row?;
+            if seen.insert(row.clone()) {
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn linked_subentities(primary: &EntityRow, entities: &[EntityRow]) -> Vec<EntityRow> {
@@ -274,6 +268,51 @@ fn linked_subentities(primary: &EntityRow, entities: &[EntityRow]) -> Vec<Entity
         })
         .cloned()
         .collect()
+}
+
+/// Match query-mentioned entities (plus first-person fallback and linked
+/// subentities) against one resolved entity/alias vocabulary.
+fn match_query_entities(
+    query_tokens: &[String],
+    entities: &[EntityRow],
+    aliases: &[(String, String)],
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for e in entities {
+        if super::query::phrase_contained(query_tokens, &phrase_tokens(&e.name)) {
+            ids.insert(e.id.clone());
+        }
+    }
+    for (id, alias) in aliases {
+        if super::query::phrase_contained(query_tokens, &phrase_tokens(alias)) {
+            ids.insert(id.clone());
+        }
+    }
+    let explicit_person = entities.iter().any(|e| ids.contains(&e.id) && e.kind == "person");
+    let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i" | "my" | "me" | "mine" | "we" | "our"));
+    if first_person && !explicit_person {
+        for e in entities {
+            if e.name.eq_ignore_ascii_case("user") {
+                ids.insert(e.id.clone());
+            }
+        }
+    }
+    let linked: HashSet<String> = entities
+        .iter()
+        .filter(|e| ids.contains(&e.id))
+        .flat_map(|e| linked_subentities(e, entities).into_iter().map(|linked| linked.id))
+        .collect();
+    ids.extend(linked);
+    ids
+}
+
+fn insufficient(query: &str, as_of: &str) -> EntityProfileResponse {
+    EntityProfileResponse {
+        status: "insufficient_context".to_string(),
+        query: query.to_string(),
+        entity_profiles: Vec::new(),
+        effective_time: as_of.to_string(),
+    }
 }
 
 /// Build deterministic entity profiles under exactly the same support-derived
@@ -296,84 +335,88 @@ pub fn build_entity_profiles(
     }
     let as_of_epoch = unix_seconds_from_iso(as_of)
         .ok_or_else(|| invalid_profile(format!("as_of must be valid ISO chronology, got {as_of:?}")))?;
-    // Visibility is established before entity metadata is loaded. Foreign
-    // entity rows are unioned in only when a fact whose citations are already
-    // visible references them, preserving the no-existence-oracle boundary.
-    // Same-project profiles can be narrowed before the expensive support and
-    // citation-key scans: match only caller-home entity metadata, then scan
-    // just facts touching those IDs. Explicitly shared foreign revisions make
-    // entity visibility itself support-dependent, so that cross-project case
-    // deliberately keeps the conservative unfiltered visibility pass.
-    let eligible_preview = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
-    let has_foreign_visible_revision = eligible_preview.values().any(|meta| !caller_projects.iter().any(|p| p == &meta.project));
-    let candidate_ids = if has_foreign_visible_revision {
-        None
+    let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
+    let query_tokens = phrase_tokens(query);
+
+    // Entity/alias vocabulary is resolved ONCE. Foreign entity rows are only
+    // unioned in when a visibly grounded fact already references them; the
+    // no-existence-oracle boundary is preserved because that union is derived
+    // after support visibility, never before it.
+    let has_foreign_visible_revision = eligible.values().any(|meta| !caller_projects.iter().any(|p| p == &meta.project));
+    let home_entities = load_entities(store, caller_projects, &[])?;
+    let home_aliases = load_aliases(store, caller_projects, &[])?;
+
+    // Step 1: match candidate entities. No match means no profile can exist;
+    // return before ANY neural inference or fact scanning.
+    let candidate_ids = match_query_entities(&query_tokens, &home_entities, &home_aliases);
+    if candidate_ids.is_empty() && !has_foreign_visible_revision {
+        return Ok(insufficient(query, as_of));
+    }
+
+    // Step 2: load COMPLETE logical slots. First find which slots the matched
+    // entities participate in, then load every row of those slots across ALL
+    // scopes. Scoped dominance cannot suppress an override it cannot see:
+    // loading only entity-touching rows would resurrect obsolete base beliefs
+    // whose scoped correction names a different object entity.
+    let facts: Vec<FactRow> = if has_foreign_visible_revision {
+        // Cross-project visibility is support-dependent in both directions;
+        // the conservative unfiltered scan keeps that case exactly as safe as
+        // fact search at the cost of scanning the whole store.
+        load_all_facts(store)?
     } else {
-        let home_entities = load_entities(store, caller_projects, &[])?;
-        let home_aliases = load_aliases(store, caller_projects, &[])?;
-        let query_tokens = phrase_tokens(query);
-        let mut ids = HashSet::new();
-        for e in &home_entities {
-            if crate::facts::query::phrase_contained(&query_tokens, &phrase_tokens(&e.name)) {
-                ids.insert(e.id.clone());
-            }
-        }
-        for (id, alias) in &home_aliases {
-            if crate::facts::query::phrase_contained(&query_tokens, &phrase_tokens(alias)) {
-                ids.insert(id.clone());
-            }
-        }
-        let explicit_person = home_entities.iter().any(|e| ids.contains(&e.id) && e.kind == "person");
-        let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"));
-        if first_person && !explicit_person {
-            for e in &home_entities {
-                if e.name.eq_ignore_ascii_case("user") {
-                    ids.insert(e.id.clone());
-                }
-            }
-        }
-        let linked: HashSet<String> = home_entities
-            .iter()
-            .filter(|e| ids.contains(&e.id))
-            .flat_map(|e| linked_subentities(e, &home_entities).into_iter().map(|linked| linked.id))
-            .collect();
-        ids.extend(linked);
-        Some(ids)
+        let touching = load_facts_for_entity_ids(store, &candidate_ids)?;
+        let touched_slots: HashSet<(String, String, String)> = touching.iter().map(logical_slot).collect();
+        let mut touched_subjects: Vec<String> = touched_slots.iter().map(|(_, subject, _)| subject.clone()).collect();
+        touched_subjects.sort();
+        touched_subjects.dedup();
+        let slot_rows = load_facts_for_subject_ids(store, &touched_subjects)?;
+        slot_rows
+            .into_iter()
+            .filter(|row| touched_slots.contains(&logical_slot(row)))
+            .collect()
     };
-    let rows = visible_facts(store, caller_projects, as_of_epoch, as_of, scope, include_archived, candidate_ids.as_ref())?;
+
+    // Step 3: shared belief resolution over complete slots. The surviving
+    // belief state is identical to what search_facts computes; only the
+    // display projection differs.
+    let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope)?;
+    let rows: Vec<&BeliefRow> = resolved
+        .iter()
+        .filter(|row| {
+            row.fact.status == "active"
+                || (row.fact.status == "superseded" && row.fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u))
+        })
+        .filter(|row| temporally_visible(&row.fact, as_of_epoch, include_archived))
+        .collect();
+
+    // Step 4: nothing resolved means no profile content exists; return before
+    // neural inference.
+    if rows.is_empty() && !has_foreign_visible_revision {
+        return Ok(insufficient(query, as_of));
+    }
+
+    // Foreign-revision reads must widen the entity vocabulary to exactly those
+    // foreign entities referenced by visibly grounded rows; same-project reads
+    // already hold the complete home vocabulary.
     let mut referenced_ids = HashSet::new();
-    for (fact, _, _) in &rows {
-        referenced_ids.insert(fact.subject_entity_id.clone());
-        if let Some(id) = &fact.object_entity_id {
+    for row in &rows {
+        referenced_ids.insert(row.fact.subject_entity_id.clone());
+        if let Some(id) = &row.fact.object_entity_id {
             referenced_ids.insert(id.clone());
         }
     }
     let mut referenced_ids: Vec<String> = referenced_ids.into_iter().collect();
     referenced_ids.sort();
-    let entities = load_entities(store, caller_projects, &referenced_ids)?;
-    let aliases = load_aliases(store, caller_projects, &referenced_ids)?;
-    let query_tokens = phrase_tokens(query);
-    let mut primary_ids = HashSet::new();
-    for e in &entities {
-        if crate::facts::query::phrase_contained(&query_tokens, &phrase_tokens(&e.name)) {
-            primary_ids.insert(e.id.clone());
-        }
-    }
-    for (id, alias) in aliases {
-        if crate::facts::query::phrase_contained(&query_tokens, &phrase_tokens(&alias)) {
-            primary_ids.insert(id);
-        }
-    }
-    let explicit_person = entities.iter().any(|e| primary_ids.contains(&e.id) && e.kind == "person");
-    let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"));
-    if first_person && !explicit_person {
-        for e in &entities {
-            if e.name.eq_ignore_ascii_case("user") {
-                primary_ids.insert(e.id.clone());
-            }
-        }
-    }
+    let (entities, aliases) = if has_foreign_visible_revision {
+        (
+            load_entities(store, caller_projects, &referenced_ids)?,
+            load_aliases(store, caller_projects, &referenced_ids)?,
+        )
+    } else {
+        (home_entities, home_aliases)
+    };
 
+    let mut primary_ids = match_query_entities(&query_tokens, &entities, &aliases);
     // Possessive/compound rows are sub-entities of the matched base person,
     // not independent primary profile sections. Their facts are still included
     // through `linked_subentities` below with the original fact subject as the
@@ -385,7 +428,7 @@ pub fn build_entity_profiles(
         .collect();
     primary_ids.retain(|id| !linked_ids.contains(id));
 
-    let names_needed: Vec<String> = rows.iter().map(|(f, _, _)| f.subject_entity_id.clone()).collect();
+    let names_needed: Vec<String> = rows.iter().map(|row| row.fact.subject_entity_id.clone()).collect();
     let names = entity_names(store, &names_needed)?;
     let qwords = norm_words(query);
     let qvec = crate::embed::embed_query(query);
@@ -398,20 +441,31 @@ pub fn build_entity_profiles(
         ids.extend(linked.iter().map(|e| e.id.clone()));
         let idset: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let mut by_category: HashMap<&'static str, HashMap<String, DedupedProfileFact>> = HashMap::new();
-        for (fact, citations, asserted_at) in &rows {
+        for row in &rows {
+            let fact = &row.fact;
+            let citations = &row.citations;
+            let asserted_at = &row.asserted_at;
             let matched = idset.contains(fact.subject_entity_id.as_str())
                 || fact.object_entity_id.as_deref().is_some_and(|id| idset.contains(id));
             if !matched {
                 continue;
             }
             let category = category_for(fact);
+            // Deduplication identity uses canonical object identity: resolved
+            // entities with identical display text (Paris, France versus
+            // Paris, Texas) are different memories and never merge. Episodes
+            // are countable occurrences: valid time is part of episodic
+            // identity, so two different-dated visits to the same place stay
+            // distinct while reinforcements of one occurrence still fold.
+            let episodic_time = if fact.semantics() == "episode" { fact.valid_from.as_str() } else { "" };
             let key = format!(
-                "{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}",
                 category,
                 fact.subject_entity_id,
                 if negative_predicate_polarity(&fact.predicate) { "negative" } else { "positive" },
                 fact.predicate,
-                super::normalize_object_text(&fact.object_text),
+                object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
+                episodic_time,
             );
             let entry = by_category.entry(category).or_default();
             entry
@@ -426,14 +480,18 @@ pub fn build_entity_profiles(
                         }
                         *old = fact.clone();
                         *old_cites = merged;
-                        if asserted_at.as_str() > old_asserted.as_str() { *old_asserted = asserted_at.clone(); }
+                        if asserted_at.as_str() > old_asserted.as_str() {
+                            *old_asserted = asserted_at.clone();
+                        }
                     } else {
                         for token in citations {
                             if !old_cites.contains(token) {
                                 old_cites.push(token.clone());
                             }
                         }
-                        if asserted_at.as_str() > old_asserted.as_str() { *old_asserted = asserted_at.clone(); }
+                        if asserted_at.as_str() > old_asserted.as_str() {
+                            *old_asserted = asserted_at.clone();
+                        }
                     }
                 })
                 .or_insert_with(|| (fact.clone(), citations.clone(), asserted_at.clone()));
@@ -449,7 +507,8 @@ pub fn build_entity_profiles(
                 words.extend(norm_words(&fact.object_text));
                 words.extend(fact.tags.iter().cloned());
                 let lexical = words.intersection(&qwords).count() as f64;
-                let dense = qvec.as_deref()
+                let dense = qvec
+                    .as_deref()
                     .zip(fact.embedding.as_deref())
                     .map(|(qv, blob)| crate::embed::dot_le_bytes(qv, blob).max(0.0) as f64 * 2.0)
                     .unwrap_or(0.0);
@@ -516,4 +575,15 @@ pub fn build_entity_profiles(
         entity_profiles: profiles,
         effective_time: as_of.to_string(),
     })
+}
+
+// Referenced by tests and parity checks that need the raw assertion-time
+// derivation without the full profile pipeline.
+#[allow(dead_code)]
+pub(crate) fn asserted_at_for_supports(
+    rows: &[(String, String)],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    fallback: &str,
+) -> String {
+    assertion_time_for_supports(rows, eligible, fallback)
 }

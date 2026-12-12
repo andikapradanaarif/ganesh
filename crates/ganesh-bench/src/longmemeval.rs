@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
-const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v5";
+const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v6";
 
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
@@ -213,6 +213,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let mut type_stats: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut lat_all: Vec<f64> = Vec::new();
     let mut profile_lat_all: Vec<f64> = Vec::new();
+    let mut fact_lat_all: Vec<f64> = Vec::new();
+    let mut consolidated_passage_lat: Vec<f64> = Vec::new();
+    let mut bundle_lat_all: Vec<f64> = Vec::new();
+    let mut profiles_gated_in = 0u64;
+    let mut profiles_gated_out = 0u64;
     let mut profile_compaction = benchutil::ProfileCompactionTotals::default();
     let mut ingest_total_ms = 0.0f64;
     let mut peak_rss_kb = 0u64;
@@ -697,7 +702,15 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                         (Value::Null, Some(e))
                     }
                 };
+                // Retrieval-bundle latency is the sum of the endpoint calls
+                // only; benchmark-side citation auditing is excluded because
+                // each component is timed separately.
+                let mut bundle_ms = 0.0f64;
+                let tp2 = std::time::Instant::now();
                 let resp2 = benchutil::search_soft(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true);
+                let passage_ms = tp2.elapsed().as_secs_f64() * 1000.0;
+                consolidated_passage_lat.push(passage_ms);
+                bundle_ms += passage_ms;
                 let (c2, o2) = benchutil::verify_citations(&server.rest, "owner-key", &resp2);
                 cites_checked += c2;
                 cites_ok += o2;
@@ -705,30 +718,50 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 let resp2_status = resp2["status"].as_str().unwrap_or("error");
                 let resp2_valid = matches!(resp2_status, "ok" | "insufficient_context" | "conflicting_evidence");
                 let facts_resp = if m2.consolidate_profile == "facts" {
+                    let tf = std::time::Instant::now();
                     let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate));
+                    let fact_ms = tf.elapsed().as_secs_f64() * 1000.0;
+                    fact_lat_all.push(fact_ms);
+                    bundle_ms += fact_ms;
                     let (fc, fo) = benchutil::verify_fact_citations(&server.rest, "owner-key", &fr);
                     cites_checked += fc;
                     cites_ok += fo;
                     Some(fr)
                 } else { None };
                 let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
-                // Profile resolution itself determines whether query-matched
-                // entities exist. The endpoint is local SQLite/ONNX only, so
-                // probing every wide Mode-2B question is cheaper than missing
-                // an entity whose facts fell outside lexical recall.
-                let (profile_resp, profile_valid) = if m2.consolidate_profile == "facts" {
+                // Profile attachment is intent-gated: aggregate questions
+                // (list/count, comparison, preference, current state) gain a
+                // cross-session supplement, while narrow single/temporal
+                // lookups skip the endpoint entirely so profiles cannot
+                // dilute one concrete passage detail.
+                let profile_gated_in = m2.consolidate_profile == "facts" && ganesh_core::search::plan::should_attach_entity_profile(question);
+                if m2.consolidate_profile == "facts" {
+                    if profile_gated_in { profiles_gated_in += 1; } else { profiles_gated_out += 1; }
+                }
+                let (profile_resp, profile_valid) = if profile_gated_in {
                     let tp = std::time::Instant::now();
                     let pr = benchutil::facts_profile(&server.rest, "owner-key", question, Some(&qdate), 80);
-                    profile_lat_all.push(tp.elapsed().as_secs_f64() * 1000.0);
+                    let profile_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                    profile_lat_all.push(profile_ms);
+                    bundle_ms += profile_ms;
                     let (pc, po) = benchutil::verify_profile_citations(&server.rest, "owner-key", &pr);
                     cites_checked += pc;
                     cites_ok += po;
                     let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pc == po;
                     (Some(pr), valid)
                 } else { (None, true) };
-                if let Some(pr) = profile_resp.as_ref() {
-                    profile_compaction.record(&server.rest, "owner-key", pr, benchutil::PROFILE_COMPACTION_BUDGET);
+                bundle_lat_all.push(bundle_ms);
+                // Compaction runs exactly ONCE per question against the same
+                // facts array the reader sees; the compacted vector is reused
+                // verbatim for instrumentation and both reader payloads.
+                let compacted_profiles = profile_resp.as_ref().map(|pr| {
+                    benchutil::compact_entity_profiles(pr, benchutil::PROFILE_COMPACTION_BUDGET, facts_resp.as_ref())
+                });
+                if let (Some(pr), Some(compacted)) = (profile_resp.as_ref(), compacted_profiles.as_ref()) {
+                    profile_compaction.record_compacted(&server.rest, "owner-key", pr, compacted);
                 }
+                let profile_attachment = compacted_profiles.as_ref().zip(profile_resp.as_ref())
+                    .map(|(compacted, pr)| (compacted.as_slice(), &pr["status"]));
                 let (resp2, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp2, facts_resp.as_ref());
                 cites_checked += bc;
                 cites_ok += bo;
@@ -747,7 +780,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                         &resp2,
                         &brief,
                         facts_resp.as_ref(),
-                        profile_resp.as_ref(),
+                        profile_attachment,
                         &mut acct,
                     )
                 };
@@ -822,6 +855,13 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     let profile_mean = profile_lat_all.iter().sum::<f64>() / profile_lat_all.len().max(1) as f64;
     let profile_p50 = profile_lat_all.get(profile_lat_all.len() / 2).copied().unwrap_or(0.0);
     let profile_p95 = profile_lat_all.get((profile_lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
+    fact_lat_all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let fact_p50 = fact_lat_all.get(fact_lat_all.len() / 2).copied().unwrap_or(0.0);
+    consolidated_passage_lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let consolidated_passage_p50 = consolidated_passage_lat.get(consolidated_passage_lat.len() / 2).copied().unwrap_or(0.0);
+    bundle_lat_all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let bundle_p50 = bundle_lat_all.get(bundle_lat_all.len() / 2).copied().unwrap_or(0.0);
+    let bundle_p95 = bundle_lat_all.get((bundle_lat_all.len() as f64 * 0.95) as usize).copied().unwrap_or(0.0);
 
     let instrument_errors_total = retrieval_instrument_errors + arm_a.instrument_errors + arm_b.instrument_errors + arm_facts_only.instrument_errors + arm_strict.instrument_errors + arm_full.instrument_errors;
     let mut report = json!({
@@ -845,6 +885,13 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "profile_latency_mean_ms": profile_mean,
             "profile_latency_p50_ms": profile_p50,
             "profile_latency_p95_ms": profile_p95,
+            "passage_search_p50_ms": consolidated_passage_p50,
+            "fact_search_p50_ms": fact_p50,
+            "profile_build_p50_ms": profile_p50,
+            "retrieval_bundle_p50_ms": bundle_p50,
+            "retrieval_bundle_p95_ms": bundle_p95,
+            "profiles_gated_in_queries": profiles_gated_in,
+            "profiles_gated_out_queries": profiles_gated_out,
             "ingest_total_ms": ingest_total_ms,
             "peak_rss_mb": peak_rss_kb as f64 / 1024.0,
             "citations_checked": cites_checked,

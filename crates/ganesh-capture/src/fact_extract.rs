@@ -35,6 +35,35 @@ fn ontology_slot_cardinality(predicate: &str) -> &'static str {
     }
 }
 
+/// Episodic event predicates: each dated occurrence is a distinct countable
+/// memory. Re-asserting the SAME event date reinforces one occurrence, but a
+/// different date is a new episode, never a merge. All other multi predicates
+/// are durable memberships (preferences, roles, traits, tools) that keep
+/// cross-date reinforcement.
+const EPISODIC_PREDICATES: &[&str] = &[
+    "visited", "visited_place", "attended", "attended_event", "bought", "bought_item", "purchased",
+    "did_activity", "created", "made_item", "gifted", "read_book", "watched", "ate", "met",
+    "moved_to", "traveled_to", "ran", "performed", "completed", "started", "finished",
+];
+
+fn fact_semantics_for(predicate: &str, slot_cardinality: &str) -> &'static str {
+    if slot_cardinality == "single" {
+        "state"
+    } else if EPISODIC_PREDICATES.contains(&predicate) {
+        "episode"
+    } else {
+        "membership"
+    }
+}
+
+fn default_semantics_for_cardinality(slot_cardinality: &str) -> &'static str {
+    if slot_cardinality == "single" {
+        "state"
+    } else {
+        "membership"
+    }
+}
+
 use crate::sha256::sha256_hex;
 
 #[derive(Debug, Clone)]
@@ -453,11 +482,20 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
         .map(normalized_entity_key)
         .filter(|v| !v.is_empty());
     let extractor = std::env::var("GANESH_FACT_EXTRACTOR_ID").unwrap_or_else(|_| extractor_default.to_string());
+    let fact_semantics = fact_semantics_for(&predicate, &cardinality);
     let metadata_enriched = entity_kind != "other"
         || !canonical_aliases.is_empty()
         || canonical_object_entity.is_some()
         || valid_from != session.occurred_at;
-    if !canonical_tags.is_empty() || canonical_supports.len() > 1 || metadata_enriched {
+    // fact_semantics "membership" is the cardinality default for multi rows,
+    // so it changes nothing in the server's payload hash; state/episode carry
+    // information and must be key-covered. extractor_id enters the key whenever
+    // it differs from the core legacy default ("manual"): extraction always
+    // uses a real extractor identity, so in practice every extracted key is
+    // extractor-scoped and changing only the extractor can never collide with
+    // a same-key/different-payload rejection.
+    let semantics_enriched = fact_semantics != default_semantics_for_cardinality(&cardinality);
+    if !canonical_tags.is_empty() || canonical_supports.len() > 1 || metadata_enriched || semantics_enriched || extractor != "manual" {
         let canonical = json!({
             "tags": canonical_tags,
             "supports": canonical_supports,
@@ -467,6 +505,7 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
             "slot_cardinality": cardinality,
             "valid_from": valid_from,
             "extractor_id": extractor,
+            "fact_semantics": fact_semantics,
         }).to_string();
         idem_src.push_str(&format!("|enrichment:{}", sha256_hex(canonical.as_bytes())));
     }
@@ -483,6 +522,7 @@ fn ground_fact(project: &str, session: &SessionInput, raw: &Value, extractor_def
         "slot_cardinality": cardinality,
         "valid_from": valid_from,
         "extractor_id": extractor,
+        "fact_semantics": fact_semantics,
         "tags": tags,
         "supports": supports,
     });
@@ -904,6 +944,23 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
         assert_eq!((pt, ct), (2, 1));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn extractor_id_alone_changes_idempotency_key() {
+        // Review 5.2: legacy default-shaped payloads once omitted extractor_id
+        // from the capture key even though core includes it in the payload
+        // hash, so changing only the extractor triggered a same-key/
+        // different-payload rejection. The key must be extractor-scoped.
+        let s = fixture();
+        let mut t = Totals::default();
+        let raw = r#"{"facts":[{"subject":"Alice","predicate":"lives_in","object_text":"Paris","slot_cardinality":"single","valid_from":"2026-01-02","passage_id":"p1","quote":"Alice lives in Paris"}]}"#;
+        std::env::remove_var("GANESH_FACT_EXTRACTOR_ID");
+        let key_a = parse_and_ground("alpha", &s, raw, &mut t, "extractor-one").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+        let key_b = parse_and_ground("alpha", &s, raw, &mut t, "extractor-two").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+        let key_a2 = parse_and_ground("alpha", &s, raw, &mut t, "extractor-one").unwrap()[0]["idempotency_key"].as_str().unwrap().to_string();
+        assert_ne!(key_a, key_b, "changing only extractor_id must produce a distinct key");
+        assert_eq!(key_a, key_a2, "same extractor replays deterministically");
     }
 
     #[test]

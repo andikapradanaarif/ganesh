@@ -450,7 +450,7 @@ pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,sy
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn openai_chat_with_delay_effort(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str,rpm_delay_ms:u64,session:Option<(&str,&str)>,reasoning_effort:Option<&str>)->Result<(String,u64,u64),String>{
- let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
+ let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
  let mut key=None;
  if let Some(env_var)=key_env{let k=std::env::var(env_var).map_err(|_|format!("environment variable {env_var} is not set"))?;if k.is_empty(){return Err(format!("environment variable {env_var} is empty"))}key=Some(k)}
  let mut include_effort = reasoning_effort.is_some_and(|e| e != "none");
@@ -461,14 +461,17 @@ pub(crate) fn openai_chat_with_delay_effort(url:&str,model:&str,key_env:Option<&
  };
  let mut last=String::new();
  if rpm_delay_ms > 0 { std::thread::sleep(Duration::from_millis(rpm_delay_ms)); }
- for attempt in 0..3{
+ // Four attempts with fixed backoff: body-read I/O timeouts and truncated or
+ // non-JSON gateway responses are transient transport faults, so they retry
+ // exactly like a 503 instead of surfacing as one-shot instrument errors.
+ for attempt in 0..4{
   let mut req=agent.post(url).set("Content-Type","application/json").set("User-Agent","ganesh-bench/0.1");
   if let Some((header,session_id))=session{req=req.set(header,session_id)}
   if let Some(k)=&key{req=req.set("Authorization",&format!("Bearer {k}"))}
   let result=req.send_json(make_body(include_effort));
   if let Err(ureq::Error::Status(400, resp)) = result {
    if include_effort {
-    let _ = resp.into_json::<Value>();
+    let _ = resp.into_string();
     include_effort=false;
     last="endpoint rejected reasoning_effort; retrying without it".to_string();
     continue;
@@ -479,22 +482,37 @@ pub(crate) fn openai_chat_with_delay_effort(url:&str,model:&str,key_env:Option<&
     Err(ureq::Error::Status(_, resp)) => resp.header("Retry-After").and_then(|v| v.parse::<u64>().ok()).map(|x| x.saturating_mul(1000)),
     _ => None,
   };
-  let retryable=match &result{Err(ureq::Error::Status(c,_))=>matches!(c,429|500|502|503|504),Err(_)=>true,_=>false};
-  if retryable{last=format!("openai-compatible call: {}",result.err().unwrap());}
+  let transport_retryable=matches!(&result,Err(ureq::Error::Status(c,_)) if matches!(c,429|500|502|503|504)) || matches!(&result,Err(e) if !matches!(e,ureq::Error::Status(_,_)));
+  if transport_retryable{last=format!("openai-compatible call: {}",result.err().unwrap());}
   else{
    let resp=result.map_err(|e|format!("openai-compatible call: {e}"))?;
-   let v:Value=resp.into_json().map_err(|e|format!("parse openai-compatible response: {e}"))?;
-   let usage=usage_from_openai(&v);
-   if let Some(content)=v["choices"][0]["message"]["content"].as_str(){return Ok((content.to_string(),usage.0,usage.1))}
-   let finish=v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
-   let preview:String=v.to_string().chars().take(200).collect::<String>();
-   last=format!("response missing choices[0].message.content after attempt {}; finish_reason={finish}; response={preview}",attempt+1);
+   match read_json_body(resp) {
+    Err(read_err) => { last = format!("openai-compatible response body: {read_err}"); }
+    Ok(v) => {
+     let usage=usage_from_openai(&v);
+     if let Some(content)=v["choices"][0]["message"]["content"].as_str(){return Ok((content.to_string(),usage.0,usage.1))}
+     let finish=v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
+     let preview:String=v.to_string().chars().take(200).collect::<String>();
+     last=format!("response missing choices[0].message.content after attempt {}; finish_reason={finish}; response={preview}",attempt+1);
+    }
+   }
   }
-  if attempt<2{
-   std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt])))
+  if attempt<3{
+   std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt.min(2)])))
   }
  }
  Err(last)
+}
+
+/// Reads the response body to completion BEFORE parsing: a truncated or
+/// non-JSON gateway body is a transient transport fault and must surface as a
+/// retryable error string, never as an immediate terminal failure.
+fn read_json_body(resp: ureq::Response) -> Result<Value, String> {
+    let body = resp.into_string().map_err(|e| format!("body read failed: {e}"))?;
+    serde_json::from_str::<Value>(&body).map_err(|e| {
+        let preview: String = body.chars().take(200).collect();
+        format!("body is not valid JSON: {e}; body_prefix={preview}")
+    })
 }
 
 fn invoke_transport(transport: &Transport, system: &str, stdin_payload: &Value, usage: &mut ComponentUsage, rpm_delay_ms: u64, session: Option<(&str,&str)>, reasoning_effort: Option<&str>) -> Result<String, String> {
@@ -561,7 +579,7 @@ fn parse_reader_output(raw: &str) -> Result<ReaderOutcome, String> {
     Ok(ReaderOutcome { answer: trimmed.to_string(), abstained: abstention_text(trimmed), error: None })
 }
 
-const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer in 1-2 concise sentences using ONLY the retrieved passages, facts, entity_profiles and brief supplied in the JSON input. The facts array is an auxiliary structured summary, not an exhaustive list: never abstain merely because a supported detail appears in passages rather than facts. When facts_status is conflicting_evidence, inspect the passages carefully. When full_context is present, this is the explicit no-retrieval control arm: use that transcript directly. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"soft_evidence\" or \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. Genuine entity-swaps, contradictions, false premises, unmentioned people/events, or missing qualifiers MUST begin exactly with INSUFFICIENT_CONTEXT when the specific asked entity, event, or qualifier is unsupported, even if a related entity or event appears. Do not treat natural conversational synonyms as entity-swaps when they unambiguously refer to the same person and event (for example, a fashion internship described as a design internship), and resolve relative time expressions directly from the turn date (such as a celebration \"last night\"). Never relax person/subject attribution (if Person A said or experienced something, never attribute it to Person B), never upgrade a general positive comment into an unstated superlative ('favorite', 'best', 'first'), and never substitute a different academic degree, program, or qualifier (e.g., graduate thesis vs. undergraduate course project) — those MUST begin exactly with INSUFFICIENT_CONTEXT. For explicit likelihood, preference, or trait-inference questions (including 'Would X be considered...', 'Would X likely enjoy...', 'Would X likely...', and 'What ... might X...'), do NOT emit INSUFFICIENT_CONTEXT when cited passages or entity_profiles provide directional evidence, even if the inferred item is not named literally; make a concise grounded deduction from the person's cited preferences, habits, or traits. If evidence has no directional bearing, or a specific factual entity, event, or qualifier is unsupported, still answer INSUFFICIENT_CONTEXT. You may make straightforward grounded deductions from explicit cited facts, preferences and traits, but never invent unmentioned personal events. The entity_profiles field deterministically aggregates cited facts across all sessions for the asked entity; for list/count/comparison/preference answers, check both entity_profiles and passages for completeness. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. When dated passages or facts show a state, count, or preference changing over time, treat the later-dated record as the current updated answer unless the question asks for a cumulative total or an earlier date. Facts are bi-temporal: valid_from is when the event or state occurred, while asserted_at is when the speaker stated or recalled it; for conflicting or updated recollections of the same count/state, a later asserted_at supersedes an earlier asserted_at even when valid_from refers to an earlier backdated event. For numeric total/count questions across multiple items, compute and state the final summed total in digits as well as the dated items. For counting/list questions, briefly enumerate distinct dated occurrences before the final count or list.";
+const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer in 1-2 concise sentences using ONLY the retrieved passages, facts, entity_profiles and brief supplied in the JSON input. The facts array is an auxiliary structured summary, not an exhaustive list: never abstain merely because a supported detail appears in passages rather than facts. When facts_status is conflicting_evidence, inspect the passages carefully. When full_context is present, this is the explicit no-retrieval control arm: use that transcript directly. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"soft_evidence\" or \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. Genuine entity-swaps, contradictions, false premises, unmentioned people/events, or missing qualifiers MUST begin exactly with INSUFFICIENT_CONTEXT when the specific asked entity, event, or qualifier is unsupported, even if a related entity or event appears. Do not treat natural conversational synonyms as entity-swaps when they unambiguously refer to the same person and event (for example, a fashion internship described as a design internship), and resolve relative time expressions directly from the turn date (such as a celebration \"last night\"). Never relax person/subject attribution (if Person A said or experienced something, never attribute it to Person B), never upgrade a general positive comment into an unstated superlative ('favorite', 'best', 'first'), and never substitute a different academic degree, program, or qualifier (e.g., graduate thesis vs. undergraduate course project) — those MUST begin exactly with INSUFFICIENT_CONTEXT. For explicit likelihood, preference, or trait-inference questions (including 'Would X be considered...', 'Would X likely enjoy...', 'Would X likely...', and 'What ... might X...'), do NOT emit INSUFFICIENT_CONTEXT when cited passages or entity_profiles provide directional evidence, even if the inferred item is not named literally; make a concise grounded deduction from the person's cited preferences, habits, or traits. If evidence has no directional bearing, or a specific factual entity, event, or qualifier is unsupported, still answer INSUFFICIENT_CONTEXT. You may make straightforward grounded deductions from explicit cited facts, preferences and traits, but never invent unmentioned personal events. The entity_profiles field deterministically aggregates cited facts across all sessions for the asked entity; for list/count/comparison/preference answers, check both entity_profiles and passages for completeness. Treat entity_profiles strictly as a cross-session supplement to passages: never ignore concrete quotes, counts, or photo descriptions in passages, and never abstain when passages support the answer even if entity_profiles omits that detail. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. When dated passages or facts show a state, count, or preference changing over time, treat the later-dated record as the current updated answer unless the question asks for a cumulative total or an earlier date. Facts are bi-temporal: valid_from is when the event or state occurred, while asserted_at is when the speaker stated or recalled it; for conflicting or updated recollections of the same count/state, a later asserted_at supersedes an earlier asserted_at even when valid_from refers to an earlier backdated event. For numeric total/count questions across multiple items, compute and state the final summed total in digits as well as the dated items. For counting/list questions, briefly enumerate distinct dated occurrences before the final count or list.";
 
 pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brief: &Value) -> Value {
     let mut passages = response["passages"]
@@ -600,7 +618,7 @@ pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brie
     out
 }
 
-pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &Value, brief: &Value, facts_response: Option<&Value>, profile_response: Option<&Value>) -> Value {
+pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &Value, brief: &Value, facts_response: Option<&Value>, compacted_profiles: Option<(&[Value], &Value)>) -> Value {
     let mut payload = reader_payload(question, as_of, response, brief);
     if let Some(fr) = facts_response {
         let mut facts = fr["facts"].as_array().cloned().unwrap_or_default().iter().map(|f| json!({
@@ -625,11 +643,10 @@ pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &
             payload["facts_status"] = fr["status"].clone();
         }
     }
-    if let Some(pr) = profile_response {
-        let profiles = crate::benchutil::compact_entity_profiles(pr, crate::benchutil::PROFILE_COMPACTION_BUDGET);
-        if !profiles.is_empty() {
-            payload["entity_profiles"] = json!(profiles);
-            payload["entity_profiles_status"] = pr["status"].clone();
+    if let Some((compacted, status)) = compacted_profiles {
+        if !compacted.is_empty() {
+            payload["entity_profiles"] = json!(compacted);
+            payload["entity_profiles_status"] = status.clone();
         }
     }
     payload
@@ -796,7 +813,7 @@ fn systemone_decision_with_delay(
     instructions: &str,
     rpm_delay_ms: u64,
 ) -> Result<(f64,u64,u64),String>{
-    let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
+    let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
     let mut key=None;
     if let Some(env_var)=key_env{let k=std::env::var(env_var).map_err(|_|format!("environment variable {env_var} is not set"))?;if k.is_empty(){return Err(format!("environment variable {env_var} is empty"))}key=Some(k)}
     let state=format!("Question: {question}\nGold answer: {gold}\nPredicted answer: {prediction}");
@@ -807,7 +824,7 @@ fn systemone_decision_with_delay(
     });
     let mut last=String::new();
     if rpm_delay_ms > 0 { std::thread::sleep(Duration::from_millis(rpm_delay_ms)); }
-    for attempt in 0..3{
+    for attempt in 0..4{
         let mut req=agent.post(url).set("Content-Type","application/json").set("User-Agent","ganesh-bench/0.1");
         if let Some(k)=&key{req=req.set("Authorization",&format!("Bearer {k}"))}
         let result=req.send_json(body.clone());
@@ -815,22 +832,26 @@ fn systemone_decision_with_delay(
             Err(ureq::Error::Status(_, resp)) => resp.header("Retry-After").and_then(|v| v.parse::<u64>().ok()).map(|x| x.saturating_mul(1000)),
             _ => None,
         };
-        let retryable=match &result{Err(ureq::Error::Status(c,_))=>matches!(c,429|500|502|503|504),Err(_)=>true,_=>false};
-        if retryable{last=format!("systemone decision call: {}",result.err().unwrap());}
+        let transport_retryable=matches!(&result,Err(ureq::Error::Status(c,_)) if matches!(c,429|500|502|503|504)) || matches!(&result,Err(e) if !matches!(e,ureq::Error::Status(_,_)));
+        if transport_retryable{last=format!("systemone decision call: {}",result.err().unwrap());}
         else{
             let resp=result.map_err(|e|format!("systemone decision call: {e}"))?;
-            let v:Value=resp.into_json().map_err(|e|format!("parse systemone response: {e}"))?;
-            let usage=usage_from_systemone(&v);
-            if let Some(prob)=v.pointer("/answers/is_correct/noul").and_then(Value::as_f64){
-                if prob.is_finite() && (0.0..=1.0).contains(&prob) { return Ok((prob,usage.0,usage.1)) }
-                last=format!("systemone noul probability out of range: {prob}");
-            } else {
-            let preview:String=v.to_string().chars().take(200).collect::<String>();
-            last=format!("systemone response missing answers.is_correct.noul after attempt {}; response={preview}",attempt+1);
+            match read_json_body(resp) {
+                Err(read_err) => { last = format!("systemone response body: {read_err}"); }
+                Ok(v) => {
+                    let usage=usage_from_systemone(&v);
+                    if let Some(prob)=v.pointer("/answers/is_correct/noul").and_then(Value::as_f64){
+                        if prob.is_finite() && (0.0..=1.0).contains(&prob) { return Ok((prob,usage.0,usage.1)) }
+                        last=format!("systemone noul probability out of range: {prob}");
+                    } else {
+                    let preview:String=v.to_string().chars().take(200).collect::<String>();
+                    last=format!("systemone response missing answers.is_correct.noul after attempt {}; response={preview}",attempt+1);
+                    }
+                }
             }
         }
-        if attempt<2{
-            std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt])))
+        if attempt<3{
+            std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt.min(2)])))
         }
     }
     Err(last)
