@@ -1,4 +1,5 @@
 use super::*;
+use super::write::{object_embedding_cache, OBJECT_EMBEDDING_CACHE_CAP};
 use crate::store::{citation_token_for_revision, delete_revision, revoke, Store};
 use crate::types::ManifestEntry;
 use rusqlite::params;
@@ -1546,4 +1547,52 @@ fn fact_entity_lookup_uses_object_index() {
     assert!(joined.contains("idx_facts_subject"), "subject lookup must use idx_facts_subject:\n{joined}");
     assert!(joined.contains("idx_facts_object"), "object lookup must use idx_facts_object:\n{joined}");
     assert!(!joined.lines().any(|l| l.contains("SCAN") && l.contains("facts") && !l.contains("USING") && !l.contains("idx")), "no full facts scan:\n{joined}");
+}
+
+#[test]
+fn object_embedding_cache_deduplicates_misses_and_enforces_cap() {
+    // The cache is behaviorally transparent: repeated texts in one batch are
+    // embedded once and copied per position, and a full cache never
+    // overshoots its cap while still returning correct vectors to the caller.
+    if !crate::embed::available() {
+        eprintln!("embedder unavailable; skipping cache test");
+        return;
+    }
+    let model = crate::embed::model_hash();
+    assert!(!model.is_empty());
+    let tag = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let alpha = format!("cachetest-alpha-{tag}");
+    let beta = format!("cachetest-beta-{tag}");
+    let texts = vec![alpha.clone(), alpha.clone(), beta.clone(), alpha.clone()];
+    let vectors = cached_object_embeddings(&texts).expect("embedder available");
+    assert_eq!(vectors.len(), 4);
+    assert_eq!(vectors[0], vectors[1], "same text same vector");
+    assert_eq!(vectors[0], vectors[3], "same text same vector");
+    assert_ne!(vectors[0], vectors[2], "distinct texts embed distinctly");
+    // A second call must serve every position from the cache with identical
+    // bytes — cross-write reuse is exact, never approximate.
+    let cached = cached_object_embeddings(&texts).expect("embedder available");
+    assert_eq!(vectors, cached);
+
+    // Cap enforcement: pre-fill the cache to exactly its bound with dummy
+    // entries under the live model hash. A fresh text must still return its
+    // vector (via the miss batch) while the cache never grows past the cap.
+    {
+        let mut cache = object_embedding_cache().lock().unwrap();
+        cache.clear();
+        for i in 0..OBJECT_EMBEDDING_CACHE_CAP {
+            cache.insert((model.clone(), format!("cachetest-fill-{tag}-{i}")), vec![0.0f32; 4]);
+        }
+        assert_eq!(cache.len(), OBJECT_EMBEDDING_CACHE_CAP);
+    }
+    let fresh = format!("cachetest-fresh-{tag}");
+    let out = cached_object_embeddings(std::slice::from_ref(&fresh)).expect("embedder available");
+    assert_eq!(out.len(), 1);
+    assert!(out[0].iter().any(|v| *v != 0.0), "fresh text receives its real embedding, not a dummy");
+    {
+        let mut cache = object_embedding_cache().lock().unwrap();
+        assert_eq!(cache.len(), OBJECT_EMBEDDING_CACHE_CAP, "strict cap: a full cache never overshoots");
+        assert!(!cache.contains_key(&(model.clone(), fresh)), "insert skipped at cap");
+        cache.clear();
+    }
 }

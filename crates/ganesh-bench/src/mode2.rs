@@ -450,7 +450,10 @@ pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,sy
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn openai_chat_with_delay_effort(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str,rpm_delay_ms:u64,session:Option<(&str,&str)>,reasoning_effort:Option<&str>)->Result<(String,u64,u64),String>{
- let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
+ // 180s: judge models with long chain-of-thought (glm-5.3 on full-transcript
+ // control arms) can legitimately stream past two minutes; a shorter socket
+ // timeout surfaces as a false transport failure.
+ let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(180)).build();
  let mut key=None;
  if let Some(env_var)=key_env{let k=std::env::var(env_var).map_err(|_|format!("environment variable {env_var} is not set"))?;if k.is_empty(){return Err(format!("environment variable {env_var} is empty"))}key=Some(k)}
  let mut include_effort = reasoning_effort.is_some_and(|e| e != "none");

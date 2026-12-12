@@ -643,14 +643,14 @@ fn duplicate_match(
 /// collapses the resulting O(N^2) inference storm to one inference per
 /// distinct object text per process. Entries are exact model outputs, so
 /// duplicate-matching semantics are bit-for-bit unchanged.
-type ObjectEmbeddingCache = std::sync::Mutex<std::collections::HashMap<(String, String), Vec<f32>>>;
+pub(crate) type ObjectEmbeddingCache = std::sync::Mutex<std::collections::HashMap<(String, String), Vec<f32>>>;
 
-fn object_embedding_cache() -> &'static ObjectEmbeddingCache {
+pub(crate) fn object_embedding_cache() -> &'static ObjectEmbeddingCache {
     static CACHE: std::sync::OnceLock<ObjectEmbeddingCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-const OBJECT_EMBEDDING_CACHE_CAP: usize = 8192;
+pub(crate) const OBJECT_EMBEDDING_CACHE_CAP: usize = 8192;
 
 /// Embed object texts with cross-write reuse. Cache misses are embedded in
 /// one deduplicated batch and inserted; the returned vectors match the input
@@ -668,10 +668,11 @@ pub(crate) fn cached_object_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>
     let mut misses: Vec<String> = Vec::new();
     {
         let cache = object_embedding_cache().lock().ok()?;
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (i, text) in texts.iter().enumerate() {
             if let Some(v) = cache.get(&(model.clone(), text.clone())) {
                 vectors[i] = Some(v.clone());
-            } else if !misses.contains(text) {
+            } else if seen.insert(text.as_str()) {
                 misses.push(text.clone());
             }
         }
@@ -687,7 +688,13 @@ pub(crate) fn cached_object_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>
         }
         let mut miss_map: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
         for (text, vector) in misses.iter().zip(embedded) {
-            cache.insert((model.clone(), text.clone()), vector.clone());
+            // The cap is enforced strictly per insert: an oversized miss batch
+            // fills the cache to exactly its bound rather than overshooting
+            // it. Every vector still lands in miss_map, so the calling write
+            // is unaffected — only cross-write reuse degrades gracefully.
+            if cache.len() < OBJECT_EMBEDDING_CACHE_CAP {
+                cache.insert((model.clone(), text.clone()), vector.clone());
+            }
             miss_map.insert(text.clone(), vector);
         }
         for (i, text) in texts.iter().enumerate() {
@@ -856,25 +863,32 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         duplicate_target = duplicate_match(&current, &normalized_spec, object_id.as_deref(), valid_from_epoch, None, None);
     }
     if duplicate_target.is_none() {
+        // Unique-text collection is index-mapped rather than linearly scanned:
+        // a large multi slot otherwise pays O(N^2) string comparisons per
+        // write on top of the inference cost the cache already removed.
         let mut all_texts: Vec<String> = vec![normalized_spec.object_text.clone()];
+        let mut index_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        index_of.insert(normalized_spec.object_text.as_str(), 0);
         for row in same_time.iter().chain(current.iter()) {
-            if !all_texts.contains(&row.object_text) {
-                all_texts.push(row.object_text.clone());
+            if index_of.contains_key(row.object_text.as_str()) {
+                continue;
             }
+            index_of.insert(row.object_text.as_str(), all_texts.len());
+            all_texts.push(row.object_text.clone());
         }
         let all_vectors = cached_object_embeddings(&all_texts);
         if let Some(all_vectors) = all_vectors {
             let duplicate_vector = all_vectors.first().cloned();
-            let vector_for = |text: &str, ordered: &[String], vectors: &[Vec<f32>]| -> Option<Vec<f32>> {
-                ordered.iter().position(|t| t == text).and_then(|pos| vectors.get(pos).cloned())
+            let vector_for = |text: &str, index_of: &std::collections::HashMap<&str, usize>, vectors: &[Vec<f32>]| -> Option<Vec<f32>> {
+                index_of.get(text).and_then(|pos| vectors.get(*pos).cloned())
             };
             let same_time_vectors: Option<Vec<Vec<f32>>> = same_time
                 .iter()
-                .map(|row| vector_for(&row.object_text, &all_texts, &all_vectors))
+                .map(|row| vector_for(&row.object_text, &index_of, &all_vectors))
                 .collect();
             let object_vectors: Option<Vec<Vec<f32>>> = current
                 .iter()
-                .map(|row| vector_for(&row.object_text, &all_texts, &all_vectors))
+                .map(|row| vector_for(&row.object_text, &index_of, &all_vectors))
                 .collect();
             duplicate_target = duplicate_match(
                 &same_time,
