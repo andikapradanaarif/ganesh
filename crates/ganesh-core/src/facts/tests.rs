@@ -2730,3 +2730,506 @@ fn explain_reports_truth_pipeline_state_and_denies_foreign_projects() {
     assert_eq!(missing.status, denied.status);
     assert_eq!(missing.belief_status, denied.belief_status);
 }
+
+
+// ---------- Hardening commit: C2/C3/C4/C5 regression tests ----------
+
+/// C2: revoking half of a joint (A AND B) group withdraws the claim, and
+/// purging the revoked half NEVER resurrects it — the surviving span alone
+/// is not a complete group, and the compliance cascade removes the broken
+/// group's rows wholesale.
+#[test]
+fn joint_group_revoke_then_purge_never_resurrects_claim() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ja", "a", "alpha", "2026-01-01"), "Alice has a dog.");
+    imp(&mut store, entry("jb", "a", "alpha", "2026-01-01"), "Alice has a cat.");
+    let (pida, texta) = passage(&store, "ja");
+    let (pidb, textb) = passage(&store, "jb");
+    let sa = support(&pida, &texta, "Alice has a dog");
+    let sb = support(&pidb, &textb, "Alice has a cat");
+    let mut f = spec("kjoint", "pets", "multi", "2026-01-01", vec![]);
+    f.predicate = "owns".into();
+    f.support_groups = vec![vec![sa, sb]];
+    let fact_id = upsert_fact(&mut store, &f).unwrap().fact_id;
+
+    let rows = fact_statuses(&store, "Alice pets", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, _)| o == "pets"), "jointly grounded baseline: {rows:?}");
+
+    // Revoking HALF the joint group withdraws the claim even though the
+    // other half remains fully eligible.
+    revoke(&store, "ja", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Alice pets", "2026-01-15", true);
+    assert!(!rows.iter().any(|(o, _)| o == "pets"), "half-revoked joint group withdrawn: {rows:?}");
+
+    // Purging the revoked half must NOT resurrect the claim: the surviving
+    // span is never a complete one-span group.
+    delete_revision(&store, "ja").unwrap();
+    let rows = fact_statuses(&store, "Alice pets", "2026-01-15", true);
+    assert!(!rows.iter().any(|(o, _)| o == "pets"), "purge must never resurrect: {rows:?}");
+
+    // The broken group's rows are cascaded away entirely — zero residue.
+    let residue = count(&store, &format!(
+        "SELECT COUNT(*) FROM fact_support_groups WHERE assertion_id IN (SELECT assertion_id FROM fact_assertions WHERE fact_id = '{fact_id}')"));
+    assert_eq!(residue, 0, "whole-group cascade leaves no rows");
+}
+
+/// C3(a): retracting premise P flips a depends_on dependent to
+/// needs_recheck, and restoring P through a grounded merge recovers D.
+#[test]
+fn retracting_premise_flips_dependent_and_restore_recovers() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "rp1", "krp1", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "rd1", "krd1", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise, "depends_on");
+
+    let rows = fact_statuses(&store, "Company hire", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"), "baseline: {rows:?}");
+
+    // Retract the premise: the dependent must degrade even though the
+    // premise's underlying evidence was never revoked.
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &premise, "retract", None, None, vec![], vec![], "policy withdrawn", "tester").unwrap();
+    let rows = fact_statuses(&store, "Company hire", "2026-01-20", true);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "needs_recheck"),
+        "dependent needs_recheck after premise retraction: {rows:?}");
+    assert!(!rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"),
+        "dependent never active while premise retracted: {rows:?}");
+
+    // Restoration: a fresh grounded merge into the retracted premise lifts
+    // the retraction, and the dependent recovers to active.
+    imp(&mut store, entry("rp1b", "a", "alpha", "2026-01-18"), "Company allows remote work.");
+    let (pid, text) = passage(&store, "rp1b");
+    let s = support(&pid, &text, "Company allows remote work");
+    let f = spec_full("krp1b", "Company", "policy_remote_work", "allows remote work", "single", "2026-01-18", vec![s]);
+    let merged = upsert_fact(&mut store, &f).unwrap();
+    assert_eq!(merged.fact_id, premise, "merge folds into the retracted premise");
+    let rows = fact_statuses(&store, "Company hire", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"),
+        "dependent recovers after premise restoration: {rows:?}");
+}
+
+/// C3(b): retracting a corrects fact restores the previously suppressed
+/// target.
+#[test]
+fn retracting_correction_restores_suppressed_target() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rc1", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Lyon.");
+    let (pid, text) = passage(&store, "rc1");
+    let sparis = support(&pid, &text, "Alice lives in Paris");
+    let slyon = support(&pid, &text, "Alice lives in Lyon");
+    let target = upsert_fact(&mut store, &spec("krc1", "Paris", "single", "2026-01-01", vec![sparis])).unwrap().fact_id;
+    let receipt = feedback::submit_belief_feedback(
+        &mut store, "alpha", &target, "correct", Some("Lyon"), Some("2026-02-01"), vec![slyon], vec![], "typo", "tester").unwrap();
+    let correction = receipt.fact_id.unwrap();
+
+    let rows = fact_statuses(&store, "Alice", "2026-02-15", true);
+    // Correction suppression is total: the corrected target is collapsed at
+    // every as_of while the correction stands.
+    assert!(!rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "target suppressed: {rows:?}");
+    assert!(rows.iter().any(|(o, s)| o == "Lyon" && s == "active"), "correction active: {rows:?}");
+
+    // Retract the correction: the target must heal back to visibility.
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &correction, "retract", None, None, vec![], vec![], "correction was wrong", "tester").unwrap();
+    let rows = fact_statuses(&store, "Alice", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "target restored: {rows:?}");
+    assert!(!rows.iter().any(|(o, _)| o == "Lyon"), "retracted correction withdrawn: {rows:?}");
+}
+
+/// C3(c): retracting one side of a contradicts edge clears conflicted on
+/// the surviving side.
+#[test]
+fn retracting_contradiction_side_clears_survivor() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rx1", "a", "alpha", "2026-01-01"), "Project Alpha is on time.");
+    imp(&mut store, entry("rx2", "a", "alpha", "2026-01-02"), "Project Alpha is delayed.");
+    let (pid1, text1) = passage(&store, "rx1");
+    let (pid2, text2) = passage(&store, "rx2");
+    let s1 = support(&pid1, &text1, "Project Alpha is on time");
+    let s2 = support(&pid2, &text2, "Project Alpha is delayed");
+    let f1 = upsert_fact(&mut store, &spec_full("krx1", "Project Alpha", "schedule_status", "on time", "multi", "2026-01-01", vec![s1])).unwrap().fact_id;
+    let f2 = upsert_fact(&mut store, &spec_full("krx2", "Project Alpha", "schedule_status", "delayed", "multi", "2026-01-02", vec![s2])).unwrap().fact_id;
+    edge(&mut store, &f1, &f2, "contradicts");
+
+    let rows = fact_statuses(&store, "Project Alpha", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, s)| o == "on time" && s == "conflicted"), "f1 conflicted: {rows:?}");
+    assert!(rows.iter().any(|(o, s)| o == "delayed" && s == "conflicted"), "f2 conflicted: {rows:?}");
+
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &f2, "retract", None, None, vec![], vec![], "wrong source", "tester").unwrap();
+    let rows = fact_statuses(&store, "Project Alpha", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, s)| o == "on time" && s == "active"), "survivor clears conflicted: {rows:?}");
+    assert!(!rows.iter().any(|(o, _)| o == "delayed"), "retracted side withdrawn: {rows:?}");
+}
+
+/// C3(d): retracting a superseding singleton F2 (Feb Berlin) restores F1
+/// (Jan Paris) at as_of February.
+#[test]
+fn retracting_superseding_singleton_restores_predecessor() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "rs1", "krs1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let f2 = write_grounded(&mut store, "rs2", "krs2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+
+    let rows = fact_statuses(&store, "Alice", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "Berlin" && s == "active"), "berlin active: {rows:?}");
+    assert!(!rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "paris superseded: {rows:?}");
+
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &f2, "retract", None, None, vec![], vec![], "mistake", "tester").unwrap();
+    let rows = fact_statuses(&store, "Alice", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "paris restored at feb as_of: {rows:?}");
+    assert!(!rows.iter().any(|(o, _)| o == "Berlin"), "retracted superseder withdrawn: {rows:?}");
+}
+
+/// C4(a): object entity enrichment is projected from surviving eligible
+/// assertions. Write 1 grounds the object as a bare literal; write 2 merges
+/// an entity-enriched assertion into the same fact. Revoking the enriching
+/// revision must keep the fact alive with object_entity_id projected back
+/// to None — never collapsed by a stale enrichment mismatch.
+#[test]
+fn revoking_object_enrichment_restores_literal_identity_without_collapse() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("oe1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("oe2", "a", "alpha", "2026-01-02"), "Alice lives in Paris still.");
+    let (pid1, text1) = passage(&store, "oe1");
+    let (pid2, text2) = passage(&store, "oe2");
+    let s1 = support(&pid1, &text1, "Alice lives in Paris");
+    let s2 = support(&pid2, &text2, "Alice lives in Paris");
+    let mut w1 = spec("koe1", "Paris", "single", "2026-01-01", vec![s1]);
+    w1.object_entity = None;
+    let fact_id = upsert_fact(&mut store, &w1).unwrap().fact_id;
+    let mut w2 = spec("koe2", "Paris", "single", "2026-01-01", vec![s2]);
+    w2.object_entity = Some("Paris".into());
+    let merged = upsert_fact(&mut store, &w2).unwrap();
+    assert_eq!(merged.fact_id, fact_id, "enrichment merges into the same fact");
+
+    // Revoke the enriching revision: the surviving evidence is the bare
+    // literal write only.
+    revoke(&store, "oe2", "alpha").unwrap();
+
+    // In-memory projection: object_entity_id is None again (E9 provenance).
+    let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-01-15", "").unwrap();
+    let mut facts = load_all_facts(&store).unwrap();
+    let _readout = project_assertion_state(&store, &mut facts, &eligible, unix_seconds_from_iso("2026-01-15").unwrap()).unwrap();
+    let projected = facts.iter().find(|f| f.fact_id == fact_id).expect("fact present");
+    assert_eq!(projected.object_entity_id, None, "enrichment projected away: {projected:?}");
+
+    // And the fact survives every read path — never silently collapsed.
+    let rows = fact_statuses(&store, "Alice", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "fact alive after enrichment revocation: {rows:?}");
+    let profiles = profile::build_entity_profiles(&store, &projects(), "Alice", "2026-01-15", "", false, 10).unwrap();
+    let alice = profiles.entity_profiles.iter().find(|p| p.entity == "Alice").expect("alice profile");
+    let objects: Vec<&str> = alice.categories.iter().flat_map(|c| c.items.iter().map(|i| i.object.as_str())).collect();
+    assert!(objects.contains(&"Paris"), "profiles keep the fact: {objects:?}");
+}
+
+/// C4(b): a legacy pre-M3.6-C fact (zero assertion rows) and a new
+/// assertion-carrying fact in the same singleton slot project the correct
+/// winner at every as_of — legacy history is never collapsed by the
+/// assertion layer.
+#[test]
+fn mixed_legacy_and_assertion_singleton_slot_preserves_history() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "ml1", "kml1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+
+    // Strip the assertion layer off the first fact: exactly the durable
+    // shape of a pre-M3.6-C store (fact_supports rows remain).
+    let legacy_id: String = store.conn.query_row(
+        "SELECT fact_id FROM facts WHERE object_text = 'Paris'", [], |r| r.get(0)).unwrap();
+    store.conn.execute(
+        "DELETE FROM fact_support_groups WHERE assertion_id IN (SELECT assertion_id FROM fact_assertions WHERE fact_id = ?1)",
+        params![legacy_id]).unwrap();
+    store.conn.execute("DELETE FROM fact_assertions WHERE fact_id = ?1", params![legacy_id]).unwrap();
+    assert_eq!(count(&store, &format!("SELECT COUNT(*) FROM fact_assertions WHERE fact_id = '{legacy_id}'")), 0);
+
+    write_grounded(&mut store, "ml2", "kml2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+
+    // January as_of: the legacy fact is the visible as_of winner — the
+    // pre-fix bug collapsed it entirely (invisible at EVERY as_of). Its
+    // display status is chain-level superseded, exactly like write-time
+    // rows; what matters is that January reads return PARIS.
+    let rows = fact_statuses(&store, "Alice", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, _)| o == "Paris"), "legacy paris visible in january: {rows:?}");
+    assert!(!rows.iter().any(|(o, _)| o == "Berlin"), "berlin not yet valid: {rows:?}");
+
+    // February as_of: the assertion-carrying fact supersedes it.
+    let rows = fact_statuses(&store, "Alice", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "Berlin" && s == "active"), "berlin active in february: {rows:?}");
+    assert!(!rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "paris not active in february: {rows:?}");
+
+    // January 1 exactly: boundary belongs to Paris.
+    let rows = fact_statuses(&store, "Alice", "2026-01-01", false);
+    assert!(rows.iter().any(|(o, _)| o == "Paris"), "boundary belongs to paris: {rows:?}");
+}
+
+/// C5: a legacy assertion-free store at scale resolves a search in bounded
+/// time with correct results — the per-fact SQL storm (two roundtrips per
+/// fact per read) is eliminated by the shared bulk preload.
+#[test]
+fn legacy_store_at_scale_searches_without_sql_storm() {
+    let (_d, mut store) = test_store();
+    // 4,000 legacy facts sharing a small set of passages: 40 revisions x
+    // 100 facts each, every fact backed by a span in its revision.
+    let fact_count = 4000;
+    for batch in 0..40 {
+        let rev = format!("scale-r{batch}");
+        let text = format!("Batch {batch} notes. ").repeat(4);
+        imp(&mut store, entry(&rev, "a", "alpha", "2026-01-01"), &text);
+        let (pid, ptext) = passage(&store, &rev);
+        for i in 0..100 {
+            let needle = format!("Batch {batch}");
+            let s = support(&pid, &ptext, &needle);
+            let f = spec_full(&format!("scale-k{batch}-{i}"), &format!("Entity{batch}_{i}"), "likes",
+                &format!("thing{i}"), "multi", "2026-01-01", vec![s]);
+            let fact_id = upsert_fact(&mut store, &f).unwrap().fact_id;
+            // Strip assertions: legacy pre-M3.6-C durable shape.
+            store.conn.execute(
+                "DELETE FROM fact_support_groups WHERE assertion_id IN (SELECT assertion_id FROM fact_assertions WHERE fact_id = ?1)",
+                params![fact_id]).unwrap();
+            store.conn.execute("DELETE FROM fact_assertions WHERE fact_id = ?1", params![fact_id]).unwrap();
+        }
+    }
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), fact_count);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM fact_assertions"), 0);
+
+    let start = std::time::Instant::now();
+    let out = search_facts(&store, &projects(), "Entity0_0 thing0", "2026-01-15", "", false, 10).unwrap();
+    let elapsed = start.elapsed();
+    assert!(out.facts.iter().any(|h| h.object == "thing0"), "scale search correct: {:?}", out.facts.len());
+    // With per-fact SQL the read issues ~8000 roundtrips (2 per fact) and
+    // takes tens of seconds in release; the shared preload keeps it in the
+    // low seconds even in unoptimized CI environments.
+    assert!(elapsed.as_secs() < 20, "legacy scale read bounded, took {elapsed:?}");
+}
+
+
+// ---------- Hardening commit: C6/C7/C8 regression tests ----------
+
+/// C6(i): two projects each grounding (Alice, lives_in) — a caller explains
+/// their OWN project's active fact; the foreign project's row never shadows
+/// it through the subject+predicate lookup.
+#[test]
+fn explain_subject_lookup_never_shadowed_by_foreign_project() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("xo-a", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "xo-a");
+    let s = support(&pid, &text, "Alice lives in Paris");
+    let own = upsert_fact(&mut store, &spec("kxo-own", "Paris", "single", "2026-01-01", vec![s])).unwrap().fact_id;
+
+    // Foreign project beta writes the same subject/predicate pair.
+    imp(&mut store, entry("xo-b", "a", "beta", "2026-01-01"), "Alice lives in Rome.");
+    let (pidb, textb) = passage(&store, "xo-b");
+    let sb = support(&pidb, &textb, "Alice lives in Rome");
+    let mut foreign_spec = spec("kxo-foreign", "Rome", "single", "2026-01-01", vec![sb]);
+    foreign_spec.project = "beta".into();
+    upsert_fact(&mut store, &foreign_spec).unwrap();
+
+    let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: None, subject: Some("Alice".into()), predicate: Some("lives_in".into()), query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    }).unwrap();
+    assert_eq!(response.status, "ok");
+    assert_eq!(response.fact_id.as_deref(), Some(own.as_str()),
+        "caller-visible own row wins, never the foreign row: {response:?}");
+}
+
+/// C6(i) second half: an older superseded row never shadows the active row
+/// in subject+predicate lookup.
+#[test]
+fn explain_subject_lookup_prefers_active_over_superseded() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "xs1", "kxs1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let berlin = write_grounded(&mut store, "xs2", "kxs2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: None, subject: Some("Alice".into()), predicate: Some("lives_in".into()), query: None,
+        as_of: Some("2026-02-15".into()), scope: None,
+    }).unwrap();
+    assert_eq!(response.fact_id.as_deref(), Some(berlin.as_str()),
+        "active row shadows superseded history: {response:?}");
+    assert_eq!(response.belief_status.as_deref(), Some("active"));
+}
+
+/// C6(ii): scoped-overlay dominance reports scoped_overridden exactly as
+/// search and profiles resolve it.
+#[test]
+fn explain_reports_scoped_overridden_for_dominated_base() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("xso", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin.");
+    let (pid, text) = passage(&store, "xso");
+    let base_id = upsert_fact(&mut store, &spec("kxso-base", "Paris", "single", "2026-01-01",
+        vec![support(&pid, &text, "Alice lives in Paris")])).unwrap().fact_id;
+    let mut correction = spec("kxso-prod", "Berlin", "single", "2026-02-01",
+        vec![support(&pid, &text, "Alice lives in Berlin")]);
+    correction.scope = "prod".into();
+    upsert_fact(&mut store, &correction).unwrap();
+
+    // Unscoped read: the base belief is plainly active.
+    let unscoped = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(base_id.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-02-15".into()), scope: None,
+    }).unwrap();
+    assert_eq!(unscoped.belief_status.as_deref(), Some("active"), "{unscoped:?}");
+
+    // Scoped read: the prod correction overlays the base — same dominance
+    // outcome as search_facts — so explain reports scoped_overridden.
+    let scoped = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(base_id.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-02-15".into()), scope: Some("prod".into()),
+    }).unwrap();
+    assert_eq!(scoped.belief_status.as_deref(), Some("scoped_overridden"), "{scoped:?}");
+}
+
+/// C6(iii): edge reports are caller-visible only when the edge belongs to a
+/// caller project OR the edge is valid and BOTH endpoints carry
+/// caller-visible evidence — revoked endpoint evidence hides the edge from
+/// non-owners while owners keep full visibility.
+#[test]
+fn explain_edge_reports_respect_caller_visibility() {
+    let (_d, mut store) = test_store();
+    // Both facts grounded in PUBLIC revisions: a beta caller sees the facts
+    // through shared evidence without owning anything.
+    imp(&mut store, entry("xe1", "a", "public", "2026-01-01"), "Company allows remote work.");
+    let (pid1, text1) = passage(&store, "xe1");
+    let s1 = support(&pid1, &text1, "Company allows remote work");
+    let f1 = upsert_fact(&mut store, &spec_full("kxe1", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", vec![s1])).unwrap().fact_id;
+    imp(&mut store, entry("xe2", "a", "public", "2026-01-05"), "Company hire remote workers.");
+    let (pid2, text2) = passage(&store, "xe2");
+    let s2 = support(&pid2, &text2, "Company hire remote workers");
+    let f2 = upsert_fact(&mut store, &spec_full("kxe2", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", vec![s2])).unwrap().fact_id;
+    edge(&mut store, &f2, &f1, "depends_on");
+
+    // Non-owner with shared support visibility sees the valid edge.
+    let beta = vec!["beta".to_string()];
+    let shared = explain::explain_fact(&store, &beta, &explain::ExplainRequest {
+        fact_id: Some(f2.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-20".into()), scope: None,
+    }).unwrap();
+    assert_eq!(shared.status, "ok", "shared support makes the fact explainable: {shared:?}");
+    assert_eq!(shared.edges.len(), 1, "valid edge with both endpoints visible: {:?}", shared.edges);
+
+    // Revoke the premise's evidence: the premise no longer carries
+    // caller-visible citations, so the non-owner must see ZERO edges —
+    // revoked endpoint identifiers never leak.
+    revoke(&store, "xe1", "public").unwrap();
+    let hidden = explain::explain_fact(&store, &beta, &explain::ExplainRequest {
+        fact_id: Some(f2.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-20".into()), scope: None,
+    }).unwrap();
+    assert!(hidden.edges.is_empty(), "non-owner sees no edge once an endpoint loses shared evidence: {:?}", hidden.edges);
+
+    // The owner still sees the edge — full diagnostics for their own project.
+    let owned = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(f2.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-20".into()), scope: None,
+    }).unwrap();
+    assert_eq!(owned.edges.len(), 1, "owner visibility unaffected: {:?}", owned.edges);
+}
+
+/// C6(e): explain without fact coordinates is a honest 400, never a silent
+/// ignore of the query field.
+#[test]
+fn explain_rejects_targetless_requests() {
+    let (_d, store) = test_store();
+    let result = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: None, subject: None, predicate: None, query: Some("where does alice live".into()),
+        as_of: Some("2026-01-20".into()), scope: None,
+    });
+    assert!(matches!(result, Err(StoreError::InvalidFact { .. })), "query-only is a 400: {result:?}");
+    let partial = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: None, subject: Some("Alice".into()), predicate: None, query: None,
+        as_of: Some("2026-01-20".into()), scope: None,
+    });
+    assert!(matches!(partial, Err(StoreError::InvalidFact { .. })), "incomplete pair is a 400");
+}
+
+/// C7: stale-premise alerts carry the human subject display name, never the
+/// raw internal entity id — including on subject-free queries.
+#[test]
+fn stale_alert_subject_resolves_display_name() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "sa1", "ksa1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "sa2", "ksa2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let out = search_facts(&store, &projects(), "who still lives in Paris?", "2026-02-15", "", false, 10).unwrap();
+    assert_eq!(out.stale_premise_alerts.len(), 1, "exactly one alert: {:?}", out.stale_premise_alerts);
+    let alert = &out.stale_premise_alerts[0];
+    assert_eq!(alert.subject, "Alice", "display name, not ent- id: {alert:?}");
+    assert!(!alert.subject.starts_with("ent-"), "never the raw id: {alert:?}");
+}
+
+/// C8(a): belief feedback idempotency keys cover support_groups — two
+/// confirms differing only in conjunctive evidence are distinct writes,
+/// exact replays collapse.
+#[test]
+fn feedback_idempotency_covers_support_groups() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("fg1", "a", "alpha", "2026-01-01"), "Alice has a dog.");
+    imp(&mut store, entry("fg2", "a", "alpha", "2026-01-01"), "Alice has a cat.");
+    let (pid1, text1) = passage(&store, "fg1");
+    let (pid2, text2) = passage(&store, "fg2");
+    let sa = support(&pid1, &text1, "Alice has a dog");
+    let sb = support(&pid2, &text2, "Alice has a cat");
+    let fact_id = upsert_fact(&mut store, &spec("kfg1", "Paris", "single", "2026-01-01", vec![sa.clone()])).unwrap().fact_id;
+
+    // Confirm with conjunctive group [A,B].
+    let first = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, Some("2026-01-10"), vec![], vec![vec![sa.clone(), sb.clone()]], "joint", "tester").unwrap();
+    // Exact replay collapses to the same write.
+    let replay = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, Some("2026-01-10"), vec![], vec![vec![sa.clone(), sb.clone()]], "joint", "tester").unwrap();
+    assert_eq!(first.fact_id, replay.fact_id, "exact replay folds into the same fact");
+    let assertions_after_replay = count(&store, &format!(
+        "SELECT COUNT(*) FROM fact_assertions WHERE fact_id = '{}'", first.fact_id.as_deref().unwrap_or(&fact_id)));
+
+    // Same fact, same valid_from, but different conjunctive evidence: a
+    // DISTINCT write, never an idempotency collision.
+    let distinct = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, Some("2026-01-10"), vec![], vec![vec![sa.clone()]], "solo", "tester").unwrap();
+    let assertions_after_distinct = count(&store, &format!(
+        "SELECT COUNT(*) FROM fact_assertions WHERE fact_id = '{}'", first.fact_id.as_deref().unwrap_or(&fact_id)));
+    assert!(assertions_after_distinct > assertions_after_replay,
+        "distinct support_groups produce distinct writes: {assertions_after_replay} -> {assertions_after_distinct}");
+    let _ = distinct;
+}
+
+/// C8(b): confirming an episodic fact preserves fact_semantics — the merge
+/// never inserts a stray membership-shaped row.
+#[test]
+fn confirm_on_episode_preserves_fact_semantics() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ep1", "a", "alpha", "2026-01-01"), "Alice visited Rome.");
+    let (pid, text) = passage(&store, "ep1");
+    let s = support(&pid, &text, "Alice visited Rome");
+    let mut f = spec("kep1", "Rome", "multi", "2026-01-01", vec![s.clone()]);
+    f.predicate = "visited".into();
+    f.fact_semantics = "episode".into();
+    let fact_id = upsert_fact(&mut store, &f).unwrap().fact_id;
+    let semantics: String = store.conn.query_row(
+        "SELECT fact_semantics FROM facts WHERE fact_id = ?1", params![fact_id], |r| r.get(0)).unwrap();
+    assert_eq!(semantics, "episode", "write records episode semantics");
+
+    // Same-time corroboration of the SAME episode must merge into the
+    // episodic row — before the fix the confirm carried default membership
+    // semantics, so the semantics boundary made a merge impossible and a
+    // stray membership-shaped row appeared instead.
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, Some("2026-01-01"), vec![s], vec![], "corroborate", "tester").unwrap();
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1, "confirm merges, never inserts a stray row");
+    let semantics: String = store.conn.query_row(
+        "SELECT fact_semantics FROM facts WHERE fact_id = ?1", params![fact_id], |r| r.get(0)).unwrap();
+    assert_eq!(semantics, "episode", "semantics preserved through confirm");
+}
+
+/// C8(c): passage ranking feedback is rejected honestly.
+#[test]
+fn ranking_feedback_rejects_passage_target_kind() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rk1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let result = feedback::submit_ranking_feedback(
+        &mut store, "alpha", "passage", "rk1#p1", "helpful", "", "tester");
+    assert!(matches!(result, Err(StoreError::InvalidFact { ref detail }) if detail.contains("target_kind 'fact' only")),
+        "passage rejected: {result:?}");
+}

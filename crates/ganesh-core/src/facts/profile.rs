@@ -143,42 +143,63 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String]) -> Resu
             JOIN facts f ON f.fact_id = fs.fact_id WHERE p.revision IN ({marks})"), chunk)?;
     }
     let edges = super::edges::load_fact_edges(store)?;
+    // In-memory edge adjacency: the fixpoint closure below never rescans the
+    // edge list linearly per endpoint lookup.
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &edges {
+        adjacency.entry(edge.from_fact_id.as_str()).or_default().push(edge.to_fact_id.as_str());
+        adjacency.entry(edge.to_fact_id.as_str()).or_default().push(edge.from_fact_id.as_str());
+    }
     let mut facts: Vec<FactRow> = Vec::new();
+    // Frontier-only fixpoint: each round queries exactly the slots discovered
+    // in the previous round and probes exactly the endpoints of newly loaded
+    // facts — never re-scanning an already-loaded slot nor re-querying an
+    // already-visited endpoint.
+    let mut loaded_slots: HashSet<Slot> = HashSet::new();
+    let mut visited_facts: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<Slot> = slots.iter().cloned().collect();
+    let mut endpoint_stmt = store.conn.prepare(
+        "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1"
+    )?;
     loop {
         let mut loaded: HashSet<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
         let mut stmt = store.conn.prepare(&format!("SELECT {FACT_COLUMNS} FROM facts
             WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3"))?;
-        for slot in slots.iter() {
-            // Slots are re-queried each round; membership in `facts` is
-            // deduplicated by id below, so re-scanning a slot is cheap.
+        let mut round_new: Vec<String> = Vec::new();
+        for slot in frontier.drain(..) {
+            if !loaded_slots.insert(slot.clone()) {
+                continue;
+            }
             for row in stmt.query_map(slot.clone(), fact_from_row)? {
                 let row = row?;
                 if !loaded.contains(&row.fact_id) {
                     loaded.insert(row.fact_id.clone());
+                    round_new.push(row.fact_id.clone());
                     facts.push(row);
                 }
             }
         }
-        // Edge closure: every endpoint adjacent to a loaded fact contributes
-        // its full logical slot, transitively.
+        // Edge closure over newly loaded endpoints only.
         let mut grew = false;
-        let mut endpoint_stmt = store.conn.prepare(
-            "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1"
-        )?;
-        for edge in &edges {
-            for (a, b) in [(&edge.from_fact_id, &edge.to_fact_id), (&edge.to_fact_id, &edge.from_fact_id)] {
-                if !loaded.contains(a) {
-                    continue;
+        for fact_id in round_new {
+            if !visited_facts.insert(fact_id.clone()) {
+                continue;
+            }
+            for neighbor in adjacency.get(fact_id.as_str()).into_iter().flatten() {
+                if visited_facts.contains(*neighbor) {
+                    // The neighbor's slot is still required: it may never
+                    // have been loaded if the neighbor predates the closure.
                 }
-                let slot: Option<Slot> = endpoint_stmt.query_row([b], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).ok();
+                let slot: Option<Slot> = endpoint_stmt.query_row([neighbor], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).ok();
                 if let Some(slot) = slot {
-                    if slots.insert(slot) {
+                    if !loaded_slots.contains(&slot) && !frontier.contains(&slot) {
+                        frontier.push(slot);
                         grew = true;
                     }
                 }
             }
         }
-        if !grew {
+        if !grew && frontier.is_empty() {
             break;
         }
     }

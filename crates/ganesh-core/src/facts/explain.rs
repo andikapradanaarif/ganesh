@@ -88,8 +88,38 @@ pub fn explain_fact(
     let _pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &readout)?;
     let retractions = load_retractions(store)?;
 
+    // Honest input contract: explain needs a target. A bare `query` field
+    // without fact coordinates is rejected instead of silently ignored —
+    // there is no dead surface on this endpoint.
+    let has_fact_id = req.fact_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+    let has_pair = req.subject.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && req.predicate.as_deref().is_some_and(|p| !p.trim().is_empty());
+    if !has_fact_id && !has_pair {
+        return Err(super::invalid_fact(
+            "explain requires fact_id or both subject and predicate",
+        ));
+    }
+
+    // Caller visibility oracle shared by both lookup modes: a fact is
+    // explainable only when the caller could in principle see it — it
+    // belongs to a caller project or carries caller-eligible evidence.
+    let caller_visible = |fact: &FactRow| {
+        caller_projects.iter().any(|p| p == &fact.project)
+            || !super::query::fact_evidence_citations(fact, &readout, &eligible).is_empty()
+    };
+    // Scoped reads never select a differently scoped row as the explanation
+    // target, matching the belief-resolution visibility rule exactly.
+    let scope_compatible = |fact: &FactRow| {
+        scope.is_empty() || fact.scope.is_empty() || fact.scope.eq_ignore_ascii_case(&scope)
+    };
+
     // Locate the target: direct fact id, or subject+predicate lookup among
-    // facts whose subject entity name matches case-insensitively.
+    // CALLER-VISIBLE facts whose subject entity name matches
+    // case-insensitively. When several rows share the pair (rewrite history,
+    // cross-scope copies), the choice is deterministic by best current
+    // relevance at as_of: rows active at as_of first, then highest
+    // valid_from_epoch, then highest fact_id — a foreign project row or an
+    // older superseded row can never shadow the caller's active belief.
     let target: Option<&FactRow> = if let Some(fact_id) = req.fact_id.as_deref() {
         facts.iter().find(|f| f.fact_id == fact_id)
     } else if let (Some(subject), Some(predicate)) = (req.subject.as_deref(), req.predicate.as_deref()) {
@@ -99,12 +129,21 @@ pub fn explain_fact(
             ids.push(fact.subject_entity_id.clone());
         }
         let names = super::query::entity_names(store, &ids)?;
-        facts.iter().find(|f| {
-            f.predicate == predicate
-                && names
-                    .get(&f.subject_entity_id)
-                    .is_some_and(|name| name.to_ascii_lowercase() == subject_norm)
-        })
+        facts
+            .iter()
+            .filter(|f| {
+                f.predicate == predicate
+                    && caller_visible(f)
+                    && scope_compatible(f)
+                    && names
+                        .get(&f.subject_entity_id)
+                        .is_some_and(|name| name.to_ascii_lowercase() == subject_norm)
+            })
+            .max_by_key(|f| {
+                let current = valid_time_contains(f, as_of_epoch)
+                    && matches!(f.status.as_str(), "active" | "conflicted");
+                (current, f.valid_from_epoch, f.fact_id.clone())
+            })
     } else {
         None
     };
@@ -112,14 +151,23 @@ pub fn explain_fact(
         return Ok(not_found(&as_of));
     };
 
-    // Oracle boundary: a fact is explainable only when the caller could in
-    // principle see it — it belongs to a caller project or carries
-    // caller-eligible evidence. Anything else is indistinguishable from
-    // nonexistence, with zero metadata leak.
+    // Oracle boundary: anything the caller cannot see is indistinguishable
+    // from nonexistence, with zero metadata leak.
     let owned = caller_projects.iter().any(|p| p == &fact.project);
-    let visible_citations = super::query::fact_evidence_citations(store, fact, &readout, &eligible)?;
+    let visible_citations = super::query::fact_evidence_citations(fact, &readout, &eligible);
     if !owned && visible_citations.is_empty() {
         return Ok(not_found(&as_of));
+    }
+
+    // Scoped-overlay dominance: exact parity with search and profiles — the
+    // same resolve_visible_beliefs over the complete fact set decides which
+    // rows survive dominance within this scoped read. A row that is valid,
+    // evidenced and unretracted but absent from the resolved set was
+    // suppressed by a scoped correction overlaying its logical slot.
+    let mut dominated = false;
+    if !scope.is_empty() && scope_compatible(fact) {
+        let resolved = super::query::resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, &scope, &readout)?;
+        dominated = !resolved.iter().any(|row| row.fact.fact_id == fact.fact_id);
     }
 
     // Effective belief status, in precedence order.
@@ -135,7 +183,13 @@ pub fn explain_fact(
     } else if fact.status == "conflicted" && valid_time_contains(fact, as_of_epoch) {
         "conflicted"
     } else if fact.status == "active" && valid_time_contains(fact, as_of_epoch) {
-        if fact.staleness_tier == "archived" { "archived" } else { "active" }
+        if dominated {
+            "scoped_overridden"
+        } else if fact.staleness_tier == "archived" {
+            "archived"
+        } else {
+            "active"
+        }
     } else if fact.valid_until_epoch.is_some() {
         "superseded"
     } else {
@@ -153,36 +207,46 @@ pub fn explain_fact(
     let group_rows = super::query::support_groups_by_assertion(store, &assertion_ids)?;
     let citation_keys = super::query::existing_citation_keys(
         store,
-        &group_rows.values().flatten().map(|(_, passage, _)| passage.clone()).collect::<Vec<_>>(),
+        &group_rows.values().flatten().map(|(_, passage, _, _)| passage.clone()).collect::<Vec<_>>(),
     )?;
     let mut assertions = Vec::new();
     let mut groups_out = Vec::new();
     if let Some(rows) = assertion_rows.get(&fact.fact_id) {
         for assertion in rows {
             let groups = group_rows.get(&assertion.assertion_id).cloned().unwrap_or_default();
-            let mut by_group: Vec<(String, Vec<(String, String)>)> = Vec::new();
-            for (group_id, passage, revision) in groups {
-                match by_group.iter_mut().find(|(id, _)| id == &group_id) {
-                    Some((_, spans)) => spans.push((passage, revision)),
-                    None => by_group.push((group_id, vec![(passage, revision)])),
+            // (group_id, [(passage, revision)], write-time group_size)
+            type GroupBreakdown = Vec<(String, Vec<(String, String)>, i64)>;
+            let mut by_group: GroupBreakdown = Vec::new();
+            for (group_id, passage, revision, size) in groups {
+                match by_group.iter_mut().find(|(id, _, _)| id == &group_id) {
+                    Some((_, spans, _)) => spans.push((passage, revision)),
+                    None => by_group.push((group_id, vec![(passage, revision)], size)),
                 }
             }
             let mut assertion_citations = Vec::new();
             let mut any_complete = false;
-            for (group_id, spans) in &by_group {
+            let mut complete_pairs: Vec<(String, String)> = Vec::new();
+            for (group_id, spans, expected) in &by_group {
                 let mut satisfied = 0usize;
                 let mut group_tokens = Vec::new();
+                let mut group_pairs = Vec::new();
                 for (passage, revision) in spans {
                     let token = crate::citation::token_for(passage);
                     if eligible.contains_key(revision) && citation_keys.contains(&(passage.clone(), token.clone())) {
                         satisfied += 1;
                         group_tokens.push(token);
+                        group_pairs.push((passage.clone(), revision.clone()));
                     }
                 }
-                let total = spans.len();
-                let missing = total - satisfied;
-                if missing == 0 && total > 0 {
+                // Write-time cardinality is the completeness oracle: a group
+                // whose rows were partially purged reports its ORIGINAL span
+                // count as total, so a shrunken group can never look whole.
+                let total = (*expected).max(spans.len() as i64) as usize;
+                let missing = total.saturating_sub(satisfied);
+                let complete = missing == 0 && total > 0 && spans.len() == total;
+                if complete {
                     any_complete = true;
+                    complete_pairs.extend(group_pairs);
                     for token in &group_tokens {
                         if !assertion_citations.contains(token) {
                             assertion_citations.push(token.clone());
@@ -195,14 +259,17 @@ pub fn explain_fact(
                     "satisfied": satisfied,
                     "missing": missing,
                     "total": total,
-                    "complete": missing == 0 && total > 0,
+                    "complete": complete,
                 }));
             }
             if any_complete {
                 assertions.push(serde_json::json!({
                     "assertion_id": assertion.assertion_id,
                     "valid_from": assertion.valid_from,
-                    "asserted_at": assertion.created_at,
+                    // Assertion time is evidence time — the latest occurred_at
+                    // among the surviving complete-group backing — never the
+                    // assertion row's creation metadata.
+                    "asserted_at": super::query::assertion_time_for_supports(&complete_pairs, &eligible, &assertion.valid_from),
                     "authority": assertion.authority,
                     "tags": assertion.tags,
                     "citations": assertion_citations,
@@ -211,17 +278,36 @@ pub fn explain_fact(
         }
     }
 
-    // Connected edges with their current validity.
+    // Connected edges with their current validity, filtered for caller
+    // visibility: an edge is reportable when it belongs to a caller-owned
+    // project, or when it is currently valid AND both endpoints carry
+    // caller-visible evidence. Revoked-edge and foreign-fact identifiers
+    // never leak to a caller who could not independently observe them.
     let edges = valid_edges(load_fact_edges(store)?, &eligible);
     let all_edges = load_fact_edges(store)?;
+    let endpoint_citations = |fact_id: &str| -> Vec<String> {
+        facts
+            .iter()
+            .find(|f| f.fact_id == fact_id)
+            .map(|f| super::query::fact_evidence_citations(f, &readout, &eligible))
+            .unwrap_or_default()
+    };
     let mut edge_reports = Vec::new();
     for edge in all_edges.iter().filter(|e| e.from_fact_id == fact.fact_id || e.to_fact_id == fact.fact_id) {
+        let valid = edges.iter().any(|v| v.edge_id == edge.edge_id);
+        let caller_edge = caller_projects.iter().any(|p| p == &edge.project);
+        let shared_visible = valid
+            && !endpoint_citations(&edge.from_fact_id).is_empty()
+            && !endpoint_citations(&edge.to_fact_id).is_empty();
+        if !caller_edge && !shared_visible {
+            continue;
+        }
         edge_reports.push(serde_json::json!({
             "edge_id": edge.edge_id,
             "from_fact_id": edge.from_fact_id,
             "to_fact_id": edge.to_fact_id,
             "edge_type": edge.edge_type,
-            "valid": edges.iter().any(|v| v.edge_id == edge.edge_id),
+            "valid": valid,
         }));
     }
 
@@ -248,7 +334,6 @@ pub fn explain_fact(
         .collect();
 
     let bias = bias_for(store, &fact.project, "fact", &fact.fact_id).ok().filter(|b| *b != 0.0);
-    let _ = req.query.as_deref();
 
     Ok(ExplainResponse {
         status: "ok".to_string(),

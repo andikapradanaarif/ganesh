@@ -110,6 +110,7 @@ pub fn upsert_fact_edge(store: &mut Store, spec: &FactEdgeSpec) -> Result<FactEd
         params![edge_id, spec.project, spec.from_fact_id, spec.to_fact_id, spec.edge_type, spec.revision, now_rfc3339()],
     )?;
     tx.commit()?;
+    store.note_content_mutation();
     Ok(FactEdgeReceipt {
         status: if inserted == 1 { "inserted".to_string() } else { "already_present".to_string() },
         edge_id,
@@ -171,7 +172,10 @@ enum PremiseQuality {
 }
 
 struct Evaluator<'a> {
-    edges: &'a [FactEdgeRow],
+    /// Pre-indexed depends_on adjacency keyed by dependent fact id: chain
+    /// traversal is O(1) per lookup instead of a linear scan over all edges
+    /// for every node — large stores with many edges stay sub-quadratic.
+    depends_on_by_from: HashMap<&'a str, Vec<&'a FactEdgeRow>>,
     facts: HashMap<String, &'a FactRow>,
     evidence_ok: &'a HashMap<String, bool>,
     as_of_epoch: i64,
@@ -236,17 +240,20 @@ impl<'a> Evaluator<'a> {
         // neither consume budget nor can be marked unverifiable — otherwise
         // every fact past the 256th in a large edge-free store would be
         // spuriously withheld as needs_recheck.
-        let has_dependencies = self.edges.iter().any(|e| e.edge_type == "depends_on" && e.from_fact_id == fact_id);
-        if !has_dependencies {
-            return NodeStatus::Active;
-        }
+        // Copy the premise ids up front: the recursive evaluation below
+        // borrows the evaluator mutably, so the adjacency lookup cannot stay
+        // borrowed across the loop.
+        let premise_ids: Vec<String> = match self.depends_on_by_from.get(fact_id) {
+            Some(edges) => edges.iter().map(|e| e.to_fact_id.clone()).collect(),
+            None => return NodeStatus::Active,
+        };
         if self.visited >= MAX_EDGE_VISITED {
             return NodeStatus::NeedsRecheck;
         }
         self.visited += 1;
         let mut worst = PremiseQuality::Active;
-        for edge in self.edges.iter().filter(|e| e.edge_type == "depends_on" && e.from_fact_id == fact_id) {
-            let quality = self.premise_quality(&edge.to_fact_id, depth + 1);
+        for premise_id in premise_ids {
+            let quality = self.premise_quality(&premise_id, depth + 1);
             if quality > worst {
                 worst = quality;
             }
@@ -321,10 +328,14 @@ pub(crate) fn evaluate_edges(
     // there — edges with a revision absent from the eligible set are dropped
     // by the loader-side filter in `valid_edges`.
     let fact_index: HashMap<String, &FactRow> = facts.iter().map(|f| (f.fact_id.clone(), f)).collect();
+    let mut depends_on_by_from: HashMap<&str, Vec<&FactEdgeRow>> = HashMap::new();
+    for edge in edges.iter().filter(|e| e.edge_type == "depends_on") {
+        depends_on_by_from.entry(edge.from_fact_id.as_str()).or_default().push(edge);
+    }
     let mut active_slots: HashMap<(String, String, String), Vec<String>> = HashMap::new();
     {
         let probe = Evaluator {
-            edges,
+            depends_on_by_from: depends_on_by_from.clone(),
             facts: fact_index.clone(),
             evidence_ok,
             as_of_epoch,
@@ -343,7 +354,7 @@ pub(crate) fn evaluate_edges(
         }
     }
     let mut evaluator = Evaluator {
-        edges,
+        depends_on_by_from,
         facts: fact_index,
         evidence_ok,
         as_of_epoch,
@@ -362,7 +373,7 @@ pub(crate) fn evaluate_edges(
             }
             NodeStatus::StaleDependency => {
                 status_overrides.insert(fact.fact_id.clone(), "stale_dependency".to_string());
-                for edge in edges.iter().filter(|e| e.edge_type == "depends_on" && e.from_fact_id == fact.fact_id) {
+                for edge in evaluator.depends_on_by_from.get(fact.fact_id.as_str()).into_iter().flatten() {
                     if evaluator.slot_superseded(&edge.to_fact_id) {
                         stale_premises.insert(edge.to_fact_id.clone());
                     }

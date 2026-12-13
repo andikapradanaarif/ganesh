@@ -110,24 +110,24 @@ pub(crate) fn support_groups_by_assertion(
     store: &Store,
     assertion_ids: &[String],
 ) -> Result<HashMap<String, Vec<GroupRow>>, StoreError> {
-    let mut out: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+    let mut out: HashMap<String, Vec<GroupRow>> = HashMap::new();
     if assertion_ids.is_empty() {
         return Ok(out);
     }
     for chunk in assertion_ids.chunks(500) {
         let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT g.assertion_id, g.group_id, g.passage_id, p.revision FROM fact_support_groups g
+            "SELECT g.assertion_id, g.group_id, g.passage_id, p.revision, g.group_size FROM fact_support_groups g
              JOIN passages p ON p.id = g.passage_id WHERE g.assertion_id IN ({marks})
              ORDER BY g.assertion_id, g.group_id, g.passage_id"
         );
         let mut stmt = store.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, i64>(4)?))
         })?;
         for row in rows {
-            let (assertion, group, passage, revision) = row?;
-            out.entry(assertion).or_default().push((group, passage, revision));
+            let (assertion, group, passage, revision, group_size) = row?;
+            out.entry(assertion).or_default().push((group, passage, revision, group_size));
         }
     }
     Ok(out)
@@ -144,8 +144,12 @@ type BackingPair = (String, String);
 /// winner is (row-insertion order tiebreak, object identity key, fact id).
 type EpochWinners = Vec<(i64, String, String)>;
 type EpochEntry = (i64, String, EpochWinners);
-/// Raw support-group row: (group_id, passage_id, revision).
-type GroupRow = (String, String, String);
+/// Raw support-group row: (group_id, passage_id, revision, group_size).
+/// `group_size` is the write-time conjunctive cardinality of the group: a
+/// group is complete only when ALL originally written spans survive and are
+/// caller-eligible — partial row loss (compliance purges pre-dating the
+/// whole-group cascade, manual tampering) fails closed, never shrunken-open.
+type GroupRow = (String, String, String, i64);
 /// Eligible assertion with the deduplicated backing of its complete groups.
 type EligibleAssertion<'a> = (&'a AssertionRow, Vec<BackingPair>);
 
@@ -170,16 +174,19 @@ fn eligible_assertions<'a>(
         // keyed by group id, preserving first-seen group order.
         let mut order: Vec<String> = Vec::new();
         let mut grouped: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for (group, passage, revision) in rows {
+        let mut expected_sizes: HashMap<String, i64> = HashMap::new();
+        for (group, passage, revision, group_size) in rows {
             if !grouped.contains_key(&group) {
                 order.push(group.clone());
             }
+            expected_sizes.entry(group.clone()).or_insert(group_size);
             grouped.entry(group).or_default().push((passage, revision));
         }
         let mut backing: Vec<(String, String)> = Vec::new();
         for key in order {
             let spans = &grouped[&key];
-            let complete = !spans.is_empty()
+            let expected = expected_sizes.get(&key).copied().unwrap_or(1).max(1) as usize;
+            let complete = spans.len() == expected
                 && spans.iter().all(|(passage, revision)| {
                     eligible.contains_key(revision.as_str())
                         && citation_keys.contains(&(passage.clone(), crate::citation::token_for(passage)))
@@ -209,6 +216,7 @@ fn eligible_assertions<'a>(
 fn recompute_singleton_slot(
     facts: &mut [FactRow],
     eligible_map: &HashMap<String, Vec<EligibleAssertion<'_>>>,
+    legacy_ok: &HashMap<String, bool>,
     claim_slot: &str,
     as_of_epoch: i64,
 ) {
@@ -219,15 +227,35 @@ fn recompute_singleton_slot(
             continue;
         }
         if let Some(list) = eligible_map.get(&fact.fact_id) {
+            // Entries carry the fact's PROJECTED canonical object identity
+            // rather than per-assertion enrichment levels: object entity
+            // enrichment is provenance metadata (E9), and every assertion of
+            // one fact asserts the same object value — only the projected
+            // surviving enrichment decides identity, so cross-date
+            // reconfirmations of one row can never false-conflict with
+            // themselves across enrichment boundaries.
+            let canonical = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
             for (assertion, _) in list {
                 entries.push((
                     assertion.valid_from_epoch,
                     assertion.authority,
-                    object_identity_key(assertion.object_entity_id.as_deref(), &assertion.object_text),
+                    canonical.clone(),
                     fact.fact_id.clone(),
                     assertion.valid_from.clone(),
                 ));
             }
+        } else if legacy_ok.get(&fact.fact_id).copied().unwrap_or(false) {
+            // Legacy pre-M3.6-C rows (zero assertion rows) participate with
+            // their durable write-time shape whenever their legacy evidence
+            // survives — mixed slots never collapse legacy history simply
+            // because a sibling row carries assertions.
+            entries.push((
+                fact.valid_from_epoch,
+                fact.authority,
+                object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
+                fact.fact_id.clone(),
+                fact.valid_from.clone(),
+            ));
         }
     }
     entries.sort();
@@ -365,8 +393,12 @@ pub(crate) fn project_assertion_state(
     as_of_epoch: i64,
 ) -> Result<AssertionReadout, StoreError> {
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let mut readout = AssertionReadout {
+        retractions: super::feedback::load_retractions(store)?,
+        preload: EvidencePreload::load(store, &all_ids)?,
+        ..AssertionReadout::default()
+    };
     let assertions_map = assertions_by_fact(store, &all_ids)?;
-    let mut readout = AssertionReadout::default();
     if assertions_map.is_empty() {
         return Ok(readout);
     }
@@ -379,19 +411,45 @@ pub(crate) fn project_assertion_state(
     let passage_ids: Vec<String> = group_rows
         .values()
         .flatten()
-        .map(|(_, passage, _)| passage.clone())
+        .map(|(_, passage, _, _)| passage.clone())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
     let citation_keys = existing_citation_keys(store, &passage_ids)?;
 
     // Per-fact eligible assertion lists with their complete-group backing.
+    // Owner-retracted facts have no eligible assertions at all: the
+    // withdrawal precedes projection, so a retracted belief can never win
+    // its slot, sponsor a dependent or anchor an alert pair, and revoking
+    // the retraction's shadow is what lets superseded history heal back.
     let mut eligible_map: HashMap<String, Vec<EligibleAssertion<'_>>> = HashMap::new();
     for (fact_id, assertions) in &assertions_map {
+        if readout.retractions.contains(fact_id) {
+            continue;
+        }
         let list = eligible_assertions(assertions, &group_rows, eligible, &citation_keys);
         if !list.is_empty() {
             eligible_map.insert(fact_id.clone(), list);
         }
+    }
+
+    // E9 provenance projection: object entity enrichment is assertion-derived
+    // metadata, never durable write-time fact content. Project each fact's
+    // object_entity_id strictly from its surviving eligible assertions —
+    // deterministically the earliest eligible assertion carrying an entity
+    // link — so revoking an object-enriching assertion restores the literal
+    // identity the surviving evidence actually grounds, instead of leaving
+    // a revoked enrichment permanently baked into the row.
+    for fact in facts.iter_mut() {
+        if !assertions_map.contains_key(&fact.fact_id) {
+            continue;
+        }
+        let projected = eligible_map.get(&fact.fact_id).and_then(|list| {
+            let mut ordered: Vec<&&AssertionRow> = list.iter().map(|(a, _)| a).collect();
+            ordered.sort_by_key(|a| (a.valid_from_epoch, a.assertion_id.clone()));
+            ordered.iter().find_map(|a| a.object_entity_id.clone())
+        });
+        fact.object_entity_id = projected;
     }
 
     // Readout per backed fact: the backing pairs and tag union of its
@@ -445,8 +503,17 @@ pub(crate) fn project_assertion_state(
             slots.push(fact.claim_slot.clone());
         }
     }
+    let mut legacy_ok: HashMap<String, bool> = HashMap::new();
+    for fact in facts.iter() {
+        if assertions_map.contains_key(&fact.fact_id) {
+            continue;
+        }
+        let ok = !readout.retractions.contains(&fact.fact_id)
+            && !readout.preload.legacy_citations(&fact.fact_id, eligible).is_empty();
+        legacy_ok.insert(fact.fact_id.clone(), ok);
+    }
     for slot in slots {
-        recompute_singleton_slot(facts, &eligible_map, &slot, as_of_epoch);
+        recompute_singleton_slot(facts, &eligible_map, &legacy_ok, &slot, as_of_epoch);
     }
     for fact in facts.iter_mut() {
         if !assertions_map.contains_key(&fact.fact_id) {
@@ -506,6 +573,12 @@ pub(crate) fn project_assertion_state(
 #[derive(Default)]
 pub(crate) struct AssertionReadout {
     pub facts: HashMap<String, FactAssertionProjection>,
+    /// Owner retracted fact ids, loaded BEFORE projection so withdrawn
+    /// beliefs never participate as winners, premises or alert endpoints.
+    pub retractions: HashSet<String>,
+    /// Shared legacy-support preload reused by evidence evaluation, alert
+    /// pairing and belief resolution (one constant-cost bulk load per read).
+    pub preload: EvidencePreload,
 }
 
 /// Shared deterministic belief resolution. Input rows must cover COMPLETE
@@ -524,15 +597,55 @@ pub(crate) struct AssertionReadout {
 /// for conflict-mate detection. Consumers apply `temporally_visible` as part
 /// of their display projection, keeping search and profiles bit-identical in
 /// what they consider true.
+/// One bulk preload of legacy support structure for a read: passage/revision
+/// backing rows plus the existing citation keys for every referenced passage.
+/// Computed exactly once per read path (inside `project_assertion_state`) and
+/// reused by evidence evaluation, alert pairing and belief resolution — a
+/// legacy assertion-free store therefore costs a constant small number of
+/// SQL roundtrips per read regardless of fact count, never two per fact.
+#[derive(Default)]
+pub(crate) struct EvidencePreload {
+    pub supports: HashMap<String, Vec<(String, String)>>,
+    pub citation_keys: HashSet<(String, String)>,
+}
+
+impl EvidencePreload {
+    pub(crate) fn load(store: &Store, fact_ids: &[String]) -> Result<Self, StoreError> {
+        let supports = supports_by_fact(store, fact_ids)?;
+        let passage_ids: Vec<String> = supports
+            .values()
+            .flatten()
+            .map(|(passage, _)| passage.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let citation_keys = existing_citation_keys(store, &passage_ids)?;
+        Ok(Self { supports, citation_keys })
+    }
+
+    /// Caller-eligible citation-backed legacy evidence tokens for one fact.
+    fn legacy_citations(&self, fact_id: &str, eligible: &HashMap<String, crate::store::RevisionMeta>) -> Vec<String> {
+        let mut out = Vec::new();
+        for (passage, revision) in self.supports.get(fact_id).into_iter().flatten() {
+            if eligible.contains_key(revision) {
+                let token = crate::citation::token_for(passage);
+                if self.citation_keys.contains(&(passage.clone(), token.clone())) && !out.contains(&token) {
+                    out.push(token);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Citation tokens of a fact's currently caller-eligible evidence, exactly
 /// the resolution rule but available for rows that valid-time containment
 /// excluded (superseded premises still need citation-backed alerts).
 pub(crate) fn fact_evidence_citations(
-    store: &Store,
     fact: &FactRow,
     readout: &AssertionReadout,
     eligible: &HashMap<String, crate::store::RevisionMeta>,
-) -> Result<Vec<String>, StoreError> {
+) -> Vec<String> {
     if let Some(projection) = readout.facts.get(&fact.fact_id) {
         let mut out = Vec::new();
         for (passage, _) in &projection.backing {
@@ -541,42 +654,28 @@ pub(crate) fn fact_evidence_citations(
                 out.push(token);
             }
         }
-        return Ok(out);
+        return out;
     }
-    let rows = supports_by_fact(store, std::slice::from_ref(&fact.fact_id))?;
-    let passage_ids: Vec<String> = rows
-        .values()
-        .flatten()
-        .map(|(passage, _)| passage.clone())
-        .collect();
-    let keys = existing_citation_keys(store, &passage_ids)?;
-    let mut out = Vec::new();
-    for (passage, revision) in rows.get(&fact.fact_id).into_iter().flatten() {
-        if eligible.contains_key(revision) {
-            let token = crate::citation::token_for(passage);
-            if keys.contains(&(passage.clone(), token.clone())) && !out.contains(&token) {
-                out.push(token);
-            }
-        }
-    }
-    Ok(out)
+    readout.preload.legacy_citations(&fact.fact_id, eligible)
 }
 
 /// Per-fact surviving-evidence oracle for edge evaluation: true iff any
 /// caller-eligible, non-revoked citation-backed evidence supports the fact
-/// at this as_of (assertion backing or legacy visible citations).
+/// at this as_of (assertion backing or legacy visible citations). Retracted
+/// facts never carry surviving evidence: the owner's withdrawal precedes
+/// every downstream truth computation.
 fn evidence_ok_map(
-    store: &Store,
     facts: &[FactRow],
     readout: &AssertionReadout,
     eligible: &HashMap<String, crate::store::RevisionMeta>,
-) -> Result<HashMap<String, bool>, StoreError> {
+) -> HashMap<String, bool> {
     let mut out = HashMap::new();
     for fact in facts {
-        let ok = !fact_evidence_citations(store, fact, readout, eligible)?.is_empty();
+        let ok = !readout.retractions.contains(&fact.fact_id)
+            && !fact_evidence_citations(fact, readout, eligible).is_empty();
         out.insert(fact.fact_id.clone(), ok);
     }
-    Ok(out)
+    out
 }
 
 /// One captured superseded-premise alert pair, resolved during the locked
@@ -612,9 +711,14 @@ pub(crate) fn evaluate_and_apply_edges(
     if edges.is_empty() {
         // Even without edges, superseded-premise alerts still apply.
     }
-    let evidence_ok = evidence_ok_map(store, facts, readout, eligible)?;
+    // Retractions were already applied upstream: `project_assertion_state`
+    // excluded retracted facts from eligible assertions and legacy evidence,
+    // and `evidence_ok_map` treats them as evidence-free — so edge evaluation
+    // here already sees a retracted premise as dead, a retracted correction
+    // as inert and a retracted contradiction side as withdrawn.
+    let evidence_ok = evidence_ok_map(facts, readout, eligible);
     let evaluation = super::edges::evaluate_edges(&edges, facts, &evidence_ok, as_of_epoch);
-    let retractions = super::feedback::load_retractions(store)?;
+    let retractions = &readout.retractions;
 
     // Effect application order: owner retraction withdrawal, correction
     // suppression (valid-time), dependency statuses, then explicit
@@ -678,8 +782,8 @@ pub(crate) fn evaluate_and_apply_edges(
         {
             continue;
         }
-        let superseded_citations = fact_evidence_citations(store, fact, readout, eligible)?;
-        let current_citations = fact_evidence_citations(store, winner, readout, eligible)?;
+        let superseded_citations = fact_evidence_citations(fact, readout, eligible);
+        let current_citations = fact_evidence_citations(winner, readout, eligible);
         if superseded_citations.is_empty() || current_citations.is_empty() {
             continue;
         }
@@ -714,15 +818,10 @@ pub(crate) fn resolve_visible_beliefs<'a>(
     readout: &AssertionReadout,
 ) -> Result<Vec<BeliefRow<'a>>, StoreError> {
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let support_rows = supports_by_fact(store, &all_ids)?;
-    let support_passage_ids: Vec<String> = support_rows
-        .values()
-        .flatten()
-        .map(|(passage, _)| passage.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
+    // Legacy support structure rides on the shared per-read preload computed
+    // inside `project_assertion_state` — zero additional SQL roundtrips here.
+    let support_rows = &readout.preload.supports;
+    let citation_keys = &readout.preload.citation_keys;
     // A provenance row suppresses legacy fallback even if *all* of its
     // contributing revisions are hidden. Never project the durable tag union.
     let mut tags = HashMap::<String, Vec<String>>::new();
@@ -1240,6 +1339,11 @@ pub fn fact_search_snapshot(
         ids_needed.push(row.fact.subject_entity_id.clone());
         ids_needed.extend(row.fact.object_entity_id.iter().cloned());
     }
+    // Alert-pair subjects need display names too: a superseded premise is
+    // typically NOT an admissible current fact, so without preloading here
+    // the alert surface would emit the raw internal entity id instead of
+    // the human subject name.
+    ids_needed.extend(alert_pairs.iter().map(|pair| pair.subject.clone()));
     ids_needed.sort();
     ids_needed.dedup();
     let names = entity_names(store, &ids_needed)?;

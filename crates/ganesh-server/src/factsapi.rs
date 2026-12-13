@@ -186,8 +186,11 @@ pub async fn write_fact_edge_handler(
     let key = crate::key_from_headers(&headers, body.get("key").and_then(Value::as_str));
     let spec: facts::edges::FactEdgeSpec = serde_json::from_value(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("malformed edge spec: {e}")}))))?;
-    let owned = state.policy.owned_projects(key.as_deref());
-    if key.is_none() || !owned.iter().any(|p| p == &spec.project) {
+    // Truth maintenance is owner authority: `authorize` requires a
+    // REGISTERED key flagged `owner: true` — a same-project non-owner key
+    // never passes, no matter which projects it lists.
+    let auth = crate::owner::authorize(&state, key.as_deref())?;
+    if !auth.owned.iter().any(|p| p == &spec.project) {
         return Err((StatusCode::FORBIDDEN, Json(json!({
             "error": format!("credential is not authorized to write edges in project {:?}", spec.project)
         }))));
@@ -222,11 +225,24 @@ pub async fn feedback_handler(
     let key = crate::key_from_headers(&headers, body.get("key").and_then(Value::as_str));
     let request: facts::feedback::FeedbackRequest = serde_json::from_value(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("malformed feedback: {e}")}))))?;
-    let actor = key.clone().unwrap_or_default();
     match &request {
         facts::feedback::FeedbackRequest::Ranking { project, target_kind, target_id, signal, scope } => {
+            // Ranking feedback requires a REGISTERED key: `resolve` always
+            // adds "public" even for garbage credentials, so registration —
+            // not resolution — is the authentication boundary. The actor
+            // label is the non-secret installation name, NEVER the bearer
+            // key itself.
+            let Some(entry) = key.as_deref().and_then(|k| state.policy.keys.get(k)) else {
+                return Err((StatusCode::FORBIDDEN, Json(json!({
+                    "error": format!("credential is not authorized for project {project:?}")
+                }))));
+            };
+            let actor = {
+                let label = entry.installation.trim();
+                if label.is_empty() { "agent".to_string() } else { label.to_string() }
+            };
             let projects = state.policy.resolve(key.as_deref());
-            if key.is_none() || !projects.iter().any(|p| p == project) {
+            if !projects.iter().any(|p| p == project) {
                 return Err((StatusCode::FORBIDDEN, Json(json!({
                     "error": format!("credential is not authorized for project {project:?}")
                 }))));
@@ -248,8 +264,12 @@ pub async fn feedback_handler(
             }
         }
         facts::feedback::FeedbackRequest::Belief { project, fact_id, action, object_text, valid_from, supports, support_groups, reason } => {
-            let owned = state.policy.owned_projects(key.as_deref());
-            if key.is_none() || !owned.iter().any(|p| p == project) {
+            // Owner-only truth maintenance: `authorize` rejects unregistered
+            // keys AND registered keys without the owner flag — project
+            // listing alone never confers mutation authority. The actor is
+            // the non-secret installation label.
+            let auth = crate::owner::authorize(&state, key.as_deref())?;
+            if !auth.owned.iter().any(|p| p == project) {
                 return Err((StatusCode::FORBIDDEN, Json(json!({
                     "error": format!("credential is not authorized to modify beliefs in project {project:?}")
                 }))));
@@ -257,7 +277,7 @@ pub async fn feedback_handler(
             let mut guard = crate::lock_store(&state)?;
             match facts::feedback::submit_belief_feedback(
                 &mut guard, project, fact_id, action, object_text.as_deref(), valid_from.as_deref(),
-                supports.clone(), support_groups.clone(), reason, &actor,
+                supports.clone(), support_groups.clone(), reason, &auth.actor,
             ) {
                 Ok(receipt) => {
                     state.qcache.clear();

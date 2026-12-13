@@ -68,13 +68,13 @@ pub struct FeedbackReceipt {
 }
 
 /// (project, subject_entity_id, predicate, object_text, slot_cardinality, scope)
-type FactBrief = (String, String, String, String, String, Option<String>);
+type FactBrief = (String, String, String, String, String, Option<String>, String);
 
 fn fact_row_brief(store: &Store, fact_id: &str) -> Result<Option<FactBrief>, StoreError> {
     match store.conn.query_row(
-        "SELECT project, subject_entity_id, predicate, object_text, slot_cardinality, scope FROM facts WHERE fact_id = ?1",
+        "SELECT project, subject_entity_id, predicate, object_text, slot_cardinality, scope, fact_semantics FROM facts WHERE fact_id = ?1",
         params![fact_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     ) {
         Ok(row) => Ok(Some(row)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -135,8 +135,11 @@ pub fn submit_ranking_feedback(
     scope: &str,
     actor: &str,
 ) -> Result<FeedbackReceipt, StoreError> {
-    if !matches!(target_kind, "fact" | "passage") {
-        return Err(invalid_fact(format!("invalid target_kind {target_kind:?}: expected fact|passage")));
+    if target_kind != "fact" {
+        // Honest surface: passage retrieval never reads ranking feedback, so
+        // accepting passage feedback would silently no-op. Reject it instead
+        // of recording a lie.
+        return Err(invalid_fact("ranking feedback currently supports target_kind 'fact' only"));
     }
     if !matches!(signal, "helpful" | "irrelevant") {
         return Err(invalid_fact(format!("invalid signal {signal:?}: expected helpful|irrelevant")));
@@ -164,6 +167,7 @@ pub fn submit_ranking_feedback(
         params![now_rfc3339(), format!("ranking {signal} on {target_kind} {target_id} in {project} by {actor}")],
     )?;
     tx.commit()?;
+    store.note_content_mutation();
     let bias = bias_for(store, project, target_kind, target_id)?;
     Ok(FeedbackReceipt {
         status: "recorded".to_string(),
@@ -183,7 +187,7 @@ fn feedback_write_spec(
     supports: Vec<FactSupportInput>,
     support_groups: Vec<Vec<FactSupportInput>>,
 ) -> Result<FactWriteSpec, StoreError> {
-    let Some((project, subject_entity_id, predicate, _, cardinality, scope)) = fact_row_brief(store, fact_id)? else {
+    let Some((project, subject_entity_id, predicate, _, cardinality, scope, fact_semantics)) = fact_row_brief(store, fact_id)? else {
         return Err(invalid_fact(format!("fact {fact_id} does not exist")));
     };
     let subject = store.conn.query_row(
@@ -192,11 +196,20 @@ fn feedback_write_spec(
     let key_material = format!("{fact_id}|{key_suffix}|{object_text}|{valid_from}");
     // Idempotency must reflect the evidence, so two disputes with different
     // spans are distinct writes while exact replays collapse.
-    let support_material: String = supports
+    // Canonical flattened evidence: independent spans and conjunctive
+    // support groups both contribute, so two feedback writes differing only
+    // in their support_groups never collide on the idempotency key.
+    let mut flat: Vec<String> = supports
         .iter()
-        .map(|s| format!("{}:{}:{}", s.passage_id, s.span_start, s.span_end))
-        .collect::<Vec<_>>()
-        .join(",");
+        .map(|s| format!("i:{}:{}:{}", s.passage_id, s.span_start, s.span_end))
+        .collect();
+    for (gi, group) in support_groups.iter().enumerate() {
+        for s in group {
+            flat.push(format!("g{gi}:{}:{}:{}", s.passage_id, s.span_start, s.span_end));
+        }
+    }
+    flat.sort();
+    let support_material: String = flat.join(",");
     let key = format!("feedback-{}", &crate::citation::sha256_hex(
         format!("ganesh-feedback-v1|{key_material}|{support_material}").as_bytes())[..24]);
     Ok(FactWriteSpec {
@@ -215,7 +228,9 @@ fn feedback_write_spec(
         authority: 0,
         extractor_id: "feedback".to_string(),
         tags: vec![],
-        fact_semantics: String::new(),
+        // Preserve the fact's semantics so confirming an episode merges
+        // into the episodic series instead of inserting a stray membership.
+        fact_semantics,
         supports,
         support_groups,
     })
@@ -254,7 +269,7 @@ pub fn submit_belief_feedback(
     reason: &str,
     actor: &str,
 ) -> Result<FeedbackReceipt, StoreError> {
-    let Some((fact_project, _, _, _, _, _)) = fact_row_brief(store, fact_id)? else {
+    let Some((fact_project, _, _, _, _, _, _)) = fact_row_brief(store, fact_id)? else {
         return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
     };
     if fact_project != project {
@@ -269,7 +284,7 @@ pub fn submit_belief_feedback(
             }
             let (object, vf) = match action {
                 "confirm" => {
-                    let (_, _, _, existing_object, _, _) = fact_row_brief(store, fact_id)?.unwrap();
+                    let (_, _, _, existing_object, _, _, _) = fact_row_brief(store, fact_id)?.unwrap();
                     let vf = valid_from.map(str::to_string).unwrap_or_else(crate::types::now_iso);
                     (existing_object, vf)
                 }
@@ -327,6 +342,7 @@ pub fn submit_belief_feedback(
                 params![now_rfc3339(), format!("belief retract on {fact_id} in {project} by {actor}: {reason}")],
             )?;
             tx.commit()?;
+            store.note_content_mutation();
             Ok(FeedbackReceipt {
                 status: "retracted".to_string(),
                 kind: "belief".to_string(),

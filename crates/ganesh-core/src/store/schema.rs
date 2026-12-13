@@ -300,6 +300,7 @@ impl Store {
                span_start INTEGER NOT NULL,
                span_end INTEGER NOT NULL,
                span_digest TEXT NOT NULL,
+               group_size INTEGER NOT NULL DEFAULT 1,
                PRIMARY KEY (group_id, passage_id, span_start, span_end)
              );
              CREATE INDEX IF NOT EXISTS idx_fact_support_groups_assertion ON fact_support_groups(assertion_id);
@@ -378,6 +379,28 @@ impl Store {
         // multi), preserving the pre-existing write contract exactly.
         if !fcols.is_empty() && !fcols.iter().any(|c| c == "fact_semantics") {
             conn.execute("ALTER TABLE facts ADD COLUMN fact_semantics TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        // Additive M3.6-C hardening migration: conjunctive support groups
+        // record their write-time cardinality so a compliance purge (or any
+        // partial row loss) can never leave a shrunken group looking
+        // complete — completeness requires ALL originally written spans.
+        {
+            let mut gstmt = conn.prepare("PRAGMA table_info(fact_support_groups)")?;
+            let gcols: Vec<String> = gstmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|c| c.ok())
+                .collect();
+            if !gcols.is_empty() && !gcols.iter().any(|c| c == "group_size") {
+                conn.execute("ALTER TABLE fact_support_groups ADD COLUMN group_size INTEGER NOT NULL DEFAULT 1", [])?;
+                // Backfill exact write-time cardinalities: unmolested stores
+                // still carry every row of each group, so the true size is
+                // the row count per group. (M3.6-C predates any release, so
+                // this migration exists for development stores only.)
+                conn.execute(
+                    "UPDATE fact_support_groups SET group_size = (SELECT COUNT(*) FROM fact_support_groups g2 WHERE g2.group_id = fact_support_groups.group_id)",
+                    [],
+                )?;
+            }
         }
         // Normalize legacy CSV audiences into the join table on every open.
         // INSERT OR IGNORE makes the backfill idempotent; the CSV column

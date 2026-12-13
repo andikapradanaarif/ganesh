@@ -76,7 +76,8 @@ fn boot() -> (Server, tempfile::TempDir) {
     let policy = dir.path().join("policy.json");
     std::fs::write(&policy, json!({"keys":{
         "key-alpha":{"installation":"alpha-owner","projects":["alpha"],"owner":true},
-        "key-beta":{"installation":"beta-user","projects":["beta"],"owner":false}
+        "key-beta":{"installation":"beta-user","projects":["beta"],"owner":false},
+        "key-alpha-nonowner":{"installation":"alpha-nonowner","projects":["alpha"],"owner":false}
     }}).to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ganesh-server"))
         .arg("--db").arg(&db).arg("--bind").arg("127.0.0.1:0").arg("--policy").arg(&policy)
@@ -382,4 +383,87 @@ fn feedback_and_explain_rest_auth_matrix_and_mcp_parity() {
     let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
     assert!(parsed.get("facts").is_some(), "mcp search_facts forwards response: {text}");
     let _ = mcp.kill();
+}
+
+
+/// C1 hardening regression: owner-flag authorization and the
+/// secret-never-persisted invariant.
+///
+/// (a) a same-project key WITHOUT the owner flag is denied edge writes and
+///     belief feedback exactly like a foreign key — project listing alone
+///     never confers truth-maintenance authority — while still ranking;
+/// (b) an unregistered garbage key cannot write ranking feedback even on
+///     "public" (which resolve() otherwise adds for any key);
+/// (c) raw bearer keys never appear in any durable audit or feedback table.
+#[test]
+fn owner_flag_auth_and_secret_never_persisted() {
+    let (server, tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+    let mut f1 = fact_body(&pid, &text, None);
+    f1["idempotency_key"] = json!("c1-f1");
+    let (st, r1) = post(&rest, "/v1/facts", "key-alpha", f1);
+    assert_eq!(st, 200, "{r1}");
+    let fact1 = r1["fact_id"].as_str().unwrap().to_string();
+    let mut f2 = fact_body(&pid, &text, None);
+    f2["idempotency_key"] = json!("c1-f2");
+    f2["predicate"] = json!("uses");
+    f2["object_text"] = json!("Postgres");
+    f2["slot_cardinality"] = json!("multi");
+    f2["supports"] = json!([support(&pid, &text, "Alice uses Postgres as primary database", None)]);
+    let (st, r2) = post(&rest, "/v1/facts", "key-alpha", f2);
+    assert_eq!(st, 200, "{r2}");
+    let fact2 = r2["fact_id"].as_str().unwrap().to_string();
+
+    // (a) same-project non-owner key: truth maintenance is forbidden.
+    let edge = json!({"project":"alpha","from_fact_id":fact2,"to_fact_id":fact1,"edge_type":"depends_on"});
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha-nonowner", edge);
+    assert_eq!(st, 403, "same-project non-owner edge write must be 403");
+    let retract = json!({"kind":"belief","project":"alpha","fact_id":fact1,"action":"retract","reason":"x"});
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha-nonowner", retract);
+    assert_eq!(st, 403, "same-project non-owner belief feedback must be 403");
+    // ... while ranking feedback — a bounded retrieval tie-breaker — stays open.
+    let ranking = json!({"kind":"ranking","project":"alpha","target_kind":"fact","target_id":fact1,"signal":"helpful"});
+    let (st, r) = post(&rest, "/v1/feedback", "key-alpha-nonowner", ranking);
+    assert_eq!(st, 200, "registered non-owner may still rank: {r}");
+
+    // (b) unregistered garbage key: resolve() would add "public", so the
+    // registration check is the only thing standing between a bogus key and
+    // ranking-feedback spam.
+    let spam = json!({"kind":"ranking","project":"public","target_kind":"fact","target_id":fact1,"signal":"helpful"});
+    let (st, _) = post(&rest, "/v1/feedback", "bogus-key", spam);
+    assert_eq!(st, 403, "unregistered key must be 403 even on public");
+
+    // (c) exercise every actor-carrying write path with the owner key, then
+    // scan the durable tables for the raw bearer secret.
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha",
+        json!({"kind":"ranking","project":"alpha","target_kind":"fact","target_id":fact1,"signal":"helpful"}));
+    assert_eq!(st, 200);
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha",
+        json!({"kind":"belief","project":"alpha","fact_id":fact1,"action":"retract","reason":"audit probe"}));
+    assert_eq!(st, 200);
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha",
+        json!({"project":"alpha","from_fact_id":fact2,"to_fact_id":fact1,"edge_type":"depends_on"}));
+    assert_eq!(st, 200);
+
+    // Direct read-only audit connection: WAL permits concurrent readers, and
+    // the assertion target is durable on-disk state rather than any read API.
+    let conn = rusqlite::Connection::open(tmp.path().join("facts.db")).unwrap();
+    let conn = &conn;
+    for table in ["audit_events", "ranking_feedback", "fact_retractions"] {
+        let sql = match table {
+            "audit_events" => "SELECT COUNT(*) FROM audit_events WHERE detail LIKE '%key-alpha%' OR detail LIKE '%key-beta%' OR detail LIKE '%key-alpha-nonowner%'".to_string(),
+            "ranking_feedback" => "SELECT COUNT(*) FROM ranking_feedback WHERE actor LIKE '%key-alpha%' OR actor LIKE '%key-beta%' OR actor LIKE '%key-alpha-nonowner%'".to_string(),
+            _ => "SELECT COUNT(*) FROM fact_retractions WHERE actor LIKE '%key-alpha%' OR actor LIKE '%key-beta%' OR actor LIKE '%key-alpha-nonowner%'".to_string(),
+        };
+        let leaks: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(leaks, 0, "raw bearer key material persisted in {table}");
+    }
+    // Positive control: the non-secret installation labels ARE recorded.
+    let actor_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM ranking_feedback WHERE actor = 'alpha-owner'", [], |r| r.get(0)).unwrap();
+    assert!(actor_rows >= 1, "installation label recorded as ranking actor");
+    let retract_actor: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM fact_retractions WHERE actor = 'alpha-owner'", [], |r| r.get(0)).unwrap();
+    assert_eq!(retract_actor, 1, "installation label recorded as retraction actor");
 }

@@ -1075,9 +1075,9 @@ pub(crate) fn insert_assertion_groups_tx(
         let group_id = format!("{assertion_id}-g{index}");
         for span in group {
             conn.execute(
-                "INSERT OR IGNORE INTO fact_support_groups (group_id, assertion_id, passage_id, span_start, span_end, span_digest)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![group_id, assertion_id, span.passage_id, span.span_start as i64, span.span_end as i64, span.span_digest],
+                "INSERT OR IGNORE INTO fact_support_groups (group_id, assertion_id, passage_id, span_start, span_end, span_digest, group_size)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![group_id, assertion_id, span.passage_id, span.span_start as i64, span.span_end as i64, span.span_digest, group.len() as i64],
             )?;
         }
     }

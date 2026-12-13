@@ -301,6 +301,7 @@ pub(crate) struct AssertionRow {
     pub subject_entity_id: String,
     #[allow(dead_code)]
     pub predicate: String,
+    #[allow(dead_code)]
     pub object_text: String,
     pub object_entity_id: Option<String>,
     #[allow(dead_code)]

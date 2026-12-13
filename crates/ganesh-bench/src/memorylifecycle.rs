@@ -417,13 +417,24 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
         format!("objects {:?}", fact_rows(&after_attack, "lives_in").iter().map(|f| f["object"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()));
 
     // --- joint vs independent support groups --------------------------------
-    // Claim grounded (A AND B) OR (C AND D): revoking A's revision kills the
-    // first group but the claim survives through (C AND D) with only C/D
-    // citations; revoking C's revision then withdraws the claim entirely.
-    let ab_lines = vec!["JointCase alpha premise.".to_string(), "JointCase beta premise.".to_string()];
-    let ab = write_evidence(rest, "joint-ab", date, &ab_lines);
-    let cd_lines = vec!["JointCase gamma premise.".to_string(), "JointCase delta premise.".to_string()];
-    let cd = write_evidence(rest, "joint-cd", date, &cd_lines);
+    // Claim grounded (A AND B) OR (C AND D), every premise in its OWN
+    // revision (joint-a..joint-d), so half-group revocation and compliance
+    // purge are exercised exactly:
+    //   1. revoking ONLY joint-a breaks (A AND B) while joint-b remains
+    //      eligible — the claim survives through (C AND D) and neither
+    //      joint-a's nor joint-b's citation may appear;
+    //   2. PURGING joint-a keeps (A AND B) dead — a compliance purge can
+    //      never resurrect a withdrawn conjunctive claim;
+    //   3. revoking joint-c withdraws the claim entirely even while joint-d
+    //      remains eligible, and purging joint-c keeps it dead.
+    let line_a = "JointCase alpha premise.".to_string();
+    let line_b = "JointCase beta premise.".to_string();
+    let line_c = "JointCase gamma premise.".to_string();
+    let line_d = "JointCase delta premise.".to_string();
+    let ev_a = write_evidence(rest, "joint-a", date, std::slice::from_ref(&line_a));
+    let ev_b = write_evidence(rest, "joint-b", date, std::slice::from_ref(&line_b));
+    let ev_c = write_evidence(rest, "joint-c", date, std::slice::from_ref(&line_c));
+    let ev_d = write_evidence(rest, "joint-d", date, std::slice::from_ref(&line_d));
     let joint_body = json!({
         "idempotency_key": "joint-claim",
         "project": PROJECT,
@@ -435,35 +446,75 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
         "slot_cardinality": "single",
         "valid_from": date,
         "support_groups": [
-            [support(&ab, ab_lines[0].trim_end_matches('.')), support(&ab, ab_lines[1].trim_end_matches('.'))],
-            [support(&cd, cd_lines[0].trim_end_matches('.')), support(&cd, cd_lines[1].trim_end_matches('.'))],
+            [support(&ev_a, line_a.trim_end_matches('.')), support(&ev_b, line_b.trim_end_matches('.'))],
+            [support(&ev_c, line_c.trim_end_matches('.')), support(&ev_d, line_d.trim_end_matches('.'))],
         ],
     });
     write_fact(rest, joint_body);
     let q = "JointCase joint_status";
+    let token_b = ganesh_core::citation::token_for(&ev_b.passage_id);
+    let token_c = ganesh_core::citation::token_for(&ev_c.passage_id);
+    let token_d = ganesh_core::citation::token_for(&ev_d.passage_id);
+    let joint_citations = |response: &Value| -> Vec<String> {
+        fact_rows(response, "joint_status").iter().flat_map(|f| {
+            f["citations"].as_array().cloned().unwrap_or_default()
+        }).filter_map(|c| c.as_str().map(str::to_string)).collect()
+    };
     let initial = search_rest(rest, q, date, false);
     score.check(7, "joint-claim-active", initial["status"].as_str() == Some("ok"),
         format!("status {}", initial["status"].as_str().unwrap_or("")));
 
-    post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ab.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke ab");
+    // Step 1: revoke ONLY joint-a. The (A AND B) group is broken even
+    // though joint-b remains eligible, so joint-b's citation must be ABSENT
+    // and exactly the (C AND D) citations may survive.
+    post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev_a.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke joint-a");
     let after_a = search_rest(rest, q, date, false);
     let mcp_after_a = search_mcp(mcp, q, date, false);
     let parity = score.parity("joint-after-a-revocation", &after_a, &mcp_after_a);
     let survives = parity && after_a["status"].as_str() == Some("ok")
         && fact_rows(&after_a, "joint_status").iter().any(|f| f["object"].as_str() == Some("jointly-established"));
-    // Surviving citations may only reference the (C AND D) revision.
-    let citations_ok = fact_rows(&after_a, "joint_status").iter().flat_map(|f| {
-        f["citations"].as_array().cloned().unwrap_or_default()
-    }).all(|c| c.as_str().is_some_and(|t| !t.is_empty()));
-    score.check(7, "joint-survives-via-independent-group", survives && citations_ok,
-        format!("status {}", after_a["status"].as_str().unwrap_or("")));
+    let cites = joint_citations(&after_a);
+    let only_cd = !cites.is_empty()
+        && !cites.iter().any(|t| t == &token_b)
+        && cites.iter().all(|t| t == &token_c || t == &token_d);
+    score.check(7, "joint-survives-via-independent-group", survives && only_cd,
+        format!("status {} citations {cites:?} (want only c/d)", after_a["status"].as_str().unwrap_or("")));
 
-    post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", cd.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke cd");
+    // Step 2: PURGE joint-a — compliance deletion must never resurrect the
+    // broken (A AND B) group as a one-span (B)-only claim.
+    let req = ureq::delete(&format!("{rest}/v1/revisions/{}", ev_a.revision)).set("X-Ganesh-Key", KEY);
+    match req.call() {
+        Ok(_) => {}
+        Err(e) => panic!("delete joint-a failed: {e}"),
+    }
+    let after_purge_a = search_rest(rest, q, date, false);
+    let still_only_cd = after_purge_a["status"].as_str() == Some("ok") && {
+        let cites = joint_citations(&after_purge_a);
+        !cites.iter().any(|t| t == &token_b) && cites.iter().all(|t| t == &token_c || t == &token_d)
+    };
+    score.check(7, "joint-purge-never-resurrects-broken-group", still_only_cd,
+        format!("status {} citations {:?}", after_purge_a["status"].as_str().unwrap_or(""), joint_citations(&after_purge_a)));
+
+    // Step 3: revoke joint-c — every group is broken, the claim withdraws
+    // completely even though joint-d remains fully eligible.
+    post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev_c.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke joint-c");
     let after_ac = search_rest(rest, q, date, false);
     let withdrawn = after_ac["status"].as_str() == Some("insufficient_context")
         && fact_rows(&after_ac, "joint_status").is_empty();
     score.check(7, "joint-withdrawn-when-all-groups-broken", withdrawn,
         format!("status {}", after_ac["status"].as_str().unwrap_or("")));
+
+    // Step 4: purge joint-c as well — the withdrawal must hold.
+    let req = ureq::delete(&format!("{rest}/v1/revisions/{}", ev_c.revision)).set("X-Ganesh-Key", KEY);
+    match req.call() {
+        Ok(_) => {}
+        Err(e) => panic!("delete joint-c failed: {e}"),
+    }
+    let after_purge_ac = search_rest(rest, q, date, false);
+    let still_withdrawn = after_purge_ac["status"].as_str() == Some("insufficient_context")
+        && fact_rows(&after_purge_ac, "joint_status").is_empty();
+    score.check(7, "joint-stays-withdrawn-after-purge", still_withdrawn,
+        format!("status {}", after_purge_ac["status"].as_str().unwrap_or("")));
 
     // Zero quote residue across every durable truth table (facts,
     // fact_assertions, fact_supports, fact_support_groups, fact_edges).
