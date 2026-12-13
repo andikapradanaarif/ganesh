@@ -722,7 +722,7 @@ mod tests {
             // rebuild derived state so the probe measures the index layout a
             // fresh consolidation would produce. Durable rows and embeddings
             // are untouched.
-            let mut store = ganesh_core::store::Store::open(&copy).unwrap();
+            let store = ganesh_core::store::Store::open(&copy).unwrap();
             store.rebuild_index().unwrap();
             drop(store);
         }
