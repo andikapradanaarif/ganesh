@@ -303,7 +303,20 @@ impl Store {
                PRIMARY KEY (group_id, passage_id, span_start, span_end)
              );
              CREATE INDEX IF NOT EXISTS idx_fact_support_groups_assertion ON fact_support_groups(assertion_id);
-             CREATE INDEX IF NOT EXISTS idx_fact_support_groups_passage ON fact_support_groups(passage_id);",
+             CREATE INDEX IF NOT EXISTS idx_fact_support_groups_passage ON fact_support_groups(passage_id);
+             CREATE TABLE IF NOT EXISTS fact_edges (
+               edge_id TEXT PRIMARY KEY,
+               project TEXT NOT NULL,
+               from_fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               to_fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               edge_type TEXT NOT NULL,
+               revision TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               UNIQUE(project, from_fact_id, to_fact_id, edge_type)
+             );
+             CREATE INDEX IF NOT EXISTS idx_fact_edges_from ON fact_edges(from_fact_id);
+             CREATE INDEX IF NOT EXISTS idx_fact_edges_to ON fact_edges(to_fact_id);
+             CREATE INDEX IF NOT EXISTS idx_fact_edges_project_type ON fact_edges(project, edge_type)",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
         // columns and would otherwise silently degrade every read.

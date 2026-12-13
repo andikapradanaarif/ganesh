@@ -8,6 +8,7 @@
 
 use crate::store::StoreError;
 
+pub mod edges;
 pub(crate) mod ground;
 pub mod lifecycle;
 pub mod profile;
@@ -227,6 +228,29 @@ pub struct FactHit {
     pub citations: Vec<String>,
 }
 
+/// One zero-LLM stale-premise interception: the query explicitly referenced
+/// an outdated belief, and the alert pairs that superseded premise with its
+/// citation-backed current replacement. Both sides carry only citation tokens
+/// into the immutable ledger, never copied text. Alerts are emitted strictly
+/// for facts backed by caller-eligible, non-revoked citations — private or
+/// revoked premises never emit anything.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct StalePremiseAlert {
+    pub superseded_fact_id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub superseded_object: String,
+    pub superseded_valid_from: String,
+    pub superseded_valid_until: Option<String>,
+    pub superseded_citations: Vec<String>,
+    pub current_fact_id: String,
+    pub current_object: String,
+    pub current_valid_from: String,
+    pub current_citations: Vec<String>,
+    /// superseded_premise | stale_dependency
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct FactSearchResponse {
     /// ok | insufficient_context | conflicting_evidence
@@ -234,6 +258,10 @@ pub struct FactSearchResponse {
     pub query: String,
     pub facts: Vec<FactHit>,
     pub effective_time: String,
+    /// Deterministic stale-premise interceptions. Empty on ordinary queries,
+    /// so existing API consumers see a wire-identical response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_premise_alerts: Vec<StalePremiseAlert>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

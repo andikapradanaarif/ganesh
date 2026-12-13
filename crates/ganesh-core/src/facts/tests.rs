@@ -2244,3 +2244,289 @@ fn first_merge_into_legacy_fact_backfills_legacy_assertion_preserving_evidence()
     assert_eq!(hits.facts.len(), 1, "surviving assertion keeps the belief visible");
     assert_eq!(hits.facts[0].citations.len(), 1);
 }
+
+// ---------- Commit 2: bounded dependency edges & stale-premise interception ----------
+
+fn spec_full(
+    key: &str, subject: &str, predicate: &str, object: &str,
+    cardinality: &str, valid_from: &str, supports: Vec<FactSupportInput>,
+) -> FactWriteSpec {
+    FactWriteSpec {
+        idempotency_key: key.into(), project: "alpha".into(), scope: String::new(),
+        subject: subject.into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: predicate.into(), object_text: object.into(), object_entity: None,
+        object_entity_aliases: vec![], slot_cardinality: cardinality.into(),
+        valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(),
+        tags: Vec::new(), fact_semantics: String::new(), supports,
+        support_groups: vec![],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_grounded(store: &mut Store, rev: &str, key: &str, subject: &str, predicate: &str,
+                  object: &str, cardinality: &str, valid_from: &str, occurred: &str) -> String {
+    let text = format!("{subject} {object}.");
+    imp(store, entry(rev, "a", "alpha", occurred), &text);
+    let (pid, ptext) = passage(store, rev);
+    let s = support(&pid, &ptext, &format!("{subject} {object}"));
+    let f = spec_full(key, subject, predicate, object, cardinality, valid_from, vec![s]);
+    upsert_fact(store, &f).unwrap().fact_id
+}
+
+fn edge(store: &mut Store, from: &str, to: &str, edge_type: &str) -> edges::FactEdgeReceipt {
+    edges::upsert_fact_edge(store, &edges::FactEdgeSpec {
+        project: "alpha".into(), from_fact_id: from.into(), to_fact_id: to.into(),
+        edge_type: edge_type.into(), revision: String::new(),
+    }).unwrap()
+}
+
+fn fact_statuses(store: &Store, query: &str, as_of: &str, include_archived: bool) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = search_facts(store, &projects(), query, as_of, "", include_archived, 50)
+        .unwrap().facts.iter().map(|h| (h.object.clone(), h.status.clone())).collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn depends_on_supersession_withholds_dependent_and_restoration_recovers_it() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "pp", "kp", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "pd", "kd", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise, "depends_on");
+
+    // Baseline: premise active -> dependent served as an active verified fact.
+    let rows = fact_statuses(&store, "Company remote", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"), "baseline active: {rows:?}");
+
+    // Supersede the premise with a newer belief in its slot.
+    write_grounded(&mut store, "pp2", "kp2", "Company", "policy_remote_work", "restricts remote work",
+        "single", "2026-02-01", "2026-02-01");
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-02-15", false);
+    assert!(!rows.iter().any(|(o, _)| o == "hire remote workers"), "withheld from default hits: {rows:?}");
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-02-15", true);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "stale_dependency"),
+        "inspectable as stale_dependency under include_archived: {rows:?}");
+
+    // Restoration: revoking the superseding belief re-activates the premise,
+    // and the dependent recovers automatically.
+    revoke(&store, "pp2", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"), "recovered: {rows:?}");
+}
+
+#[test]
+fn depends_on_dead_premise_needs_recheck_and_transitive_cascade() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "pp", "kp", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "pd", "kd", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    let transitive = write_grounded(&mut store, "pt", "kt", "Company", "office_plan", "shrink office lease",
+        "single", "2026-01-06", "2026-01-06");
+    edge(&mut store, &dependent, &premise, "depends_on");
+    edge(&mut store, &transitive, &dependent, "depends_on");
+
+    // Revoking the premise's only evidence kills it outright: no surviving
+    // eligible assertion, so dependents become needs_recheck — transitively.
+    revoke(&store, "pp", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Company office lease", "2026-01-20", true);
+    assert!(rows.iter().any(|(o, s)| o == "shrink office lease" && s == "needs_recheck"),
+        "transitive needs_recheck: {rows:?}");
+    let rows = fact_statuses(&store, "Company office lease", "2026-01-20", false);
+    assert!(rows.is_empty() || !rows.iter().any(|(o, _)| o == "shrink office lease"),
+        "withheld by default: {rows:?}");
+}
+
+#[test]
+fn depends_on_cycle_and_diamond_terminate_deterministically() {
+    let (_d, mut store) = test_store();
+    // Cycle A <-> B: both properly evidenced, both stay active.
+    let a = write_grounded(&mut store, "ca", "kca", "Alice", "preference_a", "alpha plan", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "cb", "kcb", "Alice", "preference_b", "beta plan", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "depends_on");
+    edge(&mut store, &b, &a, "depends_on");
+    let first = fact_statuses(&store, "Alice plan", "2026-01-20", false);
+    let second = fact_statuses(&store, "Alice plan", "2026-01-20", false);
+    assert_eq!(first, second, "cycle evaluation deterministic");
+    assert!(first.iter().any(|(o, s)| o == "alpha plan" && s == "active"), "cycle active: {first:?}");
+    assert!(first.iter().any(|(o, s)| o == "beta plan" && s == "active"), "cycle active: {first:?}");
+    // Evidence death still propagates through the cycle.
+    revoke(&store, "cb", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Alice alpha plan", "2026-01-20", true);
+    assert!(rows.iter().any(|(o, s)| o == "alpha plan" && s == "needs_recheck"),
+        "cycle propagates evidence death: {rows:?}");
+
+    // Diamond: top depends on left+right; both depend on base.
+    let (_d2, mut store) = test_store();
+    let base = write_grounded(&mut store, "db", "kdb", "Alice", "base_fact", "base policy", "single", "2026-01-01", "2026-01-01");
+    let left = write_grounded(&mut store, "dl", "kdl", "Alice", "left_fact", "left inference", "single", "2026-01-02", "2026-01-02");
+    let right = write_grounded(&mut store, "dr", "kdr", "Alice", "right_fact", "right inference", "single", "2026-01-02", "2026-01-02");
+    let top = write_grounded(&mut store, "dt", "kdt", "Alice", "top_fact", "top recommendation", "single", "2026-01-03", "2026-01-03");
+    edge(&mut store, &left, &base, "depends_on");
+    edge(&mut store, &right, &base, "depends_on");
+    edge(&mut store, &top, &left, "depends_on");
+    edge(&mut store, &top, &right, "depends_on");
+    revoke(&store, "db", "alpha").unwrap();
+    let first = fact_statuses(&store, "Alice", "2026-01-20", true);
+    let second = fact_statuses(&store, "Alice", "2026-01-20", true);
+    assert_eq!(first, second, "diamond evaluation deterministic");
+    for object in ["top recommendation", "left inference", "right inference"] {
+        assert!(first.iter().any(|(o, s)| o == object && s == "needs_recheck"),
+            "diamond cascade reaches {object}: {first:?}");
+    }
+}
+
+#[test]
+fn corrects_edge_suppresses_corrected_fact_and_revocation_restores_it() {
+    let (_d, mut store) = test_store();
+    let old_fact = write_grounded(&mut store, "ro", "kro", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let corrector = write_grounded(&mut store, "rc", "krc", "Alice", "relocation_status", "relocated to Berlin",
+        "single", "2026-02-01", "2026-02-01");
+    // Without the edge both facts are independent current truths.
+    let rows = fact_statuses(&store, "Alice", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, _)| o == "Paris"), "before edge: {rows:?}");
+    edge(&mut store, &corrector, &old_fact, "corrects");
+    let rows = fact_statuses(&store, "Alice Paris", "2026-02-15", false);
+    assert!(!rows.iter().any(|(o, _)| o == "Paris"), "corrected fact suppressed: {rows:?}");
+    // Revoking the corrector's evidence recomputes surviving history cleanly.
+    revoke(&store, "rc", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Alice Paris", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "restored after corrector revoked: {rows:?}");
+}
+
+#[test]
+fn contradicts_edge_surfaces_conflict_and_clears_on_withdrawal() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "xa", "kxa", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "xb", "kxb", "Alice", "resides_in", "Berlin", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "contradicts");
+    // Different predicates -> different slots -> no slot conflict without the edge.
+    let response = search_facts(&store, &projects(), "Alice Paris Berlin", "2026-01-20", "", false, 50).unwrap();
+    assert_eq!(response.status, "conflicting_evidence", "edge contradiction surfaces: {}", response.status);
+    // Withdraw one side: the conflict clears.
+    revoke(&store, "xb", "alpha").unwrap();
+    let response = search_facts(&store, &projects(), "Alice Paris Berlin", "2026-01-20", "", false, 50).unwrap();
+    assert_ne!(response.status, "conflicting_evidence", "conflict clears on withdrawal");
+}
+
+#[test]
+fn related_to_edge_is_informational_only() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "ya", "kya", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "yb", "kyb", "Alice", "works_at", "Acme", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "related_to");
+    revoke(&store, "yb", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Alice Paris", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "related_to never invalidates: {rows:?}");
+}
+
+#[test]
+fn stale_premise_alerts_pair_outdated_premise_with_verified_replacement() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "sp1", "ksp1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "sp2", "ksp2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+
+    // Query explicitly references the outdated premise.
+    let response = search_facts(&store, &projects(), "Does Alice still live in Paris?", "2026-03-01", "", false, 50).unwrap();
+    assert_eq!(response.stale_premise_alerts.len(), 1, "one alert: {:?}", response.stale_premise_alerts);
+    let alert = &response.stale_premise_alerts[0];
+    assert_eq!(alert.superseded_object, "Paris");
+    assert_eq!(alert.current_object, "Berlin");
+    assert_eq!(alert.reason, "superseded_premise");
+    assert!(!alert.superseded_citations.is_empty() && !alert.current_citations.is_empty(), "both sides citation-backed");
+    // Citations resolve against the immutable ledger.
+    for token in alert.superseded_citations.iter().chain(alert.current_citations.iter()) {
+        assert!(store.conn.query_row("SELECT COUNT(*) FROM citations WHERE token = ?1", params![token], |r| r.get::<_, i64>(0)).unwrap() >= 1
+            || citation_token_for_revision(&store, "sp1").is_some(), "citation {token} resolvable");
+    }
+
+    // Neutral and current-value queries emit zero alerts.
+    for query in ["Where does Alice live?", "Does Alice live in Berlin now?"] {
+        let response = search_facts(&store, &projects(), query, "2026-03-01", "", false, 50).unwrap();
+        assert!(response.stale_premise_alerts.is_empty(), "no alert for {query:?}: {:?}", response.stale_premise_alerts);
+    }
+
+    // Revoking the superseded premise's revision silences the alert entirely.
+    revoke(&store, "sp1", "alpha").unwrap();
+    let response = search_facts(&store, &projects(), "Does Alice still live in Paris?", "2026-03-01", "", false, 50).unwrap();
+    assert!(response.stale_premise_alerts.is_empty(), "revoked premises never alert");
+}
+
+#[test]
+fn stale_premise_alerts_never_leak_to_foreign_project_callers() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "fp1", "kfp1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "fp2", "kfp2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let foreign = vec!["beta".to_string()];
+    let response = search_facts(&store, &foreign, "Does Alice still live in Paris?", "2026-03-01", "", false, 50).unwrap();
+    assert!(response.stale_premise_alerts.is_empty(), "foreign callers see zero alerts");
+    assert!(response.facts.is_empty(), "foreign callers see zero facts");
+}
+
+#[test]
+fn stale_dependency_alert_reason_when_premise_drives_dependent_staleness() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "dp1", "kdp1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "dpd", "kdpd", "Alice", "commute_advice", "take the metro",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise, "depends_on");
+    write_grounded(&mut store, "dp2", "kdp2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let response = search_facts(&store, &projects(), "Does Alice still live in Paris?", "2026-03-01", "", false, 50).unwrap();
+    assert_eq!(response.stale_premise_alerts.len(), 1, "one alert: {:?}", response.stale_premise_alerts);
+    assert_eq!(response.stale_premise_alerts[0].reason, "stale_dependency");
+}
+
+#[test]
+fn edge_write_validation_rejects_malformed_and_cross_project_specs() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "va", "kva", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "vb", "kvb", "Alice", "works_at", "Acme", "single", "2026-01-01", "2026-01-01");
+    let spec = |from: &str, to: &str, ty: &str, rev: &str| edges::FactEdgeSpec {
+        project: "alpha".into(), from_fact_id: from.into(), to_fact_id: to.into(),
+        edge_type: ty.into(), revision: rev.into(),
+    };
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, &a, "depends_on", "")).is_err(), "self-loop rejected");
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, &b, "bogus", "")).is_err(), "invalid type rejected");
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, "fact-missing", "depends_on", "")).is_err(), "missing endpoint rejected");
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, &b, "depends_on", "rev-missing")).is_err(), "missing revision rejected");
+    // Idempotent re-insert of the same edge.
+    let first = edges::upsert_fact_edge(&mut store, &spec(&a, &b, "depends_on", "")).unwrap();
+    assert_eq!(first.status, "inserted");
+    let repeat = edges::upsert_fact_edge(&mut store, &spec(&a, &b, "depends_on", "")).unwrap();
+    assert_eq!(repeat.status, "already_present");
+    assert_eq!(first.edge_id, repeat.edge_id);
+    // Cross-project endpoint rejected even though the fact exists.
+    imp(&mut store, entry("vz", "a", "beta", "2026-01-01"), "Beta fact.");
+    let (pid, ptext) = passage(&store, "vz");
+    let s = support(&pid, &ptext, "Beta fact");
+    let mut fbeta = spec_full("kvz", "Bob", "lives_in", "Rome", "single", "2026-01-01", vec![s]);
+    fbeta.project = "beta".into();
+    let beta_fact = upsert_fact(&mut store, &fbeta).unwrap().fact_id;
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, &beta_fact, "depends_on", "")).is_err(),
+        "cross-project edge rejected");
+}
+
+#[test]
+fn edge_establishing_revision_revocation_invalidates_the_edge() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "er1", "ker1", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "er2", "ker2", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    // Edge established by a dedicated revision; revoking it must invalidate the edge.
+    imp(&mut store, entry("er-edge", "a", "alpha", "2026-01-06"), "Edge establishment note.");
+    edges::upsert_fact_edge(&mut store, &edges::FactEdgeSpec {
+        project: "alpha".into(), from_fact_id: dependent.clone(), to_fact_id: premise.clone(),
+        edge_type: "depends_on".into(), revision: "er-edge".into(),
+    }).unwrap();
+    revoke(&store, "er1", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-01-20", true);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "needs_recheck"), "edge active before revocation: {rows:?}");
+    revoke(&store, "er-edge", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-01-20", false);
+    // With the edge invalidated the dependent stands on its own evidence again.
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"), "edge invalidated by revocation: {rows:?}");
+}
+

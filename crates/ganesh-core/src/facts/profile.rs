@@ -112,11 +112,15 @@ fn category_for(fact: &FactRow) -> &'static str {
 }
 
 /// Chunked fact loading by entity reference. Every IN list stays below the
-/// SQLite bound-parameter ceiling regardless of entity-set size.
+/// Chunked fact loading by entity reference, closed over dependency edges:
+/// edge-connected premises can live in any slot of any entity, and dependency
+/// truth must be identical between search and profiles. The indexed boundary
+/// is preserved — rows in slots unreachable from the matched entities or
+/// their edge neighborhood are never scanned, so corrupted or foreign-private
+/// rows cannot fail or oracle the read. Expansion is monotone over a finite
+/// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-// Discover only keys first: a correction may change the object, so resolving
-// just the matching rows would resurrect the value it replaced.
 fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String]) -> Result<Vec<FactRow>, StoreError> {
     let mut slots = HashSet::<Slot>::new();
     let mut collect = |sql: String, args: &[&String]| -> Result<(), StoreError> {
@@ -138,15 +142,48 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String]) -> Resu
             FROM passages p JOIN fact_supports fs ON fs.passage_id = p.id
             JOIN facts f ON f.fact_id = fs.fact_id WHERE p.revision IN ({marks})"), chunk)?;
     }
-    let mut stmt = store.conn.prepare(&format!("SELECT {FACT_COLUMNS} FROM facts
-        WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3"))?;
-    let mut facts = Vec::new();
-    for slot in slots {
-        for row in stmt.query_map(slot, fact_from_row)? {
-            facts.push(row?);
+    let edges = super::edges::load_fact_edges(store)?;
+    let mut facts: Vec<FactRow> = Vec::new();
+    loop {
+        let mut loaded: HashSet<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+        let mut stmt = store.conn.prepare(&format!("SELECT {FACT_COLUMNS} FROM facts
+            WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3"))?;
+        for slot in slots.iter() {
+            // Slots are re-queried each round; membership in `facts` is
+            // deduplicated by id below, so re-scanning a slot is cheap.
+            for row in stmt.query_map(slot.clone(), fact_from_row)? {
+                let row = row?;
+                if !loaded.contains(&row.fact_id) {
+                    loaded.insert(row.fact_id.clone());
+                    facts.push(row);
+                }
+            }
+        }
+        // Edge closure: every endpoint adjacent to a loaded fact contributes
+        // its full logical slot, transitively.
+        let mut grew = false;
+        let mut endpoint_stmt = store.conn.prepare(
+            "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1"
+        )?;
+        for edge in &edges {
+            for (a, b) in [(&edge.from_fact_id, &edge.to_fact_id), (&edge.to_fact_id, &edge.from_fact_id)] {
+                if !loaded.contains(a) {
+                    continue;
+                }
+                let slot: Option<Slot> = endpoint_stmt.query_row([b], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).ok();
+                if let Some(slot) = slot {
+                    if slots.insert(slot) {
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
         }
     }
     facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
+    facts.dedup_by(|a, b| a.fact_id == b.fact_id);
     Ok(facts)
 }
 
@@ -158,6 +195,8 @@ struct EntityRow {
     kind: String,
 }
 
+// Discover only keys first: a correction may change the object, so resolving
+// just the matching rows would resurrect the value it replaced.
 fn visibility_sql(caller_projects: &[String], extra_entity_ids: &[String], project_column: &str) -> Option<(String, Vec<String>)> {
     let mut clauses = Vec::new();
     let mut params = Vec::new();
@@ -357,12 +396,14 @@ pub fn profile_snapshot(
     ids.extend(linked.values().flatten().cloned());
     let mut facts = load_slots(store, &ids, &foreign)?;
     let assertion_readout = super::query::project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
+    super::query::evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &assertion_readout)?;
     let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
     let mut visible = HashMap::new();
     let mut referenced = HashSet::new();
     for row in resolved {
         let fact = row.fact;
-        if !(fact.status == "active" || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
+        let dependency_inspectable = include_archived && matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency");
+        if !(fact.status == "active" || dependency_inspectable || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
             || !temporally_visible(fact, as_of_epoch, include_archived) { continue; }
         if !caller_projects.contains(&fact.project) {
             referenced.insert(fact.subject_entity_id.clone());

@@ -187,3 +187,59 @@ fn facts_rest_auth_grounding_visibility_citations_and_archival() {
     assert_eq!(st, 200);
     assert_eq!(hidden_profile["status"].as_str(), Some("insufficient_context"), "archived fact hidden from default profile");
 }
+
+#[test]
+fn fact_edges_rest_owner_only_validation_and_zero_oracle_leak() {
+    let (server, _tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+
+    // Two grounded facts in project alpha.
+    let mut f1 = fact_body(&pid, &text, None);
+    f1["idempotency_key"] = json!("edge-f1");
+    let (st, r1) = post(&rest, "/v1/facts", "key-alpha", f1);
+    assert_eq!(st, 200, "{r1}");
+    let fact1 = r1["fact_id"].as_str().unwrap().to_string();
+    let mut f2 = fact_body(&pid, &text, None);
+    f2["idempotency_key"] = json!("edge-f2");
+    f2["predicate"] = json!("uses");
+    f2["object_text"] = json!("Postgres");
+    f2["slot_cardinality"] = json!("multi");
+    f2["supports"] = json!([support(&pid, &text, "Alice uses Postgres as primary database", None)]);
+    let (st, r2) = post(&rest, "/v1/facts", "key-alpha", f2);
+    assert_eq!(st, 200, "{r2}");
+    let fact2 = r2["fact_id"].as_str().unwrap().to_string();
+
+    let edge = |from: &str, to: &str, ty: &str| json!({
+        "project": "alpha", "from_fact_id": from, "to_fact_id": to, "edge_type": ty
+    });
+
+    // Non-owner / unauthorized credentials are rejected with 403.
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-beta", edge(&fact2, &fact1, "depends_on"));
+    assert_eq!(st, 403, "non-owner edge write forbidden");
+    let (st, _) = post(&rest, "/v1/facts/edges", "", edge(&fact2, &fact1, "depends_on"));
+    assert_eq!(st, 403, "anonymous edge write forbidden");
+
+    // Malformed shapes are 400: self-loop, unknown edge type, missing revision.
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact1, &fact1, "depends_on"));
+    assert_eq!(st, 400, "self-loop rejected");
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact2, &fact1, "bogus_type"));
+    assert_eq!(st, 400, "invalid edge type rejected");
+    let mut missing_rev = edge(&fact2, &fact1, "depends_on");
+    missing_rev["revision"] = json!("rev-does-not-exist");
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha", missing_rev);
+    assert_eq!(st, 400, "missing establishing revision rejected");
+
+    // Unknown fact endpoints are 404 with zero oracle leak about existence.
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact2, "fact-nonexistent", "depends_on"));
+    assert_eq!(st, 404, "missing endpoint is oracle-free 404");
+
+    // Owner write succeeds and is idempotent.
+    let (st, receipt) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact2, &fact1, "depends_on"));
+    assert_eq!(st, 200, "{receipt}");
+    assert_eq!(receipt["status"], json!("inserted"));
+    let (st, repeat) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact2, &fact1, "depends_on"));
+    assert_eq!(st, 200);
+    assert_eq!(repeat["status"], json!("already_present"));
+}
+

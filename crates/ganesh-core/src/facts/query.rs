@@ -524,6 +524,168 @@ pub(crate) struct AssertionReadout {
 /// for conflict-mate detection. Consumers apply `temporally_visible` as part
 /// of their display projection, keeping search and profiles bit-identical in
 /// what they consider true.
+/// Citation tokens of a fact's currently caller-eligible evidence, exactly
+/// the resolution rule but available for rows that valid-time containment
+/// excluded (superseded premises still need citation-backed alerts).
+pub(crate) fn fact_evidence_citations(
+    store: &Store,
+    fact: &FactRow,
+    readout: &AssertionReadout,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+) -> Result<Vec<String>, StoreError> {
+    if let Some(projection) = readout.facts.get(&fact.fact_id) {
+        let mut out = Vec::new();
+        for (passage, _) in &projection.backing {
+            let token = crate::citation::token_for(passage);
+            if !out.contains(&token) {
+                out.push(token);
+            }
+        }
+        return Ok(out);
+    }
+    let rows = supports_by_fact(store, std::slice::from_ref(&fact.fact_id))?;
+    let passage_ids: Vec<String> = rows
+        .values()
+        .flatten()
+        .map(|(passage, _)| passage.clone())
+        .collect();
+    let keys = existing_citation_keys(store, &passage_ids)?;
+    let mut out = Vec::new();
+    for (passage, revision) in rows.get(&fact.fact_id).into_iter().flatten() {
+        if eligible.contains_key(revision) {
+            let token = crate::citation::token_for(passage);
+            if keys.contains(&(passage.clone(), token.clone())) && !out.contains(&token) {
+                out.push(token);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Per-fact surviving-evidence oracle for edge evaluation: true iff any
+/// caller-eligible, non-revoked citation-backed evidence supports the fact
+/// at this as_of (assertion backing or legacy visible citations).
+fn evidence_ok_map(
+    store: &Store,
+    facts: &[FactRow],
+    readout: &AssertionReadout,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+) -> Result<HashMap<String, bool>, StoreError> {
+    let mut out = HashMap::new();
+    for fact in facts {
+        let ok = !fact_evidence_citations(store, fact, readout, eligible)?.is_empty();
+        out.insert(fact.fact_id.clone(), ok);
+    }
+    Ok(out)
+}
+
+/// One captured superseded-premise alert pair, resolved during the locked
+/// snapshot phase. Query matching itself is pure and happens in `rank`.
+pub(crate) struct AlertPairCapture {
+    pub superseded_fact_id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub superseded_object: String,
+    pub superseded_valid_from: String,
+    pub superseded_valid_until: Option<String>,
+    pub superseded_citations: Vec<String>,
+    pub current_fact_id: String,
+    pub current_object: String,
+    pub current_valid_from: String,
+    pub current_citations: Vec<String>,
+    pub reason: String,
+}
+
+/// Apply deterministic edge effects to the post-projection rows and capture
+/// the citation-backed superseded-premise alert pairs. Both consumers of
+/// belief resolution (search and profiles) share this step so truth can
+/// never disagree between them.
+pub(crate) fn evaluate_and_apply_edges(
+    store: &Store,
+    facts: &mut [FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+    readout: &AssertionReadout,
+) -> Result<Vec<AlertPairCapture>, StoreError> {
+    let all_edges = super::edges::load_fact_edges(store)?;
+    let edges = super::edges::valid_edges(all_edges, eligible);
+    if edges.is_empty() {
+        // Even without edges, superseded-premise alerts still apply.
+    }
+    let evidence_ok = evidence_ok_map(store, facts, readout, eligible)?;
+    let evaluation = super::edges::evaluate_edges(&edges, facts, &evidence_ok, as_of_epoch);
+    // Edge-effect application order: correction suppression (valid-time),
+    // dependency statuses, then explicit contradiction marking.
+    for fact in facts.iter_mut() {
+        if evaluation.corrected.contains(&fact.fact_id) && valid_time_contains(fact, as_of_epoch) {
+            fact.valid_until = Some(fact.valid_from.clone());
+            fact.valid_until_epoch = Some(fact.valid_from_epoch);
+            fact.status = "superseded".to_string();
+        }
+        if let Some(status) = evaluation.status_overrides.get(&fact.fact_id) {
+            fact.status = status.clone();
+        }
+        if evaluation.contradicted.contains(&fact.fact_id) && matches!(fact.status.as_str(), "active" | "conflicted") {
+            fact.status = "conflicted".to_string();
+        }
+    }
+
+    // Superseded-premise alert pairs. A superseded singleton belief pairs
+    // with the current active winner of its logical slot — but only when BOTH
+    // sides carry caller-eligible citations. Private or revoked premises are
+    // invisible here exactly as everywhere else.
+    let mut active_slots: HashMap<(String, String, String), Vec<&FactRow>> = HashMap::new();
+    for fact in facts.iter() {
+        if fact.slot_cardinality == "single"
+            && valid_time_contains(fact, as_of_epoch)
+            && matches!(fact.status.as_str(), "active" | "conflicted")
+            && evidence_ok.get(&fact.fact_id).copied().unwrap_or(false)
+        {
+            active_slots.entry(logical_slot(fact)).or_default().push(fact);
+        }
+    }
+    let mut pairs = Vec::new();
+    for fact in facts.iter() {
+        if fact.slot_cardinality != "single" || !evidence_ok.get(&fact.fact_id).copied().unwrap_or(false) {
+            continue;
+        }
+        if valid_time_contains(fact, as_of_epoch) && matches!(fact.status.as_str(), "active" | "conflicted") {
+            continue;
+        }
+        let winners: Vec<&&FactRow> = active_slots
+            .get(&logical_slot(fact))
+            .map(|rows| rows.iter().filter(|row| row.fact_id != fact.fact_id).collect())
+            .unwrap_or_default();
+        let Some(winner) = winners.iter().max_by_key(|row| (row.valid_from_epoch, row.fact_id.clone())) else {
+            continue;
+        };
+        let superseded_citations = fact_evidence_citations(store, fact, readout, eligible)?;
+        let current_citations = fact_evidence_citations(store, winner, readout, eligible)?;
+        if superseded_citations.is_empty() || current_citations.is_empty() {
+            continue;
+        }
+        pairs.push(AlertPairCapture {
+            superseded_fact_id: fact.fact_id.clone(),
+            subject: fact.subject_entity_id.clone(),
+            predicate: fact.predicate.clone(),
+            superseded_object: fact.object_text.clone(),
+            superseded_valid_from: fact.valid_from.clone(),
+            superseded_valid_until: Some(winner.valid_from.clone()),
+            superseded_citations,
+            current_fact_id: winner.fact_id.clone(),
+            current_object: winner.object_text.clone(),
+            current_valid_from: winner.valid_from.clone(),
+            current_citations,
+            reason: if evaluation.stale_premises.contains(&fact.fact_id) {
+                "stale_dependency".to_string()
+            } else {
+                "superseded_premise".to_string()
+            },
+        });
+    }
+    Ok(pairs)
+}
+
 pub(crate) fn resolve_visible_beliefs<'a>(
     store: &Store,
     facts: &'a [FactRow],
@@ -798,6 +960,7 @@ pub struct FactSearchSnapshot {
     entity_hit_ids: HashSet<String>,
     secondary_entity_hit_ids: HashSet<String>,
     names: HashMap<String, String>,
+    alert_pairs: Vec<AlertPairCapture>,
 }
 
 /// Owned projection of one belief-resolved visible row: index into
@@ -925,6 +1088,7 @@ pub fn fact_search_snapshot(
     // entity profiles through `resolve_visible_beliefs` so both read paths
     // can never disagree about what is currently true.
     let assertion_readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
+    let alert_pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &assertion_readout)?;
     let belief_rows = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
 
     // Display admissibility is narrower than belief-state admissibility: it
@@ -943,6 +1107,9 @@ pub fn fact_search_snapshot(
     for row in &belief_rows {
         let fact = row.fact;
         if !temporally_visible(fact, as_of_epoch, include_archived) {
+            continue;
+        }
+        if matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency") && !include_archived {
             continue;
         }
         let caller_home_fact = caller_projects.iter().any(|project| project == &fact.project);
@@ -1082,6 +1249,7 @@ pub fn fact_search_snapshot(
         entity_hit_ids,
         secondary_entity_hit_ids,
         names,
+        alert_pairs,
     })
 }
 
@@ -1223,7 +1391,8 @@ impl FactSearchSnapshot {
             slot.first = Some(identity);
         }
     }
-    let conflict = slots.values().any(|slot| slot.recalled && slot.distinct);
+    let conflict = slots.values().any(|slot| slot.recalled && slot.distinct)
+        || visible.iter().any(|(fact, _, _)| fact.status == "conflicted");
 
     let mut ranked_len = visible.len();
     if crate::rerank::available() && !visible.is_empty() {
@@ -1309,11 +1478,55 @@ impl FactSearchSnapshot {
     } else {
         "ok"
     };
+
+    // Zero-LLM stale-premise interception. An alert fires only when the query
+    // explicitly references the outdated premise: either the exact object
+    // text, or every distinguishing content term of the superseded object
+    // that does not appear in the current replacement. Querying about the
+    // current value alone therefore never emits a spurious alert, and pairs
+    // were captured strictly from caller-eligible citation-backed facts.
+    let query_tokens = phrase_tokens(query);
+    let mut alerts = Vec::new();
+    for pair in &self.alert_pairs {
+        let old_tokens = phrase_tokens(&pair.superseded_object);
+        if old_tokens.is_empty() {
+            continue;
+        }
+        let exact = phrase_contained(&query_tokens, &old_tokens);
+        let new_tokens: HashSet<String> = phrase_tokens(&pair.current_object).into_iter().collect();
+        let distinguishing: Vec<String> = old_tokens
+            .iter()
+            .filter(|token| token.len() >= 3 && !new_tokens.contains(*token))
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let strong = !distinguishing.is_empty()
+            && distinguishing.iter().all(|token| query_tokens.contains(token));
+        if exact || strong {
+            alerts.push(super::StalePremiseAlert {
+                superseded_fact_id: pair.superseded_fact_id.clone(),
+                subject: self.names.get(&pair.subject).cloned().unwrap_or_else(|| pair.subject.clone()),
+                predicate: pair.predicate.clone(),
+                superseded_object: pair.superseded_object.clone(),
+                superseded_valid_from: pair.superseded_valid_from.clone(),
+                superseded_valid_until: pair.superseded_valid_until.clone(),
+                superseded_citations: pair.superseded_citations.clone(),
+                current_fact_id: pair.current_fact_id.clone(),
+                current_object: pair.current_object.clone(),
+                current_valid_from: pair.current_valid_from.clone(),
+                current_citations: pair.current_citations.clone(),
+                reason: pair.reason.clone(),
+            });
+        }
+    }
+
     Ok(FactSearchResponse {
         status: status.to_string(),
         query: query.to_string(),
         facts: hits,
         effective_time: self.as_of.clone(),
+        stale_premise_alerts: alerts,
     })
     }
 }

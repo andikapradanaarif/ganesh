@@ -172,3 +172,40 @@ pub async fn archive_stale_handler(
     state.qcache.clear();
     Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"status":"ok"}))))
 }
+
+/// POST /v1/facts/edges: owner-only durable edge writes. The credential must
+/// own the edge's project; both endpoints must exist inside that project —
+/// a foreign-project or unknown fact is indistinguishably `404` (zero oracle
+/// leak), a non-owner credential is `403`, and malformed shapes (self-loops,
+/// unknown edge types, missing establishing revisions) are `400`.
+pub async fn write_fact_edge_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let key = crate::key_from_headers(&headers, body.get("key").and_then(Value::as_str));
+    let spec: facts::edges::FactEdgeSpec = serde_json::from_value(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("malformed edge spec: {e}")}))))?;
+    let owned = state.policy.owned_projects(key.as_deref());
+    if key.is_none() || !owned.iter().any(|p| p == &spec.project) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({
+            "error": format!("credential is not authorized to write edges in project {:?}", spec.project)
+        }))));
+    }
+    let mut guard = crate::lock_store(&state)?;
+    match facts::edges::upsert_fact_edge(&mut guard, &spec) {
+        Ok(receipt) => {
+            state.qcache.clear();
+            Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
+        }
+        Err(StoreError::InvalidFact { detail }) => {
+            if detail.contains("does not exist in project") {
+                Err((StatusCode::NOT_FOUND, Json(json!({"error": detail}))))
+            } else {
+                Err((StatusCode::BAD_REQUEST, Json(json!({"error": detail}))))
+            }
+        }
+        Err(other) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {other}")})))),
+    }
+}
+
