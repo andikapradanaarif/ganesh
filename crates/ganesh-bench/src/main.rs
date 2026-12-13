@@ -75,6 +75,7 @@ mod locomo;
 mod longmemeval;
 mod mcpx;
 mod memorylifecycle;
+mod stale;
 mod mode2;
 mod mode2consolidate;
 mod mode2eval;
@@ -108,6 +109,17 @@ fn main() {
             }
         }
         std::process::exit(lifecycle::run_lifecycle(&cdir));
+    }
+    if args.len() >= 2 && args[1] == "stale" {
+        let mut out: Option<String> = None;
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--out" if i + 1 < args.len() => { out = Some(args[i + 1].clone()); i += 2; }
+                other => { eprintln!("unknown stale argument: {other}"); std::process::exit(2); }
+            }
+        }
+        std::process::exit(stale::run_stale(out.as_deref()));
     }
     if args.len() >= 2 && args[1] == "memory-lifecycle" {
         let mut out: Option<String> = None;

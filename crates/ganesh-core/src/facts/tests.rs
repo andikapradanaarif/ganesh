@@ -2287,6 +2287,27 @@ fn fact_statuses(store: &Store, query: &str, as_of: &str, include_archived: bool
     rows
 }
 
+/// Regression: the dependency-traversal budget is chain-scoped, never a cap
+/// on edge-free facts. A store with more facts than MAX_EDGE_VISITED (256)
+/// must keep every edge-free fact active — before the fix, facts evaluated
+/// past the global budget were spuriously withheld as needs_recheck.
+#[test]
+fn edge_free_facts_never_consume_dependency_traversal_budget() {
+    let (_d, mut store) = test_store();
+    for i in 0..300 {
+        write_grounded(&mut store, &format!("scale{i}"), &format!("k{i}"), &format!("ScaleUser{i}"),
+            "lives_in", &format!("City{i}"), "single", "2026-01-01", "2026-01-01");
+    }
+    // Facts written last are evaluated last; without chain scoping the tail
+    // of the evaluation order would collapse into needs_recheck.
+    let rows = fact_statuses(&store, "ScaleUser299 lives", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "City299" && s == "active"),
+        "fact past the traversal budget stays active: {rows:?}");
+    let rows = fact_statuses(&store, "ScaleUser150 lives", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "City150" && s == "active"),
+        "mid-order fact stays active: {rows:?}");
+}
+
 #[test]
 fn depends_on_supersession_withholds_dependent_and_restoration_recovers_it() {
     let (_d, mut store) = test_store();

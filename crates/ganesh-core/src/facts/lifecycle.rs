@@ -25,13 +25,25 @@ pub fn fact_storage_stats(store: &Store) -> Result<FactStorageStats, StoreError>
     let one = |sql: &str| -> Result<i64, StoreError> {
         Ok(store.conn.query_row(sql, [], |r| r.get(0))?)
     };
+    // Evidence-quote residue scan across every durable truth-maintenance
+    // table. `object_text` is the claim VALUE (the structured fact payload),
+    // not copied evidence, so it is explicitly allowed; anything shaped like
+    // a passage/span/quote text copy in these tables violates the zero-quote
+    // invariant.
     let mut quote_residue = 0i64;
-    {
-        let mut pragma = store.conn.prepare("PRAGMA table_info(fact_supports)")?;
+    for table in ["facts", "fact_assertions", "fact_supports", "fact_support_groups", "fact_edges"] {
+        let mut pragma = store.conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let cols = pragma.query_map([], |r| r.get::<_, String>(1))?;
         for col in cols {
             let col = col?;
-            if col.contains("quote") || col.contains("text") {
+            let residue = col.contains("quote")
+                || col == "text"
+                || col == "span_text"
+                || col == "passage_text"
+                || col == "source_text"
+                || col == "evidence_text"
+                || (col.ends_with("_text") && col != "object_text");
+            if residue {
                 quote_residue += 1;
             }
         }

@@ -669,6 +669,15 @@ pub(crate) fn evaluate_and_apply_edges(
         let Some(winner) = winners.iter().max_by_key(|row| (row.valid_from_epoch, row.fact_id.clone())) else {
             continue;
         };
+        // A superseded row whose object identity matches the current winner
+        // is not an outdated premise — the belief content is current truth
+        // again (interrupted-validity restoration), so pairing it would cry
+        // wolf on every correct answer.
+        if super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text)
+            == super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text)
+        {
+            continue;
+        }
         let superseded_citations = fact_evidence_citations(store, fact, readout, eligible)?;
         let current_citations = fact_evidence_citations(store, winner, readout, eligible)?;
         if superseded_citations.is_empty() || current_citations.is_empty() {
@@ -1511,23 +1520,42 @@ impl FactSearchSnapshot {
     // current value alone therefore never emits a spurious alert, and pairs
     // were captured strictly from caller-eligible citation-backed facts.
     let query_tokens = phrase_tokens(query);
+    // Subject scoping: when the query names any caller-visible entity, the
+    // premise it references is THAT subject's belief — superseded rows of
+    // other subjects are noise and must not alert. Subject-free premise
+    // queries ("who still lives in Paris?") hit no entity and retain
+    // object-only matching across all subjects.
+    let subject_scoped = !self.entity_hit_ids.is_empty() || !self.secondary_entity_hit_ids.is_empty();
     let mut alerts = Vec::new();
     for pair in &self.alert_pairs {
+        if subject_scoped
+            && !self.entity_hit_ids.contains(&pair.subject)
+            && !self.secondary_entity_hit_ids.contains(&pair.subject)
+        {
+            continue;
+        }
         let old_tokens = phrase_tokens(&pair.superseded_object);
         if old_tokens.is_empty() {
             continue;
         }
         let exact = phrase_contained(&query_tokens, &old_tokens);
-        let new_tokens: HashSet<String> = phrase_tokens(&pair.current_object).into_iter().collect();
+        // Stemmed comparison on both sides: a term only counts as
+        // distinguishing when its stem is absent from the replacement, and a
+        // natural query inflection ("allow" for "allows") still matches.
+        let stemmed = |tokens: &[String]| -> HashSet<String> {
+            tokens.iter().map(|t| crate::search::tokenize::stem_token(t)).collect()
+        };
+        let new_stems = stemmed(&phrase_tokens(&pair.current_object));
+        let query_stems = stemmed(&query_tokens);
         let distinguishing: Vec<String> = old_tokens
             .iter()
-            .filter(|token| token.len() >= 3 && !new_tokens.contains(*token))
+            .filter(|token| token.len() >= 3 && !new_stems.contains(&crate::search::tokenize::stem_token(token)))
             .cloned()
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
         let strong = !distinguishing.is_empty()
-            && distinguishing.iter().all(|token| query_tokens.contains(token));
+            && distinguishing.iter().all(|token| query_stems.contains(&crate::search::tokenize::stem_token(token)));
         if exact || strong {
             alerts.push(super::StalePremiseAlert {
                 superseded_fact_id: pair.superseded_fact_id.clone(),

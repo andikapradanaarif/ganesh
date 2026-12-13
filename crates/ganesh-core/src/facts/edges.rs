@@ -214,11 +214,10 @@ impl<'a> Evaluator<'a> {
             // keeps cycles deterministic without hiding genuine evidence loss.
             return NodeStatus::Active;
         }
-        if depth >= MAX_EDGE_DEPTH || self.visited >= MAX_EDGE_VISITED {
-            // Resource bound reached: the premise chain is unverifiable.
+        if depth >= MAX_EDGE_DEPTH {
+            // Depth bound reached: the premise chain is unverifiable.
             return NodeStatus::NeedsRecheck;
         }
-        self.visited += 1;
         self.in_progress.insert(fact_id.to_string());
         let status = self.node_status_inner(fact_id, depth);
         self.in_progress.remove(fact_id);
@@ -230,6 +229,21 @@ impl<'a> Evaluator<'a> {
         if !self.active_at(fact_id) {
             return NodeStatus::Inactive;
         }
+        // The traversal budget is chain-scoped: it exists so cyclic or
+        // adversarial depends_on graphs always terminate, never to cap the
+        // number of edge-free facts in the store. Facts without outgoing
+        // dependency edges have no premise chain to verify at all, so they
+        // neither consume budget nor can be marked unverifiable — otherwise
+        // every fact past the 256th in a large edge-free store would be
+        // spuriously withheld as needs_recheck.
+        let has_dependencies = self.edges.iter().any(|e| e.edge_type == "depends_on" && e.from_fact_id == fact_id);
+        if !has_dependencies {
+            return NodeStatus::Active;
+        }
+        if self.visited >= MAX_EDGE_VISITED {
+            return NodeStatus::NeedsRecheck;
+        }
+        self.visited += 1;
         let mut worst = PremiseQuality::Active;
         for edge in self.edges.iter().filter(|e| e.edge_type == "depends_on" && e.from_fact_id == fact_id) {
             let quality = self.premise_quality(&edge.to_fact_id, depth + 1);
@@ -255,12 +269,39 @@ impl<'a> Evaluator<'a> {
             NodeStatus::NeedsRecheck => PremiseQuality::Dead,
             NodeStatus::Inactive => {
                 if self.slot_superseded(premise_id) {
-                    PremiseQuality::Stale
+                    // Value-level restoration: when the slot's current active
+                    // winner carries the SAME object identity as the inactive
+                    // premise, the belief the dependent relied on is current
+                    // truth again — the premise is restored regardless of
+                    // which durable row now carries it.
+                    if self.slot_winner_same_value(premise_id) {
+                        PremiseQuality::Active
+                    } else {
+                        PremiseQuality::Stale
+                    }
                 } else {
                     PremiseQuality::Dead
                 }
             }
         }
+    }
+
+    /// The slot's current active winner object-matches the given premise.
+    fn slot_winner_same_value(&self, premise_id: &str) -> bool {
+        let Some(premise) = self.facts.get(premise_id) else { return false };
+        if premise.slot_cardinality != "single" {
+            return false;
+        }
+        let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
+        self.active_slots
+            .get(&super::query::logical_slot(premise))
+            .is_some_and(|winners| {
+                winners.iter().filter(|id| *id != premise_id).any(|id| {
+                    self.facts.get(id).is_some_and(|winner| {
+                        super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key
+                    })
+                })
+            })
     }
 }
 
