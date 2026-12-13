@@ -395,6 +395,7 @@ impl ComponentUsage {
 
 #[derive(Debug, Default)]
 pub(crate) struct ProviderAccounting {
+    pub reused_identical_payload_outcomes: usize,
     pub reader: ComponentUsage,
     pub judge: ComponentUsage,
     pub consolidator: ComponentUsage,
@@ -413,6 +414,7 @@ impl ProviderAccounting {
         json!({
             "provider_calls": {
                 "total": total_calls,
+                "reused_identical_payload_outcomes": self.reused_identical_payload_outcomes,
                 "reader_calls": reader.calls,
                 "judge_calls": judge.calls,
                 "consolidator_calls": cons.calls,
@@ -998,6 +1000,23 @@ pub(crate) struct Mode2QuestionOutcome {
     pub judge_reason: String,
     pub reader_error: Option<String>,
     pub judge_error: Option<String>,
+}
+
+/// Both arms share all inputs except the optional nonempty profile. Do not
+/// mask a failed profile endpoint by substituting an otherwise valid arm.
+pub(crate) fn evaluate_consolidated_arms(
+    facts_enabled: bool, profile_valid: bool, attached: bool, acct: &mut ProviderAccounting,
+    mut evaluate: impl FnMut(bool, &mut ProviderAccounting) -> Mode2QuestionOutcome,
+) -> (Mode2QuestionOutcome, Option<Mode2QuestionOutcome>) {
+    let facts_only = facts_enabled.then(|| evaluate(false, acct));
+    let consolidated = match &facts_only {
+        Some(out) if profile_valid && !attached => {
+            acct.reused_identical_payload_outcomes += 1;
+            out.clone()
+        }
+        _ => evaluate(true, acct),
+    };
+    (consolidated, facts_only)
 }
 
 pub(crate) fn evaluate_question(

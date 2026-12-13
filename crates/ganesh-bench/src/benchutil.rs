@@ -6,6 +6,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 pub(crate) fn sibling_binary(name: &str) -> std::path::PathBuf {
@@ -154,8 +155,33 @@ pub(crate) fn rss_kb(pid: u32) -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) static HTTP: LazyLock<ureq::Agent> = LazyLock::new(ureq::Agent::new);
+
+/// Only the connection pool spans questions. Bind response reuse to one
+/// read phase, server and credential, including failures for that phase.
+pub(crate) struct CitationCache<'a> {
+    rest: &'a str,
+    key: &'a str,
+    opened: std::collections::HashMap<String, Option<Value>>,
+    unique: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> CitationCache<'a> {
+    pub fn new(rest: &'a str, key: &'a str, unique: &'a std::cell::Cell<usize>) -> Self {
+        Self { rest, key, unique, opened: Default::default() }
+    }
+
+    fn open(&mut self, token: &str) -> Option<&Value> {
+        self.opened.entry(token.to_string()).or_insert_with(|| {
+            self.unique.set(self.unique.get() + 1);
+            HTTP.get(&format!("{}/v1/citations/{token}", self.rest)).set("X-Ganesh-Key", self.key)
+                .call().ok()?.into_json().ok()
+        }).as_ref()
+    }
+}
+
 pub(crate) fn post_json(rest: &str, key: &str, path: &str, body: Value) -> Result<Value, String> {
-    match ureq::post(&format!("{rest}{path}")).set("X-Ganesh-Key", key).send_json(body) {
+    match HTTP.post(&format!("{rest}{path}")).set("X-Ganesh-Key", key).send_json(body) {
         Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("decode {path}: {e}")),
         Err(ureq::Error::Status(code, resp)) => {
             let v = resp.into_json::<Value>().unwrap_or(json!({}));
@@ -193,25 +219,21 @@ pub(crate) fn brief(rest: &str, key: &str, project: &str, as_of: Option<&str>) -
 }
 
 /// Open every citation surfaced in a compact brief (checkpoints and lessons)
-/// through REST. Tokens are deduplicated within the brief; unlike search hits
+/// through REST. Count every reference but open each token once. Unlike search hits
 /// there is no passage identity in the brief entry to compare against, so a
 /// permission-checked successful open is the integrity signal here.
-pub(crate) fn verify_brief_citations(rest: &str, key: &str, brief: &Value) -> (usize, usize) {
-    let mut tokens = std::collections::BTreeSet::new();
+pub(crate) fn verify_brief_citations(cache: &mut CitationCache<'_>, brief: &Value) -> (usize, usize) {
+    let mut checked = 0;
+    let mut ok = 0;
     for section in ["checkpoints", "lessons"] {
         for row in brief[section].as_array().cloned().unwrap_or_default() {
             if let Some(tok) = row["citation"].as_str().filter(|t| !t.is_empty()) {
-                tokens.insert(tok.to_string());
+                checked += 1;
+                ok += usize::from(cache.open(tok).is_some());
             }
         }
     }
-    let mut ok = 0usize;
-    for tok in &tokens {
-        if ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() {
-            ok += 1;
-        }
-    }
-    (tokens.len(), ok)
+    (checked, ok)
 }
 
 /// Open every citation in a search response through REST and require the
@@ -234,7 +256,7 @@ pub(crate) fn facts_profile(rest: &str, key: &str, question: &str, as_of: Option
     post_json(rest, key, "/v1/facts/profile", body).unwrap_or(json!({"status": "error", "entity_profiles": []}))
 }
 
-pub(crate) fn verify_profile_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
+pub(crate) fn verify_profile_citations(cache: &mut CitationCache<'_>, response: &Value) -> (usize, usize) {
     let mut checked = 0usize;
     let mut ok = 0usize;
     for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default() {
@@ -243,7 +265,7 @@ pub(crate) fn verify_profile_citations(rest: &str, key: &str, response: &Value) 
                 for token in item["citations"].as_array().cloned().unwrap_or_default() {
                     let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
                     checked += 1;
-                    if ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() {
+                    if cache.open(tok).is_some() {
                         ok += 1;
                     }
                 }
@@ -282,7 +304,7 @@ pub(crate) fn compacted_profile_items(compacted: &[Value]) -> usize {
 /// deliberately separate from endpoint verification: a citation that survives
 /// compaction must resolve through the real citation endpoint exactly like a
 /// passage citation.
-pub(crate) fn verify_compacted_profile_citations(rest: &str, key: &str, compacted: &[Value]) -> (usize, usize) {
+pub(crate) fn verify_compacted_profile_citations(cache: &mut CitationCache<'_>, compacted: &[Value]) -> (usize, usize) {
     let mut checked = 0usize;
     let mut ok = 0usize;
     for profile in compacted {
@@ -291,7 +313,7 @@ pub(crate) fn verify_compacted_profile_citations(rest: &str, key: &str, compacte
                 for token in item["citations"].as_array().cloned().unwrap_or_default() {
                     let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
                     checked += 1;
-                    if ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() {
+                    if cache.open(tok).is_some() {
                         ok += 1;
                     }
                 }
@@ -305,6 +327,7 @@ pub(crate) fn verify_compacted_profile_citations(rest: &str, key: &str, compacte
 #[derive(Debug, Default)]
 pub(crate) struct ProfileCompactionTotals {
     pub nonempty_queries: u64,
+    pub emptied_by_facts_dedup: u64,
     pub dropped_by_compaction: u64,
     pub items_total: u64,
     pub bytes: Vec<f64>,
@@ -317,20 +340,23 @@ impl ProfileCompactionTotals {
     /// reader payload. The callsite compacts ONCE per question and reuses the
     /// output for both instrumentation and the payload, so the bytes measured
     /// here are byte-identical to what the reader saw by construction.
-    pub(crate) fn record_compacted(&mut self, rest: &str, key: &str, endpoint_response: &Value, compacted: &[Value]) {
+    pub(crate) fn record_compacted(&mut self, cache: &mut CitationCache<'_>, endpoint_response: &Value, result: &Compaction) {
+        let compacted = &result.profiles;
         let endpoint_items = endpoint_profile_items(endpoint_response);
         if endpoint_items == 0 {
             return;
         }
         let compacted_items = compacted_profile_items(compacted);
-        if compacted_items == 0 {
+        if result.emptied_by_dedup {
+            self.emptied_by_facts_dedup += 1;
+        } else if compacted_items == 0 {
             self.dropped_by_compaction += 1;
         } else {
             self.nonempty_queries += 1;
         }
         self.items_total += compacted_items as u64;
         self.bytes.push(serde_json::to_string(compacted).map(|s| s.len()).unwrap_or(0) as f64);
-        let (checked, ok) = verify_compacted_profile_citations(rest, key, compacted);
+        let (checked, ok) = verify_compacted_profile_citations(cache, compacted);
         self.citations_checked += checked as u64;
         self.citations_ok += ok as u64;
     }
@@ -343,6 +369,7 @@ impl ProfileCompactionTotals {
         let max = bytes.last().copied().unwrap_or(0.0);
         json!({
             "profiles_nonempty_queries": self.nonempty_queries,
+            "profiles_emptied_by_facts_dedup": self.emptied_by_facts_dedup,
             "profiles_dropped_by_compaction": self.dropped_by_compaction,
             "compacted_profile_items_total": self.items_total,
             "compacted_profile_bytes_mean": mean,
@@ -375,13 +402,30 @@ pub(crate) fn artifact_provenance() -> Value {
     })
 }
 
+pub(crate) struct Compaction {
+    pub profiles: Vec<Value>,
+    pub emptied_by_dedup: bool,
+}
+
+fn same_fact(a: &Value, b: &Value) -> bool {
+    let field = |v: &Value, key: &str| norm_text(v[key].as_str().unwrap_or_default());
+    let id = |v: &Value| v["fact_id"].as_str().is_some_and(|s| !s.is_empty());
+    if id(a) && id(b) { return a["fact_id"] == b["fact_id"]; }
+    let object = |v: &Value| match v["object_entity_id"].as_str().filter(|s| !s.is_empty()) {
+        Some(id) => (true, id.to_owned()),
+        None => (false, field(v, "object")),
+    };
+    a["valid_from"] == b["valid_from"] && field(a, "subject") == field(b, "subject")
+        && field(a, "predicate") == field(b, "predicate") && object(a) == object(b)
+}
+
 /// Compact profiles for the reader without inventing or copying evidence. The
 /// endpoint order is already query-prioritized; this greedy deterministic
 /// projection keeps whole structured entries within an approximate character
 /// budget and preserves citation tokens for auditability. Items duplicating a
 /// fact already present in the reader's facts array are dropped so the
 /// profile carries strictly net-new cross-session evidence.
-pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_response: Option<&Value>) -> Vec<Value> {
+pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_response: Option<&Value>) -> Compaction {
     #[derive(Clone)]
     struct Candidate {
         entity: String,
@@ -392,21 +436,8 @@ pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_res
         value: Value,
     }
 
-    // Facts-array duplication identity: same normalized (subject, predicate,
-    // object) means the reader already sees the evidence; repeating it in the
-    // profile only dilutes the context.
-    let fact_keys: std::collections::HashSet<String> = facts_response
-        .and_then(|fr| fr["facts"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .map(|f| format!(
-            "{}|{}|{}",
-            norm_text(f["subject"].as_str().unwrap_or("")),
-            norm_text(f["predicate"].as_str().unwrap_or("")),
-            norm_text(f["object"].as_str().unwrap_or("")),
-        ))
-        .collect();
-
+    let facts = facts_response.and_then(|fr| fr["facts"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    let mut deduped = false;
     let mut candidates = Vec::new();
     let mut sequence = 0usize;
     for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default().into_iter() {
@@ -419,13 +450,8 @@ pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_res
         for category in profile["categories"].as_array().cloned().unwrap_or_default().into_iter() {
             let cat = category["name"].as_str().unwrap_or("").to_string();
             for item in category["items"].as_array().cloned().unwrap_or_default() {
-                let dup_key = format!(
-                    "{}|{}|{}",
-                    norm_text(item["subject"].as_str().unwrap_or("")),
-                    norm_text(item["predicate"].as_str().unwrap_or("")),
-                    norm_text(item["object"].as_str().unwrap_or("")),
-                );
-                if fact_keys.contains(&dup_key) {
+                if facts.iter().any(|fact| same_fact(fact, &item)) {
+                    deduped = true;
                     continue;
                 }
                 // relevance_rank stays internal to selection ordering; it is
@@ -513,6 +539,7 @@ pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_res
         out
     }
 
+    let emptied_by_dedup = deduped && candidates.is_empty();
     let mut selected: Vec<Candidate> = Vec::new();
     let mut current_len = serde_json::to_string(&render(&selected)).map(|s| s.len()).unwrap_or(0);
     for candidate in candidates {
@@ -535,17 +562,17 @@ pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_res
             current_len = trial_len;
         }
     }
-    render(&selected)
+    Compaction { profiles: render(&selected), emptied_by_dedup }
 }
 
-pub(crate) fn verify_fact_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
+pub(crate) fn verify_fact_citations(cache: &mut CitationCache<'_>, response: &Value) -> (usize, usize) {
     let mut checked = 0usize;
     let mut ok = 0usize;
     for f in response["facts"].as_array().cloned().unwrap_or_default() {
         for token in f["citations"].as_array().cloned().unwrap_or_default() {
             let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
             checked += 1;
-            if ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() {
+            if cache.open(tok).is_some() {
                 ok += 1;
             }
         }
@@ -553,7 +580,7 @@ pub(crate) fn verify_fact_citations(rest: &str, key: &str, response: &Value) -> 
     (checked, ok)
 }
 
-pub(crate) fn verify_citations(rest: &str, key: &str, response: &Value) -> (usize, usize) {
+pub(crate) fn verify_citations(cache: &mut CitationCache<'_>, response: &Value) -> (usize, usize) {
     let mut checked = 0usize;
     let mut ok = 0usize;
     for p in response["passages"].as_array().cloned().unwrap_or_default() {
@@ -562,11 +589,7 @@ pub(crate) fn verify_citations(rest: &str, key: &str, response: &Value) -> (usiz
         if token.is_empty() {
             continue;
         }
-        let opened = match ureq::get(&format!("{rest}/v1/citations/{token}")).set("X-Ganesh-Key", key).call() {
-            Ok(resp) => resp.into_json::<Value>().ok(),
-            Err(_) => None,
-        };
-        if let Some(v) = opened {
+        if let Some(v) = cache.open(token) {
             if v["passage_id"].as_str() == p["passage_id"].as_str() && v["revision"].as_str() == p["revision"].as_str() {
                 ok += 1;
             }
@@ -581,7 +604,7 @@ pub(crate) fn verify_first_citation_mode1(rest: &str, key: &str, response: &Valu
     let Some(tok) = response["passages"].as_array().and_then(|a| a.first()).and_then(|p| p["citation"].as_str()) else {
         return (0, 0);
     };
-    let ok = ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() as usize;
+    let ok = HTTP.get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call().is_ok() as usize;
     (1, ok)
 }
 
@@ -628,7 +651,7 @@ pub(crate) fn session_component(raw: &str) -> String {
 /// when those exact citation tokens are not already present in the retrieved
 /// passage set. Uses the authenticated citation-open endpoint, so ACLs and
 /// token verification remain server-enforced. Best-effort and bounded.
-pub(crate) fn bridge_fact_citations(rest: &str, key: &str, response: &Value, facts_response: Option<&Value>) -> (Value, usize, usize) {
+pub(crate) fn bridge_fact_citations(cache: &mut CitationCache<'_>, response: &Value, facts_response: Option<&Value>) -> (Value, usize, usize) {
     let Some(fr) = facts_response else { return (response.clone(), 0, 0) };
     let mut out = response.clone();
     let mut passages = out["passages"].as_array().cloned().unwrap_or_default();
@@ -641,9 +664,7 @@ pub(crate) fn bridge_fact_citations(rest: &str, key: &str, response: &Value, fac
         for tok in fact["citations"].as_array().cloned().unwrap_or_default().iter().filter_map(Value::as_str) {
             if added >= 6 || tok.is_empty() || have.contains(tok) { continue; }
             checked += 1;
-            let opened = ureq::get(&format!("{rest}/v1/citations/{tok}")).set("X-Ganesh-Key", key).call()
-                .ok().and_then(|r| r.into_json::<Value>().ok());
-            let Some(v) = opened else { continue };
+            let Some(v) = cache.open(tok) else { continue };
             ok += 1;
             let rank = passages.len() as u64 + 1;
             passages.push(json!({
@@ -668,6 +689,38 @@ pub(crate) fn bridge_fact_citations(rest: &str, key: &str, response: &Value, fac
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "offline diagnostic: set GANESH_PROBE_DB, GANESH_PROBE_PROJECT, GANESH_PROBE_QUERY and GANESH_PROBE_DATE"]
+    fn replay_cached_profile() {
+        let db = std::env::var("GANESH_PROBE_DB").unwrap();
+        let project = std::env::var("GANESH_PROBE_PROJECT").unwrap();
+        let query = std::env::var("GANESH_PROBE_QUERY").unwrap();
+        let date = std::env::var("GANESH_PROBE_DATE").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("probe.db");
+        std::fs::copy(db, &copy).unwrap();
+        let policy = tmp.path().join("policy.json");
+        std::fs::write(&policy, json!({"keys":{"owner-key":{
+            "installation":"bench-owner", "projects":[project], "owner":true
+        }}}).to_string()).unwrap();
+        let server = spawn_server(&copy, &policy);
+        let top_k = ganesh_core::search::plan::planned_top_k(&query, 14);
+        let gated = ganesh_core::search::plan::should_attach_entity_profile(&query);
+        let facts = facts_search(&server.rest, "owner-key", &query, top_k, Some(&date));
+        let profile = facts_profile(&server.rest, "owner-key", &query, Some(&date), 80);
+        let result = compact_entity_profiles(&profile, PROFILE_COMPACTION_BUDGET, Some(&facts));
+        let unique = std::cell::Cell::new(0);
+        let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
+        for (checked, ok) in [
+            verify_fact_citations(&mut cache, &facts),
+            verify_profile_citations(&mut cache, &profile),
+            verify_compacted_profile_citations(&mut cache, &result.profiles),
+        ] {
+            assert_eq!(checked, ok);
+        }
+        println!("probe: {}", json!({"gated":gated, "top_k":top_k, "facts":facts["facts"],
+            "raw":profile["entity_profiles"], "compacted":result.profiles}));
+    }
 
     #[test]
     fn compact_entity_profiles_drops_overbudget_items_without_truncating_text() {
@@ -677,7 +730,7 @@ mod tests {
             {"subject":long_subject,"predicate":"uses_tool","object":long_object,"valid_from":"2026-01-01","tags":[],"citations":["abc"]},
             {"subject":"Alice","predicate":"lives_in","object":"Paris","valid_from":"2026-01-01","tags":[],"citations":["def"]}
         ]}]}]});
-        let compact = compact_entity_profiles(&response, 400, None);
+        let compact = compact_entity_profiles(&response, 400, None).profiles;
         let mut retained = Vec::new();
         for profile in compact {
             for category in profile["categories"].as_array().unwrap() {
@@ -697,9 +750,9 @@ mod tests {
         let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"work","items":[
             {"subject":"Alice","predicate":"uses_tool","object":"camera","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
         ]}]}]});
-        let full = compact_entity_profiles(&response, 10000, None);
+        let full = compact_entity_profiles(&response, 10000, None).profiles;
         let exact_len = serde_json::to_string(&full).unwrap().len();
-        let compact = compact_entity_profiles(&response, exact_len, None);
+        let compact = compact_entity_profiles(&response, exact_len, None).profiles;
         assert!(!compact.is_empty());
         assert!(serde_json::to_string(&compact).unwrap().len() <= exact_len);
     }
@@ -712,7 +765,7 @@ mod tests {
             items.push(json!({"subject":"Alice","predicate":"did_activity","object":obj,"valid_from":format!("2026-01-{:02}", (i%28)+1),"relevance_rank":rank,"tags":[],"citations":["abc"]}));
         }
         let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"activities","items":items}]}]});
-        let compact = compact_entity_profiles(&response, 1200, None);
+        let compact = compact_entity_profiles(&response, 1200, None).profiles;
         let retained = compact.iter().flat_map(|p| p["categories"].as_array().unwrap().iter()).flat_map(|c| c["items"].as_array().unwrap().iter()).collect::<Vec<_>>();
         assert!(retained.iter().any(|i| i["object"] == "books"), "rank-1 book item retained before earlier swimming chronology");
     }
@@ -731,7 +784,7 @@ mod tests {
                 {"subject":"Alice","predicate":"works_at","object":"Globex","valid_from":"2026-01-01","relevance_rank":2,"tags":[],"citations":["def"]}
             ]}]}
         ]});
-        let compact = compact_entity_profiles(&response, 10000, None);
+        let compact = compact_entity_profiles(&response, 10000, None).profiles;
         assert_eq!(compact.len(), 2, "distinct entity_ids never merge into one profile");
         let ids: std::collections::HashSet<&str> = compact.iter().map(|p| p["entity_id"].as_str().unwrap()).collect();
         assert!(ids.contains("ent-alpha-alice") && ids.contains("ent-beta-alice"));
@@ -743,7 +796,7 @@ mod tests {
                 {"subject":"Alice","predicate":"works_at","object":"Acme","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
             ]}]}
         ]});
-        let compact_one = compact_entity_profiles(&one, 10000, None);
+        let compact_one = compact_entity_profiles(&one, 10000, None).profiles;
         assert_eq!(compact_one[0]["entity"].as_str().unwrap(), "Alice");
         assert_eq!(compact_one[0]["entity_id"].as_str().unwrap(), "ent-alpha-alice");
     }
@@ -753,9 +806,31 @@ mod tests {
         let response = json!({"entity_profiles":[{"entity":"Alice","entity_id":"ent-a","categories":[{"name":"work","items":[
             {"subject":"Alice","predicate":"uses_tool","object":"camera","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
         ]}]}]});
-        let compact = compact_entity_profiles(&response, 10000, None);
+        let compact = compact_entity_profiles(&response, 10000, None).profiles;
         let serialized = serde_json::to_string(&compact).unwrap();
         assert!(!serialized.contains("relevance_rank"), "relevance_rank is selection scaffolding, never reader-visible: {serialized}");
+    }
+
+    #[test]
+    fn compaction_keeps_separate_occurrences_and_distinct_ids() {
+        let jan = json!({"subject":"Alice","predicate":"visited","object":"Paris","valid_from":"2026-01-10"});
+        let mut march = jan.clone();
+        march["valid_from"] = json!("2026-03-15");
+        let make = |items: Value| json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"travel","items":items}]}]});
+        let facts = json!({"facts":[march]});
+        let result = compact_entity_profiles(&make(json!([jan, march])), 2400, Some(&facts));
+        let items = &result.profiles[0]["categories"][0]["items"];
+        assert_eq!(items.as_array().unwrap().len(), 1);
+        assert_eq!(items[0]["valid_from"], "2026-01-10");
+        let one = make(json!([march]));
+        assert!(compact_entity_profiles(&one, 2400, Some(&facts)).emptied_by_dedup);
+        assert!(!compact_entity_profiles(&one, 1, None).emptied_by_dedup);
+        let mut other = march.clone();
+        other["fact_id"] = json!("other");
+        march["fact_id"] = json!("original");
+        let result = compact_entity_profiles(&make(json!([march, other])), 2400, Some(&json!({"facts":[march]})));
+        assert_eq!(compacted_profile_items(&result.profiles), 1);
+        assert!(!json!(result.profiles).to_string().contains("fact_id"));
     }
 
     #[test]
@@ -770,7 +845,7 @@ mod tests {
         let facts = json!({"facts":[
             {"subject":"alice","predicate":"Likes","object":"tea","valid_from":"2026-01-01"}
         ]});
-        let compact = compact_entity_profiles(&response, 10000, Some(&facts));
+        let compact = compact_entity_profiles(&response, 10000, Some(&facts)).profiles;
         let objects: Vec<&str> = compact.iter()
             .flat_map(|p| p["categories"].as_array().unwrap().iter())
             .flat_map(|c| c["items"].as_array().unwrap().iter())

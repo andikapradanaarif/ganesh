@@ -214,6 +214,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     let mut ingest_total_ms = 0.0f64;
     let mut store_bytes_total = 0u64;
     let mut peak_rss_kb = 0u64;
+    let unique_opens = std::cell::Cell::new(0);
     let mut cites_checked = 0usize;
     let mut cites_ok = 0usize;
     let mut qa_total = 0usize;
@@ -472,11 +473,16 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             }
         }
 
+        if !preconsolidated && std::env::var("GANESH_REQUIRE_CONSOLIDATED_CACHE").as_deref() == Ok("1") {
+            eprintln!("required consolidated cache missing for {sample_id}");
+            return 3;
+        }
         let mut server = benchutil::spawn_server(&db_path, &policy_path);
+        let mut question_caches: Vec<_> = conv["qa"].as_array().unwrap().iter().map(|_| benchutil::CitationCache::new(&server.rest, "owner-key", &unique_opens)).collect();
         let (brief_a, brief_a_error) = if m2.reader.is_some() {
             match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
                 Ok(b) => {
-                    let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
+                    let (bc, bo) = benchutil::verify_brief_citations(&mut benchutil::CitationCache::new(&server.rest, "owner-key", &unique_opens), &b);
                     cites_checked += bc;
                     cites_ok += bo;
                     (b, None)
@@ -510,7 +516,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 .unwrap_or_default();
 
             let t = Instant::now();
-            let resp = ureq::post(&format!("{}/v1/search", server.rest))
+            let resp = benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
                 .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": max_date}))
                 .ok()
                 .and_then(|r| r.into_json::<Value>().ok())
@@ -541,11 +547,12 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 .unwrap_or_default();
 
             if mode2_active {
-                let (c, o) = benchutil::verify_citations(&server.rest, "owner-key", &resp);
+                let (c, o) = benchutil::verify_citations(&mut question_caches[qi], &resp);
                 cites_checked += c;
                 cites_ok += o;
             } else {
                 let (c, o) = benchutil::verify_first_citation_mode1(&server.rest, "owner-key", &resp);
+                unique_opens.set(unique_opens.get() + c);
                 cites_checked += c;
                 cites_ok += o;
             }
@@ -675,6 +682,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         }
         if let Some(_cons) = &m2.consolidator {
             if !preconsolidated {
+                for cache in &mut question_caches { *cache = benchutil::CitationCache::new(&server.rest, "owner-key", &unique_opens); }
                 match mode2consolidate::consolidate_direct(
                     &mode2consolidate::ConsolidationContext {
                         runtime: m2,
@@ -706,7 +714,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         if m2.reader.is_some() && m2.consolidator.is_some() {
             let (brief_b, brief_b_error) = match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
                 Ok(b) => {
-                    let (bc, bo) = benchutil::verify_brief_citations(&server.rest, "owner-key", &b);
+                    let (bc, bo) = benchutil::verify_brief_citations(&mut benchutil::CitationCache::new(&server.rest, "owner-key", &unique_opens), &b);
                     cites_checked += bc;
                     cites_ok += bo;
                     (b, None)
@@ -727,7 +735,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 let passage_ms = t.elapsed().as_secs_f64() * 1000.0;
                 conv_lat.push(passage_ms);
                 bundle_ms += passage_ms;
-                let (c, o) = benchutil::verify_citations(&server.rest, "owner-key", &resp);
+                let (c, o) = benchutil::verify_citations(&mut question_caches[qi], &resp);
                 cites_checked += c;
                 cites_ok += o;
                 let label = cat_label(&qa["category"]);
@@ -741,7 +749,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     let fact_ms = tf.elapsed().as_secs_f64() * 1000.0;
                     conv_fact_lat.push(fact_ms);
                     bundle_ms += fact_ms;
-                    let (fc, fo) = benchutil::verify_fact_citations(&server.rest, "owner-key", &fr);
+                    let (fc, fo) = benchutil::verify_fact_citations(&mut question_caches[qi], &fr);
                     cites_checked += fc;
                     cites_ok += fo;
                     Some(fr)
@@ -762,7 +770,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     let profile_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     conv_profile_lat.push(profile_ms);
                     bundle_ms += profile_ms;
-                    let (pc, po) = benchutil::verify_profile_citations(&server.rest, "owner-key", &pr);
+                    let (pc, po) = benchutil::verify_profile_citations(&mut question_caches[qi], &pr);
                     cites_checked += pc;
                     cites_ok += po;
                     let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pc == po;
@@ -776,71 +784,55 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     benchutil::compact_entity_profiles(pr, benchutil::PROFILE_COMPACTION_BUDGET, facts_resp.as_ref())
                 });
                 if let (Some(pr), Some(compacted)) = (profile_resp.as_ref(), compacted_profiles.as_ref()) {
-                    profile_compaction.record_compacted(&server.rest, "owner-key", pr, compacted);
+                    profile_compaction.record_compacted(&mut question_caches[qi], pr, compacted);
                 }
                 let profile_attachment = compacted_profiles.as_ref().zip(profile_resp.as_ref())
-                    .map(|(compacted, pr)| (compacted.as_slice(), &pr["status"]));
-                let (resp, bc, bo) = benchutil::bridge_fact_citations(&server.rest, "owner-key", &resp, facts_resp.as_ref());
+                    .filter(|(result, _)| !result.profiles.is_empty())
+                    .map(|(result, pr)| (result.profiles.as_slice(), &pr["status"]));
+                let (resp, bc, bo) = benchutil::bridge_fact_citations(&mut question_caches[qi], &resp, facts_resp.as_ref());
                 cites_checked += bc;
                 cites_ok += bo;
-                let out = if !resp_valid {
-                    mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
-                } else if !facts_valid {
-                    mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
-                } else if !profile_valid {
-                    mode2::instrumentation_outcome("entity profile instrumentation error: invalid response or citation".to_string())
-                } else if let Some(err) = &brief_b_error {
-                    mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
-                } else {
-                    mode2::evaluate_question_dual(
-                        m2,
-                        mode2::Mode2QuestionInput {
-                            question,
-                            gold_answer: &gold,
-                            is_adversarial: adversarial,
-                            category: &label,
-                            as_of: &max_date,
-                            session_id: route_session.as_deref(),
-                        },
-                        &resp,
-                        &brief_b,
-                        facts_resp.as_ref(),
-                        profile_attachment,
-                        &mut acct,
-                    )
-                };
+                let (out, facts_only) = mode2::evaluate_consolidated_arms(
+                    m2.consolidate_profile == "facts", profile_valid, profile_attachment.is_some(), &mut acct,
+                    |with_profile, acct| {
+                        if !resp_valid {
+                            mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
+                        } else if !facts_valid {
+                            mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
+                        } else if with_profile && !profile_valid {
+                            mode2::instrumentation_outcome("entity profile instrumentation error: invalid response or citation".to_string())
+                        } else if let Some(err) = &brief_b_error {
+                            mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
+                        } else {
+                            mode2::evaluate_question_dual(
+                                m2,
+                                mode2::Mode2QuestionInput {
+                                    question,
+                                    gold_answer: &gold,
+                                    is_adversarial: adversarial,
+                                    category: &label,
+                                    as_of: &max_date,
+                                    session_id: route_session.as_deref(),
+                                },
+                                &resp,
+                                &brief_b,
+                                facts_resp.as_ref(),
+                                if with_profile { profile_attachment } else { None },
+                                acct,
+                            )
+                        }
+                    },
+                );
                 if arm_b.record_outcome(&label, adversarial, &out) {
                     failed_questions.insert((ci, qi));
                 }
-                let facts_only_out = if !resp_valid {
-                    mode2::instrumentation_outcome("search instrumentation error: no valid consolidated retrieval response".to_string())
-                } else if !facts_valid {
-                    mode2::instrumentation_outcome("facts search instrumentation error: no valid facts response".to_string())
-                } else if let Some(err) = &brief_b_error {
-                    mode2::instrumentation_outcome(format!("consolidated brief instrumentation error: {err}"))
-                } else {
-                    mode2::evaluate_question_dual(
-                        m2,
-                        mode2::Mode2QuestionInput {
-                            question,
-                            gold_answer: &gold,
-                            is_adversarial: adversarial,
-                            category: &label,
-                            as_of: &max_date,
-                            session_id: route_session.as_deref(),
-                        },
-                        &resp,
-                        &brief_b,
-                        facts_resp.as_ref(),
-                        None,
-                        &mut acct,
-                    )
-                };
-                if arm_facts_only.record_outcome(&label, adversarial, &facts_only_out) {
-                    failed_questions.insert((ci, qi));
-                }
                 qa_rows[qi]["mode2"]["consolidated+verbatim"] = mode2::outcome_json(&out);
-                qa_rows[qi]["mode2"]["verbatim+facts-only"] = mode2::outcome_json(&facts_only_out);
+                if let Some(facts_only_out) = facts_only {
+                    if arm_facts_only.record_outcome(&label, adversarial, &facts_only_out) {
+                        failed_questions.insert((ci, qi));
+                    }
+                    qa_rows[qi]["mode2"]["verbatim+facts-only"] = mode2::outcome_json(&facts_only_out);
+                }
             }
         }
 
@@ -925,6 +917,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         "store_bytes_total": store_bytes_total,
         "peak_rss_mb": peak_rss_kb as f64 / 1024.0,
         "citations_checked": cites_checked,
+        "unique_citations_opened": unique_opens.get(),
         "citations_ok": cites_ok,
     });
     for (k, v) in profile_compaction.json().as_object().unwrap() {
@@ -940,7 +933,9 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             arms.insert("verbatim-only".into(), { let mut v=locomo_arm_json(&arm_a); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
         }
         if m2.reader.is_some() && m2.consolidator.is_some() {
-            arms.insert("verbatim+facts-only".into(), { let mut v=locomo_arm_json(&arm_facts_only); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
+            if m2.consolidate_profile == "facts" {
+                arms.insert("verbatim+facts-only".into(), { let mut v=locomo_arm_json(&arm_facts_only); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
+            }
             arms.insert("consolidated+verbatim".into(), { let mut v=locomo_arm_json(&arm_b); v["judge_kind"]=json!(mode2::judge_kind(m2)); v });
         }
         if m2.strict_control {
