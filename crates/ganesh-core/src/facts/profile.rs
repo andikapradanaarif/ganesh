@@ -386,7 +386,7 @@ pub fn build_entity_profiles(
             row.fact.status == "active"
                 || (row.fact.status == "superseded" && row.fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u))
         })
-        .filter(|row| temporally_visible(&row.fact, as_of_epoch, include_archived))
+        .filter(|row| temporally_visible(row.fact, as_of_epoch, include_archived))
         .collect();
 
     // Step 4: nothing resolved means no profile content exists; return before
@@ -442,7 +442,7 @@ pub fn build_entity_profiles(
         let idset: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let mut by_category: HashMap<&'static str, HashMap<String, DedupedProfileFact>> = HashMap::new();
         for row in &rows {
-            let fact = &row.fact;
+            let fact = row.fact;
             let citations = &row.citations;
             let asserted_at = &row.asserted_at;
             let matched = idset.contains(fact.subject_entity_id.as_str())
@@ -450,6 +450,9 @@ pub fn build_entity_profiles(
             if !matched {
                 continue;
             }
+            let mut projected = fact.clone();
+            projected.tags.clone_from(&row.tags);
+            let fact = &projected;
             let category = category_for(fact);
             // Deduplication identity uses canonical object identity: resolved
             // entities with identical display text (Paris, France versus

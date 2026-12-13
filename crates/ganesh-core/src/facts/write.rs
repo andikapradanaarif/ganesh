@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::store::{Store, StoreError};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
 use super::ground::validate_supports;
 use super::timeline::apply_belief_revision_tx;
 
@@ -75,7 +77,14 @@ pub(crate) fn resolve_or_create_entity_tx(
     // is ASCII-only and because trailing/case differences must not fork an
     // entity merely through UNIQUE() byte comparison.
     let mut canonical_matches = Vec::new();
-    {
+    let expected_id = entity_id_for(project, &canonical_norm);
+    let direct: Option<String> = conn.query_row(
+        "SELECT canonical_name FROM entities WHERE entity_id = ?1 AND project = ?2",
+        params![expected_id, project], |r| r.get(0),
+    ).optional()?;
+    if direct.is_some_and(|name| normalize_entity_key(&name) == canonical_norm) {
+        canonical_matches.push(expected_id);
+    } else {
         let mut stmt = conn.prepare("SELECT entity_id, canonical_name FROM entities WHERE project = ?1")?;
         let rows = stmt.query_map(params![project], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -390,8 +399,14 @@ pub(crate) fn fill_missing_fact_embeddings_conn(conn: &Connection) -> Result<(),
     Ok(())
 }
 
-fn insert_supports_tx(conn: &Connection, fact_id: &str, supports: &[FactSupportInput]) -> Result<(), StoreError> {
-    for s in supports {
+fn insert_supports_tx(conn: &Connection, fact_id: &str, spec: &FactWriteSpec) -> Result<(), StoreError> {
+    for s in &spec.supports {
+        for tag in &spec.tags {
+            conn.execute(
+                "INSERT OR IGNORE INTO fact_revision_tags (fact_id, revision, tag) SELECT ?1, revision, ?2 FROM passages WHERE id = ?3",
+                params![fact_id, tag, s.passage_id],
+            )?;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO fact_supports (fact_id, passage_id, span_start, span_end, span_digest)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -408,8 +423,19 @@ fn merge_duplicate_into_fact_tx(
     object_id: Option<&str>,
     payload_hash: &str,
     now: &str,
-) -> Result<Option<String>, StoreError> {
-    insert_supports_tx(conn, &existing.fact_id, &normalized_spec.supports)?;
+) -> Result<(Option<String>, bool), StoreError> {
+    // On the first tagged merge into a legacy store, preserve its original
+    // tags on the pre-existing supports, not on the newly added revision.
+    if !existing.tags.is_empty() && !normalized_spec.tags.is_empty() && !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM fact_revision_tags WHERE fact_id = ?1)", [&existing.fact_id], |r| r.get::<_, bool>(0),
+    )? {
+        for tag in &existing.tags {
+            conn.execute("INSERT OR IGNORE INTO fact_revision_tags SELECT fs.fact_id, p.revision, ?2
+                FROM fact_supports fs JOIN passages p ON p.id = fs.passage_id WHERE fs.fact_id = ?1",
+                params![existing.fact_id, tag])?;
+        }
+    }
+    insert_supports_tx(conn, &existing.fact_id, normalized_spec)?;
     let mut merged_tags = existing.tags.clone();
     for tag in &normalized_spec.tags {
         if !merged_tags.contains(tag) {
@@ -451,12 +477,14 @@ fn merge_duplicate_into_fact_tx(
     // either change invalidates the old vector. Missing embeddings are repaired
     // from the canonical post-merge row as well, never by stamping the incoming
     // pre-merge vector onto a row whose tags/object metadata may differ.
+    let mut regenerated = false;
     if metadata_changed || existing.embedding.is_none() {
         let (_, merged_semantic) = fact_text_tx(conn, &existing.fact_id)?;
         let replacement = crate::embed::embed_batch(&[merged_semantic]).and_then(|mut vectors| {
             if vectors.len() == 1 { vectors.pop() } else { None }
         });
         if let Some(vector) = replacement {
+            regenerated = true;
             conn.execute(
                 "UPDATE facts SET embedding = ?2 WHERE fact_id = ?1",
                 params![existing.fact_id, encode_vector(&vector)],
@@ -491,7 +519,7 @@ fn merge_duplicate_into_fact_tx(
         "fact-merged",
         &format!("merged duplicate write {} into {}", normalized_spec.idempotency_key, existing.fact_id),
     )?;
-    Ok(post_merge_object_id)
+    Ok((post_merge_object_id, regenerated))
 }
 
 
@@ -581,8 +609,8 @@ fn duplicate_match(
     spec: &FactWriteSpec,
     object_id: Option<&str>,
     valid_from_epoch: i64,
-    duplicate_vector: Option<&[f32]>,
-    object_vectors: Option<&[Vec<f32>]>,
+    vectors: &[Vec<f32>],
+    indices: &HashMap<&str, usize>,
 ) -> Option<FactRow> {
     let normalized = normalize_object_text(&spec.object_text);
     let semantics = normalize_fact_semantics(&spec.fact_semantics, &spec.slot_cardinality);
@@ -603,20 +631,11 @@ fn duplicate_match(
         // open row. State slots keep the singleton contract: same-instant
         // merge plus later-date reconfirmation without swallowing an earlier
         // onset.
-        match semantics {
-            "episode" => row.valid_from_epoch == valid_from_epoch,
-            "state" => {
-                if row.valid_from_epoch == valid_from_epoch {
-                    return true;
-                }
-                row.valid_until_epoch.is_none() && valid_from_epoch > row.valid_from_epoch
-            }
-            _ => {
-                if row.valid_from_epoch == valid_from_epoch {
-                    return true;
-                }
-                row.valid_until_epoch.is_none()
-            }
+        if row.valid_from_epoch == valid_from_epoch { return true; }
+        row.valid_until_epoch.is_none() && match (semantics, row.semantics()) {
+            ("membership", "membership") => true,
+            ("state", "state") => valid_from_epoch > row.valid_from_epoch,
+            _ => false,
         }
     };
     for row in rows {
@@ -624,8 +643,9 @@ fn duplicate_match(
             return Some(row.clone());
         }
     }
-    if let (Some(newv), Some(old_vectors)) = (duplicate_vector, object_vectors) {
-        for (row, oldv) in rows.iter().zip(old_vectors.iter()) {
+    if let Some(newv) = vectors.first() {
+        for row in rows {
+            let oldv = &vectors[indices[row.object_text.as_str()]];
             if compatible(row)
                 && crate::embed::dot(newv, oldv) >= 0.92
                 && !numeric_identity_differs(&row.object_text, &spec.object_text)
@@ -643,12 +663,25 @@ fn duplicate_match(
 /// collapses the resulting O(N^2) inference storm to one inference per
 /// distinct object text per process. Entries are exact model outputs, so
 /// duplicate-matching semantics are bit-for-bit unchanged.
-pub(crate) type ObjectEmbeddingCache = std::sync::Mutex<std::collections::HashMap<(String, String), Vec<f32>>>;
-
-pub(crate) fn object_embedding_cache() -> &'static ObjectEmbeddingCache {
-    static CACHE: std::sync::OnceLock<ObjectEmbeddingCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+#[derive(Default)]
+pub(super) struct ObjectEmbeddingCache {
+    pub(super) entries: HashMap<(String, String), Vec<f32>>,
+    fifo: VecDeque<(String, String)>,
 }
+
+impl ObjectEmbeddingCache {
+    fn insert(&mut self, key: (String, String), vector: Vec<f32>) {
+        // Another writer may have filled this miss during inference.
+        if self.entries.contains_key(&key) { return; }
+        if self.entries.len() == OBJECT_EMBEDDING_CACHE_CAP {
+            self.entries.remove(&self.fifo.pop_front().expect("full FIFO"));
+        }
+        self.fifo.push_back(key.clone());
+        self.entries.insert(key, vector);
+    }
+}
+
+static OBJECT_CACHE: LazyLock<Mutex<ObjectEmbeddingCache>> = LazyLock::new(Default::default);
 
 pub(crate) const OBJECT_EMBEDDING_CACHE_CAP: usize = 8192;
 
@@ -656,21 +689,23 @@ pub(crate) const OBJECT_EMBEDDING_CACHE_CAP: usize = 8192;
 /// one deduplicated batch and inserted; the returned vectors match the input
 /// order exactly. Returns None when the embedder is unavailable or inference
 /// fails, exactly like a direct embed_batch call.
-pub(crate) fn cached_object_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+pub(super) fn cached_object_embeddings(
+    cache: &Mutex<ObjectEmbeddingCache>, model: String, texts: &[String],
+    embed: impl FnOnce(&[String]) -> Option<Vec<Vec<f32>>>,
+) -> Option<Vec<Vec<f32>>> {
     if texts.is_empty() {
         return Some(Vec::new());
     }
-    let model = crate::embed::model_hash();
     if model.is_empty() {
         return None;
     }
     let mut vectors: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
     let mut misses: Vec<String> = Vec::new();
     {
-        let cache = object_embedding_cache().lock().ok()?;
+        let cache = cache.lock().ok()?;
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (i, text) in texts.iter().enumerate() {
-            if let Some(v) = cache.get(&(model.clone(), text.clone())) {
+            if let Some(v) = cache.entries.get(&(model.clone(), text.clone())) {
                 vectors[i] = Some(v.clone());
             } else if seen.insert(text.as_str()) {
                 misses.push(text.clone());
@@ -678,23 +713,14 @@ pub(crate) fn cached_object_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>
         }
     }
     if !misses.is_empty() {
-        let embedded = crate::embed::embed_batch(&misses)?;
+        let embedded = embed(&misses)?;
         if embedded.len() != misses.len() {
             return None;
         }
-        let mut cache = object_embedding_cache().lock().ok()?;
-        if cache.len() + misses.len() > OBJECT_EMBEDDING_CACHE_CAP {
-            cache.clear();
-        }
-        let mut miss_map: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
+        let mut cache = cache.lock().ok()?;
+        let mut miss_map = HashMap::new();
         for (text, vector) in misses.iter().zip(embedded) {
-            // The cap is enforced strictly per insert: an oversized miss batch
-            // fills the cache to exactly its bound rather than overshooting
-            // it. Every vector still lands in miss_map, so the calling write
-            // is unaffected — only cross-write reuse degrades gracefully.
-            if cache.len() < OBJECT_EMBEDDING_CACHE_CAP {
-                cache.insert((model.clone(), text.clone()), vector.clone());
-            }
+            cache.insert((model.clone(), text.clone()), vector.clone());
             miss_map.insert(text.clone(), vector);
         }
         for (i, text) in texts.iter().enumerate() {
@@ -717,8 +743,9 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     if !matches!(spec.slot_cardinality.as_str(), "single" | "multi") {
         return Err(invalid_fact(format!("slot_cardinality must be single|multi, got {:?}", spec.slot_cardinality)));
     }
-    if !spec.fact_semantics.is_empty() && !matches!(spec.fact_semantics.as_str(), "state" | "membership" | "episode") {
-        return Err(invalid_fact(format!("fact_semantics must be state|membership|episode, got {:?}", spec.fact_semantics)));
+    if !matches!((spec.slot_cardinality.as_str(), spec.fact_semantics.as_str()),
+        ("single", "" | "state") | ("multi", "" | "membership" | "episode")) {
+        return Err(invalid_fact(format!("incompatible fact_semantics {:?} for {}", spec.fact_semantics, spec.slot_cardinality)));
     }
     if display_name(&spec.predicate).is_empty() {
         return Err(invalid_fact("predicate must be non-empty"));
@@ -817,14 +844,17 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         });
     }
 
-    let sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = ?2 AND status IN ('active','conflicted') AND valid_until_epoch IS NULL
-         ORDER BY valid_from_epoch DESC, authority DESC, fact_id ASC"
-    );
-    let mut stmt = tx.prepare(&sql)?;
-    let rows = stmt.query_map(params![claim_slot, normalized_spec.slot_cardinality], fact_from_row)?;
-    let current: Vec<FactRow> = rows.collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
+    let current = if normalized_spec.fact_semantics == "episode" {
+        Vec::new()
+    } else {
+        let sql = format!(
+            "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = ?2 AND status IN ('active','conflicted') AND valid_until_epoch IS NULL
+             ORDER BY valid_from_epoch DESC, authority DESC, fact_id ASC"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(params![claim_slot, normalized_spec.slot_cardinality], fact_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
 
     // A same-valid-time duplicate takes precedence over any open same-object
     // row. This matters after a value returns (Paris in January, Berlin in
@@ -851,18 +881,13 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     // inference at all. Dense object vectors are computed only when the
     // lexical pass fails, and only over the deduplicated candidate texts not
     // already cached from earlier writes.
-    let mut duplicate_target = duplicate_match(
-        &same_time,
-        &normalized_spec,
-        object_id.as_deref(),
-        valid_from_epoch,
-        None,
-        None,
-    );
-    if duplicate_target.is_none() {
-        duplicate_target = duplicate_match(&current, &normalized_spec, object_id.as_deref(), valid_from_epoch, None, None);
-    }
-    if duplicate_target.is_none() {
+    let find_duplicate = |vectors: &[Vec<f32>], indices: &HashMap<&str, usize>| {
+        [&same_time, &current].into_iter().find_map(|rows| {
+            duplicate_match(rows, &normalized_spec, object_id.as_deref(), valid_from_epoch, vectors, indices)
+        })
+    };
+    let mut duplicate_target = find_duplicate(&[], &HashMap::new());
+    if duplicate_target.is_none() && !(same_time.is_empty() && current.is_empty()) {
         // Unique-text collection is index-mapped rather than linearly scanned:
         // a large multi slot otherwise pays O(N^2) string comparisons per
         // write on top of the inference cost the cache already removed.
@@ -876,42 +901,14 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             index_of.insert(row.object_text.as_str(), all_texts.len());
             all_texts.push(row.object_text.clone());
         }
-        let all_vectors = cached_object_embeddings(&all_texts);
-        if let Some(all_vectors) = all_vectors {
-            let duplicate_vector = all_vectors.first().cloned();
-            let vector_for = |text: &str, index_of: &std::collections::HashMap<&str, usize>, vectors: &[Vec<f32>]| -> Option<Vec<f32>> {
-                index_of.get(text).and_then(|pos| vectors.get(*pos).cloned())
-            };
-            let same_time_vectors: Option<Vec<Vec<f32>>> = same_time
-                .iter()
-                .map(|row| vector_for(&row.object_text, &index_of, &all_vectors))
-                .collect();
-            let object_vectors: Option<Vec<Vec<f32>>> = current
-                .iter()
-                .map(|row| vector_for(&row.object_text, &index_of, &all_vectors))
-                .collect();
-            duplicate_target = duplicate_match(
-                &same_time,
-                &normalized_spec,
-                object_id.as_deref(),
-                valid_from_epoch,
-                duplicate_vector.as_deref(),
-                same_time_vectors.as_deref(),
-            );
-            if duplicate_target.is_none() {
-                duplicate_target = duplicate_match(
-                    &current,
-                    &normalized_spec,
-                    object_id.as_deref(),
-                    valid_from_epoch,
-                    duplicate_vector.as_deref(),
-                    object_vectors.as_deref(),
-                );
-            }
+        if let Some(vectors) = cached_object_embeddings(
+            &OBJECT_CACHE, crate::embed::model_hash(), &all_texts, crate::embed::embed_batch,
+        ) {
+            duplicate_target = find_duplicate(&vectors, &index_of);
         }
     }
     if let Some(existing) = duplicate_target {
-        let merged_object_id = merge_duplicate_into_fact_tx(
+        let (merged_object_id, regenerated) = merge_duplicate_into_fact_tx(
             &tx,
             &existing,
             &normalized_spec,
@@ -919,7 +916,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             &payload_hash,
             &now,
         )?;
-        certify_fact_embedding_watermark_tx(&tx)?;
+        if regenerated { certify_fact_embedding_watermark_tx(&tx)?; }
         tx.commit()?;
         store.note_content_mutation();
         return Ok(FactWriteReceipt {
@@ -987,12 +984,12 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         ],
     )?;
     insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &fact_id, &payload_hash)?;
-    insert_supports_tx(&tx, &fact_id, &normalized_spec.supports)?;
+    insert_supports_tx(&tx, &fact_id, &normalized_spec)?;
     let inserted = load_fact_tx(&tx, &fact_id)?.ok_or_else(|| invalid_fact("inserted fact could not be reloaded"))?;
     apply_belief_revision_tx(&tx, &inserted)?;
     refresh_fact_index_tx(&tx, &fact_id)?;
     audit_fact_tx(&tx, &fact_id, "fact-written", &format!("fact written in claim slot {claim_slot}"))?;
-    certify_fact_embedding_watermark_tx(&tx)?;
+    if fact_vector.is_some() { certify_fact_embedding_watermark_tx(&tx)?; }
     tx.commit()?;
     store.note_content_mutation();
     Ok(FactWriteReceipt {

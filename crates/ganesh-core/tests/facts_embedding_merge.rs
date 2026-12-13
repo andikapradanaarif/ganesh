@@ -2,6 +2,7 @@ use ganesh_core::facts::{sha256_span_prefix, upsert_fact, FactSupportInput, Fact
 use ganesh_core::models::Embedder;
 use ganesh_core::store::{test_single_fact_embedding, Store};
 use ganesh_core::types::ManifestEntry;
+use rusqlite::Connection;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -9,6 +10,9 @@ struct RecordingEmbedder {
     available: AtomicBool,
     texts: Mutex<Vec<String>>,
 }
+
+// The model override is process-wide in this integration test binary.
+static MODEL_LOCK: Mutex<()> = Mutex::new(());
 
 impl Embedder for RecordingEmbedder {
     fn dim(&self) -> usize {
@@ -20,11 +24,15 @@ impl Embedder for RecordingEmbedder {
             return None;
         }
         self.texts.lock().unwrap().extend(texts.iter().cloned());
-        Some(texts.iter().map(|_| vec![1.0, 2.0, 3.0]).collect())
+        Some(texts.iter().map(|text| {
+            if text.contains("Sony") { vec![1., 0., 0.] }
+            else if text.contains("snack") { vec![0., 1., 0.] }
+            else { vec![1.0, 2.0, 3.0] }
+        }).collect())
     }
 
     fn embed_query(&self, _query: &str) -> Option<Vec<f32>> {
-        Some(vec![1.0, 2.0, 3.0])
+        Some(vec![1., 0., 0.])
     }
 
     fn identity(&self) -> String {
@@ -67,6 +75,7 @@ fn write_spec(key: &str, tags: &[&str], passage_id: &str, text: &str) -> FactWri
 
 #[test]
 fn tag_merge_embeds_post_merge_text_and_unavailable_inference_nulls_vector() {
+    let _guard = MODEL_LOCK.lock().unwrap();
     let backend = Arc::new(RecordingEmbedder { available: AtomicBool::new(true), texts: Mutex::new(Vec::new()) });
     ganesh_core::models::install_embedder(backend.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -153,4 +162,58 @@ fn tag_merge_embeds_post_merge_text_and_unavailable_inference_nulls_vector() {
     };
     assert_eq!(initial_merge_shape.len(), 1);
     assert_eq!(initial_merge_shape[0], merge_text[0], "initial insert and duplicate merge must use the identical canonical semantic string byte-for-byte");
+}
+
+#[test]
+fn legacy_duplicate_cannot_certify_an_untouched_vector() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    let backend = Arc::new(RecordingEmbedder { available: AtomicBool::new(true), texts: Mutex::default() });
+    ganesh_core::models::install_embedder(backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let mut store = Store::open(&path).unwrap();
+    let text = "Alice lives in Paris.";
+    let mut e = entry("legacy");
+    e.sha256 = ganesh_core::citation::sha256_hex(text.as_bytes());
+    e.bytes = text.len() as u64;
+    store.import_snapshot(&e, text.as_bytes()).unwrap();
+    let passages = ganesh_core::store::revision_passages(&store, "legacy");
+    let mut spec = write_spec("first", &[], &passages[0].0, &passages[0].2);
+    upsert_fact(&mut store, &spec).unwrap();
+    let conn = Connection::open(path).unwrap();
+    assert_eq!(conn.execute("DELETE FROM kv_meta WHERE key='fact_embed_text'", []).unwrap(), 1);
+    backend.texts.lock().unwrap().clear();
+    spec.idempotency_key = "second".into();
+    assert_eq!(upsert_fact(&mut store, &spec).unwrap().status, "merged");
+    assert!(backend.texts.lock().unwrap().is_empty());
+    assert_eq!(conn.query_row("SELECT count(*) FROM kv_meta WHERE key='fact_embed_text'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn domain_tools_survive_preference_crowding() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    ganesh_core::models::install_embedder(Arc::new(RecordingEmbedder { available: AtomicBool::new(true), texts: Mutex::default() }));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("tools.db")).unwrap();
+    let text = "Alice lives in Paris.";
+    let mut e = entry("tools");
+    e.sha256 = ganesh_core::citation::sha256_hex(text.as_bytes());
+    e.bytes = text.len() as u64;
+    store.import_snapshot(&e, text.as_bytes()).unwrap();
+    let passages = ganesh_core::store::revision_passages(&store, "tools");
+    let mut spec = write_spec("tools", &[], &passages[0].0, &passages[0].2);
+    spec.subject = "User".into();
+    spec.slot_cardinality = "multi".into();
+    let gear = ["Sony A7R IV camera", "Sony 24-70mm f/2.8 lens"];
+    for i in 0..27 {
+        spec.idempotency_key = format!("item-{i}");
+        spec.predicate = if i < 25 { "prefers" } else { "uses_tool" }.into();
+        spec.object_text = if i < 25 { format!("snack {i}") } else { gear[i - 25].into() };
+        upsert_fact(&mut store, &spec).unwrap();
+    }
+    let query = "Can you suggest accessories for my photography setup?";
+    let result = ganesh_core::facts::search_facts(&store, &["alpha".into()], query, "2026-01-02", "", false, 14).unwrap();
+    for item in gear {
+        assert!(result.facts.iter().any(|f| f.object == item));
+    }
 }

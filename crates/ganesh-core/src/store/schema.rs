@@ -260,6 +260,13 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_entity_aliases_lookup ON entity_aliases(project, alias_norm);
              CREATE INDEX IF NOT EXISTS idx_facts_project_hot ON facts(project, staleness_tier, status);
              CREATE INDEX IF NOT EXISTS idx_facts_slot ON facts(claim_slot, status, valid_from_epoch);
+             CREATE TABLE IF NOT EXISTS fact_revision_tags (
+               fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               revision TEXT NOT NULL,
+               tag TEXT NOT NULL,
+               PRIMARY KEY (fact_id, revision, tag)
+             );
+             CREATE INDEX IF NOT EXISTS idx_fact_revision_tags_fact ON fact_revision_tags(fact_id);
              CREATE INDEX IF NOT EXISTS idx_facts_slot_card ON facts(claim_slot, slot_cardinality, valid_from_epoch);
              CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject_entity_id, status);
              CREATE INDEX IF NOT EXISTS idx_facts_object ON facts(object_entity_id);

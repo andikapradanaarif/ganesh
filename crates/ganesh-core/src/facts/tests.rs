@@ -1,5 +1,5 @@
 use super::*;
-use super::write::{object_embedding_cache, OBJECT_EMBEDDING_CACHE_CAP};
+use std::sync::Mutex;
 use crate::store::{citation_token_for_revision, delete_revision, revoke, Store};
 use crate::types::ManifestEntry;
 use rusqlite::params;
@@ -1551,48 +1551,60 @@ fn fact_entity_lookup_uses_object_index() {
 
 #[test]
 fn object_embedding_cache_deduplicates_misses_and_enforces_cap() {
-    // The cache is behaviorally transparent: repeated texts in one batch are
-    // embedded once and copied per position, and a full cache never
-    // overshoots its cap while still returning correct vectors to the caller.
-    if !crate::embed::available() {
-        eprintln!("embedder unavailable; skipping cache test");
-        return;
-    }
-    let model = crate::embed::model_hash();
-    assert!(!model.is_empty());
-    let tag = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-    let alpha = format!("cachetest-alpha-{tag}");
-    let beta = format!("cachetest-beta-{tag}");
-    let texts = vec![alpha.clone(), alpha.clone(), beta.clone(), alpha.clone()];
-    let vectors = cached_object_embeddings(&texts).expect("embedder available");
-    assert_eq!(vectors.len(), 4);
-    assert_eq!(vectors[0], vectors[1], "same text same vector");
-    assert_eq!(vectors[0], vectors[3], "same text same vector");
-    assert_ne!(vectors[0], vectors[2], "distinct texts embed distinctly");
-    // A second call must serve every position from the cache with identical
-    // bytes — cross-write reuse is exact, never approximate.
-    let cached = cached_object_embeddings(&texts).expect("embedder available");
-    assert_eq!(vectors, cached);
+    let cache = Mutex::new(ObjectEmbeddingCache::default());
+    let mut batches = Vec::new();
+    let mut lookup = |texts: &[String]| {
+        cached_object_embeddings(&cache, "recording".into(), texts, |batch| {
+            batches.push(batch.to_vec());
+            Some(batch.iter().map(|t| vec![t.parse::<f32>().unwrap()]).collect())
+        }).unwrap()
+    };
+    let texts = ["0".into(), "1".into(), "0".into()];
+    assert_eq!(lookup(&texts), [vec![0.], vec![1.], vec![0.]]);
+    lookup(&texts);
+    let fill: Vec<_> = (2..=OBJECT_EMBEDDING_CACHE_CAP).map(|i| i.to_string()).collect();
+    lookup(&fill);
+    assert_eq!(cache.lock().unwrap().entries.len(), 8192);
+    lookup(&texts);
+    assert_eq!(batches, [vec!["0".to_string(), "1".into()], fill, vec!["0".into()]]);
+}
 
-    // Cap enforcement: pre-fill the cache to exactly its bound with dummy
-    // entries under the live model hash. A fresh text must still return its
-    // vector (via the miss batch) while the cache never grows past the cap.
-    {
-        let mut cache = object_embedding_cache().lock().unwrap();
-        cache.clear();
-        for i in 0..OBJECT_EMBEDDING_CACHE_CAP {
-            cache.insert((model.clone(), format!("cachetest-fill-{tag}-{i}")), vec![0.0f32; 4]);
-        }
-        assert_eq!(cache.len(), OBJECT_EMBEDDING_CACHE_CAP);
+#[test]
+fn tag_projection_tracks_revision_revocation() {
+    let (_d, mut store) = test_store();
+    for rev in ["a", "b"] {
+        imp(&mut store, entry(rev, rev, "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (id, text) = passage(&store, rev);
+        let mut f = spec(rev, "Paris", "single", "2026-01-01", vec![support(&id, &text, "Paris")]);
+        f.tags = vec![rev.into()];
+        upsert_fact(&mut store, &f).unwrap();
     }
-    let fresh = format!("cachetest-fresh-{tag}");
-    let out = cached_object_embeddings(std::slice::from_ref(&fresh)).expect("embedder available");
-    assert_eq!(out.len(), 1);
-    assert!(out[0].iter().any(|v| *v != 0.0), "fresh text receives its real embedding, not a dummy");
-    {
-        let mut cache = object_embedding_cache().lock().unwrap();
-        assert_eq!(cache.len(), OBJECT_EMBEDDING_CACHE_CAP, "strict cap: a full cache never overshoots");
-        assert!(!cache.contains_key(&(model.clone(), fresh)), "insert skipped at cap");
-        cache.clear();
+    let check = |expected: &[&str]| {
+        let hits = search_facts(&store, &projects(), "Alice", "2026-02-01", "", false, 5).unwrap();
+        assert_eq!(hits.facts[0].tags, expected);
+        let profiles = profile::build_entity_profiles(&store, &projects(), "Alice", "2026-02-01", "", false, 5).unwrap();
+        assert_eq!(profiles.entity_profiles[0].categories[0].items[0].tags, expected);
+    };
+    check(&["a", "b"]);
+    revoke(&store, "b", "alpha").unwrap();
+    check(&["a"]);
+}
+
+#[test]
+fn mixed_episode_membership_never_merges_across_dates() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r", "a", "alpha", "2026-01-01"), "Alice visited Paris.");
+    let (id, text) = passage(&store, "r");
+    let mut f = spec("bad", "Paris", "multi", "2026-01-01", vec![support(&id, &text, "Paris")]);
+    for (card, semantics) in [("single", "episode"), ("single", "membership"), ("multi", "state")] {
+        f.slot_cardinality = card.into();
+        f.fact_semantics = semantics.into();
+        assert!(upsert_fact(&mut store, &f).is_err());
+    }
+    for (i, semantics) in ["episode", "membership", "episode"].into_iter().enumerate() {
+        f.idempotency_key = format!("mixed-{i}");
+        f.valid_from = Some(format!("2026-01-0{}", i + 1));
+        f.fact_semantics = semantics.into();
+        assert_eq!(upsert_fact(&mut store, &f).unwrap().status, "inserted");
     }
 }
