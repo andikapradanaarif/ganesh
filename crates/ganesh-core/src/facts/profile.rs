@@ -16,7 +16,9 @@ use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
 
 type ScoredProfileFact = (f64, FactRow, Vec<String>, String, usize);
-type DedupedProfileFact = (FactRow, Vec<String>, String);
+/// (fact with caller-visible tags, citations, asserted_at, visible semantic
+/// text when it differs from the stored embedding's durable tag union)
+type DedupedProfileFact = (FactRow, Vec<String>, String, Option<String>);
 type CategoryFacts = HashMap<&'static str, Vec<ScoredProfileFact>>;
 
 /// SQLite's bound-parameter limit is 999 in modern builds; chunk well below
@@ -380,15 +382,37 @@ pub fn profile_snapshot(
     }
     for child in linked.values().flatten() { primary.remove(child); }
     entities.retain(|e| primary.contains(&e.id));
-    let mut rows = Vec::new();
+    let mut rows: Vec<DedupedProfileFact> = Vec::new();
+    let mut withdrawn: Vec<(usize, Vec<String>)> = Vec::new();
     for mut fact in facts {
         if !ids.contains(&fact.subject_entity_id) && !fact.object_entity_id.as_ref().is_some_and(|id| ids.contains(id)) { continue; }
         if let Some((tags, citations, asserted)) = visible.remove(&fact.fact_id) {
+            // A withdrawn tag must not keep pulling this fact through the
+            // stored tag-union embedding. Rows whose visible projection
+            // differs carry their caller-visible semantic text so ranking can
+            // embed exactly what the caller may see — and rows whose
+            // projection is the full union reuse the stored vector for free.
+            if tags != fact.tags {
+                withdrawn.push((rows.len(), tags.clone()));
+            }
             fact.tags = tags;
-            rows.push((fact, citations, asserted));
+            rows.push((fact, citations, asserted, None));
         }
     }
-    let names = entity_names(store, &rows.iter().map(|r| r.0.subject_entity_id.clone()).collect::<Vec<_>>())?;
+    let mut names_needed: Vec<String> = rows.iter().map(|r| r.0.subject_entity_id.clone()).collect();
+    names_needed.extend(rows.iter().filter_map(|r| r.0.object_entity_id.clone()));
+    let names = entity_names(store, &names_needed)?;
+    // Resolve the visible semantic texts now that names are loaded. This is
+    // string construction only; the neural embedding itself happens off-lock
+    // during ranking.
+    for (index, tags) in withdrawn {
+        let row = &mut rows[index];
+        let subject = names.get(&row.0.subject_entity_id).cloned().unwrap_or_default();
+        let object_entity = row.0.object_entity_id.as_deref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
+        row.3 = Some(super::write::canonical_fact_semantic_text(
+            &subject, &row.0.predicate, &row.0.object_text, &object_entity, &tags,
+        ));
+    }
     Ok(ProfileSnapshot { query: query.into(), as_of: as_of.into(), entities, linked, names, rows })
 }
 
@@ -404,6 +428,21 @@ fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> Enti
     if rows.is_empty() || entities.is_empty() { return insufficient(query, as_of); }
     let qwords = norm_words(query);
     let qvec = crate::embed::embed_query(query);
+    // Embed every withdrawn-tag visible semantic text once for the whole
+    // snapshot rather than per entity: the same fact can appear in several
+    // linked profiles, and inference cost must never multiply with fan-out.
+    let mut visible_vectors: HashMap<String, Vec<f32>> = HashMap::new();
+    if qvec.is_some() {
+        let texts: Vec<(&str, &str)> = rows.iter().filter_map(|r| r.3.as_deref().map(|t| (r.0.fact_id.as_str(), t))).collect();
+        let batch: Vec<String> = texts.iter().map(|(_, t)| t.to_string()).collect();
+        if let Some(vectors) = crate::embed::embed_batch(&batch) {
+            if vectors.len() == texts.len() {
+                for ((fact_id, _), vector) in texts.iter().zip(vectors) {
+                    visible_vectors.insert(fact_id.to_string(), vector);
+                }
+            }
+        }
+    }
     let max_facts = max_facts_per_entity.clamp(1, 200);
     let mut profiles = Vec::new();
 
@@ -411,7 +450,7 @@ fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> Enti
         let mut idset = HashSet::from([primary.id.as_str()]);
         idset.extend(linked.get(&primary.id).into_iter().flatten().map(String::as_str));
         let mut by_category: HashMap<&'static str, HashMap<String, DedupedProfileFact>> = HashMap::new();
-        for (fact, citations, asserted_at) in &rows {
+        for (fact, citations, asserted_at, visible_semantic) in &rows {
             let matched = idset.contains(fact.subject_entity_id.as_str())
                 || fact.object_entity_id.as_deref().is_some_and(|id| idset.contains(id));
             if !matched {
@@ -437,8 +476,9 @@ fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> Enti
             let entry = by_category.entry(category).or_default();
             entry
                 .entry(key)
-                .and_modify(|(old, old_cites, old_asserted)| {
+                .and_modify(|(old, old_cites, old_asserted, old_semantic)| {
                     if fact.valid_from_epoch > old.valid_from_epoch {
+                        *old_semantic = visible_semantic.clone();
                         let mut merged = old_cites.clone();
                         for token in citations {
                             if !merged.contains(token) {
@@ -461,7 +501,7 @@ fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> Enti
                         }
                     }
                 })
-                .or_insert_with(|| (fact.clone(), citations.clone(), asserted_at.clone()));
+                .or_insert_with(|| (fact.clone(), citations.clone(), asserted_at.clone(), visible_semantic.clone()));
         }
 
         // Apply the caller's bound per entity, not per category. Query-relevant
@@ -469,16 +509,25 @@ fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> Enti
         // category and orders entries chronologically.
         let mut scored: Vec<(f64, &'static str, FactRow, Vec<String>, String)> = Vec::new();
         for (name, facts) in by_category {
-            for (fact, citations, asserted_at) in facts.into_values() {
+            for (fact, citations, asserted_at, visible_semantic) in facts.into_values() {
                 let mut words = norm_words(&fact.predicate.replace('_', " "));
                 words.extend(norm_words(&fact.object_text));
                 words.extend(fact.tags.iter().cloned());
                 let lexical = words.intersection(&qwords).count() as f64;
-                let dense = qvec
-                    .as_deref()
-                    .zip(fact.embedding.as_deref())
-                    .map(|(qv, blob)| crate::embed::dot_le_bytes(qv, blob).max(0.0) as f64 * 6.0)
-                    .unwrap_or(0.0);
+                let dense = match visible_semantic {
+                    // Withdrawn-tag row: the stored union vector is never
+                    // consulted; only the caller-visible embedding counts.
+                    Some(_) => qvec
+                        .as_deref()
+                        .zip(visible_vectors.get(&fact.fact_id))
+                        .map(|(qv, vector)| crate::embed::dot(qv, vector).max(0.0) as f64 * 6.0)
+                        .unwrap_or(0.0),
+                    None => qvec
+                        .as_deref()
+                        .zip(fact.embedding.as_deref())
+                        .map(|(qv, blob)| crate::embed::dot_le_bytes(qv, blob).max(0.0) as f64 * 6.0)
+                        .unwrap_or(0.0),
+                };
                 scored.push((lexical + dense, name, fact, citations, asserted_at));
             }
         }

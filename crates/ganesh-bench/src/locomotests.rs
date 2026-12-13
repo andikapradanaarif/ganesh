@@ -11,6 +11,30 @@
     }
 
     #[test]
+    fn locomo_consolidation_failure_exits_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = json!([{
+            "sample_id":"convtest",
+            "conversation":{
+                "speaker_a":"Alice","speaker_b":"Bob",
+                "session_1_date_time":"1:56 pm on 8 May, 2023",
+                "session_1":[{"speaker":"Alice","text":"I bought a red bicycle on May 8.","dia_id":"D1"}]
+            },
+            "qa":[{"question":"What color bicycle did Alice buy?","category":1,"evidence":["D1"],"answer":"red"}]
+        }]);
+        let data = dir.path().join("loco.json");
+        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+        let failing = write_exe(dir.path(), "failproc.py", "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nsys.exit(1)\n");
+        let runtime = Mode2Runtime {
+            consolidator: Some(Transport::Command(failing)),
+            consolidate_profile: "coding".into(),
+            ..Default::default()
+        };
+        let out = dir.path().join("fail.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out.to_str().unwrap(), "", &runtime), 3, "consolidation failure must exit INCOMPLETE");
+    }
+
+    #[test]
     fn blip_caption_is_preserved_verbatim_in_turn_text() {
         let turn = json!({"text":"Look at this.", "blip_caption":"a red kite over the beach"});
         let body = turn_text_with_blip(&turn);

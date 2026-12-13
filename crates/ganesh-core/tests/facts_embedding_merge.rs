@@ -249,3 +249,80 @@ fn cold_episode_embeds_only_canonical_text_after_500_occurrences() {
     }
     assert_eq!(*backend.texts.lock().unwrap(), ["Alice visited Paris 500 []"]);
 }
+
+/// Embedder whose geometry makes the withdrawn tag the ONLY dense bridge:
+/// any text containing "zebra" embeds parallel to a "zebra" query, everything
+/// else is orthogonal. If the stored union vector were ever reused after
+/// revocation, the fact would be recalled with cosine 1.0; the caller-visible
+/// recompute is orthogonal and contributes nothing.
+struct RevocationEmbedder {
+    texts: Mutex<Vec<String>>,
+}
+
+impl Embedder for RevocationEmbedder {
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        self.texts.lock().unwrap().extend(texts.iter().cloned());
+        Some(
+            texts
+                .iter()
+                .map(|text| if text.contains("zebra") { vec![1., 0., 0.] } else { vec![0., 1., 0.] })
+                .collect(),
+        )
+    }
+
+    fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
+        Some(if query.contains("zebra") { vec![1., 0., 0.] } else { vec![0., 0., 1.] })
+    }
+
+    fn identity(&self) -> String {
+        "revocation-embedder-v1".to_string()
+    }
+}
+
+#[test]
+fn revoked_tag_never_pulls_fact_through_stale_dense_union_vector() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    let backend = Arc::new(RevocationEmbedder { texts: Mutex::default() });
+    ganesh_core::models::install_embedder(backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("revoke.db")).unwrap();
+    let text = "Alice lives in Paris.";
+    for rev in ["rev-a", "rev-b"] {
+        let mut e = entry(rev);
+        e.sha256 = ganesh_core::citation::sha256_hex(text.as_bytes());
+        e.bytes = text.len() as u64;
+        store.import_snapshot(&e, text.as_bytes()).unwrap();
+    }
+    let pa = ganesh_core::store::revision_passages(&store, "rev-a");
+    let pb = ganesh_core::store::revision_passages(&store, "rev-b");
+    upsert_fact(&mut store, &write_spec("rz-a", &["sports"], &pa[0].0, &pa[0].2)).unwrap();
+    assert_eq!(upsert_fact(&mut store, &write_spec("rz-b", &["zebra"], &pb[0].0, &pb[0].2)).unwrap().status, "merged");
+
+    // Control: while both revisions are eligible the union vector legitimately
+    // recalls the fact for the tag query.
+    let before = ganesh_core::facts::search_facts(&store, &["alpha".into()], "zebra", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(before.facts.len(), 1, "eligible tag bridge must recall before revocation: {before:?}");
+
+    ganesh_core::store::revoke(&store, "rev-b", "alpha").unwrap();
+    backend.texts.lock().unwrap().clear();
+    let after = ganesh_core::facts::search_facts(&store, &["alpha".into()], "zebra", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(after.status, "insufficient_context");
+    assert!(after.facts.is_empty(), "revoked tag leaked through dense recall: {after:?}");
+    // The stored union vector embeds parallel to the query (cosine 1.0), so
+    // this empty result is impossible unless the read path recomputed the
+    // caller-visible vector. Prove that recompute happened over exactly the
+    // visible projection: "sports" present, "zebra" absent.
+    let embedded: Vec<String> = backend.texts.lock().unwrap().clone();
+    assert!(
+        embedded.iter().any(|t| t.contains("sports") && !t.contains("zebra") && t.starts_with("Alice lives in Paris")),
+        "read path must embed the caller-visible semantic text on the fly; saw {embedded:?}"
+    );
+
+    let sports = ganesh_core::facts::search_facts(&store, &["alpha".into()], "sports", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(sports.facts.len(), 1);
+    assert_eq!(sports.facts[0].tags, vec!["sports"]);
+}

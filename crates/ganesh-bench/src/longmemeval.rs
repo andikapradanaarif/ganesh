@@ -14,8 +14,6 @@ use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
 use std::time::Instant;
 
-const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
-const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v6";
 
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
@@ -482,7 +480,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             Some(crate::mode2::Transport::OpenAi { url, model, .. }) => format!("openai:{url}:{model}"),
             None => "none".to_string(),
         };
-        let cache_material = format!("{CONSOLIDATED_CACHE_WRITE_VERSION}|{FACTS_EXTRACTOR_PROMPT_VERSION}|{cache_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
+        let cache_material = format!("{}|{}|{cache_key}|{}|{}|{}", benchutil::CONSOLIDATED_CACHE_WRITE_VERSION, benchutil::FACTS_EXTRACTOR_PROMPT_VERSION, m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
         let chash = ganesh_core::citation::sha256_hex(cache_material.as_bytes());
         let ckey = format!("{}.facts-{}.db", cache_key, &chash[..16]);
         let consolidated_cache = if cache_dir.is_empty() || m2.consolidate_profile != "facts" { None } else { Some(std::path::PathBuf::from(cache_dir).join(&ckey)) };
@@ -724,7 +722,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 cites_ok += o2;
                 let gold = answer_text(&q["answer"]);
                 let resp2_status = resp2["status"].as_str().unwrap_or("error");
-                let resp2_valid = matches!(resp2_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let resp2_valid = benchutil::retrieval_valid(resp2_status, c2, o2);
+                let mut fact_citations = (0usize, 0usize);
                 let facts_resp = if m2.consolidate_profile == "facts" {
                     let tf = std::time::Instant::now();
                     let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate));
@@ -732,11 +731,12 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     fact_lat_all.push(fact_ms);
                     bundle_ms += fact_ms;
                     let (fc, fo) = benchutil::verify_fact_citations(&mut citations, &fr);
+                    fact_citations = (fc, fo);
                     cites_checked += fc;
                     cites_ok += fo;
                     Some(fr)
                 } else { None };
-                let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
+                let facts_valid = facts_resp.as_ref().map(|fr| benchutil::retrieval_valid(fr["status"].as_str().unwrap_or("error"), fact_citations.0, fact_citations.1)).unwrap_or(true);
                 // Profile attachment is intent-gated: aggregate questions
                 // (list/count, comparison, preference, current state) gain a
                 // cross-session supplement, while narrow single/temporal
@@ -1075,6 +1075,34 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
         assert!(r2["mode2"]["arms"]["strict-verbatim"].is_object(), "strict control arm reported");
         assert!(r2["mode2"]["arms"]["full-context-control"].is_object(), "full-context control arm reported");
     }
+    #[test]
+    fn longmemeval_consolidation_failure_exits_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = json!([{
+            "question_id":"q1","question_type":"single-session-user","question":"What drink does the user like?",
+            "answer":"mint tea","question_date":"2023/05/08 (Mon) 10:00","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+            "answer_session_ids":["s1"],
+            "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+        }]);
+        let data = dir.path().join("lme.json");
+        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+        let failing = dir.path().join("failproc.py");
+        std::fs::write(&failing, "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nsys.exit(1)\n").unwrap();
+        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reader_path = dir.path().join("reader.py");
+        std::fs::write(&reader_path, "#!/usr/bin/env python3\nimport sys,json\njson.load(sys.stdin)\nprint(json.dumps({'answer':'mint tea','abstained':False}))\n").unwrap();
+        std::fs::set_permissions(&reader_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = Mode2Runtime {
+            reader: Some(Transport::Command(reader_path.to_string_lossy().to_string())),
+            judge: Some(JudgeTransport::Exact),
+            consolidator: Some(Transport::Command(failing.to_string_lossy().to_string())),
+            consolidate_profile: "coding".into(),
+            ..Default::default()
+        };
+        let out = dir.path().join("fail.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 1, out.to_str().unwrap(), "", &runtime), 3, "consolidation failure must exit INCOMPLETE");
+    }
+
     #[test]
     fn stratified_sample_reaches_requested_target_deterministically() {
         let mut data = Vec::new();

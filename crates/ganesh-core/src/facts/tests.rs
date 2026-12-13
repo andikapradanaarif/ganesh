@@ -263,6 +263,47 @@ fn rebuild_index_preserves_durable_facts_and_rebuilds_only_derived_state() {
 }
 
 #[test]
+fn rebuild_and_reimport_keep_byte_identical_index_and_embedding_inputs() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "r1");
+    let mut f1 = spec("k1", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    f1.tags = vec!["zebra".into()];
+    let first = upsert_fact(&mut store, &f1).unwrap();
+    imp(&mut store, entry("r2", "a", "alpha", "2026-01-02"), "Alice lives in Paris, indeed.");
+    let (pid2, text2) = passage(&store, "r2");
+    let mut f2 = spec("k2", "Paris", "single", "2026-01-02", vec![support(&pid2, &text2, "Alice lives in Paris")]);
+    f2.tags = vec!["sports".into()];
+    upsert_fact(&mut store, &f2).unwrap();
+    // Scramble insertion order so the union embedding input depends on the
+    // canonical ordering rule, not on accident of insertion.
+    store.conn.execute("UPDATE fact_revision_tags SET tag = 'aaa-scramble' WHERE fact_id = ?1 AND tag = 'zebra'", params![first.fact_id]).unwrap();
+    store.conn.execute("UPDATE fact_revision_tags SET tag = 'zebra' WHERE fact_id = ?1 AND tag = 'aaa-scramble'", params![first.fact_id]).unwrap();
+
+    let before = fact_text_tx(&store.conn, &first.fact_id).unwrap();
+    let before_embedding: Option<Vec<u8>> = store.conn.query_row("SELECT embedding FROM facts WHERE fact_id = ?1", params![first.fact_id], |r| r.get(0)).unwrap();
+    let before_fts: String = store.conn.query_row("SELECT index_text FROM facts_fts WHERE fact_id = ?1", params![first.fact_id], |r| r.get(0)).unwrap();
+
+    store.rebuild_index().unwrap();
+    // Idempotent reimport must not disturb durable fact state either.
+    let mut e = entry("r1", "a", "alpha", "2026-01-01");
+    let text1 = "Alice lives in Paris.";
+    e.sha256 = crate::citation::sha256_hex(text1.as_bytes());
+    e.bytes = text1.len() as u64;
+    let again = store.import_snapshot(&e, text1.as_bytes()).unwrap();
+    assert!(matches!(again, crate::store::ImportOutcome::AlreadyPresent { .. }));
+    store.rebuild_index().unwrap();
+
+    let after = fact_text_tx(&store.conn, &first.fact_id).unwrap();
+    let after_embedding: Option<Vec<u8>> = store.conn.query_row("SELECT embedding FROM facts WHERE fact_id = ?1", params![first.fact_id], |r| r.get(0)).unwrap();
+    let after_fts: String = store.conn.query_row("SELECT index_text FROM facts_fts WHERE fact_id = ?1", params![first.fact_id], |r| r.get(0)).unwrap();
+    assert_eq!(before, after, "canonical index inputs must be byte-identical across rebuild and reimport");
+    assert_eq!(before_embedding, after_embedding, "durable embeddings are never rewritten by a rebuild");
+    assert_eq!(before_fts, after_fts);
+    assert!(!after_fts.contains("zebra") && !after_fts.contains("sport"), "tags stay out of the durable FTS row");
+}
+
+#[test]
 fn stale_archiving_hides_hot_reads_but_never_deletes_history() {
     let (_d, mut store) = test_store();
     imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
@@ -1596,6 +1637,129 @@ fn tag_projection_tracks_revision_revocation() {
     check(&["a", "b"]);
     revoke(&store, "b", "alpha").unwrap();
     check(&["a"]);
+}
+
+#[test]
+fn revoked_tag_leaves_no_lexical_or_dense_recall_residue() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ra", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("rb", "b", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pa, ta) = passage(&store, "ra");
+    let (pb, tb) = passage(&store, "rb");
+    let mut fa = spec("res-a", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Paris")]);
+    fa.tags = vec!["sports".into()];
+    upsert_fact(&mut store, &fa).unwrap();
+    let mut fb = spec("res-b", "Paris", "single", "2026-01-01", vec![support(&pb, &tb, "Paris")]);
+    fb.tags = vec!["zebra".into()];
+    assert_eq!(upsert_fact(&mut store, &fb).unwrap().status, "merged");
+
+    // Control: while both revisions are eligible, the contributed tag is a
+    // legitimate recall bridge.
+    let before = search_facts(&store, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(before.facts.len(), 1, "eligible tag must recall before revocation: {before:?}");
+    assert_eq!(before.facts[0].tags, vec!["sports", "zebra"]);
+
+    revoke(&store, "rb", "alpha").unwrap();
+    // The withdrawn tag must not recall the fact through ANY channel: it is
+    // absent from FTS (invariant content only), absent from the caller-visible
+    // tag projection, and the dense vector is recomputed without it rather
+    // than reused from the stale durable union.
+    let after = search_facts(&store, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(after.status, "insufficient_context");
+    assert!(after.facts.is_empty(), "revoked tag leaked into recall: {after:?}");
+
+    let sports = search_facts(&store, &projects(), "sports", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(sports.facts.len(), 1, "surviving tag must still recall: {sports:?}");
+    assert_eq!(sports.facts[0].tags, vec!["sports"]);
+    assert_eq!(sports.facts[0].object, "Paris");
+}
+
+#[test]
+fn conflicted_singleton_reconfirmation_inserts_resolution_boundary() {
+    for (object, key) in [("Paris", "r-paris"), ("Berlin", "r-berlin"), ("Rome", "r-rome")] {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("conf", "conflict", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin.");
+        imp(&mut store, entry("reso", "resolution", "alpha", "2026-01-02"), "Alice lives in Paris. Alice lives in Berlin. Alice lives in Rome.");
+        let (pc, tc) = passage(&store, "conf");
+        let (pr, tr) = passage(&store, "reso");
+        upsert_fact(&mut store, &spec("c-paris", "Paris", "single", "2026-01-01", vec![support(&pc, &tc, "Alice lives in Paris.")])).unwrap();
+        upsert_fact(&mut store, &spec("c-berlin", "Berlin", "single", "2026-01-01", vec![support(&pc, &tc, "Alice lives in Berlin.")])).unwrap();
+        let receipt = upsert_fact(&mut store, &spec(key, object, "single", "2026-01-02", vec![support(&pr, &tr, format!("Alice lives in {object}.").as_str())])).unwrap();
+        assert_eq!(receipt.status, "inserted", "reconfirming one side of an open conflict must insert a new boundary, not reinforce the conflict");
+
+        let current = search_facts(&store, &projects(), "Alice lives_in", "2026-01-12", "", false, 10).unwrap();
+        assert_eq!(current.status, "ok", "conflict must be resolved at the boundary: {current:?}");
+        assert_eq!(current.facts.len(), 1);
+        assert_eq!(current.facts[0].object, object);
+        assert_eq!(current.facts[0].status, "active");
+
+        // Historical truth is immutable: at the conflicted instant the read
+        // still surfaces both contradicting beliefs.
+        let historical = search_facts(&store, &projects(), "Alice lives_in", "2026-01-01", "", false, 10).unwrap();
+        assert_eq!(historical.status, "conflicting_evidence");
+        assert_eq!(historical.facts.len(), 2);
+    }
+}
+
+#[test]
+fn unambiguous_active_singleton_reconfirmation_still_merges() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "r");
+    upsert_fact(&mut store, &spec("p1", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Paris")])).unwrap();
+    let receipt = upsert_fact(&mut store, &spec("p2", "Paris", "single", "2026-01-02", vec![support(&pid, &text, "Paris")])).unwrap();
+    assert_eq!(receipt.status, "merged", "ordinary active reconfirmation must keep merging");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1);
+}
+
+#[test]
+fn same_date_mixed_episode_membership_is_insertion_order_independent() {
+    for order in [["mem-1", "epi-1", "mem-2"], ["epi-1", "mem-1", "mem-2"]] {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("r", "a", "alpha", "2026-01-01"), "Alice likes Paris.");
+        let (pid, text) = passage(&store, "r");
+        let writes = [
+            ("mem-1", "membership", "2026-01-01"),
+            ("epi-1", "episode", "2026-01-01"),
+            ("mem-2", "membership", "2026-01-02"),
+        ];
+        for key in order {
+            let (_, semantics, valid_from) = writes.iter().find(|(k, _, _)| k == &key).unwrap();
+            let mut f = spec(key, "Paris", "multi", valid_from, vec![support(&pid, &text, "Paris")]);
+            f.fact_semantics = semantics.to_string();
+            upsert_fact(&mut store, &f).unwrap();
+        }
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 2, "order {order:?} must converge on one membership row plus one episode row");
+    }
+}
+
+#[test]
+fn untagged_merge_into_legacy_tagged_fact_preserves_provenance() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("la", "legacy-a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("lb", "legacy-b", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pa, ta) = passage(&store, "la");
+    let (pb, tb) = passage(&store, "lb");
+    let mut fa = spec("legacy-a", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Paris")]);
+    fa.tags = vec!["legacy".into()];
+    upsert_fact(&mut store, &fa).unwrap();
+    // Simulate a pre-provenance store: the durable union exists but no
+    // per-revision rows were ever recorded.
+    store.conn.execute("DELETE FROM fact_revision_tags", []).unwrap();
+
+    // An UNTAGGED duplicate merge must still backfill the legacy provenance
+    // onto the pre-existing supports before adding its own.
+    let fb = spec("legacy-b", "Paris", "single", "2026-01-01", vec![support(&pb, &tb, "Paris")]);
+    assert_eq!(upsert_fact(&mut store, &fb).unwrap().status, "merged");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM fact_revision_tags"), 1, "legacy tags must be materialized onto pre-existing supports");
+
+    // Revoking the revision that contributed the tag withdraws it entirely:
+    // the surviving revision contributed no tags, so the read projection is
+    // empty rather than the legacy durable union.
+    revoke(&store, "la", "alpha").unwrap();
+    let out = search_facts(&store, &projects(), "Alice lives_in", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(out.facts.len(), 1);
+    assert_eq!(out.facts[0].tags, Vec::<String>::new(), "surviving untagged revision must not inherit the revoked tag: {out:?}");
 }
 
 #[test]

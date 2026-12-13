@@ -15,8 +15,6 @@ use ganesh_core::types::ManifestEntry;
 use serde_json::{json, Value};
 use std::time::Instant;
 
-const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
-const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v6";
 
 fn sqlite_sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}{suffix}", path.display()))
@@ -458,7 +456,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
             Some(crate::mode2::Transport::OpenAi { url, model, .. }) => format!("openai:{url}:{model}"),
             None => "none".to_string(),
         };
-        let cache_material = format!("{CONSOLIDATED_CACHE_WRITE_VERSION}|{FACTS_EXTRACTOR_PROMPT_VERSION}|{sample_id}-{ingest_key}|{}|{}|{}", m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
+        let cache_material = format!("{}|{}|{sample_id}-{ingest_key}|{}|{}|{}", benchutil::CONSOLIDATED_CACHE_WRITE_VERSION, benchutil::FACTS_EXTRACTOR_PROMPT_VERSION, m2.consolidate_profile, transport_id, m2.consolidate_reasoning_effort.as_deref().unwrap_or("default"));
         let chash = ganesh_core::citation::sha256_hex(cache_material.as_bytes());
         let ckey = format!("{sample_id}-{ingest_key}.facts-{}.db", &chash[..16]);
         let consolidated_cache = if cache_dir.is_empty() || m2.consolidate_profile != "facts" { None } else { Some(std::path::PathBuf::from(cache_dir).join(&ckey)) };
@@ -705,7 +703,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     }
                     Err(e) => {
                         eprintln!("locomo consolidation failed for {sample_id}: {e}");
-                        return 1;
+                        consolidation_rows.push(json!({"sample_id": sample_id, "error": e}));
+                        return 3;
                     }
                 }
             }
@@ -742,7 +741,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 let adversarial = label == "cat5";
                 let gold = gold_answer(&qa["answer"]);
                 let resp_status = resp["status"].as_str().unwrap_or("error");
-                let resp_valid = matches!(resp_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let resp_valid = benchutil::retrieval_valid(resp_status, c, o);
+                let mut fact_citations = (0usize, 0usize);
                 let facts_resp = if m2.consolidate_profile == "facts" {
                     let tf = Instant::now();
                     let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date));
@@ -750,11 +750,12 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     conv_fact_lat.push(fact_ms);
                     bundle_ms += fact_ms;
                     let (fc, fo) = benchutil::verify_fact_citations(&mut question_caches[qi], &fr);
+                    fact_citations = (fc, fo);
                     cites_checked += fc;
                     cites_ok += fo;
                     Some(fr)
                 } else { None };
-                let facts_valid = facts_resp.as_ref().map(|fr| matches!(fr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context"|"conflicting_evidence")).unwrap_or(true);
+                let facts_valid = facts_resp.as_ref().map(|fr| benchutil::retrieval_valid(fr["status"].as_str().unwrap_or("error"), fact_citations.0, fact_citations.1)).unwrap_or(true);
                 // Profile attachment is intent-gated: aggregate questions
                 // (list/count, comparison, preference, current state) gain a
                 // cross-session supplement, while narrow single/temporal

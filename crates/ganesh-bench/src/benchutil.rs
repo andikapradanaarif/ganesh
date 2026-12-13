@@ -157,6 +157,24 @@ pub(crate) fn rss_kb(pid: u32) -> u64 {
 
 pub(crate) static HTTP: LazyLock<ureq::Agent> = LazyLock::new(ureq::Agent::new);
 
+/// Consolidated-store cache identity shared by every benchmark harness. The
+/// write-semantics version is bumped whenever durable fact writes change
+/// meaning so stale consolidated caches can never masquerade as fresh
+/// end-to-end runs; v7 covers revoke-safe tag indexing, conflict-resolution
+/// reconfirmation boundaries, mixed-semantics duplicate boundaries and
+/// legacy tag-provenance backfill.
+pub(crate) const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
+pub(crate) const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v7";
+
+/// Retrieval-response validity shared by both harnesses: the response status
+/// must be a legitimate retrieval outcome AND every citation it surfaced must
+/// have been verified through the real citation endpoint. A failed citation
+/// open is never a valid reader input — it propagates into instrumentation
+/// error accounting instead of silently passing as evidence.
+pub(crate) fn retrieval_valid(status: &str, citations_checked: usize, citations_ok: usize) -> bool {
+    matches!(status, "ok" | "insufficient_context" | "conflicting_evidence") && citations_checked == citations_ok
+}
+
 /// Only the connection pool spans questions. Bind response reuse to one
 /// read phase, server and credential, including failures for that phase.
 pub(crate) struct CitationCache<'a> {
@@ -699,6 +717,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let copy = tmp.path().join("probe.db");
         std::fs::copy(db, &copy).unwrap();
+        if std::env::var("GANESH_PROBE_REBUILD").as_deref() == Ok("1") {
+            // Cached stores may predate the current FTS indexing semantics;
+            // rebuild derived state so the probe measures the index layout a
+            // fresh consolidation would produce. Durable rows and embeddings
+            // are untouched.
+            let mut store = ganesh_core::store::Store::open(&copy).unwrap();
+            store.rebuild_index().unwrap();
+            drop(store);
+        }
         let policy = tmp.path().join("policy.json");
         std::fs::write(&policy, json!({"keys":{"owner-key":{
             "installation":"bench-owner", "projects":[project], "owner":true
@@ -809,6 +836,17 @@ mod tests {
         let compact = compact_entity_profiles(&response, 10000, None).profiles;
         let serialized = serde_json::to_string(&compact).unwrap();
         assert!(!serialized.contains("relevance_rank"), "relevance_rank is selection scaffolding, never reader-visible: {serialized}");
+    }
+
+    #[test]
+    fn retrieval_valid_requires_verified_citations_not_just_status() {
+        assert!(retrieval_valid("ok", 3, 3));
+        assert!(retrieval_valid("insufficient_context", 0, 0));
+        assert!(retrieval_valid("conflicting_evidence", 2, 2));
+        assert!(!retrieval_valid("ok", 3, 2), "one failed citation open invalidates the response");
+        assert!(!retrieval_valid("ok", 1, 0));
+        assert!(!retrieval_valid("error", 0, 0));
+        assert!(!retrieval_valid("conflicting_evidence", 2, 1));
     }
 
     #[test]

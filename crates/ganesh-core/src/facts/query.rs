@@ -11,6 +11,15 @@ use crate::store::{Store, StoreError};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
+/// Minimum cosine similarity for dense recall evidence. bge-small cosine is
+/// heavily baseline-compressed on short fact texts: measured unrelated pairs
+/// cluster at 0.45-0.50 while genuinely relevant matches score 0.6-0.73, so
+/// the previous 0.15 admission threshold passed pure noise. 0.55 sits between
+/// the measured noise floor and relevant-match band; it is also what makes
+/// revocation semantics meaningful — an unrelated query must not resurface a
+/// fact through dense noise after its only linking evidence was withdrawn.
+pub(crate) const DENSE_RECALL_MIN_SIM: f32 = 0.55;
+
 pub(crate) fn phrase_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -492,6 +501,36 @@ pub fn search_facts(
         }
     }
 
+    // Caller-visible tag recall. Tags are revision-scoped provenance rather
+    // than invariant fact content, so they are scored here over the visible
+    // projection produced by belief resolution — never baked into the durable
+    // FTS row. A revoked contributing revision withdraws its tag from lexical
+    // retrieval exactly as it withdraws it from display. Compound tags match
+    // both as wholes and as stemmed parts, symmetric with stemmed query terms.
+    if !query_terms.is_empty() {
+        for row in &belief_rows {
+            let fact = row.fact;
+            if !admissible.contains(&fact.fact_id) || row.tags.is_empty() {
+                continue;
+            }
+            let matched_tags = row
+                .tags
+                .iter()
+                .filter(|tag| {
+                    let mut tokens: Vec<&str> = tag.split('_').collect();
+                    tokens.push(tag.as_str());
+                    tokens.iter().any(|token| {
+                        let stemmed = crate::search::stem_token(token);
+                        query_terms.contains(&stemmed)
+                    })
+                })
+                .count();
+            if matched_tags > 0 {
+                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 20.0 + matched_tags as f64 * 4.0;
+            }
+        }
+    }
+
     // BM25 recall over the derived fact index. There is deliberately no SQL
     // LIMIT here: ineligible rows are discarded first, then the first 64
     // admissible matches are scored. FTS failures are propagated fail-closed.
@@ -528,14 +567,58 @@ pub fn search_facts(
     let fact_plan = crate::search::plan::plan_query_with_embedding(query, top_k, facts_qv.as_deref());
     let mut dense = Vec::new();
     if let Some(qv) = facts_qv.as_deref() {
-        for fact in facts
-            .iter()
-            .filter(|f| admissible.contains(&f.fact_id) && f.staleness_tier == "hot")
-        {
-            if let Some(blob) = fact.embedding.as_deref() {
-                let sim = crate::embed::dot_le_bytes(qv, blob);
-                if sim > 0.15 {
-                    dense.push((fact.fact_id.clone(), sim));
+        // The durable embedding is computed over the durable union of tags.
+        // It is reusable verbatim only when the caller-visible projection is
+        // that same union — the overwhelmingly common case. When a revoked or
+        // hidden revision withdraws a contributed tag, the stored vector would
+        // leak the withdrawn tag into dense retrieval, so the caller-visible
+        // semantic text is embedded on the fly instead. Unavailable inference
+        // simply contributes no dense evidence for those rows.
+        let mut needs_visible_vector: Vec<(&FactRow, Vec<String>)> = Vec::new();
+        for row in &belief_rows {
+            let fact = row.fact;
+            if !admissible.contains(&fact.fact_id) || fact.staleness_tier != "hot" {
+                continue;
+            }
+            if row.tags == fact.tags {
+                if let Some(blob) = fact.embedding.as_deref() {
+                    let sim = crate::embed::dot_le_bytes(qv, blob);
+                    if sim > DENSE_RECALL_MIN_SIM {
+                        dense.push((fact.fact_id.clone(), sim));
+                    }
+                }
+            } else {
+                needs_visible_vector.push((fact, row.tags.clone()));
+            }
+        }
+        if !needs_visible_vector.is_empty() {
+            let mut ids: Vec<String> = Vec::new();
+            for (fact, _) in &needs_visible_vector {
+                ids.push(fact.subject_entity_id.clone());
+                ids.extend(fact.object_entity_id.iter().cloned());
+            }
+            let names = entity_names(store, &ids)?;
+            let texts: Vec<String> = needs_visible_vector
+                .iter()
+                .map(|(fact, tags)| {
+                    let subject = names.get(&fact.subject_entity_id).cloned().unwrap_or_default();
+                    let object_entity = fact
+                        .object_entity_id
+                        .as_deref()
+                        .and_then(|id| names.get(id))
+                        .cloned()
+                        .unwrap_or_default();
+                    super::write::canonical_fact_semantic_text(&subject, &fact.predicate, &fact.object_text, &object_entity, tags)
+                })
+                .collect();
+            if let Some(vectors) = crate::embed::embed_batch(&texts) {
+                if vectors.len() == needs_visible_vector.len() {
+                    for ((fact, _), vector) in needs_visible_vector.iter().zip(vectors.iter()) {
+                        let sim = crate::embed::dot(qv, vector);
+                        if sim > DENSE_RECALL_MIN_SIM {
+                            dense.push((fact.fact_id.clone(), sim));
+                        }
+                    }
                 }
             }
         }

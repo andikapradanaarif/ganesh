@@ -288,6 +288,35 @@ pub(crate) fn canonical_fact_semantic_text(
     }
 }
 
+/// Pure canonical text construction: the byte-identical output of the
+/// per-fact SQL path, parameterized so bulk rebuilds can supply preloaded
+/// entity names and aliases without per-fact roundtrips.
+fn fact_text_parts(
+    row: &FactRow,
+    subject: &str,
+    object_entity: &str,
+    aliases: &[String],
+) -> (String, String) {
+    // Tags are deliberately excluded from the durable FTS row: they are
+    // revision-scoped provenance, not invariant fact content. A revoked
+    // contributing revision must withdraw its tag from retrieval as well as
+    // display, and lexical tag recall is scored per-caller over the visible
+    // projection in search instead. The dense semantic text keeps the full
+    // durable union; reads recompute the visible vector only for rows whose
+    // visible tags actually differ.
+    let lexical = format!(
+        "{} {} {} {} {} {}",
+        subject,
+        row.predicate,
+        row.object_text,
+        object_entity,
+        row.scope,
+        aliases.join(" ")
+    );
+    let semantic = canonical_fact_semantic_text(subject, &row.predicate, &row.object_text, object_entity, &row.tags);
+    (lexical, semantic)
+}
+
 pub(crate) fn fact_text_tx(conn: &Connection, fact_id: &str) -> Result<(String, String), StoreError> {
     let row = load_fact_tx(conn, fact_id)?.ok_or_else(|| invalid_fact(format!("fact {fact_id} disappeared during indexing")))?;
     let entity_name = |id: &str| -> Result<String, StoreError> {
@@ -317,24 +346,16 @@ pub(crate) fn fact_text_tx(conn: &Connection, fact_id: &str) -> Result<(String, 
             }
         }
     }
-    let lexical = format!(
-        "{} {} {} {} {} {} {}",
-        subject,
-        row.predicate,
-        row.object_text,
-        object_entity,
-        row.scope,
-        row.tags.join(" "),
-        aliases.join(" ")
-    );
-    let semantic = canonical_fact_semantic_text(&subject, &row.predicate, &row.object_text, &object_entity, &row.tags);
-    Ok((lexical, semantic))
+    Ok(fact_text_parts(&row, &subject, &object_entity, &aliases))
 }
 
-pub(crate) fn refresh_fact_index_tx(conn: &Connection, fact_id: &str) -> Result<(), StoreError> {
+/// Pure insertion for rows known not to exist in `facts_fts` yet: new fact
+/// writes and full rebuilds after the table is recreated. FTS5 deletion cost
+/// scales with indexed content, so routing insertion-only callers away from
+/// the delete+insert refresh keeps bulk rebuilds linear in fact count.
+pub(crate) fn insert_fact_index_tx(conn: &Connection, fact_id: &str) -> Result<(), StoreError> {
     let (lexical, _) = fact_text_tx(conn, fact_id)?;
     let index_text = crate::search::stemmed_index_text("", "", &lexical);
-    conn.execute("DELETE FROM facts_fts WHERE fact_id = ?1", params![fact_id])?;
     conn.execute(
         "INSERT INTO facts_fts (fact_id, index_text) VALUES (?1, ?2)",
         params![fact_id, index_text],
@@ -342,17 +363,73 @@ pub(crate) fn refresh_fact_index_tx(conn: &Connection, fact_id: &str) -> Result<
     Ok(())
 }
 
+pub(crate) fn refresh_fact_index_tx(conn: &Connection, fact_id: &str) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM facts_fts WHERE fact_id = ?1", params![fact_id])?;
+    insert_fact_index_tx(conn, fact_id)
+}
+
 /// Rebuild the derived fact FTS table from durable rows. This function is
 /// deliberately invoked only after `rebuild_index` recreates `facts_fts`;
 /// it never touches the canonical facts/entities/support tables.
 pub(crate) fn rebuild_facts_fts_conn(conn: &Connection) -> Result<(), StoreError> {
-    let ids: Vec<String> = {
-        let mut stmt = conn.prepare("SELECT fact_id FROM facts ORDER BY fact_id")?;
-        let mapped = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        mapped.collect::<Result<Vec<_>, _>>()?
+    // Bulk-load every input once. The per-fact indexing path issues several
+    // small queries per row, which is invisible on single writes but dominates
+    // a full rebuild; here one pass over each table keeps rebuilds linear in
+    // fact count with a small constant.
+    let facts: Vec<FactRow> = {
+        let sql = format!("SELECT {FACT_COLUMNS} FROM facts ORDER BY fact_id");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], fact_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()?
     };
-    for id in ids {
-        refresh_fact_index_tx(conn, &id)?;
+    let mut names: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT entity_id, canonical_name FROM entities")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, name) = row?;
+            names.insert(id, name);
+        }
+    }
+    let mut aliases_by_entity: HashMap<(String, String), Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT project, entity_id, alias_norm FROM entity_aliases ORDER BY alias_norm")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            let (project, entity_id, alias) = row?;
+            aliases_by_entity.entry((project, entity_id)).or_default().push(alias);
+        }
+    }
+    for row in &facts {
+        let subject = names
+            .get(&row.subject_entity_id)
+            .ok_or_else(|| invalid_fact(format!("entity {} referenced by fact is missing", row.subject_entity_id)))?;
+        let object_entity = row.object_entity_id.as_deref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
+        let mut aliases = aliases_by_entity
+            .get(&(row.project.clone(), row.subject_entity_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(object_id) = row.object_entity_id.as_deref() {
+            for alias in aliases_by_entity
+                .get(&(row.project.clone(), object_id.to_string()))
+                .cloned()
+                .unwrap_or_default()
+            {
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
+        }
+        aliases.sort();
+        aliases.dedup();
+        let (lexical, _) = fact_text_parts(row, subject, &object_entity, &aliases);
+        let index_text = crate::search::stemmed_index_text("", "", &lexical);
+        conn.execute(
+            "INSERT INTO facts_fts (fact_id, index_text) VALUES (?1, ?2)",
+            params![row.fact_id, index_text],
+        )?;
     }
     Ok(())
 }
@@ -426,7 +503,7 @@ fn merge_duplicate_into_fact_tx(
 ) -> Result<(Option<String>, bool), StoreError> {
     // On the first tagged merge into a legacy store, preserve its original
     // tags on the pre-existing supports, not on the newly added revision.
-    if !existing.tags.is_empty() && !normalized_spec.tags.is_empty() && !conn.query_row(
+    if !existing.tags.is_empty() && !conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM fact_revision_tags WHERE fact_id = ?1)", [&existing.fact_id], |r| r.get::<_, bool>(0),
     )? {
         for tag in &existing.tags {
@@ -631,10 +708,18 @@ fn duplicate_match(
         // open row. State slots keep the singleton contract: same-instant
         // merge plus later-date reconfirmation without swallowing an earlier
         // onset.
+        // Semantics boundaries are absolute: an episode is never the same
+        // memory as a membership even when they share a valid instant, and
+        // insertion order must not decide which one absorbs the other.
+        if semantics != row.semantics() { return false; }
         if row.valid_from_epoch == valid_from_epoch { return true; }
         row.valid_until_epoch.is_none() && match (semantics, row.semantics()) {
             ("membership", "membership") => true,
-            ("state", "state") => valid_from_epoch > row.valid_from_epoch,
+            // Singleton reconfirmation merges only into an unambiguous active
+            // row. Agreeing with one side of an open conflict must instead
+            // insert a new valid-time boundary, letting the timeline close
+            // the conflict at that instant rather than reinforcing it forever.
+            ("state", "state") => row.status == "active" && valid_from_epoch > row.valid_from_epoch,
             _ => false,
         }
     };
@@ -987,7 +1072,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     insert_supports_tx(&tx, &fact_id, &normalized_spec)?;
     let inserted = load_fact_tx(&tx, &fact_id)?.ok_or_else(|| invalid_fact("inserted fact could not be reloaded"))?;
     apply_belief_revision_tx(&tx, &inserted)?;
-    refresh_fact_index_tx(&tx, &fact_id)?;
+    insert_fact_index_tx(&tx, &fact_id)?;
     audit_fact_tx(&tx, &fact_id, "fact-written", &format!("fact written in claim slot {claim_slot}"))?;
     if fact_vector.is_some() { certify_fact_embedding_watermark_tx(&tx)?; }
     tx.commit()?;
