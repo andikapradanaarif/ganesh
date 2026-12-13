@@ -509,6 +509,7 @@ fn profile_ranking_without_withdrawn_tags_makes_zero_projected_embed_calls() {
         &store, &["alpha".into()], "Alice lives in Paris", "2026-02-01", "", false,
     ).unwrap();
     let _ranked = snapshot.rank(80);
+    assert_eq!(*backend.batches.lock().unwrap(), 0, "intact projections must never invoke embed_batch (not even with an empty batch)");
     let fact_embeds: Vec<String> = backend.texts.lock().unwrap().iter().filter(|t| t.starts_with("Alice lives in Paris")).cloned().collect();
     assert!(fact_embeds.is_empty(), "intact projections must reuse stored vectors with zero inference: {fact_embeds:?}");
 }
