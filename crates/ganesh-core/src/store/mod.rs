@@ -39,7 +39,7 @@ pub use delete::{
 pub use owner_queries::{
     audit_counts, audit_detail_by_rowid, audit_detail_for, audit_event_rows, chain_heads,
     citation_token_for_revision, distinct_scopes, embedding_integrity_counts, embedding_row_count,
-    first_passage_id, fts_passage_count, kv_meta_get, list_revisions, malformed_embedding_count,
+    first_passage_id, fact_embeddings_need_rebuild, fts_passage_count, kv_meta_get, list_revisions, malformed_embedding_count,
     is_tier2, redact_leaked_keys, revision_author, revision_author_rows, revision_exists,
     revision_occurred_at, revision_passages, revision_scope_raw, revision_status,
     revision_supersedes_raw, revision_timeline, revoke,

@@ -72,18 +72,61 @@ pub async fn search_facts_handler(
     if req.query.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "query must be non-empty"}))));
     }
-    let guard = crate::lock_store(&state)?;
-    facts::search_facts(
-        &guard,
-        &projects,
-        &req.query,
-        &as_of,
-        &req.scope,
-        req.include_archived,
-        req.top_k.unwrap_or(10),
-    )
-    .map(Json)
-    .map_err(fact_error)
+    // Mirror the profile endpoint: the snapshot captures every SQL/lexical
+    // input under the store lock, then all neural inference (query embedding,
+    // projected visible-tag dense embeddings, MiniLM reranking) ranks off-lock
+    // inside the blocking worker, so concurrent reads never queue behind
+    // inference holding `Mutex<Store>`.
+    tokio::task::spawn_blocking(move || {
+        let snapshot = {
+            let guard = crate::lock_store(&state)?;
+            facts::fact_search_snapshot(&guard, &projects, &req.query, &as_of, &req.scope, req.include_archived)
+                .map_err(fact_error)?
+        };
+        snapshot.rank(req.top_k.unwrap_or(10)).map(Json).map_err(fact_error)
+    }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "fact search worker failed"}))))?
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct FactProfileHttpRequest {
+    pub query: String,
+    #[serde(default)]
+    pub as_of: Option<String>,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub max_facts_per_entity: Option<usize>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// POST /v1/facts/profile: deterministic citation-grounded aggregation over
+/// exactly the credential-resolved project set. The request cannot select a
+/// project and the core profile builder cannot emit unsupported/private rows.
+pub async fn profile_facts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<FactProfileHttpRequest>,
+) -> Result<Json<facts::profile::EntityProfileResponse>, (StatusCode, Json<Value>)> {
+    let key = crate::key_from_headers(&headers, req.key.as_deref());
+    let projects = state.policy.resolve(key.as_deref());
+    let as_of = req.as_of.clone().unwrap_or_else(ganesh_core::types::now_iso);
+    if !ganesh_core::types::valid_calendar_date(&as_of) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid as_of: expected YYYY-MM-DD"}))));
+    }
+    if req.query.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "query must be non-empty"}))));
+    }
+    tokio::task::spawn_blocking(move || {
+        let snapshot = {
+            let guard = crate::lock_store(&state)?;
+            facts::profile::profile_snapshot(&guard, &projects, &req.query, &as_of, &req.scope, req.include_archived)
+                .map_err(fact_error)?
+        };
+        Ok(Json(snapshot.rank(req.max_facts_per_entity.unwrap_or(80))))
+    }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "profile worker failed"}))))?
 }
 
 #[derive(Debug, serde::Deserialize)]

@@ -149,6 +149,8 @@ fn structural_preference_inference(query: &str, lower: &str) -> bool {
     if has_any(lower, &[
         "favorite", "favourite", "prefer", "preference", "personality", "political leaning",
         "political values", "values", "what kind of", "what kinds of",
+        "recommend", "recommendation", "suggest", "suggestion", "tailored to my",
+        "my current setup", "might find interesting",
     ]) {
         return true;
     }
@@ -184,7 +186,11 @@ fn structural_intent(query: &str) -> QueryIntent {
     let list = structural_list_or_count(query, &l);
     let multihop = has_any(&l, &[" both ", " in common", "compare", "compared to", "same as", "difference between"]);
     let temporal = has_any(&l, &["yesterday", "last week", "last month", "last year", " ago", "before ", "after ", "since "]);
-    let current = has_any(&l, &["current", "currently", " now", "latest", "still ", "most recent", "these days", "nowadays", "at present"]);
+    // "status" is a genuine state-of-affairs noun: asking for the status of a
+    // relationship, job or project is asking for its current state even when
+    // no explicit time marker is present.
+    let status_state = lexical_tokens(query).iter().any(|t| t == "status" || t == "statuses");
+    let current = status_state || has_any(&l, &["current", "currently", " now", "latest", "still ", "most recent", "these days", "nowadays", "at present"]);
     let preference = structural_preference_inference(query, &l);
     if multihop {
         QueryIntent::MultiHop
@@ -429,6 +435,19 @@ pub fn plan_query(query: &str, top_k: usize) -> QueryPlan {
     plan_query_with_embedding(query, top_k, None)
 }
 
+/// Whether a wide Mode-2 reader read should attach the aggregated entity
+/// profile. Profile aggregation pays off for list/count, comparison,
+/// preference-inference and current-state questions, whose answers are
+/// distributed across sessions; for narrow single-fact or temporal lookups
+/// the profile is pure context dilution (the answer is one concrete passage
+/// detail) and is therefore withheld.
+pub fn should_attach_entity_profile(query: &str) -> bool {
+    matches!(
+        plan_query(query, 3).intent,
+        QueryIntent::ListOrCount | QueryIntent::MultiHop | QueryIntent::PreferenceInference | QueryIntent::CurrentState
+    )
+}
+
 /// Deliberately returns 2: c6b8523 restored this after 1 dropped LoCoMo
 /// r10 from 238/304 to 232/304 (cat1 17→14, cat4 106→103).
 /// `GANESH_MAX_PER_REV` remains the explicit override.
@@ -469,6 +488,7 @@ mod tests {
         assert_eq!(plan_query("Where does Alice live?", 10).intent, QueryIntent::Single);
         assert_eq!(plan_query("What LGBTQ+ events did Melanie attend?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What personality traits does she value?", 10).intent, QueryIntent::PreferenceInference);
+        assert_eq!(plan_query("Can you recommend video editing resources?", 10).intent, QueryIntent::PreferenceInference);
         assert_eq!(plan_query("Where has Melanie camped?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What has Melanie painted?", 10).intent, QueryIntent::ListOrCount);
         assert_eq!(plan_query("What was the page count of the two novels?", 10).intent, QueryIntent::ListOrCount);
@@ -496,6 +516,7 @@ mod tests {
     fn expansion_is_inert_for_frozen_topk3() {
         assert!(!plan_query("Which cities has Jon visited?", 3).expanded_recall);
         assert!(!plan_query("What does Alice like?", 3).expanded_recall);
+        assert!(!plan_query("Can you recommend video editing resources?", 3).expanded_recall);
         assert_eq!(planned_candidate_limit("Which cities has Jon visited?", 3, 32), 32);
         assert_eq!(planned_candidate_limit("What does Alice like?", 3, 32), 32);
         assert_eq!(planned_max_per_rev("Which cities has Jon visited?", 3), 2);
@@ -512,5 +533,26 @@ mod tests {
         assert_eq!(plan.intent, QueryIntent::CurrentState);
         assert!(!plan.intent_weights.semantic_used);
         assert_eq!(plan.intent_weights.current_state, 1.0);
+    }
+
+    #[test]
+    fn entity_profile_gate_attaches_only_for_aggregate_intents() {
+        for positive in [
+            "What activities does Melanie partake in?",
+            "Can you suggest some accessories that would complement my current photography setup?",
+            "What is Caroline's relationship status?",
+            "How many doctor's appointments did I go to in March?",
+            "What have Caroline and Melanie both painted?",
+        ] {
+            assert!(should_attach_entity_profile(positive), "expected attach for {positive:?}");
+        }
+        for negative in [
+            "What did the posters at the poetry reading say?",
+            "When did Caroline go to a pride parade during the summer?",
+            "How is Jon's store doing?",
+            "What did Gina find for her clothing store on 1 February, 2023?",
+        ] {
+            assert!(!should_attach_entity_profile(negative), "expected no attach for {negative:?}");
+        }
     }
 }

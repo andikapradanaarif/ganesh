@@ -15,11 +15,13 @@ pub(crate) struct Mode2Config {
     pub reader_url: String,
     pub reader_model: String,
     pub reader_api_key_env: String,
+    pub reader_reasoning_effort: String,
     pub judge_cmd: String,
     pub judge_url: String,
     pub judge_model: String,
     pub judge_api_key_env: String,
     pub judge_api: String,
+    pub judge_reasoning_effort: String,
     pub judge_exact: bool,
     pub consolidate_cmd: String,
     pub consolidate_url: String,
@@ -58,11 +60,13 @@ pub(crate) fn parse_flag(cfg: &mut Mode2Config, args: &[String], i: usize) -> Re
         "--reader-url" => return string_flag(&mut cfg.reader_url, flag).map(Some),
         "--reader-model" => return string_flag(&mut cfg.reader_model, flag).map(Some),
         "--reader-api-key-env" => return string_flag(&mut cfg.reader_api_key_env, flag).map(Some),
+        "--reader-reasoning-effort" => return string_flag(&mut cfg.reader_reasoning_effort, flag).map(Some),
         "--judge-cmd" => return string_flag(&mut cfg.judge_cmd, flag).map(Some),
         "--judge-url" => return string_flag(&mut cfg.judge_url, flag).map(Some),
         "--judge-model" => return string_flag(&mut cfg.judge_model, flag).map(Some),
         "--judge-api-key-env" => return string_flag(&mut cfg.judge_api_key_env, flag).map(Some),
         "--judge-api" => return string_flag(&mut cfg.judge_api, flag).map(Some),
+        "--judge-reasoning-effort" => return string_flag(&mut cfg.judge_reasoning_effort, flag).map(Some),
         "--judge-exact" => {
             cfg.judge_exact = true;
             return Ok(Some(1));
@@ -169,7 +173,9 @@ pub(crate) enum JudgeTransport {
 #[derive(Debug, Clone)]
 pub(crate) struct Mode2Runtime {
     pub reader: Option<Transport>,
+    pub reader_reasoning_effort: Option<String>,
     pub judge: Option<JudgeTransport>,
+    pub judge_reasoning_effort: Option<String>,
     pub consolidator: Option<Transport>,
     pub consolidate_profile: String,
     pub consolidate_reasoning_effort: Option<String>,
@@ -186,7 +192,9 @@ impl Default for Mode2Runtime {
     fn default() -> Self {
         Self {
             reader: None,
+            reader_reasoning_effort: None,
             judge: None,
+            judge_reasoning_effort: None,
             consolidator: None,
             consolidate_profile: "facts".to_string(),
             consolidate_reasoning_effort: None,
@@ -295,6 +303,8 @@ pub(crate) fn validate_config(cfg: &Mode2Config) -> Result<Mode2Runtime, String>
         return Err("a judge without a reader is not a runnable Mode-2 configuration".to_string());
     }
     if !cfg.consolidate_reasoning_effort.is_empty() && !matches!(cfg.consolidate_reasoning_effort.as_str(), "low"|"medium"|"high"|"none") { return Err("--consolidator-reasoning-effort must be low, medium, high, or none".to_string()); }
+    if !cfg.reader_reasoning_effort.is_empty() && !matches!(cfg.reader_reasoning_effort.as_str(), "low"|"medium"|"high"|"none") { return Err("--reader-reasoning-effort must be low, medium, high, or none".to_string()); }
+    if !cfg.judge_reasoning_effort.is_empty() && !matches!(cfg.judge_reasoning_effort.as_str(), "low"|"medium"|"high"|"none") { return Err("--judge-reasoning-effort must be low, medium, high, or none".to_string()); }
     let consolidate_concurrency = if cfg.consolidate_concurrency.is_empty() { 1 } else { cfg.consolidate_concurrency.parse::<usize>().map_err(|_| "--consolidator-concurrency must be numeric".to_string())?.clamp(1, 8) };
     let judge_api = if cfg.judge_api.is_empty() { "openai".to_string() } else { cfg.judge_api.to_ascii_lowercase() };
     if !matches!(judge_api.as_str(), "openai" | "systemone") {
@@ -316,7 +326,9 @@ pub(crate) fn validate_config(cfg: &Mode2Config) -> Result<Mode2Runtime, String>
     }
     Ok(Mode2Runtime {
         reader,
+        reader_reasoning_effort: if cfg.reader_reasoning_effort.is_empty() { None } else { Some(cfg.reader_reasoning_effort.clone()) },
         judge,
+        judge_reasoning_effort: if cfg.judge_reasoning_effort.is_empty() { None } else { Some(cfg.judge_reasoning_effort.clone()) },
         consolidator,
         consolidate_profile,
         consolidate_reasoning_effort: if cfg.consolidate_reasoning_effort.is_empty() { None } else { Some(cfg.consolidate_reasoning_effort.clone()) },
@@ -355,6 +367,8 @@ pub(crate) fn runtime_json(runtime: &Mode2Runtime) -> Value {
         "consolidator": runtime.consolidator.as_ref().map(transport),
         "consolidate_profile": runtime.consolidate_profile,
         "judge_api": runtime.judge_api,
+        "reader_reasoning_effort": runtime.reader_reasoning_effort,
+        "judge_reasoning_effort": runtime.judge_reasoning_effort,
         "consolidate_reasoning_effort": runtime.consolidate_reasoning_effort,
         "consolidate_concurrency": runtime.consolidate_concurrency,
         "rpm_delay_ms": runtime.rpm_delay_ms,
@@ -381,6 +395,7 @@ impl ComponentUsage {
 
 #[derive(Debug, Default)]
 pub(crate) struct ProviderAccounting {
+    pub reused_identical_payload_outcomes: usize,
     pub reader: ComponentUsage,
     pub judge: ComponentUsage,
     pub consolidator: ComponentUsage,
@@ -399,6 +414,7 @@ impl ProviderAccounting {
         json!({
             "provider_calls": {
                 "total": total_calls,
+                "reused_identical_payload_outcomes": self.reused_identical_payload_outcomes,
                 "reader_calls": reader.calls,
                 "judge_calls": judge.calls,
                 "consolidator_calls": cons.calls,
@@ -431,40 +447,80 @@ pub(crate) fn openai_chat(url:&str,model:&str,key_env:Option<&str>,system:&str,u
 }
 
 pub(crate) fn openai_chat_with_delay(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str,rpm_delay_ms:u64,session:Option<(&str,&str)>)->Result<(String,u64,u64),String>{
- let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
+ openai_chat_with_delay_effort(url,model,key_env,system,user,rpm_delay_ms,session,None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn openai_chat_with_delay_effort(url:&str,model:&str,key_env:Option<&str>,system:&str,user:&str,rpm_delay_ms:u64,session:Option<(&str,&str)>,reasoning_effort:Option<&str>)->Result<(String,u64,u64),String>{
+ // 180s: judge models with long chain-of-thought (glm-5.3 on full-transcript
+ // control arms) can legitimately stream past two minutes; a shorter socket
+ // timeout surfaces as a false transport failure.
+ let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(180)).build();
  let mut key=None;
  if let Some(env_var)=key_env{let k=std::env::var(env_var).map_err(|_|format!("environment variable {env_var} is not set"))?;if k.is_empty(){return Err(format!("environment variable {env_var} is empty"))}key=Some(k)}
- let body=json!({"model":model,"temperature":0,"messages":[{"role":"system","content":system},{"role":"user","content":user}]});
+ let mut include_effort = reasoning_effort.is_some_and(|e| e != "none");
+ let make_body = |include_effort: bool| {
+   let mut body=json!({"model":model,"temperature":0,"messages":[{"role":"system","content":system},{"role":"user","content":user}]});
+   if include_effort { body["reasoning_effort"] = json!(reasoning_effort.unwrap_or("low")); }
+   body
+ };
  let mut last=String::new();
  if rpm_delay_ms > 0 { std::thread::sleep(Duration::from_millis(rpm_delay_ms)); }
- for attempt in 0..3{
+ // Four attempts with fixed backoff: body-read I/O timeouts and truncated or
+ // non-JSON gateway responses are transient transport faults, so they retry
+ // exactly like a 503 instead of surfacing as one-shot instrument errors.
+ for attempt in 0..4{
   let mut req=agent.post(url).set("Content-Type","application/json").set("User-Agent","ganesh-bench/0.1");
   if let Some((header,session_id))=session{req=req.set(header,session_id)}
   if let Some(k)=&key{req=req.set("Authorization",&format!("Bearer {k}"))}
-  let result=req.send_json(body.clone());
+  let result=req.send_json(make_body(include_effort));
+  if let Err(ureq::Error::Status(400, resp)) = result {
+   if include_effort {
+    let _ = resp.into_string();
+    include_effort=false;
+    last="endpoint rejected reasoning_effort; retrying without it".to_string();
+    continue;
+   }
+   return Err("openai-compatible call: HTTP 400".to_string());
+  }
   let retry_after_ms = match &result {
     Err(ureq::Error::Status(_, resp)) => resp.header("Retry-After").and_then(|v| v.parse::<u64>().ok()).map(|x| x.saturating_mul(1000)),
     _ => None,
   };
-  let retryable=match &result{Err(ureq::Error::Status(c,_))=>matches!(c,429|500|502|503|504),Err(_)=>true,_=>false};
-  if retryable{last=format!("openai-compatible call: {}",result.err().unwrap());}
+  let transport_retryable=matches!(&result,Err(ureq::Error::Status(c,_)) if matches!(c,429|500|502|503|504)) || matches!(&result,Err(e) if !matches!(e,ureq::Error::Status(_,_)));
+  if transport_retryable{last=format!("openai-compatible call: {}",result.err().unwrap());}
   else{
    let resp=result.map_err(|e|format!("openai-compatible call: {e}"))?;
-   let v:Value=resp.into_json().map_err(|e|format!("parse openai-compatible response: {e}"))?;
-   let usage=usage_from_openai(&v);
-   if let Some(content)=v["choices"][0]["message"]["content"].as_str(){return Ok((content.to_string(),usage.0,usage.1))}
-   let finish=v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
-   let preview:String=v.to_string().chars().take(200).collect::<String>();
-   last=format!("response missing choices[0].message.content after attempt {}; finish_reason={finish}; response={preview}",attempt+1);
+   match read_json_body(resp) {
+    Err(read_err) => { last = format!("openai-compatible response body: {read_err}"); }
+    Ok(v) => {
+     let usage=usage_from_openai(&v);
+     if let Some(content)=v["choices"][0]["message"]["content"].as_str(){return Ok((content.to_string(),usage.0,usage.1))}
+     let finish=v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
+     let preview:String=v.to_string().chars().take(200).collect::<String>();
+     last=format!("response missing choices[0].message.content after attempt {}; finish_reason={finish}; response={preview}",attempt+1);
+    }
+   }
   }
-  if attempt<2{
-   std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt])))
+  if attempt<3{
+   std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt.min(2)])))
   }
  }
  Err(last)
 }
 
-fn invoke_transport(transport: &Transport, system: &str, stdin_payload: &Value, usage: &mut ComponentUsage, rpm_delay_ms: u64, session: Option<(&str,&str)>) -> Result<String, String> {
+/// Reads the response body to completion BEFORE parsing: a truncated or
+/// non-JSON gateway body is a transient transport fault and must surface as a
+/// retryable error string, never as an immediate terminal failure.
+fn read_json_body(resp: ureq::Response) -> Result<Value, String> {
+    let body = resp.into_string().map_err(|e| format!("body read failed: {e}"))?;
+    serde_json::from_str::<Value>(&body).map_err(|e| {
+        let preview: String = body.chars().take(200).collect();
+        format!("body is not valid JSON: {e}; body_prefix={preview}")
+    })
+}
+
+fn invoke_transport(transport: &Transport, system: &str, stdin_payload: &Value, usage: &mut ComponentUsage, rpm_delay_ms: u64, session: Option<(&str,&str)>, reasoning_effort: Option<&str>) -> Result<String, String> {
     match transport {
         Transport::Command(cmd) => {
             usage.calls += 1;
@@ -473,7 +529,7 @@ fn invoke_transport(transport: &Transport, system: &str, stdin_payload: &Value, 
         Transport::OpenAi { url, model, api_key_env } => {
             usage.calls += 1;
             let user = serde_json::to_string_pretty(stdin_payload).unwrap_or_else(|_| stdin_payload.to_string());
-            let (content, prompt, completion) = openai_chat_with_delay(url, model, api_key_env.as_deref(), system, &user, rpm_delay_ms, session)?;
+            let (content, prompt, completion) = openai_chat_with_delay_effort(url, model, api_key_env.as_deref(), system, &user, rpm_delay_ms, session, reasoning_effort)?;
             usage.add_usage(prompt, completion);
             Ok(content)
         }
@@ -528,7 +584,7 @@ fn parse_reader_output(raw: &str) -> Result<ReaderOutcome, String> {
     Ok(ReaderOutcome { answer: trimmed.to_string(), abstained: abstention_text(trimmed), error: None })
 }
 
-const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer in 1-2 concise sentences using ONLY the retrieved passages, facts and brief supplied in the JSON input. The facts array is an auxiliary structured summary, not an exhaustive list: never abstain merely because a supported detail appears in passages rather than facts. When facts_status is conflicting_evidence, inspect the passages carefully. When full_context is present, this is the explicit no-retrieval control arm: use that transcript directly. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"soft_evidence\" or \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. Genuine entity-swaps, contradictions, false premises, unmentioned people/events, or missing qualifiers MUST begin exactly with INSUFFICIENT_CONTEXT when the specific asked entity, event, or qualifier is unsupported, even if a related entity or event appears. Do not treat natural conversational synonyms as entity-swaps when they unambiguously refer to the same person and event (for example, a fashion internship described as a design internship), and resolve relative time expressions directly from the turn date (such as a celebration \"last night\"). Never relax person/subject attribution (if Person A said or experienced something, never attribute it to Person B), never upgrade a general positive comment into an unstated superlative ('favorite', 'best', 'first'), and never substitute a different academic degree, program, or qualifier (e.g., graduate thesis vs. undergraduate course project) — those MUST begin exactly with INSUFFICIENT_CONTEXT. For explicit likelihood, preference, or trait-inference questions (e.g., 'Would X likely enjoy...', 'What ... might X...'), do NOT answer INSUFFICIENT_CONTEXT merely because the inferred item is not named literally; make a concise grounded deduction from the person's cited preferences, habits, or traits only when the evidence directionally supports an answer. If evidence has no directional bearing, or a specific factual entity, event, or qualifier is unsupported, still answer INSUFFICIENT_CONTEXT. You may make straightforward grounded deductions from explicit cited facts, preferences and traits, but never invent unmentioned personal events. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. When dated passages or facts show a state, count, or preference changing over time, treat the later-dated record as the current updated answer unless the question asks for a cumulative total or an earlier date. For numeric total/count questions across multiple items, compute and state the final summed total in digits as well as the dated items. For counting/list questions, briefly enumerate distinct dated occurrences before the final count or list.";
+const READER_SYSTEM: &str = "You are the reader in a source-cited memory benchmark. Answer in 1-2 concise sentences using ONLY the retrieved passages, facts, entity_profiles and brief supplied in the JSON input. The facts array is an auxiliary structured summary, not an exhaustive list: never abstain merely because a supported detail appears in passages rather than facts. When facts_status is conflicting_evidence, inspect the passages carefully. When full_context is present, this is the explicit no-retrieval control arm: use that transcript directly. Never use outside knowledge. Evaluate supplied passages and brief even when retrieval_status is \"soft_evidence\" or \"insufficient_context\"; respond exactly INSUFFICIENT_CONTEXT only when passages is empty or they truly lack enough evidence. Genuine entity-swaps, contradictions, false premises, unmentioned people/events, or missing qualifiers MUST begin exactly with INSUFFICIENT_CONTEXT when the specific asked entity, event, or qualifier is unsupported, even if a related entity or event appears. Do not treat natural conversational synonyms as entity-swaps when they unambiguously refer to the same person and event (for example, a fashion internship described as a design internship), and resolve relative time expressions directly from the turn date (such as a celebration \"last night\"). Never relax person/subject attribution (if Person A said or experienced something, never attribute it to Person B), never upgrade a general positive comment into an unstated superlative ('favorite', 'best', 'first'), and never substitute a different academic degree, program, or qualifier (e.g., graduate thesis vs. undergraduate course project) — those MUST begin exactly with INSUFFICIENT_CONTEXT. For explicit likelihood, preference, or trait-inference questions (including 'Would X be considered...', 'Would X likely enjoy...', 'Would X likely...', and 'What ... might X...'), do NOT emit INSUFFICIENT_CONTEXT when cited passages or entity_profiles provide directional evidence, even if the inferred item is not named literally; make a concise grounded deduction from the person's cited preferences, habits, or traits. If evidence has no directional bearing, or a specific factual entity, event, or qualifier is unsupported, still answer INSUFFICIENT_CONTEXT. You may make straightforward grounded deductions from explicit cited facts, preferences and traits, but never invent unmentioned personal events. The entity_profiles field deterministically aggregates cited facts across all sessions for the asked entity; for list/count/comparison/preference answers, check both entity_profiles and passages for completeness. Treat entity_profiles strictly as a cross-session supplement to passages: never ignore concrete quotes, counts, or photo descriptions in passages, and never abstain when passages support the answer even if entity_profiles omits that detail. Resolve relative dates and elapsed durations using turn timestamps/occurred_at. When dated passages or facts show a state, count, or preference changing over time, treat the later-dated record as the current updated answer unless the question asks for a cumulative total or an earlier date. Facts are bi-temporal: valid_from is when the event or state occurred, while asserted_at is when the speaker stated or recalled it; for conflicting or updated recollections of the same count/state, a later asserted_at supersedes an earlier asserted_at even when valid_from refers to an earlier backdated event. For numeric total/count questions across multiple items, compute and state the final summed total in digits as well as the dated items. For counting/list questions, briefly enumerate distinct dated occurrences before the final count or list.";
 
 pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brief: &Value) -> Value {
     let mut passages = response["passages"]
@@ -567,7 +623,7 @@ pub(crate) fn reader_payload(question: &str, as_of: &str, response: &Value, brie
     out
 }
 
-pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &Value, brief: &Value, facts_response: Option<&Value>) -> Value {
+pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &Value, brief: &Value, facts_response: Option<&Value>, compacted_profiles: Option<(&[Value], &Value)>) -> Value {
     let mut payload = reader_payload(question, as_of, response, brief);
     if let Some(fr) = facts_response {
         let mut facts = fr["facts"].as_array().cloned().unwrap_or_default().iter().map(|f| json!({
@@ -575,7 +631,9 @@ pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &
             "predicate": f["predicate"].as_str().unwrap_or(""),
             "object": f["object"].as_str().unwrap_or(""),
             "valid_from": f["valid_from"].as_str().unwrap_or(""),
+            "asserted_at": f["asserted_at"].as_str().unwrap_or(""),
             "valid_until": f["valid_until"].as_str().unwrap_or(""),
+            "tags": f["tags"].as_array().cloned().unwrap_or_default(),
             "status": f["status"].as_str().unwrap_or(""),
             "citations": f["citations"].as_array().cloned().unwrap_or_default(),
         })).collect::<Vec<_>>();
@@ -588,6 +646,12 @@ pub(crate) fn reader_payload_with_facts(question: &str, as_of: &str, response: &
         let facts_status = fr["status"].as_str().unwrap_or("");
         if !(passages_nonempty && facts_status == "insufficient_context") {
             payload["facts_status"] = fr["status"].clone();
+        }
+    }
+    if let Some((compacted, status)) = compacted_profiles {
+        if !compacted.is_empty() {
+            payload["entity_profiles"] = json!(compacted);
+            payload["entity_profiles_status"] = status.clone();
         }
     }
     payload
@@ -612,7 +676,7 @@ pub(crate) fn invoke_reader(runtime: &Mode2Runtime, payload: &Value, acct: &mut 
         return ReaderOutcome { answer: String::new(), abstained: false, error: None };
     };
     let session = runtime.session_header.as_deref().zip(session_id);
-    match invoke_transport(transport, READER_SYSTEM, payload, &mut acct.reader, runtime.rpm_delay_ms, session) {
+    match invoke_transport(transport, READER_SYSTEM, payload, &mut acct.reader, runtime.rpm_delay_ms, session, runtime.reader_reasoning_effort.as_deref()) {
         Ok(raw) => match parse_reader_output(&raw) {
             Ok(o) => o,
             Err(e) => ReaderOutcome { answer: String::new(), abstained: false, error: Some(e) },
@@ -754,7 +818,7 @@ fn systemone_decision_with_delay(
     instructions: &str,
     rpm_delay_ms: u64,
 ) -> Result<(f64,u64,u64),String>{
-    let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
+    let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
     let mut key=None;
     if let Some(env_var)=key_env{let k=std::env::var(env_var).map_err(|_|format!("environment variable {env_var} is not set"))?;if k.is_empty(){return Err(format!("environment variable {env_var} is empty"))}key=Some(k)}
     let state=format!("Question: {question}\nGold answer: {gold}\nPredicted answer: {prediction}");
@@ -765,7 +829,7 @@ fn systemone_decision_with_delay(
     });
     let mut last=String::new();
     if rpm_delay_ms > 0 { std::thread::sleep(Duration::from_millis(rpm_delay_ms)); }
-    for attempt in 0..3{
+    for attempt in 0..4{
         let mut req=agent.post(url).set("Content-Type","application/json").set("User-Agent","ganesh-bench/0.1");
         if let Some(k)=&key{req=req.set("Authorization",&format!("Bearer {k}"))}
         let result=req.send_json(body.clone());
@@ -773,22 +837,26 @@ fn systemone_decision_with_delay(
             Err(ureq::Error::Status(_, resp)) => resp.header("Retry-After").and_then(|v| v.parse::<u64>().ok()).map(|x| x.saturating_mul(1000)),
             _ => None,
         };
-        let retryable=match &result{Err(ureq::Error::Status(c,_))=>matches!(c,429|500|502|503|504),Err(_)=>true,_=>false};
-        if retryable{last=format!("systemone decision call: {}",result.err().unwrap());}
+        let transport_retryable=matches!(&result,Err(ureq::Error::Status(c,_)) if matches!(c,429|500|502|503|504)) || matches!(&result,Err(e) if !matches!(e,ureq::Error::Status(_,_)));
+        if transport_retryable{last=format!("systemone decision call: {}",result.err().unwrap());}
         else{
             let resp=result.map_err(|e|format!("systemone decision call: {e}"))?;
-            let v:Value=resp.into_json().map_err(|e|format!("parse systemone response: {e}"))?;
-            let usage=usage_from_systemone(&v);
-            if let Some(prob)=v.pointer("/answers/is_correct/noul").and_then(Value::as_f64){
-                if prob.is_finite() && (0.0..=1.0).contains(&prob) { return Ok((prob,usage.0,usage.1)) }
-                last=format!("systemone noul probability out of range: {prob}");
-            } else {
-            let preview:String=v.to_string().chars().take(200).collect::<String>();
-            last=format!("systemone response missing answers.is_correct.noul after attempt {}; response={preview}",attempt+1);
+            match read_json_body(resp) {
+                Err(read_err) => { last = format!("systemone response body: {read_err}"); }
+                Ok(v) => {
+                    let usage=usage_from_systemone(&v);
+                    if let Some(prob)=v.pointer("/answers/is_correct/noul").and_then(Value::as_f64){
+                        if prob.is_finite() && (0.0..=1.0).contains(&prob) { return Ok((prob,usage.0,usage.1)) }
+                        last=format!("systemone noul probability out of range: {prob}");
+                    } else {
+                    let preview:String=v.to_string().chars().take(200).collect::<String>();
+                    last=format!("systemone response missing answers.is_correct.noul after attempt {}; response={preview}",attempt+1);
+                    }
+                }
             }
         }
-        if attempt<2{
-            std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt])))
+        if attempt<3{
+            std::thread::sleep(Duration::from_millis(retry_after_ms.unwrap_or([1000,3000,6000][attempt.min(2)])))
         }
     }
     Err(last)
@@ -871,7 +939,7 @@ pub(crate) fn invoke_judge(
                 }
             } else {
                 let session = runtime.session_header.as_deref().zip(session_id);
-                match openai_chat_with_delay(url, model, api_key_env.as_deref(), "You are a careful benchmark judge. Follow the user's rubric exactly.", &prompt, runtime.rpm_delay_ms, session) {
+                match openai_chat_with_delay_effort(url, model, api_key_env.as_deref(), "You are a careful benchmark judge. Follow the user's rubric exactly.", &prompt, runtime.rpm_delay_ms, session, runtime.judge_reasoning_effort.as_deref()) {
                     Err(e) => judge_error(e),
                     Ok((raw, prompt_t, completion_t)) => {
                         acct.judge.add_usage(prompt_t, completion_t);
@@ -932,6 +1000,23 @@ pub(crate) struct Mode2QuestionOutcome {
     pub judge_reason: String,
     pub reader_error: Option<String>,
     pub judge_error: Option<String>,
+}
+
+/// Both arms share all inputs except the optional nonempty profile. Do not
+/// mask a failed profile endpoint by substituting an otherwise valid arm.
+pub(crate) fn evaluate_consolidated_arms(
+    facts_enabled: bool, profile_valid: bool, attached: bool, acct: &mut ProviderAccounting,
+    mut evaluate: impl FnMut(bool, &mut ProviderAccounting) -> Mode2QuestionOutcome,
+) -> (Mode2QuestionOutcome, Option<Mode2QuestionOutcome>) {
+    let facts_only = facts_enabled.then(|| evaluate(false, acct));
+    let consolidated = match &facts_only {
+        Some(out) if profile_valid && !attached => {
+            acct.reused_identical_payload_outcomes += 1;
+            out.clone()
+        }
+        _ => evaluate(true, acct),
+    };
+    (consolidated, facts_only)
 }
 
 pub(crate) fn evaluate_question(

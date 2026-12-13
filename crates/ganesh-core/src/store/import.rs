@@ -568,6 +568,10 @@ impl Store {
             count += 1;
         }
         crate::facts::write::rebuild_facts_fts_conn(&self.conn)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_fts_format', ?1)",
+            rusqlite::params![crate::facts::write::FACT_FTS_FORMAT_VERSION],
+        )?;
         // Rebuild dense embeddings alongside FTS so the two stay in sync.
         // Passage text is immutable and the embedder deterministic, so rows
         // that already carry a vector are correct by construction — only
@@ -700,7 +704,33 @@ impl Store {
                 }
             }
         }
+        // Fact semantic text gained normalized concept tags in M3.6-B. Because
+        // fact rows are durable, a same-width legacy vector would otherwise
+        // survive silently; use an explicit derived-text watermark and null
+        // only the derived vector column when the format changes.
+        let fact_text_version = crate::embed::model_hash();
+        let fact_watermark = format!("fact-semantic-v3|{fact_text_version}");
+        let stored_fact_watermark: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM kv_meta WHERE key = 'fact_embed_text'", [], |r| r.get::<_, String>(0))
+            .ok();
+        if stored_fact_watermark.as_deref() != Some(fact_watermark.as_str()) && crate::embed::available() {
+            self.conn.execute("UPDATE facts SET embedding = NULL", [])?;
+        }
         crate::facts::write::fill_missing_fact_embeddings_conn(&self.conn)?;
+        if crate::embed::available() {
+            let dim = crate::embed::model_dim() * 4;
+            let bad: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM facts WHERE embedding IS NULL OR length(embedding) != ?1",
+                [dim as i64], |r| r.get(0),
+            ).unwrap_or(1);
+            if bad == 0 {
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_embed_text', ?1)",
+                    [fact_watermark],
+                )?;
+            }
+        }
         Ok(())
     }
 }

@@ -65,7 +65,7 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
     // nevertheless loaded separately below because repairing an out-of-order
     // insertion requires adjusting the predecessor interval that they encode.
     let open_sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1
+        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single'
          AND status IN ('active','conflicted') AND valid_until_epoch IS NULL"
     );
     let mut stmt = conn.prepare(&open_sql)?;
@@ -73,7 +73,7 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
     let mut rows: Vec<FactRow> = open_rows.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     let closed_sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1
+        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single'
          AND NOT (status IN ('active','conflicted') AND valid_until_epoch IS NULL)"
     );
     let mut stmt = conn.prepare(&closed_sql)?;
@@ -116,9 +116,9 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
         let mut winners: Vec<FactRow> = Vec::new();
         let mut duplicates: Vec<FactRow> = Vec::new();
         for row in contenders {
-            let normalized = normalize_object_text(&row.object_text);
-            if seen_objects.insert(normalized.clone()) {
-                winner_by_object.insert(normalized, row.fact_id.clone());
+            let identity = object_identity_key(row.object_entity_id.as_deref(), &row.object_text);
+            if seen_objects.insert(identity.clone()) {
+                winner_by_object.insert(identity, row.fact_id.clone());
                 winners.push(row);
             } else {
                 duplicates.push(row);
@@ -127,7 +127,7 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
         let conflict = winners.len() > 1;
         let zero_until = group.first().map(|r| r.valid_from.clone());
         for duplicate in &duplicates {
-            if let Some(canonical) = winner_by_object.get(&normalize_object_text(&duplicate.object_text)) {
+            if let Some(canonical) = winner_by_object.get(&object_identity_key(duplicate.object_entity_id.as_deref(), &duplicate.object_text)) {
                 copy_supports_to_canonical_tx(conn, &duplicate.fact_id, canonical)?;
             }
         }

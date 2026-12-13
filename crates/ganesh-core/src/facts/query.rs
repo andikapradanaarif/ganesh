@@ -11,7 +11,15 @@ use crate::store::{Store, StoreError};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
-fn phrase_tokens(text: &str) -> Vec<String> {
+/// Minimum cosine similarity for dense recall evidence. Dense cosine
+/// contributes ranking evidence, never visibility: a low score can only
+/// weaken ordering, and the withdraw-safe visible-vector recompute (not this
+/// threshold) is what keeps a revoked tag from pulling a fact. Frozen at 0.15
+/// with the `4512cf1` retrieval baseline; raising it is a retrieval-policy
+/// change that requires a paired evaluation.
+pub(crate) const DENSE_RECALL_MIN_SIM: f32 = 0.15;
+
+pub(crate) fn phrase_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
@@ -27,8 +35,15 @@ fn phrase_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn phrase_contained(haystack: &[String], needle: &[String]) -> bool {
+pub(crate) fn phrase_contained(haystack: &[String], needle: &[String]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+// Conversational framing words aren't part of the frozen corpus stoplist.
+pub(super) fn content_terms(text: &str) -> Vec<String> {
+    crate::search::query_terms(text).into_iter()
+        .filter(|term| !matches!(term.as_str(), "you" | "some" | "would" | "my"))
+        .collect()
 }
 
 fn fts_query(terms: &[String]) -> String {
@@ -39,7 +54,151 @@ fn fts_query(terms: &[String]) -> String {
         .join(" OR ")
 }
 
-fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
+pub(crate) fn assertion_time_for_supports(
+    rows: &[(String, String)],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    fallback: &str,
+) -> String {
+    // Assertion time is a real instant, not a string: mixed ISO precisions
+    // (bare dates versus RFC3339 UTC datetimes) must compare by their parsed
+    // epoch, because lexicographic ordering of mixed-precision strings is not
+    // guaranteed to reflect chronology. The original surface string of the
+    // winning instant is preserved for display.
+    rows.iter()
+        .filter_map(|(_, revision)| eligible.get(revision).and_then(|meta| meta.occurred_at.as_deref()))
+        .max_by_key(|occurred| unix_seconds_from_iso(occurred).unwrap_or(i64::MIN))
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// One belief-resolved fact row with its caller-visible citation tokens and
+/// derived assertion time. This is the shared currency of fact search and
+/// entity profiles: both must agree on which rows constitute the current
+/// valid belief state before either applies its own display projection.
+pub(crate) struct BeliefRow<'a> {
+    pub fact: &'a FactRow,
+    pub tags: Vec<String>,
+    pub citations: Vec<String>,
+    pub asserted_at: String,
+}
+
+/// Shared deterministic belief resolution. Input rows must cover COMPLETE
+/// logical slots (project, subject_entity_id, predicate) across all scopes —
+/// scoped-overlay dominance cannot suppress a base belief it cannot see, so
+/// callers that prefilter rows by entity or query relevance before this step
+/// resurrect obsolete beliefs. The output applies, in order:
+///
+/// 1. scope visibility (a differently scoped row is invisible in scoped reads),
+/// 2. valid-time containment at as_of,
+/// 3. support visibility and citation verification against eligible revisions,
+/// 4. scoped-overlay dominance over logical slots for singleton state.
+///
+/// Staleness (`temporally_visible`) is deliberately NOT applied here: belief
+/// truth precedes display freshness, and search needs the pre-staleness set
+/// for conflict-mate detection. Consumers apply `temporally_visible` as part
+/// of their display projection, keeping search and profiles bit-identical in
+/// what they consider true.
+pub(crate) fn resolve_visible_beliefs<'a>(
+    store: &Store,
+    facts: &'a [FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+    scope: &str,
+) -> Result<Vec<BeliefRow<'a>>, StoreError> {
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let support_rows = supports_by_fact(store, &all_ids)?;
+    let support_passage_ids: Vec<String> = support_rows
+        .values()
+        .flatten()
+        .map(|(passage, _)| passage.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
+    // A provenance row suppresses legacy fallback even if *all* of its
+    // contributing revisions are hidden. Never project the durable tag union.
+    let mut tags = HashMap::<String, Vec<String>>::new();
+    for ids in all_ids.chunks(500) {
+        let marks = vec!["?"; ids.len()].join(",");
+        let mut stmt = store.conn.prepare(&format!(
+            "SELECT fact_id, revision, tag FROM fact_revision_tags WHERE fact_id IN ({marks})"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+        while let Some(row) = rows.next()? {
+            let visible = tags.entry(row.get(0)?).or_default();
+            if eligible.contains_key(&row.get::<_, String>(1)?) {
+                visible.push(row.get(2)?);
+            }
+        }
+    }
+    let mut valid_rows: Vec<BeliefRow> = Vec::new();
+    for fact in facts {
+        if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
+            continue;
+        }
+        if !valid_time_contains(fact, as_of_epoch) {
+            continue;
+        }
+        let mut citations = Vec::new();
+        let mut assertion_rows = Vec::new();
+        if let Some(rows) = support_rows.get(&fact.fact_id) {
+            for (passage, revision) in rows {
+                if eligible.contains_key(revision) {
+                    assertion_rows.push((passage.clone(), revision.clone()));
+                    let token = crate::citation::token_for(passage);
+                    if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
+                        citations.push(token);
+                    }
+                }
+            }
+        }
+        if citations.is_empty() {
+            continue;
+        }
+        valid_rows.push(BeliefRow {
+            asserted_at: assertion_time_for_supports(&assertion_rows, eligible, &fact.valid_from),
+            citations,
+            tags: tags.remove(&fact.fact_id).map(|v| normalize_tags(&v)).unwrap_or_else(|| fact.tags.clone()),
+            fact,
+        });
+    }
+
+    // Scoped-overlay dominance: within one scoped read, a scoped correction
+    // is a partial override of the unscoped base belief in the same logical
+    // slot. The dominance comparison ignores query relevance and display
+    // staleness entirely — an archived correction still suppresses the older
+    // base belief.
+    if scope.is_empty() {
+        return Ok(valid_rows);
+    }
+    let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
+    for row in &valid_rows {
+        if row.fact.slot_cardinality != "single" {
+            continue;
+        }
+        let key = logical_slot(row.fact);
+        let dominance = dominance_key(row.fact, scope);
+        overlay_best
+            .entry(key)
+            .and_modify(|old| {
+                if dominance > *old {
+                    *old = dominance;
+                }
+            })
+            .or_insert(dominance);
+    }
+    Ok(valid_rows
+        .into_iter()
+        .filter(|row| {
+            row.fact.slot_cardinality != "single"
+                || overlay_best
+                    .get(&logical_slot(row.fact))
+                    .is_none_or(|best_key| dominance_key(row.fact, scope) == *best_key)
+        })
+        .collect())
+}
+
+pub(crate) fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
     // Fact visibility is deliberately support-derived rather than a second
     // fact-level audience/project policy. Recall therefore starts from durable
     // rows globally, but the authoritative support filter is evaluated before
@@ -79,7 +238,7 @@ pub(crate) fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<Has
     Ok(out)
 }
 
-fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashSet<(String, String)>, StoreError> {
+pub(crate) fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashSet<(String, String)>, StoreError> {
     let mut out = HashSet::new();
     if passage_ids.is_empty() {
         return Ok(out);
@@ -100,7 +259,7 @@ fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashS
     Ok(out)
 }
 
-fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>, StoreError> {
+pub(crate) fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>, StoreError> {
     let mut unique: Vec<String> = ids.to_vec();
     unique.sort();
     unique.dedup();
@@ -125,7 +284,7 @@ fn entity_names(store: &Store, ids: &[String]) -> Result<HashMap<String, String>
     Ok(out)
 }
 
-fn logical_slot(fact: &FactRow) -> (String, String, String) {
+pub(crate) fn logical_slot(fact: &FactRow) -> (String, String, String) {
     // Scope is intentionally excluded: scoped beliefs are overlays of the same
     // logical claim, not independent truths. The stored claim_slot retains its
     // durable scope suffix for write-time exact-slot lineage and auditing.
@@ -143,7 +302,7 @@ fn preference_profile_fact(fact: &FactRow) -> bool {
     PROFILE_CUES.iter().any(|cue| predicate.contains(cue) || object.contains(cue))
 }
 
-fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
+pub(crate) fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
     // Within one scoped read, scope specificity is the final tie-breaker: a
     // scoped correction is a partial override of the unscoped base belief,
     // not an equally general simultaneous claim. Facts in the exact same
@@ -154,7 +313,7 @@ fn dominance_key(fact: &FactRow, scope: &str) -> (i64, i64, i64) {
     (fact.valid_from_epoch, fact.authority, scoped_override)
 }
 
-fn valid_time_contains(fact: &FactRow, as_of_epoch: i64) -> bool {
+pub(crate) fn valid_time_contains(fact: &FactRow, as_of_epoch: i64) -> bool {
     if fact.valid_from_epoch > as_of_epoch {
         return false;
     }
@@ -166,7 +325,7 @@ fn valid_time_contains(fact: &FactRow, as_of_epoch: i64) -> bool {
     true
 }
 
-fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) -> bool {
+pub(crate) fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) -> bool {
     if !valid_time_contains(fact, as_of_epoch) {
         return false;
     }
@@ -179,6 +338,35 @@ fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archived: bool) 
 /// surface. Project containment is enforced first; support eligibility then
 /// remains necessary for every returned fact, so revocation, supersession,
 /// deletion, effective time and evidence scope withdraw memory fail-closed.
+/// Owned, store-independent snapshot of every input the fact-search ranking
+/// pipeline needs. Constructed under the store lock (SQL, eligibility,
+/// lexical/BM25 recall and entity-name preload only); `rank` then performs
+/// all neural inference — query embedding, cached projected visible-tag
+/// embeddings and MiniLM reranking — with no store access at all, so the
+/// server can run the expensive half outside `Mutex<Store>`.
+pub struct FactSearchSnapshot {
+    query: String,
+    as_of: String,
+    scope: String,
+    facts: Vec<FactRow>,
+    rows: Vec<OwnedVisibleRow>,
+    admissible: HashSet<String>,
+    scores: HashMap<String, f64>,
+    entity_hit_ids: HashSet<String>,
+    secondary_entity_hit_ids: HashSet<String>,
+    names: HashMap<String, String>,
+}
+
+/// Owned projection of one belief-resolved visible row: index into
+/// `snapshot.facts` plus the caller-visible tags, citations and assertion
+/// time that belief resolution produced.
+struct OwnedVisibleRow {
+    fact_idx: usize,
+    tags: Vec<String>,
+    citations: Vec<String>,
+    asserted_at: String,
+}
+
 pub fn search_facts(
     store: &Store,
     caller_projects: &[String],
@@ -188,6 +376,19 @@ pub fn search_facts(
     include_archived: bool,
     top_k: usize,
 ) -> Result<FactSearchResponse, StoreError> {
+    fact_search_snapshot(store, caller_projects, query, as_of, scope, include_archived)?.rank(top_k)
+}
+
+/// Capture every SQL/lexical input fact ranking needs, under the caller's
+/// store lock. No neural inference happens here.
+pub fn fact_search_snapshot(
+    store: &Store,
+    caller_projects: &[String],
+    query: &str,
+    as_of: &str,
+    scope: &str,
+    include_archived: bool,
+) -> Result<FactSearchSnapshot, StoreError> {
     if !crate::types::valid_calendar_date(as_of) {
         return Err(invalid_fact(format!("as_of must be YYYY-MM-DD, got {as_of:?}")));
     }
@@ -195,21 +396,22 @@ pub fn search_facts(
         .ok_or_else(|| invalid_fact(format!("as_of must be valid ISO chronology, got {as_of:?}")))?;
     let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
     let facts = load_all_facts(store)?;
-    let query_terms = crate::search::query_terms(query);
+    let query_terms = content_terms(query);
     let query_tokens = phrase_tokens(query);
 
     // Entity/alias recall. Exact contiguous token-phrase matching avoids both
     // substring false positives ("cat" in "concatenate") and any cross-project
     // alias leakage: entity rows outside caller projects are never loaded.
     let mut entity_hit_ids = HashSet::new();
+    let mut secondary_entity_hit_ids = HashSet::new();
     if !caller_projects.is_empty() {
         let marks = caller_projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT entity_id, canonical_name FROM entities WHERE project IN ({marks})");
+        let sql = format!("SELECT entity_id, project, canonical_name, entity_kind FROM entities WHERE project IN ({marks})");
         let mut stmt = store.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(caller_projects.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
         })?;
-        let mut entities: Vec<(String, String)> = rows.collect::<Result<Vec<_>, _>>()?;
+        let entities: Vec<(String, String, String, String)> = rows.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         let mut aliases: Vec<(String, String)> = Vec::new();
         let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE project IN ({marks})");
@@ -221,14 +423,50 @@ pub fn search_facts(
             aliases.push(row?);
         }
         drop(stmt);
-        for (id, name) in entities.drain(..) {
-            if phrase_contained(&query_tokens, &phrase_tokens(&name)) {
-                entity_hit_ids.insert(id);
+        for (id, _project, name, _) in &entities {
+            if phrase_contained(&query_tokens, &phrase_tokens(name)) {
+                entity_hit_ids.insert(id.clone());
             }
         }
         for (id, alias) in aliases {
             if phrase_contained(&query_tokens, &phrase_tokens(&alias)) {
                 entity_hit_ids.insert(id);
+            }
+        }
+
+        // First-person conversational queries refer to the user profile when
+        // no explicit person is named. Entity identity remains project-local;
+        // this only adds ranking/precision evidence for caller-visible rows.
+        let first_person = query_tokens.iter().any(|t| matches!(t.as_str(), "i"|"my"|"me"|"mine"|"we"|"our"));
+        let explicit_person = entities.iter().any(|(id, _, _, kind)| entity_hit_ids.contains(id) && kind == "person" && !id.is_empty());
+        if first_person && !explicit_person {
+            for (id, _project, name, _) in &entities {
+                if name.eq_ignore_ascii_case("user") {
+                    entity_hit_ids.insert(id.clone());
+                }
+            }
+        }
+
+        // Project-local possessive and compound sub-entities are linked at a
+        // lower score than the primary entity. The check is token/contiguous-
+        // text based and never crosses caller-project boundaries.
+        for (base_id, base_project, base_name, _) in &entities {
+            if !entity_hit_ids.contains(base_id) {
+                continue;
+            }
+            let base = base_name.to_ascii_lowercase();
+            for (candidate_id, candidate_project, candidate_name, _) in &entities {
+                if candidate_id == base_id || candidate_project != base_project || entity_hit_ids.contains(candidate_id) {
+                    continue;
+                }
+                let candidate = candidate_name.to_ascii_lowercase();
+                let possessive = candidate.starts_with(&format!("{base}'s "))
+                    || candidate.starts_with(&format!("{base}s' "));
+                let compound = candidate.starts_with(&format!("{base} and "))
+                    || candidate.ends_with(&format!(" and {base}"));
+                if possessive || compound {
+                    secondary_entity_hit_ids.insert(candidate_id.clone());
+                }
             }
         }
     }
@@ -240,70 +478,10 @@ pub fn search_facts(
     // time and support eligibility are part of belief truth; display staleness
     // is applied later. In particular an archived correction is not deleted or
     // retracted, so it still prevents an older hot duplicate from resurrecting
-    // an obsolete belief in a scoped read.
-    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let support_rows = supports_by_fact(store, &all_ids)?;
-    let support_passage_ids: Vec<String> = support_rows
-        .values()
-        .flatten()
-        .map(|(passage, _)| passage.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let citation_keys = existing_citation_keys(store, &support_passage_ids)?;
-    let mut valid_rows: Vec<(&FactRow, Vec<String>)> = Vec::new();
-    for fact in &facts {
-        if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
-            continue;
-        }
-        if !valid_time_contains(fact, as_of_epoch) {
-            continue;
-        }
-        let mut citations = Vec::new();
-        if let Some(rows) = support_rows.get(&fact.fact_id) {
-            for (passage, revision) in rows {
-                if eligible.contains_key(revision) {
-                    let token = crate::citation::token_for(passage);
-                    if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
-                        citations.push(token);
-                    }
-                }
-            }
-        }
-        if citations.is_empty() {
-            continue;
-        }
-        valid_rows.push((fact, citations));
-    }
-
-    let mut overlay_best: HashMap<(String, String, String), (i64, i64, i64)> = HashMap::new();
-    if !scope.is_empty() {
-        for (fact, _) in &valid_rows {
-            if fact.slot_cardinality != "single" {
-                continue;
-            }
-            let key = logical_slot(fact);
-            let dominance = dominance_key(fact, scope);
-            overlay_best
-                .entry(key)
-                .and_modify(|old| {
-                    if dominance > *old {
-                        *old = dominance;
-                    }
-                })
-                .or_insert(dominance);
-        }
-    }
-    let belief_rows: Vec<(&FactRow, Vec<String>)> = valid_rows
-        .into_iter()
-        .filter(|(fact, _)| {
-            scope.is_empty()
-                || fact.slot_cardinality != "single"
-                || overlay_best
-                    .get(&logical_slot(fact))
-                    .is_none_or(|best_key| dominance_key(fact, scope) == *best_key)
-        })
-        .collect();
+    // an obsolete belief in a scoped read. Belief resolution is shared with
+    // entity profiles through `resolve_visible_beliefs` so both read paths
+    // can never disagree about what is currently true.
+    let belief_rows = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope)?;
 
     // Display admissibility is narrower than belief-state admissibility: it
     // applies staleness and, for caller-home projects only, the project-local
@@ -318,13 +496,16 @@ pub fn search_facts(
     let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
     let query_content_terms: HashSet<String> = query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_string).collect();
     let mut admissible = HashSet::new();
-    for (fact, _) in &belief_rows {
+    for row in &belief_rows {
+        let fact = row.fact;
         if !temporally_visible(fact, as_of_epoch, include_archived) {
             continue;
         }
         let caller_home_fact = caller_projects.iter().any(|project| project == &fact.project);
         let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
-            || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id));
+            || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
+            || secondary_entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| secondary_entity_hit_ids.contains(id));
         // Entity identity remains a precision filter only when the fact text
         // itself has no lexical overlap with the query. The object-text rescue
         // keeps values such as "olive oil at Costco" discoverable even when no
@@ -347,6 +528,10 @@ pub fn search_facts(
             || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
         {
             *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 100.0;
+        } else if secondary_entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| secondary_entity_hit_ids.contains(id))
+        {
+            *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 50.0;
         }
         // Exact object-text mention is a deterministic precision feature. BM25
         // is intentionally an OR recall mechanism, so without this signal a
@@ -354,6 +539,36 @@ pub fn search_facts(
         // facts that merely share subject/predicate.
         if phrase_contained(&query_tokens, &phrase_tokens(&fact.object_text)) {
             *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 60.0;
+        }
+    }
+
+    // Caller-visible tag recall. Tags are revision-scoped provenance rather
+    // than invariant fact content, so they are scored here over the visible
+    // projection produced by belief resolution — never baked into the durable
+    // FTS row. A revoked contributing revision withdraws its tag from lexical
+    // retrieval exactly as it withdraws it from display. Compound tags match
+    // both as wholes and as stemmed parts, symmetric with stemmed query terms.
+    if !query_terms.is_empty() {
+        for row in &belief_rows {
+            let fact = row.fact;
+            if !admissible.contains(&fact.fact_id) || row.tags.is_empty() {
+                continue;
+            }
+            let matched_tags = row
+                .tags
+                .iter()
+                .filter(|tag| {
+                    let mut tokens: Vec<&str> = tag.split('_').collect();
+                    tokens.push(tag.as_str());
+                    tokens.iter().any(|token| {
+                        let stemmed = crate::search::stem_token(token);
+                        query_terms.contains(&stemmed)
+                    })
+                })
+                .count();
+            if matched_tags > 0 {
+                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 20.0 + matched_tags as f64 * 4.0;
+            }
         }
     }
 
@@ -383,6 +598,63 @@ pub fn search_facts(
         }
     }
 
+    // Preload every entity name the ranking half can need: subject/object
+    // names of admissible rows feed the projected visible semantic texts, the
+    // MiniLM rerank strings and the final hit construction, all off-lock.
+    let mut ids_needed: Vec<String> = Vec::new();
+    for row in &belief_rows {
+        if !admissible.contains(&row.fact.fact_id) {
+            continue;
+        }
+        ids_needed.push(row.fact.subject_entity_id.clone());
+        ids_needed.extend(row.fact.object_entity_id.iter().cloned());
+    }
+    ids_needed.sort();
+    ids_needed.dedup();
+    let names = entity_names(store, &ids_needed)?;
+
+    let index_of: HashMap<String, usize> = facts
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.fact_id.clone(), i))
+        .collect();
+    let rows = belief_rows
+        .iter()
+        .map(|row| OwnedVisibleRow {
+            fact_idx: index_of[&row.fact.fact_id],
+            tags: row.tags.clone(),
+            citations: row.citations.clone(),
+            asserted_at: row.asserted_at.clone(),
+        })
+        .collect();
+    Ok(FactSearchSnapshot {
+        query: query.to_string(),
+        as_of: as_of.to_string(),
+        scope: scope.to_string(),
+        facts,
+        rows,
+        admissible,
+        scores,
+        entity_hit_ids,
+        secondary_entity_hit_ids,
+        names,
+    })
+}
+
+impl FactSearchSnapshot {
+    /// Neural ranking half: query embedding, cached projected visible-tag
+    /// dense embeddings and MiniLM reranking. Performs no store access, so it
+    /// is safe to run outside the store mutex (or off the async executor
+    /// entirely).
+    pub fn rank(mut self, top_k: usize) -> Result<FactSearchResponse, StoreError> {
+    let query = self.query.as_str();
+    let facts = &self.facts;
+    let admissible = &self.admissible;
+    let entity_hit_ids = &self.entity_hit_ids;
+    let secondary_entity_hit_ids = &self.secondary_entity_hit_ids;
+    let scope = self.scope.as_str();
+    let mut scores = std::mem::take(&mut self.scores);
+
     // Optional dense recall. Cosine contributes ranking evidence, never
     // visibility. The dense shortlist is likewise drawn only after the support
     // eligibility filter, so private dense neighbors cannot crowd out visible
@@ -391,22 +663,61 @@ pub fn search_facts(
     let facts_qv = crate::embed::embed_query(query);
     drop(facts_embed_timer);
     let fact_plan = crate::search::plan::plan_query_with_embedding(query, top_k, facts_qv.as_deref());
+    let mut dense = Vec::new();
     if let Some(qv) = facts_qv.as_deref() {
-        let mut dense: Vec<(String, f32)> = Vec::new();
-        for fact in facts
-            .iter()
-            .filter(|f| admissible.contains(&f.fact_id) && f.staleness_tier == "hot")
-        {
-            if let Some(blob) = fact.embedding.as_deref() {
-                let sim = crate::embed::dot_le_bytes(qv, blob);
-                if sim > 0.15 {
-                    dense.push((fact.fact_id.clone(), sim));
+        // The durable embedding is computed over the durable union of tags.
+        // It is reusable verbatim only when the caller-visible projection is
+        // that same union — the overwhelmingly common case. When a revoked or
+        // hidden revision withdraws a contributed tag, the stored vector would
+        // leak the withdrawn tag into dense retrieval, so the caller-visible
+        // semantic text is embedded on the fly instead. Unavailable inference
+        // simply contributes no dense evidence for those rows.
+        let mut needs_visible_vector: Vec<(&FactRow, Vec<String>)> = Vec::new();
+        for row in &self.rows {
+            let fact = &facts[row.fact_idx];
+            if !admissible.contains(&fact.fact_id) || fact.staleness_tier != "hot" {
+                continue;
+            }
+            if row.tags == fact.tags {
+                if let Some(blob) = fact.embedding.as_deref() {
+                    let sim = crate::embed::dot_le_bytes(qv, blob);
+                    if sim > DENSE_RECALL_MIN_SIM {
+                        dense.push((fact.fact_id.clone(), sim));
+                    }
+                }
+            } else {
+                needs_visible_vector.push((fact, row.tags.clone()));
+            }
+        }
+        if !needs_visible_vector.is_empty() {
+            let names = &self.names;
+            let texts: Vec<String> = needs_visible_vector
+                .iter()
+                .map(|(fact, tags)| {
+                    let subject = names.get(&fact.subject_entity_id).cloned().unwrap_or_default();
+                    let object_entity = fact
+                        .object_entity_id
+                        .as_deref()
+                        .and_then(|id| names.get(id))
+                        .cloned()
+                        .unwrap_or_default();
+                    super::write::canonical_fact_semantic_text(&subject, &fact.predicate, &fact.object_text, &object_entity, tags)
+                })
+                .collect();
+            if let Some(vectors) = super::write::cached_projected_fact_embeddings(&texts) {
+                if vectors.len() == needs_visible_vector.len() {
+                    for ((fact, _), vector) in needs_visible_vector.iter().zip(vectors.iter()) {
+                        let sim = crate::embed::dot(qv, vector);
+                        if sim > DENSE_RECALL_MIN_SIM {
+                            dense.push((fact.fact_id.clone(), sim));
+                        }
+                    }
                 }
             }
         }
         dense.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        for (rank, (fact_id, sim)) in dense.into_iter().take(24).enumerate() {
-            *scores.entry(fact_id).or_insert(0.0) += sim as f64 * 8.0 + (24.0 - rank as f64) / 24.0;
+        for (rank, (fact_id, sim)) in dense.iter().take(24).enumerate() {
+            *scores.entry(fact_id.clone()).or_insert(0.0) += *sim as f64 * 18.0 + (24.0 - rank as f64) / 6.0;
         }
     }
 
@@ -419,9 +730,11 @@ pub fn search_facts(
     if fact_plan.intent == crate::search::plan::QueryIntent::PreferenceInference && !entity_hit_ids.is_empty() {
         for fact in facts.iter().filter(|f| admissible.contains(&f.fact_id)) {
             let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
-                || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id));
+                || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
+                || secondary_entity_hit_ids.contains(&fact.subject_entity_id)
+                || fact.object_entity_id.as_ref().is_some_and(|id| secondary_entity_hit_ids.contains(id));
             if entity_matched && preference_profile_fact(fact) {
-                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 12.0;
+                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 4.0;
             }
         }
     }
@@ -433,15 +746,42 @@ pub fn search_facts(
         }
     }
 
-    let mut visible: Vec<(FactRow, f64, Vec<String>)> = Vec::new();
-    for (fact, citations) in &belief_rows {
-        if !admissible.contains(&fact.fact_id) {
+    let mut visible = Vec::new();
+    #[derive(Default)]
+    struct Slot {
+        first: Option<String>,
+        distinct: bool,
+        recalled: bool,
+    }
+    // Evaluate every eligible mate, including archived and non-recalled
+    // contradictions, before the display or neural shortlist is truncated.
+    let mut slots = HashMap::<(&str, &str, &str), Slot>::new();
+    for row in &self.rows {
+        let fact = &facts[row.fact_idx];
+        let score = scores.get(&fact.fact_id);
+        if let Some(score) = score {
+            visible.push((fact, *score, row));
+        }
+        if fact.slot_cardinality != "single" || !matches!(fact.status.as_str(), "active" | "conflicted") {
             continue;
         }
-        let Some(score) = scores.get(&fact.fact_id).copied() else { continue };
-        visible.push(((*fact).clone(), score, citations.clone()));
+        let key = if scope.is_empty() {
+            (fact.project.as_str(), fact.claim_slot.as_str(), "")
+        } else {
+            (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str())
+        };
+        let slot = slots.entry(key).or_default();
+        let identity = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
+        slot.recalled |= score.is_some();
+        if let Some(first) = &slot.first {
+            slot.distinct |= first != &identity;
+        } else {
+            slot.first = Some(identity);
+        }
     }
+    let conflict = slots.values().any(|slot| slot.recalled && slot.distinct);
 
+    let mut ranked_len = visible.len();
     if crate::rerank::available() && !visible.is_empty() {
         // Choose the top scored candidates before neural reranking. The row
         // order at this point is fact_id order, not relevance order.
@@ -451,15 +791,24 @@ pub fn search_facts(
                 .then(a.0.fact_id.cmp(&b.0.fact_id))
         });
         let top_n = visible.len().min(20);
-        let subject_ids: Vec<String> = visible.iter().take(top_n).map(|(f, _, _)| f.subject_entity_id.clone()).collect();
-        let names = entity_names(store, &subject_ids)?;
+        // Keep 14 combined-score leaders and fill six slots with the best
+        // remaining dense matches. Backfill from combined order if needed.
+        let mut next = 14;
+        for (id, _) in dense.iter().take(24) {
+            if next >= top_n { break; }
+            if let Some(pos) = visible[next..].iter().position(|v| &v.0.fact_id == id) {
+                visible[next..=next + pos].rotate_right(1);
+                next += 1;
+            }
+        }
+        let names = &self.names;
         let ranked: Vec<(usize, String)> = visible
             .iter()
             .take(top_n)
             .enumerate()
-            .map(|(i, (fact, _, _))| {
+            .map(|(i, (fact, _, row))| {
                 let subject_name = names.get(&fact.subject_entity_id).cloned().unwrap_or_else(|| fact.subject_entity_id.clone());
-                let text = format!("{} {} {} ({})", subject_name, fact.predicate.replace('_', " "), fact.object_text, fact.valid_from);
+                let text = format!("{} {} {} [{}] ({})", subject_name, fact.predicate.replace('_', " "), fact.object_text, row.tags.join(" "), fact.valid_from);
                 (i, text)
             })
             .collect();
@@ -468,7 +817,10 @@ pub fn search_facts(
         let facts_rerank_timer = crate::profiling::timer(crate::profiling::Stage::FactsRerank);
         let scores_ce_opt = crate::rerank::score_batch_facts(query, &passages);
         drop(facts_rerank_timer);
-        if let Some(scores_ce) = scores_ce_opt {
+        if let Some(scores_ce) = scores_ce_opt.filter(|scores| scores.len() == top_n) {
+            // MiniLM logits can be negative. Unscored candidates are only
+            // backfill; an implicit zero logit must not beat the shortlist.
+            ranked_len = top_n;
             for ((i, _), ce) in ranked.iter().zip(scores_ce.iter()) {
                 if let Some(row) = visible.get_mut(*i) {
                     row.1 += (*ce as f64) * 20.0;
@@ -477,64 +829,33 @@ pub fn search_facts(
         }
     }
 
-    visible.sort_by(|a, b| {
+    visible[..ranked_len].sort_by(|a, b| {
         b.1.total_cmp(&a.1)
             .then(b.0.valid_from_epoch.cmp(&a.0.valid_from_epoch))
             .then(a.0.fact_id.cmp(&b.0.fact_id))
     });
 
-    // Conflict detection is a property of the eligible slot, not of lexical
-    // recall or the display window. If query evidence recalls one member of a
-    // contradictory slot, the non-recalled mate still contributes to status;
-    // and top_k = 1 cannot hide the contradiction either.
-    let visible_ids: HashSet<String> = visible.iter().map(|(fact, _, _)| fact.fact_id.clone()).collect();
-    let mut conflict = false;
-    for i in 0..belief_rows.len() {
-        for j in i + 1..belief_rows.len() {
-            let a = &belief_rows[i].0;
-            let b = &belief_rows[j].0;
-            if !visible_ids.contains(&a.fact_id) && !visible_ids.contains(&b.fact_id) {
-                continue;
-            }
-            let same_claim = if scope.is_empty() {
-                a.claim_slot == b.claim_slot
-            } else {
-                logical_slot(a) == logical_slot(b)
-            };
-            if same_claim
-                && a.slot_cardinality == "single"
-                && b.slot_cardinality == "single"
-                && matches!(a.status.as_str(), "active" | "conflicted")
-                && matches!(b.status.as_str(), "active" | "conflicted")
-                && normalize_object_text(&a.object_text) != normalize_object_text(&b.object_text)
-            {
-                conflict = true;
-            }
-        }
-    }
-
     let limit = top_k.clamp(1, 50);
     visible.truncate(limit);
-    let mut names_needed: Vec<String> = visible.iter().map(|(f, _, _)| f.subject_entity_id.clone()).collect();
-    names_needed.sort();
-    names_needed.dedup();
-    let names = entity_names(store, &names_needed)?;
+    let names = &self.names;
 
     let hits: Vec<FactHit> = visible
         .into_iter()
-        .map(|(fact, _, citations)| FactHit {
+        .map(|(fact, _, row)| FactHit {
             subject: names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
-            predicate: fact.predicate,
-            object: fact.object_text,
-            slot_cardinality: fact.slot_cardinality,
-            valid_from: fact.valid_from,
-            valid_until: fact.valid_until,
-            status: fact.status,
-            staleness_tier: fact.staleness_tier,
-            scope: fact.scope,
-            claim_slot: fact.claim_slot,
-            fact_id: fact.fact_id,
-            citations,
+            predicate: fact.predicate.clone(),
+            object: fact.object_text.clone(),
+            slot_cardinality: fact.slot_cardinality.clone(),
+            valid_from: fact.valid_from.clone(),
+            asserted_at: row.asserted_at.clone(),
+            valid_until: fact.valid_until.clone(),
+            status: fact.status.clone(),
+            staleness_tier: fact.staleness_tier.clone(),
+            scope: fact.scope.clone(),
+            claim_slot: fact.claim_slot.clone(),
+            tags: row.tags.clone(),
+            fact_id: fact.fact_id.clone(),
+            citations: row.citations.clone(),
         })
         .collect();
     let status = if conflict {
@@ -548,6 +869,7 @@ pub fn search_facts(
         status: status.to_string(),
         query: query.to_string(),
         facts: hits,
-        effective_time: as_of.to_string(),
+        effective_time: self.as_of.clone(),
     })
+    }
 }

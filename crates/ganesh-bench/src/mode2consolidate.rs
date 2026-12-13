@@ -49,6 +49,7 @@ fn date10(s: &str) -> &str {
 pub(crate) struct ConsolidationContext<'a> {
     pub runtime: &'a Mode2Runtime,
     pub input_path: &'a std::path::Path,
+    pub store_path: &'a std::path::Path,
     pub facts_sessions_dir: Option<&'a std::path::Path>,
     pub project: &'a str,
     pub rest: &'a str,
@@ -182,7 +183,18 @@ pub(crate) fn consolidate_direct(
         if report["server_rejected"].as_u64().unwrap_or(0) > 0 {
             return Err(format!("server rejected fact writes: {}", report["server_rejections"]));
         }
-        return Ok(json!({"report": report, "verification": {"facts_profile": true, "generated_records": report["inserted"].as_u64().unwrap_or(0) + report["merged"].as_u64().unwrap_or(0) + report["already_present"].as_u64().unwrap_or(0), "violations": []}}));
+        let cardinality = match ganesh_core::store::Store::open(cx.store_path)
+            .and_then(|store| ganesh_core::facts::cardinality_status_counts(&store))
+        {
+            Ok((single_active, single_conflicted, multi_active, multi_conflicted)) => json!({
+                "single_active": single_active,
+                "single_conflicted": single_conflicted,
+                "multi_active": multi_active,
+                "multi_conflicted": multi_conflicted,
+            }),
+            Err(e) => return Err(format!("fact cardinality diagnostics failed: {e}")),
+        };
+        return Ok(json!({"report": report, "verification": {"facts_profile": true, "generated_records": report["inserted"].as_u64().unwrap_or(0) + report["merged"].as_u64().unwrap_or(0) + report["already_present"].as_u64().unwrap_or(0), "cardinality": cardinality, "violations": []}}));
     }
     if report["rejected_by_server"].as_array().is_some_and(|a| !a.is_empty()) {
         return Err(format!("server rejected consolidated records: {}", report["rejected_by_server"]));

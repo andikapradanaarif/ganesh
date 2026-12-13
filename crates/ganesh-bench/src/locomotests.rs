@@ -11,6 +11,30 @@
     }
 
     #[test]
+    fn locomo_consolidation_failure_exits_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = json!([{
+            "sample_id":"convtest",
+            "conversation":{
+                "speaker_a":"Alice","speaker_b":"Bob",
+                "session_1_date_time":"1:56 pm on 8 May, 2023",
+                "session_1":[{"speaker":"Alice","text":"I bought a red bicycle on May 8.","dia_id":"D1"}]
+            },
+            "qa":[{"question":"What color bicycle did Alice buy?","category":1,"evidence":["D1"],"answer":"red"}]
+        }]);
+        let data = dir.path().join("loco.json");
+        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+        let failing = write_exe(dir.path(), "failproc.py", "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nsys.exit(1)\n");
+        let runtime = Mode2Runtime {
+            consolidator: Some(Transport::Command(failing)),
+            consolidate_profile: "coding".into(),
+            ..Default::default()
+        };
+        let out = dir.path().join("fail.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out.to_str().unwrap(), "", &runtime), 3, "consolidation failure must exit INCOMPLETE");
+    }
+
+    #[test]
     fn blip_caption_is_preserved_verbatim_in_turn_text() {
         let turn = json!({"text":"Look at this.", "blip_caption":"a red kite over the beach"});
         let body = turn_text_with_blip(&turn);
@@ -154,6 +178,8 @@ else: print(json.dumps({'answer':'red bicycle','abstained':False}))
         assert_eq!(run_locomo(data.to_str().unwrap(), 10, 1, out3.to_str().unwrap(), "", &runtime_b), 0);
         let r3: Value = serde_json::from_str(&std::fs::read_to_string(&out3).unwrap()).unwrap();
         assert_eq!(r3["provider_calls"]["consolidator_calls"], json!(1));
+        assert!(r3["mode2"]["arms"].get("verbatim+facts-only").is_none());
+        assert_eq!(r3["provider_calls"]["reader_calls"], 4);
         assert!(r3["mode2"]["arms"]["consolidated+verbatim"]["overall_5cat_full"]["total"].as_u64().unwrap() == 2);
         assert!(r3["mode2"]["consolidation"][0]["result"]["verification"]["chronology_ok"].as_bool().unwrap());
 
@@ -171,6 +197,14 @@ else: print(json.dumps({'answer':'red bicycle','abstained':False}))
         let r4: Value = serde_json::from_str(&std::fs::read_to_string(&out4).unwrap()).unwrap();
         assert_eq!(r4["aggregate"]["instrument_errors"], json!(0), "facts dual-tier run has zero instrument errors: {r4}");
         assert_eq!(r4["provider_calls"]["consolidator_calls"], json!(1), "one bounded extraction call for one session");
+        assert_eq!(r4["provider_calls"]["reused_identical_payload_outcomes"], 2);
+        assert_eq!(r4["provider_calls"]["reader_calls"], 8);
+        assert_eq!(r4["provider_calls"]["judge_calls"], 8);
+        for row in r4["conversations"][0]["qa_rows"].as_array().unwrap() {
+            assert_eq!(row["mode2"]["consolidated+verbatim"], row["mode2"]["verbatim+facts-only"]);
+        }
+        let unique = r4["aggregate"]["unique_citations_opened"].as_u64().unwrap();
+        assert!(unique > 0 && unique < r4["aggregate"]["citations_checked"].as_u64().unwrap());
         assert_eq!(r4["mode2"]["consolidation"][0]["result"]["report"]["profile"], json!("facts"));
         assert_eq!(r4["mode2"]["consolidation"][0]["result"]["report"]["inserted"], json!(1));
         assert!(r4["mode2"]["arms"]["strict-verbatim"].is_object(), "strict control arm reported");
