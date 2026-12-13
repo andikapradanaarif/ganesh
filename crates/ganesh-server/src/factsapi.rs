@@ -118,18 +118,14 @@ pub async fn profile_facts_handler(
     if req.query.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "query must be non-empty"}))));
     }
-    let guard = crate::lock_store(&state)?;
-    facts::profile::build_entity_profiles(
-        &guard,
-        &projects,
-        &req.query,
-        &as_of,
-        &req.scope,
-        req.include_archived,
-        req.max_facts_per_entity.unwrap_or(80),
-    )
-    .map(Json)
-    .map_err(fact_error)
+    tokio::task::spawn_blocking(move || {
+        let snapshot = {
+            let guard = crate::lock_store(&state)?;
+            facts::profile::profile_snapshot(&guard, &projects, &req.query, &as_of, &req.scope, req.include_archived)
+                .map_err(fact_error)?
+        };
+        Ok(Json(snapshot.rank(req.max_facts_per_entity.unwrap_or(80))))
+    }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "profile worker failed"}))))?
 }
 
 #[derive(Debug, serde::Deserialize)]

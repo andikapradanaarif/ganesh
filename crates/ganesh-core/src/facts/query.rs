@@ -31,6 +31,13 @@ pub(crate) fn phrase_contained(haystack: &[String], needle: &[String]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+// Conversational framing words aren't part of the frozen corpus stoplist.
+pub(super) fn content_terms(text: &str) -> Vec<String> {
+    crate::search::query_terms(text).into_iter()
+        .filter(|term| !matches!(term.as_str(), "you" | "some" | "would" | "my"))
+        .collect()
+}
+
 fn fts_query(terms: &[String]) -> String {
     terms
         .iter()
@@ -339,7 +346,7 @@ pub fn search_facts(
         .ok_or_else(|| invalid_fact(format!("as_of must be valid ISO chronology, got {as_of:?}")))?;
     let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
     let facts = load_all_facts(store)?;
-    let query_terms = crate::search::query_terms(query);
+    let query_terms = content_terms(query);
     let query_tokens = phrase_tokens(query);
 
     // Entity/alias recall. Exact contiguous token-phrase matching avoids both

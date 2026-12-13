@@ -268,6 +268,7 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_fact_revision_tags_fact ON fact_revision_tags(fact_id);
              CREATE INDEX IF NOT EXISTS idx_facts_slot_card ON facts(claim_slot, slot_cardinality, valid_from_epoch);
+             CREATE INDEX IF NOT EXISTS idx_facts_logical_slot ON facts(subject_entity_id, project, predicate);
              CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject_entity_id, status);
              CREATE INDEX IF NOT EXISTS idx_facts_object ON facts(object_entity_id);
              CREATE INDEX IF NOT EXISTS idx_fact_supports_passage ON fact_supports(passage_id);",

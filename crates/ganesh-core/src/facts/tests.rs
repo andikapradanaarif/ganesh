@@ -473,6 +473,10 @@ fn conflict_status_is_computed_before_top_k_truncation() {
     let out = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 1).unwrap();
     assert_eq!(out.status, "conflicting_evidence");
     assert_eq!(out.facts.len(), 1, "display truncation still applies even though status sees both facts");
+    store.conn.execute("UPDATE facts SET staleness_tier='archived' WHERE object_text='Berlin'", []).unwrap();
+    let scoped = search_facts(&store, &projects(), "Paris", "2026-01-15", "prod", false, 1).unwrap();
+    assert_eq!(scoped.status, "conflicting_evidence");
+    assert_eq!(scoped.facts[0].object, "Paris");
 }
 
 #[test]
@@ -921,6 +925,9 @@ fn entity_profile_uses_visibly_shared_cross_project_support_without_oracle_leak(
     bob.predicate = "visited".into();
     upsert_fact(&mut store, &bob).unwrap();
 
+    // A scan decoding unrelated private rows would fail on this invalid
+    // TEXT value. This checks the indexed boundary without a timing cutoff.
+    store.conn.execute("UPDATE facts SET object_text=x'ff' WHERE idempotency_key='private-bob'", []).unwrap();
     let beta_projects = vec!["beta".to_string()];
     let out = crate::facts::profile::build_entity_profiles(&store, &beta_projects, "Where did Alice go?", "2026-01-15", "", false, 10).unwrap();
     assert_eq!(out.status, "ok", "explicitly shared alpha support should make the alpha fact visible to beta");
@@ -1382,7 +1389,7 @@ fn profile_search_belief_state_parity() {
 
 #[test]
 fn large_profile_entity_sets_respect_sql_limits() {
-    // 1,100 linked subentities exceed SQLite's 999 bound-parameter ceiling in
+    // 2,000 linked subentities exceed SQLite's 999 bound-parameter ceiling in
     // a single IN list; chunked loading must carry the profile build without
     // error. The possessive naming makes every one a linked subentity of
     // Alice, so one query mention matches the whole set.
@@ -1393,7 +1400,7 @@ fn large_profile_entity_sets_respect_sql_limits() {
     tea.predicate = "likes".into();
     upsert_fact(&mut store, &tea).unwrap();
     let now = crate::types::now_rfc3339();
-    for i in 0..1100 {
+    for i in 0..2000 {
         let norm = format!("alice's toy{i}");
         let id = crate::facts::entity_id_for("alpha", &norm);
         store.conn.execute(
@@ -1403,7 +1410,8 @@ fn large_profile_entity_sets_respect_sql_limits() {
     }
     let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "What does Alice like?", "2026-01-15", "", false, 80).unwrap();
     assert_eq!(profiles.status, "ok");
-    assert!(profiles.entity_profiles.iter().any(|p| p.entity == "Alice"));
+    assert_eq!(profiles.entity_profiles.len(), 1);
+    assert_eq!(profiles.entity_profiles[0].entity, "Alice");
 }
 
 #[test]

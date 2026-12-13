@@ -208,7 +208,7 @@ fn domain_tools_survive_preference_crowding() {
     for i in 0..27 {
         spec.idempotency_key = format!("item-{i}");
         spec.predicate = if i < 25 { "prefers" } else { "uses_tool" }.into();
-        spec.object_text = if i < 25 { format!("snack {i}") } else { gear[i - 25].into() };
+        spec.object_text = if i < 25 { format!("can you offer some snack {i} that would suit my taste") } else { gear[i - 25].into() };
         upsert_fact(&mut store, &spec).unwrap();
     }
     let query = "Can you suggest accessories for my photography setup?";
@@ -216,4 +216,36 @@ fn domain_tools_survive_preference_crowding() {
     for item in gear {
         assert!(result.facts.iter().any(|f| f.object == item));
     }
+    let profile = ganesh_core::facts::profile::build_entity_profiles(&store, &["alpha".into()],
+        "Can you suggest some accessories that would complement my photography setup?", "2026-01-02", "", false, 2).unwrap();
+    let items: Vec<_> = profile.entity_profiles[0].categories.iter().flat_map(|c| &c.items).collect();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| gear.contains(&item.object.as_str()) && !item.fact_id.is_empty()));
+}
+
+#[test]
+fn cold_episode_embeds_only_canonical_text_after_500_occurrences() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    let backend = Arc::new(RecordingEmbedder { available: AtomicBool::new(true), texts: Mutex::default() });
+    ganesh_core::models::install_embedder(backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("episodes.db")).unwrap();
+    let text = "Alice lives in Paris.";
+    let mut e = entry("episodes");
+    e.sha256 = ganesh_core::citation::sha256_hex(text.as_bytes());
+    e.bytes = text.len() as u64;
+    store.import_snapshot(&e, text.as_bytes()).unwrap();
+    let passages = ganesh_core::store::revision_passages(&store, "episodes");
+    let mut spec = write_spec("episode", &[], &passages[0].0, &passages[0].2);
+    spec.slot_cardinality = "multi".into();
+    spec.fact_semantics = "episode".into();
+    spec.predicate = "visited".into();
+    for i in 0..=500 {
+        spec.idempotency_key = format!("visit-{i}");
+        spec.valid_from = Some(format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60));
+        spec.object_text = format!("Paris {i}");
+        if i == 500 { backend.texts.lock().unwrap().clear(); }
+        assert_eq!(upsert_fact(&mut store, &spec).unwrap().status, "inserted");
+    }
+    assert_eq!(*backend.texts.lock().unwrap(), ["Alice visited Paris 500 []"]);
 }
