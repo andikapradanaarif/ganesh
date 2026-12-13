@@ -614,8 +614,18 @@ pub(crate) fn evaluate_and_apply_edges(
     }
     let evidence_ok = evidence_ok_map(store, facts, readout, eligible)?;
     let evaluation = super::edges::evaluate_edges(&edges, facts, &evidence_ok, as_of_epoch);
-    // Edge-effect application order: correction suppression (valid-time),
-    // dependency statuses, then explicit contradiction marking.
+    let retractions = super::feedback::load_retractions(store)?;
+
+    // Effect application order: owner retraction withdrawal, correction
+    // suppression (valid-time), dependency statuses, then explicit
+    // contradiction marking.
+    for fact in facts.iter_mut() {
+        if retractions.contains(&fact.fact_id) {
+            fact.valid_until = Some(fact.valid_from.clone());
+            fact.valid_until_epoch = Some(fact.valid_from_epoch);
+            fact.status = "retracted".to_string();
+        }
+    }
     for fact in facts.iter_mut() {
         if evaluation.corrected.contains(&fact.fact_id) && valid_time_contains(fact, as_of_epoch) {
             fact.valid_until = Some(fact.valid_from.clone());
@@ -961,6 +971,7 @@ pub struct FactSearchSnapshot {
     secondary_entity_hit_ids: HashSet<String>,
     names: HashMap<String, String>,
     alert_pairs: Vec<AlertPairCapture>,
+    fact_bias: HashMap<String, f64>,
 }
 
 /// Owned projection of one belief-resolved visible row: index into
@@ -1109,7 +1120,7 @@ pub fn fact_search_snapshot(
         if !temporally_visible(fact, as_of_epoch, include_archived) {
             continue;
         }
-        if matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency") && !include_archived {
+        if matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency" | "retracted") && !include_archived {
             continue;
         }
         let caller_home_fact = caller_projects.iter().any(|project| project == &fact.project);
@@ -1238,6 +1249,7 @@ pub fn fact_search_snapshot(
             asserted_at: row.asserted_at.clone(),
         })
         .collect();
+    let fact_bias = super::feedback::fact_biases(store, caller_projects).unwrap_or_default();
     Ok(FactSearchSnapshot {
         query: query.to_string(),
         as_of: as_of.to_string(),
@@ -1250,6 +1262,7 @@ pub fn fact_search_snapshot(
         secondary_entity_hit_ids,
         names,
         alert_pairs,
+        fact_bias,
     })
 }
 
@@ -1439,6 +1452,18 @@ impl FactSearchSnapshot {
                     row.1 += (*ce as f64) * 20.0;
                 }
             }
+        }
+    }
+
+    // Ranking feedback is a strictly bounded tie-breaker: it shifts the final
+    // ordering score by at most +/-4.5 among facts that belief resolution
+    // already admitted. It can never resurrect a revoked, hidden, superseded
+    // or ungrounded row (admissibility was fixed before scoring), never hide
+    // a conflict (conflict detection ran on pre-feedback rows) and never
+    // alter the truth content of a hit.
+    for (fact, score, _) in visible.iter_mut() {
+        if let Some(bias) = self.fact_bias.get(&fact.fact_id) {
+            *score += bias;
         }
     }
 

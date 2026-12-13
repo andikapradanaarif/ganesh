@@ -9,6 +9,8 @@
 use crate::store::StoreError;
 
 pub mod edges;
+pub mod explain;
+pub mod feedback;
 pub(crate) mod ground;
 pub mod lifecycle;
 pub mod profile;

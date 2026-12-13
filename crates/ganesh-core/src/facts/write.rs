@@ -570,6 +570,10 @@ fn merge_duplicate_into_fact_tx(
         backfill_legacy_assertion_tx(conn, existing, now)?;
     }
     insert_supports_tx(conn, &existing.fact_id, normalized_spec)?;
+    // A grounded merge is fresh eligible evidence for this exact fact: it
+    // lifts any active owner retraction (the reversal path the retraction
+    // audit record anticipates), atomically inside the same transaction.
+    super::feedback::clear_retraction_tx(conn, &existing.fact_id)?;
     let merge_valid_from_epoch = unix_seconds_from_iso(normalized_spec.valid_from.as_deref().unwrap_or(""))
         .ok_or_else(|| invalid_fact("merged write missing normalized valid_from"))?;
     insert_assertion_tx(

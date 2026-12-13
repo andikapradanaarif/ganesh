@@ -209,3 +209,111 @@ pub async fn write_fact_edge_handler(
     }
 }
 
+/// POST /v1/feedback: split feedback API. `kind: "ranking"` is accepted from
+/// any authenticated caller with access to the project and only ever records
+/// a clamped ranking tie-breaker. `kind: "belief"` is owner-only truth
+/// maintenance — non-owners are `403`, ungrounded or malformed payloads are
+/// `400`, and foreign-project facts are indistinguishable `404`s.
+pub async fn feedback_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let key = crate::key_from_headers(&headers, body.get("key").and_then(Value::as_str));
+    let request: facts::feedback::FeedbackRequest = serde_json::from_value(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("malformed feedback: {e}")}))))?;
+    let actor = key.clone().unwrap_or_default();
+    match &request {
+        facts::feedback::FeedbackRequest::Ranking { project, target_kind, target_id, signal, scope } => {
+            let projects = state.policy.resolve(key.as_deref());
+            if key.is_none() || !projects.iter().any(|p| p == project) {
+                return Err((StatusCode::FORBIDDEN, Json(json!({
+                    "error": format!("credential is not authorized for project {project:?}")
+                }))));
+            }
+            let mut guard = crate::lock_store(&state)?;
+            match facts::feedback::submit_ranking_feedback(&mut guard, project, target_kind, target_id, signal, scope, &actor) {
+                Ok(receipt) => {
+                    state.qcache.clear();
+                    Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
+                }
+                Err(StoreError::InvalidFact { detail }) => {
+                    if detail.contains("does not exist in project") {
+                        Err((StatusCode::NOT_FOUND, Json(json!({"error": detail}))))
+                    } else {
+                        Err((StatusCode::BAD_REQUEST, Json(json!({"error": detail}))))
+                    }
+                }
+                Err(other) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {other}")})))),
+            }
+        }
+        facts::feedback::FeedbackRequest::Belief { project, fact_id, action, object_text, valid_from, supports, support_groups, reason } => {
+            let owned = state.policy.owned_projects(key.as_deref());
+            if key.is_none() || !owned.iter().any(|p| p == project) {
+                return Err((StatusCode::FORBIDDEN, Json(json!({
+                    "error": format!("credential is not authorized to modify beliefs in project {project:?}")
+                }))));
+            }
+            let mut guard = crate::lock_store(&state)?;
+            match facts::feedback::submit_belief_feedback(
+                &mut guard, project, fact_id, action, object_text.as_deref(), valid_from.as_deref(),
+                supports.clone(), support_groups.clone(), reason, &actor,
+            ) {
+                Ok(receipt) => {
+                    state.qcache.clear();
+                    Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
+                }
+                Err(StoreError::InvalidFact { detail }) => {
+                    if detail.contains("does not exist in project") {
+                        Err((StatusCode::NOT_FOUND, Json(json!({"error": detail}))))
+                    } else {
+                        Err((StatusCode::BAD_REQUEST, Json(json!({"error": detail}))))
+                    }
+                }
+                Err(other) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {other}")})))),
+            }
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ExplainHttpRequest {
+    #[serde(default)]
+    pub fact_id: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub predicate: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub as_of: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// POST /v1/explain: deterministic belief diagnostics over exactly the
+/// credential-resolved project set. Foreign or unsupported facts are
+/// indistinguishable from missing ones — one uniform `not_found_or_ineligible`
+/// with zero metadata leak.
+pub async fn explain_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ExplainHttpRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let key = crate::key_from_headers(&headers, req.key.as_deref());
+    let projects = state.policy.resolve(key.as_deref());
+    let core_req = facts::explain::ExplainRequest {
+        fact_id: req.fact_id.clone(),
+        subject: req.subject.clone(),
+        predicate: req.predicate.clone(),
+        query: req.query.clone(),
+        as_of: req.as_of.clone(),
+        scope: req.scope.clone(),
+    };
+    let guard = crate::lock_store(&state)?;
+    let response = facts::explain::explain_fact(&guard, &projects, &core_req).map_err(fact_error)?;
+    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({"status":"error"}))))
+}

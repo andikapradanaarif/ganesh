@@ -316,7 +316,26 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_fact_edges_from ON fact_edges(from_fact_id);
              CREATE INDEX IF NOT EXISTS idx_fact_edges_to ON fact_edges(to_fact_id);
-             CREATE INDEX IF NOT EXISTS idx_fact_edges_project_type ON fact_edges(project, edge_type)",
+             CREATE INDEX IF NOT EXISTS idx_fact_edges_project_type ON fact_edges(project, edge_type);
+             CREATE TABLE IF NOT EXISTS ranking_feedback (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               project TEXT NOT NULL,
+               target_kind TEXT NOT NULL,
+               target_id TEXT NOT NULL,
+               signal TEXT NOT NULL,
+               scope TEXT NOT NULL DEFAULT '',
+               actor TEXT NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ranking_feedback_target ON ranking_feedback(project, target_kind, target_id);
+             CREATE TABLE IF NOT EXISTS fact_retractions (
+               fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               project TEXT NOT NULL,
+               retracted_at TEXT NOT NULL,
+               actor TEXT NOT NULL,
+               reason TEXT NOT NULL DEFAULT '',
+               PRIMARY KEY (fact_id, project)
+             );",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
         // columns and would otherwise silently degrade every read.

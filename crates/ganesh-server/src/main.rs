@@ -279,6 +279,8 @@ async fn main() {
         .route("/v1/lessons", post(tier2api::lesson_handler))
         .route("/v1/facts", post(factsapi::write_fact_handler))
         .route("/v1/facts/edges", post(factsapi::write_fact_edge_handler))
+        .route("/v1/feedback", post(factsapi::feedback_handler))
+        .route("/v1/explain", post(factsapi::explain_handler))
         .route("/v1/facts/search", post(factsapi::search_facts_handler))
         .route("/v1/facts/profile", post(factsapi::profile_facts_handler))
         .route("/v1/facts/archive-stale", post(factsapi::archive_stale_handler))

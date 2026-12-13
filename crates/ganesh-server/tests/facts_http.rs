@@ -243,3 +243,143 @@ fn fact_edges_rest_owner_only_validation_and_zero_oracle_leak() {
     assert_eq!(repeat["status"], json!("already_present"));
 }
 
+fn sibling_binary(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        if dir.file_name().is_some_and(|n| n == "target") {
+            break;
+        }
+    }
+    panic!("sibling binary {name} not found beside {}", exe.display());
+}
+
+fn mcp_session(rest: &str, key: &str) -> (Child, std::process::ChildStdin, std::io::Lines<BufReader<std::process::ChildStdout>>) {
+    let mut child = Command::new(sibling_binary("ganesh-mcp"))
+        .env("GANESH_REST_URL", rest)
+        .env("GANESH_API_KEY", key)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    (child, stdin, BufReader::new(stdout).lines())
+}
+
+fn mcp_call(
+    stdin: &mut std::process::ChildStdin,
+    lines: &mut std::io::Lines<BufReader<std::process::ChildStdout>>,
+    id: u64, name: &str, args: Value,
+) -> Value {
+    use std::io::Write;
+    let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+    writeln!(stdin, "{}", msg).unwrap();
+    stdin.flush().unwrap();
+    for line in lines.by_ref() {
+        let line = line.unwrap();
+        if line.trim().is_empty() { continue; }
+        let v: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+        if v["id"] == json!(id) { return v; }
+    }
+    json!({"error":"no response"})
+}
+
+#[test]
+fn feedback_and_explain_rest_auth_matrix_and_mcp_parity() {
+    let (server, _tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+    let good = fact_body(&pid, &text, None);
+    let (st, receipt) = post(&rest, "/v1/facts", "key-alpha", good.clone());
+    assert_eq!(st, 200, "{receipt}");
+    let fact_id = receipt["fact_id"].as_str().unwrap().to_string();
+
+    // ---- Ranking feedback: any authenticated project caller, clamped ----
+    let ranking = |target: &str, signal: &str| json!({
+        "kind":"ranking","project":"alpha","target_kind":"fact","target_id":target,"signal":signal
+    });
+    let (st, _) = post(&rest, "/v1/feedback", "", ranking(&fact_id, "helpful"));
+    assert_eq!(st, 403, "anonymous ranking feedback rejected");
+    for _ in 0..6 {
+        let (st, r) = post(&rest, "/v1/feedback", "key-alpha", ranking(&fact_id, "helpful"));
+        assert_eq!(st, 200, "{r}");
+    }
+    let (st, r) = post(&rest, "/v1/feedback", "key-alpha", ranking(&fact_id, "helpful"));
+    assert_eq!(st, 200);
+    assert_eq!(r["bias"], json!(4.5), "bias hard-clamped at +4.5: {r}");
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", ranking("fact-nope", "helpful"));
+    assert_eq!(st, 404, "missing target is oracle-free 404");
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", json!({
+        "kind":"ranking","project":"alpha","target_kind":"fact","target_id":fact_id,"signal":"love"}));
+    assert_eq!(st, 400, "invalid signal rejected");
+
+    // ---- Belief feedback: owner-only, grounding enforced ----
+    let retract = json!({"kind":"belief","project":"alpha","fact_id":fact_id,"action":"retract","reason":"wrong"});
+    let (st, _) = post(&rest, "/v1/feedback", "key-beta", retract.clone());
+    assert_eq!(st, 403, "non-owner belief feedback forbidden (poisoning control)");
+    let mut ungrounded = retract.clone();
+    ungrounded["action"] = json!("correct");
+    ungrounded["object_text"] = json!("Lyon");
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", ungrounded);
+    assert_eq!(st, 400, "ungrounded correct rejected");
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", json!({
+        "kind":"belief","project":"alpha","fact_id":"fact-nonexistent","action":"retract"}));
+    assert_eq!(st, 404, "foreign/missing fact oracle-free 404");
+    // Key-beta cannot even retract its way into alpha: the project itself is foreign.
+    let (st, _) = post(&rest, "/v1/feedback", "key-beta", json!({
+        "kind":"belief","project":"alpha","fact_id":fact_id,"action":"retract"}));
+    assert_eq!(st, 403, "cross-project belief write forbidden");
+
+    // Owner retract succeeds and immediately withdraws the fact from reads.
+    let (st, r) = post(&rest, "/v1/feedback", "key-alpha", retract);
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["status"], json!("retracted"));
+    let (st, search) = post(&rest, "/v1/facts/search", "key-alpha",
+        json!({"query":"Alice lives in Paris","as_of":"2026-01-15","top_k":5}));
+    assert_eq!(st, 200);
+    assert!(search["facts"].as_array().unwrap().is_empty(), "retracted fact withdrawn from reads: {search}");
+
+    // ---- explain: parity + oracle-free denial ----
+    let (st, explanation) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": fact_id, "as_of":"2026-01-15"}));
+    assert_eq!(st, 200, "{explanation}");
+    assert_eq!(explanation["status"], json!("ok"));
+    assert_eq!(explanation["belief_status"], json!("retracted"), "explain sees retracted state: {explanation}");
+    let (st, denied) = post(&rest, "/v1/explain", "key-beta", json!({"fact_id": fact_id}));
+    assert_eq!(st, 200);
+    assert_eq!(denied["status"], json!("not_found_or_ineligible"), "oracle-free denial: {denied}");
+    assert!(denied.get("belief_status").is_none() || denied["belief_status"].is_null(), "zero metadata leak");
+
+    // ---- Restoration over HTTP: confirm with grounded support lifts the retraction ----
+    let confirm = json!({
+        "kind":"belief","project":"alpha","fact_id":fact_id,"action":"confirm",
+        "valid_from":"2026-01-10",
+        "supports":[support(&pid, &text, "Alice lives in Paris", None)]
+    });
+    let (st, r) = post(&rest, "/v1/feedback", "key-alpha", confirm);
+    assert_eq!(st, 200, "{r}");
+    let (st, search) = post(&rest, "/v1/facts/search", "key-alpha",
+        json!({"query":"Alice lives in Paris","as_of":"2026-01-15","top_k":5}));
+    assert_eq!(st, 200);
+    assert!(!search["facts"].as_array().unwrap().is_empty(), "grounded confirm restores: {search}");
+
+    // ---- MCP parity: explain_fact and submit_feedback forward verbatim ----
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&rest, "key-alpha");
+    let explained = mcp_call(&mut stdin, &mut lines, 1, "explain_fact", json!({"fact_id": fact_id, "as_of":"2026-01-15"}));
+    let text = explained["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert_eq!(parsed["status"], json!("ok"), "mcp explain parity: {text}");
+    assert_eq!(parsed["belief_status"], json!("active"), "restored through MCP: {text}");
+    let fb = mcp_call(&mut stdin, &mut lines, 2, "submit_feedback", json!({
+        "kind":"ranking","project":"alpha","target_kind":"fact","target_id":fact_id,"signal":"helpful"}));
+    let text = fb["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert_eq!(parsed["status"], json!("recorded"), "mcp feedback parity: {text}");
+    // search_facts forwards stale_premise_alerts verbatim through MCP.
+    let sf = mcp_call(&mut stdin, &mut lines, 3, "search_facts", json!({"query":"Alice Paris","as_of":"2026-01-15"}));
+    let text = sf["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert!(parsed.get("facts").is_some(), "mcp search_facts forwards response: {text}");
+    let _ = mcp.kill();
+}

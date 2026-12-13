@@ -2530,3 +2530,182 @@ fn edge_establishing_revision_revocation_invalidates_the_edge() {
     assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"), "edge invalidated by revocation: {rows:?}");
 }
 
+// ---------- Commit 3: split feedback, retraction & explain diagnostics ----------
+
+fn ranking(store: &mut Store, target: &str, signal: &str) -> feedback::FeedbackReceipt {
+    feedback::submit_ranking_feedback(store, "alpha", "fact", target, signal, "", "tester").unwrap()
+}
+
+#[test]
+fn ranking_feedback_clamps_bias_and_never_changes_truth() {
+    let (_d, mut store) = test_store();
+    let paris = write_grounded(&mut store, "rf1", "krf1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    // Repeated helpful signals squash into the hard +4.5 clamp.
+    for _ in 0..6 {
+        ranking(&mut store, &paris, "helpful");
+    }
+    let receipt = ranking(&mut store, &paris, "helpful");
+    assert_eq!(receipt.bias, Some(4.5), "bias clamped at +4.5");
+    for _ in 0..10 {
+        ranking(&mut store, &paris, "irrelevant");
+    }
+    let receipt = ranking(&mut store, &paris, "irrelevant");
+    assert_eq!(receipt.bias, Some(-4.5), "bias clamped at -4.5");
+
+    // Supersede Paris: feedback on the superseded fact cannot resurrect it.
+    write_grounded(&mut store, "rf2", "krf2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    for _ in 0..6 {
+        ranking(&mut store, &paris, "helpful");
+    }
+    let rows = fact_statuses(&store, "Alice lives", "2026-03-01", false);
+    assert!(!rows.iter().any(|(o, s)| o == "Paris" && s == "active"),
+        "positive bias never resurrects a superseded belief: {rows:?}");
+    assert!(rows.iter().any(|(o, s)| o == "Berlin" && s == "active"), "current truth unaffected: {rows:?}");
+
+    // Revoke the fact entirely: still invisible under maximal positive bias.
+    revoke(&store, "rf2", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Alice lives", "2026-03-01", false);
+    assert!(rows.is_empty() || !rows.iter().any(|(o, _)| o == "Berlin"), "revoked stays hidden: {rows:?}");
+}
+
+#[test]
+fn belief_feedback_rejects_ungrounded_and_retract_withdraws_then_restores() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("bf1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "bf1");
+    let s = support(&pid, &text, "Alice lives in Paris");
+    let f = spec("kbf1", "Paris", "single", "2026-01-01", vec![s.clone()]);
+    let fact_id = upsert_fact(&mut store, &f).unwrap().fact_id;
+
+    // Ungrounded confirm/correct/dispute are rejected before any mutation.
+    for action in ["confirm", "correct", "dispute"] {
+        let result = feedback::submit_belief_feedback(
+            &mut store, "alpha", &fact_id, action, Some("Lyon"), Some("2026-02-01"), vec![], vec![], "test", "tester");
+        assert!(result.is_err(), "ungrounded {action} rejected");
+    }
+    // Grounded confirm folds a fresh dated assertion into the same fact.
+    let receipt = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, Some("2026-01-15"), vec![s.clone()], vec![], "test", "tester").unwrap();
+    assert_eq!(receipt.fact_id.as_deref(), Some(fact_id.as_str()), "confirm folds into same fact");
+
+    // Retract withdraws the fact from reads immediately.
+    let receipt = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "retract", None, None, vec![], vec![], "mistake entry", "tester").unwrap();
+    assert_eq!(receipt.status, "retracted");
+    let rows = fact_statuses(&store, "Alice Paris", "2026-01-20", false);
+    assert!(rows.is_empty() || !rows.iter().any(|(o, _)| o == "Paris"), "retracted withdrawn: {rows:?}");
+
+    // Restoration: a fresh grounded merge lifts the retraction.
+    let f2 = spec("kbf1-restore", "Paris", "single", "2026-01-18", vec![s]);
+    let merged = upsert_fact(&mut store, &f2).unwrap();
+    assert_eq!(merged.fact_id, fact_id, "merge folds into the retracted fact");
+    let rows = fact_statuses(&store, "Alice Paris", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, st)| o == "Paris" && st == "active"), "restored by grounded merge: {rows:?}");
+}
+
+#[test]
+fn belief_feedback_correct_and_dispute_enter_temporal_truth_maintenance() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cf1", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Lyon.");
+    let (pid, text) = passage(&store, "cf1");
+    let sparis = support(&pid, &text, "Alice lives in Paris");
+    let slyon = support(&pid, &text, "Alice lives in Lyon");
+    let f = spec("kcf1", "Paris", "single", "2026-01-01", vec![sparis]);
+    let fact_id = upsert_fact(&mut store, &f).unwrap().fact_id;
+
+    // correct: writes the corrected value with grounded evidence plus a corrects edge.
+    let receipt = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "correct", Some("Lyon"), Some("2026-02-01"), vec![slyon.clone()], vec![], "typo", "tester").unwrap();
+    assert!(receipt.edge_id.is_some(), "correct records corrects edge");
+    assert_ne!(receipt.fact_id.as_deref(), Some(fact_id.as_str()), "correction is a new fact");
+    let rows = fact_statuses(&store, "Alice", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, _)| o == "Lyon"), "corrected value active: {rows:?}");
+
+    // dispute: a grounded competing claim forces conflicting evidence.
+    let (_d2, mut store) = test_store();
+    imp(&mut store, entry("cf2", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Lyon.");
+    let (pid, text) = passage(&store, "cf2");
+    let sparis = support(&pid, &text, "Alice lives in Paris");
+    let slyon = support(&pid, &text, "Alice lives in Lyon");
+    let f = spec("kcf2", "Paris", "single", "2026-01-01", vec![sparis]);
+    let fact_id = upsert_fact(&mut store, &f).unwrap().fact_id;
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "dispute", Some("Lyon"), Some("2026-01-01"), vec![slyon], vec![], "i disagree", "tester").unwrap();
+    let response = search_facts(&store, &projects(), "Alice Paris Lyon", "2026-01-20", "", false, 50).unwrap();
+    assert_eq!(response.status, "conflicting_evidence", "dispute forces conflict: {}", response.status);
+}
+
+#[test]
+fn low_authority_feedback_cannot_overwrite_higher_authority_owner_belief() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("la1", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Lyon.");
+    let (pid, text) = passage(&store, "la1");
+    let sparis = support(&pid, &text, "Alice lives in Paris");
+    let slyon = support(&pid, &text, "Alice lives in Lyon");
+    // Owner belief written with elevated authority.
+    let mut f = spec("kla1", "Paris", "single", "2026-01-01", vec![sparis]);
+    f.authority = 5;
+    let fact_id = upsert_fact(&mut store, &f).unwrap().fact_id;
+    // Feedback corrections always carry authority 0. Even backdated to the
+    // exact same instant, the injection loses the authority contest outright:
+    // it does not even surface as a conflict.
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "correct", Some("Lyon"), Some("2026-01-01"), vec![slyon], vec![], "injection", "tester").unwrap();
+    let rows = fact_statuses(&store, "Alice", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, st)| o == "Paris" && st == "active"), "owner belief stands: {rows:?}");
+    assert!(!rows.iter().any(|(o, _)| o == "Lyon"), "low-authority injection invisible: {rows:?}");
+    let response = search_facts(&store, &projects(), "Alice Paris Lyon", "2026-01-20", "", false, 50).unwrap();
+    assert_eq!(response.status, "ok", "no conflict from the losing injection: {}", response.status);
+}
+
+#[test]
+fn explain_reports_truth_pipeline_state_and_denies_foreign_projects() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "ex1", "kex1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "ex2", "kex2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let paris_id = crate::facts::fact_id_for("alpha", "kex1");
+
+    // Superseded premise: explains status, replacement pairing and citations.
+    let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(paris_id.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-03-01".into()), scope: None,
+    }).unwrap();
+    assert_eq!(response.status, "ok");
+    assert_eq!(response.belief_status.as_deref(), Some("superseded"), "{response:?}");
+    assert_eq!(response.stale_premise_alerts.len(), 1, "alert pairing surfaced");
+    assert!(!response.assertions.is_empty(), "eligible assertions listed");
+    assert!(!response.support_groups.is_empty(), "support group breakdown present");
+
+    // The current belief explains as active.
+    let berlin_id = crate::facts::fact_id_for("alpha", "kex2");
+    let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(berlin_id), subject: None, predicate: None, query: None,
+        as_of: Some("2026-03-01".into()), scope: None,
+    }).unwrap();
+    assert_eq!(response.belief_status.as_deref(), Some("active"));
+
+    // Subject+predicate lookup finds the same fact as direct id lookup.
+    let by_name = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: None, subject: Some("Alice".into()), predicate: Some("lives_in".into()), query: None,
+        as_of: Some("2026-03-01".into()), scope: None,
+    }).unwrap();
+    assert_eq!(by_name.status, "ok");
+
+    // Oracle-free denial: foreign project callers get the uniform response
+    // even though the fact exists.
+    let foreign = vec!["beta".to_string()];
+    let denied = explain::explain_fact(&store, &foreign, &explain::ExplainRequest {
+        fact_id: Some(paris_id.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-03-01".into()), scope: None,
+    }).unwrap();
+    assert_eq!(denied.status, "not_found_or_ineligible");
+    assert!(denied.belief_status.is_none() && denied.assertions.is_empty() && denied.edges.is_empty(),
+        "zero metadata leak: {denied:?}");
+    // Missing facts are indistinguishable.
+    let missing = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some("fact-does-not-exist".into()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-03-01".into()), scope: None,
+    }).unwrap();
+    assert_eq!(missing.status, denied.status);
+    assert_eq!(missing.belief_status, denied.belief_status);
+}
