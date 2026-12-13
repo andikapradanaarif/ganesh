@@ -136,6 +136,15 @@ pub struct FactWriteSpec {
     pub fact_semantics: String,
     #[serde(default)]
     pub supports: Vec<FactSupportInput>,
+    /// Explicit conjunctive support structure. Each inner vector is a jointly
+    /// required conjunction (AND) and the outer vector a disjunction (OR):
+    /// `(A AND B) OR (C AND D)`. Empty means the pre-M3.6-C write shape: every
+    /// `supports` span independently corroborates the assertion (each forms
+    /// its own single-span group). Spans listed in `supports` alongside
+    /// non-empty `support_groups` keep that independent meaning and are added
+    /// as their own single-span groups.
+    #[serde(default)]
+    pub support_groups: Vec<Vec<FactSupportInput>>,
 }
 
 fn default_slot_cardinality() -> String {
@@ -241,6 +250,66 @@ pub struct ArchiveReport {
     pub scanned: usize,
     pub archived: usize,
 }
+
+/// One durable write-level assertion record: the immutable evidence atom
+/// truth maintenance recomputes beliefs from. Unlike the mutable `facts` row
+/// (whose valid-time interval is maintained as derived write-time state for
+/// backward compatibility), an assertion is never rewritten: merging,
+/// supersession and reconfirmation all preserve the incoming write's exact
+/// temporal and provenance fields here.
+#[derive(Debug, Clone)]
+pub(crate) struct AssertionRow {
+    pub assertion_id: String,
+    pub fact_id: String,
+    #[allow(dead_code)]
+    pub project: String,
+    #[allow(dead_code)]
+    pub scope: String,
+    #[allow(dead_code)]
+    pub claim_slot: String,
+    #[allow(dead_code)]
+    pub subject_entity_id: String,
+    #[allow(dead_code)]
+    pub predicate: String,
+    pub object_text: String,
+    pub object_entity_id: Option<String>,
+    #[allow(dead_code)]
+    pub slot_cardinality: String,
+    #[allow(dead_code)]
+    pub fact_semantics: String,
+    pub valid_from: String,
+    pub valid_from_epoch: i64,
+    pub authority: i64,
+    pub tags: Vec<String>,
+    #[allow(dead_code)]
+    pub extractor_id: String,
+    #[allow(dead_code)]
+    pub created_at: String,
+}
+
+pub(crate) fn assertion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssertionRow> {
+    Ok(AssertionRow {
+        assertion_id: row.get(0)?,
+        fact_id: row.get(1)?,
+        project: row.get(2)?,
+        scope: row.get(3)?,
+        claim_slot: row.get(4)?,
+        subject_entity_id: row.get(5)?,
+        predicate: row.get(6)?,
+        object_text: row.get(7)?,
+        object_entity_id: row.get(8)?,
+        slot_cardinality: row.get(9)?,
+        fact_semantics: row.get(10)?,
+        valid_from: row.get(11)?,
+        valid_from_epoch: row.get(12)?,
+        authority: row.get(13)?,
+        tags: parse_tags(&row.get::<_, String>(14)?),
+        extractor_id: row.get(15)?,
+        created_at: row.get(16)?,
+    })
+}
+
+pub(crate) const ASSERTION_COLUMNS: &str = "assertion_id, fact_id, project, scope, claim_slot, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, fact_semantics, valid_from, valid_from_epoch, authority, tags, extractor_id, created_at";
 
 /// Canonical fact row used internally by write, query and lifecycle code.
 /// Keeping the projection in one place prevents SQL column drift without

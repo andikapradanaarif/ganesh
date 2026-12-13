@@ -59,6 +59,7 @@ fn spec(key: &str, object: &str, cardinality: &str, valid_from: &str, supports: 
         predicate: "lives_in".into(), object_text: object.into(), object_entity: None,
         object_entity_aliases: vec![], slot_cardinality: cardinality.into(),
         valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(), supports,
+        support_groups: vec![],
     }
 }
 
@@ -1957,4 +1958,289 @@ fn mixed_episode_membership_never_merges_across_dates() {
         f.fact_semantics = semantics.into();
         assert_eq!(upsert_fact(&mut store, &f).unwrap().status, "inserted");
     }
+}
+
+
+fn permutations(items: &[&str]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut items = items.to_vec();
+    permute(&mut items, 0, &mut out);
+    out
+}
+fn permute(items: &mut Vec<&str>, start: usize, out: &mut Vec<Vec<String>>) {
+    if start == items.len() {
+        out.push(items.iter().map(|s| s.to_string()).collect());
+        return;
+    }
+    for i in start..items.len() {
+        items.swap(start, i);
+        permute(items, start + 1, out);
+        items.swap(start, i);
+    }
+}
+
+/// Build the three-write conflict scenario: independent revisions so each
+/// write grounds in its own evidence regardless of ingestion order.
+fn conflict_scene(store: &mut Store) -> std::collections::HashMap<String, FactWriteSpec> {
+    imp(&mut *store, entry("cp1", "cities", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut *store, entry("cb1", "cities", "alpha", "2026-01-01"), "Alice lives in Berlin.");
+    imp(&mut *store, entry("cp2", "cities", "alpha", "2026-01-02"), "Alice lives in Paris.");
+    let (pp1, tp1) = passage(&*store, "cp1");
+    let (pb1, tb1) = passage(&*store, "cb1");
+    let (pp2, tp2) = passage(&*store, "cp2");
+    let mut out = std::collections::HashMap::new();
+    out.insert("jan1paris".to_string(), spec("k-jan1paris", "Paris", "single", "2026-01-01", vec![support(&pp1, &tp1, "Alice lives in Paris")]));
+    out.insert("jan1berlin".to_string(), spec("k-jan1berlin", "Berlin", "single", "2026-01-01", vec![support(&pb1, &tb1, "Alice lives in Berlin")]));
+    out.insert("jan2paris".to_string(), spec("k-jan2paris", "Paris", "single", "2026-01-02", vec![support(&pp2, &tp2, "Alice lives in Paris")]));
+    out
+}
+
+fn search_projection(store: &Store, as_of: &str) -> (String, Vec<String>) {
+    let hits = search_facts(store, &projects(), "Alice lives_in", as_of, "", false, 10).unwrap();
+    let mut objects: Vec<String> = hits.facts.iter().map(|f| format!("{}:{}:{}", f.object, f.status, f.valid_from)).collect();
+    objects.sort();
+    (hits.status.clone(), objects)
+}
+
+fn profile_projection(store: &Store, as_of: &str) -> Vec<String> {
+    let out = crate::facts::profile::build_entity_profiles(store, &projects(), "Where does Alice live?", as_of, "", false, 80).unwrap();
+    let mut items: Vec<String> = out.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .filter(|i| i.predicate == "lives_in")
+        .map(|i| format!("{}:{}", i.object, i.valid_from))
+        .collect();
+    items.sort();
+    items
+}
+
+#[test]
+fn singleton_conflict_projection_is_identical_across_all_six_ingestion_orders() {
+    let mut projections = Vec::new();
+    for order in permutations(&["jan1paris", "jan1berlin", "jan2paris"]) {
+        let (_d, mut store) = test_store();
+        let scene = conflict_scene(&mut store);
+        for key in &order {
+            upsert_fact(&mut store, &scene[key]).unwrap();
+        }
+        projections.push((
+            search_projection(&store, "2026-01-01"),
+            search_projection(&store, "2026-01-02"),
+            search_projection(&store, "2026-01-12"),
+            profile_projection(&store, "2026-01-01"),
+            profile_projection(&store, "2026-01-12"),
+        ));
+    }
+    for (i, projection) in projections.iter().enumerate().skip(1) {
+        assert_eq!(&projections[0], projection, "permutation {i} diverges from the first ingestion order");
+    }
+    let (jan1, jan2, jan12, prof_jan1, prof_jan12) = &projections[0];
+    // At the conflicted instant both rival objects survive as conflicted
+    // evidence; neither may win silently.
+    assert_eq!(jan1.0, "conflicting_evidence", "Jan 1 must surface the open conflict: {jan1:?}");
+    assert!(jan1.1.iter().any(|o| o.starts_with("Paris:")), "Paris present at Jan 1: {jan1:?}");
+    assert!(jan1.1.iter().any(|o| o.starts_with("Berlin:")), "Berlin present at Jan 1: {jan1:?}");
+    // The January 2 reconfirmation closes the conflict deterministically.
+    assert_eq!(jan2.0, "ok", "Jan 2 must resolve to a single belief: {jan2:?}");
+    assert_eq!(jan2.1, vec!["Paris:active:2026-01-02".to_string()], "active Paris from Jan 2: {jan2:?}");
+    assert_eq!(jan12.0, "ok");
+    assert_eq!(jan12.1, vec!["Paris:active:2026-01-02".to_string()]);
+    // Profiles agree with search on what is currently true.
+    assert!(prof_jan1.is_empty(), "conflicted rows are never profile facts: {prof_jan1:?}");
+    assert_eq!(prof_jan12, &vec!["Paris:2026-01-02".to_string()], "profile shows the resolved belief: {prof_jan12:?}");
+}
+
+#[test]
+fn singleton_out_of_order_return_projection_is_identical_across_all_six_orders() {
+    // Paris in January, Berlin in February, Paris again in March: every
+    // ingestion order must replay the same history at every instant.
+    let setup = |store: &mut Store| {
+        imp(&mut *store, entry("tp1", "cities", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        imp(&mut *store, entry("tb2", "cities", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+        imp(&mut *store, entry("tp3", "cities", "alpha", "2026-03-01"), "Alice lives in Paris.");
+        let (pp1, xp1) = passage(&*store, "tp1");
+        let (pb2, xb2) = passage(&*store, "tb2");
+        let (pp3, xp3) = passage(&*store, "tp3");
+        let mut out = std::collections::HashMap::new();
+        out.insert("jan".to_string(), spec("k-jan", "Paris", "single", "2026-01-01", vec![support(&pp1, &xp1, "Alice lives in Paris")]));
+        out.insert("feb".to_string(), spec("k-feb", "Berlin", "single", "2026-02-01", vec![support(&pb2, &xb2, "Alice lives in Berlin")]));
+        out.insert("mar".to_string(), spec("k-mar", "Paris", "single", "2026-03-01", vec![support(&pp3, &xp3, "Alice lives in Paris")]));
+        out
+    };
+    let mut projections = Vec::new();
+    for order in permutations(&["jan", "feb", "mar"]) {
+        let (_d, mut store) = test_store();
+        let scene = setup(&mut store);
+        for key in &order {
+            upsert_fact(&mut store, &scene[key]).unwrap();
+        }
+        projections.push((
+            search_projection(&store, "2026-01-15"),
+            search_projection(&store, "2026-02-15"),
+            search_projection(&store, "2026-03-15"),
+        ));
+    }
+    for (i, projection) in projections.iter().enumerate().skip(1) {
+        assert_eq!(&projections[0], projection, "permutation {i} diverges");
+    }
+    let (jan, feb, mar) = &projections[0];
+    assert_eq!(jan.1, vec!["Paris:superseded:2026-01-01".to_string()], "January is the closed Paris interval: {jan:?}");
+    assert_eq!(feb.1, vec!["Berlin:superseded:2026-02-01".to_string()], "February is the closed Berlin interval: {feb:?}");
+    assert_eq!(mar.1, vec!["Paris:active:2026-03-01".to_string()], "March is Paris again: {mar:?}");
+}
+
+#[test]
+fn singleton_revoking_conflict_side_heals_the_conflict_retroactively() {
+    let (_d, mut store) = test_store();
+    let scene = conflict_scene(&mut store);
+    upsert_fact(&mut store, &scene["jan1paris"]).unwrap();
+    upsert_fact(&mut store, &scene["jan1berlin"]).unwrap();
+    assert_eq!(search_projection(&store, "2026-01-01").0, "conflicting_evidence");
+    revoke(&store, "cb1", "alpha").unwrap();
+    assert_eq!(search_projection(&store, "2026-01-01").1, vec!["Paris:active:2026-01-01".to_string()], "revoking Berlin heals Jan 1 to plain Paris");
+}
+
+#[test]
+fn membership_reverse_onset_and_earliest_revocation_shift_onset_deterministically() {
+    let build = |revoke_revision: Option<&str>| {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("mj2", "club", "alpha", "2026-01-02"), "Alice joined the chess club.");
+        imp(&mut store, entry("mj1", "club", "alpha", "2026-01-01"), "Alice joined the chess club.");
+        let (pj2, tj2) = passage(&store, "mj2");
+        let (pj1, tj1) = passage(&store, "mj1");
+        // Reverse ingestion order: the January evidence arrives AFTER February.
+        let mut feb = spec("k-m2", "the chess club", "multi", "2026-01-02", vec![support(&pj2, &tj2, "Alice joined the chess club")]);
+        feb.predicate = "member_of".into();
+        upsert_fact(&mut store, &feb).unwrap();
+        let mut jan = spec("k-m1", "the chess club", "multi", "2026-01-01", vec![support(&pj1, &tj1, "Alice joined the chess club")]);
+        jan.predicate = "member_of".into();
+        upsert_fact(&mut store, &jan).unwrap();
+        if let Some(rev) = revoke_revision {
+            revoke(&store, rev, "alpha").unwrap();
+        }
+        (store, _d)
+    };
+    let visible = |store: &Store, as_of: &str| {
+        let hits = search_facts(store, &projects(), "Alice member_of chess", as_of, "", false, 10).unwrap();
+        hits.facts.iter().map(|f| (f.object.clone(), f.valid_from.clone())).collect::<Vec<_>>()
+    };
+    // Baseline: reverse-order ingestion converges on the January onset.
+    let (store, _d1) = build(None);
+    assert_eq!(visible(&store, "2026-01-01"), vec![("the chess club".to_string(), "2026-01-01".to_string())], "Jan 2 then Jan 1 still means Jan 1 onset");
+    drop(store);
+    let (store, _d2) = build(None);
+    let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "Alice chess club", "2026-01-01", "", false, 80).unwrap();
+    let objects: Vec<&str> = profiles.entity_profiles.iter().flat_map(|e| e.categories.iter()).flat_map(|c| c.items.iter()).map(|i| i.object.as_str()).collect();
+    assert!(objects.contains(&"the chess club"), "profiles agree on the January onset: {objects:?}");
+    drop(store);
+    // Revoking the earliest assertion shifts onset forward to January 2.
+    let (store, _d3) = build(Some("mj1"));
+    assert!(visible(&store, "2026-01-01").is_empty(), "revoked onset must never be claimed");
+    assert_eq!(visible(&store, "2026-01-02"), vec![("the chess club".to_string(), "2026-01-02".to_string())], "onset shifts to the surviving evidence");
+    drop(store);
+    // Revoking the LATEST assertion leaves the January onset intact.
+    let (store, _d4) = build(Some("mj2"));
+    assert_eq!(visible(&store, "2026-01-01"), vec![("the chess club".to_string(), "2026-01-01".to_string())], "onset never moves backward");
+}
+
+#[test]
+fn joint_support_groups_fail_closed_as_units_while_disjuncts_survive() {
+    let (_d, mut store) = test_store();
+    for (rev, text) in [
+        ("ja", "Alice lives in Paris, said source A."),
+        ("jb", "Alice lives in Paris, confirmed jointly."),
+        ("jc", "Alice lives in Paris, said source C."),
+        ("jd", "Alice lives in Paris, confirmed by D."),
+        ("je", "Alice lives in Paris, independent E."),
+    ] {
+        imp(&mut store, entry(rev, "cities", "alpha", "2026-01-01"), text);
+    }
+    let span_for = |store: &Store, rev: &str, needle: &str| {
+        let (pid, text) = passage(store, rev);
+        support(&pid, &text, needle)
+    };
+    let (sa, sb, sc, sd, se) = (
+        span_for(&store, "ja", "Alice lives in Paris"),
+        span_for(&store, "jb", "Alice lives in Paris"),
+        span_for(&store, "jc", "Alice lives in Paris"),
+        span_for(&store, "jd", "Alice lives in Paris"),
+        span_for(&store, "je", "Alice lives in Paris"),
+    );
+    let mut f = spec("k-joint", "Paris", "single", "2026-01-01", vec![]);
+    f.support_groups = vec![vec![sa, sb], vec![sc, sd]];
+    upsert_fact(&mut store, &f).unwrap();
+    let visible = |store: &Store| {
+        let hits = search_facts(store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+        hits.facts.iter().flat_map(|f| f.citations.clone()).collect::<Vec<_>>()
+    };
+    let token_of = |store: &Store, rev: &str| {
+        let (pid, _) = passage(store, rev);
+        crate::citation::token_for(&pid)
+    };
+    assert_eq!(visible(&store).len(), 4, "both complete groups cite: {:?}", visible(&store));
+    // Breaking the (A AND B) group leaves (C AND D) standing alone.
+    revoke(&store, "ja", "alpha").unwrap();
+    let cites = visible(&store);
+    assert_eq!(cites.len(), 2, "only the surviving disjunct cites: {cites:?}");
+    assert!(cites.contains(&token_of(&store, "jc")) && cites.contains(&token_of(&store, "jd")));
+    assert!(!cites.contains(&token_of(&store, "jb")), "even the intact half of the broken group withdraws");
+    // Breaking one span of the second group kills the whole claim.
+    revoke(&store, "jc", "alpha").unwrap();
+    assert!(visible(&store).is_empty(), "no complete group means no claim");
+    let hits = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(hits.status, "insufficient_context");
+    // A new independent single-span group restores the claim.
+    let mut restore = spec("k-joint-e", "Paris", "single", "2026-01-01", vec![se]);
+    restore.support_groups = vec![];
+    let receipt = upsert_fact(&mut store, &restore).unwrap();
+    assert_eq!(receipt.status, "merged", "same-time evidence folds into the existing fact");
+    let cites = visible(&store);
+    assert_eq!(cites, vec![token_of(&store, "je")], "the new independent group re-grounds the claim: {cites:?}");
+}
+
+#[test]
+fn legacy_fact_without_assertion_rows_uses_the_unchanged_fallback_path() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("l1", "cities", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "l1");
+    upsert_fact(&mut store, &spec("k-legacy", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")])).unwrap();
+    // Simulate a pre-M3.6-C database: no assertion evidence exists at all.
+    store.conn.execute("DELETE FROM fact_support_groups", []).unwrap();
+    store.conn.execute("DELETE FROM fact_assertions", []).unwrap();
+    let hits = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(hits.status, "ok");
+    assert_eq!(hits.facts.len(), 1);
+    assert_eq!(hits.facts[0].object, "Paris");
+    assert_eq!(hits.facts[0].citations.len(), 1);
+    // Revoking the support revision withdraws the legacy fact exactly as before.
+    revoke(&store, "l1", "alpha").unwrap();
+    let hits = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(hits.status, "insufficient_context");
+}
+
+#[test]
+fn first_merge_into_legacy_fact_backfills_legacy_assertion_preserving_evidence() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("bl1", "cities", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("bl2", "cities", "alpha", "2026-01-02"), "Alice lives in Paris.");
+    let (p1, t1) = passage(&store, "bl1");
+    let (p2, t2) = passage(&store, "bl2");
+    upsert_fact(&mut store, &spec("k-bl1", "Paris", "single", "2026-01-01", vec![support(&p1, &t1, "Alice lives in Paris")])).unwrap();
+    // Simulate a pre-upgrade write, then merge post-upgrade evidence in.
+    store.conn.execute("DELETE FROM fact_support_groups", []).unwrap();
+    store.conn.execute("DELETE FROM fact_assertions", []).unwrap();
+    let receipt = upsert_fact(&mut store, &spec("k-bl2", "Paris", "single", "2026-01-02", vec![support(&p2, &t2, "Alice lives in Paris")])).unwrap();
+    assert_eq!(receipt.status, "merged");
+    let assertions: i64 = count(&store, "SELECT COUNT(*) FROM fact_assertions");
+    assert_eq!(assertions, 2, "legacy assertion backfilled + incoming write asserted");
+    // Both evidence revisions back the visible belief: the legacy assertion
+    // preserves the original support exactly.
+    let hits = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(hits.facts.len(), 1);
+    assert_eq!(hits.facts[0].citations.len(), 2, "both revisions cite through their assertions: {:?}", hits.facts[0].citations);
+    // Revoking the ORIGINAL revision only withdraws its own evidence.
+    revoke(&store, "bl1", "alpha").unwrap();
+    let hits = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", false, 10).unwrap();
+    assert_eq!(hits.facts.len(), 1, "surviving assertion keeps the belief visible");
+    assert_eq!(hits.facts[0].citations.len(), 1);
 }

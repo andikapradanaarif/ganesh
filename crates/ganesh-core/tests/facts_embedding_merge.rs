@@ -70,6 +70,7 @@ fn write_spec(key: &str, tags: &[&str], passage_id: &str, text: &str) -> FactWri
             span_end: start + needle.len(),
             span_digest: sha256_span_prefix(&text.as_bytes()[start..start + needle.len()]),
         }],
+        support_groups: vec![],
     }
 }
 

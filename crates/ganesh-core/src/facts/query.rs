@@ -82,6 +82,432 @@ pub(crate) struct BeliefRow<'a> {
     pub asserted_at: String,
 }
 
+/// Load every durable assertion row attached to the given facts (chunked to
+/// stay under SQLite's bound-variable limit, same discipline as supports).
+pub(crate) fn assertions_by_fact(store: &Store, fact_ids: &[String]) -> Result<HashMap<String, Vec<AssertionRow>>, StoreError> {
+    let mut out: HashMap<String, Vec<AssertionRow>> = HashMap::new();
+    if fact_ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in fact_ids.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT {ASSERTION_COLUMNS} FROM fact_assertions WHERE fact_id IN ({marks}) ORDER BY fact_id, valid_from_epoch, assertion_id");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), assertion_from_row)?;
+        for row in rows {
+            let row = row?;
+            out.entry(row.fact_id.clone()).or_default().push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// Load support-group structure for the given assertions: per assertion, the
+/// conjunctive groups with each span's passage and backing revision.
+/// Passages deleted by retention purges simply have no join row, so their
+/// groups are incomplete — fail-closed by construction.
+pub(crate) fn support_groups_by_assertion(
+    store: &Store,
+    assertion_ids: &[String],
+) -> Result<HashMap<String, Vec<GroupRow>>, StoreError> {
+    let mut out: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+    if assertion_ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in assertion_ids.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT g.assertion_id, g.group_id, g.passage_id, p.revision FROM fact_support_groups g
+             JOIN passages p ON p.id = g.passage_id WHERE g.assertion_id IN ({marks})
+             ORDER BY g.assertion_id, g.group_id, g.passage_id"
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })?;
+        for row in rows {
+            let (assertion, group, passage, revision) = row?;
+            out.entry(assertion).or_default().push((group, passage, revision));
+        }
+    }
+    Ok(out)
+}
+
+/// Per-fact assertion-derived read projection: caller-visible citations,
+/// tags and assertion time computed strictly from currently eligible
+/// assertions. A fact carrying assertion rows is governed entirely by them;
+/// facts with zero assertion rows (pre-M3.6-C stores never merged since)
+/// fall back to the legacy union path unchanged.
+/// Passage/revision backing pair for one evidentiary span.
+type BackingPair = (String, String);
+/// One timeline epoch entry: (epoch seconds, valid_from, winners) where each
+/// winner is (row-insertion order tiebreak, object identity key, fact id).
+type EpochWinners = Vec<(i64, String, String)>;
+type EpochEntry = (i64, String, EpochWinners);
+/// Raw support-group row: (group_id, passage_id, revision).
+type GroupRow = (String, String, String);
+/// Eligible assertion with the deduplicated backing of its complete groups.
+type EligibleAssertion<'a> = (&'a AssertionRow, Vec<BackingPair>);
+
+/// Evaluate assertion evidentiary force: an assertion is eligible iff at
+/// least one of its conjunctive support groups is COMPLETE — every span in
+/// the group backed by a caller-eligible, non-revoked revision with an
+/// existing citation row. Withdrawing any single span kills its group; the
+/// assertion survives iff another group remains complete. Group rows arrive
+/// ordered by (assertion, group, passage) from SQL, so grouping is a linear
+/// scan. Returns each eligible assertion with the deduplicated passage/
+/// revision backing of its complete groups, in deterministic order.
+fn eligible_assertions<'a>(
+    assertions: &'a [AssertionRow],
+    groups: &HashMap<String, Vec<GroupRow>>,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    citation_keys: &HashSet<(String, String)>,
+) -> Vec<EligibleAssertion<'a>> {
+    let mut out = Vec::new();
+    for assertion in assertions {
+        let rows = groups.get(&assertion.assertion_id).cloned().unwrap_or_default();
+        // Linear grouping of the ordered rows into (passage, revision) lists
+        // keyed by group id, preserving first-seen group order.
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (group, passage, revision) in rows {
+            if !grouped.contains_key(&group) {
+                order.push(group.clone());
+            }
+            grouped.entry(group).or_default().push((passage, revision));
+        }
+        let mut backing: Vec<(String, String)> = Vec::new();
+        for key in order {
+            let spans = &grouped[&key];
+            let complete = !spans.is_empty()
+                && spans.iter().all(|(passage, revision)| {
+                    eligible.contains_key(revision.as_str())
+                        && citation_keys.contains(&(passage.clone(), crate::citation::token_for(passage)))
+                });
+            if complete {
+                for pair in spans {
+                    if !backing.contains(pair) {
+                        backing.push(pair.clone());
+                    }
+                }
+            }
+        }
+        if !backing.is_empty() {
+            out.push((assertion, backing));
+        }
+    }
+    out
+}
+
+/// Recompute the valid-time singleton timeline over eligible assertions in
+/// one claim slot and rewrite the participating fact rows IN PLACE with the
+/// derived effective state. Insertion order is irrelevant by construction:
+/// only assertion valid time, authority and object identity decide. Interval
+/// and conflict structure fall out of the same rules as the write-time
+/// timeline, so in-order stores observe no behavior change while
+/// out-of-order evidence converges on the identical projection.
+fn recompute_singleton_slot(
+    facts: &mut [FactRow],
+    eligible_map: &HashMap<String, Vec<EligibleAssertion<'_>>>,
+    claim_slot: &str,
+    as_of_epoch: i64,
+) {
+    // (epoch, authority, object_key, fact_id, valid_from display string)
+    let mut entries: Vec<(i64, i64, String, String, String)> = Vec::new();
+    for fact in facts.iter() {
+        if fact.claim_slot != claim_slot || fact.slot_cardinality != "single" {
+            continue;
+        }
+        if let Some(list) = eligible_map.get(&fact.fact_id) {
+            for (assertion, _) in list {
+                entries.push((
+                    assertion.valid_from_epoch,
+                    assertion.authority,
+                    object_identity_key(assertion.object_entity_id.as_deref(), &assertion.object_text),
+                    fact.fact_id.clone(),
+                    assertion.valid_from.clone(),
+                ));
+            }
+        }
+    }
+    entries.sort();
+    entries.dedup();
+    if entries.is_empty() {
+        return;
+    }
+    // Group by epoch: winning object identities are the max-authority
+    // assertions at that instant, deduplicated by object identity.
+    struct Interval {
+        epoch: i64,
+        valid_from: String,
+        until_epoch: Option<i64>,
+        until_valid_from: Option<String>,
+        winners: Vec<(String, String)>, // (object_key, fact_id)
+    }
+    let mut epochs: Vec<EpochEntry> = Vec::new();
+    for (epoch, authority, object, fact_id, valid_from) in entries {
+        if let Some((e, _, wins)) = epochs.last_mut() {
+            if *e == epoch {
+                wins.push((authority, object, fact_id));
+                continue;
+            }
+        }
+        epochs.push((epoch, valid_from, vec![(authority, object, fact_id)]));
+    }
+    let mut intervals: Vec<Interval> = Vec::new();
+    for (i, (epoch, valid_from, wins)) in epochs.iter().enumerate() {
+        let max_auth = wins.iter().map(|(a, _, _)| *a).max().unwrap_or(i64::MIN);
+        let mut winners: Vec<(String, String)> = Vec::new();
+        for (authority, object, fact_id) in wins {
+            if *authority == max_auth && !winners.iter().any(|(o, _)| o == object) {
+                winners.push((object.clone(), fact_id.clone()));
+            }
+        }
+        let (until_epoch, until_valid_from) = match epochs.get(i + 1) {
+            Some((next_epoch, next_valid, _)) => (Some(*next_epoch), Some(next_valid.clone())),
+            None => (None, None),
+        };
+        intervals.push(Interval {
+            epoch: *epoch,
+            valid_from: valid_from.clone(),
+            until_epoch,
+            until_valid_from,
+            winners,
+        });
+    }
+    // Project each row at the requested instant. Assertion-carrying rows can
+    // span several epochs (cross-date reconfirmations fold into one row), so
+    // a single durable status per row cannot express "conflicted in January,
+    // active since February". The projection is therefore pointwise in
+    // as_of: the row is visible exactly when it participates in the interval
+    // containing as_of, with the participation status of THAT interval and
+    // the validity boundaries of the unbroken clean chain surrounding it.
+    // This reproduces the write-time row-per-interval behavior precisely:
+    // in-order stores (where rows never span epochs) project identically.
+    let containing = intervals.iter().position(|iv| {
+        iv.epoch <= as_of_epoch && iv.until_epoch.is_none_or(|until| as_of_epoch < until)
+    });
+    for fact in facts.iter_mut() {
+        if fact.claim_slot != claim_slot || fact.slot_cardinality != "single" {
+            continue;
+        }
+        let object_key = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
+        let participates = |i: usize| {
+            intervals[i].winners.iter().any(|(o, fid)| o == &object_key && fid == &fact.fact_id)
+        };
+        let collapse = |fact: &mut FactRow| {
+            fact.valid_until = Some(fact.valid_from.clone());
+            fact.valid_until_epoch = Some(fact.valid_from_epoch);
+            fact.status = "superseded".to_string();
+        };
+        let Some(center) = containing else {
+            collapse(fact);
+            continue;
+        };
+        if !participates(center) {
+            collapse(fact);
+            continue;
+        }
+        // Extend the chain backward and forward through consecutive
+        // participations; conflicted intervals are hard boundaries in both
+        // directions (the conflicted interval itself is included).
+        let conflicted: Vec<bool> = intervals
+            .iter()
+            .map(|iv| {
+                let keys: HashSet<&String> = iv.winners.iter().map(|(o, _)| o).collect();
+                keys.len() > 1
+            })
+            .collect();
+        let mut first = center;
+        while first > 0 && participates(first - 1) && !conflicted[first] && !conflicted[first - 1] {
+            first -= 1;
+        }
+        let mut last = center;
+        while last + 1 < intervals.len() && participates(last + 1) && !conflicted[last] && !conflicted[last + 1] {
+            last += 1;
+        }
+        fact.valid_from = intervals[first].valid_from.clone();
+        fact.valid_from_epoch = intervals[first].epoch;
+        fact.valid_until = intervals[last].until_valid_from.clone();
+        fact.valid_until_epoch = intervals[last].until_epoch;
+        fact.status = if conflicted[center] {
+            "conflicted".to_string()
+        } else if intervals[last].until_epoch.is_some() {
+            "superseded".to_string()
+        } else {
+            "active".to_string()
+        };
+    }
+}
+
+/// Per-fact assertion-derived readout produced by `project_assertion_state`:
+/// caller-visible citation backing, tags and support pairs computed strictly
+/// from the complete conjunctive groups of currently eligible assertions.
+pub(crate) struct FactAssertionProjection {
+    pub backing: Vec<(String, String)>,
+    pub tags: Vec<String>,
+}
+
+/// Assertion-backed truth maintenance entry point (M3.6-C). For every fact
+/// carrying assertion rows this recomputes evidentiary force from complete
+/// conjunctive support groups of caller-eligible assertions and rewrites the
+/// row's temporal/status fields IN PLACE with the deterministic effective
+/// state — singleton slots by cross-row valid-time timeline, memberships and
+/// episodes by earliest eligible onset — making the visible projection
+/// insertion-order independent by construction. Facts with zero assertion
+/// rows are left untouched for the legacy fallback path. The caller passes
+/// the same `eligible` revision map it will use for belief resolution, so
+/// projection and resolution can never disagree about evidentiary force.
+pub(crate) fn project_assertion_state(
+    store: &Store,
+    facts: &mut [FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+) -> Result<AssertionReadout, StoreError> {
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let assertions_map = assertions_by_fact(store, &all_ids)?;
+    let mut readout = AssertionReadout::default();
+    if assertions_map.is_empty() {
+        return Ok(readout);
+    }
+    let all_assertion_ids: Vec<String> = assertions_map
+        .values()
+        .flatten()
+        .map(|a| a.assertion_id.clone())
+        .collect();
+    let group_rows = support_groups_by_assertion(store, &all_assertion_ids)?;
+    let passage_ids: Vec<String> = group_rows
+        .values()
+        .flatten()
+        .map(|(_, passage, _)| passage.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let citation_keys = existing_citation_keys(store, &passage_ids)?;
+
+    // Per-fact eligible assertion lists with their complete-group backing.
+    let mut eligible_map: HashMap<String, Vec<EligibleAssertion<'_>>> = HashMap::new();
+    for (fact_id, assertions) in &assertions_map {
+        let list = eligible_assertions(assertions, &group_rows, eligible, &citation_keys);
+        if !list.is_empty() {
+            eligible_map.insert(fact_id.clone(), list);
+        }
+    }
+
+    // Readout per backed fact: the backing pairs and tag union of its
+    // eligible assertions. Facts with no eligible assertions get an empty
+    // backing entry — marking them assertion-governed so the legacy support
+    // union can never resurrect evidence the assertion layer withdrew.
+    for (fact_id, assertions) in &assertions_map {
+        let mut backing: Vec<(String, String)> = Vec::new();
+        let mut tag_union: Vec<String> = Vec::new();
+        if let Some(list) = eligible_map.get(fact_id) {
+            for (assertion, pairs) in list {
+                for pair in pairs {
+                    if !backing.contains(pair) {
+                        backing.push(pair.clone());
+                    }
+                }
+                for tag in &assertion.tags {
+                    if !tag_union.contains(tag) {
+                        tag_union.push(tag.clone());
+                    }
+                }
+            }
+        }
+        let _ = assertions;
+        readout.facts.insert(
+            fact_id.clone(),
+            FactAssertionProjection { backing, tags: normalize_tags(&tag_union) },
+        );
+    }
+
+    // Capture write-time interval shape before mutation: the staleness tier
+    // of a row closed by the write-time timeline is "archived" purely as a
+    // consequence of that closing. When the assertion projection reopens the
+    // interval (evidence visible at this as_of does not close it), the tier
+    // must reopen with it — while age-based archiving of rows that were
+    // already open at write time is genuine lifecycle state and is kept.
+    let mut originally_closed: HashSet<String> = HashSet::new();
+    for fact in facts.iter() {
+        if fact.valid_until_epoch.is_some() {
+            originally_closed.insert(fact.fact_id.clone());
+        }
+    }
+
+    // Singleton slots: cross-row valid-time timeline per claim slot.
+    let mut slots: Vec<String> = Vec::new();
+    for fact in facts.iter() {
+        if fact.slot_cardinality == "single"
+            && assertions_map.contains_key(&fact.fact_id)
+            && !slots.contains(&fact.claim_slot)
+        {
+            slots.push(fact.claim_slot.clone());
+        }
+    }
+    for slot in slots {
+        recompute_singleton_slot(facts, &eligible_map, &slot, as_of_epoch);
+    }
+    for fact in facts.iter_mut() {
+        if !assertions_map.contains_key(&fact.fact_id) {
+            continue;
+        }
+        if fact.slot_cardinality == "multi" {
+            match eligible_map.get(&fact.fact_id) {
+                Some(list) if !list.is_empty() => {
+                    // Memberships/episodes: effective onset is the earliest
+                    // currently eligible assertion of the fact itself.
+                    // Revoking the earliest supporting evidence shifts onset
+                    // forward automatically; independent corroboration never
+                    // lets it move backward.
+                    if let Some((earliest, _)) = list.iter().min_by_key(|(a, _)| (a.valid_from_epoch, a.assertion_id.clone())) {
+                        fact.valid_from = earliest.valid_from.clone();
+                        fact.valid_from_epoch = earliest.valid_from_epoch;
+                    }
+                }
+                _ => {
+                    // Assertions exist but none are eligible: the belief is
+                    // unsupported-or-revoked everywhere — collapse the row so
+                    // valid-time containment can never pass for it.
+                    fact.valid_until = Some(fact.valid_from.clone());
+                    fact.valid_until_epoch = Some(fact.valid_from_epoch);
+                    fact.status = "superseded".to_string();
+                }
+            }
+        } else if !eligible_map.contains_key(&fact.fact_id) && fact.valid_until_epoch != Some(fact.valid_from_epoch) {
+            // Singleton rows whose assertions are all ineligible: same
+            // fail-closed collapse (slot recomputation only covers rows in
+            // slots with at least one winner).
+            fact.valid_until = Some(fact.valid_from.clone());
+            fact.valid_until_epoch = Some(fact.valid_from_epoch);
+            fact.status = "superseded".to_string();
+        }
+    }
+    // Reconcile staleness tiers with the recomputed interval structure:
+    // closed effective intervals are archived history; open effective
+    // intervals keep the lifecycle tier of rows that were already open at
+    // write time, while rows whose write-time closing alone archived them
+    // become hot again when the projection reopens their interval.
+    for fact in facts.iter_mut() {
+        if !assertions_map.contains_key(&fact.fact_id) {
+            continue;
+        }
+        if fact.valid_until_epoch.is_some() {
+            fact.staleness_tier = "archived".to_string();
+        } else if originally_closed.contains(&fact.fact_id) && fact.staleness_tier == "archived" {
+            fact.staleness_tier = "hot".to_string();
+        }
+    }
+    Ok(readout)
+}
+
+/// Per-fact projection results keyed by fact id. Presence in the map marks
+/// the fact as assertion-governed; absence means the legacy fallback applies.
+#[derive(Default)]
+pub(crate) struct AssertionReadout {
+    pub facts: HashMap<String, FactAssertionProjection>,
+}
+
 /// Shared deterministic belief resolution. Input rows must cover COMPLETE
 /// logical slots (project, subject_entity_id, predicate) across all scopes —
 /// scoped-overlay dominance cannot suppress a base belief it cannot see, so
@@ -104,6 +530,7 @@ pub(crate) fn resolve_visible_beliefs<'a>(
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     scope: &str,
+    readout: &AssertionReadout,
 ) -> Result<Vec<BeliefRow<'a>>, StoreError> {
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
     let support_rows = supports_by_fact(store, &all_ids)?;
@@ -141,7 +568,21 @@ pub(crate) fn resolve_visible_beliefs<'a>(
         }
         let mut citations = Vec::new();
         let mut assertion_rows = Vec::new();
-        if let Some(rows) = support_rows.get(&fact.fact_id) {
+        let mut visible_tags: Option<Vec<String>> = None;
+        if let Some(projection) = readout.facts.get(&fact.fact_id) {
+            // Assertion-governed rows: citations, tags and assertion time
+            // were computed strictly from the complete groups of currently
+            // eligible assertions. An assertion with zero complete groups
+            // contributes nothing — joint evidence fails closed as a unit.
+            for (passage, revision) in &projection.backing {
+                assertion_rows.push((passage.clone(), revision.clone()));
+                let token = crate::citation::token_for(passage);
+                if !citations.contains(&token) {
+                    citations.push(token);
+                }
+            }
+            visible_tags = Some(projection.tags.clone());
+        } else if let Some(rows) = support_rows.get(&fact.fact_id) {
             for (passage, revision) in rows {
                 if eligible.contains_key(revision) {
                     assertion_rows.push((passage.clone(), revision.clone()));
@@ -158,7 +599,9 @@ pub(crate) fn resolve_visible_beliefs<'a>(
         valid_rows.push(BeliefRow {
             asserted_at: assertion_time_for_supports(&assertion_rows, eligible, &fact.valid_from),
             citations,
-            tags: tags.remove(&fact.fact_id).map(|v| normalize_tags(&v)).unwrap_or_else(|| fact.tags.clone()),
+            tags: visible_tags.unwrap_or_else(|| {
+                tags.remove(&fact.fact_id).map(|v| normalize_tags(&v)).unwrap_or_else(|| fact.tags.clone())
+            }),
             fact,
         });
     }
@@ -395,7 +838,7 @@ pub fn fact_search_snapshot(
     let as_of_epoch = unix_seconds_from_iso(as_of)
         .ok_or_else(|| invalid_fact(format!("as_of must be valid ISO chronology, got {as_of:?}")))?;
     let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
-    let facts = load_all_facts(store)?;
+    let mut facts = load_all_facts(store)?;
     let query_terms = content_terms(query);
     let query_tokens = phrase_tokens(query);
 
@@ -481,7 +924,8 @@ pub fn fact_search_snapshot(
     // an obsolete belief in a scoped read. Belief resolution is shared with
     // entity profiles through `resolve_visible_beliefs` so both read paths
     // can never disagree about what is currently true.
-    let belief_rows = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope)?;
+    let assertion_readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
+    let belief_rows = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
 
     // Display admissibility is narrower than belief-state admissibility: it
     // applies staleness and, for caller-home projects only, the project-local

@@ -271,7 +271,39 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_facts_logical_slot ON facts(subject_entity_id, project, predicate);
              CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject_entity_id, status);
              CREATE INDEX IF NOT EXISTS idx_facts_object ON facts(object_entity_id);
-             CREATE INDEX IF NOT EXISTS idx_fact_supports_passage ON fact_supports(passage_id);",
+             CREATE INDEX IF NOT EXISTS idx_fact_supports_passage ON fact_supports(passage_id);
+             CREATE TABLE IF NOT EXISTS fact_assertions (
+               assertion_id TEXT PRIMARY KEY,
+               fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               project TEXT NOT NULL,
+               scope TEXT NOT NULL DEFAULT '',
+               claim_slot TEXT NOT NULL,
+               subject_entity_id TEXT NOT NULL,
+               predicate TEXT NOT NULL,
+               object_text TEXT NOT NULL,
+               object_entity_id TEXT,
+               slot_cardinality TEXT NOT NULL,
+               fact_semantics TEXT NOT NULL,
+               valid_from TEXT NOT NULL,
+               valid_from_epoch INTEGER NOT NULL,
+               authority INTEGER NOT NULL,
+               tags TEXT NOT NULL DEFAULT '',
+               extractor_id TEXT NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_assertions_subject ON fact_assertions(subject_entity_id, project, predicate);
+             CREATE INDEX IF NOT EXISTS idx_assertions_fact ON fact_assertions(fact_id);
+             CREATE TABLE IF NOT EXISTS fact_support_groups (
+               group_id TEXT NOT NULL,
+               assertion_id TEXT NOT NULL REFERENCES fact_assertions(assertion_id),
+               passage_id TEXT NOT NULL REFERENCES passages(id),
+               span_start INTEGER NOT NULL,
+               span_end INTEGER NOT NULL,
+               span_digest TEXT NOT NULL,
+               PRIMARY KEY (group_id, passage_id, span_start, span_end)
+             );
+             CREATE INDEX IF NOT EXISTS idx_fact_support_groups_assertion ON fact_support_groups(assertion_id);
+             CREATE INDEX IF NOT EXISTS idx_fact_support_groups_passage ON fact_support_groups(passage_id);",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
         // columns and would otherwise silently degrade every read.

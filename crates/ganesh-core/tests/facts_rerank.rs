@@ -62,6 +62,7 @@ fn fact(key: &str, revision: &str, object: &str) -> FactWriteSpec {
             span_end: start + object.len(),
             span_digest: sha256_span_prefix(&text.as_bytes()[start..start + object.len()]),
         }],
+        support_groups: vec![],
     }
 }
 

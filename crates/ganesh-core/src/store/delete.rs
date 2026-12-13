@@ -87,6 +87,11 @@ pub(crate) fn delete_revision_rows_audited(conn: &Connection, revision: &str, ac
     // last support then fail closed on every read.
     for pid in &pids {
         conn.execute("DELETE FROM fact_supports WHERE passage_id = ?1", params![pid])?;
+        // Support-group rows are the same derived byte-span linkage: purging
+        // the passage breaks any conjunctive group it participated in, which
+        // is exactly the fail-closed contract — the assertion record itself
+        // survives as immutable write metadata but loses evidentiary force.
+        conn.execute("DELETE FROM fact_support_groups WHERE passage_id = ?1", params![pid])?;
     }
     conn.execute("DELETE FROM passages WHERE revision = ?1", params![revision])?;
     conn.execute("DELETE FROM revision_audiences WHERE revision = ?1", params![revision])?;

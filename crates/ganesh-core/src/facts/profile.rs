@@ -355,8 +355,9 @@ pub fn profile_snapshot(
     let mut linked = linked_entities(&primary, &entities);
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
-    let facts = load_slots(store, &ids, &foreign)?;
-    let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope)?;
+    let mut facts = load_slots(store, &ids, &foreign)?;
+    let assertion_readout = super::query::project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
+    let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
     let mut visible = HashMap::new();
     let mut referenced = HashSet::new();
     for row in resolved {
