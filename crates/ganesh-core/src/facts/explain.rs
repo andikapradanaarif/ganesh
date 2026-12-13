@@ -85,7 +85,7 @@ pub fn explain_fact(
     let eligible = crate::store::eligible_revisions(store, caller_projects, &as_of, &scope)?;
     let mut facts = load_all_facts(store)?;
     let readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    let _pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &readout)?;
+    let _pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &readout, &scope)?;
     let retractions = load_retractions(store)?;
 
     // Honest input contract: explain needs a target. A bare `query` field
@@ -170,8 +170,15 @@ pub fn explain_fact(
         dominated = !resolved.iter().any(|row| row.fact.fact_id == fact.fact_id);
     }
 
+    // Scope parity: a fact invisible in this scoped read can never explain
+    // as active — search and profiles exclude it, so explain reports the
+    // scope mismatch honestly instead of contradicting them.
+    let out_of_scope = !scope.is_empty() && !scope_compatible(fact);
+
     // Effective belief status, in precedence order.
-    let belief_status = if retractions.contains(&fact.fact_id) {
+    let belief_status = if out_of_scope {
+        "out_of_scope"
+    } else if retractions.contains(&fact.fact_id) {
         "retracted"
     } else if visible_citations.is_empty() {
         "unsupported_or_revoked"

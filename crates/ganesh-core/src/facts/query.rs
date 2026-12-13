@@ -374,6 +374,16 @@ fn recompute_singleton_slot(
 pub(crate) struct FactAssertionProjection {
     pub backing: Vec<(String, String)>,
     pub tags: Vec<String>,
+    /// True when the as_of projection carries a different object entity
+    /// enrichment than the durable write-time row — the baked union
+    /// embedding may then contain a revoked entity name and must never be
+    /// reused for dense recall.
+    pub object_enrichment_withdrawn: bool,
+}
+
+/// Projected object enrichment of one row after in-place projection.
+fn fact_row_object_enrichment(facts: &[FactRow], fact_id: &str) -> Option<String> {
+    facts.iter().find(|f| f.fact_id == fact_id).and_then(|f| f.object_entity_id.clone())
 }
 
 /// Assertion-backed truth maintenance entry point (M3.6-C). For every fact
@@ -433,13 +443,23 @@ pub(crate) fn project_assertion_state(
         }
     }
 
+    // Capture durable write-time enrichment BEFORE projection mutates it:
+    // the delta drives the stale dense-vector oracle downstream (a revoked
+    // enrichment must never survive inside the baked union embedding).
+    let mut durable_enrichment: HashMap<String, Option<String>> = HashMap::new();
+    for fact in facts.iter() {
+        durable_enrichment.insert(fact.fact_id.clone(), fact.object_entity_id.clone());
+    }
+
     // E9 provenance projection: object entity enrichment is assertion-derived
     // metadata, never durable write-time fact content. Project each fact's
-    // object_entity_id strictly from its surviving eligible assertions —
-    // deterministically the earliest eligible assertion carrying an entity
-    // link — so revoking an object-enriching assertion restores the literal
-    // identity the surviving evidence actually grounds, instead of leaving
-    // a revoked enrichment permanently baked into the row.
+    // object_entity_id strictly from its surviving eligible assertions valid
+    // on or before as_of — deterministically the earliest such assertion
+    // carrying an entity link — so revoking an object-enriching assertion
+    // restores the literal identity the surviving evidence actually grounds,
+    // and a FUTURE enrichment never leaks backward into historical reads.
+    // Rows whose earliest assertion postdates as_of fall back to the
+    // unrestricted projection; they are collapsed at this as_of anyway.
     for fact in facts.iter_mut() {
         if !assertions_map.contains_key(&fact.fact_id) {
             continue;
@@ -447,37 +467,11 @@ pub(crate) fn project_assertion_state(
         let projected = eligible_map.get(&fact.fact_id).and_then(|list| {
             let mut ordered: Vec<&&AssertionRow> = list.iter().map(|(a, _)| a).collect();
             ordered.sort_by_key(|a| (a.valid_from_epoch, a.assertion_id.clone()));
-            ordered.iter().find_map(|a| a.object_entity_id.clone())
+            let before: Vec<&&AssertionRow> = ordered.iter().copied().filter(|a| a.valid_from_epoch <= as_of_epoch).collect();
+            let source: Vec<&&AssertionRow> = if before.is_empty() { ordered.clone() } else { before };
+            source.iter().find_map(|a| a.object_entity_id.clone())
         });
         fact.object_entity_id = projected;
-    }
-
-    // Readout per backed fact: the backing pairs and tag union of its
-    // eligible assertions. Facts with no eligible assertions get an empty
-    // backing entry — marking them assertion-governed so the legacy support
-    // union can never resurrect evidence the assertion layer withdrew.
-    for (fact_id, assertions) in &assertions_map {
-        let mut backing: Vec<(String, String)> = Vec::new();
-        let mut tag_union: Vec<String> = Vec::new();
-        if let Some(list) = eligible_map.get(fact_id) {
-            for (assertion, pairs) in list {
-                for pair in pairs {
-                    if !backing.contains(pair) {
-                        backing.push(pair.clone());
-                    }
-                }
-                for tag in &assertion.tags {
-                    if !tag_union.contains(tag) {
-                        tag_union.push(tag.clone());
-                    }
-                }
-            }
-        }
-        let _ = assertions;
-        readout.facts.insert(
-            fact_id.clone(),
-            FactAssertionProjection { backing, tags: normalize_tags(&tag_union) },
-        );
     }
 
     // Capture write-time interval shape before mutation: the staleness tier
@@ -550,6 +544,68 @@ pub(crate) fn project_assertion_state(
             fact.status = "superseded".to_string();
         }
     }
+    // Readout per backed fact: backing pairs and tag union of its eligible
+    // assertions, TIME-BOUNDED to as_of. Assertions valid after as_of never
+    // leak their citations or tags backward into historical reads. For a
+    // singleton row currently valid at as_of the window tightens further to
+    // the row's projected unbroken interval chain, so a post-interruption
+    // return (Paris in January AND again in March, merged into one row)
+    // contributes only the evidence of the chain segment governing as_of.
+    // Facts with no eligible assertions get an empty backing entry —
+    // marking them assertion-governed so the legacy support union can never
+    // resurrect evidence the assertion layer withdrew.
+    let projected_intervals: HashMap<String, (i64, Option<i64>)> = facts
+        .iter()
+        .map(|f| (f.fact_id.clone(), (f.valid_from_epoch, f.valid_until_epoch)))
+        .collect();
+    for (fact_id, assertions) in &assertions_map {
+        let mut backing: Vec<(String, String)> = Vec::new();
+        let mut tag_union: Vec<String> = Vec::new();
+        if let Some(list) = eligible_map.get(fact_id) {
+            let fact_row = facts.iter().find(|f| &f.fact_id == fact_id);
+            let interval_bound = fact_row.and_then(|f| {
+                let currently_valid = f.slot_cardinality == "single"
+                    && valid_time_contains(f, as_of_epoch)
+                    && f.valid_until_epoch != Some(f.valid_from_epoch);
+                currently_valid.then(|| {
+                    let (start, end) = projected_intervals.get(fact_id).copied().unwrap_or((f.valid_from_epoch, f.valid_until_epoch));
+                    (start, end)
+                })
+            });
+            for (assertion, pairs) in list {
+                if assertion.valid_from_epoch > as_of_epoch {
+                    continue;
+                }
+                if let Some((start, end)) = interval_bound {
+                    if assertion.valid_from_epoch < start || end.is_some_and(|e| assertion.valid_from_epoch >= e) {
+                        continue;
+                    }
+                }
+                for pair in pairs {
+                    if !backing.contains(pair) {
+                        backing.push(pair.clone());
+                    }
+                }
+                for tag in &assertion.tags {
+                    if !tag_union.contains(tag) {
+                        tag_union.push(tag.clone());
+                    }
+                }
+            }
+        }
+        let withdrawn = durable_enrichment.get(fact_id).cloned().unwrap_or(None)
+            != fact_row_object_enrichment(facts, fact_id);
+        let _ = assertions;
+        readout.facts.insert(
+            fact_id.clone(),
+            FactAssertionProjection {
+                backing,
+                tags: normalize_tags(&tag_union),
+                object_enrichment_withdrawn: withdrawn,
+            },
+        );
+    }
+
     // Reconcile staleness tiers with the recomputed interval structure:
     // closed effective intervals are archived history; open effective
     // intervals keep the lifecycle tier of rows that were already open at
@@ -705,6 +761,7 @@ pub(crate) fn evaluate_and_apply_edges(
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     readout: &AssertionReadout,
+    scope: &str,
 ) -> Result<Vec<AlertPairCapture>, StoreError> {
     let all_edges = super::edges::load_fact_edges(store)?;
     let edges = super::edges::valid_edges(all_edges, eligible);
@@ -744,17 +801,25 @@ pub(crate) fn evaluate_and_apply_edges(
         }
     }
 
-    // Superseded-premise alert pairs. A superseded singleton belief pairs
-    // with the current active winner of its logical slot — but only when BOTH
-    // sides carry caller-eligible citations. Private or revoked premises are
-    // invisible here exactly as everywhere else.
+    // Superseded-premise alert pairs, pointwise in as_of and scope-safe.
+    // A row valid at as_of — including a singleton stamped chain-level
+    // "superseded" whose interval still CONTAINS as_of — is truth at as_of,
+    // never an outdated premise. Scope rules mirror belief visibility: in
+    // scoped reads only compatible rows pair; in unscoped reads rows pair
+    // strictly within their durable claim_slot so a scoped belief never
+    // cross-contaminates another scope's alerts. Private or revoked
+    // premises are invisible here exactly as everywhere else.
+    let scope_visible = |row: &FactRow| {
+        scope.is_empty() || row.scope.is_empty() || row.scope.eq_ignore_ascii_case(scope)
+    };
+    let active_at_asof = |row: &FactRow| {
+        valid_time_contains(row, as_of_epoch)
+            && matches!(row.status.as_str(), "active" | "conflicted" | "superseded")
+            && evidence_ok.get(&row.fact_id).copied().unwrap_or(false)
+    };
     let mut active_slots: HashMap<(String, String, String), Vec<&FactRow>> = HashMap::new();
     for fact in facts.iter() {
-        if fact.slot_cardinality == "single"
-            && valid_time_contains(fact, as_of_epoch)
-            && matches!(fact.status.as_str(), "active" | "conflicted")
-            && evidence_ok.get(&fact.fact_id).copied().unwrap_or(false)
-        {
+        if fact.slot_cardinality == "single" && scope_visible(fact) && active_at_asof(fact) {
             active_slots.entry(logical_slot(fact)).or_default().push(fact);
         }
     }
@@ -763,16 +828,42 @@ pub(crate) fn evaluate_and_apply_edges(
         if fact.slot_cardinality != "single" || !evidence_ok.get(&fact.fact_id).copied().unwrap_or(false) {
             continue;
         }
-        if valid_time_contains(fact, as_of_epoch) && matches!(fact.status.as_str(), "active" | "conflicted") {
+        if !scope_visible(fact) {
+            continue;
+        }
+        // Rows valid at as_of are current truth at as_of, never outdated
+        // premises — regardless of their chain-level status stamp.
+        if active_at_asof(fact) {
+            continue;
+        }
+        // Future facts are not superseded at all: their interval has not
+        // even started at as_of, so there is nothing to warn about.
+        if fact.valid_from_epoch > as_of_epoch {
             continue;
         }
         let winners: Vec<&&FactRow> = active_slots
             .get(&logical_slot(fact))
-            .map(|rows| rows.iter().filter(|row| row.fact_id != fact.fact_id).collect())
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.fact_id != fact.fact_id
+                            // Unscoped reads pair strictly within the durable
+                            // claim_slot: cross-scope pairings would leak one
+                            // scope's truth maintenance into another's alerts.
+                            && (!scope.is_empty() || row.claim_slot == fact.claim_slot)
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let Some(winner) = winners.iter().max_by_key(|row| (row.valid_from_epoch, row.fact_id.clone())) else {
             continue;
         };
+        // A premise is outdated only when its replacement is not older than
+        // the premise itself (or the row was explicitly corrected) — a
+        // future-dated belief can never retroactively supersede the past.
+        if fact.valid_from_epoch > winner.valid_from_epoch && !evaluation.corrected.contains(&fact.fact_id) {
+            continue;
+        }
         // A superseded row whose object identity matches the current winner
         // is not an outdated premise — the belief content is current truth
         // again (interrupted-validity restoration), so pairing it would cry
@@ -1090,6 +1181,7 @@ struct OwnedVisibleRow {
     tags: Vec<String>,
     citations: Vec<String>,
     asserted_at: String,
+    object_enrichment_withdrawn: bool,
 }
 
 pub fn search_facts(
@@ -1207,7 +1299,7 @@ pub fn fact_search_snapshot(
     // entity profiles through `resolve_visible_beliefs` so both read paths
     // can never disagree about what is currently true.
     let assertion_readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    let alert_pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &assertion_readout)?;
+    let alert_pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &assertion_readout, scope)?;
     let belief_rows = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
 
     // Display admissibility is narrower than belief-state admissibility: it
@@ -1360,6 +1452,10 @@ pub fn fact_search_snapshot(
             tags: row.tags.clone(),
             citations: row.citations.clone(),
             asserted_at: row.asserted_at.clone(),
+            object_enrichment_withdrawn: assertion_readout
+                .facts
+                .get(&row.fact.fact_id)
+                .is_some_and(|projection| projection.object_enrichment_withdrawn),
         })
         .collect();
     let fact_bias = super::feedback::fact_biases(store, caller_projects).unwrap_or_default();
@@ -1416,7 +1512,12 @@ impl FactSearchSnapshot {
             if !admissible.contains(&fact.fact_id) || fact.staleness_tier != "hot" {
                 continue;
             }
-            if row.tags == fact.tags {
+            // The durable union embedding is reusable only when the visible
+            // projection IS the durable union — same tags AND same object
+            // enrichment. A withdrawn enrichment (revoked object-entity
+            // assertion) leaves the revoked entity's name baked into the
+            // stored vector, so the row embeds its projected text instead.
+            if row.tags == fact.tags && !row.object_enrichment_withdrawn {
                 if let Some(blob) = fact.embedding.as_deref() {
                     let sim = crate::embed::dot_le_bytes(qv, blob);
                     if sim > DENSE_RECALL_MIN_SIM {

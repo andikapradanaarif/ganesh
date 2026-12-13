@@ -417,7 +417,7 @@ pub fn profile_snapshot(
     ids.extend(linked.values().flatten().cloned());
     let mut facts = load_slots(store, &ids, &foreign)?;
     let assertion_readout = super::query::project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    super::query::evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &assertion_readout)?;
+    super::query::evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &assertion_readout, scope)?;
     let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
     let mut visible = HashMap::new();
     let mut referenced = HashSet::new();
@@ -450,12 +450,18 @@ pub fn profile_snapshot(
     for mut fact in facts {
         if !ids.contains(&fact.subject_entity_id) && !fact.object_entity_id.as_ref().is_some_and(|id| ids.contains(id)) { continue; }
         if let Some((tags, citations, asserted)) = visible.remove(&fact.fact_id) {
-            // A withdrawn tag must not keep pulling this fact through the
-            // stored tag-union embedding. Rows whose visible projection
-            // differs carry their caller-visible semantic text so ranking can
-            // embed exactly what the caller may see — and rows whose
-            // projection is the full union reuse the stored vector for free.
-            if tags != fact.tags {
+            // A withdrawn tag OR withdrawn object enrichment must not keep
+            // pulling this fact through the stored union embedding — the
+            // durable vector baked in the revoked entity name or tag. Rows
+            // whose visible projection differs carry their caller-visible
+            // semantic text so ranking embeds exactly what the caller may
+            // see — rows whose projection is the full union reuse the
+            // stored vector for free.
+            let enrichment_withdrawn = assertion_readout
+                .facts
+                .get(&fact.fact_id)
+                .is_some_and(|projection| projection.object_enrichment_withdrawn);
+            if tags != fact.tags || enrichment_withdrawn {
                 withdrawn.push((rows.len(), tags.clone()));
             }
             fact.tags = tags;

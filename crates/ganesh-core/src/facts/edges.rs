@@ -188,12 +188,20 @@ struct Evaluator<'a> {
 impl<'a> Evaluator<'a> {
     /// A fact is currently active when it has surviving eligible evidence,
     /// its projected effective interval covers as_of, and the projection
-    /// left it in a current-truth status.
+    /// left it in a current-truth status AT as_of. A singleton row stamped
+    /// "superseded" only because a LATER write closed its interval was
+    /// still true at as_of when as_of falls inside that interval — edge
+    /// evaluation is pointwise in as_of exactly like belief resolution, so
+    /// a premise valid on January 15 keeps its dependents active in
+    /// historical January reads. Collapsed rows (valid_until == valid_from)
+    /// already fail valid_time_contains, so correction/retraction
+    /// suppression is unaffected.
     fn active_at(&self, fact_id: &str) -> bool {
         let Some(fact) = self.facts.get(fact_id) else { return false };
         self.evidence_ok.get(fact_id).copied().unwrap_or(false)
             && super::query::valid_time_contains(fact, self.as_of_epoch)
-            && matches!(fact.status.as_str(), "active" | "conflicted")
+            && (matches!(fact.status.as_str(), "active" | "conflicted")
+                || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| self.as_of_epoch < u)))
     }
 
     /// The premise is superseded when a DIFFERENT fact is the current active

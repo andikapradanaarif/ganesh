@@ -3233,3 +3233,158 @@ fn ranking_feedback_rejects_passage_target_kind() {
     assert!(matches!(result, Err(StoreError::InvalidFact { ref detail }) if detail.contains("target_kind 'fact' only")),
         "passage rejected: {result:?}");
 }
+
+
+// ---------- Second hardening round: D1/D2/D3/D5 regression tests ----------
+
+/// D1: historical as_of edge evaluation — a premise superseded by a LATER
+/// write was still true inside its interval, so dependents stay active in
+/// historical reads and only degrade once the premise actually falls out of
+/// validity at as_of.
+#[test]
+fn historical_asof_keeps_dependent_active_while_premise_valid() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "hp1", "khp1", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "hd1", "khd1", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise, "depends_on");
+    // Premise superseded by a February rewrite.
+    write_grounded(&mut store, "hp2", "khp2", "Company", "policy_remote_work", "restricts remote work",
+        "single", "2026-02-01", "2026-02-01");
+
+    // Historical January as_of: the premise was valid truth, so the
+    // dependent must serve as ACTIVE — never needs_recheck.
+    let rows = fact_statuses(&store, "Company hire", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"),
+        "dependent active in historical january: {rows:?}");
+    assert!(!rows.iter().any(|(_, s)| s == "needs_recheck"), "no spurious recheck: {rows:?}");
+
+    // Same through profiles.
+    let profiles = profile::build_entity_profiles(&store, &projects(), "Company", "2026-01-15", "", false, 10).unwrap();
+    let objects: Vec<&str> = profiles.entity_profiles.iter()
+        .flat_map(|p| p.categories.iter().flat_map(|c| c.items.iter().map(|i| i.object.as_str()))).collect();
+    assert!(objects.contains(&"hire remote workers"), "profiles surface dependent in january: {objects:?}");
+
+    // February as_of: the premise genuinely fell out of validity — the
+    // dependent degrades to stale_dependency.
+    let rows = fact_statuses(&store, "Company hire", "2026-02-15", true);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "stale_dependency"),
+        "dependent stale once premise truly superseded at as_of: {rows:?}");
+}
+
+/// D2(i): future facts are never superseded premises — querying historical
+/// as_of before the Berlin write emits zero alerts about Berlin.
+#[test]
+fn future_facts_never_emit_superseded_premise_alerts() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "fa1", "kfa1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "fa2", "kfa2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+
+    let out = search_facts(&store, &projects(), "where does Alice live?", "2026-01-15", "", false, 10).unwrap();
+    assert!(out.stale_premise_alerts.iter().all(|a| a.superseded_object != "Berlin"),
+        "future berlin never a superseded premise: {:?}", out.stale_premise_alerts);
+    assert!(out.stale_premise_alerts.is_empty(),
+        "nothing is outdated at january as_of: {:?}", out.stale_premise_alerts);
+
+    // And Paris — still valid in january — is not an outdated premise either.
+    let out = search_facts(&store, &projects(), "who still lives in Paris?", "2026-01-15", "", false, 10).unwrap();
+    assert!(out.stale_premise_alerts.is_empty(),
+        "paris is current truth in january, no alert: {:?}", out.stale_premise_alerts);
+}
+
+/// D2(ii): a superseded staging-scoped fact never emits alerts during a
+/// prod-scoped query.
+#[test]
+fn staging_premise_never_leaks_into_prod_alerts() {
+    let (_d, mut store) = test_store();
+    // Both writes scoped "staging": January Paris superseded by February
+    // Berlin inside the staging overlay only.
+    imp(&mut store, entry("st1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("st2", "a", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+    let (pid1, text1) = passage(&store, "st1");
+    let (pid2, text2) = passage(&store, "st2");
+    let mut w1 = spec("kst1", "Paris", "single", "2026-01-01", vec![support(&pid1, &text1, "Alice lives in Paris")]);
+    w1.scope = "staging".into();
+    let mut w2 = spec("kst2", "Berlin", "single", "2026-02-01", vec![support(&pid2, &text2, "Alice lives in Berlin")]);
+    w2.scope = "staging".into();
+    upsert_fact(&mut store, &w1).unwrap();
+    upsert_fact(&mut store, &w2).unwrap();
+
+    // In a prod-scoped read the staging overlay is invisible: no facts, and
+    // crucially zero stale-premise alerts carrying staging content.
+    let out = search_facts(&store, &projects(), "who still lives in Paris?", "2026-02-15", "prod", false, 10).unwrap();
+    assert!(out.stale_premise_alerts.is_empty(),
+        "staging alert never leaks into prod: {:?}", out.stale_premise_alerts);
+
+    // In the staging read itself the alert fires normally.
+    let out = search_facts(&store, &projects(), "who still lives in Paris?", "2026-02-15", "staging", false, 10).unwrap();
+    assert_eq!(out.stale_premise_alerts.len(), 1, "staging scope sees its own alert: {:?}", out.stale_premise_alerts);
+}
+
+/// D3: future assertions never leak backward into historical citations,
+/// tags or asserted_at — even when multiple same-object writes merge into
+/// one fact across an interruption.
+#[test]
+fn merged_future_assertions_never_leak_into_historical_reads() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("mj", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("mm", "a", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("mb", "a", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+    let (pj, tj) = passage(&store, "mj");
+    let (pm, tm) = passage(&store, "mm");
+
+    // Write Jan Paris and Mar Paris FIRST so they merge into one fact while
+    // the row is still open, then write Feb Berlin — the interruption.
+    let mut w1 = spec("kmj", "Paris", "single", "2026-01-01", vec![support(&pj, &tj, "Alice lives in Paris")]);
+    w1.tags = vec!["old".into()];
+    let paris = upsert_fact(&mut store, &w1).unwrap().fact_id;
+    let mut w2 = spec("kmm", "Paris", "single", "2026-03-01", vec![support(&pm, &tm, "Alice lives in Paris")]);
+    w2.tags = vec!["new".into()];
+    let merged = upsert_fact(&mut store, &w2).unwrap();
+    assert_eq!(merged.fact_id, paris, "jan and mar paris merge into one fact");
+    write_grounded(&mut store, "mb2", "kmb", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+
+    let jan_token = crate::citation::token_for(&pj);
+    let mar_token = crate::citation::token_for(&pm);
+
+    // Historical January as_of: Paris backed ONLY by January evidence —
+    // zero March leakage in citations, tags or assertion time.
+    let out = search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "", true, 10).unwrap();
+    let paris_hit = out.facts.iter().find(|h| h.object == "Paris").unwrap_or_else(|| panic!("paris present in january: {:?}", out.facts));
+    assert!(paris_hit.citations.contains(&jan_token), "january citation present: {:?}", paris_hit.citations);
+    assert!(!paris_hit.citations.contains(&mar_token), "march citation must not leak backward: {:?}", paris_hit.citations);
+    assert_eq!(paris_hit.tags, vec!["old".to_string()], "only the january tag: {:?}", paris_hit.tags);
+    assert!(!paris_hit.asserted_at.starts_with("2026-03"), "asserted_at never from march: {:?}", paris_hit.asserted_at);
+
+    // March as_of: the post-interruption return is backed by March evidence.
+    let out = search_facts(&store, &projects(), "Alice lives_in", "2026-03-15", "", true, 10).unwrap();
+    let paris_hit = out.facts.iter().find(|h| h.object == "Paris").unwrap_or_else(|| panic!("paris present in march: {:?}", out.facts));
+    assert!(paris_hit.citations.contains(&mar_token), "march citation present: {:?}", paris_hit.citations);
+    assert!(paris_hit.tags.contains(&"new".to_string()), "march tag present: {:?}", paris_hit.tags);
+}
+
+/// D5: explaining a fact whose scope is incompatible with the read scope
+/// reports out_of_scope rather than contradicting search visibility.
+#[test]
+fn explain_reports_out_of_scope_for_incompatible_scope() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("os1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "os1");
+    let mut w = spec("kos1", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    w.scope = "staging".into();
+    let fact_id = upsert_fact(&mut store, &w).unwrap().fact_id;
+
+    let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(fact_id.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: Some("prod".into()),
+    }).unwrap();
+    assert_eq!(response.belief_status.as_deref(), Some("out_of_scope"), "{response:?}");
+
+    // In its own scope the same fact explains normally.
+    let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(fact_id), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: Some("staging".into()),
+    }).unwrap();
+    assert_eq!(response.belief_status.as_deref(), Some("active"), "{response:?}");
+}
