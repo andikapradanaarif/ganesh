@@ -568,6 +568,10 @@ impl Store {
             count += 1;
         }
         crate::facts::write::rebuild_facts_fts_conn(&self.conn)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_fts_format', ?1)",
+            rusqlite::params![crate::facts::write::FACT_FTS_FORMAT_VERSION],
+        )?;
         // Rebuild dense embeddings alongside FTS so the two stay in sync.
         // Passage text is immutable and the embedder deterministic, so rows
         // that already carry a vector are correct by construction — only

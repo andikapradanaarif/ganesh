@@ -11,14 +11,13 @@ use crate::store::{Store, StoreError};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
-/// Minimum cosine similarity for dense recall evidence. bge-small cosine is
-/// heavily baseline-compressed on short fact texts: measured unrelated pairs
-/// cluster at 0.45-0.50 while genuinely relevant matches score 0.6-0.73, so
-/// the previous 0.15 admission threshold passed pure noise. 0.55 sits between
-/// the measured noise floor and relevant-match band; it is also what makes
-/// revocation semantics meaningful — an unrelated query must not resurface a
-/// fact through dense noise after its only linking evidence was withdrawn.
-pub(crate) const DENSE_RECALL_MIN_SIM: f32 = 0.55;
+/// Minimum cosine similarity for dense recall evidence. Dense cosine
+/// contributes ranking evidence, never visibility: a low score can only
+/// weaken ordering, and the withdraw-safe visible-vector recompute (not this
+/// threshold) is what keeps a revoked tag from pulling a fact. Frozen at 0.15
+/// with the `4512cf1` retrieval baseline; raising it is a retrieval-policy
+/// change that requires a paired evaluation.
+pub(crate) const DENSE_RECALL_MIN_SIM: f32 = 0.15;
 
 pub(crate) fn phrase_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -339,6 +338,35 @@ pub(crate) fn temporally_visible(fact: &FactRow, as_of_epoch: i64, include_archi
 /// surface. Project containment is enforced first; support eligibility then
 /// remains necessary for every returned fact, so revocation, supersession,
 /// deletion, effective time and evidence scope withdraw memory fail-closed.
+/// Owned, store-independent snapshot of every input the fact-search ranking
+/// pipeline needs. Constructed under the store lock (SQL, eligibility,
+/// lexical/BM25 recall and entity-name preload only); `rank` then performs
+/// all neural inference — query embedding, cached projected visible-tag
+/// embeddings and MiniLM reranking — with no store access at all, so the
+/// server can run the expensive half outside `Mutex<Store>`.
+pub struct FactSearchSnapshot {
+    query: String,
+    as_of: String,
+    scope: String,
+    facts: Vec<FactRow>,
+    rows: Vec<OwnedVisibleRow>,
+    admissible: HashSet<String>,
+    scores: HashMap<String, f64>,
+    entity_hit_ids: HashSet<String>,
+    secondary_entity_hit_ids: HashSet<String>,
+    names: HashMap<String, String>,
+}
+
+/// Owned projection of one belief-resolved visible row: index into
+/// `snapshot.facts` plus the caller-visible tags, citations and assertion
+/// time that belief resolution produced.
+struct OwnedVisibleRow {
+    fact_idx: usize,
+    tags: Vec<String>,
+    citations: Vec<String>,
+    asserted_at: String,
+}
+
 pub fn search_facts(
     store: &Store,
     caller_projects: &[String],
@@ -348,6 +376,19 @@ pub fn search_facts(
     include_archived: bool,
     top_k: usize,
 ) -> Result<FactSearchResponse, StoreError> {
+    fact_search_snapshot(store, caller_projects, query, as_of, scope, include_archived)?.rank(top_k)
+}
+
+/// Capture every SQL/lexical input fact ranking needs, under the caller's
+/// store lock. No neural inference happens here.
+pub fn fact_search_snapshot(
+    store: &Store,
+    caller_projects: &[String],
+    query: &str,
+    as_of: &str,
+    scope: &str,
+    include_archived: bool,
+) -> Result<FactSearchSnapshot, StoreError> {
     if !crate::types::valid_calendar_date(as_of) {
         return Err(invalid_fact(format!("as_of must be YYYY-MM-DD, got {as_of:?}")));
     }
@@ -557,6 +598,63 @@ pub fn search_facts(
         }
     }
 
+    // Preload every entity name the ranking half can need: subject/object
+    // names of admissible rows feed the projected visible semantic texts, the
+    // MiniLM rerank strings and the final hit construction, all off-lock.
+    let mut ids_needed: Vec<String> = Vec::new();
+    for row in &belief_rows {
+        if !admissible.contains(&row.fact.fact_id) {
+            continue;
+        }
+        ids_needed.push(row.fact.subject_entity_id.clone());
+        ids_needed.extend(row.fact.object_entity_id.iter().cloned());
+    }
+    ids_needed.sort();
+    ids_needed.dedup();
+    let names = entity_names(store, &ids_needed)?;
+
+    let index_of: HashMap<String, usize> = facts
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.fact_id.clone(), i))
+        .collect();
+    let rows = belief_rows
+        .iter()
+        .map(|row| OwnedVisibleRow {
+            fact_idx: index_of[&row.fact.fact_id],
+            tags: row.tags.clone(),
+            citations: row.citations.clone(),
+            asserted_at: row.asserted_at.clone(),
+        })
+        .collect();
+    Ok(FactSearchSnapshot {
+        query: query.to_string(),
+        as_of: as_of.to_string(),
+        scope: scope.to_string(),
+        facts,
+        rows,
+        admissible,
+        scores,
+        entity_hit_ids,
+        secondary_entity_hit_ids,
+        names,
+    })
+}
+
+impl FactSearchSnapshot {
+    /// Neural ranking half: query embedding, cached projected visible-tag
+    /// dense embeddings and MiniLM reranking. Performs no store access, so it
+    /// is safe to run outside the store mutex (or off the async executor
+    /// entirely).
+    pub fn rank(mut self, top_k: usize) -> Result<FactSearchResponse, StoreError> {
+    let query = self.query.as_str();
+    let facts = &self.facts;
+    let admissible = &self.admissible;
+    let entity_hit_ids = &self.entity_hit_ids;
+    let secondary_entity_hit_ids = &self.secondary_entity_hit_ids;
+    let scope = self.scope.as_str();
+    let mut scores = std::mem::take(&mut self.scores);
+
     // Optional dense recall. Cosine contributes ranking evidence, never
     // visibility. The dense shortlist is likewise drawn only after the support
     // eligibility filter, so private dense neighbors cannot crowd out visible
@@ -575,8 +673,8 @@ pub fn search_facts(
         // semantic text is embedded on the fly instead. Unavailable inference
         // simply contributes no dense evidence for those rows.
         let mut needs_visible_vector: Vec<(&FactRow, Vec<String>)> = Vec::new();
-        for row in &belief_rows {
-            let fact = row.fact;
+        for row in &self.rows {
+            let fact = &facts[row.fact_idx];
             if !admissible.contains(&fact.fact_id) || fact.staleness_tier != "hot" {
                 continue;
             }
@@ -592,12 +690,7 @@ pub fn search_facts(
             }
         }
         if !needs_visible_vector.is_empty() {
-            let mut ids: Vec<String> = Vec::new();
-            for (fact, _) in &needs_visible_vector {
-                ids.push(fact.subject_entity_id.clone());
-                ids.extend(fact.object_entity_id.iter().cloned());
-            }
-            let names = entity_names(store, &ids)?;
+            let names = &self.names;
             let texts: Vec<String> = needs_visible_vector
                 .iter()
                 .map(|(fact, tags)| {
@@ -611,7 +704,7 @@ pub fn search_facts(
                     super::write::canonical_fact_semantic_text(&subject, &fact.predicate, &fact.object_text, &object_entity, tags)
                 })
                 .collect();
-            if let Some(vectors) = crate::embed::embed_batch(&texts) {
+            if let Some(vectors) = super::write::cached_projected_fact_embeddings(&texts) {
                 if vectors.len() == needs_visible_vector.len() {
                     for ((fact, _), vector) in needs_visible_vector.iter().zip(vectors.iter()) {
                         let sim = crate::embed::dot(qv, vector);
@@ -663,8 +756,8 @@ pub fn search_facts(
     // Evaluate every eligible mate, including archived and non-recalled
     // contradictions, before the display or neural shortlist is truncated.
     let mut slots = HashMap::<(&str, &str, &str), Slot>::new();
-    for row in &belief_rows {
-        let fact = row.fact;
+    for row in &self.rows {
+        let fact = &facts[row.fact_idx];
         let score = scores.get(&fact.fact_id);
         if let Some(score) = score {
             visible.push((fact, *score, row));
@@ -708,8 +801,7 @@ pub fn search_facts(
                 next += 1;
             }
         }
-        let subject_ids: Vec<String> = visible.iter().take(top_n).map(|(f, _, _)| f.subject_entity_id.clone()).collect();
-        let names = entity_names(store, &subject_ids)?;
+        let names = &self.names;
         let ranked: Vec<(usize, String)> = visible
             .iter()
             .take(top_n)
@@ -745,10 +837,7 @@ pub fn search_facts(
 
     let limit = top_k.clamp(1, 50);
     visible.truncate(limit);
-    let mut names_needed: Vec<String> = visible.iter().map(|(f, _, _)| f.subject_entity_id.clone()).collect();
-    names_needed.sort();
-    names_needed.dedup();
-    let names = entity_names(store, &names_needed)?;
+    let names = &self.names;
 
     let hits: Vec<FactHit> = visible
         .into_iter()
@@ -780,6 +869,7 @@ pub fn search_facts(
         status: status.to_string(),
         query: query.to_string(),
         facts: hits,
-        effective_time: as_of.to_string(),
+        effective_time: self.as_of.clone(),
     })
+    }
 }

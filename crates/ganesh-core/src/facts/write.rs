@@ -48,7 +48,7 @@ pub fn resolve_or_create_entity(
 ) -> Result<String, StoreError> {
     validate_project(project)?;
     let tx = store.conn.transaction()?;
-    let id = resolve_or_create_entity_tx(&tx, project, canonical_name, aliases, entity_kind)?;
+    let (id, _) = resolve_or_create_entity_tx(&tx, project, canonical_name, aliases, entity_kind)?;
     tx.commit()?;
     store.note_content_mutation();
     Ok(id)
@@ -60,7 +60,7 @@ pub(crate) fn resolve_or_create_entity_tx(
     canonical_name: &str,
     aliases: &[String],
     entity_kind: &str,
-) -> Result<String, StoreError> {
+) -> Result<(String, bool), StoreError> {
     validate_project(project)?;
     let display = display_name(canonical_name);
     let canonical_norm = normalize_entity_key(&display);
@@ -135,13 +135,17 @@ pub(crate) fn resolve_or_create_entity_tx(
         "UPDATE entities SET last_seen_at = ?2 WHERE entity_id = ?1",
         params![entity_id, now],
     )?;
+    let mut aliases_changed = false;
     for (_, norm) in alias_rows {
-        conn.execute(
+        let changed = conn.execute(
             "INSERT OR IGNORE INTO entity_aliases (entity_id, project, alias_norm) VALUES (?1, ?2, ?3)",
             params![entity_id, project, norm],
         )?;
+        if changed > 0 {
+            aliases_changed = true;
+        }
     }
-    Ok(entity_id)
+    Ok((entity_id, aliases_changed))
 }
 
 fn support_set_tx(conn: &Connection, fact_id: &str) -> Result<Vec<(String, i64, i64, String)>, StoreError> {
@@ -319,13 +323,20 @@ fn fact_text_parts(
 
 pub(crate) fn fact_text_tx(conn: &Connection, fact_id: &str) -> Result<(String, String), StoreError> {
     let row = load_fact_tx(conn, fact_id)?.ok_or_else(|| invalid_fact(format!("fact {fact_id} disappeared during indexing")))?;
+    // Legacy or partially migrated rows can reference entity ids that no
+    // longer exist; a derived index must degrade (falling back to the raw
+    // id), never fail — otherwise the open-time format upgrade would make
+    // such stores unopenable. The bulk rebuild path applies the same
+    // fallback, keeping both byte-identical.
     let entity_name = |id: &str| -> Result<String, StoreError> {
-        conn.query_row(
-            "SELECT canonical_name FROM entities WHERE entity_id = ?1",
-            params![id],
-            |r| r.get::<_, String>(0),
-        )
-        .map_err(StoreError::from)
+        Ok(conn
+            .query_row(
+                "SELECT canonical_name FROM entities WHERE entity_id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| id.to_string()))
     };
     let subject = entity_name(&row.subject_entity_id)?;
     let object_entity = match row.object_entity_id.as_deref() {
@@ -405,7 +416,8 @@ pub(crate) fn rebuild_facts_fts_conn(conn: &Connection) -> Result<(), StoreError
     for row in &facts {
         let subject = names
             .get(&row.subject_entity_id)
-            .ok_or_else(|| invalid_fact(format!("entity {} referenced by fact is missing", row.subject_entity_id)))?;
+            .cloned()
+            .unwrap_or_else(|| row.subject_entity_id.clone());
         let object_entity = row.object_entity_id.as_deref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
         let mut aliases = aliases_by_entity
             .get(&(row.project.clone(), row.subject_entity_id.clone()))
@@ -424,7 +436,7 @@ pub(crate) fn rebuild_facts_fts_conn(conn: &Connection) -> Result<(), StoreError
         }
         aliases.sort();
         aliases.dedup();
-        let (lexical, _) = fact_text_parts(row, subject, &object_entity, &aliases);
+        let (lexical, _) = fact_text_parts(row, &subject, &object_entity, &aliases);
         let index_text = crate::search::stemmed_index_text("", "", &lexical);
         conn.execute(
             "INSERT INTO facts_fts (fact_id, index_text) VALUES (?1, ?2)",
@@ -500,6 +512,7 @@ fn merge_duplicate_into_fact_tx(
     object_id: Option<&str>,
     payload_hash: &str,
     now: &str,
+    aliases_changed: bool,
 ) -> Result<(Option<String>, bool), StoreError> {
     // On the first tagged merge into a legacy store, preserve its original
     // tags on the pre-existing supports, not on the newly added revision.
@@ -530,6 +543,7 @@ fn merge_duplicate_into_fact_tx(
     // Merge-time enrichment is one-way metadata completion: a previously
     // unresolved object can gain its resolved entity, but an existing resolved
     // object is never overwritten by a duplicate fold.
+    let mut object_linked = false;
     let post_merge_object_id = match (existing.object_entity_id.as_deref(), object_id) {
         (None, Some(incoming)) => {
             conn.execute(
@@ -537,6 +551,7 @@ fn merge_duplicate_into_fact_tx(
                 params![existing.fact_id, incoming],
             )?;
             metadata_changed = true;
+            object_linked = true;
             Some(incoming.to_string())
         }
         (Some(existing_id), _) => Some(existing_id.to_string()),
@@ -588,7 +603,17 @@ fn merge_duplicate_into_fact_tx(
             params![existing.fact_id, now],
         )?;
     }
-    refresh_fact_index_tx(conn, &existing.fact_id)?;
+    // The derived FTS row carries only invariant fact content: subject and
+    // object entity display names (immutable per entity) plus their alias
+    // vocabulary. Tags, supports, reconfirmation timestamps and entity kinds
+    // never participate, so a duplicate merge that only adds evidence or
+    // provenance leaves the indexed text byte-identical and rewriting the
+    // FTS row would be pure churn. Refresh only when the lexical inputs
+    // actually changed: a freshly linked object entity or a newly registered
+    // alias on either side.
+    if object_linked || aliases_changed {
+        refresh_fact_index_tx(conn, &existing.fact_id)?;
+    }
     insert_fact_key_mapping_tx(conn, &normalized_spec.project, &normalized_spec.idempotency_key, &existing.fact_id, payload_hash)?;
     audit_fact_tx(
         conn,
@@ -768,7 +793,41 @@ impl ObjectEmbeddingCache {
 
 static OBJECT_CACHE: LazyLock<Mutex<ObjectEmbeddingCache>> = LazyLock::new(Default::default);
 
+/// Separate bounded FIFO cache for caller-visible projected fact semantic
+/// embeddings. Projections are keyed by their exact semantic text, which
+/// already contains the visible tag projection, so entries survive any
+/// number of unrelated revocations while a projection change (or a model
+/// identity change, via the key prefix) can never reuse an incompatible
+/// vector. The cache is deliberately distinct from the write-path object
+/// cache: projected read-side texts share little vocabulary with write-side
+/// object candidates, and one pool must not evict the other.
+static PROJECTED_FACT_CACHE: LazyLock<Mutex<ObjectEmbeddingCache>> = LazyLock::new(Default::default);
+
+/// Embed caller-visible fact semantic texts with cross-query reuse. The
+/// model-and-format key (`<model>|fact-semantic-v3`) matches the durable
+/// embedding watermark format, so a model swap invalidates projections
+/// exactly as it invalidates stored vectors. Returns None when inference is
+/// unavailable or fails — callers treat that as "no dense evidence" and must
+/// never fall back to the stale durable union vector. Empty input returns an
+/// empty vector without invoking inference (so `embed_batch` is never called
+/// with an empty slice).
+pub(crate) fn cached_projected_fact_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    cached_object_embeddings(
+        &PROJECTED_FACT_CACHE,
+        format!("{}|fact-semantic-v3", crate::embed::model_hash()),
+        texts,
+        crate::embed::embed_batch,
+    )
+}
+
 pub(crate) const OBJECT_EMBEDDING_CACHE_CAP: usize = 8192;
+
+/// Derived-FTS format watermark. `fact-fts-v2` indexes invariant fact content
+/// only (tags withdrawn to per-caller visible scoring); databases written
+/// before the revocation-hardening round carry tag-bearing rows and are
+/// upgraded atomically on open. Purely derived state: the upgrade performs
+/// zero neural inference.
+pub(crate) const FACT_FTS_FORMAT_VERSION: &str = "fact-fts-v2";
 
 /// Embed object texts with cross-write reuse. Cache misses are embedded in
 /// one deduplicated batch and inserted; the returned vectors match the input
@@ -800,6 +859,15 @@ pub(super) fn cached_object_embeddings(
     if !misses.is_empty() {
         let embedded = embed(&misses)?;
         if embedded.len() != misses.len() {
+            return None;
+        }
+        // Never cache malformed vectors: empty output or a width mismatch
+        // against the active model is an inference failure, not a cacheable
+        // result. Returning None degrades the caller exactly like unavailable
+        // inference; crucially, callers must never substitute the durable
+        // union vector for a failed projected embedding.
+        let dim = crate::embed::model_dim();
+        if embedded.iter().any(|v| v.is_empty() || (dim > 0 && v.len() != dim)) {
             return None;
         }
         let mut cache = cache.lock().ok()?;
@@ -868,17 +936,21 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     let fact_id = fact_id_for(&spec.project, &spec.idempotency_key);
     let now = crate::types::now_rfc3339();
     let tx = store.conn.transaction()?;
-    let subject_id = resolve_or_create_entity_tx(
+    let (subject_id, subject_aliases_added) = resolve_or_create_entity_tx(
         &tx,
         &spec.project,
         &spec.subject,
         &spec.subject_aliases,
         &spec.entity_kind,
     )?;
-    let object_id = match spec.object_entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => Some(resolve_or_create_entity_tx(&tx, &spec.project, name, &spec.object_entity_aliases, "other")?),
-        None => None,
+    let (object_id, object_aliases_added) = match spec.object_entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            let (id, added) = resolve_or_create_entity_tx(&tx, &spec.project, name, &spec.object_entity_aliases, "other")?;
+            (Some(id), added)
+        }
+        None => (None, false),
     };
+    let aliases_changed = subject_aliases_added || object_aliases_added;
     let claim_slot = format!("{}|{}|{}|{}", spec.project, subject_id, spec.predicate, spec.scope);
 
     // Idempotency fast paths run before ANY neural inference: a replay of an
@@ -1000,6 +1072,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             object_id.as_deref(),
             &payload_hash,
             &now,
+            aliases_changed,
         )?;
         if regenerated { certify_fact_embedding_watermark_tx(&tx)?; }
         tx.commit()?;

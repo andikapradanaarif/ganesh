@@ -480,10 +480,11 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         let (brief_a, brief_a_error) = if m2.reader.is_some() {
             match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
                 Ok(b) => {
-                    let (bc, bo) = benchutil::verify_brief_citations(&mut benchutil::CitationCache::new(&server.rest, "owner-key", &unique_opens), &b);
-                    cites_checked += bc;
-                    cites_ok += bo;
-                    (b, None)
+                    let verif = benchutil::verify_brief_citations(&mut benchutil::CitationCache::new(&server.rest, "owner-key", &unique_opens), &b);
+                    cites_checked += verif.references_checked;
+                    cites_ok += verif.references_verified;
+                    let err = (!verif.is_valid()).then(|| format!("brief citation integrity failure: {verif:?}"));
+                    (b, err)
                 }
                 Err(e) => {
                     eprintln!("locomo brief failed for {sample_id}: {e}");
@@ -544,10 +545,11 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 })
                 .unwrap_or_default();
 
+            let mut strict_verif = benchutil::EvidenceVerification::default();
             if mode2_active {
-                let (c, o) = benchutil::verify_citations(&mut question_caches[qi], &resp);
-                cites_checked += c;
-                cites_ok += o;
+                strict_verif = benchutil::verify_citations(&mut question_caches[qi], &resp);
+                cites_checked += strict_verif.references_checked;
+                cites_ok += strict_verif.references_verified;
             } else {
                 let (c, o) = benchutil::verify_first_citation_mode1(&server.rest, "owner-key", &resp);
                 unique_opens.set(unique_opens.get() + c);
@@ -598,8 +600,21 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 let label = cat_label(&qa["category"]);
                 let adversarial = label == "cat5";
                 let gold = gold_answer(&qa["answer"]);
+                // The soft reader payload is verified through the same
+                // per-question cache as the strict response, so overlapping
+                // passages cost zero extra opens — but any broken citation in
+                // the payload the reader actually saw is an instrumentation
+                // error, never silently valid evidence.
+                let reader_verif = if m2.reader.is_some() {
+                    let v = benchutil::verify_citations(&mut question_caches[qi], &reader_resp);
+                    cites_checked += v.references_checked;
+                    cites_ok += v.references_verified;
+                    v
+                } else {
+                    strict_verif
+                };
                 let reader_status = reader_resp["status"].as_str().unwrap_or("error");
-                let reader_valid = matches!(reader_status, "ok" | "insufficient_context" | "conflicting_evidence");
+                let reader_valid = benchutil::retrieval_valid(reader_status, &reader_verif);
                 let out = if !valid_response {
                     mode2::instrumentation_outcome("search instrumentation error: no valid retrieval response".to_string())
                 } else if !reader_valid {
@@ -627,7 +642,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 }
                 let mut mode2_row = json!({"verbatim-only": mode2::outcome_json(&out)});
                 if m2.strict_control {
-                    let strict_out = if !valid_response {
+                    let strict_out = if !valid_response || !strict_verif.is_valid() {
                         mode2::instrumentation_outcome("search instrumentation error: no valid strict retrieval response".to_string())
                     } else {
                         mode2::evaluate_question(m2, mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date, session_id: route_session.as_deref() }, &resp, &brief_a, &mut acct)
@@ -713,10 +728,11 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         if m2.reader.is_some() && m2.consolidator.is_some() {
             let (brief_b, brief_b_error) = match benchutil::brief(&server.rest, "owner-key", sample_id, Some(&max_date)) {
                 Ok(b) => {
-                    let (bc, bo) = benchutil::verify_brief_citations(&mut benchutil::CitationCache::new(&server.rest, "owner-key", &unique_opens), &b);
-                    cites_checked += bc;
-                    cites_ok += bo;
-                    (b, None)
+                    let verif = benchutil::verify_brief_citations(&mut benchutil::CitationCache::new(&server.rest, "owner-key", &unique_opens), &b);
+                    cites_checked += verif.references_checked;
+                    cites_ok += verif.references_verified;
+                    let err = (!verif.is_valid()).then(|| format!("brief citation integrity failure: {verif:?}"));
+                    (b, err)
                 }
                 Err(e) => {
                     eprintln!("locomo consolidated brief failed for {sample_id}: {e}");
@@ -734,28 +750,27 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 let passage_ms = t.elapsed().as_secs_f64() * 1000.0;
                 conv_lat.push(passage_ms);
                 bundle_ms += passage_ms;
-                let (c, o) = benchutil::verify_citations(&mut question_caches[qi], &resp);
-                cites_checked += c;
-                cites_ok += o;
+                let resp_verif = benchutil::verify_citations(&mut question_caches[qi], &resp);
+                cites_checked += resp_verif.references_checked;
+                cites_ok += resp_verif.references_verified;
                 let label = cat_label(&qa["category"]);
                 let adversarial = label == "cat5";
                 let gold = gold_answer(&qa["answer"]);
                 let resp_status = resp["status"].as_str().unwrap_or("error");
-                let resp_valid = benchutil::retrieval_valid(resp_status, c, o);
-                let mut fact_citations = (0usize, 0usize);
+                let resp_valid = benchutil::retrieval_valid(resp_status, &resp_verif);
+                let mut fact_verif = benchutil::EvidenceVerification::default();
                 let facts_resp = if m2.consolidate_profile == "facts" {
                     let tf = Instant::now();
                     let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date));
                     let fact_ms = tf.elapsed().as_secs_f64() * 1000.0;
                     conv_fact_lat.push(fact_ms);
                     bundle_ms += fact_ms;
-                    let (fc, fo) = benchutil::verify_fact_citations(&mut question_caches[qi], &fr);
-                    fact_citations = (fc, fo);
-                    cites_checked += fc;
-                    cites_ok += fo;
+                    fact_verif = benchutil::verify_fact_citations(&mut question_caches[qi], &fr);
+                    cites_checked += fact_verif.references_checked;
+                    cites_ok += fact_verif.references_verified;
                     Some(fr)
                 } else { None };
-                let facts_valid = facts_resp.as_ref().map(|fr| benchutil::retrieval_valid(fr["status"].as_str().unwrap_or("error"), fact_citations.0, fact_citations.1)).unwrap_or(true);
+                let facts_valid = facts_resp.as_ref().map(|fr| benchutil::retrieval_valid(fr["status"].as_str().unwrap_or("error"), &fact_verif)).unwrap_or(true);
                 // Profile attachment is intent-gated: aggregate questions
                 // (list/count, comparison, preference, current state) gain a
                 // cross-session supplement, while narrow single/temporal
@@ -771,10 +786,10 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                     let profile_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     conv_profile_lat.push(profile_ms);
                     bundle_ms += profile_ms;
-                    let (pc, po) = benchutil::verify_profile_citations(&mut question_caches[qi], &pr);
-                    cites_checked += pc;
-                    cites_ok += po;
-                    let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pc == po;
+                    let pv = benchutil::verify_profile_citations(&mut question_caches[qi], &pr);
+                    cites_checked += pv.references_checked;
+                    cites_ok += pv.references_verified;
+                    let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pv.is_valid();
                     (Some(pr), valid)
                 } else { (None, true) };
                 conv_bundle_lat.push(bundle_ms);

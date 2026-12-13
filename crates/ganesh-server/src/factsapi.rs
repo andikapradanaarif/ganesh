@@ -72,18 +72,19 @@ pub async fn search_facts_handler(
     if req.query.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "query must be non-empty"}))));
     }
-    let guard = crate::lock_store(&state)?;
-    facts::search_facts(
-        &guard,
-        &projects,
-        &req.query,
-        &as_of,
-        &req.scope,
-        req.include_archived,
-        req.top_k.unwrap_or(10),
-    )
-    .map(Json)
-    .map_err(fact_error)
+    // Mirror the profile endpoint: the snapshot captures every SQL/lexical
+    // input under the store lock, then all neural inference (query embedding,
+    // projected visible-tag dense embeddings, MiniLM reranking) ranks off-lock
+    // inside the blocking worker, so concurrent reads never queue behind
+    // inference holding `Mutex<Store>`.
+    tokio::task::spawn_blocking(move || {
+        let snapshot = {
+            let guard = crate::lock_store(&state)?;
+            facts::fact_search_snapshot(&guard, &projects, &req.query, &as_of, &req.scope, req.include_archived)
+                .map_err(fact_error)?
+        };
+        snapshot.rank(req.top_k.unwrap_or(10)).map(Json).map_err(fact_error)
+    }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "fact search worker failed"}))))?
 }
 
 #[derive(Debug, serde::Deserialize)]

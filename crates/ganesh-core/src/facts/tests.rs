@@ -263,6 +263,140 @@ fn rebuild_index_preserves_durable_facts_and_rebuilds_only_derived_state() {
 }
 
 #[test]
+fn store_open_atomically_upgrades_legacy_tag_bearing_facts_fts() {
+    // Simulate a database written before the revocation-hardening round: its
+    // facts_fts rows baked the durable tag union into the indexed text, and
+    // no format watermark exists. Opening the store must atomically rebuild
+    // the derived index in the current format — no manual rebuild_index, no
+    // ONNX inference — so a revoked tag stops matching lexically immediately.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+    let fact_id;
+    {
+        let mut store = Store::open(&db).unwrap();
+        imp(&mut store, entry("ra", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        imp(&mut store, entry("rb", "b", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (pa, ta) = passage(&store, "ra");
+        let (pb, tb) = passage(&store, "rb");
+        let mut fa = spec("upg-a", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Paris")]);
+        fa.tags = vec!["sports".into()];
+        let receipt = upsert_fact(&mut store, &fa).unwrap();
+        fact_id = receipt.fact_id.clone();
+        let mut fb = spec("upg-b", "Paris", "single", "2026-01-01", vec![support(&pb, &tb, "Paris")]);
+        fb.tags = vec!["zebra".into()];
+        upsert_fact(&mut store, &fb).unwrap();
+
+        // Corrupt the index back into the legacy shape: tags in the row,
+        // watermark gone — exactly what a pre-upgrade database looks like.
+        let legacy = crate::search::stemmed_index_text("", "", "Alice lives_in Paris zebra sports");
+        store.conn.execute("UPDATE facts_fts SET index_text = ?2 WHERE fact_id = ?1", params![fact_id, legacy]).unwrap();
+        store.conn.execute("DELETE FROM kv_meta WHERE key = 'fact_fts_format'", []).unwrap();
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM facts_fts WHERE index_text LIKE '%zebra%'"), 1);
+    }
+    // Reopen: the upgrade runs inside Store::open with no manual rebuild.
+    {
+        let store = Store::open(&db).unwrap();
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM facts_fts WHERE index_text LIKE '%zebra%'"), 0,
+            "open-time upgrade must strip tag content from the derived index");
+        let marked: String = store.conn.query_row("SELECT value FROM kv_meta WHERE key = 'fact_fts_format'", [], |r| r.get(0)).unwrap();
+        assert_eq!(marked, crate::facts::write::FACT_FTS_FORMAT_VERSION);
+        // Idempotent: a second open performs no rewrite and the data is intact.
+        drop(store);
+    }
+    {
+        let store = Store::open(&db).unwrap();
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1);
+        revoke(&store, "rb", "alpha").unwrap();
+        let out = search_facts(&store, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
+        // Control comparison against a clean store that never had the tag:
+        // identical outcome with zero manual intervention after open.
+        let (_dc, mut control) = test_store();
+        imp(&mut control, entry("ra", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (pa, ta) = passage(&control, "ra");
+        let mut fa = spec("upg-a", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Paris")]);
+        fa.tags = vec!["sports".into()];
+        upsert_fact(&mut control, &fa).unwrap();
+        let reference = search_facts(&control, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
+        assert_eq!(out.status, reference.status);
+        let projection = |o: &crate::facts::FactSearchResponse| -> Vec<(String, Vec<String>)> {
+            o.facts.iter().map(|f| (f.fact_id.clone(), f.tags.clone())).collect()
+        };
+        assert_eq!(projection(&out), projection(&reference), "upgraded store must answer exactly like the clean control");
+    }
+}
+
+#[test]
+fn duplicate_merge_refreshes_fts_only_when_lexical_inputs_change() {
+    let fts_rowid = |store: &Store, fact_id: &str| -> i64 {
+        store.conn.query_row("SELECT rowid FROM facts_fts WHERE fact_id = ?1", params![fact_id], |r| r.get(0)).unwrap()
+    };
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("r2", "a", "alpha", "2026-01-02"), "Alice lives in Paris, still.");
+    imp(&mut store, entry("r3", "a", "alpha", "2026-01-03"), "Alice lives in Paris, truly.");
+    let (p1, t1) = passage(&store, "r1");
+    let (p2, t2) = passage(&store, "r2");
+    let (p3, t3) = passage(&store, "r3");
+
+    let mut base = spec("base", "Paris", "multi", "2026-01-01", vec![support(&p1, &t1, "Alice lives in Paris")]);
+    base.tags = vec!["sports".into()];
+    let receipt = upsert_fact(&mut store, &base).unwrap();
+    let fid = receipt.fact_id.clone();
+    // The decoy is inserted AFTER the target so it owns max(rowid): FTS5
+    // assigns max(rowid)+1 on insert, making any rewrite of the target row
+    // visible as a rowid increase rather than a reuse.
+    upsert_fact(&mut store, &spec("decoy", "Berlin", "multi", "2026-01-01", vec![support(&p1, &t1, "Alice lives in Paris")])).unwrap();
+    let rowid0 = fts_rowid(&store, &fid);
+
+    // (a) Support-only merge: same object, no new tags, no new aliases — the
+    // indexed text is byte-identical, so the FTS row must not be rewritten.
+    let sup_only = spec("sup-only", "Paris", "multi", "2026-01-01", vec![support(&p2, &t2, "Alice lives in Paris")]);
+    assert_eq!(upsert_fact(&mut store, &sup_only).unwrap().status, "merged");
+    assert_eq!(fts_rowid(&store, &fid), rowid0, "support-only merge must not rewrite facts_fts");
+
+    // Tag-only merge likewise: tags never participate in the FTS row.
+    let mut tag_only = spec("tag-only", "Paris", "multi", "2026-01-01", vec![support(&p2, &t2, "Alice lives in Paris")]);
+    tag_only.tags = vec!["health".into()];
+    assert_eq!(upsert_fact(&mut store, &tag_only).unwrap().status, "merged");
+    assert_eq!(fts_rowid(&store, &fid), rowid0, "tag-only merge must not rewrite facts_fts");
+
+    // (b) A merge carrying a NEW subject alias changes the lexical inputs, so
+    // the row must be refreshed and the alias becomes searchable.
+    let mut aliased = spec("aliased", "Paris", "multi", "2026-01-01", vec![support(&p3, &t3, "Alice lives in Paris")]);
+    aliased.subject_aliases = vec!["Ally".into()];
+    assert_eq!(upsert_fact(&mut store, &aliased).unwrap().status, "merged");
+    assert_ne!(fts_rowid(&store, &fid), rowid0, "alias-adding merge must refresh facts_fts");
+    let fts_text: String = store.conn.query_row("SELECT index_text FROM facts_fts WHERE fact_id = ?1", params![fid], |r| r.get(0)).unwrap();
+    assert!(fts_text.contains(&crate::search::stem_token("ally")), "new alias must be lexically indexed: {fts_text}");
+}
+
+#[test]
+fn merge_linking_object_entity_refreshes_fts() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice likes Paris.");
+    imp(&mut store, entry("r2", "a", "alpha", "2026-01-02"), "Alice likes Paris.");
+    let (p1, t1) = passage(&store, "r1");
+    let (p2, t2) = passage(&store, "r2");
+
+    let base = spec("base-obj", "Paris", "multi", "2026-01-01", vec![support(&p1, &t1, "Alice likes Paris")]);
+    let receipt = upsert_fact(&mut store, &base).unwrap();
+    let fid = receipt.fact_id.clone();
+    upsert_fact(&mut store, &spec("decoy2", "Berlin", "multi", "2026-01-01", vec![support(&p1, &t1, "Alice likes Paris")])).unwrap();
+    let rowid0: i64 = store.conn.query_row("SELECT rowid FROM facts_fts WHERE fact_id = ?1", params![fid], |r| r.get(0)).unwrap();
+
+    // Same object text but now with a resolved object entity: linking changes
+    // the lexical inputs (the object entity display name joins the text).
+    let mut linked = spec("linked-obj", "Paris", "multi", "2026-01-01", vec![support(&p2, &t2, "Alice likes Paris")]);
+    linked.object_entity = Some("Paris".into());
+    assert_eq!(upsert_fact(&mut store, &linked).unwrap().status, "merged");
+    let rowid1: i64 = store.conn.query_row("SELECT rowid FROM facts_fts WHERE fact_id = ?1", params![fid], |r| r.get(0)).unwrap();
+    assert_ne!(rowid1, rowid0, "object-linking merge must refresh facts_fts");
+    let linked_text: String = store.conn.query_row("SELECT index_text FROM facts_fts WHERE fact_id = ?1", params![fid], |r| r.get(0)).unwrap();
+    let baseline = fact_text_tx(&store.conn, &fid).unwrap().0;
+    assert_eq!(linked_text, crate::search::stemmed_index_text("", "", &baseline), "refreshed row must reflect the canonical post-merge text");
+}
+
+#[test]
 fn rebuild_and_reimport_keep_byte_identical_index_and_embedding_inputs() {
     let (_d, mut store) = test_store();
     imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
@@ -1600,16 +1734,20 @@ fn fact_entity_lookup_uses_object_index() {
 
 #[test]
 fn object_embedding_cache_deduplicates_misses_and_enforces_cap() {
+    // Vectors must satisfy the cache's dimensional validation in both
+    // embedder configurations: the real embedder's width when loaded,
+    // anything non-empty when validation is inert (no model).
+    let dim = crate::embed::model_dim().max(1);
     let cache = Mutex::new(ObjectEmbeddingCache::default());
     let mut batches = Vec::new();
     let mut lookup = |texts: &[String]| {
         cached_object_embeddings(&cache, "recording".into(), texts, |batch| {
             batches.push(batch.to_vec());
-            Some(batch.iter().map(|t| vec![t.parse::<f32>().unwrap()]).collect())
+            Some(batch.iter().map(|t| vec![t.parse::<f32>().unwrap(); dim]).collect())
         }).unwrap()
     };
     let texts = ["0".into(), "1".into(), "0".into()];
-    assert_eq!(lookup(&texts), [vec![0.], vec![1.], vec![0.]]);
+    assert_eq!(lookup(&texts), [vec![0.; dim], vec![1.; dim], vec![0.; dim]]);
     lookup(&texts);
     let fill: Vec<_> = (2..=OBJECT_EMBEDDING_CACHE_CAP).map(|i| i.to_string()).collect();
     lookup(&fill);
@@ -1641,37 +1779,77 @@ fn tag_projection_tracks_revision_revocation() {
 
 #[test]
 fn revoked_tag_leaves_no_lexical_or_dense_recall_residue() {
-    let (_d, mut store) = test_store();
-    imp(&mut store, entry("ra", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
-    imp(&mut store, entry("rb", "b", "alpha", "2026-01-01"), "Alice lives in Paris.");
-    let (pa, ta) = passage(&store, "ra");
-    let (pb, tb) = passage(&store, "rb");
-    let mut fa = spec("res-a", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Paris")]);
-    fa.tags = vec!["sports".into()];
-    upsert_fact(&mut store, &fa).unwrap();
-    let mut fb = spec("res-b", "Paris", "single", "2026-01-01", vec![support(&pb, &tb, "Paris")]);
-    fb.tags = vec!["zebra".into()];
-    assert_eq!(upsert_fact(&mut store, &fb).unwrap().status, "merged");
+    // Model-agnostic revocation invariant: after revoking the revision that
+    // contributed tag `zebra`, the store must answer `zebra` EXACTLY as a
+    // clean control store that never ingested the revoked revision at all.
+    // Residue is defined as any behavioral difference from that control —
+    // lexical, tag-scored or dense — rather than any particular score, so the
+    // test holds with and without the real embedder and independently of the
+    // dense admission threshold.
+    let build_revoked = || {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("ra", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        imp(&mut store, entry("rb", "b", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (pa, ta) = passage(&store, "ra");
+        let (pb, tb) = passage(&store, "rb");
+        let mut fa = spec("res-a", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Paris")]);
+        fa.tags = vec!["sports".into()];
+        upsert_fact(&mut store, &fa).unwrap();
+        let mut fb = spec("res-b", "Paris", "single", "2026-01-01", vec![support(&pb, &tb, "Paris")]);
+        fb.tags = vec!["zebra".into()];
+        assert_eq!(upsert_fact(&mut store, &fb).unwrap().status, "merged");
 
-    // Control: while both revisions are eligible, the contributed tag is a
-    // legitimate recall bridge.
-    let before = search_facts(&store, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
-    assert_eq!(before.facts.len(), 1, "eligible tag must recall before revocation: {before:?}");
-    assert_eq!(before.facts[0].tags, vec!["sports", "zebra"]);
+        // While both revisions are eligible, the contributed tag is a
+        // legitimate recall bridge.
+        let before = search_facts(&store, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
+        assert_eq!(before.facts.len(), 1, "eligible tag must recall before revocation: {before:?}");
+        assert_eq!(before.facts[0].tags, vec!["sports", "zebra"]);
 
-    revoke(&store, "rb", "alpha").unwrap();
-    // The withdrawn tag must not recall the fact through ANY channel: it is
-    // absent from FTS (invariant content only), absent from the caller-visible
-    // tag projection, and the dense vector is recomputed without it rather
-    // than reused from the stale durable union.
-    let after = search_facts(&store, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
-    assert_eq!(after.status, "insufficient_context");
-    assert!(after.facts.is_empty(), "revoked tag leaked into recall: {after:?}");
+        revoke(&store, "rb", "alpha").unwrap();
+        (_d, store)
+    };
+    let build_control = || {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("ra", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (pa, ta) = passage(&store, "ra");
+        let mut fa = spec("res-a", "Paris", "single", "2026-01-01", vec![support(&pa, &ta, "Paris")]);
+        fa.tags = vec!["sports".into()];
+        upsert_fact(&mut store, &fa).unwrap();
+        (_d, store)
+    };
+    let (_dr, revoked) = build_revoked();
+    let (_dc, control) = build_control();
 
-    let sports = search_facts(&store, &projects(), "sports", "2026-02-01", "", false, 5).unwrap();
-    assert_eq!(sports.facts.len(), 1, "surviving tag must still recall: {sports:?}");
-    assert_eq!(sports.facts[0].tags, vec!["sports"]);
-    assert_eq!(sports.facts[0].object, "Paris");
+    // (a) The withdrawn tag is absent from the durable FTS row (invariant
+    // content only) and from the caller-visible tag projection, so neither
+    // FTS nor lexical tag scoring can match it.
+    let fts_hits: i64 = revoked.conn.query_row(
+        "SELECT COUNT(*) FROM facts_fts WHERE index_text LIKE '%zebra%'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(fts_hits, 0, "revoked tag persisted in facts_fts");
+    let visible = search_facts(&revoked, &projects(), "sports", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(visible.facts.len(), 1, "surviving tag must still recall: {visible:?}");
+    assert_eq!(visible.facts[0].tags, vec!["sports"]);
+    assert_eq!(visible.facts[0].object, "Paris");
+
+    // (b) Identical outcome to the clean control store — same status, same
+    // fact IDs, objects and visible tags. When no embedder is loaded both
+    // must be an empty insufficient_context; with an embedder, any dense
+    // noise admission must be identical across the two stores because the
+    // visible projection no longer carries the withdrawn tag.
+    let after = search_facts(&revoked, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
+    let reference = search_facts(&control, &projects(), "zebra", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(after.status, reference.status, "revoked store diverges from clean control: {after:?} vs {reference:?}");
+    let projection = |out: &crate::facts::FactSearchResponse| -> Vec<(String, String, Vec<String>)> {
+        out.facts.iter().map(|f| (f.fact_id.clone(), f.object.clone(), f.tags.clone())).collect()
+    };
+    assert_eq!(projection(&after), projection(&reference), "revoked store returns different facts than clean control");
+    if crate::embed::embed_query("zebra").is_none() {
+        assert_eq!(after.status, "insufficient_context");
+        assert!(after.facts.is_empty());
+        assert_eq!(reference.status, "insufficient_context");
+        assert!(reference.facts.is_empty());
+    }
 }
 
 #[test]

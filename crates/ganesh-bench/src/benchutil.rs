@@ -171,8 +171,30 @@ pub(crate) const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v7";
 /// have been verified through the real citation endpoint. A failed citation
 /// open is never a valid reader input — it propagates into instrumentation
 /// error accounting instead of silently passing as evidence.
-pub(crate) fn retrieval_valid(status: &str, citations_checked: usize, citations_ok: usize) -> bool {
-    matches!(status, "ok" | "insufficient_context" | "conflicting_evidence") && citations_checked == citations_ok
+/// Citation-integrity verdict for one retrieval response. `evidence_items`
+/// counts reader-visible evidence rows (passages, facts, profile items,
+/// brief entries); `references_*` count individual citation token opens;
+/// `invalid_items` counts integrity failures: missing/empty/malformed
+/// citation arrays, empty tokens, failed opens and identity mismatches.
+/// A response is valid only when nothing was invalid AND every reference
+/// resolved — an empty-but-legitimate abstention (0 items, 0 references) is
+/// valid, while any broken or missing citation is not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EvidenceVerification {
+    pub evidence_items: usize,
+    pub references_checked: usize,
+    pub references_verified: usize,
+    pub invalid_items: usize,
+}
+
+impl EvidenceVerification {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.invalid_items == 0 && self.references_checked == self.references_verified
+    }
+}
+
+pub(crate) fn retrieval_valid(status: &str, verif: &EvidenceVerification) -> bool {
+    matches!(status, "ok" | "insufficient_context" | "conflicting_evidence") && verif.is_valid()
 }
 
 /// Only the connection pool spans questions. Bind response reuse to one
@@ -240,18 +262,25 @@ pub(crate) fn brief(rest: &str, key: &str, project: &str, as_of: Option<&str>) -
 /// through REST. Count every reference but open each token once. Unlike search hits
 /// there is no passage identity in the brief entry to compare against, so a
 /// permission-checked successful open is the integrity signal here.
-pub(crate) fn verify_brief_citations(cache: &mut CitationCache<'_>, brief: &Value) -> (usize, usize) {
-    let mut checked = 0;
-    let mut ok = 0;
+pub(crate) fn verify_brief_citations(cache: &mut CitationCache<'_>, brief: &Value) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
     for section in ["checkpoints", "lessons"] {
         for row in brief[section].as_array().cloned().unwrap_or_default() {
-            if let Some(tok) = row["citation"].as_str().filter(|t| !t.is_empty()) {
-                checked += 1;
-                ok += usize::from(cache.open(tok).is_some());
+            v.evidence_items += 1;
+            match row["citation"].as_str().filter(|t| !t.is_empty()) {
+                None => v.invalid_items += 1,
+                Some(tok) => {
+                    v.references_checked += 1;
+                    if cache.open(tok).is_some() {
+                        v.references_verified += 1;
+                    } else {
+                        v.invalid_items += 1;
+                    }
+                }
             }
         }
     }
-    (checked, ok)
+    v
 }
 
 /// Open every citation in a search response through REST and require the
@@ -274,23 +303,41 @@ pub(crate) fn facts_profile(rest: &str, key: &str, question: &str, as_of: Option
     post_json(rest, key, "/v1/facts/profile", body).unwrap_or(json!({"status": "error", "entity_profiles": []}))
 }
 
-pub(crate) fn verify_profile_citations(cache: &mut CitationCache<'_>, response: &Value) -> (usize, usize) {
-    let mut checked = 0usize;
-    let mut ok = 0usize;
-    for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default() {
-        for category in profile["categories"].as_array().cloned().unwrap_or_default() {
-            for item in category["items"].as_array().cloned().unwrap_or_default() {
-                for token in item["citations"].as_array().cloned().unwrap_or_default() {
-                    let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
-                    checked += 1;
-                    if cache.open(tok).is_some() {
-                        ok += 1;
-                    }
+/// Verify the citation array of one fact or profile item: it must be a
+/// non-empty array of non-empty string tokens that all resolve through the
+/// shared cache. Any missing, empty or malformed array — or any failed or
+/// unverifiable open — invalidates the item.
+fn verify_item_citations(cache: &mut CitationCache<'_>, item: &Value, v: &mut EvidenceVerification) {
+    v.evidence_items += 1;
+    let Some(tokens) = item["citations"].as_array().filter(|a| !a.is_empty()) else {
+        v.invalid_items += 1;
+        return;
+    };
+    for token in tokens {
+        match token.as_str().filter(|t| !t.is_empty()) {
+            None => v.invalid_items += 1,
+            Some(tok) => {
+                v.references_checked += 1;
+                if cache.open(tok).is_some() {
+                    v.references_verified += 1;
+                } else {
+                    v.invalid_items += 1;
                 }
             }
         }
     }
-    (checked, ok)
+}
+
+pub(crate) fn verify_profile_citations(cache: &mut CitationCache<'_>, response: &Value) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
+    for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default() {
+        for category in profile["categories"].as_array().cloned().unwrap_or_default() {
+            for item in category["items"].as_array().cloned().unwrap_or_default() {
+                verify_item_citations(cache, &item, &mut v);
+            }
+        }
+    }
+    v
 }
 
 
@@ -322,23 +369,16 @@ pub(crate) fn compacted_profile_items(compacted: &[Value]) -> usize {
 /// deliberately separate from endpoint verification: a citation that survives
 /// compaction must resolve through the real citation endpoint exactly like a
 /// passage citation.
-pub(crate) fn verify_compacted_profile_citations(cache: &mut CitationCache<'_>, compacted: &[Value]) -> (usize, usize) {
-    let mut checked = 0usize;
-    let mut ok = 0usize;
+pub(crate) fn verify_compacted_profile_citations(cache: &mut CitationCache<'_>, compacted: &[Value]) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
     for profile in compacted {
         for category in profile["categories"].as_array().cloned().unwrap_or_default() {
             for item in category["items"].as_array().cloned().unwrap_or_default() {
-                for token in item["citations"].as_array().cloned().unwrap_or_default() {
-                    let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
-                    checked += 1;
-                    if cache.open(tok).is_some() {
-                        ok += 1;
-                    }
-                }
+                verify_item_citations(cache, &item, &mut v);
             }
         }
     }
-    (checked, ok)
+    v
 }
 
 /// Accumulator for post-compaction profile instrumentation across one benchmark run.
@@ -374,9 +414,9 @@ impl ProfileCompactionTotals {
         }
         self.items_total += compacted_items as u64;
         self.bytes.push(serde_json::to_string(compacted).map(|s| s.len()).unwrap_or(0) as f64);
-        let (checked, ok) = verify_compacted_profile_citations(cache, compacted);
-        self.citations_checked += checked as u64;
-        self.citations_ok += ok as u64;
+        let verif = verify_compacted_profile_citations(cache, compacted);
+        self.citations_checked += verif.references_checked as u64;
+        self.citations_ok += verif.references_verified as u64;
     }
 
     pub(crate) fn json(&self) -> Value {
@@ -583,37 +623,37 @@ pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_res
     Compaction { profiles: render(&selected), emptied_by_dedup }
 }
 
-pub(crate) fn verify_fact_citations(cache: &mut CitationCache<'_>, response: &Value) -> (usize, usize) {
-    let mut checked = 0usize;
-    let mut ok = 0usize;
+pub(crate) fn verify_fact_citations(cache: &mut CitationCache<'_>, response: &Value) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
     for f in response["facts"].as_array().cloned().unwrap_or_default() {
-        for token in f["citations"].as_array().cloned().unwrap_or_default() {
-            let Some(tok) = token.as_str().filter(|t| !t.is_empty()) else { continue };
-            checked += 1;
-            if cache.open(tok).is_some() {
-                ok += 1;
-            }
-        }
+        verify_item_citations(cache, &f, &mut v);
     }
-    (checked, ok)
+    v
 }
 
-pub(crate) fn verify_citations(cache: &mut CitationCache<'_>, response: &Value) -> (usize, usize) {
-    let mut checked = 0usize;
-    let mut ok = 0usize;
+pub(crate) fn verify_citations(cache: &mut CitationCache<'_>, response: &Value) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
     for p in response["passages"].as_array().cloned().unwrap_or_default() {
-        checked += 1;
+        v.evidence_items += 1;
         let token = p["citation"].as_str().unwrap_or("");
         if token.is_empty() {
+            v.invalid_items += 1;
             continue;
         }
-        if let Some(v) = cache.open(token) {
-            if v["passage_id"].as_str() == p["passage_id"].as_str() && v["revision"].as_str() == p["revision"].as_str() {
-                ok += 1;
+        v.references_checked += 1;
+        match cache.open(token) {
+            Some(opened)
+                if opened["passage_id"].as_str() == p["passage_id"].as_str()
+                    && opened["revision"].as_str() == p["revision"].as_str() =>
+            {
+                v.references_verified += 1;
             }
+            // A token resolving to a DIFFERENT passage identity is an
+            // integrity failure, not just a miss.
+            _ => v.invalid_items += 1,
         }
     }
-    (checked, ok)
+    v
 }
 
 /// Mode-1's historical spot check: first returned citation, HTTP success only.
@@ -738,15 +778,111 @@ mod tests {
         let result = compact_entity_profiles(&profile, PROFILE_COMPACTION_BUDGET, Some(&facts));
         let unique = std::cell::Cell::new(0);
         let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
-        for (checked, ok) in [
+        for verif in [
             verify_fact_citations(&mut cache, &facts),
             verify_profile_citations(&mut cache, &profile),
             verify_compacted_profile_citations(&mut cache, &result.profiles),
         ] {
-            assert_eq!(checked, ok);
+            assert!(verif.is_valid(), "citation integrity failure: {verif:?}");
         }
         println!("probe: {}", json!({"gated":gated, "top_k":top_k, "facts":facts["facts"],
             "raw":profile["entity_profiles"], "compacted":result.profiles}));
+    }
+
+    /// A dead-endpoint cache: every open attempt fails, but malformed
+    /// evidence is invalid before any open is even attempted.
+    fn dead_cache<'a>(unique: &'a std::cell::Cell<usize>) -> CitationCache<'a> {
+        CitationCache::new("http://127.0.0.1:9", "owner-key", unique)
+    }
+
+    #[test]
+    fn legitimate_empty_abstention_is_valid_and_malformed_arrays_are_not() {
+        let unique = std::cell::Cell::new(0);
+        let mut cache = dead_cache(&unique);
+
+        // Legitimate abstention: zero items, zero references — valid.
+        let empty = verify_fact_citations(&mut cache, &json!({"status":"insufficient_context","facts":[]}));
+        assert_eq!(empty, EvidenceVerification::default());
+        assert!(retrieval_valid("insufficient_context", &empty));
+
+        // Fact with an empty citations array: invalid before any open.
+        let empty_array = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f1","citations":[]}] }));
+        assert_eq!(empty_array.evidence_items, 1);
+        assert!(empty_array.invalid_items >= 1, "empty citations array must invalidate: {empty_array:?}");
+        assert!(!empty_array.is_valid());
+
+        // Missing citations field entirely: invalid.
+        let missing = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f1"}]}));
+        assert!(missing.invalid_items >= 1 && !missing.is_valid());
+
+        // Array containing an empty string token: invalid.
+        let empty_token = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f1","citations":[""]}] }));
+        assert!(empty_token.invalid_items >= 1 && !empty_token.is_valid());
+
+        // Profile items follow the same rule.
+        let profile = verify_profile_citations(&mut cache, &json!({"entity_profiles":[{"categories":[{"items":[{"citations":[]}]}]}]}));
+        assert!(profile.invalid_items >= 1 && !profile.is_valid());
+
+        // A brief entry with a missing or empty citation is invalid.
+        let brief_missing = verify_brief_citations(&mut cache, &json!({"checkpoints":[{"text":"x"}], "lessons":[]}));
+        assert!(brief_missing.invalid_items >= 1 && !brief_missing.is_valid());
+        let brief_empty = verify_brief_citations(&mut cache, &json!({"checkpoints":[{"text":"x","citation":""}], "lessons":[]}));
+        assert!(brief_empty.invalid_items >= 1 && !brief_empty.is_valid());
+        // A brief entry whose citation does not resolve is invalid.
+        let brief_broken = verify_brief_citations(&mut cache, &json!({"checkpoints":[{"text":"x","citation":"deadbeef"}], "lessons":[]}));
+        assert_eq!(brief_broken.references_checked, 1);
+        assert_eq!(brief_broken.references_verified, 0);
+        assert!(!brief_broken.is_valid());
+
+        // A passage whose token does not resolve is invalid; an empty token
+        // is invalid before resolution.
+        let passage_broken = verify_citations(&mut cache, &json!({"passages":[{"passage_id":"r#p1","revision":"r","citation":"deadbeef"}]}));
+        assert!(!passage_broken.is_valid());
+        let passage_empty = verify_citations(&mut cache, &json!({"passages":[{"passage_id":"r#p1","revision":"r","citation":""}]}));
+        assert!(passage_empty.invalid_items >= 1 && !passage_empty.is_valid());
+    }
+
+    #[test]
+    fn passage_identity_mismatch_is_invalid_and_matching_tokens_are_valid() {
+        // Real server with one imported revision: citation tokens resolve
+        // truthfully, so identity comparison is exercised end to end.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cite.db");
+        {
+            let mut store = ganesh_core::store::Store::open(&db).unwrap();
+            let text = "Alice likes mint tea every morning.";
+            let entry: ganesh_core::types::ManifestEntry = serde_json::from_value(json!({
+                "article_id": "a", "title": "a", "revision": "r1", "bytes": text.len(),
+                "sha256": ganesh_core::citation::sha256_hex(text.as_bytes()),
+                "file": "a.txt", "project": "alpha", "occurred_at": "2026-01-01"
+            })).unwrap();
+            store.import_snapshot(&entry, text.as_bytes()).unwrap();
+        }
+        let policy = dir.path().join("policy.json");
+        std::fs::write(&policy, json!({"keys":{"owner-key":{"installation":"bench","projects":["alpha"],"owner":true}}}).to_string()).unwrap();
+        let server = spawn_server(&db, &policy);
+        let resp = post_json(&server.rest, "owner-key", "/v1/search", json!({"query":"mint tea","as_of":"2026-02-01","top_k":3})).unwrap();
+        let passage = resp["passages"].as_array().and_then(|a| a.first()).cloned().expect("a passage");
+        let token = passage["citation"].as_str().unwrap().to_string();
+        let unique = std::cell::Cell::new(0);
+        let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
+
+        // Matching identity: valid.
+        let good = verify_citations(&mut cache, &json!({"passages":[passage]}));
+        assert!(good.is_valid(), "matching citation must verify: {good:?}");
+        assert_eq!(good.references_checked, 1);
+        assert_eq!(good.references_verified, 1);
+
+        // Same token, wrong passage identity: invalid even though the open succeeds.
+        let mut wrong = passage.clone();
+        wrong["passage_id"] = json!("other#p9");
+        let bad = verify_citations(&mut cache, &json!({"passages":[wrong]}));
+        assert!(!bad.is_valid(), "identity mismatch must invalidate: {bad:?}");
+        assert!(bad.invalid_items >= 1);
+
+        // Fact/profile/brief entries carrying the real token verify cleanly.
+        let fact = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f","citations":[token]}]}));
+        assert!(fact.is_valid(), "resolvable fact citation must verify: {fact:?}");
     }
 
     #[test]
@@ -840,13 +976,17 @@ mod tests {
 
     #[test]
     fn retrieval_valid_requires_verified_citations_not_just_status() {
-        assert!(retrieval_valid("ok", 3, 3));
-        assert!(retrieval_valid("insufficient_context", 0, 0));
-        assert!(retrieval_valid("conflicting_evidence", 2, 2));
-        assert!(!retrieval_valid("ok", 3, 2), "one failed citation open invalidates the response");
-        assert!(!retrieval_valid("ok", 1, 0));
-        assert!(!retrieval_valid("error", 0, 0));
-        assert!(!retrieval_valid("conflicting_evidence", 2, 1));
+        let valid = |items: usize, checked: usize, verified: usize, invalid: usize| EvidenceVerification {
+            evidence_items: items, references_checked: checked, references_verified: verified, invalid_items: invalid,
+        };
+        assert!(retrieval_valid("ok", &valid(3, 3, 3, 0)));
+        assert!(retrieval_valid("insufficient_context", &EvidenceVerification::default()), "legitimate empty abstention is valid");
+        assert!(retrieval_valid("conflicting_evidence", &valid(2, 2, 2, 0)));
+        assert!(!retrieval_valid("ok", &valid(3, 3, 2, 0)), "one failed citation open invalidates the response");
+        assert!(!retrieval_valid("ok", &valid(1, 1, 0, 0)));
+        assert!(!retrieval_valid("ok", &valid(1, 0, 0, 1)), "a missing/empty citation array is invalid even with zero references");
+        assert!(!retrieval_valid("error", &EvidenceVerification::default()));
+        assert!(!retrieval_valid("conflicting_evidence", &valid(2, 2, 1, 0)));
     }
 
     #[test]

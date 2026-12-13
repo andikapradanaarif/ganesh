@@ -320,6 +320,7 @@ impl Store {
         // remains only the write-input compatibility representation.
         backfill_revision_audiences(&conn)?;
         repair_pre_m36b_multi_timelines(&conn)?;
+        upgrade_fact_fts_format(&conn)?;
         // Tombstone-identity migration: pre-hardening tombstones carry no
         // digest/byte-length, so reimport exactness is unverifiable for them
         // and those ids stay burned (fail-closed). All later deletions record
@@ -522,6 +523,50 @@ fn repair_pre_m36b_multi_timelines_inner(conn: &Connection) -> Result<(), StoreE
     conn.execute(
         "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('multi_timeline_repaired_v1', '1')",
         [],
+    )?;
+    Ok(())
+}
+
+/// Atomic, idempotent upgrade of the derived facts FTS format. Stores written
+/// before `fact-fts-v2` carry rows whose indexed text baked in the durable
+/// tag union, so a revoked tag keeps matching lexically until the next manual
+/// rebuild. Because the table is derived state, the upgrade is a pure SQL
+/// rebuild with zero neural inference; it runs once on open, inside a
+/// savepoint, and records completion in kv_meta so a crash can never leave a
+/// half-upgraded index behind the completion marker.
+fn upgrade_fact_fts_format(conn: &Connection) -> Result<(), StoreError> {
+    let done: Option<String> = conn.query_row(
+        "SELECT value FROM kv_meta WHERE key = 'fact_fts_format'",
+        [],
+        |row| row.get(0),
+    ).ok();
+    if done.as_deref() == Some(crate::facts::write::FACT_FTS_FORMAT_VERSION) {
+        return Ok(());
+    }
+    conn.execute_batch("SAVEPOINT upgrade_fact_fts_format")?;
+    let result = upgrade_fact_fts_format_inner(conn);
+    match result {
+        Ok(()) => {
+            conn.execute_batch("RELEASE upgrade_fact_fts_format")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO upgrade_fact_fts_format");
+            let _ = conn.execute_batch("RELEASE upgrade_fact_fts_format");
+            Err(e)
+        }
+    }
+}
+
+fn upgrade_fact_fts_format_inner(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("
+        DROP TABLE IF EXISTS facts_fts;
+        CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, index_text);
+    ")?;
+    crate::facts::write::rebuild_facts_fts_conn(conn)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_fts_format', ?1)",
+        rusqlite::params![crate::facts::write::FACT_FTS_FORMAT_VERSION],
     )?;
     Ok(())
 }

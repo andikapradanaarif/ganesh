@@ -326,3 +326,189 @@ fn revoked_tag_never_pulls_fact_through_stale_dense_union_vector() {
     assert_eq!(sports.facts.len(), 1);
     assert_eq!(sports.facts[0].tags, vec!["sports"]);
 }
+
+
+// ---- Projected visible-embedding cache (E4/E10) ----
+
+struct ProjectedCacheEmbedder {
+    identity: String,
+    available: AtomicBool,
+    texts: Mutex<Vec<String>>,
+    batches: Mutex<usize>,
+}
+
+impl Embedder for ProjectedCacheEmbedder {
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        if !self.available.load(Ordering::SeqCst) {
+            return None;
+        }
+        *self.batches.lock().unwrap() += 1;
+        self.texts.lock().unwrap().extend(texts.iter().cloned());
+        Some(texts.iter().map(|text| if text.contains("zebra") { vec![1., 0., 0.] } else { vec![0., 1., 0.] }).collect())
+    }
+
+    fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
+        Some(if query.contains("zebra") { vec![1., 0., 0.] } else { vec![0., 0., 1.] })
+    }
+
+    fn identity(&self) -> String {
+        self.identity.clone()
+    }
+}
+
+fn projected_fixture(store: &mut Store, tag_a: &str, tag_b: &str, key_prefix: &str) {
+    let text = "Alice lives in Paris.";
+    for rev in ["pc-a", "pc-b"] {
+        let mut e = entry(rev);
+        e.sha256 = ganesh_core::citation::sha256_hex(text.as_bytes());
+        e.bytes = text.len() as u64;
+        store.import_snapshot(&e, text.as_bytes()).unwrap();
+    }
+    let pa = ganesh_core::store::revision_passages(store, "pc-a");
+    let pb = ganesh_core::store::revision_passages(store, "pc-b");
+    let mut sa = write_spec(&format!("{key_prefix}-a"), &[tag_a], &pa[0].0, &pa[0].2);
+    sa.valid_from = Some("2026-01-01".into());
+    upsert_fact(store, &sa).unwrap();
+    let sb = write_spec(&format!("{key_prefix}-b"), &[tag_b], &pb[0].0, &pb[0].2);
+    assert_eq!(upsert_fact(store, &sb).unwrap().status, "merged");
+}
+
+#[test]
+fn projected_visible_embedding_is_computed_once_then_cached_across_queries() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    let backend = Arc::new(ProjectedCacheEmbedder {
+        identity: "projected-cache-v1".into(),
+        available: AtomicBool::new(true),
+        texts: Mutex::default(),
+        batches: Mutex::default(),
+    });
+    ganesh_core::models::install_embedder(backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("pc.db")).unwrap();
+    projected_fixture(&mut store, "cachealpha", "cachebeta", "pc");
+    ganesh_core::store::revoke(&store, "pc-b", "alpha").unwrap();
+
+    backend.texts.lock().unwrap().clear();
+    *backend.batches.lock().unwrap() = 0;
+    // (a) First post-revocation search embeds the projected visible text once:
+    // the surviving tag projection only, never the withdrawn union.
+    let first = ganesh_core::facts::search_facts(&store, &["alpha".into()], "zebra", "2026-02-01", "", false, 5).unwrap();
+    let _ = first;
+    let embedded: Vec<String> = backend.texts.lock().unwrap().clone();
+    let projected: Vec<&String> = embedded.iter().filter(|t| t.starts_with("Alice lives in Paris")).collect();
+    assert_eq!(projected.len(), 1, "exactly one projected embedding expected; saw {embedded:?}");
+    assert!(projected[0].contains("cachealpha") && !projected[0].contains("cachebeta"),
+        "projection must carry only visible tags: {:?}", projected[0]);
+
+    // (b) A second identical search and a different query over the same
+    // visible projection execute zero additional projected-fact embed calls.
+    // (The query planner's fixed intent exemplars legitimately re-embed per
+    // query through a separate path; only fact-projection texts are counted.)
+    backend.texts.lock().unwrap().clear();
+    let again = ganesh_core::facts::search_facts(&store, &["alpha".into()], "zebra", "2026-02-01", "", false, 5).unwrap();
+    let different = ganesh_core::facts::search_facts(&store, &["alpha".into()], "where does Alice live", "2026-02-01", "", false, 5).unwrap();
+    let _ = (again, different);
+    let reembedded: Vec<String> = backend.texts.lock().unwrap().iter().filter(|t| t.starts_with("Alice lives in Paris")).cloned().collect();
+    assert!(reembedded.is_empty(), "cached projection must be reused across queries; re-embedded: {reembedded:?}");
+}
+
+#[test]
+fn projected_cache_never_reuses_vectors_across_projections_or_model_identities() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    let backend = Arc::new(ProjectedCacheEmbedder {
+        identity: "projected-identity-a".into(),
+        available: AtomicBool::new(true),
+        texts: Mutex::default(),
+        batches: Mutex::default(),
+    });
+    ganesh_core::models::install_embedder(backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("pi.db")).unwrap();
+    projected_fixture(&mut store, "idalpha", "idbeta", "pi");
+
+    // Populate the cache with the pre-revocation projection (union of tags).
+    backend.texts.lock().unwrap().clear();
+    let _ = ganesh_core::facts::search_facts(&store, &["alpha".into()], "anything", "2026-02-01", "", false, 5).unwrap();
+
+    ganesh_core::store::revoke(&store, "pc-b", "alpha").unwrap();
+    backend.texts.lock().unwrap().clear();
+    // (c-i) Changed visible tags are a different projection text and MUST
+    // re-embed: a cache keyed on the exact semantic text cannot confuse them.
+    let _ = ganesh_core::facts::search_facts(&store, &["alpha".into()], "anything", "2026-02-01", "", false, 5).unwrap();
+    let after_revoke: Vec<String> = backend.texts.lock().unwrap().clone();
+    assert!(
+        after_revoke.iter().any(|t| t.contains("idalpha") && !t.contains("idbeta")),
+        "post-revocation projection must be freshly embedded: {after_revoke:?}"
+    );
+
+    // (c-ii) A different model identity never reuses the cached vector even
+    // for the identical projection text.
+    let backend2 = Arc::new(ProjectedCacheEmbedder {
+        identity: "projected-identity-b".into(),
+        available: AtomicBool::new(true),
+        texts: Mutex::default(),
+        batches: Mutex::default(),
+    });
+    ganesh_core::models::install_embedder(backend2.clone());
+    let _ = ganesh_core::facts::search_facts(&store, &["alpha".into()], "anything", "2026-02-01", "", false, 5).unwrap();
+    let reembedded: Vec<String> = backend2.texts.lock().unwrap().iter().filter(|t| t.starts_with("Alice lives in Paris")).cloned().collect();
+    assert!(
+        !reembedded.is_empty(),
+        "model identity change must re-embed the projection rather than reuse an incompatible vector"
+    );
+}
+
+#[test]
+fn failed_projected_inference_never_falls_back_to_union_vector() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    let backend = Arc::new(ProjectedCacheEmbedder {
+        identity: "projected-failing-v1".into(),
+        available: AtomicBool::new(true),
+        texts: Mutex::default(),
+        batches: Mutex::default(),
+    });
+    ganesh_core::models::install_embedder(backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("pf.db")).unwrap();
+    projected_fixture(&mut store, "failalpha", "zebra", "pf");
+    ganesh_core::store::revoke(&store, "pc-b", "alpha").unwrap();
+
+    // Inference fails at read time. The stored union vector embeds parallel
+    // to the zebra query (both contain "zebra" -> [1,0,0]), so any fallback
+    // to the union vector would recall the fact with cosine 1.0 despite the
+    // total absence of lexical evidence.
+    backend.available.store(false, Ordering::SeqCst);
+    let out = ganesh_core::facts::search_facts(&store, &["alpha".into()], "zebra", "2026-02-01", "", false, 5).unwrap();
+    assert_eq!(out.status, "insufficient_context", "failed projection must contribute no dense evidence, never the union vector: {out:?}");
+    assert!(out.facts.is_empty());
+}
+
+#[test]
+fn profile_ranking_without_withdrawn_tags_makes_zero_projected_embed_calls() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    let backend = Arc::new(ProjectedCacheEmbedder {
+        identity: "profile-zero-v1".into(),
+        available: AtomicBool::new(true),
+        texts: Mutex::default(),
+        batches: Mutex::default(),
+    });
+    ganesh_core::models::install_embedder(backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("pz.db")).unwrap();
+    // No revocation anywhere: every visible projection IS the durable union,
+    // so stored embeddings are reused verbatim and embed_batch must never run
+    // during ranking — including not even once with an empty batch.
+    projected_fixture(&mut store, "profalpha", "profbeta", "pz");
+    backend.texts.lock().unwrap().clear();
+    *backend.batches.lock().unwrap() = 0;
+    let snapshot = ganesh_core::facts::profile::profile_snapshot(
+        &store, &["alpha".into()], "Alice lives in Paris", "2026-02-01", "", false,
+    ).unwrap();
+    let _ranked = snapshot.rank(80);
+    let fact_embeds: Vec<String> = backend.texts.lock().unwrap().iter().filter(|t| t.starts_with("Alice lives in Paris")).cloned().collect();
+    assert!(fact_embeds.is_empty(), "intact projections must reuse stored vectors with zero inference: {fact_embeds:?}");
+}

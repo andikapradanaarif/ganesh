@@ -532,10 +532,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             uncertain_cnt += 1;
         }
 
+        let mut strict_verif = benchutil::EvidenceVerification::default();
         if mode2_active {
-            let (c, o) = benchutil::verify_citations(&mut citations, &resp);
-            cites_checked += c;
-            cites_ok += o;
+            strict_verif = benchutil::verify_citations(&mut citations, &resp);
+            cites_checked += strict_verif.references_checked;
+            cites_ok += strict_verif.references_verified;
         } else {
             let (c, o) = benchutil::verify_first_citation_mode1(&server.rest, "owner-key", &resp);
             unique_opens.set(unique_opens.get() + c);
@@ -593,10 +594,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         if m2.reader.is_some() {
             let (brief, brief_error) = match benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate)) {
                 Ok(b) => {
-                    let (bc, bo) = benchutil::verify_brief_citations(&mut citations, &b);
-                    cites_checked += bc;
-                    cites_ok += bo;
-                    (b, None)
+                    let verif = benchutil::verify_brief_citations(&mut citations, &b);
+                    cites_checked += verif.references_checked;
+                    cites_ok += verif.references_verified;
+                    let err = (!verif.is_valid()).then(|| format!("brief citation integrity failure: {verif:?}"));
+                    (b, err)
                 }
                 Err(e) => {
                     eprintln!("longmemeval brief failed for {qid}: {e}");
@@ -605,8 +607,20 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             };
             let gold = answer_text(&q["answer"]);
             let eval_cat = if is_abs { "_abs" } else { qtype };
+            // The soft reader payload is verified through the same citation
+            // cache as the strict response: overlapping passages cost zero
+            // extra opens, while any broken citation in the payload the
+            // reader actually saw becomes an instrumentation error.
+            let reader_verif = if m2.reader.is_some() {
+                let v = benchutil::verify_citations(&mut citations, &reader_resp);
+                cites_checked += v.references_checked;
+                cites_ok += v.references_verified;
+                v
+            } else {
+                strict_verif
+            };
             let reader_status = reader_resp["status"].as_str().unwrap_or("error");
-            let reader_valid = matches!(reader_status, "ok" | "insufficient_context" | "conflicting_evidence");
+            let reader_valid = benchutil::retrieval_valid(reader_status, &reader_verif);
             let out = if !reader_valid {
                 mode2::instrumentation_outcome("search instrumentation error: no valid soft retrieval response".to_string())
             } else if let Some(err) = &brief_error {
@@ -625,7 +639,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             }
             mode2_row.insert("verbatim-only".into(), mode2::outcome_json(&out));
             if m2.strict_control {
-                let strict_out = if !valid_response {
+                let strict_out = if !valid_response || !strict_verif.is_valid() {
                     mode2::instrumentation_outcome("search instrumentation error: no valid strict retrieval response".to_string())
                 } else if let Some(err) = &brief_error {
                     mode2::instrumentation_outcome(format!("brief instrumentation error: {err}"))
@@ -698,10 +712,11 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             if m2.reader.is_some() && consolidation_error.is_none() {
                 let (brief, brief_error) = match benchutil::brief(&server.rest, "owner-key", qid, Some(&qdate)) {
                     Ok(b) => {
-                        let (bc, bo) = benchutil::verify_brief_citations(&mut citations, &b);
-                        cites_checked += bc;
-                        cites_ok += bo;
-                        (b, None)
+                        let verif = benchutil::verify_brief_citations(&mut citations, &b);
+                        cites_checked += verif.references_checked;
+                        cites_ok += verif.references_verified;
+                        let err = (!verif.is_valid()).then(|| format!("brief citation integrity failure: {verif:?}"));
+                        (b, err)
                     }
                     Err(e) => {
                         eprintln!("longmemeval consolidated brief failed for {qid}: {e}");
@@ -717,26 +732,25 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                 let passage_ms = tp2.elapsed().as_secs_f64() * 1000.0;
                 consolidated_passage_lat.push(passage_ms);
                 bundle_ms += passage_ms;
-                let (c2, o2) = benchutil::verify_citations(&mut citations, &resp2);
-                cites_checked += c2;
-                cites_ok += o2;
+                let resp2_verif = benchutil::verify_citations(&mut citations, &resp2);
+                cites_checked += resp2_verif.references_checked;
+                cites_ok += resp2_verif.references_verified;
                 let gold = answer_text(&q["answer"]);
                 let resp2_status = resp2["status"].as_str().unwrap_or("error");
-                let resp2_valid = benchutil::retrieval_valid(resp2_status, c2, o2);
-                let mut fact_citations = (0usize, 0usize);
+                let resp2_valid = benchutil::retrieval_valid(resp2_status, &resp2_verif);
+                let mut fact_verif = benchutil::EvidenceVerification::default();
                 let facts_resp = if m2.consolidate_profile == "facts" {
                     let tf = std::time::Instant::now();
                     let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate));
                     let fact_ms = tf.elapsed().as_secs_f64() * 1000.0;
                     fact_lat_all.push(fact_ms);
                     bundle_ms += fact_ms;
-                    let (fc, fo) = benchutil::verify_fact_citations(&mut citations, &fr);
-                    fact_citations = (fc, fo);
-                    cites_checked += fc;
-                    cites_ok += fo;
+                    fact_verif = benchutil::verify_fact_citations(&mut citations, &fr);
+                    cites_checked += fact_verif.references_checked;
+                    cites_ok += fact_verif.references_verified;
                     Some(fr)
                 } else { None };
-                let facts_valid = facts_resp.as_ref().map(|fr| benchutil::retrieval_valid(fr["status"].as_str().unwrap_or("error"), fact_citations.0, fact_citations.1)).unwrap_or(true);
+                let facts_valid = facts_resp.as_ref().map(|fr| benchutil::retrieval_valid(fr["status"].as_str().unwrap_or("error"), &fact_verif)).unwrap_or(true);
                 // Profile attachment is intent-gated: aggregate questions
                 // (list/count, comparison, preference, current state) gain a
                 // cross-session supplement, while narrow single/temporal
@@ -752,10 +766,10 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
                     let profile_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     profile_lat_all.push(profile_ms);
                     bundle_ms += profile_ms;
-                    let (pc, po) = benchutil::verify_profile_citations(&mut citations, &pr);
-                    cites_checked += pc;
-                    cites_ok += po;
-                    let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pc == po;
+                    let pv = benchutil::verify_profile_citations(&mut citations, &pr);
+                    cites_checked += pv.references_checked;
+                    cites_ok += pv.references_verified;
+                    let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pv.is_valid();
                     (Some(pr), valid)
                 } else { (None, true) };
                 bundle_lat_all.push(bundle_ms);

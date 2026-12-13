@@ -435,7 +435,7 @@ fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> Enti
     if qvec.is_some() {
         let texts: Vec<(&str, &str)> = rows.iter().filter_map(|r| r.3.as_deref().map(|t| (r.0.fact_id.as_str(), t))).collect();
         let batch: Vec<String> = texts.iter().map(|(_, t)| t.to_string()).collect();
-        if let Some(vectors) = crate::embed::embed_batch(&batch) {
+        if let Some(vectors) = super::write::cached_projected_fact_embeddings(&batch) {
             if vectors.len() == texts.len() {
                 for ((fact_id, _), vector) in texts.iter().zip(vectors) {
                     visible_vectors.insert(fact_id.to_string(), vector);
