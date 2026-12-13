@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 use std::sync::Mutex;
 use crate::store::{citation_token_for_revision, delete_revision, revoke, Store};
 use crate::types::ManifestEntry;
@@ -3387,4 +3388,482 @@ fn explain_reports_out_of_scope_for_incompatible_scope() {
         as_of: Some("2026-01-15".into()), scope: Some("staging".into()),
     }).unwrap();
     assert_eq!(response.belief_status.as_deref(), Some("active"), "{response:?}");
+}
+
+
+// ---------- R-round regression tests: graph composition, atomicity, scale ----------
+
+fn explain_status(store: &Store, fact_id: &str, as_of: &str) -> String {
+    explain::explain_fact(store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(fact_id.into()), subject: None, predicate: None,
+        query: None, as_of: Some(as_of.into()), scope: None,
+    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
+}
+
+/// Write a fact backed by an already-imported shared passage (scale tests
+/// cannot afford one revision per fact).
+fn batch_fact(store: &mut Store, pid: &str, ptext: &str, key: &str, subject: &str, object: &str) -> String {
+    let s = support(pid, ptext, "Batch");
+    let f = spec_full(key, subject, "chainrel", object, "multi", "2026-01-01", vec![s]);
+    upsert_fact(store, &f).unwrap().fact_id
+}
+
+/// Regression 1: dependency budgets are per-root and independent. 300 then
+/// 1,000 independent 1-hop chains all stay active; adding unrelated chains
+/// never changes existing statuses; one genuinely over-budget wide root and
+/// one over-depth chain degrade ONLY their own affected root(s).
+#[test]
+fn dependency_chain_budgets_are_per_root_and_independent() {
+    let (_d, mut store) = test_store();
+    let mut dependents: Vec<String> = Vec::new();
+    let write_chains = |store: &mut Store, from_batch: usize, batches: usize, dependents: &mut Vec<String>| {
+        for batch in from_batch..from_batch + batches {
+            let rev = format!("chain-b{batch}");
+            let text = format!("Batch {batch} notes. ").repeat(4);
+            imp(store, entry(&rev, "a", "alpha", "2026-01-01"), &text);
+            let (pid, ptext) = passage(store, &rev);
+            for i in 0..50 {
+                let idx = batch * 50 + i;
+                let premise = batch_fact(store, &pid, &ptext, &format!("cp{idx}"), &format!("ChainPremise{idx}"), &format!("pv{idx}"));
+                let dependent = batch_fact(store, &pid, &ptext, &format!("cd{idx}"), &format!("ChainDep{idx}"), &format!("dv{idx}"));
+                edge(store, &dependent, &premise, "depends_on");
+                dependents.push(dependent);
+            }
+        }
+    };
+    write_chains(&mut store, 0, 6, &mut dependents);
+    assert_eq!(dependents.len(), 300);
+    for dependent in &dependents {
+        assert_eq!(explain_status(&store, dependent, "2026-02-01"), "active", "300-chain dependent active");
+    }
+
+    // Extending to 1,000 independent chains never degrades the existing 300.
+    write_chains(&mut store, 6, 14, &mut dependents);
+    assert_eq!(dependents.len(), 1000);
+    for dependent in dependents.iter().step_by(37) {
+        assert_eq!(explain_status(&store, dependent, "2026-02-01"), "active", "1,000-chain sample active: {dependent}");
+    }
+    for dependent in dependents.iter().take(300).step_by(29) {
+        assert_eq!(explain_status(&store, dependent, "2026-02-01"), "active", "original chain unaffected: {dependent}");
+    }
+
+    // One wide root with 300 direct premises exceeds MAX_EDGE_VISITED (256)
+    // in its own subgraph — it alone degrades.
+    imp(&mut store, entry("wide-r", "a", "alpha", "2026-01-01"), "Batch wide notes. Batch wide notes.");
+    let (wpid, wptext) = passage(&store, "wide-r");
+    let wide_root = batch_fact(&mut store, &wpid, &wptext, "wide-root", "WideRoot", "wroot");
+    for i in 0..300 {
+        let premise = batch_fact(&mut store, &wpid, &wptext, &format!("wp{i}"), &format!("WidePremise{i}"), &format!("wpv{i}"));
+        edge(&mut store, &wide_root, &premise, "depends_on");
+    }
+    assert_eq!(explain_status(&store, &wide_root, "2026-02-01"), "needs_recheck", "wide root over breadth budget");
+    for dependent in dependents.iter().take(300).step_by(29) {
+        assert_eq!(explain_status(&store, dependent, "2026-02-01"), "active", "unrelated chain unaffected by wide root");
+    }
+
+    // One 10-deep chain exceeds MAX_EDGE_DEPTH (8) at depth 9 — only the
+    // over-depth root degrades; the second node at depth 8 stays active.
+    imp(&mut store, entry("deep-r", "a", "alpha", "2026-01-01"), "Batch deep notes. Batch deep notes.");
+    let (dpid, dptext) = passage(&store, "deep-r");
+    let mut chain: Vec<String> = Vec::new();
+    for i in 0..10 {
+        chain.push(batch_fact(&mut store, &dpid, &dptext, &format!("dn{i}"), &format!("DeepNode{i}"), &format!("dnv{i}")));
+    }
+    for i in 0..9 {
+        edge(&mut store, &chain[i], &chain[i + 1], "depends_on");
+    }
+    assert_eq!(explain_status(&store, &chain[0], "2026-02-01"), "needs_recheck", "over-depth root degrades");
+    assert_eq!(explain_status(&store, &chain[1], "2026-02-01"), "active", "depth-8 node stays active");
+    assert_eq!(explain_status(&store, &chain[9], "2026-02-01"), "active", "sink stays active");
+}
+
+/// Regression 2: an active cycle with a revoked external premise degrades
+/// the WHOLE strongly connected component regardless of fact-ID ordering;
+/// restoring the premise returns the whole cycle to active.
+#[test]
+fn dependency_cycle_external_premise_degrades_whole_scc() {
+    // Each fact carries its own revision: revoking the external premise must
+    // leave the cycle members' own evidence intact, isolating the dependency
+    // degradation from evidence loss.
+    let scenario = |store: &mut Store, tag: &str, reverse: bool| -> (String, String, String) {
+        let write_one = |store: &mut Store, suffix: &str, subject: &str, object: &str| -> String {
+            let rev = format!("cyc-{tag}-{suffix}");
+            imp(store, entry(&rev, "a", "alpha", "2026-01-01"), &format!("Batch {tag}{suffix} notes. Batch {tag}{suffix} notes."));
+            let (pid, ptext) = passage(store, &rev);
+            batch_fact(store, &pid, &ptext, &format!("{suffix}{tag}"), subject, object)
+        };
+        let c = write_one(store, "c", &format!("CycC{tag}"), "cv");
+        let (a, b) = if reverse {
+            let b = write_one(store, "b", &format!("CycB{tag}"), "bv");
+            let a = write_one(store, "a", &format!("CycA{tag}"), "av");
+            (a, b)
+        } else {
+            let a = write_one(store, "a", &format!("CycA{tag}"), "av");
+            let b = write_one(store, "b", &format!("CycB{tag}"), "bv");
+            (a, b)
+        };
+        edge(store, &a, &b, "depends_on");
+        edge(store, &b, &a, "depends_on");
+        edge(store, &a, &c, "depends_on");
+        (a, b, c)
+    };
+    let (_d, mut store) = test_store();
+    for (tag, reverse) in [("fwd", false), ("rev", true)] {
+        let (a, b, _c) = scenario(&mut store, tag, reverse);
+        // Pure active cycle + active external premise: everything active.
+        assert_eq!(explain_status(&store, &a, "2026-02-01"), "active", "{tag} A active before revocation");
+        assert_eq!(explain_status(&store, &b, "2026-02-01"), "active", "{tag} B active before revocation");
+        // Revoking the external premise degrades BOTH cycle members,
+        // independent of fact-ID ordering.
+        revoke(&store, &format!("cyc-{tag}-c"), "alpha").unwrap();
+        assert_eq!(explain_status(&store, &a, "2026-02-01"), "needs_recheck", "{tag} A degraded with cycle");
+        assert_eq!(explain_status(&store, &b, "2026-02-01"), "needs_recheck", "{tag} B degraded with cycle");
+    }
+    // Restoring evidence returns both members of the first cycle to active.
+    imp(&mut store, entry("cyc-fwd-r2", "a", "alpha", "2026-02-10"), "Batch fwd notes return. Batch fwd notes return.");
+    let (pid2, ptext2) = passage(&store, "cyc-fwd-r2");
+    let mut restore = spec_full("cyc-fwd-restore", "CycCfwd", "chainrel", "cv", "multi", "2026-01-01",
+        vec![support(&pid2, &ptext2, "Batch")]);
+    restore.object_text = "cv".into();
+    upsert_fact(&mut store, &restore).unwrap();
+    // The restore targets the original fwd scenario's C value/subject.
+    let fwd_a = store.conn.query_row(
+        "SELECT fact_id FROM facts WHERE subject_entity_id IN (SELECT entity_id FROM entities WHERE canonical_name = 'CycAfwd') LIMIT 1",
+        [], |r| r.get::<_, String>(0)).unwrap();
+    let fwd_b = store.conn.query_row(
+        "SELECT fact_id FROM facts WHERE subject_entity_id IN (SELECT entity_id FROM entities WHERE canonical_name = 'CycBfwd') LIMIT 1",
+        [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(explain_status(&store, &fwd_a, "2026-02-20"), "active", "restored premise revives A");
+    assert_eq!(explain_status(&store, &fwd_b, "2026-02-20"), "active", "restored premise revives B");
+}
+
+/// Regression 3a: an invalidated correction (needs_recheck through its own
+/// failed premise) must NOT suppress its target.
+#[test]
+fn invalidated_correction_does_not_suppress_target() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "t3a", "kt3a", "Target3a", "works_as", "Engineer", "multi", "2026-01-01", "2026-01-01");
+    let p = write_grounded(&mut store, "p3a", "kp3a", "Premise3a", "employs", "Firm", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "c3a", "kc3a", "Corrector3a", "works_as", "Manager", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c, &t, "corrects");
+    edge(&mut store, &c, &p, "depends_on");
+    // Valid correction: target suppressed.
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "superseded", "valid correction suppresses target");
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "active");
+    // Invalidate the correction through its premise: the target revives.
+    revoke(&store, "p3a", "alpha").unwrap();
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "needs_recheck", "correction invalidated");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "active", "invalidated correction cannot suppress");
+}
+
+/// Regression 3b: an invalidated contradiction endpoint must NOT mark its
+/// peer conflicted.
+#[test]
+fn invalidated_contradiction_does_not_conflict_peer() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "t3b", "kt3b", "Target3b", "likes", "chess", "multi", "2026-01-01", "2026-01-01");
+    let p = write_grounded(&mut store, "p3b", "kp3b", "Premise3b", "employs", "Firm", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "c3b", "kc3b", "Contradicter3b", "likes", "go", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c, &t, "contradicts");
+    edge(&mut store, &c, &p, "depends_on");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "conflicted", "active contradiction conflicts peer");
+    revoke(&store, "p3b", "alpha").unwrap();
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "needs_recheck");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "active", "invalidated endpoint clears conflict");
+}
+
+/// Regression 3c: a fact actively suppressed by a valid corrects edge is an
+/// inactive premise — dependents degrade; retracting the correction restores
+/// both premise and dependent.
+#[test]
+fn corrected_premise_degrades_dependent_until_correction_retracted() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "t3c", "kt3c", "Premise3c", "allows", "remote", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "c3c", "kc3c", "Corrector3c", "allows", "office", "multi", "2026-01-01", "2026-01-01");
+    let d = write_grounded(&mut store, "d3c", "kd3c", "Dependent3c", "plans", "travel", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c, &t, "corrects");
+    edge(&mut store, &d, &t, "depends_on");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "superseded", "corrected premise suppressed");
+    assert_eq!(explain_status(&store, &d, "2026-02-01"), "needs_recheck", "dependent of corrected premise degrades");
+    feedback::submit_belief_feedback(&mut store, "alpha", &c, "retract", None, None, vec![], vec![], "withdrawn", "tester").unwrap();
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "active", "retraction revives premise");
+    assert_eq!(explain_status(&store, &d, "2026-02-01"), "active", "retraction revives dependent");
+}
+
+/// Regression 3d: a correction whose corrector is itself corrected is inert
+/// — the original target stays active.
+#[test]
+fn chained_correction_of_corrector_leaves_target_active() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "t3d", "kt3d", "Target3d", "likes", "chess", "multi", "2026-01-01", "2026-01-01");
+    let c1 = write_grounded(&mut store, "c13d", "kc13d", "CorrectorOne3d", "likes", "go", "multi", "2026-01-01", "2026-01-01");
+    let c2 = write_grounded(&mut store, "c23d", "kc23d", "CorrectorTwo3d", "likes", "shogi", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c1, &t, "corrects");
+    edge(&mut store, &c2, &c1, "corrects");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "active", "corrected corrector cannot suppress");
+    assert_eq!(explain_status(&store, &c1, "2026-02-01"), "superseded", "middle correction suppressed");
+    assert_eq!(explain_status(&store, &c2, "2026-02-01"), "active");
+}
+
+/// Regression 3e: mutual corrects cycles never suppress each other — both
+/// members surface deterministically as conflicted.
+#[test]
+fn mutual_corrections_are_conflicted_not_suppressed() {
+    let (_d, mut store) = test_store();
+    let c1 = write_grounded(&mut store, "m13e", "km13e", "MutualOne3e", "likes", "chess", "multi", "2026-01-01", "2026-01-01");
+    let c2 = write_grounded(&mut store, "m23e", "km23e", "MutualTwo3e", "likes", "go", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c1, &c2, "corrects");
+    edge(&mut store, &c2, &c1, "corrects");
+    assert_eq!(explain_status(&store, &c1, "2026-02-01"), "conflicted", "mutual correction conflicted, not suppressed");
+    assert_eq!(explain_status(&store, &c2, "2026-02-01"), "conflicted", "mutual correction conflicted, not suppressed");
+    // Deterministic: repeated evaluation reaches the identical fixed point.
+    assert_eq!(explain_status(&store, &c1, "2026-02-01"), "conflicted");
+    assert_eq!(explain_status(&store, &c2, "2026-02-01"), "conflicted");
+}
+
+
+/// Regression 4: belief feedback is atomic — a simulated SQLite failure on
+/// the audit insert AND on the edge insert rolls back everything: zero new
+/// facts, zero assertions, zero edges, zero feedback audit rows.
+#[test]
+fn belief_feedback_correct_is_atomic_across_writes() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("at1", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Lyon.");
+    let (pid, text) = passage(&store, "at1");
+    let sparis = support(&pid, &text, "Alice lives in Paris");
+    let slyon = support(&pid, &text, "Alice lives in Lyon");
+    let fact_id = upsert_fact(&mut store, &spec("kat1", "Paris", "single", "2026-01-01", vec![sparis])).unwrap().fact_id;
+
+    let counts = |store: &Store| -> (i64, i64, i64, i64) {
+        (count(store, "SELECT COUNT(*) FROM facts"),
+         count(store, "SELECT COUNT(*) FROM fact_assertions"),
+         count(store, "SELECT COUNT(*) FROM fact_edges"),
+         count(store, "SELECT COUNT(*) FROM audit_events WHERE event = 'feedback'"))
+    };
+    let before = counts(&store);
+
+    // Failure on the audit insert rolls back fact + assertion + edge.
+    store.conn.execute_batch(
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(FAIL, 'simulated audit failure'); END").unwrap();
+    let result = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "correct", Some("Lyon"), Some("2026-02-01"), vec![slyon.clone()], vec![], "typo", "tester");
+    assert!(result.is_err(), "audit failure must error: {result:?}");
+    assert_eq!(counts(&store), before, "audit failure persists nothing");
+    store.conn.execute_batch("DROP TRIGGER fail_audit").unwrap();
+
+    // Failure on the edge insert rolls back fact + assertion + audit.
+    store.conn.execute_batch(
+        "CREATE TRIGGER fail_edge BEFORE INSERT ON fact_edges BEGIN SELECT RAISE(FAIL, 'simulated edge failure'); END").unwrap();
+    let result = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "correct", Some("Lyon"), Some("2026-02-01"), vec![slyon.clone()], vec![], "typo", "tester");
+    assert!(result.is_err(), "edge failure must error: {result:?}");
+    assert_eq!(counts(&store), before, "edge failure persists nothing");
+    store.conn.execute_batch("DROP TRIGGER fail_edge").unwrap();
+
+    // Control: with no failing trigger the same correct succeeds.
+    let receipt = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "correct", Some("Lyon"), Some("2026-02-01"), vec![slyon], vec![], "typo", "tester").unwrap();
+    assert!(receipt.edge_id.is_some(), "control correct writes the edge");
+    assert!(counts(&store).0 > before.0, "control persists the correction");
+}
+
+/// Regression 5: episode confirmation preserves occurrence identity —
+/// omitted valid_from reinforces the original occurrence; a mismatched
+/// explicit valid_from is rejected.
+#[test]
+fn episode_confirmation_preserves_occurrence_identity() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("epc1", "a", "alpha", "2026-01-01"), "Alice visited Paris.");
+    let (pid, text) = passage(&store, "epc1");
+    let s = support(&pid, &text, "Alice visited Paris");
+    let mut ep = spec("kepc1", "Paris", "multi", "2026-01-05", vec![s.clone()]);
+    ep.predicate = "visited".into();
+    ep.fact_semantics = "episode".into();
+    let fact_id = upsert_fact(&mut store, &ep).unwrap().fact_id;
+
+    // Omitted valid_from: reinforces the same occurrence, same fact_id.
+    let receipt = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, None, vec![s.clone()], vec![], "", "tester").unwrap();
+    assert_eq!(receipt.fact_id.as_deref(), Some(fact_id.as_str()), "confirm merges same occurrence");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1, "no second visit created");
+
+    // Mismatched explicit valid_from is rejected as invalid.
+    let bad = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, Some("2026-01-07"), vec![s], vec![], "", "tester");
+    assert!(matches!(bad, Err(StoreError::InvalidFact { .. })), "mismatched episode confirm rejected: {bad:?}");
+}
+
+/// Regression 6: scoped ranking feedback applies inside its scope (and in
+/// explain) without bleeding into other scopes or unscoped reads; the bias
+/// magnitude is exactly RANKING_BIAS_STEP.
+#[test]
+fn scoped_ranking_feedback_applies_in_scope_only() {
+    let (_d, mut store) = test_store();
+    let fact_id = write_grounded(&mut store, "sr1", "ksr1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    feedback::submit_ranking_feedback(&mut store, "alpha", "fact", &fact_id, "helpful", "prod", "tester").unwrap();
+
+    let bias_in = |store: &Store, scope: &str| explain::explain_fact(store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(fact_id.clone()), subject: None, predicate: None,
+        query: None, as_of: Some("2026-02-01".into()), scope: Some(scope.into()),
+    }).unwrap().ranking_bias;
+
+    assert_eq!(bias_in(&store, "prod"), Some(feedback::RANKING_BIAS_STEP), "scoped feedback applies in prod");
+    assert_eq!(bias_in(&store, "PROD"), Some(feedback::RANKING_BIAS_STEP), "scope match is case-insensitive");
+    assert_eq!(bias_in(&store, "staging"), None, "no bleed into staging");
+    assert_eq!(bias_in(&store, ""), None, "no bleed into unscoped reads");
+
+    // Unscoped feedback is global: visible in scoped and unscoped reads.
+    feedback::submit_ranking_feedback(&mut store, "alpha", "fact", &fact_id, "helpful", "", "tester").unwrap();
+    assert_eq!(bias_in(&store, ""), Some(feedback::RANKING_BIAS_STEP), "unscoped applies unscoped");
+    assert_eq!(bias_in(&store, "prod"), Some(feedback::RANKING_BIAS_STEP * 2.0), "scoped and unscoped accumulate in scope");
+    assert_eq!(bias_in(&store, "staging"), Some(feedback::RANKING_BIAS_STEP), "unscoped bleeds nowhere but applies everywhere");
+}
+
+/// Regression 7: assertion-backed scale — 4,000 singleton assertion-backed
+/// facts (assertions intact) project in linear time. Timings printed at
+/// 500 / 1,000 / 2,000 / 4,000 for the verification report.
+#[test]
+fn assertion_backed_scale_projection_stays_linear() {
+    let (_d, mut store) = test_store();
+    let mut timings: Vec<(usize, std::time::Duration)> = Vec::new();
+    let mut written = 0usize;
+    for batch in 0..40 {
+        let rev = format!("asc-r{batch}");
+        let text = format!("Batch {batch} notes. ").repeat(4);
+        imp(&mut store, entry(&rev, "a", "alpha", "2026-01-01"), &text);
+        let (pid, ptext) = passage(&store, &rev);
+        for i in 0..100 {
+            let s = support(&pid, &ptext, "Batch");
+            let f = spec_full(&format!("asc-k{batch}-{i}"), &format!("ScaleEntity{batch}_{i}"), "likes",
+                &format!("thing{i}"), "single", "2026-01-01", vec![s]);
+            upsert_fact(&mut store, &f).unwrap();
+        }
+        written += 100;
+        if matches!(written, 500 | 1000 | 2000 | 4000) {
+            let start = std::time::Instant::now();
+            let snap = crate::facts::query::fact_search_snapshot(&store, &projects(), "ScaleEntity0_0 thing0", "2026-01-15", "", false).unwrap();
+            drop(snap);
+            let elapsed = start.elapsed();
+            timings.push((written, elapsed));
+        }
+    }
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 4000);
+    assert!(count(&store, "SELECT COUNT(*) FROM fact_assertions") >= 4000, "assertions intact");
+    for (n, t) in &timings {
+        println!("assertion-backed projection timing: {n} facts in {t:?}");
+    }
+    // Correctness: the target fact is found.
+    let out = search_facts(&store, &projects(), "ScaleEntity0_0 thing0", "2026-01-15", "", false, 10).unwrap();
+    assert!(out.facts.iter().any(|h| h.object == "thing0"), "scale search correct");
+    // Linear budget: quadratic growth at 4,000 (8x the facts vs 500) would be
+    // ~64x the 500-fact time; linear is ~8x. Allow generous constant factors
+    // but reject quadratic blowup outright.
+    let t500 = timings[0].1.as_secs_f64();
+    let t4000 = timings[3].1.as_secs_f64();
+    assert!(t4000 < 20.0, "absolute bound at 4,000 facts, took {t4000}s");
+    if t500 > 0.001 {
+        assert!(t4000 / t500 < 40.0, "projection must not blow up quadratically: 500={t500}s 4000={t4000}s");
+    }
+}
+
+
+/// Regression 8b: the shared slot closure follows truth-affecting edge
+/// directions only — informational related_to edges never expand it.
+#[test]
+fn slot_closure_follows_truth_edges_but_never_related_to() {
+    let (_d, mut store) = test_store();
+    let a1 = write_grounded(&mut store, "cl-a", "kcla", "ClosureAlice", "lives_in", "Paris", "multi", "2026-01-01", "2026-01-01");
+    let p1 = write_grounded(&mut store, "cl-p", "kclp", "ClosurePremise", "employs", "Firm", "multi", "2026-01-01", "2026-01-01");
+    let c1 = write_grounded(&mut store, "cl-c", "kclc", "ClosureCorrector", "lives_in", "Lyon", "multi", "2026-01-01", "2026-01-01");
+    let x1 = write_grounded(&mut store, "cl-x", "kclx", "ClosureContradicter", "lives_in", "Rome", "multi", "2026-01-01", "2026-01-01");
+    let z1 = write_grounded(&mut store, "cl-z", "kclz", "ClosureZed", "lives_in", "Oslo", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a1, &p1, "depends_on");
+    edge(&mut store, &c1, &a1, "corrects");
+    edge(&mut store, &x1, &a1, "contradicts");
+    edge(&mut store, &a1, &z1, "related_to");
+
+    let entity_id: String = store.conn.query_row(
+        "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![a1], |r| r.get(0)).unwrap();
+    let initial: HashSet<crate::facts::query::FactSlot> = HashSet::from([
+        ("alpha".to_string(), entity_id, "lives_in".to_string())]);
+    let rows = crate::facts::query::expand_slots_with_edge_closure(&store, initial).unwrap();
+    let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
+    assert!(ids.contains(&a1), "initial slot loaded");
+    assert!(ids.contains(&p1), "depends_on premise loaded");
+    assert!(ids.contains(&c1), "incoming corrects loaded");
+    assert!(ids.contains(&x1), "contradicts endpoint loaded");
+    assert!(!ids.contains(&z1), "related_to never expands the closure");
+}
+
+/// Regression 8c: explain's stale-premise alerts carry the human display
+/// name, never the raw ent-... id.
+#[test]
+fn explain_alerts_resolve_subject_display_names() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "ea-p", "keap", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "ea-w", "keaw", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let dependent = write_grounded(&mut store, "ea-d", "kead", "Carol", "plans", "visit", "multi", "2026-01-15", "2026-01-15");
+    edge(&mut store, &dependent, &premise, "depends_on");
+    let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(premise.clone()), subject: None, predicate: None,
+        query: None, as_of: Some("2026-03-01".into()), scope: None,
+    }).unwrap();
+    assert_eq!(response.stale_premise_alerts.len(), 1, "one alert for the superseded premise: {:?}", response.stale_premise_alerts);
+    assert_eq!(response.stale_premise_alerts[0].subject, "Alice", "display name not ent- id");
+}
+
+/// Regression 9: a scoped override sharing valid_from with the unscoped base
+/// row wins the alert in its scope.
+#[test]
+fn scoped_override_wins_alert_at_equal_valid_from() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "sw-p", "kswp", "Alice", "allows", "remote", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "sw-b", "kswb", "Alice", "allows", "office", "single", "2026-02-01", "2026-02-01");
+    // prod-scoped override with the SAME valid_from as the unscoped winner.
+    imp(&mut store, entry("sw-sr", "a", "alpha", "2026-02-01"), "Alice allows hybrid.");
+    let (pid, text) = passage(&store, "sw-sr");
+    let s = support(&pid, &text, "Alice allows hybrid");
+    let mut scoped = spec_full("ksws", "Alice", "allows", "hybrid", "single", "2026-02-01", vec![s]);
+    scoped.scope = "prod".into();
+    upsert_fact(&mut store, &scoped).unwrap();
+    let dependent = write_grounded(&mut store, "sw-d", "kswd", "Carol", "plans", "visit", "multi", "2026-01-15", "2026-01-15");
+    edge(&mut store, &dependent, &premise, "depends_on");
+
+    let out = search_facts(&store, &projects(), "Alice remote", "2026-03-01", "prod", false, 10).unwrap();
+    let alerts = &out.stale_premise_alerts;
+    assert_eq!(alerts.len(), 1, "one alert in prod scope: {alerts:?}");
+    assert_eq!(alerts[0].current_object, "hybrid", "scoped override wins at equal valid_from");
+    assert_eq!(alerts[0].superseded_object, "remote");
+}
+
+/// Regression 10c: revoking a multi-word object-enriching assertion removes
+/// the entity name from BM25 recall entirely while the surviving literal
+/// fact stays discoverable through its visible content.
+#[test]
+fn multiword_object_enrichment_withdrawal_never_leaks_through_bm25() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("mw1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "mw1");
+    let s = support(&pid, &text, "Alice lives in Paris");
+    let f = spec("kmw1", "Paris", "single", "2026-01-01", vec![s]);
+    upsert_fact(&mut store, &f).unwrap();
+
+    // Enriching assertion: same slot/object/valid time + object entity.
+    imp(&mut store, entry("mw2", "a", "alpha", "2026-01-05"), "Alice lives in Paris near Zebra Place.");
+    let (pid2, text2) = passage(&store, "mw2");
+    let s2 = support(&pid2, &text2, "Alice lives in Paris");
+    let mut enrich = spec("kmw2", "Paris", "single", "2026-01-01", vec![s2]);
+    enrich.object_entity = Some("Zebra Place".into());
+    let merged = upsert_fact(&mut store, &enrich).unwrap();
+    assert_eq!(merged.status, "merged", "enrichment folds into the same fact");
+
+    // Control: before revocation the multi-word entity recalls through FTS.
+    let before = search_facts(&store, &projects(), "Zebra", "2026-02-01", "", false, 10).unwrap();
+    assert!(before.facts.iter().any(|h| h.object == "Paris"), "control: Zebra hits before revocation: {before:?}");
+
+    revoke(&store, "mw2", "alpha").unwrap();
+    let after = search_facts(&store, &projects(), "Zebra", "2026-02-01", "", false, 10).unwrap();
+    assert_eq!(after.status, "insufficient_context", "zero BM25 leak of revoked enrichment: {after:?}");
+    let surviving = search_facts(&store, &projects(), "Alice Paris", "2026-02-01", "", false, 10).unwrap();
+    assert!(surviving.facts.iter().any(|h| h.object == "Paris"), "literal fact still discoverable");
 }

@@ -379,10 +379,21 @@ fn suite_counterfactual_consistency(score: &mut Score, rest: &str, _mcp: &mut Mc
             }))
             .collect()
     };
-    let hobby_same = belief_rows(&hobby_before, "hobby") == belief_rows(&hobby_after, "hobby");
-    let job_same = belief_rows(&job_before, "works_as") == belief_rows(&job_after, "works_as");
+    let hobby_rows = |r: &Value| belief_rows(r, "hobby");
+    let job_rows = |r: &Value| belief_rows(r, "works_as");
+    // Non-vacuous baselines: the independent beliefs must exist with exactly
+    // one row carrying the written object BOTH before and after the flip —
+    // an empty == empty comparison proves nothing.
+    let hobby_shape = |rows: &[Value]| rows.len() == 1 && rows[0]["object"].as_str() == Some("chess");
+    let job_shape = |rows: &[Value]| rows.len() == 1 && rows[0]["object"].as_str() == Some("Engineer");
+    let baselines_ok = hobby_shape(&hobby_rows(&hobby_before)) && hobby_shape(&hobby_rows(&hobby_after))
+        && job_shape(&job_rows(&job_before)) && job_shape(&job_rows(&job_after));
+    score.check("independent-baselines-non-vacuous", baselines_ok,
+        format!("hobby {} job {}", hobby_rows(&hobby_after).len(), job_rows(&job_after).len()));
+    let hobby_same = hobby_rows(&hobby_before) == hobby_rows(&hobby_after);
+    let job_same = job_rows(&job_before) == job_rows(&job_after);
     score.check("independent-beliefs-bit-identical",
-        hobby_same && job_same && !belief_rows(&hobby_after, "hobby").is_empty(),
+        hobby_same && job_same && baselines_ok,
         format!("hobby {} job {}", hobby_same, job_same));
 }
 
@@ -409,8 +420,11 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
     suite_counterfactual_consistency(&mut score, &server.rest, &mut mcp);
 
     // Restart parity: the same database reopened must serve byte-identical
-    // truth for the key reads.
+    // truth for the key reads. Same-adapter comparisons are recorded as
+    // distinct restart/rebuild checks — adapter_parity counts true
+    // REST-vs-MCP comparisons exclusively.
     println!("SUITE restart-parity");
+    let pre_restart = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
     drop(server);
     let server = spawn_server(&db, &policy);
     drop(mcp);
@@ -418,18 +432,24 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
     let restart_search = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
     let restart_ok = objects(&restart_search).iter().any(|o| o == "Paris");
     score.check("restart-parity-state", restart_ok, format!("{:?}", objects(&restart_search)));
+    score.check("restart-parity", restart_search == pre_restart, "pre/post restart REST responses identical");
     let restart_citations = score.verify_row_citations(&server.rest, &mut mcp, &restart_search);
     score.check("restart-row-citations-verify", restart_citations, "restart rows resolve");
     let restart_alerts = facts_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
     score.check("restart-parity-alerts",
         restart_alerts["stale_premise_alerts"].as_array().map(|a| a.len() == 1).unwrap_or(false),
         format!("{:?}", restart_alerts["stale_premise_alerts"]));
+    // Genuine REST-vs-MCP parity after the restart.
+    let mcp_restart = mcp_facts_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
+    score.parity("restart-search", &restart_search, &mcp_restart);
     // rebuild_index parity: derived-state rebuild must not change truth.
     let store = ganesh_core::store::Store::open(&db).expect("open store for rebuild parity");
     store.rebuild_index().expect("rebuild index");
     drop(store);
     let rebuilt = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
-    score.parity("restart-search-parity", &restart_search, &rebuilt);
+    score.check("rebuild-parity", rebuilt == restart_search, "pre/post rebuild REST responses identical");
+    let mcp_rebuilt = mcp_facts_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
+    score.parity("rebuild-search", &rebuilt, &mcp_rebuilt);
     let rebuilt_alerts = facts_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
     score.check("rebuild-parity-alerts",
         rebuilt_alerts["stale_premise_alerts"].as_array().map(|a| a.len() == 1).unwrap_or(false),

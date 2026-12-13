@@ -333,7 +333,12 @@ pub async fn explain_handler(
         as_of: req.as_of.clone(),
         scope: req.scope.clone(),
     };
-    let guard = crate::lock_store(&state)?;
-    let response = facts::explain::explain_fact(&guard, &projects, &core_req).map_err(fact_error)?;
-    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({"status":"error"}))))
+    // Consistent with search and profile: the store lock and the full
+    // deterministic pipeline run inside the blocking worker, never on the
+    // async executor.
+    tokio::task::spawn_blocking(move || {
+        let guard = crate::lock_store(&state)?;
+        let response = facts::explain::explain_fact(&guard, &projects, &core_req).map_err(fact_error)?;
+        Ok::<_, (StatusCode, Json<Value>)>(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({"status":"error"}))))
+    }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "explain worker failed"}))))?
 }

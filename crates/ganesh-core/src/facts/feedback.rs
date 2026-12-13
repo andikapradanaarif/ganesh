@@ -14,8 +14,9 @@ use rusqlite::params;
 use crate::store::{Store, StoreError};
 use crate::types::now_rfc3339;
 
-use super::edges::{edge_id_for, upsert_fact_edge, FactEdgeSpec};
-use super::write::upsert_fact;
+use super::edges::{edge_id_for, upsert_fact_edge_tx, FactEdgeSpec};
+use super::ground::validate_supports;
+use super::write::upsert_fact_tx;
 use super::invalid_fact;
 use super::{FactSupportInput, FactWriteSpec};
 
@@ -67,14 +68,14 @@ pub struct FeedbackReceipt {
     pub edge_id: Option<String>,
 }
 
-/// (project, subject_entity_id, predicate, object_text, slot_cardinality, scope)
-type FactBrief = (String, String, String, String, String, Option<String>, String);
+/// (project, subject_entity_id, predicate, object_text, slot_cardinality, scope, valid_from)
+type FactBrief = (String, String, String, String, String, Option<String>, String, String);
 
 fn fact_row_brief(store: &Store, fact_id: &str) -> Result<Option<FactBrief>, StoreError> {
     match store.conn.query_row(
-        "SELECT project, subject_entity_id, predicate, object_text, slot_cardinality, scope, fact_semantics FROM facts WHERE fact_id = ?1",
+        "SELECT project, subject_entity_id, predicate, object_text, slot_cardinality, scope, fact_semantics, valid_from FROM facts WHERE fact_id = ?1",
         params![fact_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
     ) {
         Ok(row) => Ok(Some(row)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -87,32 +88,49 @@ pub(crate) fn clamp_bias(sum: f64) -> f64 {
     sum.clamp(-RANKING_BIAS_CLAMP, RANKING_BIAS_CLAMP)
 }
 
+/// Scope visibility rule shared by both bias readers: unscoped reads
+/// aggregate unscoped feedback only; scoped reads aggregate unscoped
+/// feedback plus feedback recorded in their own scope. Feedback recorded in
+/// one scope can never bleed into another scope or into unscoped reads.
+const BIAS_SCOPE_FILTER: &str = "(scope = '' OR (?5 != '' AND LOWER(scope) = LOWER(?5)))";
+
 /// Current clamped bias for one target — the sum of all signals in its
 /// project, squashed into the hard bound. The aggregate can never grow past
 /// the clamp, so feedback volume alone cannot overwhelm retrieval evidence.
-pub(crate) fn bias_for(store: &Store, project: &str, target_kind: &str, target_id: &str) -> Result<f64, StoreError> {
+pub(crate) fn bias_for(store: &Store, project: &str, target_kind: &str, target_id: &str, scope: &str) -> Result<f64, StoreError> {
     let sum: f64 = store.conn.query_row(
-        "SELECT COALESCE(SUM(CASE signal WHEN 'helpful' THEN ?4 WHEN 'irrelevant' THEN -?4 ELSE 0 END), 0.0)
-         FROM ranking_feedback WHERE project = ?1 AND target_kind = ?2 AND target_id = ?3",
-        params![project, target_kind, target_id, RANKING_BIAS_STEP],
+        &format!(
+            "SELECT COALESCE(SUM(CASE signal WHEN 'helpful' THEN ?4 WHEN 'irrelevant' THEN -?4 ELSE 0 END), 0.0)
+             FROM ranking_feedback WHERE project = ?1 AND target_kind = ?2 AND target_id = ?3 AND {BIAS_SCOPE_FILTER}"
+        ),
+        params![project, target_kind, target_id, RANKING_BIAS_STEP, scope],
         |r| r.get(0),
     )?;
     Ok(clamp_bias(sum))
 }
 
-/// Every clamped fact bias visible to the given projects, loaded once per
-/// snapshot under the store lock.
-pub(crate) fn fact_biases(store: &Store, caller_projects: &[String]) -> Result<std::collections::HashMap<String, f64>, StoreError> {
+/// Every clamped fact bias visible to the given projects in the given read
+/// scope, loaded once per snapshot under the store lock. RANKING_BIAS_STEP
+/// is bound as a parameter here exactly as in `bias_for` — one constant is
+/// the single source of truth for the bias magnitude.
+pub(crate) fn fact_biases(store: &Store, caller_projects: &[String], scope: &str) -> Result<std::collections::HashMap<String, f64>, StoreError> {
     let mut out = std::collections::HashMap::new();
     if caller_projects.is_empty() {
         return Ok(out);
     }
     let marks = caller_projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let step_index = caller_projects.len() + 1;
+    let scope_index = caller_projects.len() + 2;
     let mut stmt = store.conn.prepare(&format!(
-        "SELECT target_id, COALESCE(SUM(CASE signal WHEN 'helpful' THEN 1.5 WHEN 'irrelevant' THEN -1.5 ELSE 0 END), 0.0)
-         FROM ranking_feedback WHERE target_kind = 'fact' AND project IN ({marks}) GROUP BY target_id"
+        "SELECT target_id, COALESCE(SUM(CASE signal WHEN 'helpful' THEN ?{step_index} WHEN 'irrelevant' THEN -?{step_index} ELSE 0 END), 0.0)
+         FROM ranking_feedback WHERE target_kind = 'fact' AND project IN ({marks})
+           AND (scope = '' OR (?{scope_index} != '' AND LOWER(scope) = LOWER(?{scope_index})))
+         GROUP BY target_id"
     ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(caller_projects.iter()), |r| {
+    let mut bound: Vec<rusqlite::types::Value> = caller_projects.iter().map(|p| rusqlite::types::Value::Text(p.clone())).collect();
+    bound.push(rusqlite::types::Value::Real(RANKING_BIAS_STEP));
+    bound.push(rusqlite::types::Value::Text(scope.to_string()));
+    let rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
     })?;
     for row in rows {
@@ -168,7 +186,7 @@ pub fn submit_ranking_feedback(
     )?;
     tx.commit()?;
     store.note_content_mutation();
-    let bias = bias_for(store, project, target_kind, target_id)?;
+    let bias = bias_for(store, project, target_kind, target_id, scope)?;
     Ok(FeedbackReceipt {
         status: "recorded".to_string(),
         kind: "ranking".to_string(),
@@ -187,7 +205,7 @@ fn feedback_write_spec(
     supports: Vec<FactSupportInput>,
     support_groups: Vec<Vec<FactSupportInput>>,
 ) -> Result<FactWriteSpec, StoreError> {
-    let Some((project, subject_entity_id, predicate, _, cardinality, scope, fact_semantics)) = fact_row_brief(store, fact_id)? else {
+    let Some((project, subject_entity_id, predicate, _, cardinality, scope, fact_semantics, _)) = fact_row_brief(store, fact_id)? else {
         return Err(invalid_fact(format!("fact {fact_id} does not exist")));
     };
     let subject = store.conn.query_row(
@@ -269,7 +287,7 @@ pub fn submit_belief_feedback(
     reason: &str,
     actor: &str,
 ) -> Result<FeedbackReceipt, StoreError> {
-    let Some((fact_project, _, _, _, _, _, _)) = fact_row_brief(store, fact_id)? else {
+    let Some((fact_project, _, _, _, _, _, _, _)) = fact_row_brief(store, fact_id)? else {
         return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
     };
     if fact_project != project {
@@ -284,8 +302,30 @@ pub fn submit_belief_feedback(
             }
             let (object, vf) = match action {
                 "confirm" => {
-                    let (_, _, _, existing_object, _, _, _) = fact_row_brief(store, fact_id)?.unwrap();
-                    let vf = valid_from.map(str::to_string).unwrap_or_else(crate::types::now_iso);
+                    let (_, _, _, existing_object, _, _, fact_semantics, target_valid_from) =
+                        fact_row_brief(store, fact_id)?.unwrap();
+                    // Episode confirmations reinforce THE occurrence: an
+                    // omitted valid_from defaults to the episode's own
+                    // occurrence date (not now), and an explicit mismatch is
+                    // rejected — a different date is a different visit,
+                    // never a confirmation of this one.
+                    let vf = match valid_from {
+                        None if fact_semantics == "episode" => target_valid_from.clone(),
+                        None => crate::types::now_iso(),
+                        Some(provided) => {
+                            let mismatched = fact_semantics == "episode"
+                                && match (super::unix_seconds_from_iso(provided), super::unix_seconds_from_iso(&target_valid_from)) {
+                                    (Some(a), Some(b)) => a != b,
+                                    _ => provided != target_valid_from.as_str(),
+                                };
+                            if mismatched {
+                                return Err(invalid_fact(format!(
+                                    "confirming an episode must match its occurrence date {target_valid_from:?}, got {provided:?}"
+                                )));
+                            }
+                            provided.to_string()
+                        }
+                    };
                     (existing_object, vf)
                 }
                 _ => {
@@ -300,35 +340,51 @@ pub fn submit_belief_feedback(
                 return Err(invalid_fact(format!("valid_from must be YYYY-MM-DD, got {vf:?}")));
             }
             let spec = feedback_write_spec(store, fact_id, action, &object, &vf, supports, support_groups)?;
-            let receipt = upsert_fact(store, &spec)?;
-            // confirm folds into the SAME fact (same object); correct and
-            // dispute are competing assertions in the slot. correct/dispute
-            // additionally record the explicit edge lineage.
-            let mut edge_id = None;
-            if matches!(action, "correct" | "dispute") && receipt.fact_id != fact_id {
-                let edge_type = if action == "correct" { "corrects" } else { "contradicts" };
-                let edge = upsert_fact_edge(store, &FactEdgeSpec {
-                    project: project.to_string(),
-                    from_fact_id: receipt.fact_id.clone(),
-                    to_fact_id: fact_id.to_string(),
-                    edge_type: edge_type.to_string(),
-                    revision: String::new(),
-                })?;
-                edge_id = Some(edge.edge_id);
-            }
+            // ONE atomic transaction: the fact write, the optional lineage
+            // edge and the feedback audit record commit together or roll
+            // back completely — a failed edge or audit insert can never
+            // leave a half-applied belief mutation behind. Support
+            // validation is read-only over immutable rows the transaction
+            // never mutates, so it runs before the transaction opens.
+            let validated = validate_supports(store, &spec)?;
             let tx = store.conn.transaction()?;
-            tx.execute(
-                "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'feedback', '', ?2)",
-                params![now_rfc3339(), format!("belief {action} on {fact_id} in {project} by {actor}: {reason}")],
-            )?;
-            tx.commit()?;
-            Ok(FeedbackReceipt {
-                status: receipt.status,
-                kind: "belief".to_string(),
-                bias: None,
-                fact_id: Some(receipt.fact_id),
-                edge_id,
-            })
+            let receipt = (|| {
+                let receipt = upsert_fact_tx(&tx, &spec, &validated)?;
+                // confirm folds into the SAME fact (same object); correct and
+                // dispute are competing assertions in the slot. correct/dispute
+                // additionally record the explicit edge lineage.
+                let mut edge_id = None;
+                if matches!(action, "correct" | "dispute") && receipt.fact_id != fact_id {
+                    let edge_type = if action == "correct" { "corrects" } else { "contradicts" };
+                    let edge = upsert_fact_edge_tx(&tx, &FactEdgeSpec {
+                        project: project.to_string(),
+                        from_fact_id: receipt.fact_id.clone(),
+                        to_fact_id: fact_id.to_string(),
+                        edge_type: edge_type.to_string(),
+                        revision: String::new(),
+                    })?;
+                    edge_id = Some(edge.edge_id);
+                }
+                tx.execute(
+                    "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'feedback', '', ?2)",
+                    params![now_rfc3339(), format!("belief {action} on {fact_id} in {project} by {actor}: {reason}")],
+                )?;
+                Ok::<_, StoreError>((receipt, edge_id))
+            })();
+            match receipt {
+                Ok((receipt, edge_id)) => {
+                    tx.commit()?;
+                    store.note_content_mutation();
+                    Ok(FeedbackReceipt {
+                        status: receipt.status,
+                        kind: "belief".to_string(),
+                        bias: None,
+                        fact_id: Some(receipt.fact_id),
+                        edge_id,
+                    })
+                }
+                Err(e) => Err(e),
+            }
         }
         "retract" => {
             let tx = store.conn.transaction()?;

@@ -12,9 +12,10 @@ use crate::store::{Store, StoreError};
 use super::edges::{load_fact_edges, valid_edges};
 use super::feedback::{bias_for, load_retractions};
 use super::query::{
-    evaluate_and_apply_edges, load_all_facts, project_assertion_state, valid_time_contains,
+    evaluate_and_apply_edges, expand_slots_with_edge_closure, project_assertion_state, valid_time_contains,
+    FactSlot,
 };
-use super::{unix_seconds_from_iso, FactRow};
+use super::{fact_from_row, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ExplainRequest {
@@ -82,15 +83,11 @@ pub fn explain_fact(
     let as_of_epoch = unix_seconds_from_iso(&as_of)
         .ok_or_else(|| super::invalid_fact("as_of must be valid ISO chronology"))?;
     let scope = req.scope.clone().unwrap_or_default();
-    let eligible = crate::store::eligible_revisions(store, caller_projects, &as_of, &scope)?;
-    let mut facts = load_all_facts(store)?;
-    let readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    let _pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &readout, &scope)?;
-    let retractions = load_retractions(store)?;
 
     // Honest input contract: explain needs a target. A bare `query` field
     // without fact coordinates is rejected instead of silently ignored —
-    // there is no dead surface on this endpoint.
+    // there is no dead surface on this endpoint. Validation precedes EVERY
+    // store access: a targetless request never scans the fact table.
     let has_fact_id = req.fact_id.as_deref().is_some_and(|id| !id.trim().is_empty());
     let has_pair = req.subject.as_deref().is_some_and(|s| !s.trim().is_empty())
         && req.predicate.as_deref().is_some_and(|p| !p.trim().is_empty());
@@ -99,6 +96,86 @@ pub fn explain_fact(
             "explain requires fact_id or both subject and predicate",
         ));
     }
+
+    let eligible = crate::store::eligible_revisions(store, caller_projects, &as_of, &scope)?;
+
+    // Bounded targeted loading instead of a whole-table scan: locate the
+    // candidate target slot(s) directly in SQL, then close over exactly the
+    // truth-affecting edge neighborhood (shared with entity profiles, so
+    // explain can never disagree with profile truth). The target's own
+    // logical slot is always loaded in full, which scoped-overlay dominance
+    // requires.
+    let mut initial_slots: std::collections::HashSet<FactSlot> = std::collections::HashSet::new();
+    if let Some(fact_id) = req.fact_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        let mut stmt = store.conn.prepare(
+            "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1"
+        )?;
+        let rows = stmt.query_map([fact_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            initial_slots.insert(row?);
+        }
+    } else if let (Some(subject), Some(predicate)) = (req.subject.as_deref(), req.predicate.as_deref()) {
+        let mut stmt = store.conn.prepare(
+            "SELECT DISTINCT f.project, f.subject_entity_id, f.predicate FROM facts f
+             JOIN entities e ON e.entity_id = f.subject_entity_id
+             WHERE LOWER(e.canonical_name) = LOWER(?1) AND f.predicate = ?2"
+        )?;
+        let rows = stmt.query_map(rusqlite::params![subject.trim(), predicate], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            initial_slots.insert(row?);
+        }
+    }
+    let mut facts = if initial_slots.is_empty() {
+        Vec::new()
+    } else {
+        expand_slots_with_edge_closure(store, initial_slots)?
+    };
+
+    // Direct 1-hop endpoints of every edge touching a candidate target row:
+    // the edges diagnostic report evaluates endpoint citation visibility,
+    // which needs the endpoint rows present for projection. These rows join
+    // the fact slice WITHOUT their slots — they only feed citation oracles
+    // and edge reports, never the target's own truth, whose slots the
+    // closure already loaded completely.
+    {
+        let durable_edges = load_fact_edges(store)?;
+        let loaded: std::collections::HashSet<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+        let mut endpoints: Vec<String> = Vec::new();
+        for edge in &durable_edges {
+            let touches = loaded.contains(&edge.from_fact_id) || loaded.contains(&edge.to_fact_id);
+            if !touches {
+                continue;
+            }
+            for endpoint in [&edge.from_fact_id, &edge.to_fact_id] {
+                if !loaded.contains(endpoint) && !endpoints.contains(endpoint) {
+                    endpoints.push(endpoint.clone());
+                }
+            }
+        }
+        endpoints.sort_unstable();
+        endpoints.dedup();
+        for chunk in endpoints.chunks(500) {
+            let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE fact_id IN ({marks})");
+            let mut stmt = store.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), fact_from_row)?;
+            for row in rows {
+                let row = row?;
+                if !facts.iter().any(|f| f.fact_id == row.fact_id) {
+                    facts.push(row);
+                }
+            }
+        }
+        facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
+    }
+
+    let readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
+    let _pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &readout, &scope)?;
+    let retractions = load_retractions(store)?;
 
     // Caller visibility oracle shared by both lookup modes: a fact is
     // explainable only when the caller could in principle see it — it
@@ -321,12 +398,20 @@ pub fn explain_fact(
     // Alerts pairing this fact as the superseded premise, from the capture
     // computed over the same pipeline (query-independent: explain reports the
     // pair whenever this fact is the outdated premise).
+    // Alert subjects resolve to human display names exactly as in search —
+    // a raw entity id is never a caller-facing subject label.
+    let alert_subject_ids: Vec<String> = _pairs
+        .iter()
+        .filter(|pair| pair.superseded_fact_id == fact.fact_id)
+        .map(|pair| pair.subject.clone())
+        .collect();
+    let alert_names = super::query::entity_names(store, &alert_subject_ids).unwrap_or_default();
     let alerts: Vec<super::StalePremiseAlert> = _pairs
         .iter()
         .filter(|pair| pair.superseded_fact_id == fact.fact_id)
         .map(|pair| super::StalePremiseAlert {
             superseded_fact_id: pair.superseded_fact_id.clone(),
-            subject: pair.subject.clone(),
+            subject: alert_names.get(&pair.subject).cloned().unwrap_or_else(|| pair.subject.clone()),
             predicate: pair.predicate.clone(),
             superseded_object: pair.superseded_object.clone(),
             superseded_valid_from: pair.superseded_valid_from.clone(),
@@ -340,7 +425,7 @@ pub fn explain_fact(
         })
         .collect();
 
-    let bias = bias_for(store, &fact.project, "fact", &fact.fact_id).ok().filter(|b| *b != 0.0);
+    let bias = bias_for(store, &fact.project, "fact", &fact.fact_id, &scope).ok().filter(|b| *b != 0.0);
 
     Ok(ExplainResponse {
         status: "ok".to_string(),

@@ -11,7 +11,7 @@ use super::query::{
     assertion_time_for_supports, entity_names, phrase_tokens, resolve_visible_beliefs,
     temporally_visible,
 };
-use super::{fact_from_row, object_identity_key, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
+use super::{object_identity_key, unix_seconds_from_iso, FactRow};
 use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
 
@@ -142,70 +142,10 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String]) -> Resu
             FROM passages p JOIN fact_supports fs ON fs.passage_id = p.id
             JOIN facts f ON f.fact_id = fs.fact_id WHERE p.revision IN ({marks})"), chunk)?;
     }
-    let edges = super::edges::load_fact_edges(store)?;
-    // In-memory edge adjacency: the fixpoint closure below never rescans the
-    // edge list linearly per endpoint lookup.
-    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
-    for edge in &edges {
-        adjacency.entry(edge.from_fact_id.as_str()).or_default().push(edge.to_fact_id.as_str());
-        adjacency.entry(edge.to_fact_id.as_str()).or_default().push(edge.from_fact_id.as_str());
-    }
-    let mut facts: Vec<FactRow> = Vec::new();
-    // Frontier-only fixpoint: each round queries exactly the slots discovered
-    // in the previous round and probes exactly the endpoints of newly loaded
-    // facts — never re-scanning an already-loaded slot nor re-querying an
-    // already-visited endpoint.
-    let mut loaded_slots: HashSet<Slot> = HashSet::new();
-    let mut visited_facts: HashSet<String> = HashSet::new();
-    let mut frontier: Vec<Slot> = slots.iter().cloned().collect();
-    let mut endpoint_stmt = store.conn.prepare(
-        "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1"
-    )?;
-    loop {
-        let mut loaded: HashSet<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-        let mut stmt = store.conn.prepare(&format!("SELECT {FACT_COLUMNS} FROM facts
-            WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3"))?;
-        let mut round_new: Vec<String> = Vec::new();
-        for slot in frontier.drain(..) {
-            if !loaded_slots.insert(slot.clone()) {
-                continue;
-            }
-            for row in stmt.query_map(slot.clone(), fact_from_row)? {
-                let row = row?;
-                if !loaded.contains(&row.fact_id) {
-                    loaded.insert(row.fact_id.clone());
-                    round_new.push(row.fact_id.clone());
-                    facts.push(row);
-                }
-            }
-        }
-        // Edge closure over newly loaded endpoints only.
-        let mut grew = false;
-        for fact_id in round_new {
-            if !visited_facts.insert(fact_id.clone()) {
-                continue;
-            }
-            for neighbor in adjacency.get(fact_id.as_str()).into_iter().flatten() {
-                if visited_facts.contains(*neighbor) {
-                    // The neighbor's slot is still required: it may never
-                    // have been loaded if the neighbor predates the closure.
-                }
-                let slot: Option<Slot> = endpoint_stmt.query_row([neighbor], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).ok();
-                if let Some(slot) = slot {
-                    if !loaded_slots.contains(&slot) && !frontier.contains(&slot) {
-                        frontier.push(slot);
-                        grew = true;
-                    }
-                }
-            }
-        }
-        if !grew && frontier.is_empty() {
-            break;
-        }
-    }
-    facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
-    facts.dedup_by(|a, b| a.fact_id == b.fact_id);
-    Ok(facts)
+    // Truth-affecting edge closure, shared with explain: depends_on outgoing,
+    // corrects/contradicts bidirectional, never informational related_to.
+    // Depth and breadth are bounded fail-closed.
+    super::query::expand_slots_with_edge_closure(store, slots)
 }
 
 #[derive(Clone)]

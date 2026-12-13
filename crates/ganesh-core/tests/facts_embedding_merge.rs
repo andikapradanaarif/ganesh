@@ -523,6 +523,7 @@ fn profile_ranking_without_withdrawn_tags_makes_zero_projected_embed_calls() {
 /// query — instead of reusing the stale union vector.
 struct ZebraEmbedder {
     texts: Mutex<Vec<String>>,
+    identity: &'static str,
 }
 
 impl Embedder for ZebraEmbedder {
@@ -542,14 +543,14 @@ impl Embedder for ZebraEmbedder {
     }
 
     fn identity(&self) -> String {
-        "zebra-embedder-v1".to_string()
+        self.identity.to_string()
     }
 }
 
 #[test]
 fn revoked_object_enrichment_never_recalls_through_stale_union_vector() {
     let _guard = MODEL_LOCK.lock().unwrap();
-    let backend = Arc::new(ZebraEmbedder { texts: Mutex::new(Vec::new()) });
+    let backend = Arc::new(ZebraEmbedder { texts: Mutex::new(Vec::new()), identity: "zebra-embedder-search-v1" });
     ganesh_core::models::install_embedder(backend.clone());
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("facts.db")).unwrap();
@@ -599,22 +600,99 @@ fn revoked_object_enrichment_never_recalls_through_stale_union_vector() {
     assert_eq!(merged.fact_id, fact_id, "enrichment merges into the same fact");
 
     let projects = vec!["alpha".to_string()];
+    // The query is deliberately a NON-ENTITY term: "ZebraPlace" is a
+    // project-local entity whose mention would activate the
+    // mentioned-entity admissibility constraint and drop the fact before
+    // dense recall ever ran, making the negative assertion vacuous.
+    // "mystery" names no entity, so admissibility is lexical/dense only.
     // Control: before revocation the durable semantic text carries
-    // (ZebraPlace), so the zebra query recalls the fact densely.
-    let before = ganesh_core::facts::search_facts(&store, &projects, "ZebraPlace", "2026-01-15", "", false, 10).unwrap();
+    // (ZebraPlace), so the query recalls the fact densely.
+    let before = ganesh_core::facts::search_facts(&store, &projects, "mystery", "2026-01-15", "", false, 10).unwrap();
     assert!(before.facts.iter().any(|h| h.object == "Paris"), "control: dense recall fires pre-revocation: {before:?}");
 
     // Revoke the enriching revision: surviving evidence is the bare literal
     // write only. The stale union vector must never recall the fact again.
     ganesh_core::store::revoke(&store, "zebra-r2", "alpha").unwrap();
     backend.texts.lock().unwrap().clear();
-    let after = ganesh_core::facts::search_facts(&store, &projects, "ZebraPlace", "2026-01-15", "", false, 10).unwrap();
+    let after = ganesh_core::facts::search_facts(&store, &projects, "mystery", "2026-01-15", "", false, 10).unwrap();
     assert_eq!(after.status, "insufficient_context", "zero dense recall through the stale union vector: {after:?}");
 
-    // And the text actually embedded for the visible projection must not
-    // contain the revoked entity name.
+    // Non-vacuous embedding assertions: the query plan embeds intent
+    // exemplars on every search, so a bare non-empty check proves nothing.
+    // The ACTUAL projected fact text must have been embedded (the visible
+    // projection really was re-embedded), and no embedded text may contain
+    // the revoked entity name.
     let embedded: Vec<String> = backend.texts.lock().unwrap().clone();
-    assert!(!embedded.is_empty(), "visible projection embedded at search time (non-vacuous)");
+    assert!(embedded.iter().any(|t| t.starts_with("Alice lives in Paris")),
+        "projected visible fact text genuinely embedded at search time: {embedded:?}");
     assert!(embedded.iter().all(|t| !t.contains("ZebraPlace")),
         "projected visible text embedded without the revoked entity: {embedded:?}");
+}
+
+/// Same non-vacuous dense withdrawal, exercised through the entity-profile
+/// read path: after revocation the profile ranking must re-embed the
+/// caller-visible projected text (proving the stale union vector is not
+/// reused) and that text must never carry the revoked entity.
+#[test]
+fn revoked_object_enrichment_never_recalled_through_profile_dense() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    let backend = Arc::new(ZebraEmbedder { texts: Mutex::new(Vec::new()), identity: "zebra-embedder-profile-v1" });
+    ganesh_core::models::install_embedder(backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("facts.db")).unwrap();
+
+    let text1 = "Alice lives in Paris.";
+    let mut e1 = entry("zprof-r1");
+    e1.revision = "zprof-r1".into();
+    e1.sha256 = ganesh_core::citation::sha256_hex(text1.as_bytes());
+    e1.bytes = text1.len() as u64;
+    store.import_snapshot(&e1, text1.as_bytes()).unwrap();
+    let text2 = "Alice lives in Paris still.";
+    let mut e2 = entry("zprof-r2");
+    e2.revision = "zprof-r2".into();
+    e2.occurred_at = Some("2026-01-02".into());
+    e2.sha256 = ganesh_core::citation::sha256_hex(text2.as_bytes());
+    e2.bytes = text2.len() as u64;
+    store.import_snapshot(&e2, text2.as_bytes()).unwrap();
+
+    let passages1 = ganesh_core::store::revision_passages(&store, "zprof-r1");
+    let passages2 = ganesh_core::store::revision_passages(&store, "zprof-r2");
+    let support_for = |passages: &[(String, String, String)], needle: &str| {
+        let (pid, _, ptext) = &passages[0];
+        let start = ptext.find(needle).unwrap();
+        FactSupportInput {
+            passage_id: pid.clone(),
+            span_start: start,
+            span_end: start + needle.len(),
+            span_digest: sha256_span_prefix(&ptext.as_bytes()[start..start + needle.len()]),
+        }
+    };
+    let base = FactWriteSpec {
+        idempotency_key: "zprof-base".into(), project: "alpha".into(), scope: String::new(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "lives_in".into(), object_text: "Paris".into(), object_entity: None,
+        object_entity_aliases: vec![], slot_cardinality: "single".into(),
+        valid_from: Some("2026-01-01".into()), authority: 0, extractor_id: "test".into(),
+        tags: vec![], fact_semantics: String::new(),
+        supports: vec![support_for(&passages1, "Alice lives in Paris")],
+        support_groups: vec![],
+    };
+    upsert_fact(&mut store, &base).unwrap();
+    let mut enriching = base.clone();
+    enriching.idempotency_key = "zprof-enrich".into();
+    enriching.object_entity = Some("ZebraPlace".into());
+    enriching.supports = vec![support_for(&passages2, "Alice lives in Paris")];
+    assert_eq!(upsert_fact(&mut store, &enriching).unwrap().status, "merged");
+
+    let projects = vec!["alpha".to_string()];
+    ganesh_core::store::revoke(&store, "zprof-r2", "alpha").unwrap();
+    backend.texts.lock().unwrap().clear();
+    let profiles = ganesh_core::facts::profile::build_entity_profiles(
+        &store, &projects, "Alice mystery", "2026-01-15", "", false, 80).unwrap();
+    assert!(!profiles.entity_profiles.is_empty(), "profile of Alice still builds post-revocation");
+    let embedded: Vec<String> = backend.texts.lock().unwrap().clone();
+    assert!(embedded.iter().any(|t| t.starts_with("Alice lives in Paris")),
+        "profile ranking re-embedded the projected visible fact text: {embedded:?}");
+    assert!(embedded.iter().all(|t| !t.contains("ZebraPlace")),
+        "profile dense projection carries no revoked entity: {embedded:?}");
 }

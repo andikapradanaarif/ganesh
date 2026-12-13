@@ -14,10 +14,19 @@ use std::collections::{HashMap, HashSet};
 /// Minimum cosine similarity for dense recall evidence. Dense cosine
 /// contributes ranking evidence, never visibility: a low score can only
 /// weaken ordering, and the withdraw-safe visible-vector recompute (not this
-/// threshold) is what keeps a revoked tag from pulling a fact. Frozen at 0.15
-/// with the `4512cf1` retrieval baseline; raising it is a retrieval-policy
-/// change that requires a paired evaluation.
-pub(crate) const DENSE_RECALL_MIN_SIM: f32 = 0.15;
+/// threshold) is what keeps a revoked tag from pulling a fact.
+///
+/// Noise-floor calibration on the frozen bge-small-en-v1.5 INT8 model
+/// (measured in `probe_dense_calibration` during the R-round hardening):
+/// genuine semantic matches score 0.77-0.81 ("Where does Alice live?" vs
+/// "Alice lives in Paris"), short-query genuine matches ~0.64, while
+/// completely unrelated pairs score 0.40-0.52 ("zebra" vs the same fact).
+/// At the historical 0.15 the channel admitted EVERY fact for ANY
+/// entity-free query — pure noise recall that made insufficient_context
+/// unreachable and resurfaced withdrawn facts through dense false positives.
+/// 0.6 sits inside the measured separation band (noise max 0.52, signal min
+/// 0.64): noise is excluded while genuine short-query matches survive.
+pub(crate) const DENSE_RECALL_MIN_SIM: f32 = 0.6;
 
 pub(crate) fn phrase_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -215,17 +224,15 @@ fn eligible_assertions<'a>(
 /// out-of-order evidence converges on the identical projection.
 fn recompute_singleton_slot(
     facts: &mut [FactRow],
+    members: &[usize],
     eligible_map: &HashMap<String, Vec<EligibleAssertion<'_>>>,
     legacy_ok: &HashMap<String, bool>,
-    claim_slot: &str,
     as_of_epoch: i64,
 ) {
     // (epoch, authority, object_key, fact_id, valid_from display string)
     let mut entries: Vec<(i64, i64, String, String, String)> = Vec::new();
-    for fact in facts.iter() {
-        if fact.claim_slot != claim_slot || fact.slot_cardinality != "single" {
-            continue;
-        }
+    for &member in members {
+        let fact = &facts[member];
         if let Some(list) = eligible_map.get(&fact.fact_id) {
             // Entries carry the fact's PROJECTED canonical object identity
             // rather than per-assertion enrichment levels: object entity
@@ -315,10 +322,17 @@ fn recompute_singleton_slot(
     let containing = intervals.iter().position(|iv| {
         iv.epoch <= as_of_epoch && iv.until_epoch.is_none_or(|until| as_of_epoch < until)
     });
-    for fact in facts.iter_mut() {
-        if fact.claim_slot != claim_slot || fact.slot_cardinality != "single" {
-            continue;
-        }
+    // Conflicted-interval structure is a property of the slot timeline, not
+    // of any row: computed exactly once per slot instead of once per row.
+    let conflicted: Vec<bool> = intervals
+        .iter()
+        .map(|iv| {
+            let keys: HashSet<&String> = iv.winners.iter().map(|(o, _)| o).collect();
+            keys.len() > 1
+        })
+        .collect();
+    for &member in members {
+        let fact = &mut facts[member];
         let object_key = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
         let participates = |i: usize| {
             intervals[i].winners.iter().any(|(o, fid)| o == &object_key && fid == &fact.fact_id)
@@ -339,13 +353,6 @@ fn recompute_singleton_slot(
         // Extend the chain backward and forward through consecutive
         // participations; conflicted intervals are hard boundaries in both
         // directions (the conflicted interval itself is included).
-        let conflicted: Vec<bool> = intervals
-            .iter()
-            .map(|iv| {
-                let keys: HashSet<&String> = iv.winners.iter().map(|(o, _)| o).collect();
-                keys.len() > 1
-            })
-            .collect();
         let mut first = center;
         while first > 0 && participates(first - 1) && !conflicted[first] && !conflicted[first - 1] {
             first -= 1;
@@ -379,11 +386,6 @@ pub(crate) struct FactAssertionProjection {
     /// embedding may then contain a revoked entity name and must never be
     /// reused for dense recall.
     pub object_enrichment_withdrawn: bool,
-}
-
-/// Projected object enrichment of one row after in-place projection.
-fn fact_row_object_enrichment(facts: &[FactRow], fact_id: &str) -> Option<String> {
-    facts.iter().find(|f| f.fact_id == fact_id).and_then(|f| f.object_entity_id.clone())
 }
 
 /// Assertion-backed truth maintenance entry point (M3.6-C). For every fact
@@ -487,16 +489,24 @@ pub(crate) fn project_assertion_state(
         }
     }
 
-    // Singleton slots: cross-row valid-time timeline per claim slot.
-    let mut slots: Vec<String> = Vec::new();
+    // Singleton slots: cross-row valid-time timeline per claim slot. Slot
+    // membership is indexed ONCE in O(N) — per-slot recomputation then
+    // touches exactly the rows of that slot instead of rescanning every
+    // fact for every slot.
+    let mut slot_set: HashSet<String> = HashSet::new();
     for fact in facts.iter() {
-        if fact.slot_cardinality == "single"
-            && assertions_map.contains_key(&fact.fact_id)
-            && !slots.contains(&fact.claim_slot)
-        {
-            slots.push(fact.claim_slot.clone());
+        if fact.slot_cardinality == "single" && assertions_map.contains_key(&fact.fact_id) {
+            slot_set.insert(fact.claim_slot.clone());
         }
     }
+    let mut singleton_slots: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, fact) in facts.iter().enumerate() {
+        if fact.slot_cardinality == "single" && slot_set.contains(&fact.claim_slot) {
+            singleton_slots.entry(fact.claim_slot.clone()).or_default().push(idx);
+        }
+    }
+    let mut slot_order: Vec<String> = singleton_slots.keys().cloned().collect();
+    slot_order.sort_unstable();
     let mut legacy_ok: HashMap<String, bool> = HashMap::new();
     for fact in facts.iter() {
         if assertions_map.contains_key(&fact.fact_id) {
@@ -506,8 +516,9 @@ pub(crate) fn project_assertion_state(
             && !readout.preload.legacy_citations(&fact.fact_id, eligible).is_empty();
         legacy_ok.insert(fact.fact_id.clone(), ok);
     }
-    for slot in slots {
-        recompute_singleton_slot(facts, &eligible_map, &legacy_ok, &slot, as_of_epoch);
+    for slot in slot_order {
+        let members = singleton_slots[&slot].clone();
+        recompute_singleton_slot(facts, &members, &eligible_map, &legacy_ok, as_of_epoch);
     }
     for fact in facts.iter_mut() {
         if !assertions_map.contains_key(&fact.fact_id) {
@@ -554,23 +565,25 @@ pub(crate) fn project_assertion_state(
     // Facts with no eligible assertions get an empty backing entry —
     // marking them assertion-governed so the legacy support union can never
     // resurrect evidence the assertion layer withdrew.
-    let projected_intervals: HashMap<String, (i64, Option<i64>)> = facts
+    // O(1) row lookups for the readout pass: one index over the fact slice
+    // replaces the per-row linear scans.
+    let by_fact_id: HashMap<&str, usize> = facts
         .iter()
-        .map(|f| (f.fact_id.clone(), (f.valid_from_epoch, f.valid_until_epoch)))
+        .enumerate()
+        .map(|(i, f)| (f.fact_id.as_str(), i))
         .collect();
     for (fact_id, assertions) in &assertions_map {
         let mut backing: Vec<(String, String)> = Vec::new();
+        let mut backing_seen: HashSet<(String, String)> = HashSet::new();
         let mut tag_union: Vec<String> = Vec::new();
+        let mut tag_seen: HashSet<String> = HashSet::new();
         if let Some(list) = eligible_map.get(fact_id) {
-            let fact_row = facts.iter().find(|f| &f.fact_id == fact_id);
+            let fact_row = by_fact_id.get(fact_id.as_str()).map(|&i| &facts[i]);
             let interval_bound = fact_row.and_then(|f| {
                 let currently_valid = f.slot_cardinality == "single"
                     && valid_time_contains(f, as_of_epoch)
                     && f.valid_until_epoch != Some(f.valid_from_epoch);
-                currently_valid.then(|| {
-                    let (start, end) = projected_intervals.get(fact_id).copied().unwrap_or((f.valid_from_epoch, f.valid_until_epoch));
-                    (start, end)
-                })
+                currently_valid.then_some((f.valid_from_epoch, f.valid_until_epoch))
             });
             for (assertion, pairs) in list {
                 if assertion.valid_from_epoch > as_of_epoch {
@@ -582,19 +595,21 @@ pub(crate) fn project_assertion_state(
                     }
                 }
                 for pair in pairs {
-                    if !backing.contains(pair) {
+                    if backing_seen.insert(pair.clone()) {
                         backing.push(pair.clone());
                     }
                 }
                 for tag in &assertion.tags {
-                    if !tag_union.contains(tag) {
+                    if tag_seen.insert(tag.clone()) {
                         tag_union.push(tag.clone());
                     }
                 }
             }
         }
-        let withdrawn = durable_enrichment.get(fact_id).cloned().unwrap_or(None)
-            != fact_row_object_enrichment(facts, fact_id);
+        let projected_enrichment = by_fact_id
+            .get(fact_id.as_str())
+            .and_then(|&i| facts[i].object_entity_id.clone());
+        let withdrawn = durable_enrichment.get(fact_id).cloned().unwrap_or(None) != projected_enrichment;
         let _ = assertions;
         readout.facts.insert(
             fact_id.clone(),
@@ -765,9 +780,6 @@ pub(crate) fn evaluate_and_apply_edges(
 ) -> Result<Vec<AlertPairCapture>, StoreError> {
     let all_edges = super::edges::load_fact_edges(store)?;
     let edges = super::edges::valid_edges(all_edges, eligible);
-    if edges.is_empty() {
-        // Even without edges, superseded-premise alerts still apply.
-    }
     // Retractions were already applied upstream: `project_assertion_state`
     // excluded retracted facts from eligible assertions and legacy evidence,
     // and `evidence_ok_map` treats them as evidence-free — so edge evaluation
@@ -855,7 +867,11 @@ pub(crate) fn evaluate_and_apply_edges(
                     .collect()
             })
             .unwrap_or_default();
-        let Some(winner) = winners.iter().max_by_key(|row| (row.valid_from_epoch, row.fact_id.clone())) else {
+        // Winner selection mirrors belief dominance exactly: scope specificity
+        // breaks ties the same way resolve_visible_beliefs does, so a scoped
+        // correction sharing valid_from with the unscoped base row is the
+        // current truth in its own scope's alerts.
+        let Some(winner) = winners.iter().max_by_key(|row| (dominance_key(row, scope), row.fact_id.as_str())) else {
             continue;
         };
         // A premise is outdated only when its replacement is not older than
@@ -1010,6 +1026,135 @@ pub(crate) fn resolve_visible_beliefs<'a>(
                     .is_none_or(|best_key| dominance_key(row.fact, scope) == *best_key)
         })
         .collect())
+}
+
+/// One logical fact slot: (project, subject_entity_id, predicate). Scope is
+/// deliberately excluded — loading by this triple covers every scoped copy
+/// of the claim, which scoped-overlay dominance requires.
+pub(crate) type FactSlot = (String, String, String);
+
+/// Bounded truth-affecting edge closure over fact slots. Starting from the
+/// caller-supplied initial slots (always loaded in full — they are the query
+/// target), expansion follows only truth-affecting edge directions:
+/// `depends_on` outgoing (dependent -> premise), `corrects` in both
+/// directions (so chained corrections resolve) and `contradicts` in both
+/// directions. Informational `related_to` edges never expand the closure.
+///
+/// Bounds: expansion depth is capped at MAX_EDGE_DEPTH edge hops and the
+/// number of expansion-loaded rows at MAX_EDGE_VISITED. The caps are
+/// fail-closed by construction: a premise whose slot could not be loaded is
+/// simply absent from the row set, so edge evaluation treats it as dead and
+/// the dependent degrades to needs_recheck — never silently active.
+pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashSet<FactSlot>) -> Result<Vec<FactRow>, StoreError> {
+    let edges = super::edges::load_fact_edges(store)?;
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &edges {
+        match edge.edge_type.as_str() {
+            "depends_on" => adjacency
+                .entry(edge.from_fact_id.as_str())
+                .or_default()
+                .push(edge.to_fact_id.as_str()),
+            "corrects" | "contradicts" => {
+                adjacency
+                    .entry(edge.from_fact_id.as_str())
+                    .or_default()
+                    .push(edge.to_fact_id.as_str());
+                adjacency
+                    .entry(edge.to_fact_id.as_str())
+                    .or_default()
+                    .push(edge.from_fact_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    for targets in adjacency.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+
+    let mut facts: Vec<FactRow> = Vec::new();
+    // Persistent across rounds: re-scanning already-loaded rows is pure
+    // waste in dense graphs.
+    let mut loaded: HashSet<String> = HashSet::new();
+    let mut loaded_slots: HashSet<FactSlot> = HashSet::new();
+    let mut visited_facts: HashSet<String> = HashSet::new();
+    let mut depth_of: HashMap<String, usize> = HashMap::new();
+    let mut expansion_loaded = 0usize;
+    let mut frontier: HashSet<FactSlot> = initial_slots;
+    let mut first_round = true;
+    let slot_sql = format!("SELECT {FACT_COLUMNS} FROM facts
+        WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3");
+    let mut slot_stmt = store.conn.prepare(&slot_sql)?;
+    while !frontier.is_empty() {
+        let batch: Vec<FactSlot> = frontier.drain().collect();
+        let initial_round = first_round;
+        let mut round_new: Vec<String> = Vec::new();
+        for slot in batch {
+            if !loaded_slots.insert(slot.clone()) {
+                continue;
+            }
+            for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
+                let row = row?;
+                if loaded.insert(row.fact_id.clone()) {
+                    round_new.push(row.fact_id.clone());
+                    if !initial_round {
+                        expansion_loaded += 1;
+                    }
+                    facts.push(row);
+                }
+            }
+        }
+        first_round = false;
+        if round_new.is_empty() {
+            continue;
+        }
+        // Collect the expandable neighborhood in one batch: endpoint slot
+        // lookups are chunked IN queries, never one round-trip per neighbor.
+        let budget_exhausted = expansion_loaded > super::edges::MAX_EDGE_VISITED;
+        let mut neighbor_depth: HashMap<String, usize> = HashMap::new();
+        if !budget_exhausted {
+            for fact_id in &round_new {
+                if !visited_facts.insert(fact_id.clone()) {
+                    continue;
+                }
+                let depth = depth_of.get(fact_id).copied().unwrap_or(0);
+                if depth >= super::edges::MAX_EDGE_DEPTH {
+                    continue;
+                }
+                for neighbor in adjacency.get(fact_id.as_str()).into_iter().flatten() {
+                    if visited_facts.contains(*neighbor) {
+                        continue;
+                    }
+                    let entry = neighbor_depth.entry((*neighbor).to_string()).or_insert(depth + 1);
+                    *entry = (*entry).min(depth + 1);
+                }
+            }
+        }
+        let mut neighbors: Vec<String> = neighbor_depth.keys().cloned().collect();
+        neighbors.sort_unstable();
+        for chunk in neighbors.chunks(500) {
+            let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT fact_id, project, subject_entity_id, predicate FROM facts WHERE fact_id IN ({marks})"
+            );
+            let mut stmt = store.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            })?;
+            for row in rows {
+                let (fact_id, project, subject, predicate) = row?;
+                let depth = neighbor_depth[&fact_id];
+                depth_of
+                    .entry(fact_id.clone())
+                    .and_modify(|d| *d = (*d).min(depth))
+                    .or_insert(depth);
+                frontier.insert((project, subject, predicate));
+            }
+        }
+    }
+    facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
+    facts.dedup_by(|a, b| a.fact_id == b.fact_id);
+    Ok(facts)
 }
 
 pub(crate) fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> {
@@ -1411,6 +1556,17 @@ pub fn fact_search_snapshot(
             if !admissible.contains(&fact_id) {
                 continue;
             }
+            // A withdrawn object enrichment leaves the revoked entity name
+            // baked into the durable FTS row: that stale hit must never
+            // recall the fact. Withdrawn rows are scored lexically against
+            // their caller-visible projected content below instead.
+            if assertion_readout
+                .facts
+                .get(&fact_id)
+                .is_some_and(|projection| projection.object_enrichment_withdrawn)
+            {
+                continue;
+            }
             *scores.entry(fact_id).or_insert(0.0) +=
                 20.0 + (64.0 - rank as f64) / 64.0 - bm.min(0.0) * 0.001;
             rank += 1;
@@ -1440,6 +1596,71 @@ pub fn fact_search_snapshot(
     ids_needed.dedup();
     let names = entity_names(store, &ids_needed)?;
 
+    // Withdrawn-enrichment rows were excluded from stale facts_fts recall
+    // above. Score them lexically against exactly their caller-visible
+    // projected content — subject display name, predicate, object text,
+    // projected object-entity display name, scope and visible aliases — so
+    // the surviving literal fact stays discoverable through the evidence
+    // that actually grounds it while the revoked entity name pulls nothing.
+    if !query_terms.is_empty() {
+        let withdrawn: Vec<&FactRow> = belief_rows
+            .iter()
+            .filter(|row| admissible.contains(&row.fact.fact_id))
+            .map(|row| row.fact)
+            .filter(|fact| {
+                assertion_readout
+                    .facts
+                    .get(&fact.fact_id)
+                    .is_some_and(|projection| projection.object_enrichment_withdrawn)
+            })
+            .collect();
+        if !withdrawn.is_empty() {
+            let mut ent_ids: Vec<String> = Vec::new();
+            for fact in &withdrawn {
+                ent_ids.push(fact.subject_entity_id.clone());
+                ent_ids.extend(fact.object_entity_id.iter().cloned());
+            }
+            ent_ids.sort();
+            ent_ids.dedup();
+            let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+            for chunk in ent_ids.chunks(500) {
+                let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE entity_id IN ({marks})");
+                let mut stmt = store.conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, alias) = row?;
+                    aliases.entry(id).or_default().push(alias);
+                }
+            }
+            for fact in withdrawn {
+                let mut content: Vec<String> = vec![
+                    names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
+                    fact.predicate.replace('_', " "),
+                    fact.object_text.clone(),
+                    fact.scope.clone(),
+                ];
+                if let Some(id) = fact.object_entity_id.as_deref() {
+                    content.push(names.get(id).cloned().unwrap_or_default());
+                }
+                for id in std::iter::once(&fact.subject_entity_id).chain(fact.object_entity_id.iter()) {
+                    content.extend(aliases.get(id).cloned().unwrap_or_default());
+                }
+                let stems: HashSet<String> = content
+                    .iter()
+                    .flat_map(|piece| phrase_tokens(piece))
+                    .map(|token| crate::search::stem_token(&token))
+                    .collect();
+                let matched = query_terms.iter().filter(|term| stems.contains(*term)).count();
+                if matched > 0 {
+                    *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 20.0 + matched as f64 * 2.0;
+                }
+            }
+        }
+    }
+
     let index_of: HashMap<String, usize> = facts
         .iter()
         .enumerate()
@@ -1458,7 +1679,7 @@ pub fn fact_search_snapshot(
                 .is_some_and(|projection| projection.object_enrichment_withdrawn),
         })
         .collect();
-    let fact_bias = super::feedback::fact_biases(store, caller_projects).unwrap_or_default();
+    let fact_bias = super::feedback::fact_biases(store, caller_projects, scope).unwrap_or_default();
     Ok(FactSearchSnapshot {
         query: query.to_string(),
         as_of: as_of.to_string(),

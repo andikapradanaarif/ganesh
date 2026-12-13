@@ -1143,6 +1143,26 @@ pub(crate) fn backfill_legacy_assertion_tx(conn: &Connection, existing: &FactRow
 /// byte-span supports, belief-revision transitions, derived FTS row, embedding
 /// and audit records commit together or not at all.
 pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteReceipt, StoreError> {
+    // Support validation is read-only over immutable passage/revision rows
+    // the write transaction never mutates, so running it before the
+    // transaction cannot observe a different truth than validating inside.
+    let validated = validate_supports(store, spec)?;
+    let tx = store.conn.transaction()?;
+    let receipt = upsert_fact_tx(&tx, spec, &validated)?;
+    tx.commit()?;
+    store.note_content_mutation();
+    Ok(receipt)
+}
+
+/// Transaction-aware fact upsert: every grounding row, derived FTS row,
+/// entity resolution, embedding write and audit record lands inside the
+/// CALLER's transaction, so composite write paths (belief feedback with its
+/// lineage edge and audit event) commit atomically or not at all. Embedding
+/// inference inside the transaction is pure computation — it writes nothing
+/// outside the transaction, so a rollback never leaves partial SQLite state.
+/// `validated` must come from `validate_supports` on the same store before
+/// the transaction opened.
+pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &[super::ground::ValidatedSupport]) -> Result<FactWriteReceipt, StoreError> {
     validate_project(&spec.project)?;
     if spec.idempotency_key.trim().is_empty() || spec.idempotency_key.len() > 200 {
         return Err(invalid_fact("idempotency_key must be non-empty and at most 200 bytes"));
@@ -1165,7 +1185,6 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             return Err(invalid_fact(format!("valid_from must be YYYY-MM-DD or RFC3339 UTC, got {v:?}")));
         }
     }
-    let validated = validate_supports(store, spec)?;
     let valid_from = match spec.valid_from.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         Some(v) => v.to_string(),
         None => validated
@@ -1189,9 +1208,8 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
 
     let fact_id = fact_id_for(&spec.project, &spec.idempotency_key);
     let now = crate::types::now_rfc3339();
-    let tx = store.conn.transaction()?;
     let (subject_id, subject_aliases_added) = resolve_or_create_entity_tx(
-        &tx,
+        tx,
         &spec.project,
         &spec.subject,
         &spec.subject_aliases,
@@ -1199,7 +1217,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     )?;
     let (object_id, object_aliases_added) = match spec.object_entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
-            let (id, added) = resolve_or_create_entity_tx(&tx, &spec.project, name, &spec.object_entity_aliases, "other")?;
+            let (id, added) = resolve_or_create_entity_tx(tx, &spec.project, name, &spec.object_entity_aliases, "other")?;
             (Some(id), added)
         }
         None => (None, false),
@@ -1210,8 +1228,8 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     // Idempotency fast paths run before ANY neural inference: a replay of an
     // already-recorded write is pure SQL. This ordering is what makes capture
     // retries and cache replays cost zero ONNX calls per duplicate.
-    if let Some((mapped_fact_id, expected_hash)) = load_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key)? {
-        let stored_supports = support_set_tx(&tx, &mapped_fact_id)?;
+    if let Some((mapped_fact_id, expected_hash)) = load_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key)? {
+        let stored_supports = support_set_tx(tx, &mapped_fact_id)?;
         if expected_hash != payload_hash || !supports_subset(&stored_supports, &input_supports) {
             return Err(invalid_fact(format!(
                 "idempotency_key {:?} already exists with different fact payload",
@@ -1231,8 +1249,8 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     // existed: exact original writes may still be looked up from facts itself.
     // The subset check is deliberate — later duplicate folds may have added
     // supports without making the original replay a different write.
-    if let Some(existing) = load_fact_by_key_tx(&tx, &spec.project, &spec.idempotency_key)? {
-        let stored_supports = support_set_tx(&tx, &existing.fact_id)?;
+    if let Some(existing) = load_fact_by_key_tx(tx, &spec.project, &spec.idempotency_key)? {
+        let stored_supports = support_set_tx(tx, &existing.fact_id)?;
         let identity_matches = existing.fact_id == fact_id
             && same_fact_identity(&existing, &normalized_spec, &subject_id, object_id.as_deref())
             && supports_subset(&stored_supports, &input_supports);
@@ -1242,9 +1260,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
                 spec.idempotency_key
             )));
         }
-        insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
-        tx.commit()?;
-        store.note_content_mutation();
+        insert_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
         return Ok(FactWriteReceipt {
             status: "already_present".to_string(),
             fact_id: existing.fact_id,
@@ -1320,7 +1336,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     }
     if let Some(existing) = duplicate_target {
         let (merged_object_id, regenerated) = merge_duplicate_into_fact_tx(
-            &tx,
+            tx,
             &existing,
             &normalized_spec,
             object_id.as_deref(),
@@ -1328,9 +1344,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             &now,
             aliases_changed,
         )?;
-        if regenerated { certify_fact_embedding_watermark_tx(&tx)?; }
-        tx.commit()?;
-        store.note_content_mutation();
+        if regenerated { certify_fact_embedding_watermark_tx(tx)?; }
         return Ok(FactWriteReceipt {
             status: "merged".to_string(),
             fact_id: existing.fact_id,
@@ -1395,10 +1409,10 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
             normalized_spec.fact_semantics,
         ],
     )?;
-    insert_fact_key_mapping_tx(&tx, &spec.project, &spec.idempotency_key, &fact_id, &payload_hash)?;
-    insert_supports_tx(&tx, &fact_id, &normalized_spec)?;
+    insert_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key, &fact_id, &payload_hash)?;
+    insert_supports_tx(tx, &fact_id, &normalized_spec)?;
     insert_assertion_tx(
-        &tx,
+        tx,
         &fact_id,
         &assertion_id_for(&spec.project, &spec.idempotency_key),
         &claim_slot,
@@ -1409,13 +1423,11 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
         valid_from_epoch,
         &now,
     )?;
-    let inserted = load_fact_tx(&tx, &fact_id)?.ok_or_else(|| invalid_fact("inserted fact could not be reloaded"))?;
-    apply_belief_revision_tx(&tx, &inserted)?;
-    insert_fact_index_tx(&tx, &fact_id)?;
-    audit_fact_tx(&tx, &fact_id, "fact-written", &format!("fact written in claim slot {claim_slot}"))?;
-    if fact_vector.is_some() { certify_fact_embedding_watermark_tx(&tx)?; }
-    tx.commit()?;
-    store.note_content_mutation();
+    let inserted = load_fact_tx(tx, &fact_id)?.ok_or_else(|| invalid_fact("inserted fact could not be reloaded"))?;
+    apply_belief_revision_tx(tx, &inserted)?;
+    insert_fact_index_tx(tx, &fact_id)?;
+    audit_fact_tx(tx, &fact_id, "fact-written", &format!("fact written in claim slot {claim_slot}"))?;
+    if fact_vector.is_some() { certify_fact_embedding_watermark_tx(tx)?; }
     Ok(FactWriteReceipt {
         status: "inserted".to_string(),
         fact_id,
