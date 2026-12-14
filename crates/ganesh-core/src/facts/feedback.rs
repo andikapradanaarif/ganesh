@@ -68,14 +68,35 @@ pub struct FeedbackReceipt {
     pub edge_id: Option<String>,
 }
 
-/// (project, subject_entity_id, predicate, object_text, slot_cardinality, scope, valid_from)
-type FactBrief = (String, String, String, String, String, Option<String>, String, String, Option<String>);
+/// Column bundle mirroring the `facts` row shape feedback needs, named so
+/// destructuring sites cannot silently transpose positional fields.
+struct FactBrief {
+    project: String,
+    subject_entity_id: String,
+    predicate: String,
+    object_text: String,
+    slot_cardinality: String,
+    scope: Option<String>,
+    fact_semantics: String,
+    valid_from: String,
+    object_entity_id: Option<String>,
+}
 
 fn fact_row_brief(store: &Store, fact_id: &str) -> Result<Option<FactBrief>, StoreError> {
     match store.conn.query_row(
         "SELECT project, subject_entity_id, predicate, object_text, slot_cardinality, scope, fact_semantics, valid_from, object_entity_id FROM facts WHERE fact_id = ?1",
         params![fact_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+        |r| Ok(FactBrief {
+            project: r.get(0)?,
+            subject_entity_id: r.get(1)?,
+            predicate: r.get(2)?,
+            object_text: r.get(3)?,
+            slot_cardinality: r.get(4)?,
+            scope: r.get(5)?,
+            fact_semantics: r.get(6)?,
+            valid_from: r.get(7)?,
+            object_entity_id: r.get(8)?,
+        }),
     ) {
         Ok(row) => Ok(Some(row)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -214,12 +235,12 @@ fn feedback_write_spec(
     supports: Vec<FactSupportInput>,
     support_groups: Vec<Vec<FactSupportInput>>,
 ) -> Result<FactWriteSpec, StoreError> {
-    let Some((project, subject_entity_id, predicate, _, cardinality, scope, fact_semantics, _, object_entity_id)) = fact_row_brief(store, fact_id)? else {
+    let Some(brief) = fact_row_brief(store, fact_id)? else {
         return Err(invalid_fact(format!("fact {fact_id} does not exist")));
     };
     let subject = store.conn.query_row(
-        "SELECT canonical_name FROM entities WHERE entity_id = ?1", params![subject_entity_id], |r| r.get::<_, String>(0),
-    ).unwrap_or_else(|_| subject_entity_id.clone());
+        "SELECT canonical_name FROM entities WHERE entity_id = ?1", params![brief.subject_entity_id], |r| r.get::<_, String>(0),
+    ).unwrap_or_else(|_| brief.subject_entity_id.clone());
     let key_material = format!("{fact_id}|{key_suffix}|{object_text}|{valid_from}");
     // Idempotency must reflect the evidence, so two disputes with different
     // spans are distinct writes while exact replays collapse.
@@ -244,7 +265,7 @@ fn feedback_write_spec(
     // is stable) instead of being silently dropped. Corrections and disputes
     // assert new values whose entity identity cannot be assumed.
     let object_entity = if key_suffix == "confirm" {
-        object_entity_id.and_then(|id| {
+        brief.object_entity_id.and_then(|id| {
             store.conn.query_row(
                 "SELECT canonical_name FROM entities WHERE entity_id = ?1", params![id], |r| r.get::<_, String>(0),
             ).ok()
@@ -254,23 +275,23 @@ fn feedback_write_spec(
     };
     Ok(FactWriteSpec {
         idempotency_key: key,
-        project,
-        scope: scope.unwrap_or_default(),
+        project: brief.project,
+        scope: brief.scope.unwrap_or_default(),
         subject,
         subject_aliases: vec![],
         entity_kind: "other".to_string(),
-        predicate,
+        predicate: brief.predicate,
         object_text: object_text.to_string(),
         object_entity,
         object_entity_aliases: vec![],
-        slot_cardinality: cardinality,
+        slot_cardinality: brief.slot_cardinality,
         valid_from: Some(valid_from.to_string()),
         authority: 0,
         extractor_id: "feedback".to_string(),
         tags: vec![],
         // Preserve the fact's semantics so confirming an episode merges
         // into the episodic series instead of inserting a stray membership.
-        fact_semantics,
+        fact_semantics: brief.fact_semantics,
         supports,
         support_groups,
     })
@@ -309,10 +330,10 @@ pub fn submit_belief_feedback(
     reason: &str,
     actor: &str,
 ) -> Result<FeedbackReceipt, StoreError> {
-    let Some((fact_project, _, _, _, _, _, _, _, _)) = fact_row_brief(store, fact_id)? else {
+    let Some(target_brief) = fact_row_brief(store, fact_id)? else {
         return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
     };
-    if fact_project != project {
+    if target_brief.project != project {
         return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
     }
     match action {
@@ -324,21 +345,22 @@ pub fn submit_belief_feedback(
             }
             let (object, vf) = match action {
                 "confirm" => {
-                    let (_, _, _, existing_object, _, _, fact_semantics, target_valid_from, _) =
-                        fact_row_brief(store, fact_id)?.unwrap();
+                    let confirm_brief = fact_row_brief(store, fact_id)?.unwrap();
                     // Episode confirmations reinforce THE occurrence: an
                     // omitted valid_from defaults to the episode's own
                     // occurrence date (not now), and an explicit mismatch is
                     // rejected — a different date is a different visit,
                     // never a confirmation of this one.
+                    let fact_semantics = confirm_brief.fact_semantics.as_str();
+                    let target_valid_from = confirm_brief.valid_from.as_str();
                     let vf = match valid_from {
-                        None if fact_semantics == "episode" => target_valid_from.clone(),
+                        None if fact_semantics == "episode" => target_valid_from.to_string(),
                         None => crate::types::now_iso(),
                         Some(provided) => {
                             let mismatched = fact_semantics == "episode"
-                                && match (super::unix_seconds_from_iso(provided), super::unix_seconds_from_iso(&target_valid_from)) {
+                                && match (super::unix_seconds_from_iso(provided), super::unix_seconds_from_iso(target_valid_from)) {
                                     (Some(a), Some(b)) => a != b,
-                                    _ => provided != target_valid_from.as_str(),
+                                    _ => provided != target_valid_from,
                                 };
                             if mismatched {
                                 return Err(invalid_fact(format!(
@@ -348,7 +370,7 @@ pub fn submit_belief_feedback(
                             provided.to_string()
                         }
                     };
-                    (existing_object, vf)
+                    (confirm_brief.object_text, vf)
                 }
                 _ => {
                     let Some(object) = object_text else {
