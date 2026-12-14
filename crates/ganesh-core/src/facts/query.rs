@@ -14,19 +14,12 @@ use std::collections::{HashMap, HashSet};
 /// Minimum cosine similarity for dense recall evidence. Dense cosine
 /// contributes ranking evidence, never visibility: a low score can only
 /// weaken ordering, and the withdraw-safe visible-vector recompute (not this
-/// threshold) is what keeps a revoked tag from pulling a fact.
-///
-/// Noise-floor calibration on the frozen bge-small-en-v1.5 INT8 model
-/// (measured in `probe_dense_calibration` during the R-round hardening):
-/// genuine semantic matches score 0.77-0.81 ("Where does Alice live?" vs
-/// "Alice lives in Paris"), short-query genuine matches ~0.64, while
-/// completely unrelated pairs score 0.40-0.52 ("zebra" vs the same fact).
-/// At the historical 0.15 the channel admitted EVERY fact for ANY
-/// entity-free query — pure noise recall that made insufficient_context
-/// unreachable and resurfaced withdrawn facts through dense false positives.
-/// 0.6 sits inside the measured separation band (noise max 0.52, signal min
-/// 0.64): noise is excluded while genuine short-query matches survive.
-pub(crate) const DENSE_RECALL_MIN_SIM: f32 = 0.6;
+/// threshold) is what keeps a revoked tag from pulling a fact. Frozen at 0.15
+/// with the `4512cf1` retrieval baseline; raising it is a retrieval-policy
+/// change that requires a paired evaluation. (Measured noise-floor data —
+/// unrelated pairs cosine 0.40-0.52, genuine matches 0.77-0.81 — is recorded
+/// in the e206d6d commit message for that future paired experiment.)
+pub(crate) const DENSE_RECALL_MIN_SIM: f32 = 0.15;
 
 pub(crate) fn phrase_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1079,7 +1072,13 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
     let mut loaded_slots: HashSet<FactSlot> = HashSet::new();
     let mut visited_facts: HashSet<String> = HashSet::new();
     let mut depth_of: HashMap<String, usize> = HashMap::new();
+    // Depth is a property of the SLOT, not of the individual row that
+    // discovered it: every row loaded from an expanded slot inherits that
+    // slot's depth, so a sibling fact sharing the slot can never reset its
+    // own depth to 0 and bypass MAX_EDGE_DEPTH through slot-mate expansion.
+    let mut slot_depth: HashMap<FactSlot, usize> = initial_slots.iter().map(|slot| (slot.clone(), 0usize)).collect();
     let mut expansion_loaded = 0usize;
+    let mut initial_loaded = 0usize;
     let mut frontier: HashSet<FactSlot> = initial_slots;
     let mut first_round = true;
     let slot_sql = format!("SELECT {FACT_COLUMNS} FROM facts
@@ -1093,9 +1092,14 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
             if !loaded_slots.insert(slot.clone()) {
                 continue;
             }
+            let depth = slot_depth.get(&slot).copied().unwrap_or(0);
             for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
                 let row = row?;
                 if loaded.insert(row.fact_id.clone()) {
+                    depth_of
+                        .entry(row.fact_id.clone())
+                        .and_modify(|d| *d = (*d).min(depth))
+                        .or_insert(depth);
                     round_new.push(row.fact_id.clone());
                     if !initial_round {
                         expansion_loaded += 1;
@@ -1104,13 +1108,24 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
                 }
             }
         }
+        if initial_round {
+            initial_loaded = round_new.len();
+        }
         first_round = false;
         if round_new.is_empty() {
             continue;
         }
         // Collect the expandable neighborhood in one batch: endpoint slot
         // lookups are chunked IN queries, never one round-trip per neighbor.
-        let budget_exhausted = expansion_loaded > super::edges::MAX_EDGE_VISITED;
+        // Breadth scales with the initial target surface: each initially
+        // targeted row legitimately carries a full MAX_EDGE_VISITED
+        // dependency budget (matching per-root independence in edge
+        // evaluation), while the hard ceiling still caps adversarial
+        // graph blowup.
+        let breadth_cap = initial_loaded
+            .saturating_mul(super::edges::MAX_EDGE_VISITED)
+            .clamp(super::edges::MAX_EDGE_VISITED, 4096);
+        let budget_exhausted = expansion_loaded > breadth_cap;
         let mut neighbor_depth: HashMap<String, usize> = HashMap::new();
         if !budget_exhausted {
             for fact_id in &round_new {
@@ -1148,7 +1163,12 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
                     .entry(fact_id.clone())
                     .and_modify(|d| *d = (*d).min(depth))
                     .or_insert(depth);
-                frontier.insert((project, subject, predicate));
+                let slot = (project, subject, predicate);
+                slot_depth
+                    .entry(slot.clone())
+                    .and_modify(|d| *d = (*d).min(depth))
+                    .or_insert(depth);
+                frontier.insert(slot);
             }
         }
     }

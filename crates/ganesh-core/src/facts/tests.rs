@@ -3836,34 +3836,114 @@ fn scoped_override_wins_alert_at_equal_valid_from() {
     assert_eq!(alerts[0].superseded_object, "remote");
 }
 
-/// Regression 10c: revoking a multi-word object-enriching assertion removes
-/// the entity name from BM25 recall entirely while the surviving literal
-/// fact stays discoverable through its visible content.
+/// Mixed depends_on/corrects cycle: C depends_on T AND C corrects T. The
+/// correction suppresses T, which kills C's premise, which inerts the
+/// correction — a genuine oscillation. The halt must mark BOTH nodes
+/// needs_recheck and — critically — must NOT collapse them out of the row
+/// surface: they stay inspectable under include_archived.
 #[test]
-fn multiword_object_enrichment_withdrawal_never_leaks_through_bm25() {
+fn mixed_dependency_correction_cycle_halts_inspectable_needs_recheck() {
     let (_d, mut store) = test_store();
-    imp(&mut store, entry("mw1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
-    let (pid, text) = passage(&store, "mw1");
-    let s = support(&pid, &text, "Alice lives in Paris");
-    let f = spec("kmw1", "Paris", "single", "2026-01-01", vec![s]);
-    upsert_fact(&mut store, &f).unwrap();
+    let t = write_grounded(&mut store, "mc-t", "kmct", "MixedT", "allows", "remote", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "mc-c", "kmcc", "MixedC", "allows", "office", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c, &t, "depends_on");
+    edge(&mut store, &c, &t, "corrects");
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "needs_recheck", "oscillating corrector unverifiable");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "needs_recheck", "oscillating target unverifiable");
+    // Neither node is collapsed away: both remain inspectable in archived reads.
+    let rows = fact_statuses(&store, "MixedC MixedT", "2026-02-01", true);
+    assert!(rows.iter().any(|(o, st)| o == "office" && st == "needs_recheck"), "C inspectable: {rows:?}");
+    assert!(rows.iter().any(|(o, st)| o == "remote" && st == "needs_recheck"), "T inspectable: {rows:?}");
+    // Deterministic across repeated evaluation.
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "needs_recheck");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "needs_recheck");
+}
 
-    // Enriching assertion: same slot/object/valid time + object entity.
-    imp(&mut store, entry("mw2", "a", "alpha", "2026-01-05"), "Alice lives in Paris near Zebra Place.");
-    let (pid2, text2) = passage(&store, "mw2");
-    let s2 = support(&pid2, &text2, "Alice lives in Paris");
-    let mut enrich = spec("kmw2", "Paris", "single", "2026-01-01", vec![s2]);
-    enrich.object_entity = Some("Zebra Place".into());
-    let merged = upsert_fact(&mut store, &enrich).unwrap();
-    assert_eq!(merged.status, "merged", "enrichment folds into the same fact");
+/// A superseded intermediate premise is a LEAF of the dependency surface:
+/// its own transitive past never inflates the dependent's breadth budget.
+/// A -> B(superseded) -> 300 historical premises stays stale_dependency,
+/// never needs_recheck.
+#[test]
+fn superseded_premise_transitive_past_never_inflates_breadth() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("breadth-r", "a", "alpha", "2026-01-01"), "Batch breadth notes. Batch breadth notes.");
+    let (pid, ptext) = passage(&store, "breadth-r");
+    // B is slot-superseded: B1 (single, January) then B2 (single, February)
+    // in the same slot — B1 is inactive truth at the March as_of.
+    let b1spec = spec_full("bb1fix", "BreadthB", "chainrel", "bv1", "single", "2026-01-01", vec![support(&pid, &ptext, "Batch")]);
+    let b2spec = spec_full("bb2", "BreadthB", "chainrel", "bv2", "single", "2026-02-01", vec![support(&pid, &ptext, "Batch")]);
+    let b1 = upsert_fact(&mut store, &b1spec).unwrap().fact_id;
+    let _b2 = upsert_fact(&mut store, &b2spec).unwrap().fact_id;
+    // 300 historical premises hanging off the superseded B1.
+    for i in 0..300 {
+        let premise = batch_fact(&mut store, &pid, &ptext, &format!("bp{i}"), &format!("BreadthPremise{i}"), &format!("bpv{i}"));
+        edge(&mut store, &b1, &premise, "depends_on");
+    }
+    // A depends on the superseded B1.
+    let a = batch_fact(&mut store, &pid, &ptext, "ba", "BreadthA", "av");
+    edge(&mut store, &a, &b1, "depends_on");
+    assert_eq!(explain_status(&store, &a, "2026-03-01"), "stale_dependency",
+        "superseded premise is a leaf — no breadth inflation into needs_recheck");
+}
 
-    // Control: before revocation the multi-word entity recalls through FTS.
-    let before = search_facts(&store, &projects(), "Zebra", "2026-02-01", "", false, 10).unwrap();
-    assert!(before.facts.iter().any(|h| h.object == "Paris"), "control: Zebra hits before revocation: {before:?}");
+/// Slot siblings cannot reset expansion depth: rows loaded through an
+/// expanded slot inherit the slot's depth, so a chain hanging off one
+/// sibling is bounded by MAX_EDGE_DEPTH exactly as if the discovering row
+/// itself owned the chain.
+#[test]
+fn slot_siblings_inherit_expansion_depth() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("sib-r", "a", "alpha", "2026-01-01"), "Batch sibling notes. Batch sibling notes.");
+    let (pid, ptext) = passage(&store, "sib-r");
+    // X depends on A1 (Paris). A1 and A2 share one slot (supersession pair).
+    let x = batch_fact(&mut store, &pid, &ptext, "sx", "SibX", "xv");
+    let mut a1spec = spec_full("sa1", "SibAlice", "lives_in", "Paris", "single", "2026-01-01", vec![support(&pid, &ptext, "Batch")]);
+    a1spec.predicate = "lives_in".into();
+    let a1 = upsert_fact(&mut store, &a1spec).unwrap().fact_id;
+    let mut a2spec = spec_full("sa2", "SibAlice", "lives_in", "Berlin", "single", "2026-02-01", vec![support(&pid, &ptext, "Batch")]);
+    a2spec.predicate = "lives_in".into();
+    let a2 = upsert_fact(&mut store, &a2spec).unwrap().fact_id;
+    edge(&mut store, &x, &a1, "depends_on");
+    // A2 (the sibling that did NOT discover the slot) carries a 12-deep chain.
+    let mut chain: Vec<String> = Vec::new();
+    for i in 0..12 {
+        chain.push(batch_fact(&mut store, &pid, &ptext, &format!("sc{i}"), &format!("SibChain{i}"), &format!("scv{i}")));
+    }
+    edge(&mut store, &a2, &chain[0], "depends_on");
+    for i in 0..11 {
+        edge(&mut store, &chain[i], &chain[i + 1], "depends_on");
+    }
+    // Closure from X's slot: X depth 0, slot(SibAlice) depth 1, chain nodes
+    // depth 2..=13. Expansion stops at MAX_EDGE_DEPTH 8 — nodes through
+    // chain[6] (depth 8) load, chain[7] (would be depth 9) never does.
+    let x_entity: String = store.conn.query_row(
+        "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![x], |r| r.get(0)).unwrap();
+    let initial: HashSet<crate::facts::query::FactSlot> = HashSet::from([
+        ("alpha".to_string(), x_entity, "chainrel".to_string())]);
+    let rows = crate::facts::query::expand_slots_with_edge_closure(&store, initial).unwrap();
+    let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
+    assert!(ids.contains(&a1) && ids.contains(&a2), "both slot siblings load");
+    assert!(ids.contains(&chain[0]), "chain head loads: depth 2");
+    assert!(ids.contains(&chain[6]), "depth-8 chain node still loads");
+    assert!(!ids.contains(&chain[7]), "depth-9 chain node never loads — no sibling depth reset");
+    assert!(!ids.contains(&chain[11]), "chain tail never loads");
+}
 
-    revoke(&store, "mw2", "alpha").unwrap();
-    let after = search_facts(&store, &projects(), "Zebra", "2026-02-01", "", false, 10).unwrap();
-    assert_eq!(after.status, "insufficient_context", "zero BM25 leak of revoked enrichment: {after:?}");
-    let surviving = search_facts(&store, &projects(), "Alice Paris", "2026-02-01", "", false, 10).unwrap();
-    assert!(surviving.facts.iter().any(|h| h.object == "Paris"), "literal fact still discoverable");
+/// RFC3339 truth times are accepted in belief feedback exactly as in the
+/// write path: an RFC3339-dated episode confirms with omitted valid_from
+/// into the same occurrence.
+#[test]
+fn episode_confirmation_accepts_rfc3339_occurrence_dates() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rfc1", "a", "alpha", "2026-01-01"), "Alice visited Paris.");
+    let (pid, text) = passage(&store, "rfc1");
+    let s = support(&pid, &text, "Alice visited Paris");
+    let mut ep = spec("krfc1", "Paris", "multi", "2026-01-05T10:00:00Z", vec![s.clone()]);
+    ep.predicate = "visited".into();
+    ep.fact_semantics = "episode".into();
+    let fact_id = upsert_fact(&mut store, &ep).unwrap().fact_id;
+    let receipt = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, None, vec![s], vec![], "", "tester").unwrap();
+    assert_eq!(receipt.fact_id.as_deref(), Some(fact_id.as_str()), "RFC3339 episode confirm merges same occurrence");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1);
 }

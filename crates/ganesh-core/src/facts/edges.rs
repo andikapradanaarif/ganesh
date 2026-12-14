@@ -493,12 +493,14 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>) -> DepEval {
     for (idx, members) in sccs.iter().enumerate() {
         for member in members {
             let mut node_status = scc_quality[idx].as_status();
-            if scc_depth[idx] > MAX_EDGE_DEPTH {
-                node_status = NodeStatus::NeedsRecheck;
-            } else {
-                let reachable = reachable_count(ctx, member);
-                if reachable > MAX_EDGE_VISITED {
+            if node_status != NodeStatus::NeedsRecheck {
+                if scc_depth[idx] > MAX_EDGE_DEPTH {
                     node_status = NodeStatus::NeedsRecheck;
+                } else {
+                    let reachable = reachable_count(&adj, &externals, member);
+                    if reachable > MAX_EDGE_VISITED {
+                        node_status = NodeStatus::NeedsRecheck;
+                    }
                 }
             }
             status.insert((*member).to_string(), node_status);
@@ -524,10 +526,18 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>) -> DepEval {
 /// independently per root with a hard per-traversal bound — never a shared
 /// global counter, so one adversarial chain cannot consume another fact's
 /// budget. Nodes with zero outgoing edges fast-path to 0.
-fn reachable_count(ctx: &EvalCtx, root: &str) -> usize {
-    if ctx.depends_on_by_from.get(root).is_none_or(|edges| edges.is_empty()) {
+fn reachable_count(adj: &HashMap<&str, Vec<&str>>, externals: &HashMap<&str, Vec<&str>>, root: &str) -> usize {
+    let no_outgoing = adj.get(root).is_none_or(|targets| targets.is_empty())
+        && externals.get(root).is_none_or(|targets| targets.is_empty());
+    if no_outgoing {
         return 0;
     }
+    // Walk ACTIVE edges only. An inactive or superseded premise is a leaf of
+    // the dependency surface — its quality (Dead/Stale) already degrades the
+    // dependent through SCC premise quality, so the dead premise's own
+    // transitive past must never inflate this root's breadth. Otherwise
+    // A -> B(superseded) -> 300 historical premises would flip A from the
+    // correct stale_dependency into a spurious needs_recheck.
     let mut seen: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![root];
     while let Some(node) = stack.pop() {
@@ -537,9 +547,18 @@ fn reachable_count(ctx: &EvalCtx, root: &str) -> usize {
         if seen.len() > MAX_EDGE_VISITED {
             return seen.len();
         }
-        for edge in ctx.depends_on_by_from.get(node).into_iter().flatten() {
-            if !seen.contains(edge.to_fact_id.as_str()) {
-                stack.push(edge.to_fact_id.as_str());
+        for target in adj.get(node).into_iter().flatten() {
+            if !seen.contains(target) {
+                stack.push(target);
+            }
+        }
+        // External premises count as leaves (+1 each, deduplicated into the
+        // same seen-set so repeats across the traversal are free) but are
+        // never traversed past.
+        for target in externals.get(node).into_iter().flatten() {
+            seen.insert(target);
+            if seen.len() > MAX_EDGE_VISITED {
+                return seen.len();
             }
         }
     }
@@ -598,16 +617,12 @@ pub(crate) fn evaluate_edges(
                 .push(edge.to_fact_id.as_str());
         }
     }
-    let mut corrects_nodes: Vec<&str> = corrects_adj.keys().copied().collect();
-    for targets in corrects_adj.values() {
-        for target in targets {
-            if !corrects_nodes.contains(target) {
-                corrects_nodes.push(target);
-            }
-        }
-    }
+    let corrects_node_set: HashSet<&str> = corrects_adj
+        .iter()
+        .flat_map(|(from, targets)| std::iter::once(*from).chain(targets.iter().copied()))
+        .collect();
+    let mut corrects_nodes: Vec<&str> = corrects_node_set.into_iter().collect();
     corrects_nodes.sort_unstable();
-    corrects_nodes.dedup();
     for targets in corrects_adj.values_mut() {
         targets.sort_unstable();
         targets.dedup();
@@ -669,8 +684,15 @@ pub(crate) fn evaluate_edges(
                 }
             }
             let mut halted = dep.status;
-            for id in oscillating {
-                halted.insert(id, NodeStatus::NeedsRecheck);
+            for id in &oscillating {
+                halted.insert(id.clone(), NodeStatus::NeedsRecheck);
+            }
+            // Oscillating nodes are unverifiable, never corrected: they must
+            // NOT be collapsed out of the row surface — a needs_recheck
+            // belief stays inspectable under include_archived instead of
+            // disappearing into a collapsed supersession shell.
+            for id in &oscillating {
+                corrected.remove(id);
             }
             break (halted, dep.stale_premises);
         }

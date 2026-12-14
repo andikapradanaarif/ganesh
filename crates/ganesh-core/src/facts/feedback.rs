@@ -336,8 +336,10 @@ pub fn submit_belief_feedback(
                     (object.to_string(), vf)
                 }
             };
-            if !crate::types::valid_calendar_date(&vf) {
-                return Err(invalid_fact(format!("valid_from must be YYYY-MM-DD, got {vf:?}")));
+            // Same chronology acceptance as the write path: plain calendar
+            // dates and full RFC3339 timestamps are both valid truth times.
+            if super::unix_seconds_from_iso(&vf).is_none() {
+                return Err(invalid_fact(format!("valid_from must be YYYY-MM-DD or RFC3339, got {vf:?}")));
             }
             let spec = feedback_write_spec(store, fact_id, action, &object, &vf, supports, support_groups)?;
             // ONE atomic transaction: the fact write, the optional lineage

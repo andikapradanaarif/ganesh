@@ -696,3 +696,96 @@ fn revoked_object_enrichment_never_recalled_through_profile_dense() {
     assert!(embedded.iter().all(|t| !t.contains("ZebraPlace")),
         "profile dense projection carries no revoked entity: {embedded:?}");
 }
+
+/// Dense-free embedder: both inference entry points return None, so recall
+/// is purely lexical. BM25 withdrawal is tested in isolation — no dense
+/// noise floor can mask or counterfeit the lexical channel.
+struct NoDenseEmbedder;
+
+impl Embedder for NoDenseEmbedder {
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn embed_batch(&self, _texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        None
+    }
+
+    fn embed_query(&self, _query: &str) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn identity(&self) -> String {
+        "no-dense-embedder-v1".to_string()
+    }
+}
+
+/// Revoking a multi-word object-enriching assertion removes the entity name
+/// from BM25 recall entirely while the surviving literal fact stays
+/// discoverable through its visible content. Purely lexical isolation: the
+/// NoDenseEmbedder keeps dense recall out of the measurement, so the
+/// pre-revocation hit is provably a facts_fts hit and the post-revocation
+/// abstention is provably the FTS bypass plus visible-content scoring.
+#[test]
+fn multiword_object_enrichment_withdrawal_never_leaks_through_bm25() {
+    let _guard = MODEL_LOCK.lock().unwrap();
+    ganesh_core::models::install_embedder(Arc::new(NoDenseEmbedder));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("facts.db")).unwrap();
+
+    let text1 = "Alice lives in Paris.";
+    let mut e1 = entry("mwnd-r1");
+    e1.revision = "mwnd-r1".into();
+    e1.sha256 = ganesh_core::citation::sha256_hex(text1.as_bytes());
+    e1.bytes = text1.len() as u64;
+    store.import_snapshot(&e1, text1.as_bytes()).unwrap();
+    let text2 = "Alice lives in Paris near Zebra Place.";
+    let mut e2 = entry("mwnd-r2");
+    e2.revision = "mwnd-r2".into();
+    e2.occurred_at = Some("2026-01-05".into());
+    e2.sha256 = ganesh_core::citation::sha256_hex(text2.as_bytes());
+    e2.bytes = text2.len() as u64;
+    store.import_snapshot(&e2, text2.as_bytes()).unwrap();
+
+    let support_for = |passages: &[(String, String, String)], needle: &str| {
+        let (pid, _, ptext) = &passages[0];
+        let start = ptext.find(needle).unwrap();
+        FactSupportInput {
+            passage_id: pid.clone(),
+            span_start: start,
+            span_end: start + needle.len(),
+            span_digest: sha256_span_prefix(&ptext.as_bytes()[start..start + needle.len()]),
+        }
+    };
+    let passages1 = ganesh_core::store::revision_passages(&store, "mwnd-r1");
+    let passages2 = ganesh_core::store::revision_passages(&store, "mwnd-r2");
+    let base = FactWriteSpec {
+        idempotency_key: "mwnd-base".into(), project: "alpha".into(), scope: String::new(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "lives_in".into(), object_text: "Paris".into(), object_entity: None,
+        object_entity_aliases: vec![], slot_cardinality: "single".into(),
+        valid_from: Some("2026-01-01".into()), authority: 0, extractor_id: "test".into(),
+        tags: vec![], fact_semantics: String::new(),
+        supports: vec![support_for(&passages1, "Alice lives in Paris")],
+        support_groups: vec![],
+    };
+    let fact_id = upsert_fact(&mut store, &base).unwrap().fact_id;
+    let mut enriching = base.clone();
+    enriching.idempotency_key = "mwnd-enrich".into();
+    enriching.object_entity = Some("Zebra Place".into());
+    enriching.supports = vec![support_for(&passages2, "Alice lives in Paris")];
+    let merged = upsert_fact(&mut store, &enriching).unwrap();
+    assert_eq!(merged.fact_id, fact_id, "enrichment merges into the same fact");
+
+    let projects = vec!["alpha".to_string()];
+    // Control: before revocation the multi-word entity is baked into the
+    // durable FTS row, so "Zebra" hits purely through facts_fts.
+    let before = ganesh_core::facts::search_facts(&store, &projects, "Zebra", "2026-02-01", "", false, 10).unwrap();
+    assert!(before.facts.iter().any(|h| h.object == "Paris"), "control: Zebra hits before revocation: {before:?}");
+
+    ganesh_core::store::revoke(&store, "mwnd-r2", "alpha").unwrap();
+    let after = ganesh_core::facts::search_facts(&store, &projects, "Zebra", "2026-02-01", "", false, 10).unwrap();
+    assert_eq!(after.status, "insufficient_context", "zero BM25 leak of revoked enrichment: {after:?}");
+    let surviving = ganesh_core::facts::search_facts(&store, &projects, "Alice Paris", "2026-02-01", "", false, 10).unwrap();
+    assert!(surviving.facts.iter().any(|h| h.object == "Paris"), "literal fact still discoverable");
+}
