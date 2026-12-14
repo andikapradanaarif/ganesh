@@ -651,7 +651,7 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     }
     let citation_detail = format!("{}/{} citations verify through both adapters", score.citations_ok, score.citations_total);
     if score.verification.invalid_items == 0 && (score.citations_ok < score.citations_total
-        || (score.citations_total == 0 && score.verification.transport_errors > 0))
+        || (score.citations_total == 0 && score.verification.total_transport_errors() > 0))
     {
         score.incomplete_check(6, "tier1-citations-rest-mcp", &citation_detail);
     } else {
@@ -687,7 +687,7 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
         "sessions": [10, 50, 200],
         "invariants": invariants,
         "adapter_parity": {"passed": score.adapter_ok, "total": score.adapter_total, "percent": parity_pct},
-        "citations": {"verified": score.citations_ok, "total": score.citations_total, "transport_errors": score.verification.transport_errors},
+        "citations": {"verified": score.citations_ok, "total": score.citations_total, "transport_errors": score.verification.citation_transport_errors},
         "verification": {
             "evidence_items": score.verification.evidence_items,
             "citation_references": score.verification.citation_references,
@@ -696,7 +696,9 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
             "mcp_verified": score.verification.mcp_verified,
             "identity_matches": score.verification.identity_matches,
             "invalid_items": score.verification.invalid_items,
-            "transport_errors": score.verification.transport_errors,
+            "transport_errors": score.verification.total_transport_errors(),
+            "citation_transport_errors": score.verification.citation_transport_errors,
+            "adapter_transport_errors": score.verification.adapter_transport_errors,
             "adapter_open_attempts": score.verification.adapter_open_attempts,
             "status": format!("{:?}", score.verification.status()).to_uppercase(),
         },

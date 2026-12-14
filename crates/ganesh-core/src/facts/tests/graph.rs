@@ -1975,3 +1975,413 @@ fn scoped_slot_winner_cannot_restore_premise_in_unscoped_read() {
         assert_scoped_consumers(&store, &dependent, "ScopeDependent", scope, expected);
     }
 }
+
+/// C2/C5 verification matrix: unified effective-premise resolution with
+/// scope-dominant singletons. A global premise overridden in the staging
+/// read scope is never a direct premise there — it is superseded, restored
+/// through a same-value carrier, or dead, and every consumer surface
+/// (search, profile, explain) must agree on exactly one outcome per read
+/// scope. Production reads never see the staging override at all.
+#[test]
+fn scoped_singleton_premise_resolution_matrix() {
+    // Scenario construction: global singleton premise `Paris` (hq_city),
+    // one global dependent whose truth relies on it, plus a scenario-specific
+    // staging-scope override arrangement. All writes share valid_from
+    // 2026-01-01 so scope specificity is the dominance tiebreaker — the
+    // exact condition under which a scoped override ejects a global row.
+    let setup = |variant: &str| -> (tempfile::TempDir, Store, String) {
+        let (dir, mut store) = test_store();
+        let premise = write_grounded(&mut store, "c2-p", "c2-p", "C2Co", "hq_city", "Paris",
+            "single", "2026-01-01", "2026-01-01");
+        let dependent = write_grounded(&mut store, "c2-d", "c2-d", "C2Co", "expansion", "expand europe",
+            "single", "2026-01-01", "2026-01-01");
+        edge(&mut store, &dependent, &premise, "depends_on");
+        match variant {
+            "base" => {}
+            "berlin" => {
+                write_grounded_scoped(&mut store, "c2-sb", "c2-sb", "C2Co", "hq_city", "Berlin",
+                    "single", "2026-01-01", "2026-01-01", "staging");
+            }
+            "paris-healthy" => {
+                write_grounded_scoped(&mut store, "c2-sp", "c2-sp", "C2Co", "hq_city", "Paris",
+                    "single", "2026-01-01", "2026-01-01", "staging");
+            }
+            "paris-dead" => {
+                let q = write_grounded_scoped(&mut store, "c2-q", "c2-q", "C2Co", "zoning", "industrial",
+                    "single", "2026-01-01", "2026-01-01", "staging");
+                let staging_paris = write_grounded_scoped(&mut store, "c2-sp", "c2-sp", "C2Co", "hq_city", "Paris",
+                    "single", "2026-01-01", "2026-01-01", "staging");
+                edge(&mut store, &staging_paris, &q, "depends_on");
+                revoke(&store, "c2-q", "alpha").unwrap();
+            }
+            "revoked-berlin" => {
+                write_grounded_scoped(&mut store, "c2-sb", "c2-sb", "C2Co", "hq_city", "Berlin",
+                    "single", "2026-01-01", "2026-01-01", "staging");
+                revoke(&store, "c2-sb", "alpha").unwrap();
+            }
+            "conflict" => {
+                write_grounded_scoped(&mut store, "c2-sb", "c2-sb", "C2Co", "hq_city", "Berlin",
+                    "single", "2026-01-01", "2026-01-01", "staging");
+                write_grounded_scoped(&mut store, "c2-sr", "c2-sr", "C2Co", "hq_city", "Rome",
+                    "single", "2026-01-01", "2026-01-01", "staging");
+            }
+            _ => unreachable!(),
+        }
+        (dir, store, dependent)
+    };
+
+    let scenarios: &[(&str, &str, &str)] = &[
+        // (variant, prod expectation, staging expectation)
+        ("base", "active", "active"),
+        ("berlin", "active", "stale_dependency"),
+        ("paris-healthy", "active", "active"),
+        ("paris-dead", "active", "needs_recheck"),
+        ("revoked-berlin", "active", "active"),
+        ("conflict", "active", "stale_dependency"),
+    ];
+    for (variant, prod, staging) in scenarios {
+        let (_dir, store, dependent) = setup(variant);
+        for (scope, expected) in [("prod", *prod), ("staging", *staging)] {
+            assert_scoped_consumers(&store, &dependent, "C2Co", scope, expected);
+        }
+        // The unscoped read is scope-blind: the global premise is the
+        // dominant winner of its own unscoped slot, so the dependent is
+        // plain active truth there regardless of any staging arrangement.
+        assert_scoped_consumers(&store, &dependent, "C2Co", "", "active");
+    }
+}
+
+/// C1 end-to-end propagation: truncation uncertainty in a restoration
+/// winner's own dependency past flows through the winner into the restored
+/// dependent, across correction edges to the correction target, and
+/// symmetrically across contradictions — over a dependency ring, without
+/// ever touching an independent component. Every degraded node surfaces
+/// `needs_recheck`, NEVER active.
+#[test]
+fn restoration_uncertainty_propagates_through_corrections() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("rup-batch", "a", "alpha", "2026-01-01"), "Batch uncertainty evidence.");
+    let (pid, ptext) = passage(&store, "rup-batch");
+
+    // Restoration slot: Paris Jan1 (premise), Berlin Jan2, Paris Jan3 (winner).
+    let p1 = write_grounded(&mut store, "rup-p1", "rup-p1", "RupCity", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "rup-p2", "rup-p2", "RupCity", "lives_in", "Berlin",
+        "single", "2026-01-02", "2026-01-02");
+    let p3 = write_grounded(&mut store, "rup-p3", "rup-p3", "RupCity", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03");
+
+    // P3 sits on a dependency ring with R and depends on a deep chain whose
+    // tail truncates out of the closure.
+    let ring = batch_fact(&mut store, &pid, &ptext, "rup-ring", "RupRing", "ring mate");
+    edge(&mut store, &p3, &ring, "depends_on");
+    edge(&mut store, &ring, &p3, "depends_on");
+    let mut prev = p3.clone();
+    let mut chain_ids = Vec::new();
+    for i in 0..9 {
+        let name = format!("RupChain{i}");
+        let node = batch_fact(&mut store, &pid, &ptext, &format!("rup-x{i}"), &name, "deep foundation");
+        edge(&mut store, &prev, &node, "depends_on");
+        chain_ids.push(node.clone());
+        prev = node;
+    }
+
+    // Correction chain: C1 corrects C2 corrects T; C2 relies on the
+    // superseded premise P1, restored through P3. X contradicts T.
+    let t = batch_fact(&mut store, &pid, &ptext, "rup-t", "RupTarget", "contested claim");
+    let c1 = batch_fact(&mut store, &pid, &ptext, "rup-c1", "RupC1", "first correction");
+    let c2 = batch_fact(&mut store, &pid, &ptext, "rup-c2", "RupC2", "second correction");
+    let x = batch_fact(&mut store, &pid, &ptext, "rup-x-peer", "RupPeer", "contradicting peer");
+    edge(&mut store, &c1, &c2, "corrects");
+    edge(&mut store, &c2, &t, "corrects");
+    edge(&mut store, &c2, &p1, "depends_on");
+    edge(&mut store, &t, &x, "contradicts");
+
+    // Independent healthy component: must never be touched.
+    let i2 = batch_fact(&mut store, &pid, &ptext, "rup-i2", "RupIndep2", "independent base");
+    let i1 = batch_fact(&mut store, &pid, &ptext, "rup-i1", "RupIndep1", "independent dependent");
+    edge(&mut store, &i1, &i2, "depends_on");
+
+    let as_of = "2026-02-01";
+    let explain_at = |id: &str| -> (String, crate::facts::truth::ResolutionCompleteness) {
+        let (response, _c, completeness) = explain::explain_fact_counted(&store, &projects(), &explain::ExplainRequest {
+            fact_id: Some(id.into()), subject: None, predicate: None, query: None,
+            as_of: Some(as_of.into()), scope: None,
+        }).unwrap();
+        (response.belief_status.unwrap_or_else(|| "<none>".into()), completeness)
+    };
+
+    let (t_status, t_completeness) = explain_at(&t);
+    assert_eq!(t_status, "needs_recheck", "correction target is fail-closed, never active");
+    assert_eq!(t_completeness, crate::facts::truth::ResolutionCompleteness::DepthExceeded,
+        "the truncation is observable end-to-end");
+    assert_eq!(explain_at(&c2).0, "needs_recheck", "restored dependent degrades through the winner");
+    assert_eq!(explain_at(&x).0, "needs_recheck", "contradiction peer is uncertain symmetrically");
+    assert_eq!(explain_at(&ring).0, "needs_recheck", "ring mate degrades through the cycle exactly once");
+    // C1's own truth is intact: uncertainty of its correction TARGET never
+    // flows backwards into the corrector.
+    assert_eq!(explain_at(&c1).0, "active", "upstream corrector stays healthy");
+    assert_eq!(explain_at(&i1).0, "active", "independent component unaffected");
+    assert_eq!(explain_at(&i2).0, "active", "independent component unaffected");
+}
+
+/// C1 multi-winner restoration: when a superseded premise's value is carried
+/// by TWO tied same-value winners, one conclusively healthy carrier is enough
+/// — the dependent stays active and correction exact. But when every
+/// conclusive carrier is dead and the only remaining carriers are uncertain,
+/// the dependent itself is unverifiable: it degrades fail-closed and the
+/// correction target becomes `needs_recheck`, NEVER the active answer an
+/// inert-corrector evaluation would resurrect.
+///
+/// The tied winners are constructed through case-variant scopes: `staging`
+/// and `STAGING` are distinct durable claim slots (so neither write folds
+/// into the other and each row wins its own timeline), while scoped reads
+/// match scopes case-insensitively — both rows are visible, both carry the
+/// exact-scope dominance override at equal valid time and authority, so
+/// they tie as logical-slot winners in the `staging` read. Winner W_b's
+/// premises sit behind a hub wide enough to overflow the closure row budget
+/// (targeted reads truncate, W_b is uncertain) yet narrow enough that the
+/// full-table per-root dependency budget still evaluates exactly.
+#[test]
+fn multi_winner_restoration_preserves_healthy_winner_and_degrades_when_none_survive() {
+    // variant a: one healthy winner + one truncated winner.
+    // variant b: one revoked-premise dead winner + one truncated winner.
+    for variant in ["a", "b"] {
+        let (_dir, mut store) = test_store();
+        imp(&mut store, entry("mw-batch", "a", "alpha", "2026-01-01"), "Batch multi-winner evidence.");
+        let (pid, ptext) = passage(&store, "mw-batch");
+
+        // The superseded premise chain in the global slot: Paris Jan1,
+        // Berlin Jan2 — the Paris value then returns ONLY through the two
+        // tied scoped winners at Jan 3.
+        let p1 = write_grounded(&mut store, "mw-p1", "mw-p1", "MwCity", "lives_in", "Paris",
+            "single", "2026-01-01", "2026-01-01");
+        write_grounded(&mut store, "mw-p2", "mw-p2", "MwCity", "lives_in", "Berlin",
+            "single", "2026-01-02", "2026-01-02");
+        let wa = write_grounded_scoped(&mut store, "mw-wa", "mw-wa", "MwCity", "lives_in", "Paris",
+            "single", "2026-01-03", "2026-01-03", "staging");
+        let wb = write_grounded_scoped(&mut store, "mw-wb", "mw-wb", "MwCity", "lives_in", "Paris",
+            "single", "2026-01-03", "2026-01-03", "STAGING");
+
+        // Dependent relies on the superseded global Paris premise; the
+        // dependent corrects the target.
+        let t = batch_fact(&mut store, &pid, &ptext, "mw-t", "MwTarget", "contested claim");
+        let c = batch_fact(&mut store, &pid, &ptext, "mw-c", "MwCorrector", "correction");
+        edge(&mut store, &c, &p1, "depends_on");
+        edge(&mut store, &c, &t, "corrects");
+
+        // Winner W_b depends on one hub that fans out to 250 leaf premises:
+        // deep enough in ROWS to overflow the targeted closure budget (T+C+
+        // slot rows+hub+Q exceed 256 together with the leaf frontier) while
+        // the full-table per-root traversal stays inside its own budget, so
+        // the truncation — and with it W_b's uncertainty — is specific to
+        // closure-narrowed reads.
+        let hub = batch_fact(&mut store, &pid, &ptext, "mw-hub", "MwHub", "hub foundation");
+        edge(&mut store, &wb, &hub, "depends_on");
+        for i in 0..250 {
+            let name = format!("MwLeaf{i}");
+            let leaf = batch_fact(&mut store, &pid, &ptext, &format!("mw-x{i}"), &name, "leaf foundation");
+            edge(&mut store, &hub, &leaf, "depends_on");
+        }
+        if variant == "b" {
+            // Winner W_a is conclusively dead: its only premise's evidence
+            // is revoked — degraded exactly, never uncertain. The premise
+            // sits one depth hop CLOSER than the leaf frontier, so the
+            // wholesale breadth rejection cannot sweep it into uncertainty.
+            let q = write_grounded_scoped(&mut store, "mw-q", "mw-q", "MwCity", "zoning", "industrial",
+                "single", "2026-01-01", "2026-01-01", "staging");
+            edge(&mut store, &wa, &q, "depends_on");
+            revoke(&store, "mw-q", "alpha").unwrap();
+        }
+
+        let as_of = "2026-02-01";
+        let explain_at = |id: &str, scope: &str| -> String {
+            explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+                fact_id: Some(id.into()), subject: None, predicate: None, query: None,
+                as_of: Some(as_of.into()), scope: Some(scope.into()),
+            }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
+        };
+        if variant == "a" {
+            // The conclusively healthy winner preserves the restoration:
+            // the dependent stays active and the correction lands exactly.
+            assert_eq!(explain_at(&c, "staging"), "active",
+                "healthy carrier keeps the restored dependent active");
+            assert_eq!(explain_at(&t, "staging"), "superseded",
+                "correction exact despite the truncated twin winner");
+        } else {
+            // No conclusive carrier survives: the dependent is unverifiable
+            // and the correction target is fail-closed — never active.
+            assert_eq!(explain_at(&c, "staging"), "needs_recheck",
+                "dead+uncertain carriers make the dependent unverifiable");
+            assert_eq!(explain_at(&t, "staging"), "needs_recheck",
+                "target degrades fail-closed, NEVER active");
+        }
+        // The full-table read is exact in both variants: winner W_b is
+        // conclusively healthy there, so the correction lands — and the
+        // truncated targeted read never disagrees in the unsafe direction.
+        let rows = search_facts(&store, &projects(), "MwTarget", as_of, "staging", true, 50).unwrap();
+        let hit = rows.facts.iter().find(|h| h.fact_id == t);
+        assert!(hit.is_none_or(|h| h.status != "active"),
+            "full-table search never shows the target active: {:?}", hit.map(|h| h.status.as_str()));
+    }
+}
+
+/// C6: combined-graph deterministic differential reference test. One small
+/// deterministic graph mixes every truth-maintenance feature at once —
+/// singleton replacement and restoration, a scoped staging override,
+/// depends_on, corrects, contradicts, a dependency cycle and evidence
+/// revocation — and an explicit hand-derived reference table pins the exact
+/// effective status of every fact in every read scope. All three consumer
+/// surfaces (full-table search, targeted explain, targeted profiles) must
+/// agree with the reference and with each other, and a second truncated
+/// arrangement enforces the conservative safety invariant: closure-narrowed
+/// reads never activate what complete evaluation suppresses.
+#[test]
+fn combined_reference_graph_equivalence() {
+    let as_of = "2026-02-01";
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("cg-batch", "a", "alpha", "2026-01-01"), "Batch combined graph evidence.");
+    let (pid, ptext) = passage(&store, "cg-batch");
+
+    // Singleton replacement + restoration in the global city slot, with a
+    // staging-scope override at exactly the restoration instant: in scoped
+    // staging reads the staging Berlin row dominates the global Paris row
+    // (equal valid time, scope specificity tiebreaks), so the restored value
+    // is staging-local truth only.
+    let p1 = write_grounded(&mut store, "cg-p1", "cg-p1", "CgCity", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    let p2 = write_grounded(&mut store, "cg-p2", "cg-p2", "CgCity", "lives_in", "Berlin",
+        "single", "2026-01-02", "2026-01-02");
+    let p3 = write_grounded(&mut store, "cg-p3", "cg-p3", "CgCity", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03");
+    let sb = write_grounded_scoped(&mut store, "cg-sb", "cg-sb", "CgCity", "lives_in", "Berlin",
+        "single", "2026-01-03", "2026-01-03", "staging");
+
+    // Dependency chain: D relies on the superseded premise; corrector C
+    // relies on D and corrects T.
+    let d = batch_fact(&mut store, &pid, &ptext, "cg-d", "CgDep", "depends on city");
+    let t = batch_fact(&mut store, &pid, &ptext, "cg-t", "CgTarget", "contested claim");
+    let c = batch_fact(&mut store, &pid, &ptext, "cg-c", "CgCorr", "correction");
+    edge(&mut store, &d, &p1, "depends_on");
+    edge(&mut store, &c, &d, "depends_on");
+    edge(&mut store, &c, &t, "corrects");
+
+    // Healthy contradiction pair and healthy dependency cycle.
+    let x = batch_fact(&mut store, &pid, &ptext, "cg-x", "CgX", "claim x");
+    let y = batch_fact(&mut store, &pid, &ptext, "cg-y", "CgY", "claim y");
+    edge(&mut store, &x, &y, "contradicts");
+    let r1 = batch_fact(&mut store, &pid, &ptext, "cg-r1", "CgR1", "ring one");
+    let r2 = batch_fact(&mut store, &pid, &ptext, "cg-r2", "CgR2", "ring two");
+    edge(&mut store, &r1, &r2, "depends_on");
+    edge(&mut store, &r2, &r1, "depends_on");
+
+    // Evidence revocation: DQ's premise evidence is withdrawn.
+    let q = write_grounded(&mut store, "cg-q", "cg-q", "CgQSubj", "zoning", "industrial",
+        "single", "2026-01-01", "2026-01-01");
+    let dq = batch_fact(&mut store, &pid, &ptext, "cg-dq", "CgDQ", "needs zoning");
+    edge(&mut store, &dq, &q, "depends_on");
+    revoke(&store, "cg-q", "alpha").unwrap();
+
+    // The explicit reference table: hand-derived effective status per fact
+    // per read scope. Scope sensitivity is exact: the staging override makes
+    // the restored value unavailable there, cascading stale truth through D
+    // into C, inerting the correction and leaving T active — while every
+    // scope-independent component (contradiction, cycle, revocation) is
+    // invariant across scopes.
+    let table: Vec<(&String, &str, &str, &str, &str)> = vec![
+        // (fact, subject query, "", "prod", "staging")
+        (&p1, "CgCity", "superseded", "superseded", "superseded"),
+        (&p2, "CgCity", "superseded", "superseded", "superseded"),
+        (&p3, "CgCity", "active", "active", "scoped_overridden"),
+        (&sb, "CgCity", "active", "<skip>", "active"),
+        (&d, "CgDep", "active", "active", "stale_dependency"),
+        (&c, "CgCorr", "active", "active", "stale_dependency"),
+        (&t, "CgTarget", "superseded", "superseded", "active"),
+        (&x, "CgX", "conflicted", "conflicted", "conflicted"),
+        (&y, "CgY", "conflicted", "conflicted", "conflicted"),
+        (&r1, "CgR1", "active", "active", "active"),
+        (&r2, "CgR2", "active", "active", "active"),
+        (&dq, "CgDQ", "needs_recheck", "needs_recheck", "needs_recheck"),
+    ];
+    for (fact, subject, unscoped, prod, staging) in &table {
+        for (scope, expected) in [("", unscoped), ("prod", prod), ("staging", staging)] {
+            if *expected == "<skip>" {
+                continue;
+            }
+            // Targeted explain matches the reference exactly.
+            let status = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+                fact_id: Some((*fact).clone()), subject: None, predicate: None, query: None,
+                as_of: Some(as_of.into()), scope: Some((*scope).into()),
+            }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+            assert_eq!(&status, expected, "explain fact {fact} scope {scope:?}");
+            // Full-table search agrees: superseded rows are collapsed out of
+            // the row surface, everything else carries exactly the reference
+            // status.
+            let rows = search_facts(&store, &projects(), subject, as_of, scope, true, 80).unwrap();
+            let hit = rows.facts.iter().find(|h| h.fact_id == **fact);
+            if matches!(*expected, "superseded" | "scoped_overridden") {
+                // Collapsed and scope-dominated rows are never visible
+                // beliefs in this read, and certainly never active.
+                assert!(hit.is_none_or(|h| h.status != "active"),
+                    "search never activates suppressed fact {fact} in scope {scope:?}");
+            } else if let Some(hit) = hit {
+                assert_eq!(hit.status, *expected, "search fact {fact} scope {scope:?}");
+            }
+            // Targeted profiles agree through the presence contract: active
+            // and inspectable degraded rows surface, collapsed or conflicted
+            // rows never do.
+            let prof = profile::build_entity_profiles(&store, &projects(), subject, as_of, scope, true, 80).unwrap();
+            let present = prof.entity_profiles.iter().flat_map(|e| &e.categories)
+                .flat_map(|cat| &cat.items).any(|item| item.fact_id == **fact);
+            let expect_present = matches!(*expected, "active" | "needs_recheck" | "stale_dependency");
+            assert_eq!(present, expect_present, "profile presence fact {fact} scope {scope:?}");
+        }
+    }
+
+    // Conservative safety invariant on truncated graphs: a corrector whose
+    // restoration chain carries an over-depth dependency tail is exact in
+    // the full-table read (target superseded) while the closure-narrowed
+    // targeted read degrades fail-closed — and NEVER activates the target
+    // that complete evaluation suppresses.
+    let (_d2, mut store2) = test_store();
+    let (t2, _c2) = {
+        imp(&mut store2, entry("cg2-batch", "a", "alpha", "2026-01-01"), "Batch truncation evidence.");
+        let (pid2, ptext2) = passage(&store2, "cg2-batch");
+        let t2 = batch_fact(&mut store2, &pid2, &ptext2, "cg2-t", "Cg2Target", "contested claim");
+        let q1 = write_grounded(&mut store2, "cg2-p1", "cg2-p1", "Cg2City", "lives_in", "Paris",
+            "single", "2026-01-01", "2026-01-01");
+        write_grounded(&mut store2, "cg2-p2", "cg2-p2", "Cg2City", "lives_in", "Berlin",
+            "single", "2026-01-02", "2026-01-02");
+        let q3 = write_grounded(&mut store2, "cg2-p3", "cg2-p3", "Cg2City", "lives_in", "Paris",
+            "single", "2026-01-03", "2026-01-03");
+        let c2 = batch_fact(&mut store2, &pid2, &ptext2, "cg2-c", "Cg2Corr", "correction");
+        edge(&mut store2, &c2, &q1, "depends_on");
+        edge(&mut store2, &c2, &t2, "corrects");
+        // Wide dependency fan-out off the restoration winner through one
+        // hub: the leaf frontier overflows the closure row budget (targeted
+        // reads truncate) while the full-table per-root dependency budget
+        // still evaluates exactly — truncation-specific uncertainty.
+        let hub2 = batch_fact(&mut store2, &pid2, &ptext2, "cg2-hub", "Cg2Hub", "hub foundation");
+        edge(&mut store2, &q3, &hub2, "depends_on");
+        for i in 0..251 {
+            let name = format!("Cg2Leaf{i}");
+            let leaf = batch_fact(&mut store2, &pid2, &ptext2, &format!("cg2-x{i}"), &name, "leaf foundation");
+            edge(&mut store2, &hub2, &leaf, "depends_on");
+        }
+        (t2, c2)
+    };
+    // Complete evaluation: the full-table search view never activates the
+    // corrected target.
+    let full_rows = search_facts(&store2, &projects(), "Cg2Target", as_of, "", true, 50).unwrap();
+    let full_hit = full_rows.facts.iter().find(|h| h.fact_id == t2);
+    assert!(full_hit.is_none_or(|h| h.status != "active"), "complete evaluation never activates the target");
+    // Truncated targeted reads degrade but NEVER activate it either: the
+    // conservative invariant in both directions of the depth budget.
+    for scope in ["", "prod", "staging"] {
+        let status = explain::explain_fact(&store2, &projects(), &explain::ExplainRequest {
+            fact_id: Some(t2.clone()), subject: None, predicate: None, query: None,
+            as_of: Some(as_of.into()), scope: Some(scope.into()),
+        }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+        assert_ne!(status, "active", "truncated read in scope {scope:?} never activates the target: {status}");
+    }
+}

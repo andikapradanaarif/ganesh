@@ -315,38 +315,129 @@ impl<'a> EvalCtx<'a> {
     }
 }
 
-/// Slot helpers over one fixed active-winner arrangement.
-struct SlotView<'a> {
-    ctx: &'a EvalCtx<'a>,
+/// One multi-winner restoration uncertainty group: the dependent's
+/// restoration is unverifiable only when EVERY carrier of the restored value
+/// is uncertain — a single conclusively healthy carrier preserves it.
+struct UncertaintyRestoreGroup<'a> {
+    dependent: &'a str,
+    remaining: usize,
+}
+
+/// Drain the uncertainty queue once: stored-edge adjacency plus restoration
+/// group decrements. A node enters `uncertain` at most once over the whole
+/// evaluation, so it is pushed and popped at most once ACROSS ALL DRAINS —
+/// total adjacency examinations stay strictly linear in the edge count no
+/// matter how many times the fixpoint re-seeds the same queue. Group
+/// decrements count as edge visits: one per (winner, group) incidence,
+/// itself bounded by the restoration structure's total size.
+fn drain_uncertainty<'a>(
+    queue: &mut VecDeque<&'a str>,
+    uncertain: &mut HashSet<&'a str>,
+    affected_by: &HashMap<&'a str, Vec<&'a str>>,
+    winner_groups: &HashMap<&'a str, Vec<usize>>,
+    restore_groups: &mut [UncertaintyRestoreGroup<'a>],
+    visits: &mut usize,
+) {
+    while let Some(id) = queue.pop_front() {
+        for &affected in affected_by.get(id).into_iter().flatten() {
+            *visits += 1;
+            if uncertain.insert(affected) {
+                queue.push_back(affected);
+            }
+        }
+        for &group_idx in winner_groups.get(id).into_iter().flatten() {
+            *visits += 1;
+            let group = &mut restore_groups[group_idx];
+            if group.remaining > 0 {
+                group.remaining -= 1;
+                if group.remaining == 0 && uncertain.insert(group.dependent) {
+                    queue.push_back(group.dependent);
+                }
+            }
+        }
+    }
+}
+
+/// The effective resolution of one `depends_on` premise within a read: the
+/// ONE classification shared by dependency partitioning, stale-premise
+/// alerts and restoration-aware uncertainty propagation, so no two graph
+/// consumers can ever disagree about what a premise currently means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PremiseResolution<'a> {
+    /// The premise is itself an effective dominant winner of its slot in
+    /// this read scope — a direct dependency on the premise row.
+    Direct(&'a str),
+    /// The premise is inactive or scope-overridden, but its object value is
+    /// currently carried by these dominant same-value slot winners (sorted,
+    /// deduplicated) — the dependent logically relies on the carriers.
+    Restored(Vec<&'a str>),
+    /// Another object value dominates the premise's slot — the premise is
+    /// stale truth (e.g. staging `Berlin` overriding global `Paris`).
+    Superseded,
+    /// The premise cannot bear truth here at all: missing, inactive,
+    /// multi-valued-and-inactive, or outside the read's scope applicability.
+    Unavailable,
+}
+
+/// Slot helpers over one fixed active-winner arrangement. Two lifetimes:
+/// `'c` is the borrow of the evaluation context, `'a` the underlying fact
+/// rows — resolution winners are fact-row references, so they remain usable
+/// after the view itself is dropped (the uncertainty pass precomputes
+/// restoration links, then mutates the uncertainty set the view borrowed).
+struct SlotView<'c, 'a> {
+    ctx: &'c EvalCtx<'a>,
     active_slots: HashMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
 }
 
-impl<'a> SlotView<'a> {
-    /// The premise is superseded when a DIFFERENT fact is the current active
-    /// winner of its logical slot. Only singleton slots supersede.
-    fn slot_superseded(&self, fact_id: &str) -> bool {
-        let Some(fact) = self.ctx.facts.get(fact_id) else { return false };
-        if fact.slot_cardinality != "single" {
-            return false;
+impl<'c, 'a> SlotView<'c, 'a> {
+    /// Active winners per read-visible slot over the node set the given
+    /// activity oracle admits — a corrected, uncertain or inactive row is
+    /// never a current winner. In scoped reads the winners are narrowed to
+    /// the dominant rows by `dominance_key` (valid time, authority, then
+    /// scope specificity), so a staging override ejects the global base row
+    /// from the winner set even though both remain individually active.
+    fn build(ctx: &'c EvalCtx<'a>, is_active: impl Fn(&str) -> bool) -> Self {
+        let mut active_slots: HashMap<_, Vec<_>> = HashMap::new();
+        for fact in ctx.facts.values() {
+            if fact.slot_cardinality == "single" && is_active(&fact.fact_id) {
+                active_slots
+                    .entry(ctx.slot_key(fact))
+                    .or_default()
+                    .push(fact.fact_id.as_str());
+            }
         }
-        self.active_slots
-            .get(&self.ctx.slot_key(fact))
-            .is_some_and(|winners| winners.iter().any(|id| *id != fact_id))
+        if !ctx.scope.is_empty() {
+            for winners in active_slots.values_mut() {
+                let dominance = |id: &str| super::truth::dominance_key(ctx.facts[id], ctx.scope);
+                let best = winners.iter().map(|id| dominance(id)).max();
+                winners.retain(|id| Some(dominance(id)) == best);
+            }
+        }
+        SlotView { ctx, active_slots }
     }
 
-    /// Active winners of the premise's logical slot carrying the SAME object
-    /// identity — the rows through which an inactive superseded premise's
-    /// value is currently restored. Empty when the value is not restored.
-    fn restoration_winners(&self, premise_id: &str) -> Vec<&'a str> {
-        let Some(premise) = self.ctx.facts.get(premise_id) else { return Vec::new() };
-        if premise.slot_cardinality != "single" {
-            return Vec::new();
+    /// The ONE effective resolution of a `depends_on` premise edge in this
+    /// read. A premise counts as direct only when it is BOTH active AND a
+    /// dominant winner of its slot here — an active global row ejected by a
+    /// staging override is not direct truth in the staging read, it is
+    /// superseded (or restored through the overriding same-value winner).
+    fn resolve_premise(&self, edge: &'a FactEdgeRow, is_active: impl Fn(&str) -> bool) -> PremiseResolution<'a> {
+        if !edge_applies_in_scope(self.ctx.scope, edge) {
+            return PremiseResolution::Unavailable;
         }
-        let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
-        let mut out: Vec<&'a str> = self.active_slots
-            .get(&self.ctx.slot_key(premise))
-            .map(|winners| {
-                winners.iter().filter(|id| **id != premise_id).filter_map(|id| {
+        let to = edge.to_fact_id.as_str();
+        let Some(fact) = self.ctx.facts.get(to) else { return PremiseResolution::Unavailable };
+        if fact.slot_cardinality != "single" {
+            return if is_active(to) { PremiseResolution::Direct(to) } else { PremiseResolution::Unavailable };
+        }
+        let winners = self.active_slots.get(&self.ctx.slot_key(fact));
+        if is_active(to) && winners.is_some_and(|w| w.contains(&to)) {
+            return PremiseResolution::Direct(to);
+        }
+        let premise_key = super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
+        let mut same_value: Vec<&'a str> = winners
+            .map(|w| {
+                w.iter().filter(|id| **id != to).filter_map(|id| {
                     self.ctx.facts.get(id).and_then(|winner| {
                         (super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key)
                             .then_some(winner.fact_id.as_str())
@@ -354,26 +445,15 @@ impl<'a> SlotView<'a> {
                 }).collect()
             })
             .unwrap_or_default();
-        out.sort_unstable();
-        out
-    }
-
-    /// The slot's current active winner object-matches the given premise.
-    fn slot_winner_same_value(&self, premise_id: &str) -> bool {
-        let Some(premise) = self.ctx.facts.get(premise_id) else { return false };
-        if premise.slot_cardinality != "single" {
-            return false;
+        same_value.sort_unstable();
+        same_value.dedup();
+        if !same_value.is_empty() {
+            PremiseResolution::Restored(same_value)
+        } else if winners.is_some_and(|w| !w.is_empty()) {
+            PremiseResolution::Superseded
+        } else {
+            PremiseResolution::Unavailable
         }
-        let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
-        self.active_slots
-            .get(&self.ctx.slot_key(premise))
-            .is_some_and(|winners| {
-                winners.iter().filter(|id| **id != premise_id).any(|id| {
-                    self.ctx.facts.get(id).is_some_and(|winner| {
-                        super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key
-                    })
-                })
-            })
     }
 }
 
@@ -476,23 +556,7 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
 
     // Active winners per read-visible slot over the same node set the subgraph
     // uses — a corrected or inactive row is never a current winner.
-    let mut active_slots: HashMap<_, Vec<_>> = HashMap::new();
-    for fact in ctx.facts.values() {
-        if fact.slot_cardinality == "single" && is_active(&fact.fact_id) {
-            active_slots
-                .entry(ctx.slot_key(fact))
-                .or_default()
-                .push(fact.fact_id.as_str());
-        }
-    }
-    if !ctx.scope.is_empty() {
-        for winners in active_slots.values_mut() {
-            let dominance = |id: &str| super::truth::dominance_key(ctx.facts[id], ctx.scope);
-            let best = winners.iter().map(|id| dominance(id)).max();
-            winners.retain(|id| Some(dominance(id)) == best);
-        }
-    }
-    let slots = SlotView { ctx, active_slots };
+    let slots = SlotView::build(ctx, is_active);
 
     // Partition depends_on edges of active sources into condensed-graph
     // edges and external premises. Value restoration is routed THROUGH the
@@ -508,7 +572,7 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
     let mut externals: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut restore_groups: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
     let mut restore_edges: HashSet<(&str, &str)> = HashSet::new();
-    let mut unavailable = HashSet::new();
+    let mut stale_externals: HashSet<(&str, &str)> = HashSet::new();
     let mut direct_edges: HashSet<(&str, &str)> = HashSet::new();
     for (from, edge_list) in &ctx.depends_on_by_from {
         if !is_active(from) {
@@ -519,39 +583,40 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
             if to == *from {
                 continue;
             }
-            // A dependency still requires its premise when the premise
-            // is outside the read's scope. It cannot be restored by a slot
-            // winner or counted as a superseded premise.
-            if !edge_applies_in_scope(ctx.scope, edge) {
-                unavailable.insert((*from, to));
-                externals.entry(from).or_default().push(to);
-                continue;
-            }
-            if is_active(to) {
-                adj.entry(from).or_default().push(to);
-                direct_edges.insert((*from, to));
-                continue;
-            }
-            let winners = if slots.slot_superseded(to) { slots.restoration_winners(to) } else { Vec::new() };
-            if winners.is_empty() {
-                externals.entry(from).or_default().push(to);
-            } else {
-                for winner in &winners {
-                    if *winner == *from {
-                        continue;
+            match slots.resolve_premise(edge, is_active) {
+                PremiseResolution::Direct(to) => {
+                    adj.entry(from).or_default().push(to);
+                    direct_edges.insert((*from, to));
+                }
+                PremiseResolution::Restored(winners) => {
+                    for winner in &winners {
+                        if *winner == *from {
+                            continue;
+                        }
+                        adj.entry(from).or_default().push(*winner);
+                        // A restoration edge must never mask an independent
+                        // DIRECT depends_on edge to the same winner: when the
+                        // dependent relies on the winner in its own right, the
+                        // winner's quality is worst-of conjunctive like any
+                        // other premise, not best-of across the tie group.
+                        if winners.len() > 1 && !direct_edges.contains(&(*from, *winner)) {
+                            restore_edges.insert((*from, *winner));
+                        }
                     }
-                    adj.entry(from).or_default().push(*winner);
-                    // A restoration edge must never mask an independent
-                    // DIRECT depends_on edge to the same winner: when the
-                    // dependent relies on the winner in its own right, the
-                    // winner's quality is worst-of conjunctive like any
-                    // other premise, not best-of across the tie group.
-                    if winners.len() > 1 && !direct_edges.contains(&(*from, *winner)) {
-                        restore_edges.insert((*from, *winner));
+                    if winners.len() > 1 {
+                        restore_groups.entry(from).or_default().push(winners);
                     }
                 }
-                if winners.len() > 1 {
-                    restore_groups.entry(from).or_default().push(winners);
+                PremiseResolution::Superseded => {
+                    stale_externals.insert((*from, to));
+                    externals.entry(from).or_default().push(to);
+                }
+                PremiseResolution::Unavailable => {
+                    // A dependency still requires its premise when the premise
+                    // is outside the read's scope, missing or inactive. It
+                    // cannot be restored by a slot winner or counted as a
+                    // superseded premise — dead, never merely stale.
+                    externals.entry(from).or_default().push(to);
                 }
             }
         }
@@ -624,10 +689,10 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
             for target in externals.get(member).into_iter().flatten() {
                 // Restored premises never reach this table — they were
                 // routed through their winners — so a superseded external is
-                // exactly a slot loser whose value did not return.
-                let quality = if unavailable.contains(&(*member, *target)) {
-                    PremiseQuality::Dead
-                } else if slots.slot_superseded(target) {
+                // exactly a slot loser whose value did not return. The
+                // quality recorded at partition time is authoritative: the
+                // ONE shared resolution, never re-derived downstream.
+                let quality = if stale_externals.contains(&(*member, *target)) {
                     PremiseQuality::Stale
                 } else {
                     PremiseQuality::Dead
@@ -716,17 +781,17 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
             status.insert((*member).to_string(), node_status);
         }
     }
-    // Stale-premise alert surface: slot-superseded inactive premises of
-    // stale dependents.
+    // Stale-premise alert surface: premises of stale dependents whose ONE
+    // shared resolution is exactly `Superseded` — a different value
+    // dominates the slot in this read scope. Restored or unavailable
+    // premises never alert: restoration means the value survived, and an
+    // unavailable premise is dead truth rather than outdated truth.
     for (fact_id, node_status) in &status {
         if *node_status != NodeStatus::StaleDependency {
             continue;
         }
         for edge in ctx.depends_on_by_from.get(fact_id.as_str()).into_iter().flatten() {
-            let target = edge.to_fact_id.as_str();
-            if edge_applies_in_scope(ctx.scope, edge)
-                && !is_active(target) && slots.slot_superseded(target) && !slots.slot_winner_same_value(target)
-            {
+            if matches!(slots.resolve_premise(edge, is_active), PremiseResolution::Superseded) {
                 stale_premises.insert(edge.to_fact_id.clone());
             }
         }
@@ -902,16 +967,64 @@ pub(crate) fn evaluate_edges(
             _ => {}
         }
     }
-    let mut queue: VecDeque<&str> = ctx.uncertain.iter().copied().collect();
-    let mut uncertainty_edge_visits = 0;
-    while let Some(id) = queue.pop_front() {
-        for &affected in affected_by.get(id).into_iter().flatten() {
-            uncertainty_edge_visits += 1;
-            if ctx.uncertain.insert(affected) {
-                queue.push_back(affected);
+
+    // Restoration-aware uncertainty links. The POTENTIAL winner arrangement
+    // (pure evidence/time activity, before uncertainty excludes winners) is
+    // what determines which carriers a superseded premise's value flows
+    // through: when every carrier is uncertain, the restoration — and with
+    // it the dependent — is unverifiable even though no stored edge ever
+    // names the winner directly. A sole winner links like an ordinary edge;
+    // a multi-winner tie is a conjunctive-uncertainty group: the dependent
+    // becomes uncertain only when EVERY carrier is uncertain, because one
+    // conclusively healthy carrier preserves the restoration.
+    let mut potential_restorations: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
+    {
+        let potential_slots = SlotView::build(&ctx, |id| ctx.active_at(id));
+        for (from, edge_list) in &ctx.depends_on_by_from {
+            if !ctx.may_be_active(from) {
+                continue;
+            }
+            for edge in edge_list {
+                if !edge_applies_in_scope(scope, edge) {
+                    continue;
+                }
+                if let PremiseResolution::Restored(winners) = potential_slots.resolve_premise(edge, |id| ctx.active_at(id)) {
+                    potential_restorations.entry(*from).or_default().push(winners);
+                }
             }
         }
     }
+    let mut unc_restore_groups: Vec<UncertaintyRestoreGroup> = Vec::new();
+    let mut winner_groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (from, groups) in &potential_restorations {
+        for winners in groups {
+            if winners.len() == 1 {
+                affected_by.entry(winners[0]).or_default().push(*from);
+            } else {
+                let idx = unc_restore_groups.len();
+                unc_restore_groups.push(UncertaintyRestoreGroup { dependent: from, remaining: winners.len() });
+                for winner in winners {
+                    winner_groups.entry(winner).or_default().push(idx);
+                }
+            }
+        }
+    }
+
+    // Breadth-first uncertainty propagation. Every node enters the
+    // uncertainty set at most once, so it is pushed and popped at most once
+    // across ALL drains of this queue (initial plus post-fixpoint
+    // re-drains): total edge examinations over the whole evaluation stay
+    // strictly linear in the adjacency size.
+    let mut queue: VecDeque<&str> = ctx.uncertain.iter().copied().collect();
+    let mut uncertainty_edge_visits = 0;
+    drain_uncertainty(
+        &mut queue,
+        &mut ctx.uncertain,
+        &affected_by,
+        &winner_groups,
+        &mut unc_restore_groups,
+        &mut uncertainty_edge_visits,
+    );
 
     // Pre-index corrects edges by target once — the oscillation halt and
     // the per-round graph construction otherwise rescan the full edge list
@@ -945,14 +1058,23 @@ pub(crate) fn evaluate_edges(
     // truth degrade fail-closed while contradiction endpoints keep their
     // own status — convergence in non-pathological graphs is monotone and
     // fast because endpoints never degrade from their own confliction.
-    let mut corrected: HashSet<String> = HashSet::new();
-    let mut contradicted: HashSet<String> = HashSet::new();
-    let mut history: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
-    let mut rounds = 0usize;
-    let max_rounds = MAX_EDGE_DEPTH + 2;
     let mut depth_exceeded_any = false;
     let mut breadth_exceeded_any = false;
-    let (final_status, stale_premises, final_contradicted, non_convergent) = loop {
+    let mut non_convergent_any = false;
+    // Outer restoration-uncertainty loop: the fixpoint can expose dependents
+    // whose multi-winner restoration degraded because every CONCLUSIVE
+    // carrier is dead while the only remaining carriers are uncertain —
+    // that hybrid state means the dependent itself is unverifiable. Each
+    // pass either terminates or adds at least one node to the monotone
+    // uncertainty set, so the loop is bounded by the node count; the BFS
+    // re-drains the same queue and never revisits an edge.
+    let (final_status, stale_premises, final_contradicted, corrected) = loop {
+        let mut corrected: HashSet<String> = HashSet::new();
+        let mut contradicted: HashSet<String> = HashSet::new();
+        let mut history: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
+        let mut rounds = 0usize;
+        let max_rounds = MAX_EDGE_DEPTH + 2;
+        let (round_status, round_stale, round_contra, non_convergent) = loop {
         rounds += 1;
         let mut conflicted_input = temporal_conflicted.clone();
         conflicted_input.extend(contradicted.iter().cloned());
@@ -1091,6 +1213,44 @@ pub(crate) fn evaluate_edges(
         history.push((corrected.clone(), contradicted.clone()));
         corrected = next;
         contradicted = round_contradicted;
+        };
+        non_convergent_any |= non_convergent;
+
+        // Hybrid restoration uncertainty: a dependent whose restoration
+        // degraded inside eval_depends (no conclusive carrier survived, so
+        // it could not reach Active) but whose POTENTIAL carriers include an
+        // uncertain winner is itself unverifiable — the surviving carrier
+        // may turn out healthy once its own slice loads. Seed it into the
+        // uncertainty set, drain the same BFS queue (each node pops at most
+        // once across all drains, preserving the linear bound), and re-run
+        // the fixpoint against the enlarged uncertainty set.
+        let mut seeded = false;
+        for (from, groups) in &potential_restorations {
+            if !ctx.facts.contains_key(*from) {
+                continue;
+            }
+            if matches!(round_status.get(*from), Some(NodeStatus::Active)) {
+                continue;
+            }
+            let has_uncertain_carrier = groups
+                .iter()
+                .any(|winners| winners.iter().any(|winner| ctx.uncertain.contains(*winner)));
+            if has_uncertain_carrier && ctx.uncertain.insert(*from) {
+                queue.push_back(*from);
+                seeded = true;
+            }
+        }
+        if !seeded {
+            break (round_status, round_stale, round_contra, corrected);
+        }
+        drain_uncertainty(
+            &mut queue,
+            &mut ctx.uncertain,
+            &affected_by,
+            &winner_groups,
+            &mut unc_restore_groups,
+            &mut uncertainty_edge_visits,
+        );
     };
 
     let mut status_overrides = HashMap::new();
@@ -1112,7 +1272,7 @@ pub(crate) fn evaluate_edges(
         contradicted: final_contradicted,
         corrected,
         stale_premises,
-        non_convergent,
+        non_convergent: non_convergent_any,
         depth_exceeded: depth_exceeded_any,
         breadth_exceeded: breadth_exceeded_any,
         uncertainty_edge_visits,

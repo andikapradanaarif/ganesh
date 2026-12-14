@@ -168,7 +168,13 @@ pub(crate) struct VerificationReport {
     pub mcp_verified: usize,
     pub identity_matches: usize,
     pub invalid_items: usize,
-    pub transport_errors: usize,
+    /// Citation-open transport/decode failures ONLY: a search or explain
+    /// adapter failure never lands here — attribution is exact, so a flaky
+    /// read adapter can never masquerade as broken citation evidence.
+    pub citation_transport_errors: usize,
+    /// Search/explain read-adapter transport/decode failures, recorded
+    /// through `record_adapter_transport_error` — never citation opens.
+    pub adapter_transport_errors: usize,
     /// Physical adapter opens performed: one per unique token actually
     /// fetched. Logical `citation_references` counts every emitted reference
     /// including cache-reused ones, so on valid runs references >= items
@@ -229,7 +235,14 @@ pub(crate) fn gate_verdict(content_failed: bool, verification: VerificationStatu
 
 impl VerificationReport {
     pub(crate) fn record_adapter_transport_error(&mut self) {
-        self.transport_errors += 1;
+        self.adapter_transport_errors += 1;
+    }
+
+    /// Total transport interference across both channels: the gate verdict
+    /// cares that the run was interfered with, the split counters care
+    /// about WHERE.
+    pub(crate) fn total_transport_errors(&self) -> usize {
+        self.citation_transport_errors + self.adapter_transport_errors
     }
 
     /// Record one verified reference outcome. Counts the reference and, for
@@ -258,7 +271,7 @@ impl VerificationReport {
                 self.invalid_items += 1;
             }
             CitationCheck::TransportError => {
-                self.transport_errors += 1;
+                self.citation_transport_errors += 1;
             }
         }
     }
@@ -293,7 +306,7 @@ impl VerificationReport {
     pub(crate) fn status(&self) -> VerificationStatus {
         if self.invalid_items > 0 {
             VerificationStatus::Fail
-        } else if self.transport_errors > 0 {
+        } else if self.total_transport_errors() > 0 {
             VerificationStatus::Incomplete
         } else {
             VerificationStatus::Pass

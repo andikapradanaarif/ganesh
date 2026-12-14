@@ -165,11 +165,18 @@ fn spec_full(
 #[allow(clippy::too_many_arguments)]
 fn write_grounded(store: &mut Store, rev: &str, key: &str, subject: &str, predicate: &str,
                   object: &str, cardinality: &str, valid_from: &str, occurred: &str) -> String {
+    write_grounded_scoped(store, rev, key, subject, predicate, object, cardinality, valid_from, occurred, "")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_grounded_scoped(store: &mut Store, rev: &str, key: &str, subject: &str, predicate: &str,
+                         object: &str, cardinality: &str, valid_from: &str, occurred: &str, scope: &str) -> String {
     let text = format!("{subject} {object}.");
     imp(store, entry(rev, "a", "alpha", occurred), &text);
     let (pid, ptext) = passage(store, rev);
     let s = support(&pid, &ptext, &format!("{subject} {object}"));
-    let f = spec_full(key, subject, predicate, object, cardinality, valid_from, vec![s]);
+    let mut f = spec_full(key, subject, predicate, object, cardinality, valid_from, vec![s]);
+    f.scope = scope.to_string();
     upsert_fact(store, &f).unwrap().fact_id
 }
 

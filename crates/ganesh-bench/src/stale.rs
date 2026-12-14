@@ -181,7 +181,7 @@ pub(crate) fn stale_verdict(
     citations_total: usize,
     verification: &crate::verification::VerificationReport,
 ) -> crate::verification::GateVerdict {
-    let content_failed = !checks_pass || !parity_pass || (citations_total == 0 && verification.transport_errors == 0);
+    let content_failed = !checks_pass || !parity_pass || (citations_total == 0 && verification.total_transport_errors() == 0);
     crate::verification::gate_verdict(content_failed, verification.status())
 }
 
@@ -560,7 +560,7 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
         "suites": ["state_resolution", "premise_resistance", "dependency_adaptation", "counterfactual_consistency"],
         "checks": {"passed": score.ok, "total": score.total, "percent": pct(score.ok, score.total)},
         "adapter_parity": {"passed": score.adapter_ok, "total": score.adapter_total, "percent": pct(score.adapter_ok, score.adapter_total)},
-        "citations": {"verified": score.citations_ok, "total": score.citations_total, "transport_errors": score.verification.transport_errors},
+        "citations": {"verified": score.citations_ok, "total": score.citations_total, "transport_errors": score.verification.citation_transport_errors},
         "verification": {
             "evidence_items": score.verification.evidence_items,
             "citation_references": score.verification.citation_references,
@@ -569,7 +569,9 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
             "mcp_verified": score.verification.mcp_verified,
             "identity_matches": score.verification.identity_matches,
             "invalid_items": score.verification.invalid_items,
-            "transport_errors": score.verification.transport_errors,
+            "transport_errors": score.verification.total_transport_errors(),
+            "citation_transport_errors": score.verification.citation_transport_errors,
+            "adapter_transport_errors": score.verification.adapter_transport_errors,
             "adapter_open_attempts": score.verification.adapter_open_attempts,
             "status": format!("{:?}", score.verification.status()).to_uppercase(),
         },
@@ -621,11 +623,42 @@ mod tests {
     }
 
     #[test]
+    fn search_transport_does_not_increment_citation_errors() {
+        let mut score = parity_test_score();
+        score.adapter_ok = 1;
+        score.adapter_total = 1;
+        let err = json!({"status": "rest_error", "raw": "boom"});
+        score.check_read("search_facts", &[&err], false, "irrelevant");
+        assert_eq!(score.verification.citation_transport_errors, 0,
+            "a search transport failure is never citation evidence interference");
+        assert_eq!(score.verification.adapter_transport_errors, 1);
+        assert_eq!(score.verification.total_transport_errors(), 1);
+        assert_eq!(score.verdict(), GateVerdict::Incomplete);
+        assert_eq!(score.verdict().exit_code(), 3);
+    }
+
+    #[test]
+    fn explain_transport_does_not_increment_citation_errors() {
+        let mut score = parity_test_score();
+        score.adapter_ok = 1;
+        score.adapter_total = 1;
+        let err = json!({"status": "mcp_decode_error", "raw": "boom"});
+        score.check_read("explain_fact", &[&err], false, "irrelevant");
+        assert_eq!(score.verification.citation_transport_errors, 0,
+            "an explain transport failure is never citation evidence interference");
+        assert_eq!(score.verification.adapter_transport_errors, 1);
+        assert_eq!(score.verification.total_transport_errors(), 1);
+        assert_eq!(score.verdict(), GateVerdict::Incomplete);
+        assert_eq!(score.verdict().exit_code(), 3);
+    }
+
+    #[test]
     fn stale_search_decode_failure_is_incomplete() {
         let mut score = parity_test_score();
         let valid = json!({"status": "ok", "facts": [{"fact_id": "a"}]});
         score.parity("search_facts", &valid, &json!({"status": "mcp_decode_error"}));
-        assert_eq!(score.verification.transport_errors, 1);
+        assert_eq!(score.verification.adapter_transport_errors, 1);
+        assert_eq!(score.verification.citation_transport_errors, 0);
         assert_eq!(score.verdict(), GateVerdict::Incomplete);
         assert_eq!(score.verdict().exit_code(), 3);
     }
@@ -635,7 +668,8 @@ mod tests {
         let mut score = parity_test_score();
         let valid = json!({"status": "ok", "belief_status": "active"});
         score.parity("explain_fact", &valid, &json!({"status": "mcp_decode_error"}));
-        assert_eq!(score.verification.transport_errors, 1);
+        assert_eq!(score.verification.adapter_transport_errors, 1);
+        assert_eq!(score.verification.citation_transport_errors, 0);
         assert_eq!(score.verdict(), GateVerdict::Incomplete);
         assert_eq!(score.verdict().exit_code(), 3);
     }
@@ -646,7 +680,7 @@ mod tests {
         let rest = json!({"status": "ok", "facts": [{"fact_id": "a"}]});
         let mcp = json!({"status": "ok", "facts": [{"fact_id": "b"}]});
         score.parity("search_facts", &rest, &mcp);
-        assert_eq!(score.verification.transport_errors, 0);
+        assert_eq!(score.verification.total_transport_errors(), 0);
         assert_eq!(score.verdict(), GateVerdict::Fail);
         assert_eq!(score.verdict().exit_code(), 1);
         score.parity("explain_fact", &rest, &json!({"status": "mcp_decode_error"}));
@@ -770,7 +804,8 @@ mod tests {
         assert_eq!(report.rest_verified, 1, "REST counted independently");
         assert_eq!(report.mcp_verified, 0);
         assert_eq!(report.identity_matches, 0);
-        assert_eq!(report.transport_errors, 1);
+        assert_eq!(report.citation_transport_errors, 1);
+        assert_eq!(report.adapter_transport_errors, 0);
         assert_eq!(report.status(), crate::verification::VerificationStatus::Incomplete);
     }
 

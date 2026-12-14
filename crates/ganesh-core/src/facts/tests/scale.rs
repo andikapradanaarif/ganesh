@@ -509,3 +509,100 @@ fn explain_only_loads_target_diagnostic_endpoints() {
     assert_eq!(counters.diagnostic_rows_loaded, 0);
     assert_eq!(counters.truth_rows_loaded, 2);
 }
+
+/// C1 fixture: a corrector whose premise is a temporally superseded
+/// singleton value restored through a later same-value winner, where the
+/// winner itself depends on `leaf_count` independent leaf premises. The
+/// truth chain is T <-corrects- C -depends-> P1(Paris Jan1) restored by
+/// P3(Paris Jan3, P2=Berlin Jan2 intervening) -depends-> leaves.
+/// Returns (target, corrector) fact ids.
+fn restored_corrector_fixture(store: &mut Store, tag: &str, leaf_count: usize) -> (String, String) {
+    imp(store, entry(&format!("{tag}-batch"), "a", "alpha", "2026-01-01"), "Batch restored corrector evidence.");
+    let (pid, ptext) = passage(store, &format!("{tag}-batch"));
+    let target = batch_fact(store, &pid, &ptext, &format!("{tag}-target"), &format!("{tag}Target"), "old claim");
+    let p1 = write_grounded(store, &format!("{tag}-p1"), &format!("{tag}-p1"), &format!("{tag}CitySubj"), "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(store, &format!("{tag}-p2"), &format!("{tag}-p2"), &format!("{tag}CitySubj"), "lives_in", "Berlin",
+        "single", "2026-01-02", "2026-01-02");
+    let p3 = write_grounded(store, &format!("{tag}-p3"), &format!("{tag}-p3"), &format!("{tag}CitySubj"), "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03");
+    let corrector = batch_fact(store, &pid, &ptext, &format!("{tag}-corr"), &format!("{tag}Corrector"), "replacement claim");
+    edge(store, &corrector, &p1, "depends_on");
+    edge(store, &corrector, &target, "corrects");
+    for i in 0..leaf_count {
+        let name = format!("{tag}Leaf{i}");
+        let leaf = batch_fact(store, &pid, &ptext, &name, &name, "foundation");
+        edge(store, &p3, &leaf, "depends_on");
+    }
+    (target, corrector)
+}
+
+fn explain_target_at(store: &Store, target: &str, as_of: &str) -> (explain::ExplainResponse, crate::facts::truth::ResolutionCompleteness) {
+    let (response, _counters, completeness) = explain::explain_fact_counted(store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(target.into()), subject: None, predicate: None, query: None,
+        as_of: Some(as_of.into()), scope: None,
+    }).unwrap();
+    (response, completeness)
+}
+
+/// C1 (at the breadth limit): with the restoration chain exactly inside the
+/// expansion budget — target 1 + corrector 1 + premise slot 3 + 252 leaves
+/// = 256 rows — evaluation is exact on every surface: the healthy restored
+/// corrector suppresses its target and no surface ever reports it active.
+#[test]
+fn restored_corrector_at_breadth_limit() {
+    let (_dir, mut store) = test_store();
+    let (target, _corrector) = restored_corrector_fixture(&mut store, "rcal", 252);
+    let as_of = "2026-02-01";
+    let (response, completeness) = explain_target_at(&store, &target, as_of);
+    assert_eq!(response.belief_status.as_deref(), Some("superseded"),
+        "exact evaluation corrects the target through the restored corrector");
+    assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::Complete,
+        "at the budget boundary evaluation stays exact");
+    let rows = search_facts(&store, &projects(), "rcalTarget", as_of, "", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == target);
+    assert!(hit.is_none_or(|h| h.status == "superseded"),
+        "search suppresses the corrected target: {:?}", hit.map(|h| h.status.as_str()));
+    let prof = profile::build_entity_profiles(&store, &projects(), "rcalTarget", as_of, "", true, 80).unwrap();
+    let item = prof.entity_profiles.iter().flat_map(|e| &e.categories).flat_map(|c| &c.items)
+        .find(|i| i.fact_id == target);
+    assert!(item.is_none(), "profile never surfaces the corrected target");
+}
+
+/// C1 (over the breadth limit): one more leaf pushes the expansion closure
+/// past the budget. The truncated restoration must propagate uncertainty
+/// through the winner into the corrector and on to its target — explain is
+/// fail-closed `needs_recheck`, NEVER the active answer a naive evaluation
+/// would produce when the inert corrector simply fails to suppress.
+#[test]
+fn restored_corrector_over_breadth_limit() {
+    let (_dir, mut store) = test_store();
+    let (target, _corrector) = restored_corrector_fixture(&mut store, "rcov", 253);
+    let as_of = "2026-02-01";
+    let (response, completeness) = explain_target_at(&store, &target, as_of);
+    assert_eq!(response.belief_status.as_deref(), Some("needs_recheck"),
+        "truncated restoration is fail-closed, never active");
+    assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::BreadthExceeded,
+        "the truncation is observable");
+    // The full-table read still evaluates exactly: search suppresses the
+    // target — targeted truncation can never resurrect what complete
+    // evaluation corrects, and here it does not even disagree.
+    let rows = search_facts(&store, &projects(), "rcovTarget", as_of, "", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == target);
+    assert!(hit.is_none_or(|h| h.status != "active"),
+        "search never shows the target active: {:?}", hit.map(|h| h.status.as_str()));
+}
+
+/// C1 (profile surface): the same over-budget closure on the profile read
+/// degrades to `insufficient_context` — never a confident `ok` profile
+/// built on truncated restoration truth.
+#[test]
+fn restored_corrector_profile_over_breadth_limit() {
+    let (_dir, mut store) = test_store();
+    let (target, _corrector) = restored_corrector_fixture(&mut store, "rcpf", 253);
+    let prof = profile::build_entity_profiles(&store, &projects(), "rcpfTarget", "2026-02-01", "", false, 80).unwrap();
+    assert_eq!(prof.status, "insufficient_context", "truncated profile never reports ok");
+    let item = prof.entity_profiles.iter().flat_map(|e| &e.categories).flat_map(|c| &c.items)
+        .find(|i| i.fact_id == target);
+    assert!(item.is_none(), "target never surfaces in a truncated profile");
+}
