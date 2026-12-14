@@ -69,13 +69,13 @@ pub struct FeedbackReceipt {
 }
 
 /// (project, subject_entity_id, predicate, object_text, slot_cardinality, scope, valid_from)
-type FactBrief = (String, String, String, String, String, Option<String>, String, String);
+type FactBrief = (String, String, String, String, String, Option<String>, String, String, Option<String>);
 
 fn fact_row_brief(store: &Store, fact_id: &str) -> Result<Option<FactBrief>, StoreError> {
     match store.conn.query_row(
-        "SELECT project, subject_entity_id, predicate, object_text, slot_cardinality, scope, fact_semantics, valid_from FROM facts WHERE fact_id = ?1",
+        "SELECT project, subject_entity_id, predicate, object_text, slot_cardinality, scope, fact_semantics, valid_from, object_entity_id FROM facts WHERE fact_id = ?1",
         params![fact_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
     ) {
         Ok(row) => Ok(Some(row)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -118,17 +118,26 @@ pub(crate) fn fact_biases(store: &Store, caller_projects: &[String], scope: &str
     if caller_projects.is_empty() {
         return Ok(out);
     }
+    // Strictly positional anonymous placeholders: mixing anonymous `?` with
+    // numbered `?NNN` is unsound because SQLite numbers anonymous parameters
+    // one past the highest index seen so far in scan order — the project
+    // marks landed on the scope index at best and blew past the bound count
+    // for multi-project callers at worst. Here binding order is exactly
+    // appearance order: step, step, projects..., scope, scope.
     let marks = caller_projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let step_index = caller_projects.len() + 1;
-    let scope_index = caller_projects.len() + 2;
     let mut stmt = store.conn.prepare(&format!(
-        "SELECT target_id, COALESCE(SUM(CASE signal WHEN 'helpful' THEN ?{step_index} WHEN 'irrelevant' THEN -?{step_index} ELSE 0 END), 0.0)
+        "SELECT target_id, COALESCE(SUM(CASE signal WHEN 'helpful' THEN ? WHEN 'irrelevant' THEN -? ELSE 0 END), 0.0)
          FROM ranking_feedback WHERE target_kind = 'fact' AND project IN ({marks})
-           AND (scope = '' OR (?{scope_index} != '' AND LOWER(scope) = LOWER(?{scope_index})))
+           AND (scope = '' OR (? != '' AND LOWER(scope) = LOWER(?)))
          GROUP BY target_id"
     ))?;
-    let mut bound: Vec<rusqlite::types::Value> = caller_projects.iter().map(|p| rusqlite::types::Value::Text(p.clone())).collect();
+    let mut bound: Vec<rusqlite::types::Value> = Vec::new();
     bound.push(rusqlite::types::Value::Real(RANKING_BIAS_STEP));
+    bound.push(rusqlite::types::Value::Real(RANKING_BIAS_STEP));
+    for project in caller_projects {
+        bound.push(rusqlite::types::Value::Text(project.clone()));
+    }
+    bound.push(rusqlite::types::Value::Text(scope.to_string()));
     bound.push(rusqlite::types::Value::Text(scope.to_string()));
     let rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
@@ -205,7 +214,7 @@ fn feedback_write_spec(
     supports: Vec<FactSupportInput>,
     support_groups: Vec<Vec<FactSupportInput>>,
 ) -> Result<FactWriteSpec, StoreError> {
-    let Some((project, subject_entity_id, predicate, _, cardinality, scope, fact_semantics, _)) = fact_row_brief(store, fact_id)? else {
+    let Some((project, subject_entity_id, predicate, _, cardinality, scope, fact_semantics, _, object_entity_id)) = fact_row_brief(store, fact_id)? else {
         return Err(invalid_fact(format!("fact {fact_id} does not exist")));
     };
     let subject = store.conn.query_row(
@@ -230,6 +239,19 @@ fn feedback_write_spec(
     let support_material: String = flat.join(",");
     let key = format!("feedback-{}", &crate::citation::sha256_hex(
         format!("ganesh-feedback-v1|{key_material}|{support_material}").as_bytes())[..24]);
+    // Confirmations reinforce exactly the target's belief: the resolved
+    // object entity identity carries over (by canonical name, so resolution
+    // is stable) instead of being silently dropped. Corrections and disputes
+    // assert new values whose entity identity cannot be assumed.
+    let object_entity = if key_suffix == "confirm" {
+        object_entity_id.and_then(|id| {
+            store.conn.query_row(
+                "SELECT canonical_name FROM entities WHERE entity_id = ?1", params![id], |r| r.get::<_, String>(0),
+            ).ok()
+        })
+    } else {
+        None
+    };
     Ok(FactWriteSpec {
         idempotency_key: key,
         project,
@@ -239,7 +261,7 @@ fn feedback_write_spec(
         entity_kind: "other".to_string(),
         predicate,
         object_text: object_text.to_string(),
-        object_entity: None,
+        object_entity,
         object_entity_aliases: vec![],
         slot_cardinality: cardinality,
         valid_from: Some(valid_from.to_string()),
@@ -287,7 +309,7 @@ pub fn submit_belief_feedback(
     reason: &str,
     actor: &str,
 ) -> Result<FeedbackReceipt, StoreError> {
-    let Some((fact_project, _, _, _, _, _, _, _)) = fact_row_brief(store, fact_id)? else {
+    let Some((fact_project, _, _, _, _, _, _, _, _)) = fact_row_brief(store, fact_id)? else {
         return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
     };
     if fact_project != project {
@@ -302,7 +324,7 @@ pub fn submit_belief_feedback(
             }
             let (object, vf) = match action {
                 "confirm" => {
-                    let (_, _, _, existing_object, _, _, fact_semantics, target_valid_from) =
+                    let (_, _, _, existing_object, _, _, fact_semantics, target_valid_from, _) =
                         fact_row_brief(store, fact_id)?.unwrap();
                     // Episode confirmations reinforce THE occurrence: an
                     // omitted valid_from defaults to the episode's own
@@ -351,7 +373,15 @@ pub fn submit_belief_feedback(
             let validated = validate_supports(store, &spec)?;
             let tx = store.conn.transaction()?;
             let receipt = (|| {
-                let receipt = upsert_fact_tx(&tx, &spec, &validated)?;
+                // Confirmation pins the exact target fact: duplicate
+                // resolution never gets a chance to redirect the write into
+                // a same-name fact resolved to a different entity.
+                let write_target = if action == "confirm" {
+                    super::write::WriteTarget::ConfirmExisting(fact_id)
+                } else {
+                    super::write::WriteTarget::Upsert
+                };
+                let (receipt, _) = upsert_fact_tx(&tx, &spec, &validated, write_target)?;
                 // confirm folds into the SAME fact (same object); correct and
                 // dispute are competing assertions in the slot. correct/dispute
                 // additionally record the explicit edge lineage.

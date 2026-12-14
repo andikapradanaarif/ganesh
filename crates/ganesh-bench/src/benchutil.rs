@@ -668,10 +668,6 @@ pub(crate) fn verify_first_citation_mode1(rest: &str, key: &str, response: &Valu
 
 /// Resolve one citation token through REST: true iff the immutable ledger
 /// serves it for this credential.
-pub(crate) fn verify_token(rest: &str, key: &str, token: &str) -> bool {
-    HTTP.get(&format!("{rest}/v1/citations/{token}")).set("X-Ganesh-Key", key).call().is_ok()
-}
-
 /// Whitespace/case normalization used by deterministic offline scorers.
 pub(crate) fn norm_text(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()

@@ -3786,7 +3786,7 @@ fn slot_closure_follows_truth_edges_but_never_related_to() {
         "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![a1], |r| r.get(0)).unwrap();
     let initial: HashSet<crate::facts::query::FactSlot> = HashSet::from([
         ("alpha".to_string(), entity_id, "lives_in".to_string())]);
-    let rows = crate::facts::query::expand_slots_with_edge_closure(&store, initial).unwrap();
+    let rows = crate::facts::query::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap();
     let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
     assert!(ids.contains(&a1), "initial slot loaded");
     assert!(ids.contains(&p1), "depends_on premise loaded");
@@ -3920,7 +3920,7 @@ fn slot_siblings_inherit_expansion_depth() {
         "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![x], |r| r.get(0)).unwrap();
     let initial: HashSet<crate::facts::query::FactSlot> = HashSet::from([
         ("alpha".to_string(), x_entity, "chainrel".to_string())]);
-    let rows = crate::facts::query::expand_slots_with_edge_closure(&store, initial).unwrap();
+    let rows = crate::facts::query::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap();
     let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
     assert!(ids.contains(&a1) && ids.contains(&a2), "both slot siblings load");
     assert!(ids.contains(&chain[0]), "chain head loads: depth 2");
@@ -3946,4 +3946,365 @@ fn episode_confirmation_accepts_rfc3339_occurrence_dates() {
         &mut store, "alpha", &fact_id, "confirm", None, None, vec![s], vec![], "", "tester").unwrap();
     assert_eq!(receipt.fact_id.as_deref(), Some(fact_id.as_str()), "RFC3339 episode confirm merges same occurrence");
     assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// N-round regressions
+// ---------------------------------------------------------------------------
+
+/// N1: revision-preserving legacy assertion backfill. A provenance-era fact
+/// carrying per-revision tags whose assertion rows were stripped (the legacy
+/// migration shape) must synthesize per-revision backfill assertions on the
+/// first assertion-carrying merge — never one union assertion — so a revoked
+/// revision's tags can never resurrect onto surviving evidence.
+#[test]
+fn legacy_backfill_preserves_per_revision_tags_without_resurrection() {
+    let (dir, mut store) = test_store();
+    imp(&mut store, entry("n1-reva", "a", "alpha", "2026-01-01"), "User jazz alpha.");
+    let (pid_a, ptext_a) = passage(&store, "n1-reva");
+    imp(&mut store, entry("n1-revb", "a", "alpha", "2026-01-02"), "User jazz beta.");
+    let (pid_b, ptext_b) = passage(&store, "n1-revb");
+    imp(&mut store, entry("n1-revc", "a", "alpha", "2026-01-03"), "User jazz gamma.");
+    let (pid_c, ptext_c) = passage(&store, "n1-revc");
+    imp(&mut store, entry("n1-revd", "a", "alpha", "2026-01-04"), "User jazz delta.");
+    let (pid_d, ptext_d) = passage(&store, "n1-revd");
+
+    let mut fa = spec_full("n1a", "User", "likes", "jazz", "multi", "2026-01-01", vec![support(&pid_a, &ptext_a, "User jazz")]);
+    fa.tags = vec!["music".into()];
+    let fid = upsert_fact(&mut store, &fa).unwrap().fact_id;
+    let mut fb = spec_full("n1b", "User", "likes", "jazz", "multi", "2026-01-01", vec![support(&pid_b, &ptext_b, "User jazz")]);
+    fb.tags = vec!["sports".into()];
+    assert_eq!(upsert_fact(&mut store, &fb).unwrap().status, "merged");
+    // Provenance rows exist per revision; durable union is both tags.
+    let rev_tag_count: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM fact_revision_tags WHERE fact_id = ?1", [&fid], |r| r.get(0)).unwrap();
+    assert_eq!(rev_tag_count, 2, "revA music + revB sports: {rev_tag_count}");
+
+    // Strip assertions: the legacy migration shape — provenance rows and
+    // durable fact_supports survive, assertion rows never existed.
+    store.conn.execute("DELETE FROM fact_support_groups WHERE assertion_id IN (SELECT assertion_id FROM fact_assertions WHERE fact_id = ?1)", [&fid]).unwrap();
+    store.conn.execute("DELETE FROM fact_assertions WHERE fact_id = ?1", [&fid]).unwrap();
+
+    // Revoke the sports revision: even before any merge the read path must
+    // show only the surviving revision's tags.
+    revoke(&store, "n1-revb", "alpha").unwrap();
+    let visible_tags = |store: &Store| -> Vec<String> {
+        let out = search_facts(store, &projects(), "jazz", "2026-02-01", "", false, 10).unwrap();
+        out.facts.iter().find(|h| h.fact_id == fid).map(|h| h.tags.clone()).unwrap_or_default()
+    };
+    assert_eq!(visible_tags(&store), vec!["music"], "post-revoke legacy read");
+
+    // Untagged merge: triggers the legacy backfill. The union [music, sports]
+    // must NOT graft onto one synthetic assertion — per-revision backfill
+    // keeps sports inside the revoked revision's assertion only.
+    let fc = spec_full("n1c", "User", "likes", "jazz", "multi", "2026-01-01", vec![support(&pid_c, &ptext_c, "User jazz")]);
+    assert_eq!(upsert_fact(&mut store, &fc).unwrap().status, "merged");
+    assert_eq!(visible_tags(&store), vec!["music"], "zero sports resurrection after untagged merge");
+
+    // Per-revision backfill assertions exist in the durable shape.
+    let assertion_count: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM fact_assertions WHERE fact_id = ?1", [&fid], |r| r.get(0)).unwrap();
+    assert_eq!(assertion_count, 3, "revA backfill + revB backfill + incoming: {assertion_count}");
+
+    // Profile agreement.
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "User", "2026-02-01", "", false, 80).unwrap();
+    let profile_tags: Vec<String> = prof.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .filter(|item| item.fact_id == fid)
+        .flat_map(|item| item.tags.clone())
+        .collect();
+    assert_eq!(profile_tags, vec!["music"], "profile agrees: {profile_tags:?}");
+
+    // Restart and rebuild_index: the projection stays exact.
+    let db = dir.path().join("facts.db");
+    drop(store);
+    let mut store = Store::open(&db).unwrap();
+    assert_eq!(visible_tags(&store), vec!["music"], "post-restart");
+    store.rebuild_index().unwrap();
+    assert_eq!(visible_tags(&store), vec!["music"], "post-rebuild");
+
+    // Tagged incoming merge: art joins music, sports never returns.
+    let mut fd = spec_full("n1d", "User", "likes", "jazz", "multi", "2026-01-01", vec![support(&pid_d, &ptext_d, "User jazz")]);
+    fd.tags = vec!["art".into()];
+    assert_eq!(upsert_fact(&mut store, &fd).unwrap().status, "merged");
+    assert_eq!(visible_tags(&store), vec!["art", "music"], "tagged merge union without resurrection");
+}
+
+/// N2: confirming one of two same-name episodic facts resolved to distinct
+/// object entities must target exactly that fact — never the same-name twin.
+#[test]
+fn confirm_targets_exact_fact_among_same_name_entity_twins() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n2-r", "a", "alpha", "2026-01-05"), "User Paris trip.");
+    let (pid, ptext) = passage(&store, "n2-r");
+    let mut f1 = spec_full("n2-tx", "User", "visited", "Paris", "multi", "2026-01-05", vec![support(&pid, &ptext, "User Paris")]);
+    f1.object_entity = Some("Paris, Texas".into());
+    f1.fact_semantics = "episode".into();
+    let mut f2 = spec_full("n2-fr", "User", "visited", "Paris", "multi", "2026-01-05", vec![support(&pid, &ptext, "User Paris")]);
+    f2.object_entity = Some("Paris, France".into());
+    f2.fact_semantics = "episode".into();
+    let texas = upsert_fact(&mut store, &f1).unwrap().fact_id;
+    let france = upsert_fact(&mut store, &f2).unwrap().fact_id;
+    assert_ne!(texas, france, "distinct entity resolution, distinct facts");
+
+    let assertion_count = |store: &Store, fact_id: &str| -> i64 {
+        store.conn.query_row("SELECT COUNT(*) FROM fact_assertions WHERE fact_id = ?1", [fact_id], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(assertion_count(&store, &texas), 1);
+    assert_eq!(assertion_count(&store, &france), 1);
+
+    let receipt = feedback::submit_belief_feedback(
+        &mut store, "alpha", &france, "confirm", None, None,
+        vec![support(&pid, &ptext, "User Paris")], vec![], "trip confirmed", "tester",
+    ).unwrap();
+    assert_eq!(receipt.fact_id.as_deref(), Some(france.as_str()), "confirm hits the exact target");
+    assert_eq!(assertion_count(&store, &france), 2, "target gained the confirming assertion");
+    assert_eq!(assertion_count(&store, &texas), 1, "same-name twin untouched");
+
+    // Object entity identity preserved through the confirmation merge.
+    let entity: Option<String> = store.conn.query_row(
+        "SELECT object_entity_id FROM facts WHERE fact_id = ?1", [&france], |r| r.get(0)).unwrap();
+    let france_entity: Option<String> = store.conn.query_row(
+        "SELECT object_entity_id FROM facts WHERE fact_id = ?1", [&texas], |r| r.get(0)).unwrap();
+    assert_ne!(entity, france_entity, "entity identities stay distinct");
+    assert!(entity.is_some(), "resolved object entity identity preserved");
+}
+
+/// N3: closed dependency rings of size 8/9/10/12 materialize completely
+/// (condensed depth 0 inside the ring SCC), so search, profiles and explain
+/// agree on every member — healthy rings active, externally-broken rings
+/// uniformly fail-closed.
+#[test]
+fn closed_dependency_rings_agree_across_all_read_surfaces() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n3-r", "a", "alpha", "2026-01-01"), "Batch ring notes. Batch ring notes.");
+    let (pid, ptext) = passage(&store, "n3-r");
+    // Shared subject, per-member distinct predicate: every member is its own
+    // logical slot (the closure must traverse the ring), while one profile
+    // query still reaches the whole ring. The shared object token "ringval"
+    // makes search recall deterministic and purely lexical.
+    let build_ring = |store: &mut Store, size: usize, prefix: &str| -> Vec<String> {
+        let mut ids = Vec::new();
+        for i in 0..size {
+            let f = spec_full(&format!("{prefix}k{i}"), &format!("{prefix}subj"), &format!("relp{i}"),
+                &format!("ringval {prefix}{i}"), "multi", "2026-01-01", vec![support(&pid, &ptext, "Batch ring")]);
+            ids.push(upsert_fact(store, &f).unwrap().fact_id);
+        }
+        for i in 0..size {
+            edge(store, &ids[i], &ids[(i + 1) % size], "depends_on");
+        }
+        ids
+    };
+    let mut ring12: Vec<String> = Vec::new();
+    for (size, prefix) in [(8usize, "ring8"), (9, "ring9"), (10, "ring10"), (12, "ring12")] {
+        let ids = build_ring(&mut store, size, prefix);
+        if size == 12 {
+            ring12 = ids.clone();
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(explain_status(&store, id, "2026-02-01"), "active",
+                "{prefix} member {i} explains active");
+        }
+        // Search agreement: every member surfaced active under include_archived.
+        let rows = search_facts(&store, &projects(), "ringval", "2026-02-01", "", true, 200).unwrap();
+        let member_rows: Vec<_> = rows.facts.iter().filter(|h| ids.contains(&h.fact_id)).collect();
+        assert_eq!(member_rows.len(), size, "{prefix} fully materialized in search");
+        assert!(member_rows.iter().all(|h| h.status == "active"), "{prefix} all active in search");
+    }
+
+    // Break one external premise of the 12-ring: uniform fail-closed across
+    // all three surfaces.
+    imp(&mut store, entry("n3-ext", "a", "alpha", "2026-01-01"), "Batch external premise.");
+    let (eid_text_pid, eptext) = passage(&store, "n3-ext");
+    let es = support(&eid_text_pid, &eptext, "Batch external");
+    let espec = spec_full("n3e", "RingExternal", "chainrel", "eval", "multi", "2026-01-01", vec![es]);
+    let external = upsert_fact(&mut store, &espec).unwrap().fact_id;
+    edge(&mut store, &ring12[0], &external, "depends_on");
+    revoke(&store, "n3-ext", "alpha").unwrap();
+
+    for (i, id) in ring12.iter().enumerate() {
+        assert_eq!(explain_status(&store, id, "2026-02-01"), "needs_recheck",
+            "broken ring member {i} explains needs_recheck");
+    }
+    let rows = search_facts(&store, &projects(), "ringval", "2026-02-01", "", true, 200).unwrap();
+    let member_rows: Vec<_> = rows.facts.iter().filter(|h| ring12.contains(&h.fact_id)).collect();
+    assert!(member_rows.iter().all(|h| h.status == "needs_recheck"), "search agrees fail-closed: {member_rows:?}");
+    let rows_open = search_facts(&store, &projects(), "ringval", "2026-02-01", "", false, 200).unwrap();
+    assert!(!rows_open.facts.iter().any(|h| ring12.contains(&h.fact_id)),
+        "strict search abstains on broken ring members");
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "ring12subj", "2026-02-01", "", true, 80).unwrap();
+    let profiled: usize = prof.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .filter(|item| ring12.contains(&item.fact_id))
+        .count();
+    assert_eq!(profiled, 12, "profile surfaces all broken members inspectably under include_archived");
+    let prof_open = crate::facts::profile::build_entity_profiles(&store, &projects(), "ring12subj", "2026-02-01", "", false, 80).unwrap();
+    let profiled_open: usize = prof_open.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .filter(|item| ring12.contains(&item.fact_id))
+        .count();
+    assert_eq!(profiled_open, 0, "strict profile agrees with strict search — nothing servable");
+}
+
+/// N4: same-value restoration inherits the restoring winner's dependency
+/// quality. Revoking the winner's own premise degrades the restored dependent
+/// too; restoring the premise revives both.
+#[test]
+fn restoration_inherits_winner_dependency_quality() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n4-e", "a", "alpha", "2026-01-01"), "External evidence anchor.");
+    let (epid, eptext) = passage(&store, "n4-e");
+    let e = upsert_fact(&mut store, &spec_full("n4ext", "ExtSubj", "chainrel", "eval", "multi", "2026-01-01",
+        vec![support(&epid, &eptext, "External evidence")])).unwrap().fact_id;
+
+    let p1 = write_grounded(&mut store, "n4-jan", "n4p1", "N4User", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let _p2 = write_grounded(&mut store, "n4-feb", "n4p2", "N4User", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let p3 = write_grounded(&mut store, "n4-mar", "n4p3", "N4User", "lives_in", "Paris", "single", "2026-03-01", "2026-03-01");
+    let d = write_grounded(&mut store, "n4-dep", "n4d", "N4User", "commutes_from", "Paris", "multi", "2026-01-15", "2026-01-15");
+    edge(&mut store, &d, &p1, "depends_on");
+    edge(&mut store, &p3, &e, "depends_on");
+
+    assert_eq!(explain_status(&store, &p3, "2026-04-01"), "active");
+    assert_eq!(explain_status(&store, &d, "2026-04-01"), "active",
+        "restored through healthy winner P3");
+
+    revoke(&store, "n4-e", "alpha").unwrap();
+    assert_eq!(explain_status(&store, &p3, "2026-04-01"), "needs_recheck", "winner's premise dead");
+    assert_eq!(explain_status(&store, &d, "2026-04-01"), "needs_recheck",
+        "restoration inherits the winner's degradation — never a free pass");
+
+    // Restore the external evidence with a fresh revision: both revive.
+    imp(&mut store, entry("n4-e2", "a", "alpha", "2026-01-02"), "External evidence anchor.");
+    let (epid2, eptext2) = passage(&store, "n4-e2");
+    let restored = upsert_fact(&mut store, &spec_full("n4ext2", "ExtSubj", "chainrel", "eval", "multi", "2026-01-01",
+        vec![support(&epid2, &eptext2, "External evidence")])).unwrap();
+    assert_eq!(restored.status, "merged", "fresh evidence folds into E");
+    assert_eq!(explain_status(&store, &p3, "2026-04-01"), "active", "winner healed");
+    assert_eq!(explain_status(&store, &d, "2026-04-01"), "active", "dependent healed through restoration");
+}
+
+/// N5: mutual correction with one dependency-broken side — the healthy side
+/// is cleanly active with zero residual false conflict.
+#[test]
+fn mutual_correction_with_invalid_side_leaves_clean_active_winner() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "n5-ar", "n5a", "N5Alpha", "chainrel", "aval", "multi", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "n5-br", "n5b", "N5Beta", "chainrel", "bval", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "n5-cr", "n5c", "N5Gamma", "chainrel", "cval", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "corrects");
+    edge(&mut store, &b, &a, "corrects");
+    edge(&mut store, &b, &c, "depends_on");
+
+    assert_eq!(explain_status(&store, &a, "2026-02-01"), "conflicted", "mutual correction conflicts while healthy");
+    assert_eq!(explain_status(&store, &b, "2026-02-01"), "conflicted");
+
+    revoke(&store, "n5-cr", "alpha").unwrap();
+    assert_eq!(explain_status(&store, &b, "2026-02-01"), "needs_recheck", "dependency-broken side degrades");
+    assert_eq!(explain_status(&store, &a, "2026-02-01"), "active",
+        "surviving side is cleanly active — zero false conflict");
+}
+
+/// N7: an 8-edge acyclic correction chain settles exactly alternating
+/// active/superseded in one topological pass — zero false needs_recheck from
+/// the oscillation guard.
+#[test]
+fn acyclic_correction_chain_eight_edges_alternates_exactly() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n7-r", "a", "alpha", "2026-01-01"), "Batch chain notes. Batch chain notes.");
+    let (pid, ptext) = passage(&store, "n7-r");
+    let mut ids = Vec::new();
+    for i in 0..=8 {
+        ids.push(batch_fact(&mut store, &pid, &ptext, &format!("n7k{i}"), &format!("N7Subj{i}"), &format!("n7val{i}")));
+    }
+    for i in 0..8 {
+        edge(&mut store, &ids[i], &ids[i + 1], "corrects");
+    }
+    for (i, id) in ids.iter().enumerate() {
+        let expected = if i % 2 == 0 { "active" } else { "superseded" };
+        assert_eq!(explain_status(&store, id, "2026-02-01"), expected,
+            "chain position {i} must be exactly {expected} — never needs_recheck");
+    }
+}
+
+/// N8: a root with 300 direct depends_on neighbors is a wide single-frontier
+/// hub — the closure refuses to materialize the frontier and every read
+/// surface fails closed into the same needs_recheck.
+#[test]
+fn wide_single_frontier_hub_fails_closed_without_materializing() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n8-r", "a", "alpha", "2026-01-01"), "Batch wide notes. Batch wide notes.");
+    let (pid, ptext) = passage(&store, "n8-r");
+    let root = upsert_fact(&mut store, &spec_full("n8root", "WideRoot", "chainrel", "widerval", "multi", "2026-01-01",
+        vec![support(&pid, &ptext, "Batch wide")])).unwrap().fact_id;
+    for i in 0..300 {
+        let premise = batch_fact(&mut store, &pid, &ptext, &format!("n8p{i}"), &format!("WidePremise{i}"), &format!("wpv{i}"));
+        edge(&mut store, &root, &premise, "depends_on");
+    }
+    assert_eq!(explain_status(&store, &root, "2026-02-01"), "needs_recheck", "explain fails closed");
+    let rows = search_facts(&store, &projects(), "widerval", "2026-02-01", "", true, 10).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == root).expect("root inspectable under include_archived");
+    assert_eq!(hit.status, "needs_recheck", "search agrees");
+    let rows_open = search_facts(&store, &projects(), "widerval", "2026-02-01", "", false, 10).unwrap();
+    assert!(!rows_open.facts.iter().any(|h| h.fact_id == root), "strict search abstains");
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "WideRoot", "2026-02-01", "", true, 80).unwrap();
+    let profiled = prof.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .any(|item| item.fact_id == root);
+    assert!(profiled, "profile surfaces the hub inspectably under include_archived");
+    let prof_open = crate::facts::profile::build_entity_profiles(&store, &projects(), "WideRoot", "2026-02-01", "", false, 80).unwrap();
+    let profiled_open = prof_open.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .any(|item| item.fact_id == root);
+    assert!(!profiled_open, "strict profile agrees with strict search");
+}
+
+/// N11: exact idempotent replays are pure no-ops over durable content — the
+/// mutation generation must not advance, so read caches stay valid.
+#[test]
+fn idempotent_replays_preserve_mutation_generation() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "n11-a", "n11ka", "N11Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "n11-b", "n11kb", "N11Bob", "lives_in", "Berlin", "single", "2026-01-01", "2026-01-01");
+
+    let mut replay = spec_full("n11ka", "N11Alice", "lives_in", "Paris", "single", "2026-01-01", vec![]);
+    // Rebuild the exact original support set for an exact replay.
+    let (pid, ptext) = passage(&store, "n11-a");
+    replay.supports = vec![support(&pid, &ptext, "N11Alice Paris")];
+    let gen_before = store.mutation_gen.get();
+    let receipt = upsert_fact(&mut store, &replay).unwrap();
+    assert_eq!(receipt.status, "already_present");
+    assert_eq!(store.mutation_gen.get(), gen_before, "fact replay did not bump mutation generation");
+
+    edge(&mut store, &a, &b, "depends_on");
+    let gen_before = store.mutation_gen.get();
+    let receipt = edge(&mut store, &a, &b, "depends_on");
+    assert_eq!(receipt.status, "already_present");
+    assert_eq!(store.mutation_gen.get(), gen_before, "edge replay did not bump mutation generation");
+}
+
+
+/// Regression: the fact_biases aggregate query binds correctly for both
+/// single- and multi-project callers. Before the fix, mixed anonymous and
+/// numbered placeholders aliased the project filter onto the scope parameter
+/// for one project and exceeded the bound-parameter count for two or more —
+/// silently empty biases in the first case, a hard SQLite error in the
+/// second.
+#[test]
+fn fact_biases_binds_correctly_for_single_and_multi_project_callers() {
+    let (_d, mut store) = test_store();
+    let fact_id = write_grounded(&mut store, "fb1", "kfb1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    feedback::submit_ranking_feedback(&mut store, "alpha", "fact", &fact_id, "helpful", "", "tester").unwrap();
+    let single = feedback::fact_biases(&store, &["alpha".to_string()], "").unwrap();
+    assert_eq!(single.get(&fact_id), Some(&feedback::RANKING_BIAS_STEP), "single-project bias loads");
+    let multi = feedback::fact_biases(&store, &["alpha".to_string(), "beta".to_string()], "").unwrap();
+    assert_eq!(multi.get(&fact_id), Some(&feedback::RANKING_BIAS_STEP), "multi-project bias loads without parameter error");
+    let scoped = feedback::fact_biases(&store, &["alpha".to_string()], "prod").unwrap();
+    assert_eq!(scoped.get(&fact_id), Some(&feedback::RANKING_BIAS_STEP), "unscoped feedback visible in scoped reads");
+    let foreign = feedback::fact_biases(&store, &["beta".to_string()], "").unwrap();
+    assert!(!foreign.contains_key(&fact_id), "no cross-project bleed");
 }

@@ -87,7 +87,11 @@ pub fn upsert_fact_edge(store: &mut Store, spec: &FactEdgeSpec) -> Result<FactEd
     let tx = store.conn.transaction()?;
     let receipt = upsert_fact_edge_tx(&tx, spec)?;
     tx.commit()?;
-    store.note_content_mutation();
+    // Idempotent edge replays are no-ops over durable state: they must not
+    // invalidate read caches.
+    if receipt.status == "inserted" {
+        store.note_content_mutation();
+    }
     Ok(receipt)
 }
 
@@ -254,6 +258,30 @@ impl<'a> SlotView<'a> {
             .is_some_and(|winners| winners.iter().any(|id| id != fact_id))
     }
 
+    /// Active winners of the premise's logical slot carrying the SAME object
+    /// identity — the rows through which an inactive superseded premise's
+    /// value is currently restored. Empty when the value is not restored.
+    fn restoration_winners(&self, premise_id: &str) -> Vec<&'a str> {
+        let Some(premise) = self.ctx.facts.get(premise_id) else { return Vec::new() };
+        if premise.slot_cardinality != "single" {
+            return Vec::new();
+        }
+        let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
+        let mut out: Vec<&'a str> = self.active_slots
+            .get(&super::query::logical_slot(premise))
+            .map(|winners| {
+                winners.iter().filter(|id| *id != premise_id).filter_map(|id| {
+                    self.ctx.facts.get(id.as_str()).and_then(|winner| {
+                        (super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key)
+                            .then_some(winner.fact_id.as_str())
+                    })
+                }).collect()
+            })
+            .unwrap_or_default();
+        out.sort_unstable();
+        out
+    }
+
     /// The slot's current active winner object-matches the given premise.
     fn slot_winner_same_value(&self, premise_id: &str) -> bool {
         let Some(premise) = self.ctx.facts.get(premise_id) else { return false };
@@ -277,7 +305,7 @@ impl<'a> SlotView<'a> {
 /// graph. Returns components in reverse topological order of the condensation
 /// (sinks first), each internally sorted — fully deterministic regardless of
 /// input ordering, and immune to adversarial chain depth (no recursion).
-fn tarjan_scc<'a>(nodes: &[&'a str], adj: &HashMap<&'a str, Vec<&'a str>>) -> Vec<Vec<&'a str>> {
+pub(crate) fn tarjan_scc<'a>(nodes: &[&'a str], adj: &HashMap<&'a str, Vec<&'a str>>) -> Vec<Vec<&'a str>> {
     let mut index_of: HashMap<&str, usize> = HashMap::new();
     let mut lowlink: HashMap<&str, usize> = HashMap::new();
     let mut on_stack: HashSet<&str> = HashSet::new();
@@ -379,10 +407,19 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>) -> DepEval {
     let slots = SlotView { ctx, active_slots };
 
     // Partition depends_on edges of active sources into condensed-graph
-    // edges (both endpoints active) and external premises (inactive or
-    // corrected target).
+    // edges and external premises. Value restoration is routed THROUGH the
+    // restoring winner rather than short-circuited: when an inactive
+    // superseded premise's value currently wins its slot, the dependent
+    // logically relies on the winner, so the winner's own finalized SCC
+    // quality, depth and reachability must propagate. A single winner
+    // becomes an ordinary condensed edge (exact through Tarjan, including
+    // restoration cycles); a multi-winner tie additionally records a
+    // restoration group whose quality is the BEST (least-bad) among the
+    // winners — the value stands as long as any one carrier is reliable.
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut externals: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut restore_groups: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
+    let mut restore_edges: HashSet<(&str, &str)> = HashSet::new();
     for (from, edge_list) in &ctx.depends_on_by_from {
         if !is_active(from) {
             continue;
@@ -393,14 +430,24 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>) -> DepEval {
                 continue;
             }
             if is_active(to) {
-                let entry = adj.entry(from).or_default();
-                if !entry.contains(&to) {
-                    entry.push(to);
-                }
+                adj.entry(from).or_default().push(to);
+                continue;
+            }
+            let winners = if slots.slot_superseded(to) { slots.restoration_winners(to) } else { Vec::new() };
+            if winners.is_empty() {
+                externals.entry(from).or_default().push(to);
             } else {
-                let entry = externals.entry(from).or_default();
-                if !entry.contains(&to) {
-                    entry.push(to);
+                for winner in &winners {
+                    if *winner == *from {
+                        continue;
+                    }
+                    adj.entry(from).or_default().push(*winner);
+                    if winners.len() > 1 {
+                        restore_edges.insert((*from, *winner));
+                    }
+                }
+                if winners.len() > 1 {
+                    restore_groups.entry(from).or_default().push(winners);
                 }
             }
         }
@@ -430,9 +477,11 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>) -> DepEval {
     }
     for targets in adj.values_mut() {
         targets.sort_unstable();
+        targets.dedup();
     }
     for targets in externals.values_mut() {
         targets.sort_unstable();
+        targets.dedup();
     }
 
     let sccs = tarjan_scc(&node_set, &adj);
@@ -446,6 +495,13 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>) -> DepEval {
     // Tarjan emits sinks first, so children are always evaluated before
     // their parents: one pass in emission order propagates both premise
     // quality and exact condensed depth.
+    // Tarjan emits sinks first, so children are always evaluated before
+    // their parents: one pass in emission order propagates premise quality,
+    // restoration inheritance and exact condensed depth. Restoration edges
+    // are part of the condensed graph (depth, breadth and cycle structure
+    // all count), but their QUALITY contribution is per-group best-of
+    // instead of worst-of — the restored value is as reliable as its best
+    // carrier, while ordinary premises remain worst-of conjunctive.
     let mut scc_quality: Vec<PremiseQuality> = vec![PremiseQuality::Active; sccs.len()];
     let mut scc_depth: Vec<usize> = vec![0; sccs.len()];
     for (idx, members) in sccs.iter().enumerate() {
@@ -453,14 +509,13 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>) -> DepEval {
         let mut max_child_depth: Option<usize> = None;
         for member in members {
             for target in externals.get(member).into_iter().flatten() {
+                // Restored premises never reach this table — they were
+                // routed through their winners — so a superseded external is
+                // exactly a slot loser whose value did not return.
                 let quality = if !ctx.facts.contains_key(*target) {
                     PremiseQuality::Dead
                 } else if slots.slot_superseded(target) {
-                    if slots.slot_winner_same_value(target) {
-                        PremiseQuality::Active
-                    } else {
-                        PremiseQuality::Stale
-                    }
+                    PremiseQuality::Stale
                 } else {
                     PremiseQuality::Dead
                 };
@@ -473,10 +528,29 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>) -> DepEval {
                 if child_scc == idx {
                     continue;
                 }
-                if scc_quality[child_scc] > worst {
+                if !restore_edges.contains(&(*member, *child)) && scc_quality[child_scc] > worst {
                     worst = scc_quality[child_scc];
                 }
                 max_child_depth = Some(max_child_depth.map_or(scc_depth[child_scc], |d: usize| d.max(scc_depth[child_scc])));
+            }
+            for group in restore_groups.get(member).into_iter().flatten() {
+                // Best (least-bad) finalized quality across the tied winners.
+                // A winner inside the dependent's own SCC is circular
+                // self-restoration: neutral, matching pure active cycles.
+                let mut group_best: Option<PremiseQuality> = None;
+                for winner in group {
+                    let winner_scc = scc_of[*winner];
+                    if winner_scc == idx {
+                        continue;
+                    }
+                    let q = scc_quality[winner_scc];
+                    group_best = Some(group_best.map_or(q, |best: PremiseQuality| best.min(q)));
+                }
+                if let Some(q) = group_best {
+                    if q > worst {
+                        worst = q;
+                    }
+                }
             }
         }
         scc_quality[idx] = worst;
@@ -604,72 +678,96 @@ pub(crate) fn evaluate_edges(
     }
     let ctx = EvalCtx { depends_on_by_from, corrects_edges, contradicts_edges, facts: fact_index, evidence_ok, as_of_epoch };
 
-    // Mutual-correction cycles among active nodes: Tarjan over the corrects
-    // subgraph restricted to active endpoints. Members of a non-trivial SCC
-    // correct each other circularly — none may suppress another member, and
-    // effectively-active members surface as conflicted.
-    let mut corrects_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    // Pre-index corrects edges by target once — the oscillation halt and
+    // the per-round graph construction otherwise rescan the full edge list
+    // quadratically.
+    let mut corrects_by_to: HashMap<&str, Vec<&FactEdgeRow>> = HashMap::new();
     for edge in &ctx.corrects_edges {
-        if ctx.active_at(&edge.from_fact_id) && ctx.active_at(&edge.to_fact_id) {
-            corrects_adj
-                .entry(edge.from_fact_id.as_str())
-                .or_default()
-                .push(edge.to_fact_id.as_str());
-        }
+        corrects_by_to.entry(edge.to_fact_id.as_str()).or_default().push(edge);
     }
-    let corrects_node_set: HashSet<&str> = corrects_adj
-        .iter()
-        .flat_map(|(from, targets)| std::iter::once(*from).chain(targets.iter().copied()))
-        .collect();
-    let mut corrects_nodes: Vec<&str> = corrects_node_set.into_iter().collect();
-    corrects_nodes.sort_unstable();
-    for targets in corrects_adj.values_mut() {
-        targets.sort_unstable();
-        targets.dedup();
-    }
-    let corrects_sccs = tarjan_scc(&corrects_nodes, &corrects_adj);
-    let mut mutual_members: HashSet<&str> = HashSet::new();
-    let mut correction_scc_of: HashMap<&str, usize> = HashMap::new();
-    for (idx, members) in corrects_sccs.iter().enumerate() {
-        for member in members {
-            correction_scc_of.insert(member, idx);
-            if members.len() > 1 {
-                mutual_members.insert(member);
-            }
-        }
-    }
-    let mutual_pair = |from: &str, to: &str| {
-        mutual_members.contains(from)
-            && mutual_members.contains(to)
-            && correction_scc_of.get(from) == correction_scc_of.get(to)
-    };
 
     // Stratified fixpoint over (corrected set): depends_on statuses and
-    // correction suppression feed each other, so iterate to stability.
+    // correction suppression feed each other, so iterate to stability. Each
+    // round resolves correction propagation in ONE topological pass over the
+    // round's corrects SCC condensation (sinks emitted first, so iterating
+    // in reverse processes root correctors before their targets): an acyclic
+    // correction chain of any length settles inside round 1 instead of
+    // advancing one hop per round, and never trips the oscillation guard.
     let mut corrected: HashSet<String> = HashSet::new();
     let mut history: Vec<HashSet<String>> = Vec::new();
     let mut rounds = 0usize;
+    let max_rounds = MAX_EDGE_DEPTH + 2;
     let (final_status, stale_premises) = loop {
         rounds += 1;
         let dep = eval_depends(&ctx, &corrected);
-        let effective = |id: &str| -> bool {
+        let dep_ok = |id: &str| -> bool {
             ctx.active_at(id)
-                && !corrected.contains(id)
                 && !matches!(dep.status.get(id), Some(NodeStatus::NeedsRecheck) | Some(NodeStatus::StaleDependency))
         };
-        let mut next: HashSet<String> = HashSet::new();
+
+        // Round-local corrects graph over dependency-healthy endpoints only:
+        // an invalidated correction never suppresses, and correction of an
+        // already-degraded target is moot.
+        let mut round_adj: HashMap<&str, Vec<&str>> = HashMap::new();
         for edge in &ctx.corrects_edges {
-            if mutual_pair(&edge.from_fact_id, &edge.to_fact_id) {
-                continue;
-            }
-            if effective(&edge.from_fact_id) {
-                next.insert(edge.to_fact_id.clone());
+            if dep_ok(&edge.from_fact_id) && dep_ok(&edge.to_fact_id) {
+                round_adj
+                    .entry(edge.from_fact_id.as_str())
+                    .or_default()
+                    .push(edge.to_fact_id.as_str());
             }
         }
+        let mut round_nodes: Vec<&str> = Vec::new();
+        {
+            let mut seen = HashSet::new();
+            for (from, targets) in &round_adj {
+                if seen.insert(*from) {
+                    round_nodes.push(from);
+                }
+                for to in targets {
+                    if seen.insert(*to) {
+                        round_nodes.push(to);
+                    }
+                }
+            }
+            round_nodes.sort_unstable();
+        }
+        for targets in round_adj.values_mut() {
+            targets.sort_unstable();
+            targets.dedup();
+        }
+        let round_sccs = tarjan_scc(&round_nodes, &round_adj);
+
+        // Topological suppression pass, roots first: a corrector suppressed
+        // by an already-processed corrector is in `next` and its own
+        // corrections are inert — so F0->F1->...->F8 alternates exactly
+        // active/superseded within this single pass. Mutual-correction SCC
+        // members never suppress each other (circular priority is conflict,
+        // not supersession) but still correct facts outside the cycle.
+        let mut next: HashSet<String> = HashSet::new();
+        for members in round_sccs.iter().rev() {
+            let member_set: HashSet<&str> = members.iter().copied().collect();
+            for &u in members {
+                if corrected.contains(u) || next.contains(u) {
+                    continue;
+                }
+                for target in round_adj.get(u).into_iter().flatten() {
+                    // Mutual-correction peers never suppress each other —
+                    // circular priority is a conflict, not a supersession —
+                    // but an uncorrected member's corrections of facts
+                    // OUTSIDE the cycle still apply.
+                    if members.len() > 1 && member_set.contains(target) {
+                        continue;
+                    }
+                    next.insert((*target).to_string());
+                }
+            }
+        }
+
         if next == corrected {
             break (dep.status, dep.stale_premises);
         }
-        if rounds >= MAX_EDGE_DEPTH || history.iter().any(|prior| prior == &next) {
+        if rounds >= max_rounds || history.iter().any(|prior| prior == &next) {
             // Mixed depends_on/corrects oscillation: deterministic halt.
             // Nodes whose correction membership toggles — plus the active
             // sources correcting them — are unverifiable, never oscillating
@@ -677,8 +775,8 @@ pub(crate) fn evaluate_edges(
             let diff: Vec<String> = next.symmetric_difference(&corrected).cloned().collect();
             let mut oscillating: HashSet<String> = diff.iter().cloned().collect();
             for id in &diff {
-                for edge in &ctx.corrects_edges {
-                    if edge.to_fact_id == *id && ctx.active_at(&edge.from_fact_id) {
+                for edge in corrects_by_to.get(id.as_str()).into_iter().flatten() {
+                    if ctx.active_at(&edge.from_fact_id) {
                         oscillating.insert(edge.from_fact_id.clone());
                     }
                 }
@@ -707,12 +805,45 @@ pub(crate) fn evaluate_edges(
     };
 
     // Contradicts last: both endpoints must be effectively active. Mutual
-    // correction cycle members surface as conflicted through the same
-    // channel.
+    // correction surfaces as conflicted through the same channel — but the
+    // cycle structure is recomputed over EFFECTIVELY active endpoints only:
+    // when one side of a mutual correction is degraded (needs_recheck,
+    // stale), the circularity is broken and the surviving side is cleanly
+    // active with zero residual false conflict.
+    let mut eff_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &ctx.corrects_edges {
+        if effectively_active(&edge.from_fact_id) && effectively_active(&edge.to_fact_id) {
+            eff_adj
+                .entry(edge.from_fact_id.as_str())
+                .or_default()
+                .push(edge.to_fact_id.as_str());
+        }
+    }
+    let mut eff_nodes: Vec<&str> = Vec::new();
+    {
+        let mut seen = HashSet::new();
+        for (from, targets) in &eff_adj {
+            if seen.insert(*from) {
+                eff_nodes.push(from);
+            }
+            for to in targets {
+                if seen.insert(*to) {
+                    eff_nodes.push(to);
+                }
+            }
+        }
+        eff_nodes.sort_unstable();
+    }
+    for targets in eff_adj.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
     let mut contradicted = HashSet::new();
-    for member in mutual_members {
-        if effectively_active(member) {
-            contradicted.insert(member.to_string());
+    for members in tarjan_scc(&eff_nodes, &eff_adj) {
+        if members.len() > 1 {
+            for member in members {
+                contradicted.insert(member.to_string());
+            }
         }
     }
     for edge in &ctx.contradicts_edges {

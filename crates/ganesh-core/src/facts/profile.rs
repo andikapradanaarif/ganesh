@@ -121,7 +121,7 @@ fn category_for(fact: &FactRow) -> &'static str {
 /// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String]) -> Result<Vec<FactRow>, StoreError> {
+fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[super::edges::FactEdgeRow]) -> Result<Vec<FactRow>, StoreError> {
     let mut slots = HashSet::<Slot>::new();
     let mut collect = |sql: String, args: &[&String]| -> Result<(), StoreError> {
         let mut stmt = store.conn.prepare(&sql)?;
@@ -145,7 +145,7 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String]) -> Resu
     // Truth-affecting edge closure, shared with explain: depends_on outgoing,
     // corrects/contradicts bidirectional, never informational related_to.
     // Depth and breadth are bounded fail-closed.
-    super::query::expand_slots_with_edge_closure(store, slots)
+    super::query::expand_slots_with_edge_closure(store, slots, edges)
 }
 
 #[derive(Clone)]
@@ -355,9 +355,10 @@ pub fn profile_snapshot(
     let mut linked = linked_entities(&primary, &entities);
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
-    let mut facts = load_slots(store, &ids, &foreign)?;
+    let all_edges = super::edges::load_fact_edges(store)?;
+    let mut facts = load_slots(store, &ids, &foreign, &all_edges)?;
     let assertion_readout = super::query::project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    super::query::evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &assertion_readout, scope)?;
+    super::query::evaluate_and_apply_edges(&mut facts, &eligible, as_of_epoch, &assertion_readout, scope, &all_edges)?;
     let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
     let mut visible = HashMap::new();
     let mut referenced = HashSet::new();

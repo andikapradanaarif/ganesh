@@ -1094,49 +1094,102 @@ pub(crate) fn insert_assertion_groups_tx(
 /// identity and is NOT assertion-derived; only belief content (tags, object
 /// enrichment, valid time, supports) flows through assertion provenance.
 pub(crate) fn backfill_legacy_assertion_tx(conn: &Connection, existing: &FactRow, now: &str) -> Result<(), StoreError> {
-    let assertion_id = legacy_assertion_id_for(&existing.fact_id);
-    let inserted = conn.execute(
-        "INSERT OR IGNORE INTO fact_assertions (
-           assertion_id, fact_id, project, scope, claim_slot, subject_entity_id, predicate,
-           object_text, object_entity_id, slot_cardinality, fact_semantics, valid_from,
-           valid_from_epoch, authority, tags, extractor_id, created_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-        params![
-            assertion_id,
-            existing.fact_id,
-            existing.project,
-            existing.scope,
-            existing.claim_slot,
-            existing.subject_entity_id,
-            existing.predicate,
-            existing.object_text,
-            existing.object_entity_id,
-            existing.slot_cardinality,
-            existing.semantics(),
-            existing.valid_from,
-            existing.valid_from_epoch,
-            existing.authority,
-            tags_blob(&existing.tags),
-            existing.extractor_id,
-            now,
-        ],
+    // Revision-aware provenance preservation: legacy spans carry their
+    // source revision, and provenance-era stores track per-revision tags in
+    // fact_revision_tags. When that table has rows, each revision with
+    // surviving spans becomes its own deterministic legacy assertion
+    // carrying ONLY that revision's tags — a withdrawn or revoked revision
+    // can never graft its tags onto surviving revisions. Pre-provenance
+    // stores (zero tag rows) keep the single synthesized union assertion:
+    // their legacy semantics genuinely were the undifferentiated union.
+    let mut span_stmt = conn.prepare(
+        "SELECT fs.passage_id, fs.span_start, fs.span_end, fs.span_digest, p.revision
+         FROM fact_supports fs JOIN passages p ON p.id = fs.passage_id
+         WHERE fs.fact_id = ?1 ORDER BY p.revision, fs.passage_id",
     )?;
-    if inserted == 0 {
-        return Ok(());
+    let span_rows = span_stmt.query_map(params![existing.fact_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?))
+    })?;
+    let spans: Vec<(String, i64, i64, String, String)> = span_rows.collect::<Result<Vec<_>, _>>()?;
+    let mut tag_stmt = conn.prepare(
+        "SELECT revision, tag FROM fact_revision_tags WHERE fact_id = ?1 ORDER BY revision, tag",
+    )?;
+    let tag_rows = tag_stmt.query_map(params![existing.fact_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let revision_tags: Vec<(String, String)> = tag_rows.collect::<Result<Vec<_>, _>>()?;
+
+    let insert_assertion = |assertion_id: &str, tags: &[String]| -> Result<usize, StoreError> {
+        Ok(conn.execute(
+            "INSERT OR IGNORE INTO fact_assertions (
+               assertion_id, fact_id, project, scope, claim_slot, subject_entity_id, predicate,
+               object_text, object_entity_id, slot_cardinality, fact_semantics, valid_from,
+               valid_from_epoch, authority, tags, extractor_id, created_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                assertion_id,
+                existing.fact_id,
+                existing.project,
+                existing.scope,
+                existing.claim_slot,
+                existing.subject_entity_id,
+                existing.predicate,
+                existing.object_text,
+                existing.object_entity_id,
+                existing.slot_cardinality,
+                existing.semantics(),
+                existing.valid_from,
+                existing.valid_from_epoch,
+                existing.authority,
+                tags_blob(tags),
+                existing.extractor_id,
+                now,
+            ],
+        )?)
+    };
+    let group_of = |passage_id: String, span_start: i64, span_end: i64, span_digest: String| {
+        vec![FactSupportInput {
+            passage_id,
+            span_start: span_start as usize,
+            span_end: span_end as usize,
+            span_digest,
+        }]
+    };
+
+    if revision_tags.is_empty() {
+        let assertion_id = legacy_assertion_id_for(&existing.fact_id);
+        if insert_assertion(&assertion_id, &existing.tags)? == 0 {
+            return Ok(());
+        }
+        let groups: Vec<Vec<FactSupportInput>> = spans
+            .into_iter()
+            .map(|(passage_id, span_start, span_end, span_digest, _)| group_of(passage_id, span_start, span_end, span_digest))
+            .collect();
+        return insert_assertion_groups_tx(conn, &assertion_id, &groups);
     }
-    let spans = support_set_tx(conn, &existing.fact_id)?;
-    let groups: Vec<Vec<FactSupportInput>> = spans
-        .into_iter()
-        .map(|(passage_id, span_start, span_end, span_digest)| {
-            vec![FactSupportInput {
-                passage_id,
-                span_start: span_start as usize,
-                span_end: span_end as usize,
-                span_digest,
-            }]
-        })
-        .collect();
-    insert_assertion_groups_tx(conn, &assertion_id, &groups)
+
+    let mut tags_by_revision: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+    for (revision, tag) in &revision_tags {
+        tags_by_revision.entry(revision.as_str()).or_default().push(tag.clone());
+    }
+    let mut by_revision: std::collections::BTreeMap<String, Vec<(String, i64, i64, String)>> = std::collections::BTreeMap::new();
+    for (passage_id, span_start, span_end, span_digest, revision) in spans {
+        by_revision.entry(revision).or_default().push((passage_id, span_start, span_end, span_digest));
+    }
+    for (revision, rev_spans) in by_revision {
+        let input = format!("ganesh-assertion-legacy-v1|{}|{}", existing.fact_id, revision);
+        let assertion_id = format!("asrt-{}", &crate::citation::sha256_hex(input.as_bytes())[..24]);
+        let tags = tags_by_revision.get(revision.as_str()).cloned().unwrap_or_default();
+        if insert_assertion(&assertion_id, &tags)? == 0 {
+            continue;
+        }
+        let groups: Vec<Vec<FactSupportInput>> = rev_spans
+            .into_iter()
+            .map(|(passage_id, span_start, span_end, span_digest)| group_of(passage_id, span_start, span_end, span_digest))
+            .collect();
+        insert_assertion_groups_tx(conn, &assertion_id, &groups)?;
+    }
+    Ok(())
 }
 
 /// Grounded durable fact upsert. The write is atomic: entity rows, fact row,
@@ -1148,10 +1201,25 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
     // transaction cannot observe a different truth than validating inside.
     let validated = validate_supports(store, spec)?;
     let tx = store.conn.transaction()?;
-    let receipt = upsert_fact_tx(&tx, spec, &validated)?;
+    let (receipt, content_changed) = upsert_fact_tx(&tx, spec, &validated, WriteTarget::Upsert)?;
     tx.commit()?;
-    store.note_content_mutation();
+    // Exact idempotent replays change no durable belief or index state, so
+    // they must not invalidate read caches: the mutation generation only
+    // advances when content actually changed.
+    if content_changed {
+        store.note_content_mutation();
+    }
     Ok(receipt)
+}
+
+/// Internal write targeting mode. Ordinary writes upsert into whatever row
+/// the identity/duplicate resolution selects; belief confirmation instead
+/// pins the exact target fact, so confirming can never silently mutate a
+/// different same-name fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteTarget<'a> {
+    Upsert,
+    ConfirmExisting(&'a str),
 }
 
 /// Transaction-aware fact upsert: every grounding row, derived FTS row,
@@ -1162,7 +1230,7 @@ pub fn upsert_fact(store: &mut Store, spec: &FactWriteSpec) -> Result<FactWriteR
 /// outside the transaction, so a rollback never leaves partial SQLite state.
 /// `validated` must come from `validate_supports` on the same store before
 /// the transaction opened.
-pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &[super::ground::ValidatedSupport]) -> Result<FactWriteReceipt, StoreError> {
+pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &[super::ground::ValidatedSupport], target: WriteTarget<'_>) -> Result<(FactWriteReceipt, bool), StoreError> {
     validate_project(&spec.project)?;
     if spec.idempotency_key.trim().is_empty() || spec.idempotency_key.len() > 200 {
         return Err(invalid_fact("idempotency_key must be non-empty and at most 200 bytes"));
@@ -1236,14 +1304,14 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
                 spec.idempotency_key
             )));
         }
-        return Ok(FactWriteReceipt {
+        return Ok((FactWriteReceipt {
             status: "already_present".to_string(),
             fact_id: mapped_fact_id,
             idempotency_key: spec.idempotency_key.clone(),
             subject_entity_id: subject_id,
             object_entity_id: object_id,
             claim_slot,
-        });
+        }, false));
     }
     // Compatibility with rows written before the separate receipt table
     // existed: exact original writes may still be looked up from facts itself.
@@ -1261,14 +1329,51 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
             )));
         }
         insert_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
-        return Ok(FactWriteReceipt {
+        return Ok((FactWriteReceipt {
             status: "already_present".to_string(),
             fact_id: existing.fact_id,
             idempotency_key: spec.idempotency_key.clone(),
             subject_entity_id: subject_id,
             object_entity_id: object_id,
             claim_slot,
-        });
+        }, false));
+    }
+
+    // Targeted confirmation: bypass lexical/dense duplicate resolution
+    // entirely and merge directly into the pinned target fact. Identity is
+    // exact here — a same-object-text fact resolved to a different entity
+    // (Paris, Texas versus Paris, France) can never absorb the confirmation.
+    if let WriteTarget::ConfirmExisting(target_fact_id) = target {
+        let existing = load_fact_tx(tx, target_fact_id)?
+            .ok_or_else(|| invalid_fact(format!("confirm target {target_fact_id} does not exist")))?;
+        let compatible = existing.project == spec.project
+            && existing.subject_entity_id == subject_id
+            && existing.predicate == spec.predicate
+            && existing.object_text == normalized_spec.object_text
+            && existing.semantics() == normalized_spec.fact_semantics;
+        if !compatible {
+            return Err(invalid_fact(format!(
+                "confirm target {target_fact_id} is incompatible with the confirmation payload"
+            )));
+        }
+        let (merged_object_id, regenerated) = merge_duplicate_into_fact_tx(
+            tx,
+            &existing,
+            &normalized_spec,
+            object_id.as_deref(),
+            &payload_hash,
+            &now,
+            aliases_changed,
+        )?;
+        if regenerated { certify_fact_embedding_watermark_tx(tx)?; }
+        return Ok((FactWriteReceipt {
+            status: "merged".to_string(),
+            fact_id: existing.fact_id,
+            idempotency_key: spec.idempotency_key.clone(),
+            subject_entity_id: subject_id,
+            object_entity_id: merged_object_id,
+            claim_slot,
+        }, true));
     }
 
     let current = if normalized_spec.fact_semantics == "episode" {
@@ -1345,14 +1450,14 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
             aliases_changed,
         )?;
         if regenerated { certify_fact_embedding_watermark_tx(tx)?; }
-        return Ok(FactWriteReceipt {
+        return Ok((FactWriteReceipt {
             status: "merged".to_string(),
             fact_id: existing.fact_id,
             idempotency_key: spec.idempotency_key.clone(),
             subject_entity_id: subject_id,
             object_entity_id: merged_object_id,
             claim_slot,
-        });
+        }, true));
     }
 
     // The fact embedding is deferred until insertion is certain: merge folds
@@ -1428,12 +1533,12 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
     insert_fact_index_tx(tx, &fact_id)?;
     audit_fact_tx(tx, &fact_id, "fact-written", &format!("fact written in claim slot {claim_slot}"))?;
     if fact_vector.is_some() { certify_fact_embedding_watermark_tx(tx)?; }
-    Ok(FactWriteReceipt {
+    Ok((FactWriteReceipt {
         status: "inserted".to_string(),
         fact_id,
         idempotency_key: spec.idempotency_key.clone(),
         subject_entity_id: subject_id,
         object_entity_id: object_id,
         claim_slot,
-    })
+    }, true))
 }

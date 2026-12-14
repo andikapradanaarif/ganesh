@@ -286,8 +286,9 @@ fn recompute_singleton_slot(
     for (i, (epoch, valid_from, wins)) in epochs.iter().enumerate() {
         let max_auth = wins.iter().map(|(a, _, _)| *a).max().unwrap_or(i64::MIN);
         let mut winners: Vec<(String, String)> = Vec::new();
+        let mut winner_objects: HashSet<&str> = HashSet::new();
         for (authority, object, fact_id) in wins {
-            if *authority == max_auth && !winners.iter().any(|(o, _)| o == object) {
+            if *authority == max_auth && winner_objects.insert(object.as_str()) {
                 winners.push((object.clone(), fact_id.clone()));
             }
         }
@@ -764,15 +765,14 @@ pub(crate) struct AlertPairCapture {
 /// belief resolution (search and profiles) share this step so truth can
 /// never disagree between them.
 pub(crate) fn evaluate_and_apply_edges(
-    store: &Store,
     facts: &mut [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     readout: &AssertionReadout,
     scope: &str,
+    all_edges: &[super::edges::FactEdgeRow],
 ) -> Result<Vec<AlertPairCapture>, StoreError> {
-    let all_edges = super::edges::load_fact_edges(store)?;
-    let edges = super::edges::valid_edges(all_edges, eligible);
+    let edges = super::edges::valid_edges(all_edges.to_vec(), eligible);
     // Retractions were already applied upstream: `project_assertion_state`
     // excluded retracted facts from eligible assertions and legacy evidence,
     // and `evidence_ok_map` treats them as evidence-free — so edge evaluation
@@ -1038,10 +1038,9 @@ pub(crate) type FactSlot = (String, String, String);
 /// fail-closed by construction: a premise whose slot could not be loaded is
 /// simply absent from the row set, so edge evaluation treats it as dead and
 /// the dependent degrades to needs_recheck — never silently active.
-pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashSet<FactSlot>) -> Result<Vec<FactRow>, StoreError> {
-    let edges = super::edges::load_fact_edges(store)?;
+pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashSet<FactSlot>, edges: &[super::edges::FactEdgeRow]) -> Result<Vec<FactRow>, StoreError> {
     let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
-    for edge in &edges {
+    for edge in edges {
         match edge.edge_type.as_str() {
             "depends_on" => adjacency
                 .entry(edge.from_fact_id.as_str())
@@ -1065,6 +1064,40 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
         targets.dedup();
     }
 
+    // SCC condensation over the truth-affecting graph, exactly mirroring
+    // eval_depends: closure depth is measured in CONDENSED hops, so members
+    // of one dependency ring (any size) sit at condensed depth 0 relative to
+    // each other and materialize completely, while acyclic chains — whose
+    // SCCs are all singletons — still stop strictly at MAX_EDGE_DEPTH.
+    let mut scc_nodes: Vec<&str> = Vec::new();
+    {
+        let mut seen = HashSet::new();
+        for (from, targets) in &adjacency {
+            if seen.insert(*from) {
+                scc_nodes.push(from);
+            }
+            for to in targets {
+                if seen.insert(*to) {
+                    scc_nodes.push(to);
+                }
+            }
+        }
+        scc_nodes.sort_unstable();
+    }
+    let closure_sccs = super::edges::tarjan_scc(&scc_nodes, &adjacency);
+    let mut closure_scc_of: HashMap<&str, usize> = HashMap::new();
+    for (idx, members) in closure_sccs.iter().enumerate() {
+        for member in members {
+            closure_scc_of.insert(member, idx);
+        }
+    }
+    let condensed_step = |from: &str, to: &str| -> usize {
+        match (closure_scc_of.get(from), closure_scc_of.get(to)) {
+            (Some(a), Some(b)) if a == b => 0,
+            _ => 1,
+        }
+    };
+
     let mut facts: Vec<FactRow> = Vec::new();
     // Persistent across rounds: re-scanning already-loaded rows is pure
     // waste in dense graphs.
@@ -1087,6 +1120,18 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
     while !frontier.is_empty() {
         let batch: Vec<FactSlot> = frontier.drain().collect();
         let initial_round = first_round;
+        // Pre-materialization breadth guard: the initial target surface is
+        // always loaded in full, but an expansion frontier that would push
+        // discovery past the breadth cap is never scanned — one frontier
+        // decision, zero excess SQL on wide single-frontier hubs.
+        if !initial_round {
+            let breadth_cap = initial_loaded
+                .saturating_mul(super::edges::MAX_EDGE_VISITED)
+                .clamp(super::edges::MAX_EDGE_VISITED, 4096);
+            if expansion_loaded + batch.len() > breadth_cap {
+                break;
+            }
+        }
         let mut round_new: Vec<String> = Vec::new();
         for slot in batch {
             if !loaded_slots.insert(slot.clone()) {
@@ -1117,32 +1162,26 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
         }
         // Collect the expandable neighborhood in one batch: endpoint slot
         // lookups are chunked IN queries, never one round-trip per neighbor.
-        // Breadth scales with the initial target surface: each initially
-        // targeted row legitimately carries a full MAX_EDGE_VISITED
-        // dependency budget (matching per-root independence in edge
-        // evaluation), while the hard ceiling still caps adversarial
-        // graph blowup.
-        let breadth_cap = initial_loaded
-            .saturating_mul(super::edges::MAX_EDGE_VISITED)
-            .clamp(super::edges::MAX_EDGE_VISITED, 4096);
-        let budget_exhausted = expansion_loaded > breadth_cap;
+        // Depth is measured in CONDENSED SCC hops: intra-ring edges cost 0,
+        // so closed dependency rings of any size materialize completely at
+        // depth 0 while acyclic chains stop strictly at MAX_EDGE_DEPTH —
+        // exactly the depth semantics eval_depends enforces.
         let mut neighbor_depth: HashMap<String, usize> = HashMap::new();
-        if !budget_exhausted {
-            for fact_id in &round_new {
-                if !visited_facts.insert(fact_id.clone()) {
+        for fact_id in &round_new {
+            if !visited_facts.insert(fact_id.clone()) {
+                continue;
+            }
+            let depth = depth_of.get(fact_id).copied().unwrap_or(0);
+            if depth >= super::edges::MAX_EDGE_DEPTH {
+                continue;
+            }
+            for neighbor in adjacency.get(fact_id.as_str()).into_iter().flatten() {
+                if visited_facts.contains(*neighbor) {
                     continue;
                 }
-                let depth = depth_of.get(fact_id).copied().unwrap_or(0);
-                if depth >= super::edges::MAX_EDGE_DEPTH {
-                    continue;
-                }
-                for neighbor in adjacency.get(fact_id.as_str()).into_iter().flatten() {
-                    if visited_facts.contains(*neighbor) {
-                        continue;
-                    }
-                    let entry = neighbor_depth.entry((*neighbor).to_string()).or_insert(depth + 1);
-                    *entry = (*entry).min(depth + 1);
-                }
+                let step = condensed_step(fact_id, neighbor);
+                let entry = neighbor_depth.entry((*neighbor).to_string()).or_insert(depth + step);
+                *entry = (*entry).min(depth + step);
             }
         }
         let mut neighbors: Vec<String> = neighbor_depth.keys().cloned().collect();
@@ -1463,8 +1502,9 @@ pub fn fact_search_snapshot(
     // an obsolete belief in a scoped read. Belief resolution is shared with
     // entity profiles through `resolve_visible_beliefs` so both read paths
     // can never disagree about what is currently true.
+    let all_edges = super::edges::load_fact_edges(store)?;
     let assertion_readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    let alert_pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &assertion_readout, scope)?;
+    let alert_pairs = evaluate_and_apply_edges(&mut facts, &eligible, as_of_epoch, &assertion_readout, scope, &all_edges)?;
     let belief_rows = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
 
     // Display admissibility is narrower than belief-state admissibility: it
@@ -1699,7 +1739,7 @@ pub fn fact_search_snapshot(
                 .is_some_and(|projection| projection.object_enrichment_withdrawn),
         })
         .collect();
-    let fact_bias = super::feedback::fact_biases(store, caller_projects, scope).unwrap_or_default();
+    let fact_bias = super::feedback::fact_biases(store, caller_projects, scope)?;
     Ok(FactSearchSnapshot {
         query: query.to_string(),
         as_of: as_of.to_string(),

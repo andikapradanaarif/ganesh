@@ -129,52 +129,21 @@ pub fn explain_fact(
             initial_slots.insert(row?);
         }
     }
+    // The durable edge table is loaded exactly once per explain read and
+    // shared by the closure, edge evaluation and the diagnostic report.
+    let all_edges = load_fact_edges(store)?;
     let mut facts = if initial_slots.is_empty() {
         Vec::new()
     } else {
-        expand_slots_with_edge_closure(store, initial_slots)?
+        expand_slots_with_edge_closure(store, initial_slots, &all_edges)?
     };
 
-    // Direct 1-hop endpoints of every edge touching a candidate target row:
-    // the edges diagnostic report evaluates endpoint citation visibility,
-    // which needs the endpoint rows present for projection. These rows join
-    // the fact slice WITHOUT their slots — they only feed citation oracles
-    // and edge reports, never the target's own truth, whose slots the
-    // closure already loaded completely.
-    {
-        let durable_edges = load_fact_edges(store)?;
-        let loaded: std::collections::HashSet<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-        let mut endpoints: Vec<String> = Vec::new();
-        for edge in &durable_edges {
-            let touches = loaded.contains(&edge.from_fact_id) || loaded.contains(&edge.to_fact_id);
-            if !touches {
-                continue;
-            }
-            for endpoint in [&edge.from_fact_id, &edge.to_fact_id] {
-                if !loaded.contains(endpoint) && !endpoints.contains(endpoint) {
-                    endpoints.push(endpoint.clone());
-                }
-            }
-        }
-        endpoints.sort_unstable();
-        endpoints.dedup();
-        for chunk in endpoints.chunks(500) {
-            let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE fact_id IN ({marks})");
-            let mut stmt = store.conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), fact_from_row)?;
-            for row in rows {
-                let row = row?;
-                if !facts.iter().any(|f| f.fact_id == row.fact_id) {
-                    facts.push(row);
-                }
-            }
-        }
-        facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
-    }
-
+    // Truth is computed over EXACTLY the shared closure slice — the same
+    // rows profiles evaluate — so explain can never disagree with profile or
+    // search truth. Diagnostic-only 1-hop endpoints are loaded strictly
+    // AFTER evaluation below and never join this slice.
     let readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    let _pairs = evaluate_and_apply_edges(store, &mut facts, &eligible, as_of_epoch, &readout, &scope)?;
+    let _pairs = evaluate_and_apply_edges(&mut facts, &eligible, as_of_epoch, &readout, &scope, &all_edges)?;
     let retractions = load_retractions(store)?;
 
     // Caller visibility oracle shared by both lookup modes: a fact is
@@ -367,14 +336,47 @@ pub fn explain_fact(
     // project, or when it is currently valid AND both endpoints carry
     // caller-visible evidence. Revoked-edge and foreign-fact identifiers
     // never leak to a caller who could not independently observe them.
-    let edges = valid_edges(load_fact_edges(store)?, &eligible);
-    let all_edges = load_fact_edges(store)?;
+    // Truth evaluation is already complete: endpoints missing from the
+    // closure slice are loaded and projected into a SEPARATE throwaway
+    // slice purely as a citation oracle, so the diagnostic report can never
+    // feed back into the target's truth.
+    let edges = valid_edges(all_edges.clone(), &eligible);
+    let truth_ids: std::collections::HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
+    let mut endpoint_ids: Vec<String> = Vec::new();
+    {
+        let mut seen = std::collections::HashSet::new();
+        for edge in all_edges.iter().filter(|e| truth_ids.contains(e.from_fact_id.as_str()) || truth_ids.contains(e.to_fact_id.as_str())) {
+            for endpoint in [&edge.from_fact_id, &edge.to_fact_id] {
+                if !truth_ids.contains(endpoint.as_str()) && seen.insert(endpoint.clone()) {
+                    endpoint_ids.push(endpoint.clone());
+                }
+            }
+        }
+        endpoint_ids.sort_unstable();
+    }
+    let mut endpoint_facts: Vec<FactRow> = Vec::new();
+    for chunk in endpoint_ids.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE fact_id IN ({marks})");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), fact_from_row)?;
+        for row in rows {
+            endpoint_facts.push(row?);
+        }
+    }
+    let endpoint_readout = if endpoint_facts.is_empty() {
+        None
+    } else {
+        Some(project_assertion_state(store, &mut endpoint_facts, &eligible, as_of_epoch)?)
+    };
     let endpoint_citations = |fact_id: &str| -> Vec<String> {
-        facts
-            .iter()
-            .find(|f| f.fact_id == fact_id)
-            .map(|f| super::query::fact_evidence_citations(f, &readout, &eligible))
-            .unwrap_or_default()
+        if let Some(f) = facts.iter().find(|f| f.fact_id == fact_id) {
+            return super::query::fact_evidence_citations(f, &readout, &eligible);
+        }
+        match (endpoint_facts.iter().find(|f| f.fact_id == fact_id), endpoint_readout.as_ref()) {
+            (Some(f), Some(ro)) => super::query::fact_evidence_citations(f, ro, &eligible),
+            _ => Vec::new(),
+        }
     };
     let mut edge_reports = Vec::new();
     for edge in all_edges.iter().filter(|e| e.from_fact_id == fact.fact_id || e.to_fact_id == fact.fact_id) {
@@ -405,7 +407,7 @@ pub fn explain_fact(
         .filter(|pair| pair.superseded_fact_id == fact.fact_id)
         .map(|pair| pair.subject.clone())
         .collect();
-    let alert_names = super::query::entity_names(store, &alert_subject_ids).unwrap_or_default();
+    let alert_names = super::query::entity_names(store, &alert_subject_ids)?;
     let alerts: Vec<super::StalePremiseAlert> = _pairs
         .iter()
         .filter(|pair| pair.superseded_fact_id == fact.fact_id)
@@ -425,7 +427,8 @@ pub fn explain_fact(
         })
         .collect();
 
-    let bias = bias_for(store, &fact.project, "fact", &fact.fact_id, &scope).ok().filter(|b| *b != 0.0);
+    let bias_value = bias_for(store, &fact.project, "fact", &fact.fact_id, &scope)?;
+    let bias = (bias_value != 0.0).then_some(bias_value);
 
     Ok(ExplainResponse {
         status: "ok".to_string(),
