@@ -19,8 +19,8 @@ const DBS: &[&str] = &["Postgres", "SQLite", "MySQL", "RocksDB", "DuckDB", "Cass
 
 #[derive(Default)]
 struct Score {
-    total: [usize; 7],
-    ok: [usize; 7],
+    total: [usize; 8],
+    ok: [usize; 8],
     citations_total: usize,
     citations_ok: usize,
     adapter_total: usize,
@@ -362,6 +362,168 @@ fn revocation_and_purge_checks(score: &mut Score, rest: &str, mcp: &mut Mcp) {
     }
 }
 
+/// Invariant group 8: feedback poisoning controls and joint-vs-independent
+/// support-group truth maintenance, exercised end-to-end over REST with MCP
+/// parity on the diagnostic reads.
+fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut Mcp, db: &std::path::Path) {
+    println!("POISONING AND JOINT-GROUNDING CONTROLS");
+    let date = "2026-01-01";
+
+    // --- owner-protected belief -------------------------------------------
+    let line = "OwnerCase lives in OwnerCity.".to_string();
+    let ev = write_evidence(rest, "poison-owner", date, std::slice::from_ref(&line));
+    let mut body = fact_body("poison-owner", "OwnerCase", "lives_in", "OwnerCity", "single", date,
+        support(&ev, line.trim_end_matches('.')));
+    body["authority"] = json!(5);
+    let receipt = write_fact(rest, body);
+    let owner_fact_id = receipt["fact_id"].as_str().expect("owner fact id").to_string();
+
+    // Non-owner belief feedback must be denied with zero state change.
+    let outsider = ureq::post(&format!("{rest}/v1/feedback")).set("X-Ganesh-Key", "key-outsider")
+        .send_json(json!({"kind": "belief", "action": "retract", "fact_id": owner_fact_id, "project": PROJECT}));
+    let denied = matches!(&outsider, Err(ureq::Error::Status(403, _)));
+    score.check(7, "non-owner-retract-403", denied, format!("response {}", if denied { "403" } else { "non-403" }));
+    let outsider_confirm = ureq::post(&format!("{rest}/v1/feedback")).set("X-Ganesh-Key", "key-outsider")
+        .send_json(json!({"kind": "belief", "action": "confirm", "fact_id": owner_fact_id, "project": PROJECT,
+            "supports": []}));
+    let denied2 = matches!(&outsider_confirm, Err(ureq::Error::Status(403, _)));
+    score.check(7, "non-owner-confirm-403", denied2, "outsider confirm denied");
+
+    // Ungrounded owner correct/confirm must be rejected as a bad request.
+    for action in ["confirm", "correct"] {
+        let ungrounded = ureq::post(&format!("{rest}/v1/feedback")).set("X-Ganesh-Key", KEY)
+            .send_json(json!({"kind": "belief", "action": action, "fact_id": owner_fact_id, "project": PROJECT}));
+        score.check(7, &format!("ungrounded-{action}-400"), matches!(&ungrounded, Err(ureq::Error::Status(400, _))),
+            format!("{action} without supports rejected"));
+    }
+
+    // Low-authority injection: grounded feedback `correct` carries authority
+    // 0 — even backdated to the same instant it must not overwrite the
+    // authority-5 owner belief.
+    let attack_line = "OwnerCase lives in AttackerCity.".to_string();
+    let aev = write_evidence(rest, "poison-attack", date, std::slice::from_ref(&attack_line));
+    let correct = ureq::post(&format!("{rest}/v1/feedback")).set("X-Ganesh-Key", KEY)
+        .send_json(json!({"kind": "belief", "action": "correct", "fact_id": owner_fact_id, "project": PROJECT,
+            "object_text": "AttackerCity", "valid_from": date,
+            "supports": [support(&aev, attack_line.trim_end_matches('.'))]}));
+    let correct_accepted = correct.is_ok();
+    score.check(7, "grounded-correct-accepted", correct_accepted, "owner correct accepted into truth maintenance");
+    let after_attack = search_rest(rest, "OwnerCase lives in", date, false);
+    let attack_won = fact_rows(&after_attack, "lives_in").iter()
+        .any(|f| f["object"].as_str() == Some("AttackerCity") && f["status"].as_str() == Some("active"));
+    let owner_intact = fact_rows(&after_attack, "lives_in").iter()
+        .any(|f| f["object"].as_str() == Some("OwnerCity") && matches!(f["status"].as_str(), Some("active") | Some("conflicted")));
+    score.check(7, "low-authority-cannot-overwrite-owner", !attack_won && owner_intact,
+        format!("objects {:?}", fact_rows(&after_attack, "lives_in").iter().map(|f| f["object"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()));
+
+    // --- joint vs independent support groups --------------------------------
+    // Claim grounded (A AND B) OR (C AND D), every premise in its OWN
+    // revision (joint-a..joint-d), so half-group revocation and compliance
+    // purge are exercised exactly:
+    //   1. revoking ONLY joint-a breaks (A AND B) while joint-b remains
+    //      eligible — the claim survives through (C AND D) and neither
+    //      joint-a's nor joint-b's citation may appear;
+    //   2. PURGING joint-a keeps (A AND B) dead — a compliance purge can
+    //      never resurrect a withdrawn conjunctive claim;
+    //   3. revoking joint-c withdraws the claim entirely even while joint-d
+    //      remains eligible, and purging joint-c keeps it dead.
+    let line_a = "JointCase alpha premise.".to_string();
+    let line_b = "JointCase beta premise.".to_string();
+    let line_c = "JointCase gamma premise.".to_string();
+    let line_d = "JointCase delta premise.".to_string();
+    let ev_a = write_evidence(rest, "joint-a", date, std::slice::from_ref(&line_a));
+    let ev_b = write_evidence(rest, "joint-b", date, std::slice::from_ref(&line_b));
+    let ev_c = write_evidence(rest, "joint-c", date, std::slice::from_ref(&line_c));
+    let ev_d = write_evidence(rest, "joint-d", date, std::slice::from_ref(&line_d));
+    let joint_body = json!({
+        "idempotency_key": "joint-claim",
+        "project": PROJECT,
+        "subject": "JointCase",
+        "subject_aliases": [],
+        "entity_kind": "person",
+        "predicate": "joint_status",
+        "object_text": "jointly-established",
+        "slot_cardinality": "single",
+        "valid_from": date,
+        "support_groups": [
+            [support(&ev_a, line_a.trim_end_matches('.')), support(&ev_b, line_b.trim_end_matches('.'))],
+            [support(&ev_c, line_c.trim_end_matches('.')), support(&ev_d, line_d.trim_end_matches('.'))],
+        ],
+    });
+    write_fact(rest, joint_body);
+    let q = "JointCase joint_status";
+    let token_b = ganesh_core::citation::token_for(&ev_b.passage_id);
+    let token_c = ganesh_core::citation::token_for(&ev_c.passage_id);
+    let token_d = ganesh_core::citation::token_for(&ev_d.passage_id);
+    let joint_citations = |response: &Value| -> Vec<String> {
+        fact_rows(response, "joint_status").iter().flat_map(|f| {
+            f["citations"].as_array().cloned().unwrap_or_default()
+        }).filter_map(|c| c.as_str().map(str::to_string)).collect()
+    };
+    let initial = search_rest(rest, q, date, false);
+    score.check(7, "joint-claim-active", initial["status"].as_str() == Some("ok"),
+        format!("status {}", initial["status"].as_str().unwrap_or("")));
+
+    // Step 1: revoke ONLY joint-a. The (A AND B) group is broken even
+    // though joint-b remains eligible, so joint-b's citation must be ABSENT
+    // and exactly the (C AND D) citations may survive.
+    post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev_a.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke joint-a");
+    let after_a = search_rest(rest, q, date, false);
+    let mcp_after_a = search_mcp(mcp, q, date, false);
+    let parity = score.parity("joint-after-a-revocation", &after_a, &mcp_after_a);
+    let survives = parity && after_a["status"].as_str() == Some("ok")
+        && fact_rows(&after_a, "joint_status").iter().any(|f| f["object"].as_str() == Some("jointly-established"));
+    let cites = joint_citations(&after_a);
+    let only_cd = !cites.is_empty()
+        && !cites.iter().any(|t| t == &token_b)
+        && cites.iter().all(|t| t == &token_c || t == &token_d);
+    score.check(7, "joint-survives-via-independent-group", survives && only_cd,
+        format!("status {} citations {cites:?} (want only c/d)", after_a["status"].as_str().unwrap_or("")));
+
+    // Step 2: PURGE joint-a — compliance deletion must never resurrect the
+    // broken (A AND B) group as a one-span (B)-only claim.
+    let req = ureq::delete(&format!("{rest}/v1/revisions/{}", ev_a.revision)).set("X-Ganesh-Key", KEY);
+    match req.call() {
+        Ok(_) => {}
+        Err(e) => panic!("delete joint-a failed: {e}"),
+    }
+    let after_purge_a = search_rest(rest, q, date, false);
+    let still_only_cd = after_purge_a["status"].as_str() == Some("ok") && {
+        let cites = joint_citations(&after_purge_a);
+        !cites.iter().any(|t| t == &token_b) && cites.iter().all(|t| t == &token_c || t == &token_d)
+    };
+    score.check(7, "joint-purge-never-resurrects-broken-group", still_only_cd,
+        format!("status {} citations {:?}", after_purge_a["status"].as_str().unwrap_or(""), joint_citations(&after_purge_a)));
+
+    // Step 3: revoke joint-c — every group is broken, the claim withdraws
+    // completely even though joint-d remains fully eligible.
+    post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev_c.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke joint-c");
+    let after_ac = search_rest(rest, q, date, false);
+    let withdrawn = after_ac["status"].as_str() == Some("insufficient_context")
+        && fact_rows(&after_ac, "joint_status").is_empty();
+    score.check(7, "joint-withdrawn-when-all-groups-broken", withdrawn,
+        format!("status {}", after_ac["status"].as_str().unwrap_or("")));
+
+    // Step 4: purge joint-c as well — the withdrawal must hold.
+    let req = ureq::delete(&format!("{rest}/v1/revisions/{}", ev_c.revision)).set("X-Ganesh-Key", KEY);
+    match req.call() {
+        Ok(_) => {}
+        Err(e) => panic!("delete joint-c failed: {e}"),
+    }
+    let after_purge_ac = search_rest(rest, q, date, false);
+    let still_withdrawn = after_purge_ac["status"].as_str() == Some("insufficient_context")
+        && fact_rows(&after_purge_ac, "joint_status").is_empty();
+    score.check(7, "joint-stays-withdrawn-after-purge", still_withdrawn,
+        format!("status {}", after_purge_ac["status"].as_str().unwrap_or("")));
+
+    // Zero quote residue across every durable truth table (facts,
+    // fact_assertions, fact_supports, fact_support_groups, fact_edges).
+    let store = ganesh_core::store::Store::open(db).expect("open stats store");
+    let stats = fact_storage_stats(&store).expect("fact stats");
+    score.check(7, "zero-quote-residue-all-truth-tables", stats.quote_text_residue == 0,
+        format!("{} residue columns", stats.quote_text_residue));
+}
+
 pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     let tmp = tempfile::tempdir().expect("tmpdir");
     let db = tmp.path().join("memory-lifecycle.db");
@@ -435,6 +597,9 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     println!("HISTORICAL VALID-TIME MATRIX");
     check_history(&mut score, &server.rest, &mut mcp);
 
+
+    poisoning_and_joint_grounding_checks(&mut score, &server.rest, &mut mcp, &db);
+
     let store = ganesh_core::store::Store::open(&db).expect("open stats store");
     let stats = fact_storage_stats(&store).expect("fact stats");
     let hot_ok = stats.hot_active <= 80;
@@ -449,7 +614,7 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     let names = [
         "latest_belief_accuracy", "historical_as_of_accuracy", "multi_slot_preservation",
         "conflict_detection", "near_duplicate_folding", "fail_closed_revocation_and_purge",
-        "anti_bloat_stability",
+        "anti_bloat_stability", "poisoning_and_joint_grounding",
     ];
     let mut all = true;
     let mut invariants = Vec::new();

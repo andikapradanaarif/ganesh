@@ -370,3 +370,35 @@ mod dense_cache_tests {
     }
 
 }
+
+
+/// group_size additive migration: a store written before the column existed
+/// gains it in place with exact per-group cardinalities backfilled — never a
+/// blanket default that would break legitimate multi-span groups.
+#[test]
+fn group_size_migration_backfills_exact_cardinalities() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mig.db");
+    let store = crate::store::Store::open(&db).unwrap();
+    // Seeding bypasses referential enforcement: the migration under test is
+    // shape-only and does not depend on the full revision chain existing.
+    store.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+    // Seed rows as the current schema writes them, then drop the column to
+    // simulate the pre-migration durable shape.
+    store.conn.execute(
+        "INSERT INTO fact_assertions (assertion_id, fact_id, project, scope, claim_slot, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, fact_semantics, valid_from, valid_from_epoch, authority, tags, extractor_id, created_at)
+         VALUES ('a1', 'f1', 'alpha', '', 'slot', 'subj', 'pred', 'obj', NULL, 'multi', 'membership', '2026-01-01', 0, 0, '[]', 'test', '2026-01-01')", []).unwrap();
+    store.conn.execute("INSERT INTO passages (id, revision, seq, section, text) VALUES ('p1', 'r1', 1, '', 'x')", []).unwrap_or_else(|e| panic!("passage insert: {e}"));
+    for (gid, pid, seq) in [("a1-g0", "p1", 1), ("a1-g0", "p1", 2)] {
+        store.conn.execute(
+            "INSERT INTO fact_support_groups (group_id, assertion_id, passage_id, span_start, span_end, span_digest, group_size) VALUES (?1, 'a1', ?2, ?3, ?4, 'x', 2)",
+            rusqlite::params![gid, pid, seq, seq + 1]).unwrap();
+    }
+    store.conn.execute("ALTER TABLE fact_support_groups DROP COLUMN group_size", []).unwrap();
+    drop(store);
+    // Reopening migrates in place: column added and backfilled per group.
+    let store = crate::store::Store::open(&db).unwrap();
+    let size: i64 = store.conn.query_row(
+        "SELECT DISTINCT group_size FROM fact_support_groups WHERE group_id = 'a1-g0'", [], |r| r.get(0)).unwrap();
+    assert_eq!(size, 2, "backfilled cardinality, not blanket default");
+}

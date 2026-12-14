@@ -76,7 +76,8 @@ fn boot() -> (Server, tempfile::TempDir) {
     let policy = dir.path().join("policy.json");
     std::fs::write(&policy, json!({"keys":{
         "key-alpha":{"installation":"alpha-owner","projects":["alpha"],"owner":true},
-        "key-beta":{"installation":"beta-user","projects":["beta"],"owner":false}
+        "key-beta":{"installation":"beta-user","projects":["beta"],"owner":false},
+        "key-alpha-nonowner":{"installation":"alpha-nonowner","projects":["alpha"],"owner":false}
     }}).to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ganesh-server"))
         .arg("--db").arg(&db).arg("--bind").arg("127.0.0.1:0").arg("--policy").arg(&policy)
@@ -186,4 +187,283 @@ fn facts_rest_auth_grounding_visibility_citations_and_archival() {
     let (st, hidden_profile) = post(&rest, "/v1/facts/profile", "key-alpha", json!({"query":"Alice lives in","as_of":"2035-01-02"}));
     assert_eq!(st, 200);
     assert_eq!(hidden_profile["status"].as_str(), Some("insufficient_context"), "archived fact hidden from default profile");
+}
+
+#[test]
+fn fact_edges_rest_owner_only_validation_and_zero_oracle_leak() {
+    let (server, _tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+
+    // Two grounded facts in project alpha.
+    let mut f1 = fact_body(&pid, &text, None);
+    f1["idempotency_key"] = json!("edge-f1");
+    let (st, r1) = post(&rest, "/v1/facts", "key-alpha", f1);
+    assert_eq!(st, 200, "{r1}");
+    let fact1 = r1["fact_id"].as_str().unwrap().to_string();
+    let mut f2 = fact_body(&pid, &text, None);
+    f2["idempotency_key"] = json!("edge-f2");
+    f2["predicate"] = json!("uses");
+    f2["object_text"] = json!("Postgres");
+    f2["slot_cardinality"] = json!("multi");
+    f2["supports"] = json!([support(&pid, &text, "Alice uses Postgres as primary database", None)]);
+    let (st, r2) = post(&rest, "/v1/facts", "key-alpha", f2);
+    assert_eq!(st, 200, "{r2}");
+    let fact2 = r2["fact_id"].as_str().unwrap().to_string();
+
+    let edge = |from: &str, to: &str, ty: &str| json!({
+        "project": "alpha", "from_fact_id": from, "to_fact_id": to, "edge_type": ty
+    });
+
+    // Non-owner / unauthorized credentials are rejected with 403.
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-beta", edge(&fact2, &fact1, "depends_on"));
+    assert_eq!(st, 403, "non-owner edge write forbidden");
+    let (st, _) = post(&rest, "/v1/facts/edges", "", edge(&fact2, &fact1, "depends_on"));
+    assert_eq!(st, 403, "anonymous edge write forbidden");
+
+    // Malformed shapes are 400: self-loop, unknown edge type, missing revision.
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact1, &fact1, "depends_on"));
+    assert_eq!(st, 400, "self-loop rejected");
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact2, &fact1, "bogus_type"));
+    assert_eq!(st, 400, "invalid edge type rejected");
+    let mut missing_rev = edge(&fact2, &fact1, "depends_on");
+    missing_rev["revision"] = json!("rev-does-not-exist");
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha", missing_rev);
+    assert_eq!(st, 400, "missing establishing revision rejected");
+
+    // Unknown fact endpoints are 404 with zero oracle leak about existence.
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact2, "fact-nonexistent", "depends_on"));
+    assert_eq!(st, 404, "missing endpoint is oracle-free 404");
+
+    // Owner write succeeds and is idempotent.
+    let (st, receipt) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact2, &fact1, "depends_on"));
+    assert_eq!(st, 200, "{receipt}");
+    assert_eq!(receipt["status"], json!("inserted"));
+    let (st, repeat) = post(&rest, "/v1/facts/edges", "key-alpha", edge(&fact2, &fact1, "depends_on"));
+    assert_eq!(st, 200);
+    assert_eq!(repeat["status"], json!("already_present"));
+}
+
+fn sibling_binary(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        if dir.file_name().is_some_and(|n| n == "target") {
+            break;
+        }
+    }
+    panic!("sibling binary {name} not found beside {}", exe.display());
+}
+
+fn mcp_session(rest: &str, key: &str) -> (Child, std::process::ChildStdin, std::io::Lines<BufReader<std::process::ChildStdout>>) {
+    let mut child = Command::new(sibling_binary("ganesh-mcp"))
+        .env("GANESH_REST_URL", rest)
+        .env("GANESH_API_KEY", key)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    (child, stdin, BufReader::new(stdout).lines())
+}
+
+fn mcp_call(
+    stdin: &mut std::process::ChildStdin,
+    lines: &mut std::io::Lines<BufReader<std::process::ChildStdout>>,
+    id: u64, name: &str, args: Value,
+) -> Value {
+    use std::io::Write;
+    let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+    writeln!(stdin, "{}", msg).unwrap();
+    stdin.flush().unwrap();
+    for line in lines.by_ref() {
+        let line = line.unwrap();
+        if line.trim().is_empty() { continue; }
+        let v: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+        if v["id"] == json!(id) { return v; }
+    }
+    json!({"error":"no response"})
+}
+
+#[test]
+fn feedback_and_explain_rest_auth_matrix_and_mcp_parity() {
+    let (server, _tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+    let good = fact_body(&pid, &text, None);
+    let (st, receipt) = post(&rest, "/v1/facts", "key-alpha", good.clone());
+    assert_eq!(st, 200, "{receipt}");
+    let fact_id = receipt["fact_id"].as_str().unwrap().to_string();
+
+    // ---- Ranking feedback: any authenticated project caller, clamped ----
+    let ranking = |target: &str, signal: &str| json!({
+        "kind":"ranking","project":"alpha","target_kind":"fact","target_id":target,"signal":signal
+    });
+    let (st, _) = post(&rest, "/v1/feedback", "", ranking(&fact_id, "helpful"));
+    assert_eq!(st, 403, "anonymous ranking feedback rejected");
+    for _ in 0..6 {
+        let (st, r) = post(&rest, "/v1/feedback", "key-alpha", ranking(&fact_id, "helpful"));
+        assert_eq!(st, 200, "{r}");
+    }
+    let (st, r) = post(&rest, "/v1/feedback", "key-alpha", ranking(&fact_id, "helpful"));
+    assert_eq!(st, 200);
+    assert_eq!(r["bias"], json!(4.5), "bias hard-clamped at +4.5: {r}");
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", ranking("fact-nope", "helpful"));
+    assert_eq!(st, 404, "missing target is oracle-free 404");
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", json!({
+        "kind":"ranking","project":"alpha","target_kind":"fact","target_id":fact_id,"signal":"love"}));
+    assert_eq!(st, 400, "invalid signal rejected");
+
+    // ---- Belief feedback: owner-only, grounding enforced ----
+    let retract = json!({"kind":"belief","project":"alpha","fact_id":fact_id,"action":"retract","reason":"wrong"});
+    let (st, _) = post(&rest, "/v1/feedback", "key-beta", retract.clone());
+    assert_eq!(st, 403, "non-owner belief feedback forbidden (poisoning control)");
+    let mut ungrounded = retract.clone();
+    ungrounded["action"] = json!("correct");
+    ungrounded["object_text"] = json!("Lyon");
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", ungrounded);
+    assert_eq!(st, 400, "ungrounded correct rejected");
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", json!({
+        "kind":"belief","project":"alpha","fact_id":"fact-nonexistent","action":"retract"}));
+    assert_eq!(st, 404, "foreign/missing fact oracle-free 404");
+    // Key-beta cannot even retract its way into alpha: the project itself is foreign.
+    let (st, _) = post(&rest, "/v1/feedback", "key-beta", json!({
+        "kind":"belief","project":"alpha","fact_id":fact_id,"action":"retract"}));
+    assert_eq!(st, 403, "cross-project belief write forbidden");
+
+    // Owner retract succeeds and immediately withdraws the fact from reads.
+    let (st, r) = post(&rest, "/v1/feedback", "key-alpha", retract);
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["status"], json!("retracted"));
+    let (st, search) = post(&rest, "/v1/facts/search", "key-alpha",
+        json!({"query":"Alice lives in Paris","as_of":"2026-01-15","top_k":5}));
+    assert_eq!(st, 200);
+    assert!(search["facts"].as_array().unwrap().is_empty(), "retracted fact withdrawn from reads: {search}");
+
+    // ---- explain: parity + oracle-free denial ----
+    let (st, explanation) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": fact_id, "as_of":"2026-01-15"}));
+    assert_eq!(st, 200, "{explanation}");
+    assert_eq!(explanation["status"], json!("ok"));
+    assert_eq!(explanation["belief_status"], json!("retracted"), "explain sees retracted state: {explanation}");
+    let (st, denied) = post(&rest, "/v1/explain", "key-beta", json!({"fact_id": fact_id}));
+    assert_eq!(st, 200);
+    assert_eq!(denied["status"], json!("not_found_or_ineligible"), "oracle-free denial: {denied}");
+    assert!(denied.get("belief_status").is_none() || denied["belief_status"].is_null(), "zero metadata leak");
+
+    // ---- Restoration over HTTP: confirm with grounded support lifts the retraction ----
+    let confirm = json!({
+        "kind":"belief","project":"alpha","fact_id":fact_id,"action":"confirm",
+        "valid_from":"2026-01-10",
+        "supports":[support(&pid, &text, "Alice lives in Paris", None)]
+    });
+    let (st, r) = post(&rest, "/v1/feedback", "key-alpha", confirm);
+    assert_eq!(st, 200, "{r}");
+    let (st, search) = post(&rest, "/v1/facts/search", "key-alpha",
+        json!({"query":"Alice lives in Paris","as_of":"2026-01-15","top_k":5}));
+    assert_eq!(st, 200);
+    assert!(!search["facts"].as_array().unwrap().is_empty(), "grounded confirm restores: {search}");
+
+    // ---- MCP parity: explain_fact and submit_feedback forward verbatim ----
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&rest, "key-alpha");
+    let explained = mcp_call(&mut stdin, &mut lines, 1, "explain_fact", json!({"fact_id": fact_id, "as_of":"2026-01-15"}));
+    let text = explained["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert_eq!(parsed["status"], json!("ok"), "mcp explain parity: {text}");
+    assert_eq!(parsed["belief_status"], json!("active"), "restored through MCP: {text}");
+    let fb = mcp_call(&mut stdin, &mut lines, 2, "submit_feedback", json!({
+        "kind":"ranking","project":"alpha","target_kind":"fact","target_id":fact_id,"signal":"helpful"}));
+    let text = fb["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert_eq!(parsed["status"], json!("recorded"), "mcp feedback parity: {text}");
+    // search_facts forwards stale_premise_alerts verbatim through MCP.
+    let sf = mcp_call(&mut stdin, &mut lines, 3, "search_facts", json!({"query":"Alice Paris","as_of":"2026-01-15"}));
+    let text = sf["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert!(parsed.get("facts").is_some(), "mcp search_facts forwards response: {text}");
+    let _ = mcp.kill();
+}
+
+
+/// C1 hardening regression: owner-flag authorization and the
+/// secret-never-persisted invariant.
+///
+/// (a) a same-project key WITHOUT the owner flag is denied edge writes and
+///     belief feedback exactly like a foreign key — project listing alone
+///     never confers truth-maintenance authority — while still ranking;
+/// (b) an unregistered garbage key cannot write ranking feedback even on
+///     "public" (which resolve() otherwise adds for any key);
+/// (c) raw bearer keys never appear in any durable audit or feedback table.
+#[test]
+fn owner_flag_auth_and_secret_never_persisted() {
+    let (server, tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+    let mut f1 = fact_body(&pid, &text, None);
+    f1["idempotency_key"] = json!("c1-f1");
+    let (st, r1) = post(&rest, "/v1/facts", "key-alpha", f1);
+    assert_eq!(st, 200, "{r1}");
+    let fact1 = r1["fact_id"].as_str().unwrap().to_string();
+    let mut f2 = fact_body(&pid, &text, None);
+    f2["idempotency_key"] = json!("c1-f2");
+    f2["predicate"] = json!("uses");
+    f2["object_text"] = json!("Postgres");
+    f2["slot_cardinality"] = json!("multi");
+    f2["supports"] = json!([support(&pid, &text, "Alice uses Postgres as primary database", None)]);
+    let (st, r2) = post(&rest, "/v1/facts", "key-alpha", f2);
+    assert_eq!(st, 200, "{r2}");
+    let fact2 = r2["fact_id"].as_str().unwrap().to_string();
+
+    // (a) same-project non-owner key: truth maintenance is forbidden.
+    let edge = json!({"project":"alpha","from_fact_id":fact2,"to_fact_id":fact1,"edge_type":"depends_on"});
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha-nonowner", edge);
+    assert_eq!(st, 403, "same-project non-owner edge write must be 403");
+    let retract = json!({"kind":"belief","project":"alpha","fact_id":fact1,"action":"retract","reason":"x"});
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha-nonowner", retract);
+    assert_eq!(st, 403, "same-project non-owner belief feedback must be 403");
+    // ... while ranking feedback — a bounded retrieval tie-breaker — stays open.
+    let ranking = json!({"kind":"ranking","project":"alpha","target_kind":"fact","target_id":fact1,"signal":"helpful"});
+    let (st, r) = post(&rest, "/v1/feedback", "key-alpha-nonowner", ranking);
+    assert_eq!(st, 200, "registered non-owner may still rank: {r}");
+
+    // (b) unregistered garbage key: resolve() would add "public", so the
+    // registration check is the only thing standing between a bogus key and
+    // ranking-feedback spam.
+    let spam = json!({"kind":"ranking","project":"public","target_kind":"fact","target_id":fact1,"signal":"helpful"});
+    let (st, _) = post(&rest, "/v1/feedback", "bogus-key", spam);
+    assert_eq!(st, 403, "unregistered key must be 403 even on public");
+
+    // (c) exercise every actor-carrying write path with the owner key, then
+    // scan the durable tables for the raw bearer secret.
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha",
+        json!({"kind":"ranking","project":"alpha","target_kind":"fact","target_id":fact1,"signal":"helpful"}));
+    assert_eq!(st, 200);
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha",
+        json!({"kind":"belief","project":"alpha","fact_id":fact1,"action":"retract","reason":"audit probe"}));
+    assert_eq!(st, 200);
+    let (st, _) = post(&rest, "/v1/facts/edges", "key-alpha",
+        json!({"project":"alpha","from_fact_id":fact2,"to_fact_id":fact1,"edge_type":"depends_on"}));
+    assert_eq!(st, 200);
+
+    // Direct read-only audit connection: WAL permits concurrent readers, and
+    // the assertion target is durable on-disk state rather than any read API.
+    let conn = rusqlite::Connection::open(tmp.path().join("facts.db")).unwrap();
+    let conn = &conn;
+    for table in ["audit_events", "ranking_feedback", "fact_retractions"] {
+        let sql = match table {
+            "audit_events" => "SELECT COUNT(*) FROM audit_events WHERE detail LIKE '%key-alpha%' OR detail LIKE '%key-beta%' OR detail LIKE '%key-alpha-nonowner%'".to_string(),
+            "ranking_feedback" => "SELECT COUNT(*) FROM ranking_feedback WHERE actor LIKE '%key-alpha%' OR actor LIKE '%key-beta%' OR actor LIKE '%key-alpha-nonowner%'".to_string(),
+            _ => "SELECT COUNT(*) FROM fact_retractions WHERE actor LIKE '%key-alpha%' OR actor LIKE '%key-beta%' OR actor LIKE '%key-alpha-nonowner%'".to_string(),
+        };
+        let leaks: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(leaks, 0, "raw bearer key material persisted in {table}");
+    }
+    // Positive control: the non-secret installation labels ARE recorded.
+    let actor_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM ranking_feedback WHERE actor = 'alpha-owner'", [], |r| r.get(0)).unwrap();
+    assert!(actor_rows >= 1, "installation label recorded as ranking actor");
+    let retract_actor: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM fact_retractions WHERE actor = 'alpha-owner'", [], |r| r.get(0)).unwrap();
+    assert_eq!(retract_actor, 1, "installation label recorded as retraction actor");
 }

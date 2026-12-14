@@ -1,0 +1,975 @@
+//! Bounded, deterministic fact-dependency edges (`depends_on`, `corrects`,
+//! `contradicts`, `related_to`) and their zero-LLM read-time evaluation.
+//!
+//! Edges are durable project-scoped records; their EFFECT on beliefs is
+//! derived at read time from the same assertion-projection inputs as truth
+//! maintenance, never stored as mutable fact state. An edge carrying a
+//! `revision` is valid only while that revision is caller-eligible and
+//! non-revoked, so revoking the establishing evidence withdraws the edge
+//! exactly like withdrawing support withdraws an assertion.
+//!
+//! Conflicted-premise policy: a `conflicted` belief — temporally conflicted
+//! in its singleton slot at the read's as_of, or marked conflicted through
+//! an active `contradicts` edge / effective mutual-correction cycle — is
+//! UNSETTLED truth, never an established premise. Any dependent whose
+//! `depends_on` premise chain reaches a conflicted belief degrades to
+//! `needs_recheck` (fail-closed), while the conflicted belief itself keeps
+//! its `"conflicted"` status unless its own dependencies independently
+//! fail. When the conflict resolves in the premise's favor (the
+//! contradicting side is retracted or revoked, or the slot cleanly
+//! supersedes back), dependents recover to `active` in the same read
+//! pipeline. A temporally conflicted fact likewise cannot suppress another
+//! fact through `corrects` — circular or unsettled priority is a conflict
+//! surface, never a supersession authority.
+
+use rusqlite::params;
+use std::collections::{HashMap, HashSet};
+
+use crate::store::{Store, StoreError};
+use crate::types::now_rfc3339;
+
+use super::{invalid_fact, FactRow};
+
+pub const EDGE_TYPES: [&str; 4] = ["depends_on", "corrects", "contradicts", "related_to"];
+
+/// Maximum dependency-chain depth evaluated transitively. Beyond this depth a
+/// premise is treated as unverifiable (fail-closed), so cyclic or runaway
+/// graphs always terminate deterministically.
+pub(crate) const MAX_EDGE_DEPTH: usize = 8;
+/// Maximum number of distinct nodes one evaluation may visit.
+pub(crate) const MAX_EDGE_VISITED: usize = 256;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FactEdgeSpec {
+    pub project: String,
+    /// Dependent (for `depends_on`) or source endpoint of the edge.
+    pub from_fact_id: String,
+    /// Premise (for `depends_on`) or target endpoint of the edge.
+    pub to_fact_id: String,
+    /// depends_on | corrects | contradicts | related_to
+    pub edge_type: String,
+    /// Optional establishing revision; revoking it invalidates the edge.
+    #[serde(default)]
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FactEdgeReceipt {
+    pub status: String,
+    pub edge_id: String,
+    pub project: String,
+    pub from_fact_id: String,
+    pub to_fact_id: String,
+    pub edge_type: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FactEdgeRow {
+    #[allow(dead_code)]
+    pub edge_id: String,
+    #[allow(dead_code)]
+    pub project: String,
+    pub from_fact_id: String,
+    pub to_fact_id: String,
+    pub edge_type: String,
+    pub revision: String,
+}
+
+pub(crate) fn edge_id_for(project: &str, from: &str, to: &str, edge_type: &str) -> String {
+    let input = format!("ganesh-fact-edge-v1|{project}|{from}|{to}|{edge_type}");
+    format!("edge-{}", &crate::citation::sha256_hex(input.as_bytes())[..24])
+}
+
+fn fact_project_conn(conn: &rusqlite::Connection, fact_id: &str) -> Result<Option<String>, StoreError> {
+    match conn.query_row("SELECT project FROM facts WHERE fact_id = ?1", params![fact_id], |r| r.get(0)) {
+        Ok(project) => Ok(Some(project)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn revision_exists_conn(conn: &rusqlite::Connection, revision: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM revisions WHERE revision = ?1)", params![revision], |r| r.get::<_, bool>(0))?)
+}
+
+/// Owner-only write boundary for one durable edge. Both endpoints must exist
+/// inside the edge's project: cross-project edges are rejected because they
+/// would leak existence or state across the credential boundary, and memory
+/// truth is project-local. Self-loops and unknown edge types are malformed.
+/// The optional establishing revision must exist when provided.
+pub fn upsert_fact_edge(store: &mut Store, spec: &FactEdgeSpec) -> Result<FactEdgeReceipt, StoreError> {
+    let tx = store.conn.transaction()?;
+    let receipt = upsert_fact_edge_tx(&tx, spec)?;
+    tx.commit()?;
+    // Idempotent edge replays are no-ops over durable state: they must not
+    // invalidate read caches.
+    if receipt.status == "inserted" {
+        store.note_content_mutation();
+    }
+    Ok(receipt)
+}
+
+/// Transaction-aware edge upsert: validation and insertion land inside the
+/// CALLER's transaction so composite write paths (belief feedback writing a
+/// fact, its lineage edge and the audit event) commit atomically or roll
+/// back completely.
+pub(crate) fn upsert_fact_edge_tx(tx: &rusqlite::Connection, spec: &FactEdgeSpec) -> Result<FactEdgeReceipt, StoreError> {
+    if !EDGE_TYPES.contains(&spec.edge_type.as_str()) {
+        return Err(invalid_fact(format!(
+            "invalid edge_type {:?}: expected one of {}",
+            spec.edge_type,
+            EDGE_TYPES.join(", ")
+        )));
+    }
+    if spec.from_fact_id == spec.to_fact_id {
+        return Err(invalid_fact("self-loop edge: from_fact_id and to_fact_id must differ"));
+    }
+    for endpoint in [&spec.from_fact_id, &spec.to_fact_id] {
+        match fact_project_conn(tx, endpoint)? {
+            None => return Err(invalid_fact(format!("fact {endpoint} does not exist in project {:?}", spec.project))),
+            Some(project) if project != spec.project => {
+                return Err(invalid_fact(format!("fact {endpoint} does not exist in project {:?}", spec.project)));
+            }
+            Some(_) => {}
+        }
+    }
+    if !spec.revision.is_empty() && !revision_exists_conn(tx, &spec.revision)? {
+        return Err(invalid_fact(format!("edge revision {} does not exist", spec.revision)));
+    }
+    let edge_id = edge_id_for(&spec.project, &spec.from_fact_id, &spec.to_fact_id, &spec.edge_type);
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO fact_edges (edge_id, project, from_fact_id, to_fact_id, edge_type, revision, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![edge_id, spec.project, spec.from_fact_id, spec.to_fact_id, spec.edge_type, spec.revision, now_rfc3339()],
+    )?;
+    Ok(FactEdgeReceipt {
+        status: if inserted == 1 { "inserted".to_string() } else { "already_present".to_string() },
+        edge_id,
+        project: spec.project.clone(),
+        from_fact_id: spec.from_fact_id.clone(),
+        to_fact_id: spec.to_fact_id.clone(),
+        edge_type: spec.edge_type.clone(),
+    })
+}
+
+/// Load every durable edge. Caller visibility and revision validity are
+/// applied at evaluation time; the durable set itself is project-scoped and
+/// never crosses projects because writes reject cross-project endpoints.
+pub(crate) fn load_fact_edges(store: &Store) -> Result<Vec<FactEdgeRow>, StoreError> {
+    let mut stmt = store.conn.prepare(
+        "SELECT edge_id, project, from_fact_id, to_fact_id, edge_type, revision FROM fact_edges ORDER BY edge_id"
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(FactEdgeRow {
+            edge_id: row.get(0)?,
+            project: row.get(1)?,
+            from_fact_id: row.get(2)?,
+            to_fact_id: row.get(3)?,
+            edge_type: row.get(4)?,
+            revision: row.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Dependency-adjusted evaluation of the whole edge graph at one as_of.
+pub(crate) struct EdgeEvaluation {
+    /// fact_id -> "needs_recheck" | "stale_dependency" for depends_on chains.
+    pub status_overrides: HashMap<String, String>,
+    /// Endpoints of contradicts edges whose sides are both effectively active,
+    /// plus effectively-active members of mutual-correction cycles.
+    pub contradicted: HashSet<String>,
+    /// Facts suppressed because an effectively active correcting fact
+    /// references them.
+    pub corrected: HashSet<String>,
+    /// Superseded facts that are premises of currently active dependents —
+    /// the stale-dependency alert surface.
+    pub stale_premises: HashSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NodeStatus {
+    Active,
+    StaleDependency,
+    NeedsRecheck,
+}
+
+impl NodeStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            NodeStatus::Active => "active",
+            NodeStatus::StaleDependency => "stale_dependency",
+            NodeStatus::NeedsRecheck => "needs_recheck",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum PremiseQuality {
+    Active,
+    Stale,
+    Dead,
+}
+
+impl PremiseQuality {
+    fn as_status(&self) -> NodeStatus {
+        match self {
+            PremiseQuality::Active => NodeStatus::Active,
+            PremiseQuality::Stale => NodeStatus::StaleDependency,
+            PremiseQuality::Dead => NodeStatus::NeedsRecheck,
+        }
+    }
+}
+
+/// Shared immutable evaluation context: the fact index, dependency adjacency
+/// and evidence oracle are built ONCE per read and borrowed by every
+/// fixpoint round — no per-round cloning of either map.
+struct EvalCtx<'a> {
+    depends_on_by_from: HashMap<&'a str, Vec<&'a FactEdgeRow>>,
+    corrects_edges: Vec<&'a FactEdgeRow>,
+    contradicts_edges: Vec<&'a FactEdgeRow>,
+    facts: HashMap<String, &'a FactRow>,
+    evidence_ok: &'a HashMap<String, bool>,
+    as_of_epoch: i64,
+}
+
+impl<'a> EvalCtx<'a> {
+    /// A fact is currently active when it has surviving eligible evidence,
+    /// its projected effective interval covers as_of, and the projection
+    /// left it in a current-truth status AT as_of. A singleton row stamped
+    /// "superseded" only because a LATER write closed its interval was
+    /// still true at as_of when as_of falls inside that interval — edge
+    /// evaluation is pointwise in as_of exactly like belief resolution, so
+    /// a premise valid on January 15 keeps its dependents active in
+    /// historical January reads. Collapsed rows (valid_until == valid_from)
+    /// already fail valid_time_contains, so correction/retraction
+    /// suppression is unaffected.
+    fn active_at(&self, fact_id: &str) -> bool {
+        let Some(fact) = self.facts.get(fact_id) else { return false };
+        self.evidence_ok.get(fact_id).copied().unwrap_or(false)
+            && super::query::valid_time_contains(fact, self.as_of_epoch)
+            && (matches!(fact.status.as_str(), "active" | "conflicted")
+                || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| self.as_of_epoch < u)))
+    }
+}
+
+/// Slot helpers over one fixed active-winner arrangement.
+struct SlotView<'a> {
+    ctx: &'a EvalCtx<'a>,
+    active_slots: HashMap<(String, String, String), Vec<String>>,
+}
+
+impl<'a> SlotView<'a> {
+    /// The premise is superseded when a DIFFERENT fact is the current active
+    /// winner of its logical slot. Only singleton slots supersede.
+    fn slot_superseded(&self, fact_id: &str) -> bool {
+        let Some(fact) = self.ctx.facts.get(fact_id) else { return false };
+        if fact.slot_cardinality != "single" {
+            return false;
+        }
+        self.active_slots
+            .get(&super::query::logical_slot(fact))
+            .is_some_and(|winners| winners.iter().any(|id| id != fact_id))
+    }
+
+    /// Active winners of the premise's logical slot carrying the SAME object
+    /// identity — the rows through which an inactive superseded premise's
+    /// value is currently restored. Empty when the value is not restored.
+    fn restoration_winners(&self, premise_id: &str) -> Vec<&'a str> {
+        let Some(premise) = self.ctx.facts.get(premise_id) else { return Vec::new() };
+        if premise.slot_cardinality != "single" {
+            return Vec::new();
+        }
+        let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
+        let mut out: Vec<&'a str> = self.active_slots
+            .get(&super::query::logical_slot(premise))
+            .map(|winners| {
+                winners.iter().filter(|id| *id != premise_id).filter_map(|id| {
+                    self.ctx.facts.get(id.as_str()).and_then(|winner| {
+                        (super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key)
+                            .then_some(winner.fact_id.as_str())
+                    })
+                }).collect()
+            })
+            .unwrap_or_default();
+        out.sort_unstable();
+        out
+    }
+
+    /// The slot's current active winner object-matches the given premise.
+    fn slot_winner_same_value(&self, premise_id: &str) -> bool {
+        let Some(premise) = self.ctx.facts.get(premise_id) else { return false };
+        if premise.slot_cardinality != "single" {
+            return false;
+        }
+        let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
+        self.active_slots
+            .get(&super::query::logical_slot(premise))
+            .is_some_and(|winners| {
+                winners.iter().filter(|id| *id != premise_id).any(|id| {
+                    self.ctx.facts.get(id).is_some_and(|winner| {
+                        super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key
+                    })
+                })
+            })
+    }
+}
+
+/// Iterative Tarjan strongly-connected-components over a sparse directed
+/// graph. Returns components in reverse topological order of the condensation
+/// (sinks first), each internally sorted — fully deterministic regardless of
+/// input ordering, and immune to adversarial chain depth (no recursion).
+pub(crate) fn tarjan_scc<'a>(nodes: &[&'a str], adj: &HashMap<&'a str, Vec<&'a str>>) -> Vec<Vec<&'a str>> {
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
+    let mut lowlink: HashMap<&str, usize> = HashMap::new();
+    let mut on_stack: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut next_index = 0usize;
+    let mut out: Vec<Vec<&str>> = Vec::new();
+    let empty: Vec<&str> = Vec::new();
+    for &start in nodes {
+        if index_of.contains_key(start) {
+            continue;
+        }
+        // Iterative DFS frames: (node, next child index).
+        let mut call: Vec<(&str, usize)> = vec![(start, 0)];
+        index_of.insert(start, next_index);
+        lowlink.insert(start, next_index);
+        next_index += 1;
+        stack.push(start);
+        on_stack.insert(start);
+        while let Some((node, child_idx)) = call.last_mut() {
+            let node = *node;
+            let children: &[&str] = adj.get(node).unwrap_or(&empty);
+            if *child_idx < children.len() {
+                let child = children[*child_idx];
+                *child_idx += 1;
+                if !index_of.contains_key(child) {
+                    index_of.insert(child, next_index);
+                    lowlink.insert(child, next_index);
+                    next_index += 1;
+                    stack.push(child);
+                    on_stack.insert(child);
+                    call.push((child, 0));
+                } else if on_stack.contains(child) {
+                    let low = lowlink[&node].min(index_of[child]);
+                    lowlink.insert(node, low);
+                }
+            } else {
+                if lowlink[&node] == index_of[&node] {
+                    let mut component = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on_stack.remove(w);
+                        component.push(w);
+                        if w == node {
+                            break;
+                        }
+                    }
+                    component.sort_unstable();
+                    out.push(component);
+                }
+                call.pop();
+                if let Some((parent, _)) = call.last() {
+                    let low = lowlink[parent].min(lowlink[&node]);
+                    lowlink.insert(*parent, low);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Result of one depends_on evaluation pass over the active subgraph.
+struct DepEval {
+    /// Per-fact depends_on status for active non-corrected nodes only.
+    status: HashMap<String, NodeStatus>,
+    stale_premises: HashSet<String>,
+}
+
+/// Evaluate `depends_on` over the active-at-as_of (and non-corrected)
+/// subgraph using Tarjan's SCC condensation — O(V + E), no global traversal
+/// budget, no back-edge memo poisoning:
+///
+/// - Every SCC is one condensed node; all members inherit the worst premise
+///   quality across the SCC's external outgoing edges (Dead > Stale >
+///   Active), so a revoked external premise degrades an entire cycle
+///   uniformly regardless of fact-ID ordering, while a pure active cycle
+///   with no failing external premise stays active.
+/// - External premise quality: Dead when unsupported/retracted/missing,
+///   Stale when slot-superseded by a different value, Active when the slot
+///   winner restored the same value.
+/// - Per-SCC exact `max_outgoing_depth` in reverse topological order: 0 for
+///   sinks, 1 + max(child) across condensed edges.
+/// - Per-root reachable dependency count is computed independently per root
+///   (never a shared global counter), so unrelated chains can never degrade
+///   one another; degradation is per-node exact: a node is unverifiable iff
+///   ITS OWN subgraph exceeds MAX_EDGE_DEPTH or MAX_EDGE_VISITED.
+fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet<String>) -> DepEval {
+    let is_active = |id: &str| ctx.active_at(id) && !corrected.contains(id);
+
+    // Active winners per logical slot over the same node set the subgraph
+    // uses — a corrected or inactive row is never a current winner.
+    let mut active_slots: HashMap<(String, String, String), Vec<String>> = HashMap::new();
+    for fact in ctx.facts.values() {
+        if fact.slot_cardinality == "single" && is_active(&fact.fact_id) {
+            active_slots
+                .entry(super::query::logical_slot(fact))
+                .or_default()
+                .push(fact.fact_id.clone());
+        }
+    }
+    let slots = SlotView { ctx, active_slots };
+
+    // Partition depends_on edges of active sources into condensed-graph
+    // edges and external premises. Value restoration is routed THROUGH the
+    // restoring winner rather than short-circuited: when an inactive
+    // superseded premise's value currently wins its slot, the dependent
+    // logically relies on the winner, so the winner's own finalized SCC
+    // quality, depth and reachability must propagate. A single winner
+    // becomes an ordinary condensed edge (exact through Tarjan, including
+    // restoration cycles); a multi-winner tie additionally records a
+    // restoration group whose quality is the BEST (least-bad) among the
+    // winners — the value stands as long as any one carrier is reliable.
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut externals: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut restore_groups: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
+    let mut restore_edges: HashSet<(&str, &str)> = HashSet::new();
+    let mut direct_edges: HashSet<(&str, &str)> = HashSet::new();
+    for (from, edge_list) in &ctx.depends_on_by_from {
+        if !is_active(from) {
+            continue;
+        }
+        for edge in edge_list {
+            let to = edge.to_fact_id.as_str();
+            if to == *from {
+                continue;
+            }
+            if is_active(to) {
+                adj.entry(from).or_default().push(to);
+                direct_edges.insert((*from, to));
+                continue;
+            }
+            let winners = if slots.slot_superseded(to) { slots.restoration_winners(to) } else { Vec::new() };
+            if winners.is_empty() {
+                externals.entry(from).or_default().push(to);
+            } else {
+                for winner in &winners {
+                    if *winner == *from {
+                        continue;
+                    }
+                    adj.entry(from).or_default().push(*winner);
+                    // A restoration edge must never mask an independent
+                    // DIRECT depends_on edge to the same winner: when the
+                    // dependent relies on the winner in its own right, the
+                    // winner's quality is worst-of conjunctive like any
+                    // other premise, not best-of across the tie group.
+                    if winners.len() > 1 && !direct_edges.contains(&(*from, *winner)) {
+                        restore_edges.insert((*from, *winner));
+                    }
+                }
+                if winners.len() > 1 {
+                    restore_groups.entry(from).or_default().push(winners);
+                }
+            }
+        }
+    }
+
+    // Node set: every active participant in the depends_on graph, sources
+    // and targets alike, sorted for deterministic iteration.
+    let mut node_set: Vec<&str> = Vec::new();
+    {
+        let mut seen = HashSet::new();
+        for (from, targets) in &adj {
+            if seen.insert(*from) {
+                node_set.push(from);
+            }
+            for to in targets {
+                if seen.insert(*to) {
+                    node_set.push(to);
+                }
+            }
+        }
+        for from in externals.keys() {
+            if seen.insert(*from) {
+                node_set.push(from);
+            }
+        }
+        node_set.sort_unstable();
+    }
+    for targets in adj.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    for targets in externals.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+
+    let sccs = tarjan_scc(&node_set, &adj);
+    let mut scc_of: HashMap<&str, usize> = HashMap::new();
+    for (idx, members) in sccs.iter().enumerate() {
+        for member in members {
+            scc_of.insert(member, idx);
+        }
+    }
+    // Conflicted-premise propagation (see module doc): a conflicted member
+    // of a multi-node SCC is circularly depended upon by every other member
+    // — the whole SCC is unsettled for its dependents. The conflicted
+    // members themselves keep their own status (per-node pass below), but
+    // every edge INTO the tainted SCC contributes Dead quality upward.
+    let scc_intra_conflicted: Vec<bool> = sccs
+        .iter()
+        .map(|members| members.len() > 1 && members.iter().any(|member| conflicted.contains(*member)))
+        .collect();
+
+    // Tarjan emits sinks first, so children are always evaluated before
+    // their parents: one pass in emission order propagates both premise
+    // quality and exact condensed depth.
+    // Tarjan emits sinks first, so children are always evaluated before
+    // their parents: one pass in emission order propagates premise quality,
+    // restoration inheritance and exact condensed depth. Restoration edges
+    // are part of the condensed graph (depth, breadth and cycle structure
+    // all count), but their QUALITY contribution is per-group best-of
+    // instead of worst-of — the restored value is as reliable as its best
+    // carrier, while ordinary premises remain worst-of conjunctive.
+    let mut scc_quality: Vec<PremiseQuality> = vec![PremiseQuality::Active; sccs.len()];
+    let mut scc_depth: Vec<usize> = vec![0; sccs.len()];
+    for (idx, members) in sccs.iter().enumerate() {
+        let mut worst = PremiseQuality::Active;
+        let mut max_child_depth: Option<usize> = None;
+        for member in members {
+            for target in externals.get(member).into_iter().flatten() {
+                // Restored premises never reach this table — they were
+                // routed through their winners — so a superseded external is
+                // exactly a slot loser whose value did not return.
+                let quality = if !ctx.facts.contains_key(*target) {
+                    PremiseQuality::Dead
+                } else if slots.slot_superseded(target) {
+                    PremiseQuality::Stale
+                } else {
+                    PremiseQuality::Dead
+                };
+                if quality > worst {
+                    worst = quality;
+                }
+            }
+            for child in adj.get(member).into_iter().flatten() {
+                let child_scc = scc_of[child];
+                if child_scc == idx {
+                    continue;
+                }
+                // Depending on conflicted — unsettled — truth is depending
+                // on a failed premise, regardless of the premise's own
+                // dependency health.
+                let child_quality = if conflicted.contains(*child) || scc_intra_conflicted[child_scc] {
+                    PremiseQuality::Dead
+                } else {
+                    scc_quality[child_scc]
+                };
+                if !restore_edges.contains(&(*member, *child)) && child_quality > worst {
+                    worst = child_quality;
+                }
+                max_child_depth = Some(max_child_depth.map_or(scc_depth[child_scc], |d: usize| d.max(scc_depth[child_scc])));
+            }
+            for group in restore_groups.get(member).into_iter().flatten() {
+                // Best (least-bad) finalized quality across the tied winners.
+                // A winner inside the dependent's own SCC is circular
+                // self-restoration: neutral, matching pure active cycles.
+                let mut group_best: Option<PremiseQuality> = None;
+                for winner in group {
+                    let winner_scc = scc_of[*winner];
+                    if winner_scc == idx {
+                        continue;
+                    }
+                    let q = if conflicted.contains(*winner) || scc_intra_conflicted[winner_scc] {
+                        PremiseQuality::Dead
+                    } else {
+                        scc_quality[winner_scc]
+                    };
+                    group_best = Some(group_best.map_or(q, |best: PremiseQuality| best.min(q)));
+                }
+                if let Some(q) = group_best {
+                    if q > worst {
+                        worst = q;
+                    }
+                }
+            }
+        }
+        scc_quality[idx] = worst;
+        scc_depth[idx] = max_child_depth.map_or(0, |d| d + 1);
+    }
+
+    // Per-node final status: SCC base quality, degraded independently when
+    // the node's OWN dependency subgraph exceeds the depth or breadth
+    // budget. Depth/visited degradation never needs re-propagation: every
+    // parent of an over-budget node reaches a strictly larger subgraph and
+    // is over budget on its own.
+    let mut status: HashMap<String, NodeStatus> = HashMap::new();
+    let mut stale_premises = HashSet::new();
+    for (idx, members) in sccs.iter().enumerate() {
+        for member in members {
+            let mut node_status = scc_quality[idx].as_status();
+            if node_status != NodeStatus::NeedsRecheck {
+                // Circular dependence on a conflicted member unsettles every
+                // OTHER member of the SCC; the conflicted members themselves
+                // keep their conflicted status (they are the unsettled
+                // truth, not victims of it).
+                let intra_conflicted = scc_intra_conflicted[idx] && !conflicted.contains(*member);
+                if intra_conflicted || scc_depth[idx] > MAX_EDGE_DEPTH {
+                    node_status = NodeStatus::NeedsRecheck;
+                } else {
+                    let reachable = reachable_count(&adj, &externals, member);
+                    if reachable > MAX_EDGE_VISITED {
+                        node_status = NodeStatus::NeedsRecheck;
+                    }
+                }
+            }
+            status.insert((*member).to_string(), node_status);
+        }
+    }
+    // Stale-premise alert surface: slot-superseded inactive premises of
+    // stale dependents.
+    for (fact_id, node_status) in &status {
+        if *node_status != NodeStatus::StaleDependency {
+            continue;
+        }
+        for edge in ctx.depends_on_by_from.get(fact_id.as_str()).into_iter().flatten() {
+            let target = edge.to_fact_id.as_str();
+            if !is_active(target) && slots.slot_superseded(target) && !slots.slot_winner_same_value(target) {
+                stale_premises.insert(edge.to_fact_id.clone());
+            }
+        }
+    }
+    DepEval { status, stale_premises }
+}
+
+/// Distinct nodes reachable from `root` through depends_on edges, computed
+/// independently per root with a hard per-traversal bound — never a shared
+/// global counter, so one adversarial chain cannot consume another fact's
+/// budget. Nodes with zero outgoing edges fast-path to 0.
+fn reachable_count(adj: &HashMap<&str, Vec<&str>>, externals: &HashMap<&str, Vec<&str>>, root: &str) -> usize {
+    let no_outgoing = adj.get(root).is_none_or(|targets| targets.is_empty())
+        && externals.get(root).is_none_or(|targets| targets.is_empty());
+    if no_outgoing {
+        return 0;
+    }
+    // Walk ACTIVE edges only. An inactive or superseded premise is a leaf of
+    // the dependency surface — its quality (Dead/Stale) already degrades the
+    // dependent through SCC premise quality, so the dead premise's own
+    // transitive past must never inflate this root's breadth. Otherwise
+    // A -> B(superseded) -> 300 historical premises would flip A from the
+    // correct stale_dependency into a spurious needs_recheck.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![root];
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if seen.len() > MAX_EDGE_VISITED {
+            return seen.len();
+        }
+        for target in adj.get(node).into_iter().flatten() {
+            if !seen.contains(target) {
+                stack.push(target);
+            }
+        }
+        // External premises count as leaves (+1 each, deduplicated into the
+        // same seen-set so repeats across the traversal are free) but are
+        // never traversed past.
+        for target in externals.get(node).into_iter().flatten() {
+            seen.insert(target);
+            if seen.len() > MAX_EDGE_VISITED {
+                return seen.len();
+            }
+        }
+    }
+    seen.len()
+}
+
+/// Conflicted-truth surface for one round: members of effective
+/// mutual-correction cycles plus endpoints of `contradicts` edges, but only
+/// where both endpoints are effectively active. Computed as a pure function
+/// of the round's effective-activity oracle so the stratified fixpoint can
+/// iterate the (corrected, contradicted) pair to joint stability.
+fn compute_contradicted(
+    ctx: &EvalCtx,
+    effectively_active: &dyn Fn(&str) -> bool,
+) -> HashSet<String> {
+    let mut eff_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &ctx.corrects_edges {
+        if effectively_active(&edge.from_fact_id) && effectively_active(&edge.to_fact_id) {
+            eff_adj
+                .entry(edge.from_fact_id.as_str())
+                .or_default()
+                .push(edge.to_fact_id.as_str());
+        }
+    }
+    let mut eff_nodes: Vec<&str> = Vec::new();
+    {
+        let mut seen = HashSet::new();
+        for (from, targets) in &eff_adj {
+            if seen.insert(*from) {
+                eff_nodes.push(from);
+            }
+            for to in targets {
+                if seen.insert(*to) {
+                    eff_nodes.push(to);
+                }
+            }
+        }
+        eff_nodes.sort_unstable();
+    }
+    for targets in eff_adj.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    let mut contradicted = HashSet::new();
+    for members in tarjan_scc(&eff_nodes, &eff_adj) {
+        if members.len() > 1 {
+            for member in members {
+                contradicted.insert(member.to_string());
+            }
+        }
+    }
+    for edge in &ctx.contradicts_edges {
+        if effectively_active(&edge.from_fact_id) && effectively_active(&edge.to_fact_id) {
+            contradicted.insert(edge.from_fact_id.clone());
+            contradicted.insert(edge.to_fact_id.clone());
+        }
+    }
+    contradicted
+}
+
+/// Evaluate every edge over the post-projection fact rows. `evidence_ok`
+/// carries, per fact, whether any caller-eligible non-revoked evidence backs
+/// it at this as_of (assertion backing or legacy visible citations); it is
+/// computed by the caller because it needs citation-ledger access.
+///
+/// Edge composition is deterministic and stratified:
+///
+/// 1. Mutual `corrects` cycles among active nodes never suppress each
+///    other — their members surface as conflicted instead.
+/// 2. A bounded fixpoint (at most MAX_EDGE_DEPTH rounds) alternates
+///    depends_on evaluation over active non-corrected nodes with acyclic
+///    corrects propagation from EFFECTIVELY active sources: a correction
+///    that is itself needs_recheck or stale_dependency never suppresses its
+///    target, and a corrected fact is an inactive premise for its own
+///    dependents. Exact state repetition or budget exhaustion marks the
+///    oscillating nodes needs_recheck and halts deterministically.
+/// 3. `contradicts` evaluates LAST, only when both endpoints are
+///    effectively active (active at as_of, uncorrected, neither
+///    needs_recheck nor stale_dependency).
+pub(crate) fn evaluate_edges(
+    edges: &[FactEdgeRow],
+    facts: &[FactRow],
+    evidence_ok: &HashMap<String, bool>,
+    as_of_epoch: i64,
+) -> EdgeEvaluation {
+    let fact_index: HashMap<String, &FactRow> = facts.iter().map(|f| (f.fact_id.clone(), f)).collect();
+    let mut depends_on_by_from: HashMap<&str, Vec<&FactEdgeRow>> = HashMap::new();
+    let mut corrects_edges: Vec<&FactEdgeRow> = Vec::new();
+    let mut contradicts_edges: Vec<&FactEdgeRow> = Vec::new();
+    for edge in edges {
+        match edge.edge_type.as_str() {
+            "depends_on" => depends_on_by_from.entry(edge.from_fact_id.as_str()).or_default().push(edge),
+            "corrects" => corrects_edges.push(edge),
+            "contradicts" => contradicts_edges.push(edge),
+            _ => {}
+        }
+    }
+    let ctx = EvalCtx { depends_on_by_from, corrects_edges, contradicts_edges, facts: fact_index, evidence_ok, as_of_epoch };
+
+    // Pre-index corrects edges by target once — the oscillation halt and
+    // the per-round graph construction otherwise rescan the full edge list
+    // quadratically.
+    let mut corrects_by_to: HashMap<&str, Vec<&FactEdgeRow>> = HashMap::new();
+    for edge in &ctx.corrects_edges {
+        corrects_by_to.entry(edge.to_fact_id.as_str()).or_default().push(edge);
+    }
+
+    // Static temporal confliction: singleton rows whose projection at this
+    // as_of landed on a contested interval. Pointwise in as_of exactly like
+    // the projection — a fact conflicted in January is a healthy premise
+    // for a February read whose interval is clean.
+    let temporal_conflicted: HashSet<String> = ctx
+        .facts
+        .values()
+        .filter(|fact| fact.status == "conflicted")
+        .map(|fact| fact.fact_id.clone())
+        .collect();
+
+    // Stratified fixpoint over the (corrected, contradicted) pair:
+    // depends_on statuses, correction suppression and the conflicted
+    // surface feed each other, so iterate to joint stability. Each round
+    // resolves correction propagation in ONE topological pass over the
+    // round's corrects SCC condensation (sinks emitted first, so iterating
+    // in reverse processes root correctors before their targets): an
+    // acyclic correction chain of any length settles inside round 1 instead
+    // of advancing one hop per round, and never trips the oscillation
+    // guard. Contradicted premises feed the NEXT round's depends_on
+    // evaluation as failed-quality premises, so dependents of unsettled
+    // truth degrade fail-closed while contradiction endpoints keep their
+    // own status — convergence in non-pathological graphs is monotone and
+    // fast because endpoints never degrade from their own confliction.
+    let mut corrected: HashSet<String> = HashSet::new();
+    let mut contradicted: HashSet<String> = HashSet::new();
+    let mut history: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
+    let mut rounds = 0usize;
+    let max_rounds = MAX_EDGE_DEPTH + 2;
+    let (final_status, stale_premises, final_contradicted) = loop {
+        rounds += 1;
+        let mut conflicted_input = temporal_conflicted.clone();
+        conflicted_input.extend(contradicted.iter().cloned());
+        let dep = eval_depends(&ctx, &corrected, &conflicted_input);
+        let dep_ok = |id: &str| -> bool {
+            ctx.active_at(id)
+                // A temporally conflicted fact is unsettled truth: it cannot
+                // unilaterally suppress another fact through corrects.
+                && ctx.facts.get(id).is_some_and(|fact| fact.status != "conflicted")
+                && !matches!(dep.status.get(id), Some(NodeStatus::NeedsRecheck) | Some(NodeStatus::StaleDependency))
+        };
+
+        // Round-local corrects graph over dependency-healthy endpoints only:
+        // an invalidated correction never suppresses, and correction of an
+        // already-degraded target is moot.
+        let mut round_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for edge in &ctx.corrects_edges {
+            if dep_ok(&edge.from_fact_id) && dep_ok(&edge.to_fact_id) {
+                round_adj
+                    .entry(edge.from_fact_id.as_str())
+                    .or_default()
+                    .push(edge.to_fact_id.as_str());
+            }
+        }
+        let mut round_nodes: Vec<&str> = Vec::new();
+        {
+            let mut seen = HashSet::new();
+            for (from, targets) in &round_adj {
+                if seen.insert(*from) {
+                    round_nodes.push(from);
+                }
+                for to in targets {
+                    if seen.insert(*to) {
+                        round_nodes.push(to);
+                    }
+                }
+            }
+            round_nodes.sort_unstable();
+        }
+        for targets in round_adj.values_mut() {
+            targets.sort_unstable();
+            targets.dedup();
+        }
+        let round_sccs = tarjan_scc(&round_nodes, &round_adj);
+
+        // Topological suppression pass, roots first: a corrector suppressed
+        // by an already-processed corrector is in `next` and its own
+        // corrections are inert — so F0->F1->...->F8 alternates exactly
+        // active/superseded within this single pass. Mutual-correction SCC
+        // members never suppress each other (circular priority is conflict,
+        // not supersession) but still correct facts outside the cycle.
+        let mut next: HashSet<String> = HashSet::new();
+        for members in round_sccs.iter().rev() {
+            let member_set: HashSet<&str> = members.iter().copied().collect();
+            for &u in members {
+                // Roots-first topological ordering already evaluates this
+                // round's correctors before their targets — a stale
+                // previous-round `corrected` membership must not skip the
+                // corrector here, or a corrector that just became invalid
+                // takes an extra lag round to release its target (spending
+                // the bounded round budget for no semantic gain).
+                if next.contains(u) {
+                    continue;
+                }
+                for target in round_adj.get(u).into_iter().flatten() {
+                    // Mutual-correction peers never suppress each other —
+                    // circular priority is a conflict, not a supersession —
+                    // but an uncorrected member's corrections of facts
+                    // OUTSIDE the cycle still apply.
+                    if members.len() > 1 && member_set.contains(target) {
+                        continue;
+                    }
+                    next.insert((*target).to_string());
+                }
+            }
+        }
+
+        // Joint effective activity for THIS round's candidate state: the
+        // fresh correction set, never the previous round's — the
+        // contradicted surface must reflect the same round that produced it.
+        let effectively_active = |id: &str| -> bool {
+            ctx.active_at(id)
+                && !next.contains(id)
+                && !matches!(dep.status.get(id), Some(NodeStatus::NeedsRecheck) | Some(NodeStatus::StaleDependency))
+        };
+        // Contradicts last within the round: both endpoints must be
+        // effectively active. Mutual correction surfaces as conflicted
+        // through the same channel — but the cycle structure is computed
+        // over EFFECTIVELY active endpoints only: when one side of a mutual
+        // correction is degraded (needs_recheck, stale), the circularity is
+        // broken and the surviving side is cleanly active with zero
+        // residual false conflict.
+        let round_contradicted = compute_contradicted(&ctx, &effectively_active);
+
+        if next == corrected && round_contradicted == contradicted {
+            break (dep.status, dep.stale_premises, round_contradicted);
+        }
+        if rounds >= max_rounds
+            || history.iter().any(|(prior_corrected, prior_contradicted)| {
+                prior_corrected == &next && prior_contradicted == &round_contradicted
+            })
+        {
+            // Mixed depends_on/corrects/contradicts oscillation:
+            // deterministic halt. Nodes whose correction or confliction
+            // membership toggles — plus the active sources correcting them
+            // — are unverifiable, never oscillating output.
+            let mut oscillating: HashSet<String> = next.symmetric_difference(&corrected).cloned().collect();
+            for id in round_contradicted.symmetric_difference(&contradicted) {
+                oscillating.insert(id.clone());
+            }
+            let diff: Vec<String> = oscillating.iter().cloned().collect();
+            for id in &diff {
+                for edge in corrects_by_to.get(id.as_str()).into_iter().flatten() {
+                    if ctx.active_at(&edge.from_fact_id) {
+                        oscillating.insert(edge.from_fact_id.clone());
+                    }
+                }
+            }
+            let mut halted = dep.status;
+            for id in &oscillating {
+                halted.insert(id.clone(), NodeStatus::NeedsRecheck);
+            }
+            // Oscillating nodes are unverifiable, never corrected: they must
+            // NOT be collapsed out of the row surface — a needs_recheck
+            // belief stays inspectable under include_archived instead of
+            // disappearing into a collapsed supersession shell.
+            for id in &oscillating {
+                corrected.remove(id);
+            }
+            break (halted, dep.stale_premises, round_contradicted);
+        }
+        history.push((corrected.clone(), contradicted.clone()));
+        corrected = next;
+        contradicted = round_contradicted;
+    };
+
+    let mut status_overrides = HashMap::new();
+    for (fact_id, status) in final_status {
+        if status != NodeStatus::Active {
+            status_overrides.insert(fact_id, status.as_str().to_string());
+        }
+    }
+
+    EdgeEvaluation { status_overrides, contradicted: final_contradicted, corrected, stale_premises }
+}
+
+/// Drop edges whose establishing revision is set but no longer eligible.
+pub(crate) fn valid_edges(
+    edges: Vec<FactEdgeRow>,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+) -> Vec<FactEdgeRow> {
+    edges
+        .into_iter()
+        .filter(|edge| edge.revision.is_empty() || eligible.contains_key(&edge.revision))
+        .collect()
+}

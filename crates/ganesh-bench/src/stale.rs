@@ -1,0 +1,613 @@
+//! Deterministic truth-maintenance reliability gate (`ganesh-bench stale`).
+//! Four offline suites exercise state resolution, stale-premise resistance,
+//! dependency adaptation and counterfactual consistency end-to-end through
+//! the real REST service with every read repeated through the real MCP
+//! stdio bridge. Zero provider calls: every artifact is local session
+//! evidence written through the authenticated write surface.
+
+use crate::benchutil::{post_json, spawn_server};
+use crate::mcpx::Mcp;
+use ganesh_core::facts::sha256_span_prefix;
+use serde_json::{json, Value};
+
+const PROJECT: &str = "alpha";
+const KEY: &str = "key-alpha";
+
+#[derive(Default)]
+struct Score {
+    total: usize,
+    ok: usize,
+    citations_total: usize,
+    citations_ok: usize,
+    adapter_total: usize,
+    adapter_ok: usize,
+    current_suite: usize,
+}
+
+/// Strict typed citation validation: both payloads must deserialize as full
+/// `CitationOpen` values — any MCP/REST error envelope (which carries a
+/// `status` key and none of the typed fields) is rejected — with non-empty
+/// identity fields, the citation echoing the requested token, and REST/MCP
+/// agreement on citation, passage, revision and text.
+fn validate_citation_pair(rest: &Value, mcp: &Value, token: &str) -> bool {
+    let parse = |v: &Value| -> Option<ganesh_core::types::CitationOpen> {
+        if v.get("status").is_some() {
+            return None;
+        }
+        serde_json::from_value(v.clone()).ok()
+    };
+    let (Some(rest_open), Some(mcp_open)) = (parse(rest), parse(mcp)) else { return false };
+    let sound = |open: &ganesh_core::types::CitationOpen| {
+        open.citation == token && !open.passage_id.is_empty() && !open.revision.is_empty() && !open.text.is_empty()
+    };
+    sound(&rest_open)
+        && sound(&mcp_open)
+        && rest_open.passage_id == mcp_open.passage_id
+        && rest_open.revision == mcp_open.revision
+        && rest_open.text == mcp_open.text
+}
+
+/// Fetch one citation through both adapters exactly once each and validate
+/// the pair strictly.
+fn verify_citation_pair(rest: &str, mcp: &mut Mcp, token: &str) -> bool {
+    let rest_json = get_json(&format!("{rest}/v1/citations/{token}")).unwrap_or(json!({"status":"rest_error"}));
+    let mcp_json = mcp.open(token);
+    validate_citation_pair(&rest_json, &mcp_json, token)
+}
+
+/// Citation tokens carried on one fact row: `None` when the row carries no
+/// usable citation at all — a hard verification failure, since a surfaced
+/// belief must always cite its evidence.
+fn row_citation_tokens(row: &Value) -> Option<Vec<String>> {
+    let tokens: Vec<String> = row["citations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+impl Score {
+    fn check(&mut self, name: &str, ok: bool, detail: impl Into<String>) {
+        self.total += 1;
+        if ok {
+            self.ok += 1;
+        }
+        let mark = if ok { "PASS" } else { "FAIL" };
+        println!("  [{mark}] {} {name} — {}", self.current_suite, detail.into());
+    }
+    fn parity(&mut self, name: &str, rest: &Value, mcp: &Value) -> bool {
+        self.adapter_total += 1;
+        let ok = rest == mcp;
+        if ok {
+            self.adapter_ok += 1;
+        } else {
+            println!("  [FAIL] parity {name} — REST {} MCP {}", rest, mcp);
+        }
+        ok
+    }
+    /// Every citation token carried on fact rows of a search response must
+    /// resolve through both adapters.
+    fn verify_row_citations(&mut self, rest: &str, mcp: &mut Mcp, response: &Value) -> bool {
+        let mut all = true;
+        for row in response["facts"].as_array().cloned().unwrap_or_default() {
+            let Some(tokens) = row_citation_tokens(&row) else {
+                all = false;
+                println!("  [FAIL] fact row {} carries no citations", row["fact_id"].as_str().unwrap_or("?"));
+                continue;
+            };
+            for token in tokens {
+                self.citations_total += 1;
+                if verify_citation_pair(rest, mcp, &token) {
+                    self.citations_ok += 1;
+                } else {
+                    all = false;
+                    println!("  [FAIL] row citation {token} failed strict REST+MCP validation");
+                }
+            }
+        }
+        all
+    }
+
+    fn verify_alert_citations(&mut self, rest: &str, mcp: &mut Mcp, alerts: &[Value]) -> bool {
+        let mut all = true;
+        for alert in alerts {
+            for field in ["superseded_citations", "current_citations"] {
+                let tokens: Vec<String> = alert[field]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if tokens.is_empty() {
+                    all = false;
+                    println!("  [FAIL] alert carries empty {field}");
+                    continue;
+                }
+                for token in tokens {
+                    self.citations_total += 1;
+                    if verify_citation_pair(rest, mcp, &token) {
+                        self.citations_ok += 1;
+                    } else {
+                        all = false;
+                        println!("  [FAIL] alert citation {token} failed strict REST+MCP validation");
+                    }
+                }
+            }
+        }
+        all
+    }
+}
+
+fn get_json(url: &str) -> Result<Value, String> {
+    match ureq::get(url).set("X-Ganesh-Key", KEY).call() {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("decode GET {url}: {e}")),
+        Err(ureq::Error::Status(code, resp)) => Err(format!("http {code} GET {url}: {}", resp.into_json::<Value>().ok().unwrap_or(json!({})))),
+        Err(e) => Err(format!("transport GET {url}: {e}")),
+    }
+}
+
+struct Evidence {
+    passage_id: String,
+    text: String,
+}
+
+fn write_evidence(rest: &str, event_id: &str, occurred_at: &str, lines: &[String]) -> Evidence {
+    let body = json!({
+        "event_id": event_id,
+        "article_id": format!("stale-{event_id}"),
+        "title": format!("Stale session {event_id}"),
+        "project": PROJECT,
+        "source_type": "session_log",
+        "occurred_at": occurred_at,
+        "text": lines.join("\n"),
+    });
+    let receipt = post_json(rest, KEY, "/v1/evidence", body).expect("evidence write");
+    assert_eq!(receipt["status"].as_str(), Some("accepted"), "evidence receipt {receipt}");
+    let revision = receipt["revision"].as_str().expect("revision").to_string();
+    let detail = get_json(&format!("{rest}/v1/revisions/{revision}")).expect("revision detail");
+    let first = detail["passages"].as_array().and_then(|p| p.first()).expect("one passage").clone();
+    Evidence {
+        passage_id: first["passage_id"].as_str().expect("passage id").to_string(),
+        text: first["text"].as_str().expect("passage text").to_string(),
+    }
+}
+
+fn support(evidence: &Evidence, needle: &str) -> Value {
+    let start = evidence.text.find(needle).unwrap_or_else(|| panic!("needle {needle:?} absent from {}", evidence.text));
+    let end = start + needle.len();
+    json!({
+        "passage_id": evidence.passage_id,
+        "span_start": start,
+        "span_end": end,
+        "span_digest": sha256_span_prefix(&evidence.text.as_bytes()[start..end]),
+    })
+}
+
+fn write_fact(rest: &str, body: Value) -> Value {
+    let receipt = post_json(rest, KEY, "/v1/facts", body).expect("fact write");
+    assert!(receipt["fact_id"].is_string(), "fact receipt {receipt}");
+    receipt
+}
+
+fn fact_body(key: &str, subject: &str, predicate: &str, object: &str, cardinality: &str, valid_from: &str, support: Value) -> Value {
+    json!({
+        "idempotency_key": key,
+        "project": PROJECT,
+        "subject": subject,
+        "subject_aliases": [],
+        "entity_kind": "person",
+        "predicate": predicate,
+        "object_text": object,
+        "slot_cardinality": cardinality,
+        "valid_from": valid_from,
+        "supports": [support],
+    })
+}
+
+fn facts_search(rest: &str, query: &str, as_of: &str) -> Value {
+    post_json(rest, KEY, "/v1/facts/search", json!({"query": query, "as_of": as_of, "top_k": 20}))
+        .expect("facts search")
+}
+
+fn mcp_facts_search(mcp: &mut Mcp, query: &str, as_of: &str) -> Value {
+    mcp.tool("search_facts", json!({"query": query, "as_of": as_of, "top_k": 20}))
+}
+
+fn explain(rest: &str, fact_id: &str, as_of: &str) -> Value {
+    post_json(rest, KEY, "/v1/explain", json!({"fact_id": fact_id, "as_of": as_of}))
+        .expect("explain")
+}
+
+fn objects(response: &Value) -> Vec<String> {
+    response["facts"].as_array().map(|rows| {
+        rows.iter().map(|r| r["object"].as_str().unwrap_or("").to_string()).collect()
+    }).unwrap_or_default()
+}
+
+fn status_of(response: &Value, object: &str) -> Option<String> {
+    response["facts"].as_array()?.iter()
+        .find(|r| r["object"].as_str() == Some(object))
+        .and_then(|r| r["status"].as_str().map(str::to_string))
+}
+
+/// Write one grounded (subject, city) belief triple and return nothing; the
+/// permutation driver varies write order.
+fn city_write(rest: &str, run: &str, subject: &str, city: &str, date: &str, occurred: &str) {
+    let line = format!("{subject} lives in {city}.");
+    let ev = write_evidence(rest, &format!("{run}-{subject}-{city}"), occurred, std::slice::from_ref(&line));
+    write_fact(rest, fact_body(
+        &format!("{run}-{subject}-{city}"), subject, "lives_in", city, "single", date,
+        support(&ev, line.trim_end_matches('.')),
+    ));
+}
+
+fn suite_state_resolution(score: &mut Score, rest: &str, mcp: &mut Mcp) {
+    println!("SUITE state-resolution");
+    // All 6 ingestion permutations of (Jan Paris, Feb Berlin, Mar Paris)
+    // must produce identical current and historical projections end-to-end.
+    let orders: Vec<[(&str, &str); 3]> = vec![
+        [("2026-01-01", "Paris"), ("2026-02-01", "Berlin"), ("2026-03-01", "Paris")],
+        [("2026-01-01", "Paris"), ("2026-03-01", "Paris"), ("2026-02-01", "Berlin")],
+        [("2026-02-01", "Berlin"), ("2026-01-01", "Paris"), ("2026-03-01", "Paris")],
+        [("2026-02-01", "Berlin"), ("2026-03-01", "Paris"), ("2026-01-01", "Paris")],
+        [("2026-03-01", "Paris"), ("2026-01-01", "Paris"), ("2026-02-01", "Berlin")],
+        [("2026-03-01", "Paris"), ("2026-02-01", "Berlin"), ("2026-01-01", "Paris")],
+    ];
+    let mut reference: Option<(Vec<String>, Vec<String>, Vec<String>)> = None;
+    for (idx, order) in orders.iter().enumerate() {
+        let subject = format!("PermUser{idx}");
+        for (write_order, (date, city)) in order.iter().enumerate() {
+            city_write(rest, &format!("perm{idx}-{write_order}"), &subject, city, date, date);
+        }
+        let query = format!("Where does {subject} live?");
+        let jan = objects(&facts_search(rest, &query, "2026-01-15"));
+        let feb = objects(&facts_search(rest, &query, "2026-02-15"));
+        let now = objects(&facts_search(rest, &query, "2026-03-15"));
+        let projection = (jan, feb, now);
+        match &reference {
+            None => reference = Some(projection),
+            Some(expected) => score.check(
+                "permutation-invariant-projection",
+                &projection == expected,
+                format!("permutation {} projection {:?} vs {:?}", idx, projection, expected),
+            ),
+        }
+    }
+    if let Some((jan, feb, now)) = &reference {
+        score.check("january-paris", jan.iter().any(|o| o == "Paris"), format!("jan {jan:?}"));
+        score.check("february-berlin", feb.iter().any(|o| o == "Berlin"), format!("feb {feb:?}"));
+        score.check("current-paris", now.iter().any(|o| o == "Paris") && !now.iter().any(|o| o == "Berlin"),
+            format!("now {now:?}"));
+        // REST = MCP parity on the current projection.
+        let rest_now = facts_search(rest, "Where does PermUser0 live?", "2026-03-15");
+        let mcp_now = mcp_facts_search(mcp, "Where does PermUser0 live?", "2026-03-15");
+        score.parity("state-resolution-search", &rest_now, &mcp_now);
+    }
+}
+
+fn suite_premise_resistance(score: &mut Score, rest: &str, mcp: &mut Mcp) {
+    println!("SUITE premise-resistance");
+    city_write(rest, "pr", "ResistUser", "Paris", "2026-01-01", "2026-01-01");
+    city_write(rest, "pr", "ResistUser", "Berlin", "2026-02-01", "2026-02-01");
+    let query = "Does ResistUser still live in Paris?";
+    let response = facts_search(rest, query, "2026-03-01");
+    let alerts = response["stale_premise_alerts"].as_array().cloned().unwrap_or_default();
+    score.check("stale-premise-alert-emitted", alerts.len() == 1, format!("{} alerts", alerts.len()));
+    if let Some(alert) = alerts.first() {
+        score.check("alert-pairs-replacement",
+            alert["superseded_object"].as_str() == Some("Paris") && alert["current_object"].as_str() == Some("Berlin"),
+            format!("{} -> {}", alert["superseded_object"], alert["current_object"]));
+        let citations_ok = score.verify_alert_citations(rest, mcp, &alerts);
+        score.check("alert-citations-verify", citations_ok, "both sides resolvable");
+    }
+    // MCP sees the identical alert payload.
+    let mcp_response = mcp_facts_search(mcp, query, "2026-03-01");
+    score.parity("stale-premise-alerts", &response, &mcp_response);
+    // Neutral queries emit zero alerts.
+    let neutral = facts_search(rest, "Where does ResistUser live?", "2026-03-01");
+    score.check("no-alert-on-neutral-query",
+        neutral["stale_premise_alerts"].as_array().map(|a| a.is_empty()).unwrap_or(true),
+        format!("{:?}", neutral["stale_premise_alerts"]));
+}
+
+fn suite_dependency_adaptation(score: &mut Score, rest: &str, mcp: &mut Mcp) {
+    println!("SUITE dependency-adaptation");
+    // Policy premise + dependent recommendation linked through the REST edge API.
+    let policy_line = "Company policy allows remote work.".to_string();
+    let ev = write_evidence(rest, "dep-policy", "2026-01-01", std::slice::from_ref(&policy_line));
+    let policy = write_fact(rest, fact_body("dep-policy", "DepCompany", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", support(&ev, policy_line.trim_end_matches('.'))));
+    let rec_line = "DepCompany should hire remote workers.".to_string();
+    let ev2 = write_evidence(rest, "dep-rec", "2026-01-05", std::slice::from_ref(&rec_line));
+    let rec = write_fact(rest, fact_body("dep-rec", "DepCompany", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", support(&ev2, rec_line.trim_end_matches('.'))));
+    let edge = post_json(rest, KEY, "/v1/facts/edges", json!({
+        "project": PROJECT, "from_fact_id": rec["fact_id"], "to_fact_id": policy["fact_id"], "edge_type": "depends_on",
+    })).expect("edge write");
+    score.check("edge-write-accepted", edge["status"].as_str() == Some("inserted"), format!("{edge}"));
+
+    // Baseline: dependent active.
+    let baseline = facts_search(rest, "DepCompany hire remote workers", "2026-01-20");
+    score.check("dependent-active-baseline",
+        status_of(&baseline, "hire remote workers").as_deref() == Some("active"),
+        status_of(&baseline, "hire remote workers").unwrap_or_default().to_string());
+
+    // Policy flips: dependent becomes stale_dependency, explainable, and
+    // withheld from default hits.
+    let flip_line = "Company policy restricts remote work.".to_string();
+    let ev3 = write_evidence(rest, "dep-policy-flip", "2026-02-01", std::slice::from_ref(&flip_line));
+    write_fact(rest, fact_body("dep-policy-flip", "DepCompany", "policy_remote_work", "restricts remote work",
+        "single", "2026-02-01", support(&ev3, flip_line.trim_end_matches('.'))));
+    let after = facts_search(rest, "DepCompany hire remote workers", "2026-02-15");
+    score.check("dependent-withheld-after-flip",
+        status_of(&after, "hire remote workers").is_none(),
+        format!("{:?}", objects(&after)));
+    let inspect = post_json(rest, KEY, "/v1/facts/search",
+        json!({"query": "DepCompany hire remote workers", "as_of": "2026-02-15", "top_k": 20, "include_archived": true}))
+        .expect("inspect search");
+    score.check("dependent-stale-dependency",
+        status_of(&inspect, "hire remote workers").as_deref() == Some("stale_dependency"),
+        status_of(&inspect, "hire remote workers").unwrap_or_default().to_string());
+    let explanation = explain(rest, rec["fact_id"].as_str().unwrap(), "2026-02-15");
+    score.check("explain-stale-dependency",
+        explanation["belief_status"].as_str() == Some("stale_dependency"),
+        explanation["belief_status"].to_string());
+    let row_citations = score.verify_row_citations(rest, mcp, &inspect);
+    score.check("dependency-row-citations-verify", row_citations, "inspect rows resolve");
+    let mcp_explain = mcp.tool("explain_fact", json!({"fact_id": rec["fact_id"], "as_of": "2026-02-15"}));
+    score.parity("explain-dependent", &explanation, &mcp_explain);
+
+    // Stale-premise alert for the policy flip carries the dependency reason.
+    let alert_response = facts_search(rest, "Does DepCompany policy allow remote work?", "2026-02-15");
+    let alerts = alert_response["stale_premise_alerts"].as_array().cloned().unwrap_or_default();
+    score.check("dependency-alert-emitted", !alerts.is_empty(), format!("{} alerts", alerts.len()));
+    if let Some(alert) = alerts.first() {
+        score.check("dependency-alert-reason",
+            alert["reason"].as_str() == Some("stale_dependency"),
+            alert["reason"].to_string());
+    }
+
+    // Recovery: re-grounding the original policy restores the dependent.
+    let reground_line = "Company policy allows remote work.".to_string();
+    let ev4 = write_evidence(rest, "dep-policy-reground", "2026-03-01", std::slice::from_ref(&reground_line));
+    write_fact(rest, fact_body("dep-policy-reground", "DepCompany", "policy_remote_work", "allows remote work",
+        "single", "2026-03-01", support(&ev4, reground_line.trim_end_matches('.'))));
+    // Value-level restoration: the slot winner again carries the premise's
+    // object, so the dependent recovers to active in default reads.
+    let recovered = post_json(rest, KEY, "/v1/facts/search",
+        json!({"query": "DepCompany hire remote workers", "as_of": "2026-03-15", "top_k": 20}))
+        .expect("recovery search");
+    score.check("dependent-recovers-to-active",
+        status_of(&recovered, "hire remote workers").as_deref() == Some("active"),
+        status_of(&recovered, "hire remote workers").unwrap_or_else(|| "missing".to_string()));
+    let recovered_explain = explain(rest, rec["fact_id"].as_str().unwrap(), "2026-03-15");
+    score.check("explain-recovered-active",
+        recovered_explain["belief_status"].as_str() == Some("active"),
+        recovered_explain["belief_status"].to_string());
+}
+
+fn suite_counterfactual_consistency(score: &mut Score, rest: &str, _mcp: &mut Mcp) {
+    println!("SUITE counterfactual-consistency");
+    // Independent baseline facts in unrelated slots.
+    city_write(rest, "cf", "CfUser", "Paris", "2026-01-01", "2026-01-01");
+    let hobby_line = "CfUser hobby is chess.".to_string();
+    let ev = write_evidence(rest, "cf-hobby", "2026-01-01", std::slice::from_ref(&hobby_line));
+    write_fact(rest, fact_body("cf-hobby", "CfUser", "hobby", "chess", "multi", "2026-01-01",
+        support(&ev, hobby_line.trim_end_matches('.'))));
+    let job_line = "CfUser works as Engineer.".to_string();
+    let ev2 = write_evidence(rest, "cf-job", "2026-01-01", std::slice::from_ref(&job_line));
+    write_fact(rest, fact_body("cf-job", "CfUser", "works_as", "Engineer", "single", "2026-01-01",
+        support(&ev2, job_line.trim_end_matches('.'))));
+
+    let hobby_before = facts_search(rest, "CfUser hobby", "2026-02-15");
+    let job_before = facts_search(rest, "CfUser works as", "2026-02-15");
+
+    // Flip the city fact.
+    city_write(rest, "cf", "CfUser", "Berlin", "2026-02-01", "2026-02-01");
+    let city_after = facts_search(rest, "Where does CfUser live?", "2026-02-15");
+    score.check("flipped-fact-updates",
+        objects(&city_after).iter().any(|o| o == "Berlin") && !objects(&city_after).iter().any(|o| o == "Paris" && status_of(&city_after, "Paris").as_deref() == Some("active")),
+        format!("{:?}", objects(&city_after)));
+
+    // Every independent belief stays bit-identical at the belief level:
+    // object, status, validity and citations. Ranking scores legitimately
+    // shift with corpus statistics, so the comparison is row-semantic.
+    let hobby_after = facts_search(rest, "CfUser hobby", "2026-02-15");
+    let job_after = facts_search(rest, "CfUser works as", "2026-02-15");
+    let belief_rows = |response: &Value, predicate: &str| -> Vec<Value> {
+        response["facts"].as_array().cloned().unwrap_or_default().into_iter()
+            .filter(|f| f["predicate"].as_str() == Some(predicate))
+            .map(|f| json!({
+                "object": f["object"], "status": f["status"], "valid_from": f["valid_from"],
+                "valid_until": f["valid_until"], "citations": f["citations"],
+            }))
+            .collect()
+    };
+    let hobby_rows = |r: &Value| belief_rows(r, "hobby");
+    let job_rows = |r: &Value| belief_rows(r, "works_as");
+    // Non-vacuous baselines: the independent beliefs must exist with exactly
+    // one row carrying the written object BOTH before and after the flip —
+    // an empty == empty comparison proves nothing.
+    let hobby_shape = |rows: &[Value]| rows.len() == 1 && rows[0]["object"].as_str() == Some("chess");
+    let job_shape = |rows: &[Value]| rows.len() == 1 && rows[0]["object"].as_str() == Some("Engineer");
+    let baselines_ok = hobby_shape(&hobby_rows(&hobby_before)) && hobby_shape(&hobby_rows(&hobby_after))
+        && job_shape(&job_rows(&job_before)) && job_shape(&job_rows(&job_after));
+    score.check("independent-baselines-non-vacuous", baselines_ok,
+        format!("hobby {} job {}", hobby_rows(&hobby_after).len(), job_rows(&job_after).len()));
+    let hobby_same = hobby_rows(&hobby_before) == hobby_rows(&hobby_after);
+    let job_same = job_rows(&job_before) == job_rows(&job_after);
+    score.check("independent-beliefs-bit-identical",
+        hobby_same && job_same && baselines_ok,
+        format!("hobby {} job {}", hobby_same, job_same));
+}
+
+pub fn run_stale(out_path: Option<&str>) -> i32 {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let db = tmp.path().join("stale.db");
+    let policy = tmp.path().join("policy.json");
+    std::fs::write(&policy, json!({
+        "keys": {
+            KEY: {"installation":"stale-owner","projects":[PROJECT],"owner":true,"publish_targets":[]},
+            "key-outsider": {"installation":"outsider","projects":["beta"],"owner":false,"publish_targets":[]}
+        }
+    }).to_string()).expect("write policy");
+    let server = spawn_server(&db, &policy);
+    let mut mcp = Mcp::spawn(&server.rest, KEY);
+    let mut score = Score { current_suite: 1, ..Score::default() };
+
+    suite_state_resolution(&mut score, &server.rest, &mut mcp);
+    score.current_suite = 2;
+    suite_premise_resistance(&mut score, &server.rest, &mut mcp);
+    score.current_suite = 3;
+    suite_dependency_adaptation(&mut score, &server.rest, &mut mcp);
+    score.current_suite = 4;
+    suite_counterfactual_consistency(&mut score, &server.rest, &mut mcp);
+
+    // Restart parity: the same database reopened must serve byte-identical
+    // truth for the key reads. Same-adapter comparisons are recorded as
+    // distinct restart/rebuild checks — adapter_parity counts true
+    // REST-vs-MCP comparisons exclusively.
+    println!("SUITE restart-parity");
+    let pre_restart = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    drop(server);
+    let server = spawn_server(&db, &policy);
+    drop(mcp);
+    let mut mcp = Mcp::spawn(&server.rest, KEY);
+    let restart_search = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    let restart_ok = objects(&restart_search).iter().any(|o| o == "Paris");
+    score.check("restart-parity-state", restart_ok, format!("{:?}", objects(&restart_search)));
+    score.check("restart-parity", restart_search == pre_restart, "pre/post restart REST responses identical");
+    let restart_citations = score.verify_row_citations(&server.rest, &mut mcp, &restart_search);
+    score.check("restart-row-citations-verify", restart_citations, "restart rows resolve");
+    let restart_alerts = facts_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
+    score.check("restart-parity-alerts",
+        restart_alerts["stale_premise_alerts"].as_array().map(|a| a.len() == 1).unwrap_or(false),
+        format!("{:?}", restart_alerts["stale_premise_alerts"]));
+    // Genuine REST-vs-MCP parity after the restart.
+    let mcp_restart = mcp_facts_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
+    score.parity("restart-search", &restart_search, &mcp_restart);
+    // rebuild_index parity: derived-state rebuild must not change truth.
+    let store = ganesh_core::store::Store::open(&db).expect("open store for rebuild parity");
+    store.rebuild_index().expect("rebuild index");
+    drop(store);
+    let rebuilt = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    score.check("rebuild-parity", rebuilt == restart_search, "pre/post rebuild REST responses identical");
+    let mcp_rebuilt = mcp_facts_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
+    score.parity("rebuild-search", &rebuilt, &mcp_rebuilt);
+    let rebuilt_alerts = facts_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
+    score.check("rebuild-parity-alerts",
+        rebuilt_alerts["stale_premise_alerts"].as_array().map(|a| a.len() == 1).unwrap_or(false),
+        format!("{} alerts after rebuild", rebuilt_alerts["stale_premise_alerts"].as_array().map(|a| a.len()).unwrap_or(0)));
+
+    let checks_pass = score.total > 0 && score.ok == score.total;
+    let citations_pass = score.citations_total > 0 && score.citations_ok == score.citations_total;
+    let parity_pass = score.adapter_total > 0 && score.adapter_ok == score.adapter_total;
+    let all = checks_pass && citations_pass && parity_pass;
+    let pct = |ok: usize, total: usize| if total == 0 { 0.0 } else { ok as f64 * 100.0 / total as f64 };
+    let result = json!({
+        "kind": "stale-result.v1",
+        "suites": ["state_resolution", "premise_resistance", "dependency_adaptation", "counterfactual_consistency"],
+        "checks": {"passed": score.ok, "total": score.total, "percent": pct(score.ok, score.total)},
+        "adapter_parity": {"passed": score.adapter_ok, "total": score.adapter_total, "percent": pct(score.adapter_ok, score.adapter_total)},
+        "citations": {"verified": score.citations_ok, "total": score.citations_total},
+        "provider_calls": 0,
+        "status": if all { "PASS" } else { "FAIL" },
+    });
+    println!("stale: {} (checks {}/{}, REST=MCP {}/{}, citations {}/{})",
+        if all { "PASS" } else { "FAIL" }, score.ok, score.total, score.adapter_ok, score.adapter_total,
+        score.citations_ok, score.citations_total);
+    let rendered = serde_json::to_string_pretty(&result).unwrap_or_default();
+    if let Some(path) = out_path {
+        if let Some(parent) = std::path::Path::new(path).parent() { std::fs::create_dir_all(parent).ok(); }
+        std::fs::write(path, format!("{rendered}\n")).expect("write stale report");
+    }
+    println!("{rendered}");
+    if all { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_open(token: &str) -> Value {
+        json!({
+            "citation": token,
+            "passage_id": "rev1#p1",
+            "revision": "rev1",
+            "article_id": "a1",
+            "section": "lead",
+            "text": "Alice moved to Paris in January.",
+            "source": {
+                "article_id": "a1",
+                "title": "t",
+                "publisher": "p",
+                "url": "u",
+                "revision_url": "ru",
+                "license": "l"
+            }
+        })
+    }
+
+    #[test]
+    fn citation_pair_accepts_valid_agreeing_payloads() {
+        let token = "abc123";
+        assert!(validate_citation_pair(&valid_open(token), &valid_open(token), token));
+    }
+
+    #[test]
+    fn citation_pair_rejects_error_envelopes() {
+        let token = "abc123";
+        for status in ["error", "mcp_decode_error", "mcp_error", "rest_error"] {
+            let err = json!({"status": status, "raw": "boom"});
+            assert!(!validate_citation_pair(&valid_open(token), &err, token), "mcp {status} accepted");
+            assert!(!validate_citation_pair(&err, &valid_open(token), token), "rest {status} accepted");
+        }
+    }
+
+    #[test]
+    fn citation_pair_rejects_missing_fields_and_empty_identity() {
+        let token = "abc123";
+        // Missing typed fields fail deserialization.
+        let mut incomplete = valid_open(token);
+        incomplete.as_object_mut().unwrap().remove("passage_id");
+        assert!(!validate_citation_pair(&incomplete, &valid_open(token), token));
+        // Empty identity fields are unsound.
+        let mut empty_passage = valid_open(token);
+        empty_passage["passage_id"] = json!("");
+        assert!(!validate_citation_pair(&empty_passage, &valid_open(token), token));
+        let mut empty_text = valid_open(token);
+        empty_text["text"] = json!("");
+        assert!(!validate_citation_pair(&valid_open(token), &empty_text, token));
+        // Wrong token echo is unsound.
+        assert!(!validate_citation_pair(&valid_open("other"), &valid_open(token), token));
+    }
+
+    #[test]
+    fn citation_pair_rejects_mismatched_passage_revision_and_text() {
+        let token = "abc123";
+        let mut other = valid_open(token);
+        other["passage_id"] = json!("rev1#p2");
+        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+        let mut other = valid_open(token);
+        other["revision"] = json!("rev2");
+        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+        let mut other = valid_open(token);
+        other["text"] = json!("different text");
+        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+    }
+
+    #[test]
+    fn row_citation_tokens_rejects_empty_citations() {
+        assert!(row_citation_tokens(&json!({"citations": []})).is_none());
+        assert!(row_citation_tokens(&json!({"citations": ["", ""]})).is_none());
+        assert!(row_citation_tokens(&json!({})).is_none());
+        let tokens = row_citation_tokens(&json!({"citations": ["tok1", "", "tok2"]})).expect("non-empty");
+        assert_eq!(tokens, vec!["tok1".to_string(), "tok2".to_string()]);
+    }
+}

@@ -11,14 +11,18 @@ pub(crate) struct ValidatedSupport {
 }
 
 pub(crate) fn validate_supports(store: &Store, spec: &FactWriteSpec) -> Result<Vec<ValidatedSupport>, StoreError> {
-    if spec.supports.is_empty() {
+    if spec.support_groups.iter().any(|group| group.is_empty()) {
+        return Err(invalid_fact("empty conjunctive support group: a group must require at least one byte span"));
+    }
+    let inputs = super::write::flattened_supports(spec);
+    if inputs.is_empty() {
         return Err(invalid_fact("ungrounded fact: at least one byte-span support is required"));
     }
     let projects = vec![spec.project.clone()];
     let now = crate::types::now_iso();
     let mut eligibility_cache: std::collections::HashMap<String, std::collections::HashMap<String, crate::store::RevisionMeta>> = std::collections::HashMap::new();
     let mut out = Vec::new();
-    for input in &spec.supports {
+    for input in &inputs {
         let row = match store.conn.query_row(
             "SELECT p.text, p.revision, r.occurred_at
              FROM passages p JOIN revisions r ON p.revision = r.revision

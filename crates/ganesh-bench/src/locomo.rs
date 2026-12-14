@@ -644,6 +644,8 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 if m2.strict_control {
                     let strict_out = if !valid_response || !strict_verif.is_valid() {
                         mode2::instrumentation_outcome("search instrumentation error: no valid strict retrieval response".to_string())
+                    } else if let Some(err) = &brief_a_error {
+                        mode2::instrumentation_outcome(format!("brief instrumentation error: {err}"))
                     } else {
                         mode2::evaluate_question(m2, mode2::Mode2QuestionInput { question, gold_answer: &gold, is_adversarial: adversarial, category: &label, as_of: &max_date, session_id: route_session.as_deref() }, &resp, &brief_a, &mut acct)
                     };

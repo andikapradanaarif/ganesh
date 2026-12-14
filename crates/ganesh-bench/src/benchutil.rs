@@ -666,6 +666,8 @@ pub(crate) fn verify_first_citation_mode1(rest: &str, key: &str, response: &Valu
     (1, ok)
 }
 
+/// Resolve one citation token through REST: true iff the immutable ledger
+/// serves it for this credential.
 /// Whitespace/case normalization used by deterministic offline scorers.
 pub(crate) fn norm_text(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()

@@ -11,7 +11,7 @@ use super::query::{
     assertion_time_for_supports, entity_names, phrase_tokens, resolve_visible_beliefs,
     temporally_visible,
 };
-use super::{fact_from_row, object_identity_key, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
+use super::{object_identity_key, unix_seconds_from_iso, FactRow};
 use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
 
@@ -112,12 +112,16 @@ fn category_for(fact: &FactRow) -> &'static str {
 }
 
 /// Chunked fact loading by entity reference. Every IN list stays below the
-/// SQLite bound-parameter ceiling regardless of entity-set size.
+/// Chunked fact loading by entity reference, closed over dependency edges:
+/// edge-connected premises can live in any slot of any entity, and dependency
+/// truth must be identical between search and profiles. The indexed boundary
+/// is preserved — rows in slots unreachable from the matched entities or
+/// their edge neighborhood are never scanned, so corrupted or foreign-private
+/// rows cannot fail or oracle the read. Expansion is monotone over a finite
+/// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-// Discover only keys first: a correction may change the object, so resolving
-// just the matching rows would resurrect the value it replaced.
-fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String]) -> Result<Vec<FactRow>, StoreError> {
+fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[super::edges::FactEdgeRow]) -> Result<Vec<FactRow>, StoreError> {
     let mut slots = HashSet::<Slot>::new();
     let mut collect = |sql: String, args: &[&String]| -> Result<(), StoreError> {
         let mut stmt = store.conn.prepare(&sql)?;
@@ -138,16 +142,10 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String]) -> Resu
             FROM passages p JOIN fact_supports fs ON fs.passage_id = p.id
             JOIN facts f ON f.fact_id = fs.fact_id WHERE p.revision IN ({marks})"), chunk)?;
     }
-    let mut stmt = store.conn.prepare(&format!("SELECT {FACT_COLUMNS} FROM facts
-        WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3"))?;
-    let mut facts = Vec::new();
-    for slot in slots {
-        for row in stmt.query_map(slot, fact_from_row)? {
-            facts.push(row?);
-        }
-    }
-    facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
-    Ok(facts)
+    // Truth-affecting edge closure, shared with explain: depends_on outgoing,
+    // corrects/contradicts bidirectional, never informational related_to.
+    // Depth and breadth are bounded fail-closed.
+    super::query::expand_slots_with_edge_closure(store, slots, edges)
 }
 
 #[derive(Clone)]
@@ -158,6 +156,8 @@ struct EntityRow {
     kind: String,
 }
 
+// Discover only keys first: a correction may change the object, so resolving
+// just the matching rows would resurrect the value it replaced.
 fn visibility_sql(caller_projects: &[String], extra_entity_ids: &[String], project_column: &str) -> Option<(String, Vec<String>)> {
     let mut clauses = Vec::new();
     let mut params = Vec::new();
@@ -355,13 +355,17 @@ pub fn profile_snapshot(
     let mut linked = linked_entities(&primary, &entities);
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
-    let facts = load_slots(store, &ids, &foreign)?;
-    let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope)?;
+    let all_edges = super::edges::load_fact_edges(store)?;
+    let mut facts = load_slots(store, &ids, &foreign, &all_edges)?;
+    let assertion_readout = super::query::project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
+    super::query::evaluate_and_apply_edges(&mut facts, &eligible, as_of_epoch, &assertion_readout, scope, &all_edges)?;
+    let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
     let mut visible = HashMap::new();
     let mut referenced = HashSet::new();
     for row in resolved {
         let fact = row.fact;
-        if !(fact.status == "active" || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
+        let dependency_inspectable = include_archived && matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency");
+        if !(fact.status == "active" || dependency_inspectable || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
             || !temporally_visible(fact, as_of_epoch, include_archived) { continue; }
         if !caller_projects.contains(&fact.project) {
             referenced.insert(fact.subject_entity_id.clone());
@@ -387,12 +391,18 @@ pub fn profile_snapshot(
     for mut fact in facts {
         if !ids.contains(&fact.subject_entity_id) && !fact.object_entity_id.as_ref().is_some_and(|id| ids.contains(id)) { continue; }
         if let Some((tags, citations, asserted)) = visible.remove(&fact.fact_id) {
-            // A withdrawn tag must not keep pulling this fact through the
-            // stored tag-union embedding. Rows whose visible projection
-            // differs carry their caller-visible semantic text so ranking can
-            // embed exactly what the caller may see — and rows whose
-            // projection is the full union reuse the stored vector for free.
-            if tags != fact.tags {
+            // A withdrawn tag OR withdrawn object enrichment must not keep
+            // pulling this fact through the stored union embedding — the
+            // durable vector baked in the revoked entity name or tag. Rows
+            // whose visible projection differs carry their caller-visible
+            // semantic text so ranking embeds exactly what the caller may
+            // see — rows whose projection is the full union reuse the
+            // stored vector for free.
+            let enrichment_withdrawn = assertion_readout
+                .facts
+                .get(&fact.fact_id)
+                .is_some_and(|projection| projection.object_enrichment_withdrawn);
+            if tags != fact.tags || enrichment_withdrawn {
                 withdrawn.push((rows.len(), tags.clone()));
             }
             fact.tags = tags;

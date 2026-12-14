@@ -271,7 +271,72 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_facts_logical_slot ON facts(subject_entity_id, project, predicate);
              CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject_entity_id, status);
              CREATE INDEX IF NOT EXISTS idx_facts_object ON facts(object_entity_id);
-             CREATE INDEX IF NOT EXISTS idx_fact_supports_passage ON fact_supports(passage_id);",
+             CREATE INDEX IF NOT EXISTS idx_fact_supports_passage ON fact_supports(passage_id);
+             CREATE TABLE IF NOT EXISTS fact_assertions (
+               assertion_id TEXT PRIMARY KEY,
+               fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               project TEXT NOT NULL,
+               scope TEXT NOT NULL DEFAULT '',
+               claim_slot TEXT NOT NULL,
+               subject_entity_id TEXT NOT NULL,
+               predicate TEXT NOT NULL,
+               object_text TEXT NOT NULL,
+               object_entity_id TEXT,
+               slot_cardinality TEXT NOT NULL,
+               fact_semantics TEXT NOT NULL,
+               valid_from TEXT NOT NULL,
+               valid_from_epoch INTEGER NOT NULL,
+               authority INTEGER NOT NULL,
+               tags TEXT NOT NULL DEFAULT '',
+               extractor_id TEXT NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_assertions_subject ON fact_assertions(subject_entity_id, project, predicate);
+             CREATE INDEX IF NOT EXISTS idx_assertions_fact ON fact_assertions(fact_id);
+             CREATE TABLE IF NOT EXISTS fact_support_groups (
+               group_id TEXT NOT NULL,
+               assertion_id TEXT NOT NULL REFERENCES fact_assertions(assertion_id),
+               passage_id TEXT NOT NULL REFERENCES passages(id),
+               span_start INTEGER NOT NULL,
+               span_end INTEGER NOT NULL,
+               span_digest TEXT NOT NULL,
+               group_size INTEGER NOT NULL DEFAULT 1,
+               PRIMARY KEY (group_id, passage_id, span_start, span_end)
+             );
+             CREATE INDEX IF NOT EXISTS idx_fact_support_groups_assertion ON fact_support_groups(assertion_id);
+             CREATE INDEX IF NOT EXISTS idx_fact_support_groups_passage ON fact_support_groups(passage_id);
+             CREATE TABLE IF NOT EXISTS fact_edges (
+               edge_id TEXT PRIMARY KEY,
+               project TEXT NOT NULL,
+               from_fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               to_fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               edge_type TEXT NOT NULL,
+               revision TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               UNIQUE(project, from_fact_id, to_fact_id, edge_type)
+             );
+             CREATE INDEX IF NOT EXISTS idx_fact_edges_from ON fact_edges(from_fact_id);
+             CREATE INDEX IF NOT EXISTS idx_fact_edges_to ON fact_edges(to_fact_id);
+             CREATE INDEX IF NOT EXISTS idx_fact_edges_project_type ON fact_edges(project, edge_type);
+             CREATE TABLE IF NOT EXISTS ranking_feedback (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               project TEXT NOT NULL,
+               target_kind TEXT NOT NULL,
+               target_id TEXT NOT NULL,
+               signal TEXT NOT NULL,
+               scope TEXT NOT NULL DEFAULT '',
+               actor TEXT NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ranking_feedback_target ON ranking_feedback(project, target_kind, target_id);
+             CREATE TABLE IF NOT EXISTS fact_retractions (
+               fact_id TEXT NOT NULL REFERENCES facts(fact_id),
+               project TEXT NOT NULL,
+               retracted_at TEXT NOT NULL,
+               actor TEXT NOT NULL,
+               reason TEXT NOT NULL DEFAULT '',
+               PRIMARY KEY (fact_id, project)
+             );",
         )?;
         // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
         // columns and would otherwise silently degrade every read.
@@ -314,6 +379,28 @@ impl Store {
         // multi), preserving the pre-existing write contract exactly.
         if !fcols.is_empty() && !fcols.iter().any(|c| c == "fact_semantics") {
             conn.execute("ALTER TABLE facts ADD COLUMN fact_semantics TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        // Additive M3.6-C hardening migration: conjunctive support groups
+        // record their write-time cardinality so a compliance purge (or any
+        // partial row loss) can never leave a shrunken group looking
+        // complete — completeness requires ALL originally written spans.
+        {
+            let mut gstmt = conn.prepare("PRAGMA table_info(fact_support_groups)")?;
+            let gcols: Vec<String> = gstmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|c| c.ok())
+                .collect();
+            if !gcols.is_empty() && !gcols.iter().any(|c| c == "group_size") {
+                conn.execute("ALTER TABLE fact_support_groups ADD COLUMN group_size INTEGER NOT NULL DEFAULT 1", [])?;
+                // Backfill exact write-time cardinalities: unmolested stores
+                // still carry every row of each group, so the true size is
+                // the row count per group. (M3.6-C predates any release, so
+                // this migration exists for development stores only.)
+                conn.execute(
+                    "UPDATE fact_support_groups SET group_size = (SELECT COUNT(*) FROM fact_support_groups g2 WHERE g2.group_id = fact_support_groups.group_id)",
+                    [],
+                )?;
+            }
         }
         // Normalize legacy CSV audiences into the join table on every open.
         // INSERT OR IGNORE makes the backfill idempotent; the CSV column

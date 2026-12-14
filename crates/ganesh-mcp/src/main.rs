@@ -90,6 +90,44 @@ fn main() {
                                 }
                             },
                             {
+                                "name": "explain_fact",
+                                "description": "Deterministic belief diagnostics for one fact: effective belief status, support-group satisfaction, eligible assertions with citations, connected edges, stale-premise alerts and ranking bias. Pure forwarder for POST /v1/explain.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "fact_id": { "type": "string" },
+                                        "subject": { "type": "string" },
+                                        "predicate": { "type": "string" },
+                                        "query": { "type": "string" },
+                                        "as_of": { "type": "string" },
+                                        "scope": { "type": "string" }
+                                    }
+                                }
+                            },
+                            {
+                                "name": "submit_feedback",
+                                "description": "Submit split feedback: kind ranking (helpful/irrelevant tie-breaker, never overrides truth) or kind belief (owner-only confirm/dispute/correct/retract with grounded Tier-1 support). Pure forwarder for POST /v1/feedback.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": { "type": "string", "description": "ranking | belief" },
+                                        "project": { "type": "string" },
+                                        "target_kind": { "type": "string" },
+                                        "target_id": { "type": "string" },
+                                        "signal": { "type": "string" },
+                                        "scope": { "type": "string" },
+                                        "fact_id": { "type": "string" },
+                                        "action": { "type": "string", "description": "confirm | dispute | correct | retract" },
+                                        "object_text": { "type": "string" },
+                                        "valid_from": { "type": "string" },
+                                        "supports": { "type": "array" },
+                                        "support_groups": { "type": "array" },
+                                        "reason": { "type": "string" }
+                                    },
+                                    "required": ["kind", "project"]
+                                }
+                            },
+                            {
                                 "name": "open_citation",
                                 "description": "Open a citation token returned by search_context. Resolves to the passage at the exact source revision, permission re-checked.",
                                 "inputSchema": {
@@ -289,6 +327,17 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
         }
         "search_facts" => {
             post_json(base, "/v1/facts/search", facts_search_body(args))
+        }
+        "explain_fact" => {
+            post_json(base, "/v1/explain", forward_body(args, &[
+                "fact_id", "subject", "predicate", "query", "as_of", "scope",
+            ]))
+        }
+        "submit_feedback" => {
+            post_json(base, "/v1/feedback", forward_body(args, &[
+                "kind", "project", "target_kind", "target_id", "signal", "scope",
+                "fact_id", "action", "object_text", "valid_from", "supports", "support_groups", "reason",
+            ]))
         }
         "open_citation" => {
             let token = args.get("citation").and_then(Value::as_str).unwrap_or("");
