@@ -606,3 +606,196 @@ fn restored_corrector_profile_over_breadth_limit() {
         .find(|i| i.fact_id == target);
     assert!(item.is_none(), "target never surfaces in a truncated profile");
 }
+
+/// Scoped explain helper: targeted exact status of one fact in one read
+/// scope at one instant.
+fn scoped_explain_status(store: &Store, fact_id: &str, as_of: &str, scope: &str) -> String {
+    explain::explain_fact(store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(fact_id.into()), subject: None, predicate: None, query: None,
+        as_of: Some(as_of.into()), scope: Some(scope.into()),
+    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
+}
+
+/// D1: a truncated scope-overriding winner must never resurrect the
+/// overridden premise's dependent. Global Paris (Jan 1) is overridden in
+/// staging reads by staging Berlin (Feb 1) — complete evaluation therefore
+/// reports the dependent stale. When the targeted closure truncates the
+/// staging winner's own 255-leaf dependency frontier, the winner becomes
+/// uncertain — and without dominance-aware uncertainty propagation the
+/// premise would fall back into the winner set and the dependent would
+/// resurrect to active. Fail-closed means `needs_recheck`, NEVER active,
+/// on every targeted surface, while the prod read (where the staging row
+/// is invisible) stays exactly active.
+#[test]
+fn scoped_override_winner_truncation_never_resurrects_dependent() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("d1-batch", "a", "alpha", "2026-01-01"), "Batch D1 override evidence.");
+    let (pid, ptext) = passage(&store, "d1-batch");
+
+    let p1 = write_grounded(&mut store, "d1-p1", "d1-p1", "D1City", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    let p2 = write_grounded_scoped(&mut store, "d1-p2", "d1-p2", "D1City", "lives_in", "Berlin",
+        "single", "2026-02-01", "2026-01-01", "staging");
+    let d = batch_fact(&mut store, &pid, &ptext, "d1-d", "D1Dep", "depends on paris");
+    edge(&mut store, &d, &p1, "depends_on");
+    for i in 0..255 {
+        let name = format!("D1Leaf{i}");
+        let leaf = batch_fact(&mut store, &pid, &ptext, &format!("d1-x{i}"), &name, "leaf foundation");
+        edge(&mut store, &p2, &leaf, "depends_on");
+    }
+
+    let as_of = "2026-02-15";
+    // Full-table exact evaluation in staging: the staging winner dominates
+    // conclusively — the dependent is honestly stale, never active.
+    let rows = search_facts(&store, &projects(), "D1Dep", as_of, "staging", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == d);
+    assert_eq!(hit.map(|h| h.status.as_str()), Some("stale_dependency"),
+        "complete staging evaluation: dependent is stale truth");
+    let default_rows = search_facts(&store, &projects(), "D1Dep", as_of, "staging", false, 50).unwrap();
+    assert!(!default_rows.facts.iter().any(|h| h.fact_id == d && h.status == "active"),
+        "default staging read never shows the dependent active");
+
+    // Targeted truncated reads fail closed, NEVER resurrect.
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "needs_recheck",
+        "truncated staging explain is fail-closed, never active");
+    let prof = profile::build_entity_profiles(&store, &projects(), "D1Dep", as_of, "staging", false, 80).unwrap();
+    assert_eq!(prof.status, "insufficient_context",
+        "truncated staging profile never reports ok");
+    let item = prof.entity_profiles.iter().flat_map(|e| &e.categories).flat_map(|c| &c.items)
+        .find(|i| i.fact_id == d);
+    assert!(item.is_none(), "dependent never surfaces as profile truth");
+
+    // The prod read is unaffected: the staging row is invisible there, so
+    // the global premise is the dominant winner and the dependent is
+    // exactly active on every surface.
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "prod"), "active",
+        "prod read keeps the dependent exactly active");
+    let prod_rows = search_facts(&store, &projects(), "D1Dep", as_of, "prod", true, 50).unwrap();
+    let prod_hit = prod_rows.facts.iter().find(|h| h.fact_id == d);
+    assert_eq!(prod_hit.map(|h| h.status.as_str()), Some("active"),
+        "prod search reports the dependent active");
+}
+
+/// D1 hybrid: two tied staging Berlin winners override global Paris — one
+/// conclusively corrected by a healthy corrector, one truncated-uncertain
+/// through a 250-leaf hub. Complete evaluation keeps the survivor
+/// dominating, so the premise stays superseded and the dependent stale.
+/// In the truncated read the corrected winner is conclusively inert and
+/// the other is uncertain — the premise falls back into the winner set and
+/// the dependent computes ACTIVE in the round. The hybrid dominance check
+/// must still fail closed: losing every conclusive dominator while the
+/// only remaining one is uncertain makes the resurrection itself
+/// unverifiable — `needs_recheck`, NEVER active.
+#[test]
+fn scoped_override_hybrid_corrected_plus_uncertain_dominator_fails_closed() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("d1h-batch", "a", "alpha", "2026-01-01"), "Batch D1 hybrid evidence.");
+    let (pid, ptext) = passage(&store, "d1h-batch");
+
+    let p1 = write_grounded(&mut store, "d1h-p1", "d1h-p1", "D1HCity", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    // Two tied same-instant staging Berlin winners: case-variant scopes
+    // compare scope-insensitively in dominance, so both tie as exact-scope
+    // winners of the staging read.
+    let wa = write_grounded_scoped(&mut store, "d1h-wa", "d1h-wa", "D1HCity", "lives_in", "Berlin",
+        "single", "2026-02-01", "2026-01-01", "staging");
+    let wb = write_grounded_scoped(&mut store, "d1h-wb", "d1h-wb", "D1HCity", "lives_in", "Berlin",
+        "single", "2026-02-01", "2026-01-01", "STAGING");
+    // Wa is conclusively corrected by a healthy corrector.
+    let corrector = batch_fact(&mut store, &pid, &ptext, "d1h-c", "D1HCorr", "correction");
+    edge(&mut store, &corrector, &wa, "corrects");
+    // Wb is truncated-uncertain through a 253-leaf hub: the targeted
+    // closure (D + slot rows 3 + hub + 253 leaves = 258) overflows the 256
+    // row budget, while Wb's own reachable count (1 + 1 + 253 = 255) stays
+    // exact in full-table evaluation — the truncation is specific to
+    // closure-narrowed reads.
+    let hub = batch_fact(&mut store, &pid, &ptext, "d1h-hub", "D1HHub", "hub foundation");
+    edge(&mut store, &wb, &hub, "depends_on");
+    for i in 0..253 {
+        let name = format!("D1HLeaf{i}");
+        let leaf = batch_fact(&mut store, &pid, &ptext, &format!("d1h-x{i}"), &name, "leaf foundation");
+        edge(&mut store, &hub, &leaf, "depends_on");
+    }
+    let d = batch_fact(&mut store, &pid, &ptext, "d1h-d", "D1HDep", "depends on paris");
+    edge(&mut store, &d, &p1, "depends_on");
+
+    let as_of = "2026-02-15";
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "needs_recheck",
+        "hybrid corrected+uncertain dominance is fail-closed, never active");
+    // Complete evaluation agrees the dependent is suppressed — the
+    // surviving healthy dominator keeps the premise superseded — so the
+    // fail-closed truncated read never disagrees in the unsafe direction.
+    let rows = search_facts(&store, &projects(), "D1HDep", as_of, "staging", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == d);
+    assert!(hit.is_none_or(|h| h.status != "active"),
+        "full-table staging search never shows the dependent active: {:?}", hit.map(|h| h.status.as_str()));
+}
+
+/// D2: per-group surviving-carrier exactness. The dependent relies on TWO
+/// premises: a conclusively superseded one (stale truth regardless of any
+/// uncertainty) AND a superseded value restored by two tied winners — one
+/// healthy, one truncated-uncertain. Because one carrier conclusively
+/// survives, the restoration is exact and the dependent's status is the
+/// honest conclusive `stale_dependency` — NEVER degraded to the
+/// catch-all `needs_recheck` a coarse any-uncertain-winner check would
+/// produce. The dependent corrects T, but a stale corrector cannot
+/// suppress: T stays exactly `active`, NEVER uncertain.
+#[test]
+fn multi_premise_stale_plus_healthy_and_uncertain_multi_winner_preserves_stale_and_active_target() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("d2-batch", "a", "alpha", "2026-01-01"), "Batch D2 evidence.");
+    let (pid, ptext) = passage(&store, "d2-batch");
+
+    // Slot A — conclusively superseded premise: global Paris Jan 1,
+    // overridden everywhere by global Berlin Jan 2 (healthy, no
+    // dependencies — never uncertain).
+    let p_stale = write_grounded(&mut store, "d2-ps", "d2-ps", "D2CityA", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "d2-pd", "d2-pd", "D2CityA", "lives_in", "Berlin",
+        "single", "2026-01-02", "2026-01-02");
+
+    // Slot B — superseded value restored by two tied scoped winners:
+    // global Paris Jan 1 is temporally superseded, and the Paris value
+    // returns only through the tied staging/STAGING winners at Jan 3.
+    let p1 = write_grounded(&mut store, "d2-p1", "d2-p1", "D2CityB", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded_scoped(&mut store, "d2-wa", "d2-wa", "D2CityB", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "staging");
+    let wb = write_grounded_scoped(&mut store, "d2-wb", "d2-wb", "D2CityB", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "STAGING");
+
+    // Wb's truth is truncated-uncertain in closure-narrowed reads through
+    // a 250-leaf hub; Wa is healthy and dependency-free.
+    let hub = batch_fact(&mut store, &pid, &ptext, "d2-hub", "D2Hub", "hub foundation");
+    edge(&mut store, &wb, &hub, "depends_on");
+    for i in 0..250 {
+        let name = format!("D2Leaf{i}");
+        let leaf = batch_fact(&mut store, &pid, &ptext, &format!("d2-x{i}"), &name, "leaf foundation");
+        edge(&mut store, &hub, &leaf, "depends_on");
+    }
+
+    // The dependent relies on both premises and corrects the target.
+    let t = batch_fact(&mut store, &pid, &ptext, "d2-t", "D2Target", "contested claim");
+    let d = batch_fact(&mut store, &pid, &ptext, "d2-d", "D2Dep", "multi premise dependent");
+    edge(&mut store, &d, &p_stale, "depends_on");
+    edge(&mut store, &d, &p1, "depends_on");
+    edge(&mut store, &d, &t, "corrects");
+
+    let as_of = "2026-02-01";
+    // Targeted truncated reads: one healthy carrier survives, so the
+    // restoration uncertainty does NOT fire — the dependent keeps its
+    // honest conclusive stale status and never degrades to needs_recheck.
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "stale_dependency",
+        "conclusive staleness survives the truncated twin — never needs_recheck");
+    assert_eq!(scoped_explain_status(&store, &t, as_of, "staging"), "active",
+        "a stale corrector never suppresses — the target stays exactly active");
+
+    // Full-table evaluation agrees exactly on both.
+    let rows = search_facts(&store, &projects(), "D2Dep D2Target", as_of, "staging", true, 50).unwrap();
+    let hit_d = rows.facts.iter().find(|h| h.fact_id == d);
+    let hit_t = rows.facts.iter().find(|h| h.fact_id == t);
+    assert_eq!(hit_d.map(|h| h.status.as_str()), Some("stale_dependency"),
+        "full-table staging search agrees: dependent is stale");
+    assert_eq!(hit_t.map(|h| h.status.as_str()), Some("active"),
+        "full-table staging search agrees: target is active");
+}

@@ -2385,3 +2385,647 @@ fn combined_reference_graph_equivalence() {
         assert_ne!(status, "active", "truncated read in scope {scope:?} never activates the target: {status}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// C6 generated-topology differential harness: an independent naive scoped
+// reference evaluator plus a compact deterministic topology generator.
+// ---------------------------------------------------------------------------
+
+/// One generated fact. `day` is the valid_from day-of-month in January 2026;
+/// the read as_of is February 1, after every generated write.
+#[derive(Clone)]
+struct GenFact {
+    key: String,
+    subject: String,
+    predicate: String,
+    object: String,
+    scope: String,
+    single: bool,
+    day: u32,
+    revoked: bool,
+}
+
+/// One generated topology: facts, edges over fact indices, and the order
+/// facts are written in (write-order permutation is a variation dimension —
+/// within one temporal chain the relative day order is always preserved).
+struct GenTopology {
+    name: String,
+    facts: Vec<GenFact>,
+    edges: Vec<(usize, usize, &'static str)>,
+    write_order: Vec<usize>,
+    /// Fact index carrying the truncation bomb in the truncated variant.
+    bomb_target: usize,
+}
+
+/// The independent naive reference: one expected readout status per fact
+/// for one read scope. Statuses: active / superseded / conflicted /
+/// needs_recheck / stale_dependency / scoped_overridden / gone (evidence
+/// dead) / invisible (out of scope for this read).
+fn reference_eval_scoped(facts: &[GenFact], edges: &[(usize, usize, &str)], scope: &str) -> Vec<&'static str> {
+    let n = facts.len();
+    let as_of = 20u32; // February read: every January write is in its past.
+    let visible: Vec<bool> = facts.iter().map(|f| {
+        scope.is_empty() || f.scope.is_empty() || f.scope.eq_ignore_ascii_case(scope)
+    }).collect();
+    let evidence_ok: Vec<bool> = facts.iter().map(|f| !f.revoked).collect();
+
+    // Temporal projection per claim lane (subject, predicate, exact scope):
+    // singleton writes supersede strictly-earlier writes in their own lane.
+    // Lanes never interact temporally across scopes — scoped overriding is
+    // a read-time dominance phenomenon, never a write-time supersession.
+    let mut valid_until: Vec<Option<u32>> = vec![None; n];
+    for i in 0..n {
+        if !facts[i].single {
+            continue;
+        }
+        for j in 0..n {
+            if i != j && facts[j].single
+                && facts[j].subject == facts[i].subject && facts[j].predicate == facts[i].predicate
+                && facts[j].scope == facts[i].scope
+                && facts[j].day > facts[i].day
+            {
+                valid_until[i] = Some(valid_until[i].map_or(facts[j].day, |u: u32| u.min(facts[j].day)));
+            }
+        }
+    }
+    let temporally_active: Vec<bool> = (0..n).map(|i| {
+        if !facts[i].single {
+            return true;
+        }
+        facts[i].day <= as_of && valid_until[i].is_none_or(|u| as_of < u)
+    }).collect();
+    let temporally_superseded: Vec<bool> = (0..n).map(|i| facts[i].single && !temporally_active[i]).collect();
+
+    // Temporal conflict: same-lane same-latest-day different-value rows.
+    let mut temporally_conflicted = vec![false; n];
+    for i in 0..n {
+        if !facts[i].single || !temporally_active[i] || !evidence_ok[i] {
+            continue;
+        }
+        let lane: Vec<usize> = (0..n).filter(|&j| {
+            facts[j].single && temporally_active[j] && evidence_ok[j]
+                && facts[j].subject == facts[i].subject && facts[j].predicate == facts[i].predicate
+                && facts[j].scope == facts[i].scope
+        }).collect();
+        let max_day = lane.iter().map(|&j| facts[j].day).max().unwrap();
+        if facts[i].day != max_day {
+            continue;
+        }
+        let top: Vec<usize> = lane.iter().copied().filter(|&j| facts[j].day == max_day).collect();
+        let distinct: HashSet<&str> = top.iter().map(|&j| facts[j].object.as_str()).collect();
+        if distinct.len() > 1 {
+            temporally_conflicted[i] = true;
+        }
+    }
+
+    let active_at = |i: usize| -> bool { visible[i] && evidence_ok[i] && temporally_active[i] };
+
+    // Edge applicability per scope — mirrors production edge_applies_in_scope.
+    let edge_applies = |kind: &str, from: usize, to: usize| -> bool {
+        let (fs, ts) = (facts[from].scope.as_str(), facts[to].scope.as_str());
+        if !scope.is_empty() {
+            let vis = |s: &str| s.is_empty() || s.eq_ignore_ascii_case(scope);
+            return vis(fs) && vis(ts);
+        }
+        let same_scope = fs.eq_ignore_ascii_case(ts);
+        match kind {
+            "corrects" => fs.is_empty() || same_scope,
+            "contradicts" => same_scope,
+            "depends_on" => ts.is_empty() || same_scope,
+            _ => true,
+        }
+    };
+
+    // Outer fixpoint over (corrected, contradicted): winners are recomputed
+    // per round because correction ejects rows from the arrangement.
+    let mut corrected: HashSet<usize> = HashSet::new();
+    let mut contradicted: HashSet<usize> = HashSet::new();
+    let mut quality = vec![0u8; n];
+    let mut final_winners: Vec<bool> = vec![false; n];
+    for _outer in 0..30 {
+        // Winner arrangement over rows active in this round.
+        let participates = |i: usize, corr: &HashSet<usize>| -> bool { active_at(i) && !corr.contains(&i) };
+        // winners_of_slot: map fact -> is winner, recomputed per round.
+        let compute_winners = |corr: &HashSet<usize>| -> Vec<bool> {
+            let mut is_winner = vec![false; n];
+            if scope.is_empty() {
+                // Unscoped: every participating row wins its own lane —
+                // lanes never interact without a read scope.
+                for i in 0..n {
+                    if facts[i].single && participates(i, corr) {
+                        is_winner[i] = true;
+                    }
+                }
+            } else {
+                // Scoped: logical slot (subject, predicate) across visible
+                // lanes, narrowed to the dominant rows by (day, authority,
+                // scope exactness).
+                for i in 0..n {
+                    if !facts[i].single || !participates(i, corr) {
+                        continue;
+                    }
+                    let slot: Vec<usize> = (0..n).filter(|&j| {
+                        facts[j].single && participates(j, corr)
+                            && facts[j].subject == facts[i].subject && facts[j].predicate == facts[i].predicate
+                    }).collect();
+                    let key = |j: usize| -> (u32, i64, i64) {
+                        let exact = i64::from(!facts[j].scope.is_empty() && facts[j].scope.eq_ignore_ascii_case(scope));
+                        (facts[j].day, 0, exact)
+                    };
+                    let best = slot.iter().map(|&j| key(j)).max().unwrap();
+                    for &j in &slot {
+                        if key(j) == best {
+                            is_winner[j] = true;
+                        }
+                    }
+                }
+            }
+            is_winner
+        };
+        let winners = compute_winners(&corrected);
+        final_winners = winners.clone();
+        let conflicted_premise: Vec<bool> = (0..n)
+            .map(|i| temporally_conflicted[i] || contradicted.contains(&i))
+            .collect();
+
+        // Slot membership mirroring production slot keys: unscoped reads
+        // group winners per exact claim lane (subject, predicate, scope);
+        // scoped reads merge every visible lane into the logical slot.
+        let same_slot = |j: usize, to: usize| -> bool {
+            facts[j].subject == facts[to].subject && facts[j].predicate == facts[to].predicate
+                && (!scope.is_empty() || facts[j].scope == facts[to].scope)
+        };
+
+        // Premise resolution mirroring production resolve_premise over the
+        // round arrangement.
+        let resolve = |to: usize, winners: &[bool]| -> u8 {
+            // 0 direct-participating, 1 superseded, 2 unavailable, 3 restored
+            if !visible[to] {
+                return 2;
+            }
+            if !facts[to].single {
+                return if active_at(to) && !corrected.contains(&to) { 0 } else { 2 };
+            }
+            if active_at(to) && !corrected.contains(&to) && winners[to] {
+                return 0;
+            }
+            let slot_has_winners = (0..n).any(|j| winners[j] && same_slot(j, to));
+            // Restoration: same-value winners of to's slot (excluding to).
+            let same_value_exists = (0..n).any(|j| {
+                j != to && winners[j] && same_slot(j, to) && facts[j].object == facts[to].object
+            });
+            if same_value_exists {
+                3
+            } else if slot_has_winners {
+                1
+            } else {
+                2
+            }
+        };
+
+        // Dependency quality — greatest-fixpoint iteration from all-active.
+        quality = vec![0u8; n];
+        loop {
+            let mut next_q = quality.clone();
+            for (f, cell) in next_q.iter_mut().enumerate() {
+                if !active_at(f) || corrected.contains(&f) {
+                    continue;
+                }
+                let mut worst = 0u8;
+                for &(from, to, kind) in edges.iter().filter(|e| e.2 == "depends_on") {
+                    if from != f || to == f || !edge_applies(kind, from, to) {
+                        continue;
+                    }
+                    let resolution = resolve(to, &winners);
+                    let contribution = match resolution {
+                        0 => if conflicted_premise[to] { 2 } else { quality[to] },
+                        3 => {
+                            // Best-of across same-value winners of to's slot.
+                            let best = (0..n)
+                                .filter(|&w| w != to && winners[w] && same_slot(w, to)
+                                    && facts[w].object == facts[to].object)
+                                .map(|w| if conflicted_premise[w] { 2u8 } else { quality[w] })
+                                .min();
+                            best.unwrap_or(1)
+                        }
+                        1 => 1,
+                        _ => 2,
+                    };
+                    worst = worst.max(contribution);
+                }
+                *cell = worst;
+            }
+            if next_q == quality {
+                break;
+            }
+            quality = next_q;
+        }
+
+        // Correction suppression — synchronized least fixpoint over healthy
+        // endpoints, mutual-correction peers conflict instead of suppressing.
+        let healthy = |i: usize| active_at(i) && !temporally_conflicted[i] && quality[i] == 0;
+        let corrects_pairs: Vec<(usize, usize)> = edges.iter()
+            .filter(|e| e.2 == "corrects")
+            .map(|e| (e.0, e.1))
+            .filter(|&(c, t)| edge_applies("corrects", c, t) && healthy(c) && healthy(t))
+            .collect();
+        let reach = |start: usize, goal: usize| -> bool {
+            let mut seen = HashSet::new();
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                if node == goal {
+                    return true;
+                }
+                if !seen.insert(node) {
+                    continue;
+                }
+                for &(c, t) in &corrects_pairs {
+                    if c == node {
+                        stack.push(t);
+                    }
+                }
+            }
+            false
+        };
+        let mut suppressed: HashSet<usize> = HashSet::new();
+        for _round in 0..(2 * n + 4) {
+            let mut next_sup = suppressed.clone();
+            for &(c, t) in &corrects_pairs {
+                if c == t || suppressed.contains(&c) {
+                    continue;
+                }
+                if reach(t, c) && reach(c, t) {
+                    continue;
+                }
+                next_sup.insert(t);
+            }
+            if next_sup == suppressed {
+                break;
+            }
+            suppressed = next_sup;
+        }
+
+        // Contradicted surface: explicit contradicts edges plus effective
+        // mutual-correction cycles, endpoints effectively active.
+        let effectively_active = |i: usize, sup: &HashSet<usize>| active_at(i) && !sup.contains(&i) && quality[i] == 0;
+        let mut round_contradicted: HashSet<usize> = HashSet::new();
+        for &(from, to, _) in edges.iter().filter(|e| e.2 == "contradicts") {
+            if edge_applies("contradicts", from, to) && effectively_active(from, &suppressed) && effectively_active(to, &suppressed) {
+                round_contradicted.insert(from);
+                round_contradicted.insert(to);
+            }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                if i >= j || !effectively_active(i, &suppressed) || !effectively_active(j, &suppressed) {
+                    continue;
+                }
+                let ea_reach = |start: usize, goal: usize| -> bool {
+                    let mut seen = HashSet::new();
+                    let mut stack = vec![start];
+                    while let Some(node) = stack.pop() {
+                        if node == goal {
+                            return true;
+                        }
+                        if !seen.insert(node) {
+                            continue;
+                        }
+                        for &(c, t) in &corrects_pairs {
+                            if c == node && effectively_active(t, &suppressed) {
+                                stack.push(t);
+                            }
+                        }
+                    }
+                    false
+                };
+                if ea_reach(i, j) && ea_reach(j, i) {
+                    round_contradicted.insert(i);
+                    round_contradicted.insert(j);
+                }
+            }
+        }
+
+        let new_corrected: HashSet<usize> = suppressed;
+        if new_corrected == corrected && round_contradicted == contradicted {
+            break;
+        }
+        corrected = new_corrected;
+        contradicted = round_contradicted;
+    }
+
+    (0..n).map(|i| {
+        if !evidence_ok[i] {
+            "gone"
+        } else if !visible[i] {
+            "invisible"
+        } else if corrected.contains(&i) || temporally_superseded[i] {
+            "superseded"
+        } else if quality[i] == 2 {
+            "needs_recheck"
+        } else if quality[i] == 1 {
+            "stale_dependency"
+        } else if temporally_conflicted[i] || contradicted.contains(&i) {
+            "conflicted"
+        } else if facts[i].single && active_at(i) && !final_winners[i] {
+            "scoped_overridden"
+        } else {
+            "active"
+        }
+    }).collect()
+}
+
+/// Deterministic topology generator: 14 distinct small combined graphs
+/// mixing singleton timelines (restoration chains, simple replacement,
+/// same-day conflicts), scoped overrides (healthy, same-value, revoked,
+/// conflicted), depends_on, corrects, contradicts, cycles, evidence
+/// revocation and both component write orders. Every topology shares one
+/// city logical slot so the scoped interactions compose with the graph
+/// edges instead of sitting in isolation.
+fn gen_topologies() -> Vec<GenTopology> {
+    let mut out = Vec::new();
+    // (name, timeline, override, composition, independent_revocation, reversed)
+    let table: &[(&str, u8, u8, u8, bool, bool)] = &[
+        ("g01", 1, 0, 1, false, false),
+        ("g02", 1, 1, 1, false, false),
+        ("g03", 1, 2, 1, false, false),
+        ("g04", 1, 3, 1, false, false),
+        ("g05", 2, 1, 1, false, false),
+        ("g06", 1, 4, 1, false, false),
+        ("g07", 1, 1, 2, false, false),
+        ("g08", 1, 1, 3, false, false),
+        ("g09", 3, 1, 4, false, false),
+        ("g10", 1, 1, 5, false, false),
+        ("g11", 1, 1, 1, true, false),
+        ("g12", 4, 0, 1, false, false),
+        ("g13", 1, 2, 2, false, true),
+        ("g14", 2, 0, 3, true, true),
+    ];
+    for (name, timeline, overrid, composition, independent_revocation, reversed) in table {
+        let city = format!("{name}City");
+        let mut facts: Vec<GenFact> = Vec::new();
+        let mut chain_indices: Vec<usize> = Vec::new();
+        let push = |key: String, subject: String, predicate: &str, object: &str, scope: &str, single: bool, day: u32, revoked: bool, facts: &mut Vec<GenFact>| -> usize {
+            facts.push(GenFact {
+                key, subject, predicate: predicate.into(), object: object.into(),
+                scope: scope.into(), single, day, revoked,
+            });
+            facts.len() - 1
+        };
+        // Timeline in the global city lane.
+        let timeline_rows: &[(&str, u32)] = match timeline {
+            1 => &[("Paris", 1), ("Berlin", 2), ("Paris", 3)],
+            2 => &[("Paris", 1), ("Berlin", 2)],
+            3 => &[("Paris", 1)],
+            _ => &[("Paris", 2), ("Berlin", 2)],
+        };
+        for (object, day) in timeline_rows {
+            let idx = push(format!("{name}-city-{object}-{day}"), city.clone(), "lives_in", object, "", true, *day, false, &mut facts);
+            chain_indices.push(idx);
+        }
+        let p1 = chain_indices[0];
+        // Scoped staging overrides in the same logical slot.
+        match overrid {
+            1 => {
+                push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, false, &mut facts);
+            }
+            2 => {
+                push(format!("{name}-sp"), city.clone(), "lives_in", "Paris", "staging", true, 3, false, &mut facts);
+            }
+            3 => {
+                push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, true, &mut facts);
+            }
+            4 => {
+                push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, false, &mut facts);
+                push(format!("{name}-sr"), city.clone(), "lives_in", "Rome", "staging", true, 3, false, &mut facts);
+            }
+            _ => {}
+        }
+        // Graph composition over batch facts.
+        let subject = |tag: &str| format!("{name}{tag}");
+        let d = push(format!("{name}-d"), subject("Dep"), "chainrel", &format!("{name} depval"), "", false, 1, false, &mut facts);
+        let mut edges: Vec<(usize, usize, &'static str)> = vec![(d, p1, "depends_on")];
+        let mut component_indices: Vec<usize> = vec![d];
+        match composition {
+            1 => {
+                let t = push(format!("{name}-t"), subject("Target"), "chainrel", &format!("{name} targetval"), "", false, 1, false, &mut facts);
+                let c = push(format!("{name}-c"), subject("Corr"), "chainrel", &format!("{name} corrval"), "", false, 1, false, &mut facts);
+                edges.push((c, d, "depends_on"));
+                edges.push((c, t, "corrects"));
+                component_indices.extend([t, c]);
+            }
+            2 => {
+                let x = push(format!("{name}-x"), subject("X"), "chainrel", &format!("{name} xval"), "", false, 1, false, &mut facts);
+                edges.push((x, d, "contradicts"));
+                component_indices.push(x);
+            }
+            3 => {
+                let r1 = push(format!("{name}-r1"), subject("R1"), "chainrel", &format!("{name} r1val"), "", false, 1, false, &mut facts);
+                let r2 = push(format!("{name}-r2"), subject("R2"), "chainrel", &format!("{name} r2val"), "", false, 1, false, &mut facts);
+                edges.push((r1, r2, "depends_on"));
+                edges.push((r2, r1, "depends_on"));
+                component_indices.extend([r1, r2]);
+            }
+            5 => {
+                let m1 = push(format!("{name}-m1"), subject("M1"), "chainrel", &format!("{name} m1val"), "", false, 1, false, &mut facts);
+                let m2 = push(format!("{name}-m2"), subject("M2"), "chainrel", &format!("{name} m2val"), "", false, 1, false, &mut facts);
+                edges.push((m1, m2, "corrects"));
+                edges.push((m2, m1, "corrects"));
+                component_indices.extend([m1, m2]);
+            }
+            _ => {}
+        }
+        if *independent_revocation {
+            let q = push(format!("{name}-q"), subject("Zoning"), "zoning", "industrial", "", true, 1, true, &mut facts);
+            let dq = push(format!("{name}-dq"), subject("DQ"), "chainrel", &format!("{name} dqval"), "", false, 1, false, &mut facts);
+            edges.push((dq, q, "depends_on"));
+            component_indices.extend([q, dq]);
+        }
+        // Write order: chain lane writes stay day-ordered within the lane;
+        // the reversed dimension flips whether graph components are written
+        // before or after the chain.
+        let non_chain: Vec<usize> = (0..facts.len()).filter(|i| !chain_indices.contains(i)).collect();
+        let write_order: Vec<usize> = if *reversed {
+            non_chain.iter().chain(chain_indices.iter()).copied().collect()
+        } else {
+            chain_indices.iter().chain(non_chain.iter()).copied().collect()
+        };
+        out.push(GenTopology {
+            name: (*name).into(),
+            facts,
+            edges,
+            write_order,
+            bomb_target: d,
+        });
+    }
+    out
+}
+
+/// Write one topology into a fresh store, honoring the write-order
+/// permutation; revoked facts go into dedicated revisions so the revocation
+/// is genuine. Returns fact ids parallel to `topology.facts`.
+fn write_topology(store: &mut Store, topology: &GenTopology) -> Vec<String> {
+    imp(store, entry(&format!("{}-batch", topology.name), "a", "alpha", "2026-01-01"),
+        "Batch generated topology notes. Batch generated topology notes.");
+    let (pid, ptext) = passage(store, &format!("{}-batch", topology.name));
+    let mut fact_ids: Vec<String> = vec![String::new(); topology.facts.len()];
+    let mut revoke_revisions: Vec<String> = Vec::new();
+    for &i in &topology.write_order {
+        let fact = &topology.facts[i];
+        let mut spec = if fact.revoked {
+            let rev = format!("{}-rev{}", topology.name, i);
+            let text = format!("{} {}.", fact.subject, fact.object);
+            imp(store, entry(&rev, "a", "alpha", "2026-01-01"), &text);
+            let (rpid, rptext) = passage(store, &rev);
+            let needle = format!("{} {}", fact.subject, fact.object);
+            revoke_revisions.push(rev);
+            spec_full(&fact.key, &fact.subject, &fact.predicate, &fact.object,
+                if fact.single { "single" } else { "multi" }, &day_iso(fact.day),
+                vec![support(&rpid, &rptext, &needle)])
+        } else {
+            spec_full(&fact.key, &fact.subject, &fact.predicate, &fact.object,
+                if fact.single { "single" } else { "multi" }, &day_iso(fact.day),
+                vec![support(&pid, &ptext, "Batch")])
+        };
+        spec.scope = fact.scope.clone();
+        fact_ids[i] = upsert_fact(store, &spec).unwrap().fact_id;
+    }
+    for &(from, to, kind) in &topology.edges {
+        edge(store, &fact_ids[from], &fact_ids[to], kind);
+    }
+    for rev in &revoke_revisions {
+        revoke(store, rev, "alpha").unwrap();
+    }
+    fact_ids
+}
+
+/// Assert one surface triplet (search, explain, profile presence) against
+/// the reference statuses for one read scope.
+fn assert_topology_surfaces(store: &Store, topology: &GenTopology, fact_ids: &[String], scope: &str, expected: &[&str]) {
+    let as_of = "2026-02-01";
+    for (i, fact) in topology.facts.iter().enumerate() {
+        match expected[i] {
+            "gone" => continue, // evidence-dead rows carry no row-level surface contract
+            "invisible" => {
+                let rows = search_facts(store, &projects(), &fact.object, as_of, scope, true, 50).unwrap();
+                assert!(!rows.facts.iter().any(|h| h.fact_id == fact_ids[i]),
+                    "topology {} fact {} invisible in scope {scope:?} must never surface in search", topology.name, i);
+                continue;
+            }
+            _ => {}
+        }
+        // Search: collapsed (superseded) and scope-dominated rows are not
+        // visible beliefs; everything else surfaces with exactly the
+        // reference status.
+        let rows = search_facts(store, &projects(), &fact.object, as_of, scope, true, 50).unwrap();
+        let hit = rows.facts.iter().find(|h| h.fact_id == fact_ids[i]);
+        if matches!(expected[i], "superseded" | "scoped_overridden") {
+            assert!(hit.is_none_or(|h| h.status != "active"),
+                "topology {} fact {} scope {scope:?}: search never activates a suppressed row (got {:?})",
+                topology.name, i, hit.map(|h| h.status.as_str()));
+        } else {
+            assert_eq!(hit.map(|h| h.status.as_str()), Some(expected[i]),
+                "topology {} fact {} ({}) search diverges in scope {scope:?}",
+                topology.name, i, fact.object);
+        }
+        // Explain: exact status match.
+        let explain = explain::explain_fact(store, &projects(), &explain::ExplainRequest {
+            fact_id: Some(fact_ids[i].clone()), subject: None, predicate: None, query: None,
+            as_of: Some(as_of.into()), scope: Some(scope.into()),
+        }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+        assert_eq!(explain, expected[i],
+            "topology {} fact {} ({}) explain diverges in scope {scope:?}",
+            topology.name, i, fact.object);
+        // Profile parity, exact in both directions at the level the profile
+        // surface actually represents. Profiles deduplicate same-value rows
+        // of one logical slot into one canonical representative (latest
+        // valid time wins the merge), so row-exact presence is only
+        // meaningful negatively: a suppressed row id NEVER surfaces as a
+        // profile item, no matter which twin carries the memory. In the
+        // positive direction the memory itself must be present: a belief
+        // the reference calls active or inspectably degraded always has its
+        // (predicate, object) memory in the subject's profile — merging can
+        // change WHICH row represents it, never WHETHER it appears.
+        let prof = profile::build_entity_profiles(store, &projects(), &fact.subject, as_of, scope, true, 80).unwrap();
+        let items: Vec<&crate::facts::profile::EntityProfileItem> = prof.entity_profiles.iter()
+            .flat_map(|e| e.categories.iter())
+            .flat_map(|c| c.items.iter())
+            .collect();
+        if matches!(expected[i], "active" | "needs_recheck" | "stale_dependency") {
+            let memory_present = items.iter().any(|item| item.predicate == fact.predicate && item.object == fact.object);
+            assert!(memory_present,
+                "topology {} fact {} ({}) memory missing from profile in scope {scope:?} (reference {})",
+                topology.name, i, fact.object, expected[i]);
+        } else {
+            assert!(!items.iter().any(|item| item.fact_id == fact_ids[i]),
+                "topology {} fact {} ({}) suppressed row surfaced in profile in scope {scope:?} (reference {})",
+                topology.name, i, fact.object, expected[i]);
+        }
+    }
+}
+
+/// C6 multi-topology differential equivalence: every generated topology is
+/// evaluated independently by the naive reference evaluator and through the
+/// real durable pipeline, and all three consumer surfaces must agree with
+/// the reference and with each other across the unscoped, prod and staging
+/// reads. Truncated variants enforce the conservative safety invariant:
+/// closure-narrowed targeted reads NEVER activate a fact that complete
+/// evaluation suppresses.
+#[test]
+fn generated_small_graph_differential_equivalence() {
+    let as_of = "2026-02-01";
+    let topologies = gen_topologies();
+    assert!(topologies.len() >= 12, "generator covers at least 12 distinct topologies");
+    let mut status_tally: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for topology in &topologies {
+        let (_dir, mut store) = test_store();
+        let fact_ids = write_topology(&mut store, topology);
+        for scope in ["", "prod", "staging"] {
+            let expected = reference_eval_scoped(&topology.facts, &topology.edges, scope);
+            for st in &expected {
+                *status_tally.entry(format!("{st}@{scope:?}")).or_default() += 1;
+            }
+            assert_topology_surfaces(&store, topology, &fact_ids, scope, &expected);
+        }
+
+        // Truncated variant: the bomb target's truth becomes unverifiable
+        // in closure-narrowed reads through a 253-leaf hub, while complete
+        // evaluation is unaffected (healthy leaves change no quality). For
+        // every fact the complete reference suppresses in any scope, the
+        // truncated targeted explain must NEVER report active.
+        let (_dir2, mut store2) = test_store();
+        let fact_ids2 = write_topology(&mut store2, topology);
+        imp(&mut store2, entry(&format!("{}-bomb", topology.name), "a", "alpha", "2026-01-01"),
+            "Batch bomb notes. Batch bomb notes.");
+        let (bpid, bptext) = passage(&store2, &format!("{}-bomb", topology.name));
+        let hub = batch_fact(&mut store2, &bpid, &bptext, &format!("{}-hub", topology.name),
+            &format!("{}Hub", topology.name), "hub foundation");
+        edge(&mut store2, &fact_ids2[topology.bomb_target], &hub, "depends_on");
+        for i in 0..253 {
+            let name = format!("{}BombLeaf{i}", topology.name);
+            let leaf = batch_fact(&mut store2, &bpid, &bptext, &format!("{}-bx{i}", topology.name), &name, "leaf foundation");
+            edge(&mut store2, &hub, &leaf, "depends_on");
+        }
+        for scope in ["", "prod", "staging"] {
+            let expected = reference_eval_scoped(&topology.facts, &topology.edges, scope);
+            for (i, fact) in topology.facts.iter().enumerate() {
+                if matches!(expected[i], "gone" | "invisible" | "active") {
+                    continue;
+                }
+                let explain = explain::explain_fact(&store2, &projects(), &explain::ExplainRequest {
+                    fact_id: Some(fact_ids2[i].clone()), subject: None, predicate: None, query: None,
+                    as_of: Some(as_of.into()), scope: Some(scope.into()),
+                }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+                assert_ne!(explain, "active",
+                    "topology {} truncated read in scope {scope:?} never activates suppressed fact {} ({}): reference {}",
+                    topology.name, i, fact.object, expected[i]);
+            }
+        }
+    }
+    // Non-vacuity: the matrix must actually exercise the hard statuses, or
+    // the differential comparison proves nothing.
+    let tally_dump: Vec<_> = status_tally.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    for required in ["active", "superseded", "stale_dependency", "needs_recheck", "conflicted", "scoped_overridden", "gone", "invisible"] {
+        assert!(status_tally.keys().any(|k| k.starts_with(required)),
+            "reference matrix never exercises {required}: {tally_dump:?}");
+    }
+}

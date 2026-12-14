@@ -455,6 +455,27 @@ impl<'c, 'a> SlotView<'c, 'a> {
             PremiseResolution::Unavailable
         }
     }
+
+    /// The winners currently dominating the premise's slot, excluding the
+    /// premise itself — the rows whose PRESENCE (not their truth quality)
+    /// keeps a temporally valid premise ejected from its own slot. When every
+    /// dominator is uncertain, the dominance itself is unverifiable: the
+    /// premise could fall back into the winner set and resurrect its
+    /// dependents, so fail-closed uncertainty must propagate through these
+    /// rows exactly like through restoration carriers.
+    fn dominating_winners(&self, premise_id: &str) -> Vec<&'a str> {
+        let Some(fact) = self.ctx.facts.get(premise_id) else { return Vec::new() };
+        if fact.slot_cardinality != "single" {
+            return Vec::new();
+        }
+        let mut out: Vec<&'a str> = self.active_slots
+            .get(&self.ctx.slot_key(fact))
+            .map(|winners| winners.iter().filter(|id| **id != premise_id).copied().collect())
+            .unwrap_or_default();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// Iterative Tarjan strongly-connected-components over a sparse directed
@@ -978,6 +999,17 @@ pub(crate) fn evaluate_edges(
     // becomes uncertain only when EVERY carrier is uncertain, because one
     // conclusively healthy carrier preserves the restoration.
     let mut potential_restorations: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
+    // Dominance links: a premise that is still temporally valid and
+    // evidence-backed but ejected from its slot purely by scope dominance
+    // stays superseded ONLY while a dominator row occupies the slot. When
+    // the dominator's own truth is truncated-uncertain, the dominance is
+    // unverifiable — dropping the dominator from the winner arrangement
+    // would let the premise fall back into the slot and resurrect the
+    // dependent as active truth. Uncertainty must therefore propagate from
+    // dominators to the dependent exactly like through restoration
+    // carriers, so a truncated scoped override can never resurrect what
+    // complete evaluation suppresses.
+    let mut potential_dominations: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
     {
         let potential_slots = SlotView::build(&ctx, |id| ctx.active_at(id));
         for (from, edge_list) in &ctx.depends_on_by_from {
@@ -988,15 +1020,24 @@ pub(crate) fn evaluate_edges(
                 if !edge_applies_in_scope(scope, edge) {
                     continue;
                 }
-                if let PremiseResolution::Restored(winners) = potential_slots.resolve_premise(edge, |id| ctx.active_at(id)) {
-                    potential_restorations.entry(*from).or_default().push(winners);
+                match potential_slots.resolve_premise(edge, |id| ctx.active_at(id)) {
+                    PremiseResolution::Restored(winners) => {
+                        potential_restorations.entry(*from).or_default().push(winners);
+                    }
+                    PremiseResolution::Superseded if ctx.active_at(edge.to_fact_id.as_str()) => {
+                        let dominators = potential_slots.dominating_winners(edge.to_fact_id.as_str());
+                        if !dominators.is_empty() {
+                            potential_dominations.entry(*from).or_default().push(dominators);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
     let mut unc_restore_groups: Vec<UncertaintyRestoreGroup> = Vec::new();
     let mut winner_groups: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (from, groups) in &potential_restorations {
+    for (from, groups) in potential_restorations.iter().chain(potential_dominations.iter()) {
         for winners in groups {
             if winners.len() == 1 {
                 affected_by.entry(winners[0]).or_default().push(*from);
@@ -1216,27 +1257,68 @@ pub(crate) fn evaluate_edges(
         };
         non_convergent_any |= non_convergent;
 
-        // Hybrid restoration uncertainty: a dependent whose restoration
-        // degraded inside eval_depends (no conclusive carrier survived, so
-        // it could not reach Active) but whose POTENTIAL carriers include an
-        // uncertain winner is itself unverifiable — the surviving carrier
-        // may turn out healthy once its own slice loads. Seed it into the
-        // uncertainty set, drain the same BFS queue (each node pops at most
-        // once across all drains, preserving the linear bound), and re-run
-        // the fixpoint against the enlarged uncertainty set.
-        let mut seeded = false;
+        // Exact per-group survivor analysis. A restoration group is
+        // unverifiable only when it has at least one uncertain carrier AND
+        // no conclusively surviving carrier: a survivor must be active,
+        // certain, uncorrected, unconflicted and dependency-healthy in this
+        // very round — anything less cannot carry active restoration truth.
+        // This per-group exactness prevents false uncertainty on
+        // multi-premise dependents: a dependent already degraded for an
+        // independent conclusive reason (a stale external premise) keeps
+        // its honest stale status when one healthy carrier survives, even
+        // while another carrier of the same group is truncated-uncertain.
+        let restoration_carrier_survived = |w: &str| -> bool {
+            ctx.active_at(w)
+                && !ctx.uncertain.contains(w)
+                && !corrected.contains(w)
+                && !round_contra.contains(w)
+                && !temporal_conflicted.contains(w)
+                && matches!(round_status.get(w).copied().unwrap_or(NodeStatus::Active), NodeStatus::Active)
+        };
+        // A dominator only needs to REMAIN IN THE SLOT to keep the premise
+        // ejected — dominance is presence, not truth quality: even a stale
+        // or conflicted dominator still suppresses the overridden premise.
+        // Dominance groups are therefore checked even when the dependent
+        // computed Active this round, because losing every dominator is
+        // precisely what let the premise fall back into its slot and the
+        // dependent fall back to Active — that apparent health is itself
+        // unverifiable.
+        let dominator_remained_in_slot = |w: &str| -> bool {
+            ctx.active_at(w) && !corrected.contains(w) && !ctx.uncertain.contains(w)
+        };
+        let mut seeds: Vec<&str> = Vec::new();
         for (from, groups) in &potential_restorations {
             if !ctx.facts.contains_key(*from) {
                 continue;
             }
-            if matches!(round_status.get(*from), Some(NodeStatus::Active)) {
+            let fires = groups.iter().any(|winners| {
+                winners.iter().any(|w| ctx.uncertain.contains(*w))
+                    && !winners.iter().any(|w| restoration_carrier_survived(w))
+            });
+            if fires {
+                seeds.push(from);
+            }
+        }
+        for (from, groups) in &potential_dominations {
+            if !ctx.facts.contains_key(*from) {
                 continue;
             }
-            let has_uncertain_carrier = groups
-                .iter()
-                .any(|winners| winners.iter().any(|winner| ctx.uncertain.contains(*winner)));
-            if has_uncertain_carrier && ctx.uncertain.insert(*from) {
-                queue.push_back(*from);
+            let fires = groups.iter().any(|dominators| {
+                dominators.iter().any(|w| ctx.uncertain.contains(*w))
+                    && !dominators.iter().any(|w| dominator_remained_in_slot(w))
+            });
+            if fires {
+                seeds.push(from);
+            }
+        }
+        // Seed the unverifiable dependents into the uncertainty set, drain
+        // the same BFS queue (each node pops at most once across all
+        // drains, preserving the linear bound), and re-run the fixpoint
+        // against the enlarged uncertainty set.
+        let mut seeded = false;
+        for from in seeds {
+            if ctx.uncertain.insert(from) {
+                queue.push_back(from);
                 seeded = true;
             }
         }
