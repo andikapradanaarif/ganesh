@@ -17,7 +17,7 @@ use crate::types::now_rfc3339;
 use super::edges::{edge_id_for, upsert_fact_edge_tx, FactEdgeSpec};
 use super::ground::validate_supports;
 use super::write::upsert_fact_tx;
-use super::invalid_fact;
+use super::{invalid_fact, invalid_fact_notfound};
 use super::{FactSupportInput, FactWriteSpec};
 
 pub const RANKING_BIAS_STEP: f64 = 1.5;
@@ -202,7 +202,7 @@ pub fn submit_ranking_feedback(
             params![target_id, project], |r| r.get::<_, bool>(0))?,
     };
     if !exists {
-        return Err(invalid_fact(format!("{target_kind} {target_id} does not exist in project {project:?}")));
+        return Err(invalid_fact_notfound(format!("{target_kind} {target_id} does not exist in project {project:?}")));
     }
     let tx = store.conn.transaction()?;
     tx.execute(
@@ -331,10 +331,10 @@ pub fn submit_belief_feedback(
     actor: &str,
 ) -> Result<FeedbackReceipt, StoreError> {
     let Some(target_brief) = fact_row_brief(store, fact_id)? else {
-        return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
+        return Err(invalid_fact_notfound(format!("fact {fact_id} does not exist in project {project:?}")));
     };
     if target_brief.project != project {
-        return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
+        return Err(invalid_fact_notfound(format!("fact {fact_id} does not exist in project {project:?}")));
     }
     match action {
         "confirm" | "correct" | "dispute" => {
@@ -409,7 +409,7 @@ pub fn submit_belief_feedback(
                 // additionally record the explicit edge lineage.
                 let mut edge_id = None;
                 if matches!(action, "correct" | "dispute") && receipt.fact_id != fact_id {
-                    let edge_type = if action == "correct" { "corrects" } else { "contradicts" };
+                    let edge_type = if action == "correct" { super::truth::EdgeKind::Corrects.as_str() } else { super::truth::EdgeKind::Contradicts.as_str() };
                     let edge = upsert_fact_edge_tx(&tx, &FactEdgeSpec {
                         project: project.to_string(),
                         from_fact_id: receipt.fact_id.clone(),

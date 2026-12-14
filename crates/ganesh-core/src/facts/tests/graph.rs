@@ -1,0 +1,1500 @@
+use super::*;
+
+#[derive(Clone)]
+struct RefFact {
+    subject: &'static str,
+    predicate: &'static str,
+    object: &'static str,
+    day: u32,
+    single: bool,
+    revoked: bool,
+}
+
+
+fn refmulti(subject: &'static str, object: &'static str) -> RefFact {
+    RefFact { subject, predicate: "chainrel", object, day: 1, single: false, revoked: false }
+}
+
+
+/// Naive truth-table resolution: returns one expected readout status per
+/// fact (`active` / `superseded` / `conflicted` / `needs_recheck` /
+/// `stale_dependency` / `gone` for evidence-revoked rows).
+fn reference_resolve(facts: &[RefFact], edges: &[(usize, usize, &str)]) -> Vec<&'static str> {
+    let n = facts.len();
+    let active: Vec<bool> = facts.iter().map(|f| !f.revoked).collect();
+
+    // Naive temporal projection at the final as_of: per singleton slot, the
+    // latest-day active write wins; earlier writes are superseded; equal-day
+    // different-value active rivals at the latest day are both conflicted.
+    let mut temporally_conflicted = vec![false; n];
+    let mut slot_superseded = vec![false; n];
+    let mut slot_winner_same_value: Vec<bool> = vec![false; n];
+    for i in 0..n {
+        if !facts[i].single || !active[i] {
+            continue;
+        }
+        let slot: Vec<usize> = (0..n)
+            .filter(|&j| facts[j].single && active[j]
+                && facts[j].subject == facts[i].subject && facts[j].predicate == facts[i].predicate)
+            .collect();
+        let max_day = slot.iter().map(|&j| facts[j].day).max().unwrap();
+        let winners: Vec<usize> = slot.iter().copied().filter(|&j| facts[j].day == max_day).collect();
+        let distinct_objects: HashSet<&str> = winners.iter().map(|&j| facts[j].object).collect();
+        if facts[i].day == max_day {
+            if distinct_objects.len() > 1 {
+                temporally_conflicted[i] = true;
+            }
+        } else {
+            slot_superseded[i] = true;
+            if winners.iter().any(|&w| facts[w].object == facts[i].object) {
+                slot_winner_same_value[i] = true;
+            }
+        }
+    }
+
+    // Pointwise graph activity at the read as_of: evidence-alive AND not
+    // displaced in its slot. A superseded row is historical truth but never
+    // an active premise — exactly production's `active_at` pointwise
+    // semantics — while temporally conflicted rows still participate.
+    let graph_active: Vec<bool> = (0..n).map(|i| active[i] && !slot_superseded[i]).collect();
+
+    // Outer pair fixpoint over (corrected, contradicted): non-pathological
+    // scenario graphs converge in a handful of synchronized rounds.
+    let mut corrected = vec![false; n];
+    let mut contradicted: HashSet<usize> = HashSet::new();
+    let mut quality = vec![0u8; n];
+    for _outer in 0..30 {
+        let conflicted_premise: Vec<bool> = (0..n)
+            .map(|i| temporally_conflicted[i] || contradicted.contains(&i))
+            .collect();
+
+        // Dependency quality, greatest-fixpoint iteration from all-Active:
+        // pure cycles never degrade themselves, while any external failure
+        // drains upward one hop per synchronized round.
+        quality = vec![0u8; n];
+        loop {
+            let mut next_q = quality.clone();
+            for f in 0..n {
+                if !graph_active[f] || corrected[f] {
+                    continue;
+                }
+                let mut worst = 0u8;
+                for &(from, to, _) in edges.iter().filter(|e| e.2 == "depends_on") {
+                    if from != f || to == f {
+                        continue;
+                    }
+                    let contribution = if graph_active[to] && !corrected[to] {
+                        if conflicted_premise[to] { 2 } else { quality[to] }
+                    } else if slot_superseded[to] && slot_winner_same_value[to] {
+                        // Same-value restoration: the dependent inherits the
+                        // BEST carrier quality among the active same-value
+                        // winners — never a free pass, never unfairly dead.
+                        let best = (0..n)
+                            .filter(|&w| w != to && graph_active[w] && !corrected[w]
+                                && facts[w].single && facts[w].subject == facts[to].subject
+                                && facts[w].predicate == facts[to].predicate
+                                && facts[w].object == facts[to].object)
+                            .map(|w| if conflicted_premise[w] { 2u8 } else { quality[w] })
+                            .min();
+                        best.unwrap_or(1) // same-value winner vanished: plain stale
+                    } else if slot_superseded[to] {
+                        1 // superseded by a different value: stale premise
+                    } else {
+                        2 // revoked, corrected or missing: dead premise
+                    };
+                    worst = worst.max(contribution);
+                }
+                next_q[f] = worst;
+            }
+            if next_q == quality {
+                break;
+            }
+            quality = next_q;
+        }
+
+        // Correction suppression, least-fixpoint synchronized iteration:
+        // a corrector suppresses only while healthy and not itself
+        // suppressed; mutual-correction peers never suppress each other but
+        // still correct outsiders.
+        let healthy = |i: usize, q: &[u8]| graph_active[i] && !temporally_conflicted[i] && q[i] == 0;
+        let corrects_pairs: Vec<(usize, usize)> = edges.iter()
+            .filter(|e| e.2 == "corrects")
+            .map(|e| (e.0, e.1))
+            .filter(|&(c, t)| healthy(c, &quality) && healthy(t, &quality))
+            .collect();
+        // Naive transitive reachability over the healthy corrects graph.
+        let reach = |start: usize, goal: usize| -> bool {
+            let mut seen = HashSet::new();
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                if node == goal {
+                    return true;
+                }
+                if !seen.insert(node) {
+                    continue;
+                }
+                for &(c, t) in &corrects_pairs {
+                    if c == node {
+                        stack.push(t);
+                    }
+                }
+            }
+            false
+        };
+        // Synchronized boolean fixpoint, recomputed fresh each round (never
+        // accumulated — suppression is non-monotone: F0->F1->F2 must settle
+        // alternating, which accumulation can never represent). Acyclic
+        // chains converge in chain-length rounds to the unique consistent
+        // assignment; the cap only guards against pathological inputs the
+        // matrix never generates.
+        let mut suppressed = vec![false; n];
+        for _round in 0..(2 * n + 4) {
+            let mut next_sup = vec![false; n];
+            for &(c, t) in &corrects_pairs {
+                if c == t || suppressed[c] {
+                    continue;
+                }
+                if reach(t, c) && reach(c, t) {
+                    continue; // mutual-correction peers: conflict, never supersession
+                }
+                next_sup[t] = true;
+            }
+            if next_sup == suppressed {
+                break;
+            }
+            suppressed = next_sup;
+        }
+
+        // Contradicted surface: effective mutual-correction cycles plus
+        // contradicts edges, both endpoints effectively active.
+        let effectively_active = |i: usize, sup: &[bool], q: &[u8]| graph_active[i] && !sup[i] && q[i] == 0;
+        let mut round_contradicted: HashSet<usize> = HashSet::new();
+        for i in 0..n {
+            for j in 0..n {
+                if i != j
+                    && effectively_active(i, &suppressed, &quality)
+                    && effectively_active(j, &suppressed, &quality)
+                {
+                    let ea_reach = |start: usize, goal: usize| -> bool {
+                        let mut seen = HashSet::new();
+                        let mut stack = vec![start];
+                        while let Some(node) = stack.pop() {
+                            if node == goal {
+                                return true;
+                            }
+                            if !seen.insert(node) {
+                                continue;
+                            }
+                            for &(c, t) in &corrects_pairs {
+                                if c == node && effectively_active(t, &suppressed, &quality) {
+                                    stack.push(t);
+                                }
+                            }
+                        }
+                        false
+                    };
+                    if ea_reach(i, j) && ea_reach(j, i) {
+                        round_contradicted.insert(i);
+                        round_contradicted.insert(j);
+                    }
+                }
+            }
+        }
+        for &(from, to, _) in edges.iter().filter(|e| e.2 == "contradicts") {
+            if effectively_active(from, &suppressed, &quality) && effectively_active(to, &suppressed, &quality) {
+                round_contradicted.insert(from);
+                round_contradicted.insert(to);
+            }
+        }
+
+        let new_corrected = suppressed;
+        let stable = new_corrected == corrected && round_contradicted == contradicted;
+        corrected = new_corrected;
+        contradicted = round_contradicted;
+        if stable {
+            break;
+        }
+    }
+
+    (0..n).map(|i| {
+        if !active[i] {
+            "gone"
+        } else if corrected[i] {
+            "superseded"
+        } else if quality[i] == 2 {
+            "needs_recheck"
+        } else if quality[i] == 1 {
+            "stale_dependency"
+        } else if temporally_conflicted[i] || contradicted.contains(&i) {
+            "conflicted"
+        } else if slot_superseded[i] {
+            "superseded"
+        } else {
+            "active"
+        }
+    }).collect()
+}
+
+
+/// One declarative scenario: logical facts plus edges. Revoked facts are
+/// written in dedicated revisions so the revocation is real; everything
+/// else shares one batch passage per scenario.
+struct RefScenario {
+    name: &'static str,
+    facts: Vec<RefFact>,
+    edges: Vec<(usize, usize, &'static str)>,
+}
+
+
+fn day_iso(day: u32) -> String {
+    format!("2026-01-{day:02}")
+}
+
+
+/// Execute one scenario end-to-end through real durable writes and compare
+/// the reference prediction against all three consumer surfaces: search and
+/// explain must match the reference EXACTLY per fact, and a fact is present
+/// in the entity profile iff the reference says `active`.
+fn run_reference_scenario(scenario: &RefScenario, with_disconnected: bool) {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry(&format!("{}-batch", scenario.name), "a", "alpha", "2026-01-01"),
+        "Batch reference notes. Batch reference notes.");
+    let (pid, ptext) = passage(&store, &format!("{}-batch", scenario.name));
+
+    let mut fact_ids: Vec<String> = Vec::new();
+    let mut revoke_revisions: Vec<String> = Vec::new();
+    for (i, fact) in scenario.facts.iter().enumerate() {
+        let key = format!("{}-k{i}", scenario.name);
+        let id = if fact.revoked {
+            // Dedicated revision so the revocation is genuine and isolated.
+            let rev = format!("{}-rev{i}", scenario.name);
+            let text = format!("{} {}.", fact.subject, fact.object);
+            imp(&mut store, entry(&rev, "a", "alpha", "2026-01-01"), &text);
+            let (rpid, rptext) = passage(&store, &rev);
+            let needle = format!("{} {}", fact.subject, fact.object);
+            let spec = spec_full(&key, fact.subject, fact.predicate, fact.object,
+                if fact.single { "single" } else { "multi" }, &day_iso(fact.day),
+                vec![support(&rpid, &rptext, &needle)]);
+            revoke_revisions.push(rev);
+            upsert_fact(&mut store, &spec).unwrap().fact_id
+        } else {
+            let spec = spec_full(&key, fact.subject, fact.predicate, fact.object,
+                if fact.single { "single" } else { "multi" }, &day_iso(fact.day),
+                vec![support(&pid, &ptext, "Batch")]);
+            upsert_fact(&mut store, &spec).unwrap().fact_id
+        };
+        fact_ids.push(id);
+    }
+    for &(from, to, kind) in &scenario.edges {
+        edge(&mut store, &fact_ids[from], &fact_ids[to], kind);
+    }
+    for rev in &revoke_revisions {
+        revoke(&store, rev, "alpha").unwrap();
+    }
+
+    // Matrix dimension: an unrelated disconnected component must never
+    // interfere with the scenario, nor the scenario with it.
+    let mut detached_ids: Vec<String> = Vec::new();
+    if with_disconnected {
+        let x = batch_fact(&mut store, &pid, &ptext, &format!("{}-dx", scenario.name), "DetachedX", "detached xval");
+        let y = batch_fact(&mut store, &pid, &ptext, &format!("{}-dy", scenario.name), "DetachedY", "detached yval");
+        edge(&mut store, &x, &y, "depends_on");
+        detached_ids = vec![x, y];
+    }
+
+    let expected = reference_resolve(&scenario.facts, &scenario.edges);
+    let as_of = "2026-03-01";
+    for (i, fact) in scenario.facts.iter().enumerate() {
+        if expected[i] == "gone" {
+            continue; // evidence-dead rows carry no row-level surface contract
+        }
+        // Search must match exactly — with the engine's pointwise
+        // visibility contract applied to the reference status: rows whose
+        // effective interval closed before as_of (temporally superseded or
+        // correction-collapsed) carry no current readout row at all, while
+        // every pointwise-valid row surfaces with exactly the reference
+        // status.
+        let rows = search_facts(&store, &projects(), fact.object, as_of, "", true, 50).unwrap();
+        let row = rows.facts.iter().find(|h| h.fact_id == fact_ids[i]);
+        let search_status = row.map(|h| h.status.as_str()).unwrap_or("<absent>");
+        let expected_search = if expected[i] == "superseded" { "<absent>" } else { expected[i] };
+        assert_eq!(search_status, expected_search,
+            "scenario {} fact {} ({}) search diverges from reference", scenario.name, i, fact.object);
+        // Explain must match exactly.
+        let explain = explain_status(&store, &fact_ids[i], as_of);
+        assert_eq!(explain, expected[i],
+            "scenario {} fact {} ({}) explain diverges from reference", scenario.name, i, fact.object);
+        // Profile consistency: the profile surface contracts inclusion to
+        // active beliefs plus archived inspectable degraded rows
+        // (needs_recheck / stale_dependency); superseded, corrected,
+        // conflicted and evidence-dead rows never profile. Given the exact
+        // reference status this presence contract is the parity invariant —
+        // any truth-pipeline disagreement between the surfaces breaks it.
+        let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), fact.subject, as_of, "", true, 80).unwrap();
+        let profiled = prof.entity_profiles.iter()
+            .flat_map(|e| e.categories.iter())
+            .flat_map(|c| c.items.iter())
+            .any(|item| item.fact_id == fact_ids[i]);
+        let expect_present = matches!(expected[i], "active" | "needs_recheck" | "stale_dependency");
+        assert_eq!(profiled, expect_present,
+            "scenario {} fact {} ({}) profile presence diverges (expected {} present={})",
+            scenario.name, i, fact.object, expected[i], profiled);
+    }
+    for id in &detached_ids {
+        assert_eq!(explain_status(&store, id, as_of), "active",
+            "scenario {} disconnected component must stay active", scenario.name);
+    }
+}
+
+
+fn reference_scenarios() -> Vec<RefScenario> {
+    let single = |subject: &'static str, object: &'static str, day: u32| RefFact {
+        subject, predicate: "lives_in", object, day, single: true, revoked: false,
+    };
+    let dead = |subject: &'static str, object: &'static str| RefFact {
+        subject, predicate: "chainrel", object, day: 1, single: false, revoked: true,
+    };
+    vec![
+        // depends_on chain, all healthy.
+        RefScenario { name: "rs-chain", facts: vec![
+            refmulti("RsA", "rsval a"), refmulti("RsB", "rsval b"), refmulti("RsC", "rsval c")],
+            edges: vec![(0, 1, "depends_on"), (1, 2, "depends_on")] },
+        // Pure active depends_on cycle stays active.
+        RefScenario { name: "rs-cycle", facts: vec![
+            refmulti("RsD", "rsval d"), refmulti("RsE", "rsval e")],
+            edges: vec![(0, 1, "depends_on"), (1, 0, "depends_on")] },
+        // External premise failure drains the chain fail-closed.
+        RefScenario { name: "rs-dead", facts: vec![
+            refmulti("RsF", "rsval f"), refmulti("RsG", "rsval g"), dead("RsH", "rsval h")],
+            edges: vec![(0, 1, "depends_on"), (1, 2, "depends_on")] },
+        // Slot-superseded different-value premise: stale, never dead.
+        RefScenario { name: "rs-stale", facts: vec![
+            single("RsI", "Paris", 1), single("RsI", "Berlin", 2), refmulti("RsJ", "rsval j")],
+            edges: vec![(2, 0, "depends_on")] },
+        // Acyclic correction chain alternates exactly.
+        RefScenario { name: "rs-cchain", facts: vec![
+            refmulti("RsK", "rsval k0"), refmulti("RsL", "rsval k1"), refmulti("RsM", "rsval k2"), refmulti("RsN", "rsval k3")],
+            edges: vec![(0, 1, "corrects"), (1, 2, "corrects"), (2, 3, "corrects")] },
+        // Healthy mutual correction: conflict, never suppression.
+        RefScenario { name: "rs-mutual", facts: vec![
+            refmulti("RsO", "rsval o"), refmulti("RsP", "rsval p")],
+            edges: vec![(0, 1, "corrects"), (1, 0, "corrects")] },
+        // Mutual correction with one dependency-broken side.
+        RefScenario { name: "rs-mutdead", facts: vec![
+            refmulti("RsQ", "rsval q"), refmulti("RsR", "rsval r"), dead("RsS", "rsval s")],
+            edges: vec![(0, 1, "corrects"), (1, 0, "corrects"), (1, 2, "depends_on")] },
+        // depends_on + corrects composition: invalidated corrector never suppresses.
+        RefScenario { name: "rs-comp", facts: vec![
+            refmulti("RsT", "rsval t"), refmulti("RsU", "rsval u"), dead("RsV", "rsval v")],
+            edges: vec![(0, 1, "corrects"), (0, 2, "depends_on")] },
+        // contradicts + depends_on: conflicted premise, degraded dependent.
+        RefScenario { name: "rs-contra", facts: vec![
+            refmulti("RsW", "rsval w"), refmulti("RsX", "rsval x"), refmulti("RsY", "rsval y")],
+            edges: vec![(0, 1, "contradicts"), (2, 1, "depends_on")] },
+        // Reliable same-value restoration keeps the dependent active.
+        RefScenario { name: "rs-restore", facts: vec![
+            single("RsZ", "Paris", 1), single("RsZ", "Berlin", 2), single("RsZ", "Paris", 3), refmulti("RsAA", "rsval aa")],
+            edges: vec![(3, 0, "depends_on")] },
+        // Unreliable restoration: the winner's dead premise degrades both.
+        RefScenario { name: "rs-restdead", facts: vec![
+            single("RsAB", "Paris", 1), single("RsAB", "Berlin", 2), single("RsAB", "Paris", 3),
+            refmulti("RsAC", "rsval ac"), dead("RsAD", "rsval ad")],
+            edges: vec![(3, 0, "depends_on"), (2, 4, "depends_on")] },
+        // Dependency on a corrected premise is a dead premise.
+        RefScenario { name: "rs-depcorr", facts: vec![
+            refmulti("RsAE", "rsval ae"), refmulti("RsAF", "rsval af"), refmulti("RsAG", "rsval ag")],
+            edges: vec![(0, 1, "corrects"), (2, 1, "depends_on")] },
+    ]
+}
+
+/// Regression: the dependency-traversal budget is chain-scoped, never a cap
+/// on edge-free facts. A store with more facts than MAX_EDGE_VISITED (256)
+/// must keep every edge-free fact active — before the fix, facts evaluated
+/// past the global budget were spuriously withheld as needs_recheck.
+#[test]
+fn edge_free_facts_never_consume_dependency_traversal_budget() {
+    let (_d, mut store) = test_store();
+    for i in 0..300 {
+        write_grounded(&mut store, &format!("scale{i}"), &format!("k{i}"), &format!("ScaleUser{i}"),
+            "lives_in", &format!("City{i}"), "single", "2026-01-01", "2026-01-01");
+    }
+    // Facts written last are evaluated last; without chain scoping the tail
+    // of the evaluation order would collapse into needs_recheck.
+    let rows = fact_statuses(&store, "ScaleUser299 lives", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "City299" && s == "active"),
+        "fact past the traversal budget stays active: {rows:?}");
+    let rows = fact_statuses(&store, "ScaleUser150 lives", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "City150" && s == "active"),
+        "mid-order fact stays active: {rows:?}");
+}
+
+
+#[test]
+fn depends_on_supersession_withholds_dependent_and_restoration_recovers_it() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "pp", "kp", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "pd", "kd", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise, "depends_on");
+
+    // Baseline: premise active -> dependent served as an active verified fact.
+    let rows = fact_statuses(&store, "Company remote", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"), "baseline active: {rows:?}");
+
+    // Supersede the premise with a newer belief in its slot.
+    write_grounded(&mut store, "pp2", "kp2", "Company", "policy_remote_work", "restricts remote work",
+        "single", "2026-02-01", "2026-02-01");
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-02-15", false);
+    assert!(!rows.iter().any(|(o, _)| o == "hire remote workers"), "withheld from default hits: {rows:?}");
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-02-15", true);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "stale_dependency"),
+        "inspectable as stale_dependency under include_archived: {rows:?}");
+
+    // Restoration: revoking the superseding belief re-activates the premise,
+    // and the dependent recovers automatically.
+    revoke(&store, "pp2", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"), "recovered: {rows:?}");
+}
+
+
+#[test]
+fn depends_on_dead_premise_needs_recheck_and_transitive_cascade() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "pp", "kp", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "pd", "kd", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    let transitive = write_grounded(&mut store, "pt", "kt", "Company", "office_plan", "shrink office lease",
+        "single", "2026-01-06", "2026-01-06");
+    edge(&mut store, &dependent, &premise, "depends_on");
+    edge(&mut store, &transitive, &dependent, "depends_on");
+
+    // Revoking the premise's only evidence kills it outright: no surviving
+    // eligible assertion, so dependents become needs_recheck — transitively.
+    revoke(&store, "pp", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Company office lease", "2026-01-20", true);
+    assert!(rows.iter().any(|(o, s)| o == "shrink office lease" && s == "needs_recheck"),
+        "transitive needs_recheck: {rows:?}");
+    let rows = fact_statuses(&store, "Company office lease", "2026-01-20", false);
+    assert!(rows.is_empty() || !rows.iter().any(|(o, _)| o == "shrink office lease"),
+        "withheld by default: {rows:?}");
+}
+
+
+#[test]
+fn depends_on_cycle_and_diamond_terminate_deterministically() {
+    let (_d, mut store) = test_store();
+    // Cycle A <-> B: both properly evidenced, both stay active.
+    let a = write_grounded(&mut store, "ca", "kca", "Alice", "preference_a", "alpha plan", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "cb", "kcb", "Alice", "preference_b", "beta plan", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "depends_on");
+    edge(&mut store, &b, &a, "depends_on");
+    let first = fact_statuses(&store, "Alice plan", "2026-01-20", false);
+    let second = fact_statuses(&store, "Alice plan", "2026-01-20", false);
+    assert_eq!(first, second, "cycle evaluation deterministic");
+    assert!(first.iter().any(|(o, s)| o == "alpha plan" && s == "active"), "cycle active: {first:?}");
+    assert!(first.iter().any(|(o, s)| o == "beta plan" && s == "active"), "cycle active: {first:?}");
+    // Evidence death still propagates through the cycle.
+    revoke(&store, "cb", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Alice alpha plan", "2026-01-20", true);
+    assert!(rows.iter().any(|(o, s)| o == "alpha plan" && s == "needs_recheck"),
+        "cycle propagates evidence death: {rows:?}");
+
+    // Diamond: top depends on left+right; both depend on base.
+    let (_d2, mut store) = test_store();
+    let base = write_grounded(&mut store, "db", "kdb", "Alice", "base_fact", "base policy", "single", "2026-01-01", "2026-01-01");
+    let left = write_grounded(&mut store, "dl", "kdl", "Alice", "left_fact", "left inference", "single", "2026-01-02", "2026-01-02");
+    let right = write_grounded(&mut store, "dr", "kdr", "Alice", "right_fact", "right inference", "single", "2026-01-02", "2026-01-02");
+    let top = write_grounded(&mut store, "dt", "kdt", "Alice", "top_fact", "top recommendation", "single", "2026-01-03", "2026-01-03");
+    edge(&mut store, &left, &base, "depends_on");
+    edge(&mut store, &right, &base, "depends_on");
+    edge(&mut store, &top, &left, "depends_on");
+    edge(&mut store, &top, &right, "depends_on");
+    revoke(&store, "db", "alpha").unwrap();
+    let first = fact_statuses(&store, "Alice", "2026-01-20", true);
+    let second = fact_statuses(&store, "Alice", "2026-01-20", true);
+    assert_eq!(first, second, "diamond evaluation deterministic");
+    for object in ["top recommendation", "left inference", "right inference"] {
+        assert!(first.iter().any(|(o, s)| o == object && s == "needs_recheck"),
+            "diamond cascade reaches {object}: {first:?}");
+    }
+}
+
+
+#[test]
+fn corrects_edge_suppresses_corrected_fact_and_revocation_restores_it() {
+    let (_d, mut store) = test_store();
+    let old_fact = write_grounded(&mut store, "ro", "kro", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let corrector = write_grounded(&mut store, "rc", "krc", "Alice", "relocation_status", "relocated to Berlin",
+        "single", "2026-02-01", "2026-02-01");
+    // Without the edge both facts are independent current truths.
+    let rows = fact_statuses(&store, "Alice", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, _)| o == "Paris"), "before edge: {rows:?}");
+    edge(&mut store, &corrector, &old_fact, "corrects");
+    let rows = fact_statuses(&store, "Alice Paris", "2026-02-15", false);
+    assert!(!rows.iter().any(|(o, _)| o == "Paris"), "corrected fact suppressed: {rows:?}");
+    // Revoking the corrector's evidence recomputes surviving history cleanly.
+    revoke(&store, "rc", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Alice Paris", "2026-02-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "restored after corrector revoked: {rows:?}");
+}
+
+
+#[test]
+fn contradicts_edge_surfaces_conflict_and_clears_on_withdrawal() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "xa", "kxa", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "xb", "kxb", "Alice", "resides_in", "Berlin", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "contradicts");
+    // Different predicates -> different slots -> no slot conflict without the edge.
+    let response = search_facts(&store, &projects(), "Alice Paris Berlin", "2026-01-20", "", false, 50).unwrap();
+    assert_eq!(response.status, "conflicting_evidence", "edge contradiction surfaces: {}", response.status);
+    // Withdraw one side: the conflict clears.
+    revoke(&store, "xb", "alpha").unwrap();
+    let response = search_facts(&store, &projects(), "Alice Paris Berlin", "2026-01-20", "", false, 50).unwrap();
+    assert_ne!(response.status, "conflicting_evidence", "conflict clears on withdrawal");
+}
+
+
+#[test]
+fn related_to_edge_is_informational_only() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "ya", "kya", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "yb", "kyb", "Alice", "works_at", "Acme", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "related_to");
+    revoke(&store, "yb", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Alice Paris", "2026-01-20", false);
+    assert!(rows.iter().any(|(o, s)| o == "Paris" && s == "active"), "related_to never invalidates: {rows:?}");
+}
+
+
+#[test]
+fn stale_premise_alerts_pair_outdated_premise_with_verified_replacement() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "sp1", "ksp1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "sp2", "ksp2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+
+    // Query explicitly references the outdated premise.
+    let response = search_facts(&store, &projects(), "Does Alice still live in Paris?", "2026-03-01", "", false, 50).unwrap();
+    assert_eq!(response.stale_premise_alerts.len(), 1, "one alert: {:?}", response.stale_premise_alerts);
+    let alert = &response.stale_premise_alerts[0];
+    assert_eq!(alert.superseded_object, "Paris");
+    assert_eq!(alert.current_object, "Berlin");
+    assert_eq!(alert.reason, "superseded_premise");
+    assert!(!alert.superseded_citations.is_empty() && !alert.current_citations.is_empty(), "both sides citation-backed");
+    // Citations resolve against the immutable ledger.
+    for token in alert.superseded_citations.iter().chain(alert.current_citations.iter()) {
+        assert!(store.conn.query_row("SELECT COUNT(*) FROM citations WHERE token = ?1", params![token], |r| r.get::<_, i64>(0)).unwrap() >= 1
+            || citation_token_for_revision(&store, "sp1").is_some(), "citation {token} resolvable");
+    }
+
+    // Neutral and current-value queries emit zero alerts.
+    for query in ["Where does Alice live?", "Does Alice live in Berlin now?"] {
+        let response = search_facts(&store, &projects(), query, "2026-03-01", "", false, 50).unwrap();
+        assert!(response.stale_premise_alerts.is_empty(), "no alert for {query:?}: {:?}", response.stale_premise_alerts);
+    }
+
+    // Revoking the superseded premise's revision silences the alert entirely.
+    revoke(&store, "sp1", "alpha").unwrap();
+    let response = search_facts(&store, &projects(), "Does Alice still live in Paris?", "2026-03-01", "", false, 50).unwrap();
+    assert!(response.stale_premise_alerts.is_empty(), "revoked premises never alert");
+}
+
+
+#[test]
+fn stale_premise_alerts_never_leak_to_foreign_project_callers() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "fp1", "kfp1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "fp2", "kfp2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let foreign = vec!["beta".to_string()];
+    let response = search_facts(&store, &foreign, "Does Alice still live in Paris?", "2026-03-01", "", false, 50).unwrap();
+    assert!(response.stale_premise_alerts.is_empty(), "foreign callers see zero alerts");
+    assert!(response.facts.is_empty(), "foreign callers see zero facts");
+}
+
+
+#[test]
+fn stale_dependency_alert_reason_when_premise_drives_dependent_staleness() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "dp1", "kdp1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "dpd", "kdpd", "Alice", "commute_advice", "take the metro",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise, "depends_on");
+    write_grounded(&mut store, "dp2", "kdp2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let response = search_facts(&store, &projects(), "Does Alice still live in Paris?", "2026-03-01", "", false, 50).unwrap();
+    assert_eq!(response.stale_premise_alerts.len(), 1, "one alert: {:?}", response.stale_premise_alerts);
+    assert_eq!(response.stale_premise_alerts[0].reason, "stale_dependency");
+}
+
+
+#[test]
+fn edge_write_validation_rejects_malformed_and_cross_project_specs() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "va", "kva", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "vb", "kvb", "Alice", "works_at", "Acme", "single", "2026-01-01", "2026-01-01");
+    let spec = |from: &str, to: &str, ty: &str, rev: &str| edges::FactEdgeSpec {
+        project: "alpha".into(), from_fact_id: from.into(), to_fact_id: to.into(),
+        edge_type: ty.into(), revision: rev.into(),
+    };
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, &a, "depends_on", "")).is_err(), "self-loop rejected");
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, &b, "bogus", "")).is_err(), "invalid type rejected");
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, "fact-missing", "depends_on", "")).is_err(), "missing endpoint rejected");
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, &b, "depends_on", "rev-missing")).is_err(), "missing revision rejected");
+    // Idempotent re-insert of the same edge.
+    let first = edges::upsert_fact_edge(&mut store, &spec(&a, &b, "depends_on", "")).unwrap();
+    assert_eq!(first.status, "inserted");
+    let repeat = edges::upsert_fact_edge(&mut store, &spec(&a, &b, "depends_on", "")).unwrap();
+    assert_eq!(repeat.status, "already_present");
+    assert_eq!(first.edge_id, repeat.edge_id);
+    // Cross-project endpoint rejected even though the fact exists.
+    imp(&mut store, entry("vz", "a", "beta", "2026-01-01"), "Beta fact.");
+    let (pid, ptext) = passage(&store, "vz");
+    let s = support(&pid, &ptext, "Beta fact");
+    let mut fbeta = spec_full("kvz", "Bob", "lives_in", "Rome", "single", "2026-01-01", vec![s]);
+    fbeta.project = "beta".into();
+    let beta_fact = upsert_fact(&mut store, &fbeta).unwrap().fact_id;
+    assert!(edges::upsert_fact_edge(&mut store, &spec(&a, &beta_fact, "depends_on", "")).is_err(),
+        "cross-project edge rejected");
+}
+
+
+#[test]
+fn edge_establishing_revision_revocation_invalidates_the_edge() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "er1", "ker1", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "er2", "ker2", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    // Edge established by a dedicated revision; revoking it must invalidate the edge.
+    imp(&mut store, entry("er-edge", "a", "alpha", "2026-01-06"), "Edge establishment note.");
+    edges::upsert_fact_edge(&mut store, &edges::FactEdgeSpec {
+        project: "alpha".into(), from_fact_id: dependent.clone(), to_fact_id: premise.clone(),
+        edge_type: "depends_on".into(), revision: "er-edge".into(),
+    }).unwrap();
+    revoke(&store, "er1", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-01-20", true);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "needs_recheck"), "edge active before revocation: {rows:?}");
+    revoke(&store, "er-edge", "alpha").unwrap();
+    let rows = fact_statuses(&store, "Company hire remote workers", "2026-01-20", false);
+    // With the edge invalidated the dependent stands on its own evidence again.
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"), "edge invalidated by revocation: {rows:?}");
+}
+
+// ---------- Commit 3: split feedback, retraction & explain diagnostics ----------
+
+
+/// C7: stale-premise alerts carry the human subject display name, never the
+/// raw internal entity id — including on subject-free queries.
+#[test]
+fn stale_alert_subject_resolves_display_name() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "sa1", "ksa1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "sa2", "ksa2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let out = search_facts(&store, &projects(), "who still lives in Paris?", "2026-02-15", "", false, 10).unwrap();
+    assert_eq!(out.stale_premise_alerts.len(), 1, "exactly one alert: {:?}", out.stale_premise_alerts);
+    let alert = &out.stale_premise_alerts[0];
+    assert_eq!(alert.subject, "Alice", "display name, not ent- id: {alert:?}");
+    assert!(!alert.subject.starts_with("ent-"), "never the raw id: {alert:?}");
+}
+
+
+/// D1: historical as_of edge evaluation — a premise superseded by a LATER
+/// write was still true inside its interval, so dependents stay active in
+/// historical reads and only degrade once the premise actually falls out of
+/// validity at as_of.
+#[test]
+fn historical_asof_keeps_dependent_active_while_premise_valid() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "hp1", "khp1", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "hd1", "khd1", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise, "depends_on");
+    // Premise superseded by a February rewrite.
+    write_grounded(&mut store, "hp2", "khp2", "Company", "policy_remote_work", "restricts remote work",
+        "single", "2026-02-01", "2026-02-01");
+
+    // Historical January as_of: the premise was valid truth, so the
+    // dependent must serve as ACTIVE — never needs_recheck.
+    let rows = fact_statuses(&store, "Company hire", "2026-01-15", false);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "active"),
+        "dependent active in historical january: {rows:?}");
+    assert!(!rows.iter().any(|(_, s)| s == "needs_recheck"), "no spurious recheck: {rows:?}");
+
+    // Same through profiles.
+    let profiles = profile::build_entity_profiles(&store, &projects(), "Company", "2026-01-15", "", false, 10).unwrap();
+    let objects: Vec<&str> = profiles.entity_profiles.iter()
+        .flat_map(|p| p.categories.iter().flat_map(|c| c.items.iter().map(|i| i.object.as_str()))).collect();
+    assert!(objects.contains(&"hire remote workers"), "profiles surface dependent in january: {objects:?}");
+
+    // February as_of: the premise genuinely fell out of validity — the
+    // dependent degrades to stale_dependency.
+    let rows = fact_statuses(&store, "Company hire", "2026-02-15", true);
+    assert!(rows.iter().any(|(o, s)| o == "hire remote workers" && s == "stale_dependency"),
+        "dependent stale once premise truly superseded at as_of: {rows:?}");
+}
+
+
+/// D2(i): future facts are never superseded premises — querying historical
+/// as_of before the Berlin write emits zero alerts about Berlin.
+#[test]
+fn future_facts_never_emit_superseded_premise_alerts() {
+    let (_d, mut store) = test_store();
+    write_grounded(&mut store, "fa1", "kfa1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "fa2", "kfa2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+
+    let out = search_facts(&store, &projects(), "where does Alice live?", "2026-01-15", "", false, 10).unwrap();
+    assert!(out.stale_premise_alerts.iter().all(|a| a.superseded_object != "Berlin"),
+        "future berlin never a superseded premise: {:?}", out.stale_premise_alerts);
+    assert!(out.stale_premise_alerts.is_empty(),
+        "nothing is outdated at january as_of: {:?}", out.stale_premise_alerts);
+
+    // And Paris — still valid in january — is not an outdated premise either.
+    let out = search_facts(&store, &projects(), "who still lives in Paris?", "2026-01-15", "", false, 10).unwrap();
+    assert!(out.stale_premise_alerts.is_empty(),
+        "paris is current truth in january, no alert: {:?}", out.stale_premise_alerts);
+}
+
+
+/// D2(ii): a superseded staging-scoped fact never emits alerts during a
+/// prod-scoped query.
+#[test]
+fn staging_premise_never_leaks_into_prod_alerts() {
+    let (_d, mut store) = test_store();
+    // Both writes scoped "staging": January Paris superseded by February
+    // Berlin inside the staging overlay only.
+    imp(&mut store, entry("st1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("st2", "a", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+    let (pid1, text1) = passage(&store, "st1");
+    let (pid2, text2) = passage(&store, "st2");
+    let mut w1 = spec("kst1", "Paris", "single", "2026-01-01", vec![support(&pid1, &text1, "Alice lives in Paris")]);
+    w1.scope = "staging".into();
+    let mut w2 = spec("kst2", "Berlin", "single", "2026-02-01", vec![support(&pid2, &text2, "Alice lives in Berlin")]);
+    w2.scope = "staging".into();
+    upsert_fact(&mut store, &w1).unwrap();
+    upsert_fact(&mut store, &w2).unwrap();
+
+    // In a prod-scoped read the staging overlay is invisible: no facts, and
+    // crucially zero stale-premise alerts carrying staging content.
+    let out = search_facts(&store, &projects(), "who still lives in Paris?", "2026-02-15", "prod", false, 10).unwrap();
+    assert!(out.stale_premise_alerts.is_empty(),
+        "staging alert never leaks into prod: {:?}", out.stale_premise_alerts);
+
+    // In the staging read itself the alert fires normally.
+    let out = search_facts(&store, &projects(), "who still lives in Paris?", "2026-02-15", "staging", false, 10).unwrap();
+    assert_eq!(out.stale_premise_alerts.len(), 1, "staging scope sees its own alert: {:?}", out.stale_premise_alerts);
+}
+
+
+/// Regression 1: dependency budgets are per-root and independent. 300 then
+/// 1,000 independent 1-hop chains all stay active; adding unrelated chains
+/// never changes existing statuses; one genuinely over-budget wide root and
+/// one over-depth chain degrade ONLY their own affected root(s).
+#[test]
+fn dependency_chain_budgets_are_per_root_and_independent() {
+    let (_d, mut store) = test_store();
+    let mut dependents: Vec<String> = Vec::new();
+    let write_chains = |store: &mut Store, from_batch: usize, batches: usize, dependents: &mut Vec<String>| {
+        for batch in from_batch..from_batch + batches {
+            let rev = format!("chain-b{batch}");
+            let text = format!("Batch {batch} notes. ").repeat(4);
+            imp(store, entry(&rev, "a", "alpha", "2026-01-01"), &text);
+            let (pid, ptext) = passage(store, &rev);
+            for i in 0..50 {
+                let idx = batch * 50 + i;
+                let premise = batch_fact(store, &pid, &ptext, &format!("cp{idx}"), &format!("ChainPremise{idx}"), &format!("pv{idx}"));
+                let dependent = batch_fact(store, &pid, &ptext, &format!("cd{idx}"), &format!("ChainDep{idx}"), &format!("dv{idx}"));
+                edge(store, &dependent, &premise, "depends_on");
+                dependents.push(dependent);
+            }
+        }
+    };
+    write_chains(&mut store, 0, 6, &mut dependents);
+    assert_eq!(dependents.len(), 300);
+    for dependent in &dependents {
+        assert_eq!(explain_status(&store, dependent, "2026-02-01"), "active", "300-chain dependent active");
+    }
+
+    // Extending to 1,000 independent chains never degrades the existing 300.
+    write_chains(&mut store, 6, 14, &mut dependents);
+    assert_eq!(dependents.len(), 1000);
+    for dependent in dependents.iter().step_by(37) {
+        assert_eq!(explain_status(&store, dependent, "2026-02-01"), "active", "1,000-chain sample active: {dependent}");
+    }
+    for dependent in dependents.iter().take(300).step_by(29) {
+        assert_eq!(explain_status(&store, dependent, "2026-02-01"), "active", "original chain unaffected: {dependent}");
+    }
+
+    // One wide root with 300 direct premises exceeds MAX_EDGE_VISITED (256)
+    // in its own subgraph — it alone degrades.
+    imp(&mut store, entry("wide-r", "a", "alpha", "2026-01-01"), "Batch wide notes. Batch wide notes.");
+    let (wpid, wptext) = passage(&store, "wide-r");
+    let wide_root = batch_fact(&mut store, &wpid, &wptext, "wide-root", "WideRoot", "wroot");
+    for i in 0..300 {
+        let premise = batch_fact(&mut store, &wpid, &wptext, &format!("wp{i}"), &format!("WidePremise{i}"), &format!("wpv{i}"));
+        edge(&mut store, &wide_root, &premise, "depends_on");
+    }
+    assert_eq!(explain_status(&store, &wide_root, "2026-02-01"), "needs_recheck", "wide root over breadth budget");
+    for dependent in dependents.iter().take(300).step_by(29) {
+        assert_eq!(explain_status(&store, dependent, "2026-02-01"), "active", "unrelated chain unaffected by wide root");
+    }
+
+    // One 10-deep chain exceeds MAX_EDGE_DEPTH (8) at depth 9 — only the
+    // over-depth root degrades; the second node at depth 8 stays active.
+    imp(&mut store, entry("deep-r", "a", "alpha", "2026-01-01"), "Batch deep notes. Batch deep notes.");
+    let (dpid, dptext) = passage(&store, "deep-r");
+    let mut chain: Vec<String> = Vec::new();
+    for i in 0..10 {
+        chain.push(batch_fact(&mut store, &dpid, &dptext, &format!("dn{i}"), &format!("DeepNode{i}"), &format!("dnv{i}")));
+    }
+    for i in 0..9 {
+        edge(&mut store, &chain[i], &chain[i + 1], "depends_on");
+    }
+    assert_eq!(explain_status(&store, &chain[0], "2026-02-01"), "needs_recheck", "over-depth root degrades");
+    assert_eq!(explain_status(&store, &chain[1], "2026-02-01"), "active", "depth-8 node stays active");
+    assert_eq!(explain_status(&store, &chain[9], "2026-02-01"), "active", "sink stays active");
+}
+
+
+/// Regression 2: an active cycle with a revoked external premise degrades
+/// the WHOLE strongly connected component regardless of fact-ID ordering;
+/// restoring the premise returns the whole cycle to active.
+#[test]
+fn dependency_cycle_external_premise_degrades_whole_scc() {
+    // Each fact carries its own revision: revoking the external premise must
+    // leave the cycle members' own evidence intact, isolating the dependency
+    // degradation from evidence loss.
+    let scenario = |store: &mut Store, tag: &str, reverse: bool| -> (String, String, String) {
+        let write_one = |store: &mut Store, suffix: &str, subject: &str, object: &str| -> String {
+            let rev = format!("cyc-{tag}-{suffix}");
+            imp(store, entry(&rev, "a", "alpha", "2026-01-01"), &format!("Batch {tag}{suffix} notes. Batch {tag}{suffix} notes."));
+            let (pid, ptext) = passage(store, &rev);
+            batch_fact(store, &pid, &ptext, &format!("{suffix}{tag}"), subject, object)
+        };
+        let c = write_one(store, "c", &format!("CycC{tag}"), "cv");
+        let (a, b) = if reverse {
+            let b = write_one(store, "b", &format!("CycB{tag}"), "bv");
+            let a = write_one(store, "a", &format!("CycA{tag}"), "av");
+            (a, b)
+        } else {
+            let a = write_one(store, "a", &format!("CycA{tag}"), "av");
+            let b = write_one(store, "b", &format!("CycB{tag}"), "bv");
+            (a, b)
+        };
+        edge(store, &a, &b, "depends_on");
+        edge(store, &b, &a, "depends_on");
+        edge(store, &a, &c, "depends_on");
+        (a, b, c)
+    };
+    let (_d, mut store) = test_store();
+    for (tag, reverse) in [("fwd", false), ("rev", true)] {
+        let (a, b, _c) = scenario(&mut store, tag, reverse);
+        // Pure active cycle + active external premise: everything active.
+        assert_eq!(explain_status(&store, &a, "2026-02-01"), "active", "{tag} A active before revocation");
+        assert_eq!(explain_status(&store, &b, "2026-02-01"), "active", "{tag} B active before revocation");
+        // Revoking the external premise degrades BOTH cycle members,
+        // independent of fact-ID ordering.
+        revoke(&store, &format!("cyc-{tag}-c"), "alpha").unwrap();
+        assert_eq!(explain_status(&store, &a, "2026-02-01"), "needs_recheck", "{tag} A degraded with cycle");
+        assert_eq!(explain_status(&store, &b, "2026-02-01"), "needs_recheck", "{tag} B degraded with cycle");
+    }
+    // Restoring evidence returns both members of the first cycle to active.
+    imp(&mut store, entry("cyc-fwd-r2", "a", "alpha", "2026-02-10"), "Batch fwd notes return. Batch fwd notes return.");
+    let (pid2, ptext2) = passage(&store, "cyc-fwd-r2");
+    let mut restore = spec_full("cyc-fwd-restore", "CycCfwd", "chainrel", "cv", "multi", "2026-01-01",
+        vec![support(&pid2, &ptext2, "Batch")]);
+    restore.object_text = "cv".into();
+    upsert_fact(&mut store, &restore).unwrap();
+    // The restore targets the original fwd scenario's C value/subject.
+    let fwd_a = store.conn.query_row(
+        "SELECT fact_id FROM facts WHERE subject_entity_id IN (SELECT entity_id FROM entities WHERE canonical_name = 'CycAfwd') LIMIT 1",
+        [], |r| r.get::<_, String>(0)).unwrap();
+    let fwd_b = store.conn.query_row(
+        "SELECT fact_id FROM facts WHERE subject_entity_id IN (SELECT entity_id FROM entities WHERE canonical_name = 'CycBfwd') LIMIT 1",
+        [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(explain_status(&store, &fwd_a, "2026-02-20"), "active", "restored premise revives A");
+    assert_eq!(explain_status(&store, &fwd_b, "2026-02-20"), "active", "restored premise revives B");
+}
+
+
+/// Regression 3a: an invalidated correction (needs_recheck through its own
+/// failed premise) must NOT suppress its target.
+#[test]
+fn invalidated_correction_does_not_suppress_target() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "t3a", "kt3a", "Target3a", "works_as", "Engineer", "multi", "2026-01-01", "2026-01-01");
+    let p = write_grounded(&mut store, "p3a", "kp3a", "Premise3a", "employs", "Firm", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "c3a", "kc3a", "Corrector3a", "works_as", "Manager", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c, &t, "corrects");
+    edge(&mut store, &c, &p, "depends_on");
+    // Valid correction: target suppressed.
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "superseded", "valid correction suppresses target");
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "active");
+    // Invalidate the correction through its premise: the target revives.
+    revoke(&store, "p3a", "alpha").unwrap();
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "needs_recheck", "correction invalidated");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "active", "invalidated correction cannot suppress");
+}
+
+
+/// Regression 3b: an invalidated contradiction endpoint must NOT mark its
+/// peer conflicted.
+#[test]
+fn invalidated_contradiction_does_not_conflict_peer() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "t3b", "kt3b", "Target3b", "likes", "chess", "multi", "2026-01-01", "2026-01-01");
+    let p = write_grounded(&mut store, "p3b", "kp3b", "Premise3b", "employs", "Firm", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "c3b", "kc3b", "Contradicter3b", "likes", "go", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c, &t, "contradicts");
+    edge(&mut store, &c, &p, "depends_on");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "conflicted", "active contradiction conflicts peer");
+    revoke(&store, "p3b", "alpha").unwrap();
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "needs_recheck");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "active", "invalidated endpoint clears conflict");
+}
+
+
+/// Regression 3c: a fact actively suppressed by a valid corrects edge is an
+/// inactive premise — dependents degrade; retracting the correction restores
+/// both premise and dependent.
+#[test]
+fn corrected_premise_degrades_dependent_until_correction_retracted() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "t3c", "kt3c", "Premise3c", "allows", "remote", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "c3c", "kc3c", "Corrector3c", "allows", "office", "multi", "2026-01-01", "2026-01-01");
+    let d = write_grounded(&mut store, "d3c", "kd3c", "Dependent3c", "plans", "travel", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c, &t, "corrects");
+    edge(&mut store, &d, &t, "depends_on");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "superseded", "corrected premise suppressed");
+    assert_eq!(explain_status(&store, &d, "2026-02-01"), "needs_recheck", "dependent of corrected premise degrades");
+    feedback::submit_belief_feedback(&mut store, "alpha", &c, "retract", None, None, vec![], vec![], "withdrawn", "tester").unwrap();
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "active", "retraction revives premise");
+    assert_eq!(explain_status(&store, &d, "2026-02-01"), "active", "retraction revives dependent");
+}
+
+
+/// Regression 3d: a correction whose corrector is itself corrected is inert
+/// — the original target stays active.
+#[test]
+fn chained_correction_of_corrector_leaves_target_active() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "t3d", "kt3d", "Target3d", "likes", "chess", "multi", "2026-01-01", "2026-01-01");
+    let c1 = write_grounded(&mut store, "c13d", "kc13d", "CorrectorOne3d", "likes", "go", "multi", "2026-01-01", "2026-01-01");
+    let c2 = write_grounded(&mut store, "c23d", "kc23d", "CorrectorTwo3d", "likes", "shogi", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c1, &t, "corrects");
+    edge(&mut store, &c2, &c1, "corrects");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "active", "corrected corrector cannot suppress");
+    assert_eq!(explain_status(&store, &c1, "2026-02-01"), "superseded", "middle correction suppressed");
+    assert_eq!(explain_status(&store, &c2, "2026-02-01"), "active");
+}
+
+
+/// Regression 3e: mutual corrects cycles never suppress each other — both
+/// members surface deterministically as conflicted.
+#[test]
+fn mutual_corrections_are_conflicted_not_suppressed() {
+    let (_d, mut store) = test_store();
+    let c1 = write_grounded(&mut store, "m13e", "km13e", "MutualOne3e", "likes", "chess", "multi", "2026-01-01", "2026-01-01");
+    let c2 = write_grounded(&mut store, "m23e", "km23e", "MutualTwo3e", "likes", "go", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c1, &c2, "corrects");
+    edge(&mut store, &c2, &c1, "corrects");
+    assert_eq!(explain_status(&store, &c1, "2026-02-01"), "conflicted", "mutual correction conflicted, not suppressed");
+    assert_eq!(explain_status(&store, &c2, "2026-02-01"), "conflicted", "mutual correction conflicted, not suppressed");
+    // Deterministic: repeated evaluation reaches the identical fixed point.
+    assert_eq!(explain_status(&store, &c1, "2026-02-01"), "conflicted");
+    assert_eq!(explain_status(&store, &c2, "2026-02-01"), "conflicted");
+}
+
+
+
+/// Regression 8b: the shared slot closure follows truth-affecting edge
+/// directions only — informational related_to edges never expand it.
+#[test]
+fn slot_closure_follows_truth_edges_but_never_related_to() {
+    let (_d, mut store) = test_store();
+    let a1 = write_grounded(&mut store, "cl-a", "kcla", "ClosureAlice", "lives_in", "Paris", "multi", "2026-01-01", "2026-01-01");
+    let p1 = write_grounded(&mut store, "cl-p", "kclp", "ClosurePremise", "employs", "Firm", "multi", "2026-01-01", "2026-01-01");
+    let c1 = write_grounded(&mut store, "cl-c", "kclc", "ClosureCorrector", "lives_in", "Lyon", "multi", "2026-01-01", "2026-01-01");
+    let x1 = write_grounded(&mut store, "cl-x", "kclx", "ClosureContradicter", "lives_in", "Rome", "multi", "2026-01-01", "2026-01-01");
+    let z1 = write_grounded(&mut store, "cl-z", "kclz", "ClosureZed", "lives_in", "Oslo", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a1, &p1, "depends_on");
+    edge(&mut store, &c1, &a1, "corrects");
+    edge(&mut store, &x1, &a1, "contradicts");
+    edge(&mut store, &a1, &z1, "related_to");
+
+    let entity_id: String = store.conn.query_row(
+        "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![a1], |r| r.get(0)).unwrap();
+    let initial: HashSet<crate::facts::truth::FactSlot> = HashSet::from([
+        ("alpha".to_string(), entity_id, "lives_in".to_string())]);
+    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap().0;
+    let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
+    assert!(ids.contains(&a1), "initial slot loaded");
+    assert!(ids.contains(&p1), "depends_on premise loaded");
+    assert!(ids.contains(&c1), "incoming corrects loaded");
+    assert!(ids.contains(&x1), "contradicts endpoint loaded");
+    assert!(!ids.contains(&z1), "related_to never expands the closure");
+}
+
+
+/// Regression 9: a scoped override sharing valid_from with the unscoped base
+/// row wins the alert in its scope.
+#[test]
+fn scoped_override_wins_alert_at_equal_valid_from() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "sw-p", "kswp", "Alice", "allows", "remote", "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "sw-b", "kswb", "Alice", "allows", "office", "single", "2026-02-01", "2026-02-01");
+    // prod-scoped override with the SAME valid_from as the unscoped winner.
+    imp(&mut store, entry("sw-sr", "a", "alpha", "2026-02-01"), "Alice allows hybrid.");
+    let (pid, text) = passage(&store, "sw-sr");
+    let s = support(&pid, &text, "Alice allows hybrid");
+    let mut scoped = spec_full("ksws", "Alice", "allows", "hybrid", "single", "2026-02-01", vec![s]);
+    scoped.scope = "prod".into();
+    upsert_fact(&mut store, &scoped).unwrap();
+    let dependent = write_grounded(&mut store, "sw-d", "kswd", "Carol", "plans", "visit", "multi", "2026-01-15", "2026-01-15");
+    edge(&mut store, &dependent, &premise, "depends_on");
+
+    let out = search_facts(&store, &projects(), "Alice remote", "2026-03-01", "prod", false, 10).unwrap();
+    let alerts = &out.stale_premise_alerts;
+    assert_eq!(alerts.len(), 1, "one alert in prod scope: {alerts:?}");
+    assert_eq!(alerts[0].current_object, "hybrid", "scoped override wins at equal valid_from");
+    assert_eq!(alerts[0].superseded_object, "remote");
+}
+
+
+/// Mixed depends_on/corrects cycle: C depends_on T AND C corrects T. The
+/// correction suppresses T, which kills C's premise, which inerts the
+/// correction — a genuine oscillation. The halt must mark BOTH nodes
+/// needs_recheck and — critically — must NOT collapse them out of the row
+/// surface: they stay inspectable under include_archived.
+#[test]
+fn mixed_dependency_correction_cycle_halts_inspectable_needs_recheck() {
+    let (_d, mut store) = test_store();
+    let t = write_grounded(&mut store, "mc-t", "kmct", "MixedT", "allows", "remote", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "mc-c", "kmcc", "MixedC", "allows", "office", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &c, &t, "depends_on");
+    edge(&mut store, &c, &t, "corrects");
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "needs_recheck", "oscillating corrector unverifiable");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "needs_recheck", "oscillating target unverifiable");
+    // Neither node is collapsed away: both remain inspectable in archived reads.
+    let rows = fact_statuses(&store, "MixedC MixedT", "2026-02-01", true);
+    assert!(rows.iter().any(|(o, st)| o == "office" && st == "needs_recheck"), "C inspectable: {rows:?}");
+    assert!(rows.iter().any(|(o, st)| o == "remote" && st == "needs_recheck"), "T inspectable: {rows:?}");
+    // Deterministic across repeated evaluation.
+    assert_eq!(explain_status(&store, &c, "2026-02-01"), "needs_recheck");
+    assert_eq!(explain_status(&store, &t, "2026-02-01"), "needs_recheck");
+}
+
+
+/// A superseded intermediate premise is a LEAF of the dependency surface:
+/// its own transitive past never inflates the dependent's breadth budget.
+/// A -> B(superseded) -> 300 historical premises stays stale_dependency,
+/// never needs_recheck.
+#[test]
+fn superseded_premise_transitive_past_never_inflates_breadth() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("breadth-r", "a", "alpha", "2026-01-01"), "Batch breadth notes. Batch breadth notes.");
+    let (pid, ptext) = passage(&store, "breadth-r");
+    // B is slot-superseded: B1 (single, January) then B2 (single, February)
+    // in the same slot — B1 is inactive truth at the March as_of.
+    let b1spec = spec_full("bb1fix", "BreadthB", "chainrel", "bv1", "single", "2026-01-01", vec![support(&pid, &ptext, "Batch")]);
+    let b2spec = spec_full("bb2", "BreadthB", "chainrel", "bv2", "single", "2026-02-01", vec![support(&pid, &ptext, "Batch")]);
+    let b1 = upsert_fact(&mut store, &b1spec).unwrap().fact_id;
+    let _b2 = upsert_fact(&mut store, &b2spec).unwrap().fact_id;
+    // 300 historical premises hanging off the superseded B1.
+    for i in 0..300 {
+        let premise = batch_fact(&mut store, &pid, &ptext, &format!("bp{i}"), &format!("BreadthPremise{i}"), &format!("bpv{i}"));
+        edge(&mut store, &b1, &premise, "depends_on");
+    }
+    // A depends on the superseded B1.
+    let a = batch_fact(&mut store, &pid, &ptext, "ba", "BreadthA", "av");
+    edge(&mut store, &a, &b1, "depends_on");
+    assert_eq!(explain_status(&store, &a, "2026-03-01"), "stale_dependency",
+        "superseded premise is a leaf — no breadth inflation into needs_recheck");
+}
+
+
+/// Slot siblings cannot reset expansion depth: rows loaded through an
+/// expanded slot inherit the slot's depth, so a chain hanging off one
+/// sibling is bounded by MAX_EDGE_DEPTH exactly as if the discovering row
+/// itself owned the chain.
+#[test]
+fn slot_siblings_inherit_expansion_depth() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("sib-r", "a", "alpha", "2026-01-01"), "Batch sibling notes. Batch sibling notes.");
+    let (pid, ptext) = passage(&store, "sib-r");
+    // X depends on A1 (Paris). A1 and A2 share one slot (supersession pair).
+    let x = batch_fact(&mut store, &pid, &ptext, "sx", "SibX", "xv");
+    let mut a1spec = spec_full("sa1", "SibAlice", "lives_in", "Paris", "single", "2026-01-01", vec![support(&pid, &ptext, "Batch")]);
+    a1spec.predicate = "lives_in".into();
+    let a1 = upsert_fact(&mut store, &a1spec).unwrap().fact_id;
+    let mut a2spec = spec_full("sa2", "SibAlice", "lives_in", "Berlin", "single", "2026-02-01", vec![support(&pid, &ptext, "Batch")]);
+    a2spec.predicate = "lives_in".into();
+    let a2 = upsert_fact(&mut store, &a2spec).unwrap().fact_id;
+    edge(&mut store, &x, &a1, "depends_on");
+    // A2 (the sibling that did NOT discover the slot) carries a 12-deep chain.
+    let mut chain: Vec<String> = Vec::new();
+    for i in 0..12 {
+        chain.push(batch_fact(&mut store, &pid, &ptext, &format!("sc{i}"), &format!("SibChain{i}"), &format!("scv{i}")));
+    }
+    edge(&mut store, &a2, &chain[0], "depends_on");
+    for i in 0..11 {
+        edge(&mut store, &chain[i], &chain[i + 1], "depends_on");
+    }
+    // Closure from X's slot: X depth 0, slot(SibAlice) depth 1, chain nodes
+    // depth 2..=13. Expansion stops at MAX_EDGE_DEPTH 8 — nodes through
+    // chain[6] (depth 8) load, chain[7] (would be depth 9) never does.
+    let x_entity: String = store.conn.query_row(
+        "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![x], |r| r.get(0)).unwrap();
+    let initial: HashSet<crate::facts::truth::FactSlot> = HashSet::from([
+        ("alpha".to_string(), x_entity, "chainrel".to_string())]);
+    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap().0;
+    let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
+    assert!(ids.contains(&a1) && ids.contains(&a2), "both slot siblings load");
+    assert!(ids.contains(&chain[0]), "chain head loads: depth 2");
+    assert!(ids.contains(&chain[6]), "depth-8 chain node still loads");
+    assert!(!ids.contains(&chain[7]), "depth-9 chain node never loads — no sibling depth reset");
+    assert!(!ids.contains(&chain[11]), "chain tail never loads");
+}
+
+
+/// N3: closed dependency rings of size 8/9/10/12 materialize completely
+/// (condensed depth 0 inside the ring SCC), so search, profiles and explain
+/// agree on every member — healthy rings active, externally-broken rings
+/// uniformly fail-closed.
+#[test]
+fn closed_dependency_rings_agree_across_all_read_surfaces() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n3-r", "a", "alpha", "2026-01-01"), "Batch ring notes. Batch ring notes.");
+    let (pid, ptext) = passage(&store, "n3-r");
+    // Shared subject, per-member distinct predicate: every member is its own
+    // logical slot (the closure must traverse the ring), while one profile
+    // query still reaches the whole ring. The shared object token "ringval"
+    // makes search recall deterministic and purely lexical.
+    let build_ring = |store: &mut Store, size: usize, prefix: &str| -> Vec<String> {
+        let mut ids = Vec::new();
+        for i in 0..size {
+            let f = spec_full(&format!("{prefix}k{i}"), &format!("{prefix}subj"), &format!("relp{i}"),
+                &format!("ringval {prefix}{i}"), "multi", "2026-01-01", vec![support(&pid, &ptext, "Batch ring")]);
+            ids.push(upsert_fact(store, &f).unwrap().fact_id);
+        }
+        for i in 0..size {
+            edge(store, &ids[i], &ids[(i + 1) % size], "depends_on");
+        }
+        ids
+    };
+    let mut ring12: Vec<String> = Vec::new();
+    for (size, prefix) in [(8usize, "ring8"), (9, "ring9"), (10, "ring10"), (12, "ring12")] {
+        let ids = build_ring(&mut store, size, prefix);
+        if size == 12 {
+            ring12 = ids.clone();
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(explain_status(&store, id, "2026-02-01"), "active",
+                "{prefix} member {i} explains active");
+        }
+        // Search agreement: every member surfaced active under include_archived.
+        let rows = search_facts(&store, &projects(), "ringval", "2026-02-01", "", true, 200).unwrap();
+        let member_rows: Vec<_> = rows.facts.iter().filter(|h| ids.contains(&h.fact_id)).collect();
+        assert_eq!(member_rows.len(), size, "{prefix} fully materialized in search");
+        assert!(member_rows.iter().all(|h| h.status == "active"), "{prefix} all active in search");
+    }
+
+    // Break one external premise of the 12-ring: uniform fail-closed across
+    // all three surfaces.
+    imp(&mut store, entry("n3-ext", "a", "alpha", "2026-01-01"), "Batch external premise.");
+    let (eid_text_pid, eptext) = passage(&store, "n3-ext");
+    let es = support(&eid_text_pid, &eptext, "Batch external");
+    let espec = spec_full("n3e", "RingExternal", "chainrel", "eval", "multi", "2026-01-01", vec![es]);
+    let external = upsert_fact(&mut store, &espec).unwrap().fact_id;
+    edge(&mut store, &ring12[0], &external, "depends_on");
+    revoke(&store, "n3-ext", "alpha").unwrap();
+
+    for (i, id) in ring12.iter().enumerate() {
+        assert_eq!(explain_status(&store, id, "2026-02-01"), "needs_recheck",
+            "broken ring member {i} explains needs_recheck");
+    }
+    let rows = search_facts(&store, &projects(), "ringval", "2026-02-01", "", true, 200).unwrap();
+    let member_rows: Vec<_> = rows.facts.iter().filter(|h| ring12.contains(&h.fact_id)).collect();
+    assert!(member_rows.iter().all(|h| h.status == "needs_recheck"), "search agrees fail-closed: {member_rows:?}");
+    let rows_open = search_facts(&store, &projects(), "ringval", "2026-02-01", "", false, 200).unwrap();
+    assert!(!rows_open.facts.iter().any(|h| ring12.contains(&h.fact_id)),
+        "strict search abstains on broken ring members");
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "ring12subj", "2026-02-01", "", true, 80).unwrap();
+    let profiled: usize = prof.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .filter(|item| ring12.contains(&item.fact_id))
+        .count();
+    assert_eq!(profiled, 12, "profile surfaces all broken members inspectably under include_archived");
+    let prof_open = crate::facts::profile::build_entity_profiles(&store, &projects(), "ring12subj", "2026-02-01", "", false, 80).unwrap();
+    let profiled_open: usize = prof_open.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .filter(|item| ring12.contains(&item.fact_id))
+        .count();
+    assert_eq!(profiled_open, 0, "strict profile agrees with strict search — nothing servable");
+}
+
+
+/// N4: same-value restoration inherits the restoring winner's dependency
+/// quality. Revoking the winner's own premise degrades the restored dependent
+/// too; restoring the premise revives both.
+#[test]
+fn restoration_inherits_winner_dependency_quality() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n4-e", "a", "alpha", "2026-01-01"), "External evidence anchor.");
+    let (epid, eptext) = passage(&store, "n4-e");
+    let e = upsert_fact(&mut store, &spec_full("n4ext", "ExtSubj", "chainrel", "eval", "multi", "2026-01-01",
+        vec![support(&epid, &eptext, "External evidence")])).unwrap().fact_id;
+
+    let p1 = write_grounded(&mut store, "n4-jan", "n4p1", "N4User", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let _p2 = write_grounded(&mut store, "n4-feb", "n4p2", "N4User", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let p3 = write_grounded(&mut store, "n4-mar", "n4p3", "N4User", "lives_in", "Paris", "single", "2026-03-01", "2026-03-01");
+    let d = write_grounded(&mut store, "n4-dep", "n4d", "N4User", "commutes_from", "Paris", "multi", "2026-01-15", "2026-01-15");
+    edge(&mut store, &d, &p1, "depends_on");
+    edge(&mut store, &p3, &e, "depends_on");
+
+    assert_eq!(explain_status(&store, &p3, "2026-04-01"), "active");
+    assert_eq!(explain_status(&store, &d, "2026-04-01"), "active",
+        "restored through healthy winner P3");
+
+    revoke(&store, "n4-e", "alpha").unwrap();
+    assert_eq!(explain_status(&store, &p3, "2026-04-01"), "needs_recheck", "winner's premise dead");
+    assert_eq!(explain_status(&store, &d, "2026-04-01"), "needs_recheck",
+        "restoration inherits the winner's degradation — never a free pass");
+
+    // Restore the external evidence with a fresh revision: both revive.
+    imp(&mut store, entry("n4-e2", "a", "alpha", "2026-01-02"), "External evidence anchor.");
+    let (epid2, eptext2) = passage(&store, "n4-e2");
+    let restored = upsert_fact(&mut store, &spec_full("n4ext2", "ExtSubj", "chainrel", "eval", "multi", "2026-01-01",
+        vec![support(&epid2, &eptext2, "External evidence")])).unwrap();
+    assert_eq!(restored.status, "merged", "fresh evidence folds into E");
+    assert_eq!(explain_status(&store, &p3, "2026-04-01"), "active", "winner healed");
+    assert_eq!(explain_status(&store, &d, "2026-04-01"), "active", "dependent healed through restoration");
+}
+
+
+/// N5: mutual correction with one dependency-broken side — the healthy side
+/// is cleanly active with zero residual false conflict.
+#[test]
+fn mutual_correction_with_invalid_side_leaves_clean_active_winner() {
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "n5-ar", "n5a", "N5Alpha", "chainrel", "aval", "multi", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "n5-br", "n5b", "N5Beta", "chainrel", "bval", "multi", "2026-01-01", "2026-01-01");
+    let c = write_grounded(&mut store, "n5-cr", "n5c", "N5Gamma", "chainrel", "cval", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "corrects");
+    edge(&mut store, &b, &a, "corrects");
+    edge(&mut store, &b, &c, "depends_on");
+
+    assert_eq!(explain_status(&store, &a, "2026-02-01"), "conflicted", "mutual correction conflicts while healthy");
+    assert_eq!(explain_status(&store, &b, "2026-02-01"), "conflicted");
+
+    revoke(&store, "n5-cr", "alpha").unwrap();
+    assert_eq!(explain_status(&store, &b, "2026-02-01"), "needs_recheck", "dependency-broken side degrades");
+    assert_eq!(explain_status(&store, &a, "2026-02-01"), "active",
+        "surviving side is cleanly active — zero false conflict");
+}
+
+
+/// N7: an 8-edge acyclic correction chain settles exactly alternating
+/// active/superseded in one topological pass — zero false needs_recheck from
+/// the oscillation guard.
+#[test]
+fn acyclic_correction_chain_eight_edges_alternates_exactly() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n7-r", "a", "alpha", "2026-01-01"), "Batch chain notes. Batch chain notes.");
+    let (pid, ptext) = passage(&store, "n7-r");
+    let mut ids = Vec::new();
+    for i in 0..=8 {
+        ids.push(batch_fact(&mut store, &pid, &ptext, &format!("n7k{i}"), &format!("N7Subj{i}"), &format!("n7val{i}")));
+    }
+    for i in 0..8 {
+        edge(&mut store, &ids[i], &ids[i + 1], "corrects");
+    }
+    for (i, id) in ids.iter().enumerate() {
+        let expected = if i % 2 == 0 { "active" } else { "superseded" };
+        assert_eq!(explain_status(&store, id, "2026-02-01"), expected,
+            "chain position {i} must be exactly {expected} — never needs_recheck");
+    }
+}
+
+
+/// N8: a root with 300 direct depends_on neighbors is a wide single-frontier
+/// hub — the closure refuses to materialize the frontier and every read
+/// surface fails closed into the same needs_recheck.
+#[test]
+fn wide_single_frontier_hub_fails_closed_without_materializing() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("n8-r", "a", "alpha", "2026-01-01"), "Batch wide notes. Batch wide notes.");
+    let (pid, ptext) = passage(&store, "n8-r");
+    let root = upsert_fact(&mut store, &spec_full("n8root", "WideRoot", "chainrel", "widerval", "multi", "2026-01-01",
+        vec![support(&pid, &ptext, "Batch wide")])).unwrap().fact_id;
+    for i in 0..300 {
+        let premise = batch_fact(&mut store, &pid, &ptext, &format!("n8p{i}"), &format!("WidePremise{i}"), &format!("wpv{i}"));
+        edge(&mut store, &root, &premise, "depends_on");
+    }
+    assert_eq!(explain_status(&store, &root, "2026-02-01"), "needs_recheck", "explain fails closed");
+    let rows = search_facts(&store, &projects(), "widerval", "2026-02-01", "", true, 10).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == root).expect("root inspectable under include_archived");
+    assert_eq!(hit.status, "needs_recheck", "search agrees");
+    let rows_open = search_facts(&store, &projects(), "widerval", "2026-02-01", "", false, 10).unwrap();
+    assert!(!rows_open.facts.iter().any(|h| h.fact_id == root), "strict search abstains");
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "WideRoot", "2026-02-01", "", true, 80).unwrap();
+    let profiled = prof.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .any(|item| item.fact_id == root);
+    assert!(profiled, "profile surfaces the hub inspectably under include_archived");
+    let prof_open = crate::facts::profile::build_entity_profiles(&store, &projects(), "WideRoot", "2026-02-01", "", false, 80).unwrap();
+    let profiled_open = prof_open.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .any(|item| item.fact_id == root);
+    assert!(!profiled_open, "strict profile agrees with strict search");
+}
+
+
+/// (a) Equal-time singleton conflict: a dependent on a temporally
+/// conflicted premise degrades to needs_recheck fail-closed, and both the
+/// premise and the dependent recover when the rival side is revoked.
+#[test]
+fn conflicted_temporal_premise_degrades_dependent_and_recovery_restores() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cpa", "cities", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("cba", "cities", "alpha", "2026-01-01"), "Alice lives in Berlin.");
+    let (pp, tp) = passage(&store, "cpa");
+    let (pb, tb) = passage(&store, "cba");
+    let paris = upsert_fact(&mut store, &spec_full("k-cparis", "Alice", "lives_in", "Paris", "single", "2026-01-01",
+        vec![support(&pp, &tp, "Alice lives in Paris")])).unwrap().fact_id;
+    upsert_fact(&mut store, &spec_full("k-cberlin", "Alice", "lives_in", "Berlin", "single", "2026-01-01",
+        vec![support(&pb, &tb, "Alice lives in Berlin")])).unwrap();
+    let dependent = write_grounded(&mut store, "cd1", "k-cd1", "Alice", "recommendation", "visit museums",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &paris, "depends_on");
+
+    // Both rival rows are temporally conflicted at the contested instant;
+    // the dependent is fail-closed needs_recheck.
+    assert_eq!(status_of(&store, "Alice lives_in", "Paris", "2026-01-15").as_deref(), Some("conflicted"),
+        "Paris is temporally conflicted");
+    assert_eq!(status_of(&store, "Alice recommendation", "visit museums", "2026-01-15").as_deref(), Some("needs_recheck"),
+        "dependent of conflicted premise degrades fail-closed");
+
+    // Revoking the Berlin evidence resolves the conflict in Paris's favor:
+    // BOTH the premise and the dependent recover in the same pipeline.
+    revoke(&store, "cba", "alpha").unwrap();
+    assert_eq!(status_of(&store, "Alice lives_in", "Paris", "2026-01-15").as_deref(), Some("active"),
+        "Paris heals to active");
+    assert_eq!(status_of(&store, "Alice recommendation", "visit museums", "2026-01-15").as_deref(), Some("active"),
+        "dependent recovers once the conflict resolves");
+}
+
+
+/// (b) Explicit contradicts edge: the dependent of a contradicted premise
+/// degrades to needs_recheck; retracting the contradicting side recovers
+/// both.
+#[test]
+fn contradicted_premise_degrades_dependent_and_retraction_recovers() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "xp1", "k-xp1", "Alice", "likes", "coffee",
+        "single", "2026-01-01", "2026-01-01");
+    // The contradicting claim lives in an unrelated slot so no temporal
+    // confliction pollutes the edge-composition semantics under test.
+    let contra = write_grounded(&mut store, "xp2", "k-xp2", "Bob", "likes", "tea",
+        "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "xp3", "k-xp3", "Alice", "recommendation", "buy coffee beans",
+        "single", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise, "depends_on");
+    edge(&mut store, &contra, &premise, "contradicts");
+
+    assert_eq!(status_of(&store, "Alice likes", "coffee", "2026-01-15").as_deref(), Some("conflicted"),
+        "contradicted premise surfaces conflicted");
+    assert_eq!(status_of(&store, "Alice recommendation", "buy coffee beans", "2026-01-15").as_deref(), Some("needs_recheck"),
+        "dependent of contradicted premise degrades fail-closed");
+
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &contra, "retract", None, None, vec![], vec![], "withdrawn objection", "tester").unwrap();
+    assert_eq!(status_of(&store, "Alice likes", "coffee", "2026-01-15").as_deref(), Some("active"),
+        "premise heals once the contradicting side is retracted");
+    assert_eq!(status_of(&store, "Alice recommendation", "buy coffee beans", "2026-01-15").as_deref(), Some("active"),
+        "dependent recovers with the premise");
+}
+
+
+/// (c) A temporally conflicted corrector cannot suppress its target.
+#[test]
+fn temporally_conflicted_corrector_never_suppresses_target() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cc1", "cities", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("cc2", "cities", "alpha", "2026-01-01"), "Alice lives in Berlin.");
+    let (pp, tp) = passage(&store, "cc1");
+    let (pb, tb) = passage(&store, "cc2");
+    let corrector = upsert_fact(&mut store, &spec_full("k-ccparis", "Alice", "lives_in", "Paris", "single", "2026-01-01",
+        vec![support(&pp, &tp, "Alice lives in Paris")])).unwrap().fact_id;
+    upsert_fact(&mut store, &spec_full("k-ccberlin", "Alice", "lives_in", "Berlin", "single", "2026-01-01",
+        vec![support(&pb, &tb, "Alice lives in Berlin")])).unwrap();
+    let target = write_grounded(&mut store, "ct1", "k-ct1", "Carol", "likes", "tea",
+        "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &corrector, &target, "corrects");
+
+    assert_eq!(status_of(&store, "Alice lives_in", "Paris", "2026-01-15").as_deref(), Some("conflicted"),
+        "corrector is temporally conflicted");
+    assert_eq!(status_of(&store, "Carol likes", "tea", "2026-01-15").as_deref(), Some("active"),
+        "conflicted corrector never suppresses its target");
+}
+
+// ---------- 4-assertion 24-permutation timeline invariance ----------
+
+
+/// The full deterministic matrix: every scenario runs bare and with a
+/// disconnected unrelated component attached, proving zero cross-component
+/// interference, with consumer parity asserted on every scenario.
+#[test]
+fn reference_model_matrix_matches_all_consumer_surfaces() {
+    for scenario in reference_scenarios() {
+        run_reference_scenario(&scenario, false);
+        run_reference_scenario(&scenario, true);
+    }
+}
+
+
+/// Evidence revocation and restoration move a dependent across the truth
+/// table deterministically: healthy, degraded on revocation, recovered on
+/// re-grounding — the exact transitions the reference resolver predicts for
+/// each evidence state.
+#[test]
+fn reference_model_revoke_and_restore_transitions() {
+    let (_d, mut store) = test_store();
+    let premise = write_grounded(&mut store, "rr-p", "k-rrp", "RsRevSubj", "chainrel", "rrval premise",
+        "multi", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "rr-d", "k-rrd", "RsRevDep", "chainrel", "rrval dependent",
+        "multi", "2026-01-02", "2026-01-02");
+    edge(&mut store, &dependent, &premise, "depends_on");
+
+    // Healthy baseline: reference resolves both active.
+    let facts = || vec![
+        RefFact { subject: "RsRevSubj", predicate: "chainrel", object: "rrval premise", day: 1, single: false, revoked: false },
+        RefFact { subject: "RsRevDep", predicate: "chainrel", object: "rrval dependent", day: 2, single: false, revoked: false },
+    ];
+    let edges = [(1usize, 0usize, "depends_on")];
+    assert_eq!(reference_resolve(&facts(), &edges), vec!["active", "active"]);
+    assert_eq!(explain_status(&store, &dependent, "2026-03-01"), "active");
+
+    // Revoke the premise's evidence: reference predicts needs_recheck.
+    revoke(&store, "rr-p", "alpha").unwrap();
+    let mut revoked_facts = facts();
+    revoked_facts[0].revoked = true;
+    assert_eq!(reference_resolve(&revoked_facts, &edges)[1], "needs_recheck");
+    assert_eq!(explain_status(&store, &dependent, "2026-03-01"), "needs_recheck");
+
+    // Restore with fresh evidence: reference predicts recovery.
+    imp(&mut store, entry("rr-p2", "a", "alpha", "2026-01-03"), "RsRevSubj rrval premise.");
+    let (pid2, ptext2) = passage(&store, "rr-p2");
+    let restored = upsert_fact(&mut store, &spec_full("k-rrp2", "RsRevSubj", "chainrel", "rrval premise",
+        "multi", "2026-01-01", vec![support(&pid2, &ptext2, "RsRevSubj rrval premise")])).unwrap();
+    assert_eq!(restored.status, "merged", "fresh evidence folds into the premise fact");
+    assert_eq!(reference_resolve(&facts(), &edges), vec!["active", "active"]);
+    assert_eq!(explain_status(&store, &dependent, "2026-03-01"), "active", "dependent recovers with restored evidence");
+}
+

@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use crate::store::{Store, StoreError};
 use crate::types::now_rfc3339;
 
-use super::{invalid_fact, FactRow};
+use super::{invalid_fact, invalid_fact_notfound, FactRow};
 
 pub const EDGE_TYPES: [&str; 4] = ["depends_on", "corrects", "contradicts", "related_to"];
 
@@ -126,9 +126,9 @@ pub(crate) fn upsert_fact_edge_tx(tx: &rusqlite::Connection, spec: &FactEdgeSpec
     }
     for endpoint in [&spec.from_fact_id, &spec.to_fact_id] {
         match fact_project_conn(tx, endpoint)? {
-            None => return Err(invalid_fact(format!("fact {endpoint} does not exist in project {:?}", spec.project))),
+            None => return Err(invalid_fact_notfound(format!("fact {endpoint} does not exist in project {:?}", spec.project))),
             Some(project) if project != spec.project => {
-                return Err(invalid_fact(format!("fact {endpoint} does not exist in project {:?}", spec.project)));
+                return Err(invalid_fact_notfound(format!("fact {endpoint} does not exist in project {:?}", spec.project)));
             }
             Some(_) => {}
         }
@@ -185,6 +185,11 @@ pub(crate) struct EdgeEvaluation {
     /// Superseded facts that are premises of currently active dependents —
     /// the stale-dependency alert surface.
     pub stale_premises: HashSet<String>,
+    /// True when the bounded fixpoint halted on round exhaustion or a
+    /// repeated configuration instead of joint stability. Resolution output
+    /// is identical either way — oscillating nodes already degrade to
+    /// needs_recheck fail-closed — this flag only makes the halt observable.
+    pub non_convergent: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -247,7 +252,7 @@ impl<'a> EvalCtx<'a> {
     fn active_at(&self, fact_id: &str) -> bool {
         let Some(fact) = self.facts.get(fact_id) else { return false };
         self.evidence_ok.get(fact_id).copied().unwrap_or(false)
-            && super::query::valid_time_contains(fact, self.as_of_epoch)
+            && super::truth::valid_time_contains(fact, self.as_of_epoch)
             && (matches!(fact.status.as_str(), "active" | "conflicted")
                 || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| self.as_of_epoch < u)))
     }
@@ -268,7 +273,7 @@ impl<'a> SlotView<'a> {
             return false;
         }
         self.active_slots
-            .get(&super::query::logical_slot(fact))
+            .get(&super::truth::logical_slot(fact))
             .is_some_and(|winners| winners.iter().any(|id| id != fact_id))
     }
 
@@ -282,7 +287,7 @@ impl<'a> SlotView<'a> {
         }
         let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
         let mut out: Vec<&'a str> = self.active_slots
-            .get(&super::query::logical_slot(premise))
+            .get(&super::truth::logical_slot(premise))
             .map(|winners| {
                 winners.iter().filter(|id| *id != premise_id).filter_map(|id| {
                     self.ctx.facts.get(id.as_str()).and_then(|winner| {
@@ -304,7 +309,7 @@ impl<'a> SlotView<'a> {
         }
         let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
         self.active_slots
-            .get(&super::query::logical_slot(premise))
+            .get(&super::truth::logical_slot(premise))
             .is_some_and(|winners| {
                 winners.iter().filter(|id| *id != premise_id).any(|id| {
                     self.ctx.facts.get(id).is_some_and(|winner| {
@@ -413,7 +418,7 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
     for fact in ctx.facts.values() {
         if fact.slot_cardinality == "single" && is_active(&fact.fact_id) {
             active_slots
-                .entry(super::query::logical_slot(fact))
+                .entry(super::truth::logical_slot(fact))
                 .or_default()
                 .push(fact.fact_id.clone());
         }
@@ -770,10 +775,10 @@ pub(crate) fn evaluate_edges(
     let mut corrects_edges: Vec<&FactEdgeRow> = Vec::new();
     let mut contradicts_edges: Vec<&FactEdgeRow> = Vec::new();
     for edge in edges {
-        match edge.edge_type.as_str() {
-            "depends_on" => depends_on_by_from.entry(edge.from_fact_id.as_str()).or_default().push(edge),
-            "corrects" => corrects_edges.push(edge),
-            "contradicts" => contradicts_edges.push(edge),
+        match super::truth::EdgeKind::parse(&edge.edge_type) {
+            Some(super::truth::EdgeKind::DependsOn) => depends_on_by_from.entry(edge.from_fact_id.as_str()).or_default().push(edge),
+            Some(super::truth::EdgeKind::Corrects) => corrects_edges.push(edge),
+            Some(super::truth::EdgeKind::Contradicts) => contradicts_edges.push(edge),
             _ => {}
         }
     }
@@ -816,7 +821,7 @@ pub(crate) fn evaluate_edges(
     let mut history: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
     let mut rounds = 0usize;
     let max_rounds = MAX_EDGE_DEPTH + 2;
-    let (final_status, stale_premises, final_contradicted) = loop {
+    let (final_status, stale_premises, final_contradicted, non_convergent) = loop {
         rounds += 1;
         let mut conflicted_input = temporal_conflicted.clone();
         conflicted_input.extend(contradicted.iter().cloned());
@@ -912,7 +917,7 @@ pub(crate) fn evaluate_edges(
         let round_contradicted = compute_contradicted(&ctx, &effectively_active);
 
         if next == corrected && round_contradicted == contradicted {
-            break (dep.status, dep.stale_premises, round_contradicted);
+            break (dep.status, dep.stale_premises, round_contradicted, false);
         }
         if rounds >= max_rounds
             || history.iter().any(|(prior_corrected, prior_contradicted)| {
@@ -946,7 +951,7 @@ pub(crate) fn evaluate_edges(
             for id in &oscillating {
                 corrected.remove(id);
             }
-            break (halted, dep.stale_premises, round_contradicted);
+            break (halted, dep.stale_premises, round_contradicted, true);
         }
         history.push((corrected.clone(), contradicted.clone()));
         corrected = next;
@@ -960,7 +965,7 @@ pub(crate) fn evaluate_edges(
         }
     }
 
-    EdgeEvaluation { status_overrides, contradicted: final_contradicted, corrected, stale_premises }
+    EdgeEvaluation { status_overrides, contradicted: final_contradicted, corrected, stale_premises, non_convergent }
 }
 
 /// Drop edges whose establishing revision is set but no longer eligible.

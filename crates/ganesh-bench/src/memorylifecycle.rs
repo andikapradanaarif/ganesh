@@ -174,13 +174,13 @@ fn verify_citations(score: &mut Score, rest: &str, mcp: &mut Mcp, response: &Val
     }
     for token in tokens {
         score.citations_total += 1;
-        let ropen = get_json(&format!("{rest}/v1/citations/{token}")).unwrap_or(json!({}));
+        // Strict typed validation shared with the stale gate: error envelopes
+        // and decode failures are transport interference, never a pass —
+        // only sound, mutually identical typed payloads count as verified.
+        // Each token is opened exactly once per adapter, even on failure.
+        let ropen = get_json(&format!("{rest}/v1/citations/{token}")).unwrap_or(json!({"status":"rest_error"}));
         let mopen = mcp.open(&token);
-        let ok = !ropen["passage_id"].as_str().unwrap_or("").is_empty()
-            && ropen["passage_id"] == mopen["passage_id"]
-            && ropen["revision"] == mopen["revision"]
-            && ropen["text"] == mopen["text"];
-        if ok {
+        if crate::verification::validate_citation_pair(&ropen, &mopen, &token) == crate::verification::CitationCheck::Verified {
             score.citations_ok += 1;
         } else {
             println!("  [FAIL] citation {token} — REST {} MCP {}", ropen, mopen);

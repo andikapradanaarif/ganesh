@@ -105,6 +105,16 @@ pub enum StoreError {
     /// temporal or cardinality invariants. These are deterministic client
     /// validation failures, never silent no-ops.
     InvalidFact { detail: String },
+    /// A fact/entity endpoint or feedback target does not exist in the
+    /// caller's project — or is indistinguishable from absent. Classified
+    /// at construction so HTTP adaptation never inspects message strings.
+    /// The display form is byte-identical to `InvalidFact`: the wire body
+    /// and any log line are unchanged by the classification.
+    FactNotFoundOrIneligible { detail: String },
+    /// An idempotency-key replay carries a different payload than the
+    /// recorded write — a client-visible conflict, typed distinctly from
+    /// malformed input so adapters can classify it without string matching.
+    FactIdempotencyConflict { detail: String },
     Utf8(std::str::Utf8Error),
 }
 
@@ -132,6 +142,8 @@ impl fmt::Display for StoreError {
             StoreError::InvalidTier2Meta { detail } => write!(f, "invalid tier2 metadata: {detail}"),
             StoreError::EmbeddingInferenceFailed { detail } => write!(f, "embedding inference failed: {detail}"),
             StoreError::InvalidFact { detail } => write!(f, "invalid fact: {detail}"),
+            StoreError::FactNotFoundOrIneligible { detail } => write!(f, "invalid fact: {detail}"),
+            StoreError::FactIdempotencyConflict { detail } => write!(f, "invalid fact: {detail}"),
             StoreError::Utf8(e) => write!(f, "utf8: {e}"),
         }
     }

@@ -7,10 +7,8 @@
 //! scopes before dominance, so a scoped correction can never be invisible to
 //! the profile while suppressing the same base belief in search.
 
-use super::query::{
-    assertion_time_for_supports, entity_names, phrase_tokens, resolve_visible_beliefs,
-    temporally_visible,
-};
+use super::query::{entity_names, phrase_tokens};
+use super::truth::{assertion_time_for_supports, temporally_visible};
 use super::{object_identity_key, unix_seconds_from_iso, FactRow};
 use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
@@ -145,7 +143,7 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: 
     // Truth-affecting edge closure, shared with explain: depends_on outgoing,
     // corrects/contradicts bidirectional, never informational related_to.
     // Depth and breadth are bounded fail-closed.
-    super::query::expand_slots_with_edge_closure(store, slots, edges)
+    super::truth::expand_slots_with_edge_closure(store, slots, edges).map(|(rows, _)| rows)
 }
 
 #[derive(Clone)]
@@ -355,18 +353,18 @@ pub fn profile_snapshot(
     let mut linked = linked_entities(&primary, &entities);
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
-    let all_edges = super::edges::load_fact_edges(store)?;
-    let mut facts = load_slots(store, &ids, &foreign, &all_edges)?;
-    let assertion_readout = super::query::project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    super::query::evaluate_and_apply_edges(&mut facts, &eligible, as_of_epoch, &assertion_readout, scope, &all_edges)?;
-    let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
+    let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
+    let mut facts = load_slots(store, &ids, &foreign, &edge_snapshot.rows)?;
+    let truth = super::truth::resolve_truth(store, &mut facts, &eligible, as_of_epoch, scope, &edge_snapshot)?;
+    let assertion_readout = truth.readout;
+    let resolved = truth.beliefs;
     let mut visible = HashMap::new();
     let mut referenced = HashSet::new();
     for row in resolved {
         let fact = row.fact;
         let dependency_inspectable = include_archived && matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency");
         if !(fact.status == "active" || dependency_inspectable || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
-            || !temporally_visible(fact, as_of_epoch, include_archived) { continue; }
+            || !temporally_visible(&fact, as_of_epoch, include_archived) { continue; }
         if !caller_projects.contains(&fact.project) {
             referenced.insert(fact.subject_entity_id.clone());
             referenced.extend(fact.object_entity_id.iter().cloned());
@@ -419,7 +417,7 @@ pub fn profile_snapshot(
         let row = &mut rows[index];
         let subject = names.get(&row.0.subject_entity_id).cloned().unwrap_or_default();
         let object_entity = row.0.object_entity_id.as_deref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
-        row.3 = Some(super::write::canonical_fact_semantic_text(
+        row.3 = Some(super::index::canonical_fact_semantic_text(
             &subject, &row.0.predicate, &row.0.object_text, &object_entity, &tags,
         ));
     }
@@ -445,7 +443,7 @@ fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> Enti
     if qvec.is_some() {
         let texts: Vec<(&str, &str)> = rows.iter().filter_map(|r| r.3.as_deref().map(|t| (r.0.fact_id.as_str(), t))).collect();
         let batch: Vec<String> = texts.iter().map(|(_, t)| t.to_string()).collect();
-        if let Some(vectors) = super::write::cached_projected_fact_embeddings(&batch) {
+        if let Some(vectors) = super::cache::cached_projected_fact_embeddings(&batch) {
             if vectors.len() == texts.len() {
                 for ((fact_id, _), vector) in texts.iter().zip(vectors) {
                     visible_vectors.insert(fact_id.to_string(), vector);

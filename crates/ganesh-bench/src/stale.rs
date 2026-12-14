@@ -6,6 +6,7 @@
 //! evidence written through the authenticated write surface.
 
 use crate::benchutil::{post_json, spawn_server};
+use crate::verification::{row_citation_tokens, verify_citation_pair, CitationCheck, VerificationReport};
 use crate::mcpx::Mcp;
 use ganesh_core::facts::sha256_span_prefix;
 use serde_json::{json, Value};
@@ -22,52 +23,7 @@ struct Score {
     adapter_total: usize,
     adapter_ok: usize,
     current_suite: usize,
-}
-
-/// Strict typed citation validation: both payloads must deserialize as full
-/// `CitationOpen` values — any MCP/REST error envelope (which carries a
-/// `status` key and none of the typed fields) is rejected — with non-empty
-/// identity fields, the citation echoing the requested token, and REST/MCP
-/// agreement on citation, passage, revision and text.
-fn validate_citation_pair(rest: &Value, mcp: &Value, token: &str) -> bool {
-    let parse = |v: &Value| -> Option<ganesh_core::types::CitationOpen> {
-        if v.get("status").is_some() {
-            return None;
-        }
-        serde_json::from_value(v.clone()).ok()
-    };
-    let (Some(rest_open), Some(mcp_open)) = (parse(rest), parse(mcp)) else { return false };
-    let sound = |open: &ganesh_core::types::CitationOpen| {
-        open.citation == token && !open.passage_id.is_empty() && !open.revision.is_empty() && !open.text.is_empty()
-    };
-    sound(&rest_open)
-        && sound(&mcp_open)
-        && rest_open.passage_id == mcp_open.passage_id
-        && rest_open.revision == mcp_open.revision
-        && rest_open.text == mcp_open.text
-}
-
-/// Fetch one citation through both adapters exactly once each and validate
-/// the pair strictly.
-fn verify_citation_pair(rest: &str, mcp: &mut Mcp, token: &str) -> bool {
-    let rest_json = get_json(&format!("{rest}/v1/citations/{token}")).unwrap_or(json!({"status":"rest_error"}));
-    let mcp_json = mcp.open(token);
-    validate_citation_pair(&rest_json, &mcp_json, token)
-}
-
-/// Citation tokens carried on one fact row: `None` when the row carries no
-/// usable citation at all — a hard verification failure, since a surfaced
-/// belief must always cite its evidence.
-fn row_citation_tokens(row: &Value) -> Option<Vec<String>> {
-    let tokens: Vec<String> = row["citations"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|t| t.as_str().map(str::to_string))
-        .filter(|t| !t.is_empty())
-        .collect();
-    (!tokens.is_empty()).then_some(tokens)
+    verification: VerificationReport,
 }
 
 impl Score {
@@ -94,6 +50,7 @@ impl Score {
     fn verify_row_citations(&mut self, rest: &str, mcp: &mut Mcp, response: &Value) -> bool {
         let mut all = true;
         for row in response["facts"].as_array().cloned().unwrap_or_default() {
+            self.verification.evidence_items += 1;
             let Some(tokens) = row_citation_tokens(&row) else {
                 all = false;
                 println!("  [FAIL] fact row {} carries no citations", row["fact_id"].as_str().unwrap_or("?"));
@@ -101,7 +58,9 @@ impl Score {
             };
             for token in tokens {
                 self.citations_total += 1;
-                if verify_citation_pair(rest, mcp, &token) {
+                let check = verify_citation_pair(rest, mcp, &token);
+                self.verification.record(&token, check);
+                if check == CitationCheck::Verified {
                     self.citations_ok += 1;
                 } else {
                     all = false;
@@ -131,7 +90,9 @@ impl Score {
                 }
                 for token in tokens {
                     self.citations_total += 1;
-                    if verify_citation_pair(rest, mcp, &token) {
+                    let check = verify_citation_pair(rest, mcp, &token);
+                    self.verification.record(&token, check);
+                    if check == CitationCheck::Verified {
                         self.citations_ok += 1;
                     } else {
                         all = false;
@@ -144,7 +105,7 @@ impl Score {
     }
 }
 
-fn get_json(url: &str) -> Result<Value, String> {
+pub(crate) fn get_json(url: &str) -> Result<Value, String> {
     match ureq::get(url).set("X-Ganesh-Key", KEY).call() {
         Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("decode GET {url}: {e}")),
         Err(ureq::Error::Status(code, resp)) => Err(format!("http {code} GET {url}: {}", resp.into_json::<Value>().ok().unwrap_or(json!({})))),
@@ -515,7 +476,18 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
         "suites": ["state_resolution", "premise_resistance", "dependency_adaptation", "counterfactual_consistency"],
         "checks": {"passed": score.ok, "total": score.total, "percent": pct(score.ok, score.total)},
         "adapter_parity": {"passed": score.adapter_ok, "total": score.adapter_total, "percent": pct(score.adapter_ok, score.adapter_total)},
-        "citations": {"verified": score.citations_ok, "total": score.citations_total},
+        "citations": {"verified": score.citations_ok, "total": score.citations_total, "transport_errors": score.verification.transport_errors},
+        "verification": {
+            "evidence_items": score.verification.evidence_items,
+            "citation_references": score.verification.citation_references,
+            "unique_citations": score.verification.unique_citations,
+            "rest_verified": score.verification.rest_verified,
+            "mcp_verified": score.verification.mcp_verified,
+            "identity_matches": score.verification.identity_matches,
+            "invalid_items": score.verification.invalid_items,
+            "transport_errors": score.verification.transport_errors,
+            "status": format!("{:?}", score.verification.status()).to_uppercase(),
+        },
         "provider_calls": 0,
         "status": if all { "PASS" } else { "FAIL" },
     });
@@ -534,6 +506,7 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verification::validate_citation_pair;
 
     fn valid_open(token: &str) -> Value {
         json!({
@@ -557,7 +530,7 @@ mod tests {
     #[test]
     fn citation_pair_accepts_valid_agreeing_payloads() {
         let token = "abc123";
-        assert!(validate_citation_pair(&valid_open(token), &valid_open(token), token));
+        assert!(validate_citation_pair(&valid_open(token), &valid_open(token), token) == CitationCheck::Verified);
     }
 
     #[test]
@@ -565,8 +538,8 @@ mod tests {
         let token = "abc123";
         for status in ["error", "mcp_decode_error", "mcp_error", "rest_error"] {
             let err = json!({"status": status, "raw": "boom"});
-            assert!(!validate_citation_pair(&valid_open(token), &err, token), "mcp {status} accepted");
-            assert!(!validate_citation_pair(&err, &valid_open(token), token), "rest {status} accepted");
+            assert!(validate_citation_pair(&valid_open(token), &err, token) == CitationCheck::TransportError, "mcp {status} not transport-classified");
+            assert!(validate_citation_pair(&err, &valid_open(token), token) == CitationCheck::TransportError, "rest {status} not transport-classified");
         }
     }
 
@@ -576,16 +549,16 @@ mod tests {
         // Missing typed fields fail deserialization.
         let mut incomplete = valid_open(token);
         incomplete.as_object_mut().unwrap().remove("passage_id");
-        assert!(!validate_citation_pair(&incomplete, &valid_open(token), token));
+        assert!(validate_citation_pair(&incomplete, &valid_open(token), token) == CitationCheck::TransportError);
         // Empty identity fields are unsound.
         let mut empty_passage = valid_open(token);
         empty_passage["passage_id"] = json!("");
-        assert!(!validate_citation_pair(&empty_passage, &valid_open(token), token));
+        assert!(validate_citation_pair(&empty_passage, &valid_open(token), token) == CitationCheck::InvalidItem);
         let mut empty_text = valid_open(token);
         empty_text["text"] = json!("");
-        assert!(!validate_citation_pair(&valid_open(token), &empty_text, token));
+        assert!(validate_citation_pair(&valid_open(token), &empty_text, token) == CitationCheck::InvalidItem);
         // Wrong token echo is unsound.
-        assert!(!validate_citation_pair(&valid_open("other"), &valid_open(token), token));
+        assert!(validate_citation_pair(&valid_open("other"), &valid_open(token), token) == CitationCheck::InvalidItem);
     }
 
     #[test]
@@ -593,13 +566,13 @@ mod tests {
         let token = "abc123";
         let mut other = valid_open(token);
         other["passage_id"] = json!("rev1#p2");
-        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+        assert!(validate_citation_pair(&valid_open(token), &other, token) == CitationCheck::InvalidItem);
         let mut other = valid_open(token);
         other["revision"] = json!("rev2");
-        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+        assert!(validate_citation_pair(&valid_open(token), &other, token) == CitationCheck::InvalidItem);
         let mut other = valid_open(token);
         other["text"] = json!("different text");
-        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+        assert!(validate_citation_pair(&valid_open(token), &other, token) == CitationCheck::InvalidItem);
     }
 
     #[test]

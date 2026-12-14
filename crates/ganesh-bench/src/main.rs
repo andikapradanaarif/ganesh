@@ -76,6 +76,7 @@ mod longmemeval;
 mod mcpx;
 mod memorylifecycle;
 mod stale;
+mod verification;
 mod mode2;
 mod mode2consolidate;
 mod mode2eval;
