@@ -119,7 +119,7 @@ fn category_for(fact: &FactRow) -> &'static str {
 /// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[super::edges::FactEdgeRow]) -> Result<super::truth::ClosureResult, StoreError> {
+fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[&super::edges::FactEdgeRow], scope: &str) -> Result<super::truth::ClosureResult, StoreError> {
     let mut slots = HashSet::<Slot>::new();
     let mut collect = |sql: String, args: &[&String]| -> Result<(), StoreError> {
         let mut stmt = store.conn.prepare(&sql)?;
@@ -143,7 +143,7 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: 
     // Truth-affecting edge closure, shared with explain: depends_on outgoing,
     // corrects/contradicts bidirectional, never informational related_to.
     // Depth and breadth are bounded fail-closed.
-    super::truth::expand_slots_with_edge_closure(store, slots, edges)
+    super::truth::expand_slots_with_edge_closure(store, slots, edges, scope)
 }
 
 #[derive(Clone)]
@@ -354,13 +354,14 @@ pub fn profile_snapshot(
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
-    let closure = load_slots(store, &ids, &foreign, &edge_snapshot.rows)?;
+    let eligible_edges = edge_snapshot.eligible(&eligible);
+    let closure = load_slots(store, &ids, &foreign, &eligible_edges.rows, scope)?;
     let closure_artifacts = super::truth::ClosureArtifacts {
         completeness: closure.completeness,
         unloaded_neighbors: closure.unloaded_neighbors,
     };
     let mut facts = closure.facts;
-    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &edge_snapshot, &closure_artifacts)?;
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &eligible_edges, &closure_artifacts)?;
     let assertion_readout = truth.readout;
     let resolved = truth.beliefs;
     let mut visible = HashMap::new();

@@ -1597,3 +1597,46 @@ fn replay_after_enriched_merge() {
     assert_eq!(replay_merger.subject_entity_id, first.subject_entity_id);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1, "no duplicate resurrection");
 }
+
+fn legacy_literal_receipt_fixture(store: &mut Store) -> FactWriteSpec {
+    imp(store, entry("legacy-literal", "a", "alpha", "2026-01-01"), "Alice likes coffee.");
+    let (pid, text) = passage(store, "legacy-literal");
+    let original = spec_full("legacy-literal-key", "Alice", "likes", "coffee", "multi", "2026-01-01",
+        vec![support(&pid, &text, "Alice likes coffee")]);
+    let receipt = upsert_fact(store, &original).unwrap();
+    assert_eq!(receipt.object_entity_id, None);
+    assert_eq!(store.conn.execute(
+        "DELETE FROM fact_idempotency_keys WHERE project = ?1 AND idempotency_key = ?2",
+        params![original.project, original.idempotency_key],
+    ).unwrap(), 1);
+    original
+}
+
+#[test]
+fn legacy_replay_unknown_object_rejected() {
+    let (_dir, mut store) = test_store();
+    let mut replay = legacy_literal_receipt_fixture(&mut store);
+    replay.object_entity = Some("PreviouslyUnknown".into());
+    assert!(matches!(upsert_fact(&mut store, &replay), Err(StoreError::FactIdempotencyConflict { .. })));
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM entities WHERE canonical_name = 'PreviouslyUnknown'"), 0);
+}
+
+#[test]
+fn legacy_replay_rejection_preserves_original_receipt() {
+    let (_dir, mut store) = test_store();
+    let original = legacy_literal_receipt_fixture(&mut store);
+    let mut replay = original.clone();
+    replay.object_entity = Some("PreviouslyUnknown".into());
+    assert!(matches!(upsert_fact(&mut store, &replay), Err(StoreError::FactIdempotencyConflict { .. })));
+    let receipt_rows = |store: &Store| -> usize {
+        store.conn.query_row(
+            "SELECT COUNT(*) FROM fact_idempotency_keys WHERE project = ?1 AND idempotency_key = ?2",
+            params![original.project, original.idempotency_key], |row| row.get(0),
+        ).unwrap()
+    };
+    assert_eq!(receipt_rows(&store), 0);
+    let receipt = upsert_fact(&mut store, &original).unwrap();
+    assert_eq!(receipt.status, "already_present");
+    assert_eq!(receipt.object_entity_id, None);
+    assert_eq!(receipt_rows(&store), 1);
+}

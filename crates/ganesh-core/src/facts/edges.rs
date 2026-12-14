@@ -23,11 +23,12 @@
 //! surface, never a supersession authority.
 
 use rusqlite::params;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::store::{Store, StoreError};
 use crate::types::now_rfc3339;
 
+use super::truth::EdgeKind;
 use super::{invalid_fact, invalid_fact_notfound, FactRow};
 
 pub const EDGE_TYPES: [&str; 4] = ["depends_on", "corrects", "contradicts", "related_to"];
@@ -65,6 +66,8 @@ pub struct FactEdgeReceipt {
 
 #[derive(Debug, Clone)]
 pub(crate) struct FactEdgeRow {
+    from_scope: String,
+    to_scope: String,
     #[allow(dead_code)]
     pub edge_id: String,
     #[allow(dead_code)]
@@ -158,7 +161,12 @@ pub(crate) fn upsert_fact_edge_tx(tx: &rusqlite::Connection, spec: &FactEdgeSpec
 pub(crate) fn load_fact_edges(store: &Store) -> Result<Vec<FactEdgeRow>, StoreError> {
     store.edge_scans.set(store.edge_scans.get() + 1);
     let mut stmt = store.conn.prepare(
-        "SELECT edge_id, project, from_fact_id, to_fact_id, edge_type, revision FROM fact_edges ORDER BY edge_id"
+        "SELECT e.edge_id, e.project, e.from_fact_id, e.to_fact_id, e.edge_type, e.revision,
+                COALESCE(src.scope, ''), COALESCE(dst.scope, '')
+         FROM fact_edges e
+         LEFT JOIN facts src ON src.fact_id = e.from_fact_id
+         LEFT JOIN facts dst ON dst.fact_id = e.to_fact_id
+         ORDER BY e.edge_id"
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(FactEdgeRow {
@@ -168,9 +176,32 @@ pub(crate) fn load_fact_edges(store: &Store) -> Result<Vec<FactEdgeRow>, StoreEr
             to_fact_id: row.get(3)?,
             edge_type: row.get(4)?,
             revision: row.get(5)?,
+            from_scope: row.get(6)?,
+            to_scope: row.get(7)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn scope_visible(read_scope: &str, fact_scope: &str) -> bool {
+    read_scope.is_empty() || fact_scope.is_empty() || fact_scope.eq_ignore_ascii_case(read_scope)
+}
+
+/// The edge snapshot carries endpoint scopes even when the bounded truth
+/// slice omitted an endpoint. A truncated staging edge cannot seed prod
+/// uncertainty or spend its closure budget.
+pub(crate) fn edge_applies_in_scope(read_scope: &str, edge: &FactEdgeRow) -> bool {
+    let (from, to) = (edge.from_scope.as_str(), edge.to_scope.as_str());
+    if !read_scope.is_empty() {
+        return scope_visible(read_scope, from) && scope_visible(read_scope, to);
+    }
+    let same_scope = from.eq_ignore_ascii_case(to);
+    match EdgeKind::parse(&edge.edge_type) {
+        Some(EdgeKind::Corrects) => from.is_empty() || same_scope,
+        Some(EdgeKind::Contradicts) => same_scope,
+        Some(EdgeKind::DependsOn) => to.is_empty() || same_scope,
+        _ => true,
+    }
 }
 
 /// Dependency-adjusted evaluation of the whole edge graph at one as_of.
@@ -196,6 +227,7 @@ pub(crate) struct EdgeEvaluation {
     pub depth_exceeded: bool,
     /// True when any dependency subgraph exceeded the breadth budget.
     pub breadth_exceeded: bool,
+    pub uncertainty_edge_visits: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -239,14 +271,15 @@ struct EvalCtx<'a> {
     depends_on_by_from: HashMap<&'a str, Vec<&'a FactEdgeRow>>,
     corrects_edges: Vec<&'a FactEdgeRow>,
     contradicts_edges: Vec<&'a FactEdgeRow>,
-    facts: HashMap<String, &'a FactRow>,
+    facts: HashMap<&'a str, &'a FactRow>,
+    scope: &'a str,
     evidence_ok: &'a HashMap<String, bool>,
     as_of_epoch: i64,
     /// Fail-closed uncertainty surface: facts whose correction or
     /// contradiction contribution cannot be determined because a resolution
     /// budget truncated the closure. They are never active premises, never
     /// suppress anything, and their own effective status is unverifiable.
-    uncertain: &'a HashSet<String>,
+    uncertain: HashSet<&'a str>,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -262,17 +295,30 @@ impl<'a> EvalCtx<'a> {
     /// suppression is unaffected.
     fn active_at(&self, fact_id: &str) -> bool {
         let Some(fact) = self.facts.get(fact_id) else { return false };
-        self.evidence_ok.get(fact_id).copied().unwrap_or(false)
+        scope_visible(self.scope, &fact.scope)
+            && self.evidence_ok.get(fact_id).copied().unwrap_or(false)
             && super::truth::valid_time_contains(fact, self.as_of_epoch)
             && (matches!(fact.status.as_str(), "active" | "conflicted")
                 || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| self.as_of_epoch < u)))
+    }
+
+    fn slot_key(&self, fact: &'a FactRow) -> (&'a str, &'a str, &'a str) {
+        if self.scope.is_empty() {
+            (&fact.project, &fact.claim_slot, "")
+        } else {
+            (&fact.project, &fact.subject_entity_id, &fact.predicate)
+        }
+    }
+
+    fn may_be_active(&self, id: &str) -> bool {
+        !self.facts.contains_key(id) || self.active_at(id)
     }
 }
 
 /// Slot helpers over one fixed active-winner arrangement.
 struct SlotView<'a> {
     ctx: &'a EvalCtx<'a>,
-    active_slots: HashMap<(String, String, String), Vec<String>>,
+    active_slots: HashMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
 }
 
 impl<'a> SlotView<'a> {
@@ -284,8 +330,8 @@ impl<'a> SlotView<'a> {
             return false;
         }
         self.active_slots
-            .get(&super::truth::logical_slot(fact))
-            .is_some_and(|winners| winners.iter().any(|id| id != fact_id))
+            .get(&self.ctx.slot_key(fact))
+            .is_some_and(|winners| winners.iter().any(|id| *id != fact_id))
     }
 
     /// Active winners of the premise's logical slot carrying the SAME object
@@ -298,10 +344,10 @@ impl<'a> SlotView<'a> {
         }
         let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
         let mut out: Vec<&'a str> = self.active_slots
-            .get(&super::truth::logical_slot(premise))
+            .get(&self.ctx.slot_key(premise))
             .map(|winners| {
-                winners.iter().filter(|id| *id != premise_id).filter_map(|id| {
-                    self.ctx.facts.get(id.as_str()).and_then(|winner| {
+                winners.iter().filter(|id| **id != premise_id).filter_map(|id| {
+                    self.ctx.facts.get(id).and_then(|winner| {
                         (super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key)
                             .then_some(winner.fact_id.as_str())
                     })
@@ -320,9 +366,9 @@ impl<'a> SlotView<'a> {
         }
         let premise_key = super::object_identity_key(premise.object_entity_id.as_deref(), &premise.object_text);
         self.active_slots
-            .get(&super::truth::logical_slot(premise))
+            .get(&self.ctx.slot_key(premise))
             .is_some_and(|winners| {
-                winners.iter().filter(|id| *id != premise_id).any(|id| {
+                winners.iter().filter(|id| **id != premise_id).any(|id| {
                     self.ctx.facts.get(id).is_some_and(|winner| {
                         super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key
                     })
@@ -428,15 +474,22 @@ struct DepEval {
 fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet<String>) -> DepEval {
     let is_active = |id: &str| ctx.active_at(id) && !corrected.contains(id) && !ctx.uncertain.contains(id);
 
-    // Active winners per logical slot over the same node set the subgraph
+    // Active winners per read-visible slot over the same node set the subgraph
     // uses — a corrected or inactive row is never a current winner.
-    let mut active_slots: HashMap<(String, String, String), Vec<String>> = HashMap::new();
+    let mut active_slots: HashMap<_, Vec<_>> = HashMap::new();
     for fact in ctx.facts.values() {
         if fact.slot_cardinality == "single" && is_active(&fact.fact_id) {
             active_slots
-                .entry(super::truth::logical_slot(fact))
+                .entry(ctx.slot_key(fact))
                 .or_default()
-                .push(fact.fact_id.clone());
+                .push(fact.fact_id.as_str());
+        }
+    }
+    if !ctx.scope.is_empty() {
+        for winners in active_slots.values_mut() {
+            let dominance = |id: &str| super::truth::dominance_key(ctx.facts[id], ctx.scope);
+            let best = winners.iter().map(|id| dominance(id)).max();
+            winners.retain(|id| Some(dominance(id)) == best);
         }
     }
     let slots = SlotView { ctx, active_slots };
@@ -455,6 +508,7 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
     let mut externals: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut restore_groups: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
     let mut restore_edges: HashSet<(&str, &str)> = HashSet::new();
+    let mut unavailable = HashSet::new();
     let mut direct_edges: HashSet<(&str, &str)> = HashSet::new();
     for (from, edge_list) in &ctx.depends_on_by_from {
         if !is_active(from) {
@@ -463,6 +517,14 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
         for edge in edge_list {
             let to = edge.to_fact_id.as_str();
             if to == *from {
+                continue;
+            }
+            // A dependency still requires its premise when the premise
+            // is outside the read's scope. It cannot be restored by a slot
+            // winner or counted as a superseded premise.
+            if !edge_applies_in_scope(ctx.scope, edge) {
+                unavailable.insert((*from, to));
+                externals.entry(from).or_default().push(to);
                 continue;
             }
             if is_active(to) {
@@ -563,7 +625,7 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
                 // Restored premises never reach this table — they were
                 // routed through their winners — so a superseded external is
                 // exactly a slot loser whose value did not return.
-                let quality = if !ctx.facts.contains_key(*target) {
+                let quality = if unavailable.contains(&(*member, *target)) {
                     PremiseQuality::Dead
                 } else if slots.slot_superseded(target) {
                     PremiseQuality::Stale
@@ -662,7 +724,9 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
         }
         for edge in ctx.depends_on_by_from.get(fact_id.as_str()).into_iter().flatten() {
             let target = edge.to_fact_id.as_str();
-            if !is_active(target) && slots.slot_superseded(target) && !slots.slot_winner_same_value(target) {
+            if edge_applies_in_scope(ctx.scope, edge)
+                && !is_active(target) && slots.slot_superseded(target) && !slots.slot_winner_same_value(target)
+            {
                 stale_premises.insert(edge.to_fact_id.clone());
             }
         }
@@ -791,64 +855,63 @@ pub(crate) fn evaluate_edges(
     facts: &[FactRow],
     evidence_ok: &HashMap<String, bool>,
     as_of_epoch: i64,
+    scope: &str,
     unloaded_neighbors: &HashSet<String>,
 ) -> EdgeEvaluation {
-    let fact_index: HashMap<String, &FactRow> = facts.iter().map(|f| (f.fact_id.clone(), f)).collect();
-    let mut depends_on_by_from: HashMap<&str, Vec<&FactEdgeRow>> = HashMap::new();
-    let mut corrects_edges: Vec<&FactEdgeRow> = Vec::new();
-    let mut contradicts_edges: Vec<&FactEdgeRow> = Vec::new();
-    for edge in edges {
-        match super::truth::EdgeKind::parse(&edge.edge_type) {
-            Some(super::truth::EdgeKind::DependsOn) => depends_on_by_from.entry(edge.from_fact_id.as_str()).or_default().push(edge),
-            Some(super::truth::EdgeKind::Corrects) => corrects_edges.push(edge),
-            Some(super::truth::EdgeKind::Contradicts) => contradicts_edges.push(edge),
+    let mut ctx = EvalCtx {
+        depends_on_by_from: HashMap::new(),
+        corrects_edges: Vec::new(),
+        contradicts_edges: Vec::new(),
+        facts: facts.iter().map(|f| (f.fact_id.as_str(), f)).collect(),
+        evidence_ok,
+        as_of_epoch,
+        scope,
+        uncertain: unloaded_neighbors.iter().map(String::as_str).collect(),
+    };
+    // Follow uncertainty from missing premises to their dependents, from
+    // unverifiable correctors to their targets, and across contradictions in
+    // both directions. A conclusively inactive fact's historical premises
+    // cannot make its current status uncertain.
+    let mut affected_by: HashMap<&str, Vec<&str>> = HashMap::new();
+    for &edge in edges {
+        let from = edge.from_fact_id.as_str();
+        let to = edge.to_fact_id.as_str();
+        let applies = edge_applies_in_scope(scope, edge);
+        match EdgeKind::parse(&edge.edge_type) {
+            Some(EdgeKind::DependsOn) => {
+                ctx.depends_on_by_from.entry(from).or_default().push(edge);
+                if applies && ctx.may_be_active(from) {
+                    affected_by.entry(to).or_default().push(from);
+                }
+            }
+            Some(EdgeKind::Corrects) if applies => {
+                ctx.corrects_edges.push(edge);
+                if ctx.may_be_active(from) {
+                    affected_by.entry(from).or_default().push(to);
+                }
+            }
+            Some(EdgeKind::Contradicts) if applies => {
+                ctx.contradicts_edges.push(edge);
+                if ctx.may_be_active(from) {
+                    affected_by.entry(from).or_default().push(to);
+                }
+                if ctx.may_be_active(to) {
+                    affected_by.entry(to).or_default().push(from);
+                }
+            }
             _ => {}
         }
     }
-    // Fail-closed uncertainty propagation over the VALID edge set: missing
-    // graph information must never allow a corrected or contradicted belief
-    // to remain active. Seeds are the closure-truncated neighbors; the
-    // fixed point propagates forward across corrects (a corrector whose own
-    // status is unverifiable cannot verify its target's suppression) and
-    // symmetrically across contradicts. Facts outside the affected
-    // component — disconnected or reached only through depends_on — are
-    // never touched: depends_on truncation already degrades fail-closed
-    // through ordinary dependency evaluation.
-    let mut uncertain: HashSet<String> = unloaded_neighbors.clone();
-    {
-        let corrects_pairs: Vec<(&str, &str)> = edges
-            .iter()
-            .filter(|e| e.edge_type == "corrects")
-            .map(|e| (e.from_fact_id.as_str(), e.to_fact_id.as_str()))
-            .collect();
-        let contradicts_pairs: Vec<(&str, &str)> = edges
-            .iter()
-            .filter(|e| e.edge_type == "contradicts")
-            .map(|e| (e.from_fact_id.as_str(), e.to_fact_id.as_str()))
-            .collect();
-        loop {
-            let before = uncertain.len();
-            for (from, to) in &corrects_pairs {
-                if uncertain.contains(*from) && !uncertain.contains(*to) {
-                    uncertain.insert((*to).to_string());
-                }
-            }
-            for (from, to) in &contradicts_pairs {
-                let f = uncertain.contains(*from);
-                let t = uncertain.contains(*to);
-                if f && !t {
-                    uncertain.insert((*to).to_string());
-                }
-                if t && !f {
-                    uncertain.insert((*from).to_string());
-                }
-            }
-            if uncertain.len() == before {
-                break;
+    let mut queue: VecDeque<&str> = ctx.uncertain.iter().copied().collect();
+    let mut uncertainty_edge_visits = 0;
+    while let Some(id) = queue.pop_front() {
+        for &affected in affected_by.get(id).into_iter().flatten() {
+            uncertainty_edge_visits += 1;
+            if ctx.uncertain.insert(affected) {
+                queue.push_back(affected);
             }
         }
     }
-    let ctx = EvalCtx { depends_on_by_from, corrects_edges, contradicts_edges, facts: fact_index, evidence_ok, as_of_epoch, uncertain: &uncertain };
 
     // Pre-index corrects edges by target once — the oscillation halt and
     // the per-round graph construction otherwise rescan the full edge list
@@ -901,7 +964,7 @@ pub(crate) fn evaluate_edges(
                 // A temporally conflicted fact is unsettled truth: it cannot
                 // unilaterally suppress another fact through corrects.
                 && ctx.facts.get(id).is_some_and(|fact| fact.status != "conflicted")
-                && !uncertain.contains(id)
+                && !ctx.uncertain.contains(id)
                 && !matches!(dep.status.get(id), Some(NodeStatus::NeedsRecheck) | Some(NodeStatus::StaleDependency))
         };
 
@@ -976,7 +1039,7 @@ pub(crate) fn evaluate_edges(
         let effectively_active = |id: &str| -> bool {
             ctx.active_at(id)
                 && !next.contains(id)
-                && !uncertain.contains(id)
+                && !ctx.uncertain.contains(id)
                 && !matches!(dep.status.get(id), Some(NodeStatus::NeedsRecheck) | Some(NodeStatus::StaleDependency))
         };
         // Contradicts last within the round: both endpoints must be
@@ -1034,7 +1097,7 @@ pub(crate) fn evaluate_edges(
     // Fail-closed override: every LOADED uncertain fact is unverifiable,
     // never active — regardless of what the ordinary rounds computed for it.
     for fact in facts {
-        if uncertain.contains(fact.fact_id.as_str()) {
+        if ctx.uncertain.contains(fact.fact_id.as_str()) && ctx.active_at(&fact.fact_id) {
             status_overrides.insert(fact.fact_id.clone(), "needs_recheck".to_string());
         }
     }
@@ -1052,6 +1115,7 @@ pub(crate) fn evaluate_edges(
         non_convergent,
         depth_exceeded: depth_exceeded_any,
         breadth_exceeded: breadth_exceeded_any,
+        uncertainty_edge_visits,
     }
 }
 

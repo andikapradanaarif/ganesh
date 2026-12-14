@@ -14,6 +14,10 @@ use serde_json::Value;
 
 use crate::mcpx::Mcp;
 
+pub(crate) fn is_adapter_transport_error(value: &Value) -> bool {
+    matches!(value["status"].as_str(), Some("mcp_error" | "mcp_decode_error" | "rest_error" | "error"))
+}
+
 /// Outcome of verifying one citation token through both adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CitationCheck {
@@ -224,6 +228,10 @@ pub(crate) fn gate_verdict(content_failed: bool, verification: VerificationStatu
 }
 
 impl VerificationReport {
+    pub(crate) fn record_adapter_transport_error(&mut self) {
+        self.transport_errors += 1;
+    }
+
     /// Record one verified reference outcome. Counts the reference and, for
     /// verified pairs, both per-adapter verification and the identity match;
     /// transport errors and content mismatches accumulate separately so the

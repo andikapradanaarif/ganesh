@@ -172,15 +172,14 @@ impl ResolutionCompleteness {
 /// observability counters only — they never influence resolution — and are
 /// the regression oracle for quadratic read-path regressions:
 /// `facts_loaded` counts fact rows entering resolution, `slot_members_processed`
-/// counts member rows recomputed across all singleton slots, `edges_loaded`
-/// counts edge-table scan operations feeding the resolution (exactly one
-/// for a properly unified read). Embeddings never appear here: they run
+/// counts member rows recomputed across all singleton slots.
+/// Embeddings never appear here: they run
 /// off-lock in `rank()`, outside truth resolution entirely.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ResolutionCounters {
     pub facts_loaded: usize,
     pub slot_members_processed: usize,
-    pub edges_loaded: usize,
+    pub uncertainty_edge_visits: usize,
     /// Measured edge-table scans across the whole read, computed as the
     /// store counter delta from before the snapshot load to the end of
     /// resolution — an accidental second `load_fact_edges` genuinely
@@ -208,10 +207,25 @@ pub(crate) struct EdgeSnapshot {
     scans_before: usize,
 }
 
+/// The revision-eligible edge view shared by closure and truth evaluation.
+pub(crate) struct EligibleEdgeSnapshot<'a> {
+    pub rows: Vec<&'a super::edges::FactEdgeRow>,
+    scans_before: usize,
+    total_rows: usize,
+}
+
 impl EdgeSnapshot {
     pub(crate) fn load(store: &Store) -> Result<Self, StoreError> {
         let scans_before = store.edge_scans.get();
         Ok(Self { rows: super::edges::load_fact_edges(store)?, scans_before })
+    }
+
+    pub(crate) fn eligible(&self, eligible: &HashMap<String, crate::store::RevisionMeta>) -> EligibleEdgeSnapshot<'_> {
+        EligibleEdgeSnapshot {
+            rows: super::edges::valid_edge_refs(&self.rows, eligible),
+            scans_before: self.scans_before,
+            total_rows: self.rows.len(),
+        }
     }
 }
 
@@ -261,7 +275,7 @@ pub(crate) fn resolve_truth(
     scope: &str,
     snapshot: &EdgeSnapshot,
 ) -> Result<ResolvedTruth, StoreError> {
-    resolve_truth_with_closure(store, facts, eligible, as_of_epoch, scope, snapshot, &ClosureArtifacts::complete())
+    resolve_truth_with_closure(store, facts, eligible, as_of_epoch, scope, &snapshot.eligible(eligible), &ClosureArtifacts::complete())
 }
 
 /// The closure artifacts a targeted read carries into truth resolution:
@@ -292,7 +306,7 @@ pub(crate) fn resolve_truth_with_closure(
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     scope: &str,
-    snapshot: &EdgeSnapshot,
+    snapshot: &EligibleEdgeSnapshot<'_>,
     closure: &ClosureArtifacts,
 ) -> Result<ResolvedTruth, StoreError> {
     let closure_completeness = closure.completeness;
@@ -300,13 +314,13 @@ pub(crate) fn resolve_truth_with_closure(
     let mut counters = ResolutionCounters {
         facts_loaded: facts.len(),
         truth_rows_loaded: facts.len(),
-        edges_loaded: 1,
         ..ResolutionCounters::default()
     };
     let readout = project_assertion_state_counted(store, facts, eligible, as_of_epoch, &mut counters)?;
     let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows, unloaded_neighbors)?;
     counters.edge_scans = store.edge_scans.get().saturating_sub(snapshot.scans_before);
-    counters.edge_rows_loaded = snapshot.rows.len();
+    counters.edge_rows_loaded = snapshot.total_rows;
+    counters.uncertainty_edge_visits = application.uncertainty_edge_visits;
     let beliefs = resolve_visible_beliefs(store, facts, eligible, as_of_epoch, scope, &readout)?
         .into_iter()
         .map(|row| EffectiveBelief {
@@ -1065,6 +1079,7 @@ pub(crate) struct EdgeApplication {
     pub depth_exceeded: bool,
     /// True when any dependency subgraph exceeded the breadth budget.
     pub breadth_exceeded: bool,
+    pub uncertainty_edge_visits: usize,
 }
 
 pub(crate) fn evaluate_and_apply_edges(
@@ -1073,17 +1088,16 @@ pub(crate) fn evaluate_and_apply_edges(
     as_of_epoch: i64,
     readout: &AssertionReadout,
     scope: &str,
-    all_edges: &[super::edges::FactEdgeRow],
+    edges: &[&super::edges::FactEdgeRow],
     unloaded_neighbors: &HashSet<String>,
 ) -> Result<EdgeApplication, StoreError> {
-    let edges = super::edges::valid_edge_refs(all_edges, eligible);
     // Retractions were already applied upstream: `project_assertion_state`
     // excluded retracted facts from eligible assertions and legacy evidence,
     // and `evidence_ok_map` treats them as evidence-free — so edge evaluation
     // here already sees a retracted premise as dead, a retracted correction
     // as inert and a retracted contradiction side as withdrawn.
     let evidence_ok = evidence_ok_map(facts, readout, eligible);
-    let evaluation = super::edges::evaluate_edges(&edges, facts, &evidence_ok, as_of_epoch, unloaded_neighbors);
+    let evaluation = super::edges::evaluate_edges(edges, facts, &evidence_ok, as_of_epoch, scope, unloaded_neighbors);
     let retractions = &readout.retractions;
 
     // Effect application order: owner retraction withdrawal, correction
@@ -1116,6 +1130,7 @@ pub(crate) fn evaluate_and_apply_edges(
         non_convergent: evaluation.non_convergent,
         depth_exceeded: evaluation.depth_exceeded,
         breadth_exceeded: evaluation.breadth_exceeded,
+        uncertainty_edge_visits: evaluation.uncertainty_edge_visits,
     })
 }
 
@@ -1261,11 +1276,16 @@ pub(crate) struct ClosureResult {
     pub unloaded_neighbors: HashSet<String>,
 }
 
-pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashSet<FactSlot>, edges: &[super::edges::FactEdgeRow]) -> Result<ClosureResult, StoreError> {
+pub(crate) fn expand_slots_with_edge_closure(
+    store: &Store,
+    initial_slots: HashSet<FactSlot>,
+    edges: &[&super::edges::FactEdgeRow],
+    scope: &str,
+) -> Result<ClosureResult, StoreError> {
     let mut completeness = ResolutionCompleteness::Complete;
     let mut unloaded_neighbors: HashSet<String> = HashSet::new();
     let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
-    for edge in edges {
+    for edge in edges.iter().filter(|edge| super::edges::edge_applies_in_scope(scope, edge)) {
         match edge.edge_type.as_str() {
             "depends_on" => adjacency
                 .entry(edge.from_fact_id.as_str())
@@ -1350,37 +1370,40 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
     let slot_sql = format!("SELECT {FACT_COLUMNS} FROM facts
         WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3");
     let mut slot_stmt = store.conn.prepare(&slot_sql)?;
-    while !frontier.is_empty() {
-        let batch: Vec<FactSlot> = frontier.drain().collect();
+    while !frontier.is_empty() || !pending_expand.is_empty() {
+        let mut batch: Vec<FactSlot> = frontier.drain().filter(|slot| !loaded_slots.contains(slot)).collect();
         let initial_round = first_round;
         // Pre-materialization breadth guard: the initial target surface is
         // always loaded in full, but an expansion frontier that would push
         // discovery past the breadth cap is never scanned — one frontier
         // decision, zero excess SQL on wide single-frontier hubs.
-        if !initial_round {
-            let breadth_cap = initial_loaded
-                .saturating_mul(super::edges::MAX_EDGE_VISITED)
-                .clamp(super::edges::MAX_EDGE_VISITED, 4096);
-            if expansion_loaded + batch.len() > breadth_cap {
-                completeness = ResolutionCompleteness::BreadthExceeded;
-                // Every fact that routed into this rejected frontier is an
-                // unloaded neighbor: its truth contribution is missing, so
-                // nothing it corrects or contradicts may stay happily active.
-                for slot in &batch {
-                    if let Some(sources) = slot_sources.get(slot) {
-                        for fact_id in sources {
-                            unloaded_neighbors.insert(fact_id.clone());
-                        }
-                    }
-                }
-                break;
+        let breadth_cap = initial_loaded
+            .saturating_mul(super::edges::MAX_EDGE_VISITED)
+            .clamp(super::edges::MAX_EDGE_VISITED, 4096);
+        if !initial_round && expansion_loaded + batch.len() > breadth_cap {
+            completeness = ResolutionCompleteness::BreadthExceeded;
+            for slot in batch.drain(..) {
+                unloaded_neighbors.extend(slot_sources.remove(&slot).into_iter().flatten());
             }
+        } else {
+            batch.sort_unstable();
         }
         let mut round_new: Vec<String> = Vec::new();
         for slot in batch {
-            if !loaded_slots.insert(slot.clone()) {
-                continue;
+            if !initial_round {
+                // The frontier lower bound counts one row per slot. Check
+                // the exact count using the logical-slot index before reading
+                // any fact payload so large slots are admitted all or none.
+                let count: usize = store.conn.prepare_cached(
+                    "SELECT COUNT(*) FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3"
+                )?.query_row(rusqlite::params![slot.0, slot.1, slot.2], |row| row.get(0))?;
+                if expansion_loaded + count > breadth_cap {
+                    completeness = ResolutionCompleteness::BreadthExceeded;
+                    unloaded_neighbors.extend(slot_sources.remove(&slot).into_iter().flatten());
+                    continue;
+                }
             }
+            loaded_slots.insert(slot.clone());
             let depth = slot_depth.get(&slot).copied().unwrap_or(0);
             for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
                 let row = row?;

@@ -71,80 +71,30 @@ pub(crate) fn resolve_or_create_entity_tx(
     aliases: &[String],
     entity_kind: &str,
 ) -> Result<(String, bool), StoreError> {
-    validate_project(project)?;
-    let display = display_name(canonical_name);
-    let canonical_norm = normalize_entity_key(&display);
-    if canonical_norm.is_empty() {
-        return Err(invalid_fact("canonical entity name must be non-empty"));
-    }
-    let alias_rows = alias_inputs(&display, aliases)?;
-    let kind = {
-        let k = display_name(entity_kind);
-        if k.is_empty() { "other".to_string() } else { k }
-    };
-
-    // Canonical-name identity is normalized in Rust because SQLite lower()
-    // is ASCII-only and because trailing/case differences must not fork an
-    // entity merely through UNIQUE() byte comparison.
-    let mut canonical_matches = Vec::new();
-    let expected_id = entity_id_for(project, &canonical_norm);
-    let direct: Option<String> = conn.query_row(
-        "SELECT canonical_name FROM entities WHERE entity_id = ?1 AND project = ?2",
-        params![expected_id, project], |r| r.get(0),
-    ).optional()?;
-    if direct.is_some_and(|name| normalize_entity_key(&name) == canonical_norm) {
-        canonical_matches.push(expected_id);
-    } else {
-        let mut stmt = conn.prepare("SELECT entity_id, canonical_name FROM entities WHERE project = ?1")?;
-        let rows = stmt.query_map(params![project], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, name) = row?;
-            if normalize_entity_key(&name) == canonical_norm {
-                canonical_matches.push(id);
-            }
-        }
-    }
-    canonical_matches.sort();
-    canonical_matches.dedup();
-
-    let mut alias_matches = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT entity_id FROM entity_aliases WHERE project = ?1 AND alias_norm = ?2 ORDER BY entity_id",
-        )?;
-        let rows = stmt.query_map(params![project, canonical_norm], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            alias_matches.push(row?);
-        }
-    }
-
-    let entity_id = if let Some(id) = canonical_matches.first() {
-        id.clone()
-    } else if alias_matches.len() == 1 {
-        alias_matches[0].clone()
-    } else {
-        // Zero or several prior entities may carry this canonical string as
-        // an alias. Since there is no exact canonical owner, silently picking
-        // one of several alias owners would corrupt attribution. Creating the
-        // exact canonical entity is the deterministic non-merging resolution;
-        // future writes then hit the exact-canonical branch above.
-        let id = entity_id_for(project, &canonical_norm);
-        let now = crate::types::now_rfc3339();
-        conn.execute(
-            "INSERT INTO entities (entity_id, project, canonical_name, entity_kind, first_seen_at, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![id, project, display, kind, now],
-        )?;
-        id
-    };
-
+    let resolution = decide_entity_resolution_tx(conn, project, canonical_name)?;
+    let alias_rows = alias_inputs(&display_name(canonical_name), aliases)?;
     let now = crate::types::now_rfc3339();
-    conn.execute(
-        "UPDATE entities SET last_seen_at = ?2 WHERE entity_id = ?1",
-        params![entity_id, now],
-    )?;
+    let entity_id = match resolution {
+        EntityResolution::Existing(id) => {
+            conn.execute(
+                "UPDATE entities SET last_seen_at = ?2 WHERE entity_id = ?1",
+                params![id, now],
+            )?;
+            id
+        }
+        EntityResolution::WouldCreate { display, canonical_norm } => {
+            let kind = display_name(entity_kind);
+            let kind = if kind.is_empty() { "other" } else { &kind };
+            let id = entity_id_for(project, &canonical_norm);
+            conn.execute(
+                "INSERT INTO entities (entity_id, project, canonical_name, entity_kind, first_seen_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![id, project, display, kind, now],
+            )?;
+            id
+        }
+    };
+
     let mut aliases_changed = false;
     for (_, norm) in alias_rows {
         let changed = conn.execute(
@@ -158,19 +108,28 @@ pub(crate) fn resolve_or_create_entity_tx(
     Ok((entity_id, aliases_changed))
 }
 
-/// Read-only mirror of entity resolution: canonical-name matches use the
-/// exact same normalization and ordering as `resolve_or_create_entity_tx`,
-/// and a unique alias owner resolves identically — but nothing is ever
-/// created, `last_seen_at` is never touched, and no alias is registered.
-/// Returns `None` when resolution would have created a new entity (zero or
-/// ambiguous alias owners without an exact canonical owner), which legacy
-/// identity comparison treats as a mismatch.
-fn lookup_entity_readonly_tx(conn: &Connection, project: &str, canonical_name: &str) -> Result<Option<String>, StoreError> {
+enum EntityResolution {
+    Existing(String),
+    WouldCreate { display: String, canonical_norm: String },
+}
+
+enum OptionalEntityMatch {
+    Omitted,
+    Resolved(String),
+    Unresolved,
+}
+
+/// Decide canonical or unique-alias identity without touching entity state.
+/// An ambiguous alias requires its own canonical entity on a genuine write.
+fn decide_entity_resolution_tx(conn: &Connection, project: &str, canonical_name: &str) -> Result<EntityResolution, StoreError> {
+    validate_project(project)?;
     let display = display_name(canonical_name);
     let canonical_norm = normalize_entity_key(&display);
     if canonical_norm.is_empty() {
-        return Ok(None);
+        return Err(invalid_fact("canonical entity name must be non-empty"));
     }
+    // Normalize in Rust because SQLite lower() is ASCII-only. The direct ID
+    // handles current rows and the fallback preserves legacy canonical IDs.
     let mut canonical_matches = Vec::new();
     let expected_id = entity_id_for(project, &canonical_norm);
     let direct: Option<String> = conn.query_row(
@@ -194,7 +153,7 @@ fn lookup_entity_readonly_tx(conn: &Connection, project: &str, canonical_name: &
     canonical_matches.sort();
     canonical_matches.dedup();
     if let Some(id) = canonical_matches.first() {
-        return Ok(Some(id.clone()));
+        return Ok(EntityResolution::Existing(id.clone()));
     }
     let mut alias_matches = Vec::new();
     {
@@ -207,9 +166,9 @@ fn lookup_entity_readonly_tx(conn: &Connection, project: &str, canonical_name: &
         }
     }
     if alias_matches.len() == 1 {
-        Ok(Some(alias_matches[0].clone()))
+        Ok(EntityResolution::Existing(alias_matches.remove(0)))
     } else {
-        Ok(None)
+        Ok(EntityResolution::WouldCreate { display, canonical_norm })
     }
 }
 
@@ -1007,21 +966,31 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
     }
     // Compatibility with rows written before the separate receipt table
     // existed: exact original writes may still be looked up from facts itself.
-    // Identity comparison is read-only — a mirror of entity resolution that
-    // never creates entities, never touches last_seen_at, and never registers
-    // aliases — because this path also runs before any entity mutation.
+    // Identity comparison uses the same read-only decision as genuine writes
+    // before backfilling a receipt or changing entity state.
     // The subset check is deliberate — later duplicate folds may have added
     // supports without making the original replay a different write.
     if let Some(existing) = load_fact_by_key_tx(tx, &spec.project, &spec.idempotency_key)? {
-        let readonly_subject = lookup_entity_readonly_tx(tx, &spec.project, &spec.subject)?;
-        let readonly_object = match spec.object_entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => lookup_entity_readonly_tx(tx, &spec.project, name)?,
-            None => None,
+        let subject_matches = matches!(
+            decide_entity_resolution_tx(tx, &spec.project, &spec.subject)?,
+            EntityResolution::Existing(id) if id == existing.subject_entity_id
+        );
+        let object_match = match spec.object_entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => OptionalEntityMatch::Omitted,
+            Some(name) => match decide_entity_resolution_tx(tx, &spec.project, name)? {
+                EntityResolution::Existing(id) => OptionalEntityMatch::Resolved(id),
+                EntityResolution::WouldCreate { .. } => OptionalEntityMatch::Unresolved,
+            },
+        };
+        let object_matches = match object_match {
+            OptionalEntityMatch::Omitted => existing.object_entity_id.is_none(),
+            OptionalEntityMatch::Resolved(id) => existing.object_entity_id.as_deref() == Some(id.as_str()),
+            OptionalEntityMatch::Unresolved => false,
         };
         let stored_supports = support_set_tx(tx, &existing.fact_id)?;
         let identity_matches = existing.fact_id == fact_id
-            && readonly_subject.as_deref() == Some(existing.subject_entity_id.as_str())
-            && readonly_object.as_deref() == existing.object_entity_id.as_deref()
+            && subject_matches
+            && object_matches
             && existing.project == normalized_spec.project
             && existing.scope == normalized_spec.scope
             && existing.predicate == normalized_spec.predicate

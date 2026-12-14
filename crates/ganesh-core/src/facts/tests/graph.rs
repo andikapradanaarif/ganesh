@@ -1028,7 +1028,9 @@ fn slot_closure_follows_truth_edges_but_never_related_to() {
         "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![a1], |r| r.get(0)).unwrap();
     let initial: HashSet<crate::facts::truth::FactSlot> = HashSet::from([
         ("alpha".to_string(), entity_id, "lives_in".to_string())]);
-    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap().facts;
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
+    let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-01-15", "").unwrap();
+    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &snapshot.eligible(&eligible).rows, "").unwrap().facts;
     let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
     assert!(ids.contains(&a1), "initial slot loaded");
     assert!(ids.contains(&p1), "depends_on premise loaded");
@@ -1149,7 +1151,9 @@ fn slot_siblings_inherit_expansion_depth() {
         "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![x], |r| r.get(0)).unwrap();
     let initial: HashSet<crate::facts::truth::FactSlot> = HashSet::from([
         ("alpha".to_string(), x_entity, "chainrel".to_string())]);
-    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap().facts;
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
+    let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-01-15", "").unwrap();
+    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &snapshot.eligible(&eligible).rows, "").unwrap().facts;
     let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
     assert!(ids.contains(&a1) && ids.contains(&a2), "both slot siblings load");
     assert!(ids.contains(&chain[0]), "chain head loads: depth 2");
@@ -1803,30 +1807,37 @@ fn targeted_explain_matches_full_table_resolution_matrix() {
         let target = upsert_fact(&mut store, &targetf).unwrap().fact_id;
         let cf = spec_full("mxm-corr", "MxMixCorrector", "disproves", "plan", "multi", "2026-01-01", vec![sp.clone()]);
         let corrector = upsert_fact(&mut store, &cf).unwrap().fact_id;
-        let pf = spec_full("mxm-prem", "MxMixPremise", "exists", "foundation", "multi", "2026-01-01", vec![sp]);
-        let premise = upsert_fact(&mut store, &pf).unwrap().fact_id;
+        let premise = write_grounded(&mut store, "mx-mix-premise", "mxm-prem", "MxMixPremise",
+            "exists", "foundation", "multi", "2026-01-01", "2026-01-01");
         edge(&mut store, &corrector, &target, "corrects");
         edge(&mut store, &corrector, &premise, "depends_on");
-        assert_targeted_matches_full(&store, &[target, corrector, premise], as_of, "mixed-correction-dependency");
+        let participants = [target.clone(), corrector];
+        assert_targeted_matches_full(&store, &participants, as_of, "mixed-correction-dependency before revocation");
+        assert_eq!(explain_status(&store, &target, as_of), "superseded");
+        revoke(&store, "mx-mix-premise", "alpha").unwrap();
+        assert_targeted_matches_full(&store, &participants, as_of, "mixed-correction-dependency after revocation");
+        assert_eq!(explain_status(&store, &target, as_of), "active");
+        assert_eq!(explain_status(&store, &premise, as_of), "unsupported_or_revoked");
     }
 
-    // 6. Restored premise: superseded premise whose value currently wins its
-    // slot routes the restoration through the winner.
+    // 6. The Berlin interval interrupts the dependency on Paris before a
+    // distinct Paris row restores the value.
     {
         let (_d, mut store) = test_store();
-        imp(&mut store, entry("mx-rest", "a", "alpha", "2026-01-01"), "Matrix restoration evidence.");
-        let (pid, ptext) = passage(&store, "mx-rest");
-        let sp = support(&pid, &ptext, "Matrix");
-        let mut old = spec_full("mxr-old", "MxRestPremise", "lives_in", "Paris", "single", "2026-01-01", vec![sp.clone()]);
-        old.subject = "MxRestPremise".into();
-        let old_id = upsert_fact(&mut store, &old).unwrap().fact_id;
-        let mut newf = spec_full("mxr-new", "MxRestPremise", "lives_in", "Paris", "single", "2026-01-03", vec![sp.clone()]);
-        newf.subject = "MxRestPremise".into();
-        let new_id = upsert_fact(&mut store, &newf).unwrap().fact_id;
-        let df = spec_full("mxr-dep", "MxRestDependent", "visits", "premise-city", "multi", "2026-01-05", vec![sp]);
-        let dependent = upsert_fact(&mut store, &df).unwrap().fact_id;
+        let old_id = write_grounded(&mut store, "mx-rest-old", "mxr-old", "MxRestPremise",
+            "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+        write_grounded(&mut store, "mx-rest-interrupt", "mxr-interrupt", "MxRestPremise",
+            "lives_in", "Berlin", "single", "2026-01-02", "2026-01-02");
+        let new_id = write_grounded(&mut store, "mx-rest-new", "mxr-new", "MxRestPremise",
+            "lives_in", "Paris", "single", "2026-01-03", "2026-01-03");
+        assert_ne!(old_id, new_id);
+        let dependent = write_grounded(&mut store, "mx-rest-dependent", "mxr-dep", "MxRestDependent",
+            "visits", "premise-city", "multi", "2026-01-01", "2026-01-01");
         edge(&mut store, &dependent, &old_id, "depends_on");
-        assert_targeted_matches_full(&store, &[old_id, new_id, dependent], as_of, "restored-premise");
+        assert_targeted_matches_full(&store, std::slice::from_ref(&dependent), "2026-01-02", "interrupted-premise");
+        assert_eq!(explain_status(&store, &dependent, "2026-01-02"), "stale_dependency");
+        assert_targeted_matches_full(&store, &[old_id, new_id, dependent.clone()], "2026-01-05", "restored-premise");
+        assert_eq!(explain_status(&store, &dependent, "2026-01-05"), "active");
     }
 
     // 7. Disconnected components: two independent graphs share the store —
@@ -1848,5 +1859,119 @@ fn targeted_explain_matches_full_table_resolution_matrix() {
         let c = upsert_fact(&mut store, &cf).unwrap().fact_id;
         edge(&mut store, &c, &t, "corrects");
         assert_targeted_matches_full(&store, &[a, b, t, c], as_of, "disconnected");
+    }
+}
+
+fn scoped_edge_fixture(store: &mut Store, edge_type: &str, source_scope: &str, target_scope: &str) -> (String, String) {
+    imp(store, entry("scoped-edges", "a", "alpha", "2026-01-01"), "ReadScopeSource ReadScopeTarget evidence.");
+    let (pid, text) = passage(store, "scoped-edges");
+    let mut source = spec_full("scope-source", "ReadScopeSource", "endorses", "new plan", "multi",
+        "2026-01-01", vec![support(&pid, &text, "ReadScopeSource")]);
+    source.scope = source_scope.into();
+    let mut target = spec_full("scope-target", "ReadScopeTarget", "offers", "old plan", "multi",
+        "2026-01-01", vec![support(&pid, &text, "ReadScopeTarget")]);
+    target.scope = target_scope.into();
+    let source_id = upsert_fact(store, &source).unwrap().fact_id;
+    let target_id = upsert_fact(store, &target).unwrap().fact_id;
+    edge(store, &source_id, &target_id, edge_type);
+    (source_id, target_id)
+}
+
+fn assert_scoped_consumers(store: &Store, id: &str, subject: &str, scope: &str, expected: &str) {
+    let as_of = "2026-01-15";
+    let request = explain::ExplainRequest {
+        fact_id: Some(id.into()), subject: None, predicate: None,
+        query: None, as_of: Some(as_of.into()), scope: Some(scope.into()),
+    };
+    let response = explain::explain_fact(store, &projects(), &request).unwrap();
+    assert_eq!(response.belief_status.as_deref(), Some(expected), "explain scope {scope:?}");
+    let results = search_facts(store, &projects(), subject, as_of, scope, true, 50).unwrap();
+    let hit = results.facts.iter().find(|hit| hit.fact_id == id);
+    if expected == "superseded" {
+        assert!(hit.is_none(), "search must withhold collapsed correction in {scope:?}");
+    } else {
+        assert_eq!(hit.map(|hit| hit.status.as_str()), Some(expected), "search scope {scope:?}");
+    }
+    let profile = profile::build_entity_profiles(store, &projects(), subject, as_of, scope, false, 80).unwrap();
+    let item = profile.entity_profiles.iter().flat_map(|entity| &entity.categories)
+        .flat_map(|category| &category.items).find(|item| item.fact_id == id);
+    assert_eq!(item.is_some(), expected == "active", "profile scope {scope:?}");
+}
+
+#[test]
+fn staging_corrector_cannot_suppress_production() {
+    let (_dir, mut store) = test_store();
+    let (corrector, target) = scoped_edge_fixture(&mut store, "corrects", "staging", "");
+    assert_scoped_consumers(&store, &target, "ReadScopeTarget", "prod", "active");
+    assert_scoped_consumers(&store, &target, "ReadScopeTarget", "", "active");
+    assert_scoped_consumers(&store, &target, "ReadScopeTarget", "STAGING", "superseded");
+
+    // Truncating the staging corrector's premises cannot affect either read
+    // where that corrector is inapplicable.
+    imp(&mut store, entry("scoped-premises", "a", "alpha", "2026-01-01"), "Batch scoped premises.");
+    let (pid, text) = passage(&store, "scoped-premises");
+    for i in 0..=edges::MAX_EDGE_VISITED {
+        let name = format!("ScopedPremise{i}");
+        let premise = batch_fact(&mut store, &pid, &text, &name, &name, "premise");
+        edge(&mut store, &corrector, &premise, "depends_on");
+    }
+    assert_scoped_consumers(&store, &target, "ReadScopeTarget", "prod", "active");
+    assert_scoped_consumers(&store, &target, "ReadScopeTarget", "", "active");
+    assert_eq!(explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(target), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: Some("staging".into()),
+    }).unwrap().belief_status.as_deref(), Some("needs_recheck"));
+}
+
+#[test]
+fn scoped_contradiction_against_global_fact() {
+    let (_dir, mut store) = test_store();
+    let (_, target) = scoped_edge_fixture(&mut store, "contradicts", "staging", "");
+    for (scope, expected) in [("prod", "active"), ("", "active"), ("staging", "conflicted")] {
+        assert_scoped_consumers(&store, &target, "ReadScopeTarget", scope, expected);
+    }
+}
+
+#[test]
+fn prod_dependent_on_staging_only_premise_fails_closed() {
+    let (_dir, mut store) = test_store();
+    let (dependent, _) = scoped_edge_fixture(&mut store, "depends_on", "prod", "staging");
+    for scope in ["prod", ""] {
+        assert_scoped_consumers(&store, &dependent, "ReadScopeSource", scope, "needs_recheck");
+    }
+}
+
+#[test]
+fn unscoped_global_correction_applies_across_all_scopes() {
+    for target_scope in ["prod", "staging", ""] {
+        let (_dir, mut store) = test_store();
+        let (_, target) = scoped_edge_fixture(&mut store, "corrects", "", target_scope);
+        assert_scoped_consumers(&store, &target, "ReadScopeTarget", "", "superseded");
+        for scope in ["prod", "staging"] {
+            if target_scope.is_empty() || scope == target_scope {
+                assert_scoped_consumers(&store, &target, "ReadScopeTarget", scope, "superseded");
+            }
+        }
+    }
+}
+
+#[test]
+fn scoped_slot_winner_cannot_restore_premise_in_unscoped_read() {
+    let (_dir, mut store) = test_store();
+    let old = write_grounded(&mut store, "scope-old", "scope-old", "ScopePremise", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "scope-flip", "scope-flip", "ScopePremise", "lives_in", "Berlin",
+        "single", "2026-01-02", "2026-01-02");
+    imp(&mut store, entry("scope-restore", "a", "alpha", "2026-01-03"), "ScopePremise lives in Paris.");
+    let (pid, text) = passage(&store, "scope-restore");
+    let mut restore = spec_full("scope-restore", "ScopePremise", "lives_in", "Paris", "single", "2026-01-03",
+        vec![support(&pid, &text, "ScopePremise lives in Paris")]);
+    restore.scope = "staging".into();
+    upsert_fact(&mut store, &restore).unwrap();
+    let dependent = write_grounded(&mut store, "scope-dependent", "scope-dependent", "ScopeDependent",
+        "will_visit", "Paris", "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &dependent, &old, "depends_on");
+    for (scope, expected) in [("", "stale_dependency"), ("prod", "stale_dependency"), ("staging", "active")] {
+        assert_scoped_consumers(&store, &dependent, "ScopeDependent", scope, expected);
     }
 }

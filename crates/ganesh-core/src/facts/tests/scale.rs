@@ -128,7 +128,7 @@ fn resolution_counters_prove_bounded_work_at_scale() {
     let truth = crate::facts::truth::resolve_truth(&store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
     assert_eq!(truth.counters.facts_loaded, 4000, "every independent row enters resolution exactly once");
     assert_eq!(truth.counters.slot_members_processed, 4000, "every singleton slot member recomputed exactly once");
-    assert!(truth.counters.edges_loaded <= 1, "one unified edge scan per read, got {}", truth.counters.edges_loaded);
+    assert!(truth.counters.edge_scans <= 1, "one unified edge scan per read, got {}", truth.counters.edge_scans);
     assert_eq!(truth.completeness, crate::facts::truth::ResolutionCompleteness::Complete);
 
     // Targeted explain over the same store: closure-bounded, never a scan.
@@ -143,7 +143,7 @@ fn resolution_counters_prove_bounded_work_at_scale() {
     let (response, counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
     assert_eq!(response.status, "ok");
     assert!(counters.facts_loaded <= 5, "targeted explain is closure-bounded, loaded {}", counters.facts_loaded);
-    assert!(counters.edges_loaded <= 1, "one unified edge scan per explain, got {}", counters.edges_loaded);
+    assert!(counters.edge_scans <= 1, "one unified edge scan per explain, got {}", counters.edge_scans);
     assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::Complete, "independent facts resolve completely");
 }
 
@@ -355,4 +355,157 @@ fn full_resolution_reports_dependency_exhaustion() {
     let truth2 = crate::facts::truth::resolve_truth(&store2, &mut facts2, &eligible2, as_of_epoch, "", &snapshot2).unwrap();
     assert_eq!(truth2.completeness, crate::facts::truth::ResolutionCompleteness::BreadthExceeded,
         "full-table resolution observes the dependency breadth budget");
+}
+
+fn explain_scale_target(
+    store: &Store, target: &str,
+) -> (explain::ExplainResponse, crate::facts::truth::ResolutionCounters, crate::facts::truth::ResolutionCompleteness) {
+    explain::explain_fact_counted(store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(target.into()), subject: None, predicate: None,
+        query: None, as_of: Some("2026-01-15".into()), scope: None,
+    }).unwrap()
+}
+
+fn assert_scale_profile_withholds_target(store: &Store, subject: &str) {
+    let profile = profile::build_entity_profiles(store, &projects(), subject, "2026-01-15", "", false, 80).unwrap();
+    assert_eq!(profile.status, "insufficient_context");
+}
+
+fn assert_truncated_peer_dependencies(edge_type: &str) {
+    use crate::facts::truth::ResolutionCompleteness;
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("branch-budget", "a", "alpha", "2026-01-01"), "Batch branch evidence.");
+    let (pid, text) = passage(&store, "branch-budget");
+    let target = batch_fact(&mut store, &pid, &text, "branch-target", "BranchTarget", "previous plan");
+    for peer_index in 0..2 {
+        let name = format!("BranchPeer{peer_index}");
+        let peer = batch_fact(&mut store, &pid, &text, &name, &name, "replacement plan");
+        edge(&mut store, &peer, &target, edge_type);
+        for premise_index in 0..128 {
+            let name = format!("BranchPremise{peer_index}_{premise_index}");
+            let premise = batch_fact(&mut store, &pid, &text, &name, &name, "foundation");
+            edge(&mut store, &peer, &premise, "depends_on");
+        }
+    }
+    let (response, counters, completeness) = explain_scale_target(&store, &target);
+    assert_eq!(completeness, ResolutionCompleteness::BreadthExceeded);
+    assert_eq!(response.belief_status.as_deref(), Some("needs_recheck"));
+    assert_eq!(counters.truth_rows_loaded, 3, "both peers fit but their premises exceed the remaining budget");
+    assert!(counters.uncertainty_edge_visits >= 258);
+    assert_scale_profile_withholds_target(&store, "BranchTarget");
+}
+
+#[test]
+fn truncated_corrector_dependencies_never_resurrect_target() {
+    assert_truncated_peer_dependencies("corrects");
+}
+
+#[test]
+fn truncated_contradictor_dependencies_never_restore_confidence() {
+    assert_truncated_peer_dependencies("contradicts");
+}
+
+#[test]
+fn uncertainty_propagation_visits_each_edge_once() {
+    use crate::facts::truth::ResolutionCompleteness;
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("linear-work", "a", "alpha", "2026-01-01"), "Batch chain evidence.");
+    let (pid, text) = passage(&store, "linear-work");
+    let target = batch_fact(&mut store, &pid, &text, "linear-target", "LinearTarget", "disputed claim");
+    let edge_count = 1100;
+    let mut previous = target.clone();
+    for i in 0..edge_count {
+        let name = format!("LinearPeer{i}");
+        let peer = batch_fact(&mut store, &pid, &text, &name, &name, "competing claim");
+        edge(&mut store, &previous, &peer, "contradicts");
+        previous = peer;
+    }
+    let (response, counters, completeness) = explain_scale_target(&store, &target);
+    assert_eq!(response.belief_status.as_deref(), Some("needs_recheck"));
+    assert_eq!(completeness, ResolutionCompleteness::BreadthExceeded);
+    assert_eq!(counters.edge_scans, 1);
+    // Each symmetric edge contributes two adjacency entries, both reachable
+    // from the truncation seed. This also rules out a counter stuck at zero.
+    assert_eq!(counters.uncertainty_edge_visits, 2 * edge_count);
+}
+
+#[test]
+fn revoked_edges_do_not_consume_closure_budget() {
+    use crate::facts::truth::ResolutionCompleteness;
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("live-edge-facts", "a", "alpha", "2026-01-01"), "Batch fact evidence.");
+    imp(&mut store, entry("withdrawn-edges", "b", "alpha", "2026-01-01"), "Corrections establishing evidence.");
+    let (pid, text) = passage(&store, "live-edge-facts");
+    let target = batch_fact(&mut store, &pid, &text, "revoke-target", "RevokeTarget", "previous plan");
+    for i in 0..257 {
+        let name = format!("EdgeCorrector{i}");
+        let corrector = batch_fact(&mut store, &pid, &text, &name, &name, "replacement plan");
+        edges::upsert_fact_edge(&mut store, &edges::FactEdgeSpec {
+            project: "alpha".into(),
+            from_fact_id: corrector,
+            to_fact_id: target.clone(),
+            edge_type: "corrects".into(),
+            revision: if i == 0 { "" } else { "withdrawn-edges" }.into(),
+        }).unwrap();
+    }
+    let inspect_profile = |store: &Store| {
+        profile::build_entity_profiles(store, &projects(), "RevokeTarget", "2026-01-15", "", true, 80).unwrap()
+    };
+    assert_eq!(explain_scale_target(&store, &target).2, ResolutionCompleteness::BreadthExceeded);
+    assert_eq!(inspect_profile(&store).status, "ok", "a truncated target is still inspectable");
+    revoke(&store, "withdrawn-edges", "alpha").unwrap();
+    let (response, counters, completeness) = explain_scale_target(&store, &target);
+    assert_eq!(response.belief_status.as_deref(), Some("superseded"));
+    assert_eq!(completeness, ResolutionCompleteness::Complete);
+    assert_eq!(counters.truth_rows_loaded, 2);
+    assert_eq!(counters.uncertainty_edge_visits, 0);
+    assert_eq!(inspect_profile(&store).status, "insufficient_context", "a corrected target is no longer inspectable");
+}
+
+#[test]
+fn multirow_neighbor_slot_respects_row_budget() {
+    use crate::facts::truth::ResolutionCompleteness;
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("multirow-budget", "a", "alpha", "2026-01-01"), "Batch slot evidence.");
+    let (pid, text) = passage(&store, "multirow-budget");
+    let target = batch_fact(&mut store, &pid, &text, "multirow-target", "MultirowTarget", "dependent claim");
+    for i in 0..257 {
+        let key = format!("multirow-{i}");
+        // Use different valid instants to prevent near-duplicate multi facts
+        // from folding into one row in the shared slot.
+        let date = crate::types::iso_from_unix(unix_seconds_from_iso("2025-01-01").unwrap() as u64 + i * 86_400);
+        let spec = spec_full(&key, "MultirowPremise", "has_trait", &key, "multi", &date,
+            vec![support(&pid, &text, "Batch")]);
+        let premise = upsert_fact(&mut store, &spec).unwrap().fact_id;
+        if i == 0 {
+            edge(&mut store, &target, &premise, "depends_on");
+        }
+    }
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts WHERE predicate = 'has_trait'"), 257);
+    let (response, counters, completeness) = explain_scale_target(&store, &target);
+    assert_eq!(completeness, ResolutionCompleteness::BreadthExceeded);
+    assert_eq!(response.belief_status.as_deref(), Some("needs_recheck"));
+    assert_eq!(counters.truth_rows_loaded, 1, "reject the entire slot before loading any row");
+    assert_scale_profile_withholds_target(&store, "MultirowTarget");
+}
+
+#[test]
+fn explain_only_loads_target_diagnostic_endpoints() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("diag-target-only", "a", "alpha", "2026-01-01"), "Batch diagnostic evidence.");
+    let (pid, text) = passage(&store, "diag-target-only");
+    let target = batch_fact(&mut store, &pid, &text, "diag-target", "DiagTarget", "dependent claim");
+    let premise = batch_fact(&mut store, &pid, &text, "diag-premise", "DiagPremise", "foundation");
+    edge(&mut store, &target, &premise, "depends_on");
+    for i in 0..257 {
+        let name = format!("DiagNeighbor{i}");
+        let neighbor = batch_fact(&mut store, &pid, &text, &name, &name, "related information");
+        edge(&mut store, &premise, &neighbor, "related_to");
+    }
+    let (response, counters, _) = explain_scale_target(&store, &target);
+    assert_eq!(response.belief_status.as_deref(), Some("active"));
+    assert_eq!(response.edges.len(), 1);
+    assert_eq!(response.edges[0]["edge_type"], "depends_on");
+    assert_eq!(counters.diagnostic_rows_loaded, 0);
+    assert_eq!(counters.truth_rows_loaded, 2);
 }
