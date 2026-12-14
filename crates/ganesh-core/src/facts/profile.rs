@@ -119,7 +119,7 @@ fn category_for(fact: &FactRow) -> &'static str {
 /// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[super::edges::FactEdgeRow]) -> Result<Vec<FactRow>, StoreError> {
+fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[super::edges::FactEdgeRow]) -> Result<(Vec<FactRow>, super::truth::ResolutionCompleteness), StoreError> {
     let mut slots = HashSet::<Slot>::new();
     let mut collect = |sql: String, args: &[&String]| -> Result<(), StoreError> {
         let mut stmt = store.conn.prepare(&sql)?;
@@ -143,7 +143,7 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: 
     // Truth-affecting edge closure, shared with explain: depends_on outgoing,
     // corrects/contradicts bidirectional, never informational related_to.
     // Depth and breadth are bounded fail-closed.
-    super::truth::expand_slots_with_edge_closure(store, slots, edges).map(|(rows, _)| rows)
+    super::truth::expand_slots_with_edge_closure(store, slots, edges)
 }
 
 #[derive(Clone)]
@@ -354,8 +354,8 @@ pub fn profile_snapshot(
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
-    let mut facts = load_slots(store, &ids, &foreign, &edge_snapshot.rows)?;
-    let truth = super::truth::resolve_truth(store, &mut facts, &eligible, as_of_epoch, scope, &edge_snapshot)?;
+    let (mut facts, closure_completeness) = load_slots(store, &ids, &foreign, &edge_snapshot.rows)?;
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &edge_snapshot, closure_completeness)?;
     let assertion_readout = truth.readout;
     let resolved = truth.beliefs;
     let mut visible = HashMap::new();

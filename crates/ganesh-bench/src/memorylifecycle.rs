@@ -23,6 +23,7 @@ struct Score {
     ok: [usize; 8],
     citations_total: usize,
     citations_ok: usize,
+    verification: crate::verification::VerificationReport,
     adapter_total: usize,
     adapter_ok: usize,
     checkpoints: Vec<Value>,
@@ -166,10 +167,16 @@ fn subject_rows(response: &Value, subject: &str, predicate: &str) -> Vec<Value> 
 fn verify_citations(score: &mut Score, rest: &str, mcp: &mut Mcp, response: &Value) {
     let mut tokens = std::collections::BTreeSet::new();
     for f in response["facts"].as_array().cloned().unwrap_or_default() {
-        for c in f["citations"].as_array().cloned().unwrap_or_default() {
-            if let Some(t) = c.as_str() {
-                tokens.insert(t.to_string());
-            }
+        score.verification.evidence_items += 1;
+        let row_tokens: Vec<String> = f["citations"].as_array().cloned().unwrap_or_default()
+            .iter().filter_map(|c| c.as_str()).filter(|t| !t.is_empty()).map(str::to_string).collect();
+        if row_tokens.is_empty() {
+            // A surfaced belief without evidence is positive proof of failure.
+            score.verification.record_missing_citations();
+            println!("  [FAIL] fact row {} carries no citations", f["fact_id"].as_str().unwrap_or("?"));
+        }
+        for t in row_tokens {
+            tokens.insert(t.to_string());
         }
     }
     for token in tokens {
@@ -178,12 +185,12 @@ fn verify_citations(score: &mut Score, rest: &str, mcp: &mut Mcp, response: &Val
         // and decode failures are transport interference, never a pass —
         // only sound, mutually identical typed payloads count as verified.
         // Each token is opened exactly once per adapter, even on failure.
-        let ropen = get_json(&format!("{rest}/v1/citations/{token}")).unwrap_or(json!({"status":"rest_error"}));
-        let mopen = mcp.open(&token);
-        if crate::verification::validate_citation_pair(&ropen, &mopen, &token) == crate::verification::CitationCheck::Verified {
+        let check = crate::verification::verify_citation_pair(rest, KEY, mcp, &token);
+        score.verification.record(&token, check);
+        if check == crate::verification::CitationCheck::Verified {
             score.citations_ok += 1;
         } else {
-            println!("  [FAIL] citation {token} — REST {} MCP {}", ropen, mopen);
+            println!("  [FAIL] citation {token} failed strict REST+MCP validation");
         }
     }
 }
@@ -606,7 +613,10 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     score.check(6, "hot-fact-count-bounded", hot_ok, format!("{} hot active facts (bound 80)", stats.hot_active));
     let precision_flat = score.checkpoints.iter().all(|c| c["target_precision"].as_f64() == Some(1.0));
     score.check(6, "precision-flat-10-50-200", precision_flat, format!("checkpoints {}", serde_json::to_string(&score.checkpoints).unwrap_or_default()));
-    let citation_ok = score.citations_total > 0 && score.citations_ok == score.citations_total;
+    // Content correctness only: transport interference is not an engine
+    // failure — it surfaces as INCOMPLETE through the verification report
+    // and the final verdict below, never as a content-FAIL nor a PASS.
+    let citation_ok = score.citations_total > 0 && score.verification.invalid_items == 0;
     score.check(6, "tier1-citations-rest-mcp", citation_ok, format!("{}/{} citations verify through both adapters", score.citations_ok, score.citations_total));
     let residue_ok = stats.quote_text_residue == 0;
     score.check(5, "fact-support-zero-quote-residue", residue_ok, format!("{} residue rows/columns", stats.quote_text_residue));
@@ -626,26 +636,46 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     }
     let parity_pct = if score.adapter_total == 0 { 0.0 } else { score.adapter_ok as f64 * 100.0 / score.adapter_total as f64 };
     all &= score.adapter_total > 0 && score.adapter_ok == score.adapter_total;
+    use crate::verification::VerificationStatus;
+    let verification_status = score.verification.status();
+    let (status_str, exit_code) = if !all || verification_status == VerificationStatus::Fail {
+        ("FAIL", 1)
+    } else if verification_status == VerificationStatus::Incomplete {
+        ("INCOMPLETE", 3)
+    } else {
+        ("PASS", 0)
+    };
     let result = json!({
         "kind": "memory-lifecycle-result.v1",
         "sessions": [10, 50, 200],
         "invariants": invariants,
         "adapter_parity": {"passed": score.adapter_ok, "total": score.adapter_total, "percent": parity_pct},
-        "citations": {"verified": score.citations_ok, "total": score.citations_total},
+        "citations": {"verified": score.citations_ok, "total": score.citations_total, "transport_errors": score.verification.transport_errors},
+        "verification": {
+            "evidence_items": score.verification.evidence_items,
+            "citation_references": score.verification.citation_references,
+            "unique_citations": score.verification.unique_citations,
+            "rest_verified": score.verification.rest_verified,
+            "mcp_verified": score.verification.mcp_verified,
+            "identity_matches": score.verification.identity_matches,
+            "invalid_items": score.verification.invalid_items,
+            "transport_errors": score.verification.transport_errors,
+            "status": format!("{:?}", score.verification.status()).to_uppercase(),
+        },
         "storage": stats,
         "provider_calls": 0,
-        "status": if all {"PASS"} else {"FAIL"},
+        "status": status_str,
     });
     let precision_path = score.checkpoints.iter()
         .map(|c| format!("{:.0}%", c["target_precision"].as_f64().unwrap_or(0.0) * 100.0))
         .collect::<Vec<_>>().join("/");
     println!("memory-lifecycle: {} (target precision {} at 10/50/200 sessions, REST=MCP {}/{}, citations {}/{})",
-        if all { "PASS" } else { "FAIL" }, precision_path, score.adapter_ok, score.adapter_total, score.citations_ok, score.citations_total);
+        status_str, precision_path, score.adapter_ok, score.adapter_total, score.citations_ok, score.citations_total);
     let rendered = serde_json::to_string_pretty(&result).unwrap_or_default();
     if let Some(path) = out_path {
         if let Some(parent) = std::path::Path::new(path).parent() { std::fs::create_dir_all(parent).ok(); }
         std::fs::write(path, format!("{rendered}\n")).expect("write memory-lifecycle report");
     }
     println!("{rendered}");
-    if all { 0 } else { 1 }
+    exit_code
 }

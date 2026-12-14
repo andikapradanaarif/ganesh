@@ -58,11 +58,24 @@ pub(crate) fn validate_citation_pair(rest: &Value, mcp: &Value, token: &str) -> 
     }
 }
 
+/// Fetch one citation payload over REST with the caller's credential.
+/// Self-contained so this module never back-depends on any single gate.
+fn get_citation_json(url: &str, api_key: &str) -> Result<Value, String> {
+    match ureq::get(url).set("X-Ganesh-Key", api_key).call() {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("decode GET {url}: {e}")),
+        Err(ureq::Error::Status(code, resp)) => Err(format!(
+            "http {code} GET {url}: {}",
+            resp.into_json::<Value>().ok().unwrap_or(serde_json::json!({}))
+        )),
+        Err(e) => Err(format!("transport GET {url}: {e}")),
+    }
+}
+
 /// Fetch one citation through both adapters exactly once each and classify
 /// the pair strictly. A REST transport failure synthesizes an error envelope,
 /// which the pair validation then classifies as a transport error.
-pub(crate) fn verify_citation_pair(rest: &str, mcp: &mut Mcp, token: &str) -> CitationCheck {
-    let rest_json = crate::stale::get_json(&format!("{rest}/v1/citations/{token}"))
+pub(crate) fn verify_citation_pair(rest: &str, api_key: &str, mcp: &mut Mcp, token: &str) -> CitationCheck {
+    let rest_json = get_citation_json(&format!("{rest}/v1/citations/{token}"), api_key)
         .unwrap_or(serde_json::json!({"status":"rest_error"}));
     let mcp_json = mcp.open(token);
     validate_citation_pair(&rest_json, &mcp_json, token)
@@ -134,6 +147,13 @@ impl VerificationReport {
         }
     }
 
+    /// Record one surfaced item that carries no usable citation at all.
+    /// A belief or alert without evidence is positive proof of failure —
+    /// never transport interference — so it lands in `invalid_items`.
+    pub(crate) fn record_missing_citations(&mut self) {
+        self.invalid_items += 1;
+    }
+
     /// The three-state verdict: content mismatches FAIL even when transport
     /// errors also occurred (the mismatch is positive evidence of failure),
     /// transport errors without mismatches make the run INCOMPLETE, and only
@@ -146,5 +166,55 @@ impl VerificationReport {
         } else {
             VerificationStatus::Pass
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report_with(checks: &[(&str, CitationCheck)]) -> VerificationReport {
+        let mut r = VerificationReport::default();
+        for (token, check) in checks {
+            r.record(token, *check);
+        }
+        r
+    }
+
+    #[test]
+    fn clean_sweep_is_pass() {
+        let r = report_with(&[("a", CitationCheck::Verified), ("b", CitationCheck::Verified), ("a", CitationCheck::Verified)]);
+        assert_eq!(r.status(), VerificationStatus::Pass);
+        assert_eq!(r.unique_citations, 2);
+        assert_eq!(r.citation_references, 3);
+        assert_eq!(r.rest_verified, 3);
+        assert_eq!(r.mcp_verified, 3);
+        assert_eq!(r.identity_matches, 3);
+    }
+
+    #[test]
+    fn content_mismatch_is_fail() {
+        let r = report_with(&[("a", CitationCheck::Verified), ("b", CitationCheck::InvalidItem)]);
+        assert_eq!(r.status(), VerificationStatus::Fail);
+    }
+
+    #[test]
+    fn transport_errors_without_mismatch_are_incomplete() {
+        let r = report_with(&[("a", CitationCheck::Verified), ("b", CitationCheck::TransportError)]);
+        assert_eq!(r.status(), VerificationStatus::Incomplete);
+    }
+
+    #[test]
+    fn fail_takes_precedence_over_incomplete() {
+        let r = report_with(&[("a", CitationCheck::InvalidItem), ("b", CitationCheck::TransportError)]);
+        assert_eq!(r.status(), VerificationStatus::Fail);
+    }
+
+    #[test]
+    fn missing_citations_force_fail() {
+        let mut r = report_with(&[("a", CitationCheck::Verified)]);
+        r.record_missing_citations();
+        assert_eq!(r.status(), VerificationStatus::Fail);
+        assert_eq!(r.invalid_items, 1);
     }
 }

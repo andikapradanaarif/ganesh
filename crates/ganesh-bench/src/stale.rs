@@ -53,12 +53,13 @@ impl Score {
             self.verification.evidence_items += 1;
             let Some(tokens) = row_citation_tokens(&row) else {
                 all = false;
+                self.verification.record_missing_citations();
                 println!("  [FAIL] fact row {} carries no citations", row["fact_id"].as_str().unwrap_or("?"));
                 continue;
             };
             for token in tokens {
                 self.citations_total += 1;
-                let check = verify_citation_pair(rest, mcp, &token);
+                let check = verify_citation_pair(rest, KEY, mcp, &token);
                 self.verification.record(&token, check);
                 if check == CitationCheck::Verified {
                     self.citations_ok += 1;
@@ -74,6 +75,7 @@ impl Score {
     fn verify_alert_citations(&mut self, rest: &str, mcp: &mut Mcp, alerts: &[Value]) -> bool {
         let mut all = true;
         for alert in alerts {
+            self.verification.evidence_items += 1;
             for field in ["superseded_citations", "current_citations"] {
                 let tokens: Vec<String> = alert[field]
                     .as_array()
@@ -85,12 +87,13 @@ impl Score {
                     .collect();
                 if tokens.is_empty() {
                     all = false;
+                    self.verification.record_missing_citations();
                     println!("  [FAIL] alert carries empty {field}");
                     continue;
                 }
                 for token in tokens {
                     self.citations_total += 1;
-                    let check = verify_citation_pair(rest, mcp, &token);
+                    let check = verify_citation_pair(rest, KEY, mcp, &token);
                     self.verification.record(&token, check);
                     if check == CitationCheck::Verified {
                         self.citations_ok += 1;
@@ -467,9 +470,21 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
         format!("{} alerts after rebuild", rebuilt_alerts["stale_premise_alerts"].as_array().map(|a| a.len()).unwrap_or(0)));
 
     let checks_pass = score.total > 0 && score.ok == score.total;
-    let citations_pass = score.citations_total > 0 && score.citations_ok == score.citations_total;
     let parity_pass = score.adapter_total > 0 && score.adapter_ok == score.adapter_total;
-    let all = checks_pass && citations_pass && parity_pass;
+    // Content verdicts and citation-content failures are FAIL; transport or
+    // decode interference without any content mismatch is INCOMPLETE (exit 3),
+    // never PASS and never a content-FAIL — the gate verdict mirrors the
+    // shared three-state verification semantics exactly.
+    let base_ok = checks_pass && parity_pass && score.citations_total > 0;
+    let verification_status = score.verification.status();
+    use crate::verification::VerificationStatus;
+    let (status_str, exit_code) = if !base_ok || verification_status == VerificationStatus::Fail {
+        ("FAIL", 1)
+    } else if verification_status == VerificationStatus::Incomplete {
+        ("INCOMPLETE", 3)
+    } else {
+        ("PASS", 0)
+    };
     let pct = |ok: usize, total: usize| if total == 0 { 0.0 } else { ok as f64 * 100.0 / total as f64 };
     let result = json!({
         "kind": "stale-result.v1",
@@ -489,10 +504,10 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
             "status": format!("{:?}", score.verification.status()).to_uppercase(),
         },
         "provider_calls": 0,
-        "status": if all { "PASS" } else { "FAIL" },
+        "status": status_str,
     });
     println!("stale: {} (checks {}/{}, REST=MCP {}/{}, citations {}/{})",
-        if all { "PASS" } else { "FAIL" }, score.ok, score.total, score.adapter_ok, score.adapter_total,
+        status_str, score.ok, score.total, score.adapter_ok, score.adapter_total,
         score.citations_ok, score.citations_total);
     let rendered = serde_json::to_string_pretty(&result).unwrap_or_default();
     if let Some(path) = out_path {
@@ -500,7 +515,7 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
         std::fs::write(path, format!("{rendered}\n")).expect("write stale report");
     }
     println!("{rendered}");
-    if all { 0 } else { 1 }
+    exit_code
 }
 
 #[cfg(test)]

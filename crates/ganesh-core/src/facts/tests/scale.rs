@@ -140,8 +140,101 @@ fn resolution_counters_prove_bounded_work_at_scale() {
         as_of: Some("2026-01-15".into()),
         scope: None,
     };
-    let (response, counters) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    let (response, counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
     assert_eq!(response.status, "ok");
     assert!(counters.facts_loaded <= 5, "targeted explain is closure-bounded, loaded {}", counters.facts_loaded);
     assert!(counters.edges_loaded <= 1, "one unified edge scan per explain, got {}", counters.edges_loaded);
+    assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::Complete, "independent facts resolve completely");
+}
+
+/// Completeness observability (a): an acyclic `depends_on` chain deeper than
+/// MAX_EDGE_DEPTH truncates the explain closure exactly at the depth cap and
+/// surfaces `ResolutionCompleteness::DepthExceeded` end-to-end.
+#[test]
+fn over_depth_chain_reports_depth_exceeded() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("depth-r1", "a", "alpha", "2026-01-01"), "Depth chain notes.");
+    let (pid, ptext) = passage(&store, "depth-r1");
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let sp = support(&pid, &ptext, "Depth");
+        let f = spec_full(&format!("dep-k{i}"), &format!("DepthEntity{i}"), "allows",
+            &format!("mode{i}"), "multi", "2026-01-01", vec![sp]);
+        ids.push(upsert_fact(&mut store, &f).unwrap().fact_id);
+    }
+    // Acyclic depends_on chain F0 -> F1 -> ... -> F11 (12 nodes, 11 hops —
+    // strictly deeper than the MAX_EDGE_DEPTH condensed-hop cap of 8).
+    for w in ids.windows(2) {
+        edge(&mut store, &w[0], &w[1], "depends_on");
+    }
+    let req = crate::facts::explain::ExplainRequest {
+        fact_id: Some(ids[0].clone()),
+        subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    let (_response, _counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::DepthExceeded,
+        "over-depth chain truncates observably");
+}
+
+/// Completeness observability (b): a hub wider than the frontier breadth cap
+/// truncates the explain closure and surfaces `BreadthExceeded` end-to-end.
+#[test]
+fn wide_hub_reports_breadth_exceeded() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("breadth-r1", "a", "alpha", "2026-01-01"), "Breadth hub notes.");
+    let (pid, ptext) = passage(&store, "breadth-r1");
+    let sp = support(&pid, &ptext, "Breadth");
+    let hubf = spec_full("hub-k", "HubEntity", "plans", "expand", "multi", "2026-01-01", vec![sp.clone()]);
+    let hub = upsert_fact(&mut store, &hubf).unwrap().fact_id;
+    // 300 independent premises in distinct slots: the expansion frontier
+    // pushes discovery past the breadth cap in one round.
+    for i in 0..300 {
+        let sp = support(&pid, &ptext, "Breadth");
+        let f = spec_full(&format!("hub-p{i}"), &format!("HubPremise{i}"), "exists",
+            &format!("p{i}"), "multi", "2026-01-01", vec![sp]);
+        let premise = upsert_fact(&mut store, &f).unwrap().fact_id;
+        edge(&mut store, &hub, &premise, "depends_on");
+    }
+    let req = crate::facts::explain::ExplainRequest {
+        fact_id: Some(hub.clone()),
+        subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    let (_response, _counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::BreadthExceeded,
+        "wide hub truncates observably");
+}
+
+/// Completeness observability (c): the mixed depends_on+corrects oscillation
+/// — correction suppresses the premise, killing the corrector, inerting the
+/// correction — halts the fixpoint and surfaces `NonConvergent` end-to-end,
+/// while both nodes degrade fail-closed exactly as before.
+#[test]
+fn oscillating_correction_reports_non_convergent() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("osc-r1", "a", "alpha", "2026-01-01"), "Oscillation notes.");
+    let (pid, ptext) = passage(&store, "osc-r1");
+    let sp = support(&pid, &ptext, "Oscillation");
+    let tf = spec_full("osc-t", "OscT", "allows", "remote", "multi", "2026-01-01", vec![sp.clone()]);
+    let t = upsert_fact(&mut store, &tf).unwrap().fact_id;
+    let cf = spec_full("osc-c", "OscC", "allows", "office", "multi", "2026-01-01", vec![sp]);
+    let c = upsert_fact(&mut store, &cf).unwrap().fact_id;
+    edge(&mut store, &c, &t, "depends_on");
+    edge(&mut store, &c, &t, "corrects");
+    let req = crate::facts::explain::ExplainRequest {
+        fact_id: Some(c.clone()),
+        subject: None, predicate: None, query: None,
+        as_of: Some("2026-02-01".into()), scope: None,
+    };
+    let (response, _counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::NonConvergent,
+        "oscillation halts observably");
+    assert_eq!(response.status, "ok", "oscillating node stays explainable");
+    // Merge precedence sanity: NonConvergent dominates every other verdict.
+    use crate::facts::truth::ResolutionCompleteness as RC;
+    assert_eq!(RC::NonConvergent.merge(RC::BreadthExceeded), RC::NonConvergent);
+    assert_eq!(RC::BreadthExceeded.merge(RC::DepthExceeded), RC::BreadthExceeded);
+    assert_eq!(RC::DepthExceeded.merge(RC::Complete), RC::DepthExceeded);
+    assert_eq!(RC::Complete.merge(RC::Complete), RC::Complete);
 }

@@ -150,20 +150,37 @@ pub(crate) enum ResolutionCompleteness {
     NonConvergent,
 }
 
+impl ResolutionCompleteness {
+    /// Worst-of merge with deterministic precedence
+    /// `NonConvergent > BreadthExceeded > DepthExceeded > Complete`: the
+    /// most degraded guard verdict of the whole read survives, so a
+    /// non-convergent fixpoint is never masked by a later complete closure.
+    pub(crate) fn merge(self, other: Self) -> Self {
+        fn rank(c: ResolutionCompleteness) -> usize {
+            match c {
+                ResolutionCompleteness::Complete => 0,
+                ResolutionCompleteness::DepthExceeded => 1,
+                ResolutionCompleteness::BreadthExceeded => 2,
+                ResolutionCompleteness::NonConvergent => 3,
+            }
+        }
+        if rank(other) > rank(self) { other } else { self }
+    }
+}
+
 /// Deterministic operation counts of one truth resolution. These are
 /// observability counters only — they never influence resolution — and are
 /// the regression oracle for quadratic read-path regressions:
 /// `facts_loaded` counts fact rows entering resolution, `slot_members_processed`
 /// counts member rows recomputed across all singleton slots, `edges_loaded`
 /// counts edge-table scan operations feeding the resolution (exactly one
-/// for a properly unified read), and `projected_embed_texts` counts semantic
-/// texts prepared for projected (non-cached) embedding.
+/// for a properly unified read). Embeddings never appear here: they run
+/// off-lock in `rank()`, outside truth resolution entirely.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ResolutionCounters {
     pub facts_loaded: usize,
     pub slot_members_processed: usize,
     pub edges_loaded: usize,
-    pub projected_embed_texts: usize,
 }
 
 /// The durable edge table, loaded exactly once per read and shared by the
@@ -226,6 +243,22 @@ pub(crate) fn resolve_truth(
     scope: &str,
     snapshot: &EdgeSnapshot,
 ) -> Result<ResolvedTruth, StoreError> {
+    resolve_truth_with_closure(store, facts, eligible, as_of_epoch, scope, snapshot, ResolutionCompleteness::Complete)
+}
+
+/// `resolve_truth` for closure-narrowed reads (explain, profiles): the
+/// completeness of the slot-closure materialization merges into the truth
+/// verdict worst-first, so a depth/breadth-truncated closure is observable
+/// on the same surface as a non-convergent fixpoint.
+pub(crate) fn resolve_truth_with_closure(
+    store: &Store,
+    facts: &mut [FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+    scope: &str,
+    snapshot: &EdgeSnapshot,
+    closure_completeness: ResolutionCompleteness,
+) -> Result<ResolvedTruth, StoreError> {
     let mut counters = ResolutionCounters {
         facts_loaded: facts.len(),
         edges_loaded: 1,
@@ -246,11 +279,11 @@ pub(crate) fn resolve_truth(
         beliefs,
         readout,
         alert_pairs: application.pairs,
-        completeness: if application.non_convergent {
+        completeness: closure_completeness.merge(if application.non_convergent {
             ResolutionCompleteness::NonConvergent
         } else {
             ResolutionCompleteness::Complete
-        },
+        }),
         counters,
     })
 }
@@ -720,9 +753,18 @@ fn project_assertion_state_counted(
             && !readout.preload.legacy_citations(&fact.fact_id, eligible).is_empty();
         legacy_ok.insert(fact.fact_id.clone(), ok);
     }
-    for slot in slot_order {
-        let members = singleton_slots[&slot].clone();
+    // Every fact participating in a recomputed singleton slot — including
+    // legacy assertion-free rows — is governed by the slot timeline: the
+    // recomputation can reopen intervals that write-time supersession
+    // closed, so tier reconciliation below must cover them all, not just
+    // assertion-carrying rows.
+    let mut slot_participants: HashSet<String> = HashSet::new();
+    for slot in &slot_order {
+        let members = singleton_slots[slot].clone();
         counters.slot_members_processed += members.len();
+        for &member in &members {
+            slot_participants.insert(facts[member].fact_id.clone());
+        }
         recompute_singleton_slot(facts, &members, &eligible_map, &legacy_ok, as_of_epoch);
     }
     for fact in facts.iter_mut() {
@@ -832,7 +874,7 @@ fn project_assertion_state_counted(
     // write time, while rows whose write-time closing alone archived them
     // become hot again when the projection reopens their interval.
     for fact in facts.iter_mut() {
-        if !assertions_map.contains_key(&fact.fact_id) {
+        if !assertions_map.contains_key(&fact.fact_id) && !slot_participants.contains(&fact.fact_id) {
             continue;
         }
         if fact.valid_until_epoch.is_some() {

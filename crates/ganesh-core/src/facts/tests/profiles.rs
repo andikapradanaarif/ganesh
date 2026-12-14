@@ -357,4 +357,3 @@ fn profile_preserves_distinct_object_entity_ids() {
         .collect();
     assert_eq!(items.len(), 2, "distinct object entities with identical text remain separate profile items");
 }
-

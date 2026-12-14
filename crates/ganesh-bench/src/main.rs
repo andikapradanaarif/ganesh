@@ -551,4 +551,3 @@ fn sibling_binary(name: &str) -> std::path::PathBuf {
     }
     candidate
 }
-

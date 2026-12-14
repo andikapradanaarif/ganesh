@@ -1497,4 +1497,3 @@ fn reference_model_revoke_and_restore_transitions() {
     assert_eq!(reference_resolve(&facts(), &edges), vec!["active", "active"]);
     assert_eq!(explain_status(&store, &dependent, "2026-03-01"), "active", "dependent recovers with restored evidence");
 }
-

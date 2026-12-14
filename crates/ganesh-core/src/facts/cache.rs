@@ -117,4 +117,3 @@ pub(super) fn cached_object_embeddings(
     }
     vectors.into_iter().collect::<Option<Vec<_>>>()
 }
-

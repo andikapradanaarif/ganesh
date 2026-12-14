@@ -44,7 +44,11 @@ pub async fn write_fact_handler(
     }
     let mut guard = crate::lock_store(&state)?;
     let receipt = facts::upsert_fact(&mut guard, &spec).map_err(fact_error)?;
-    state.qcache.clear();
+    // Exact replays change no retrieval-visible state: the query cache
+    // survives them, mirroring the core mutation-generation gate.
+    if receipt.status != "already_present" {
+        state.qcache.clear();
+    }
     Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
 }
 
@@ -177,7 +181,9 @@ pub async fn archive_stale_handler(
     let policy = facts::StalenessPolicy { as_of: req.as_of, stale_after_days: req.stale_after_days };
     let guard = crate::lock_store(&state)?;
     let report = facts::archive_stale_facts_in_projects(&guard, &policy, &projects).map_err(fact_error)?;
-    state.qcache.clear();
+    if report.archived > 0 {
+        state.qcache.clear();
+    }
     Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"status":"ok"}))))
 }
 
@@ -205,7 +211,9 @@ pub async fn write_fact_edge_handler(
     }
     let mut guard = crate::lock_store(&state)?;
     let receipt = facts::edges::upsert_fact_edge(&mut guard, &spec).map_err(fact_error)?;
-    state.qcache.clear();
+    if receipt.status != "already_present" {
+        state.qcache.clear();
+    }
     Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
 }
 
@@ -266,7 +274,9 @@ pub async fn feedback_handler(
                 &mut guard, project, fact_id, action, object_text.as_deref(), valid_from.as_deref(),
                 supports.clone(), support_groups.clone(), reason, &auth.actor,
             ).map_err(fact_error)?;
-            state.qcache.clear();
+            if receipt.status != "already_present" {
+                state.qcache.clear();
+            }
             Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
         }
     }

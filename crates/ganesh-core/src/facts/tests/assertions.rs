@@ -693,4 +693,3 @@ fn four_assertion_timeline_projection_is_identical_across_all_24_ingestion_order
 // small; revoked facts are excluded from row-level comparison because
 // evidence-dead rows have no reference-visible surface contract beyond
 // their dependents' degradation.
-

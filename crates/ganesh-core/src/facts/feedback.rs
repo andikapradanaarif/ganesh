@@ -403,11 +403,12 @@ pub fn submit_belief_feedback(
                 } else {
                     super::write::WriteTarget::Upsert
                 };
-                let (receipt, _) = upsert_fact_tx(&tx, &spec, &validated, write_target)?;
+                let (receipt, effects) = upsert_fact_tx(&tx, &spec, &validated, write_target)?;
                 // confirm folds into the SAME fact (same object); correct and
                 // dispute are competing assertions in the slot. correct/dispute
                 // additionally record the explicit edge lineage.
                 let mut edge_id = None;
+                let mut edge_changed = false;
                 if matches!(action, "correct" | "dispute") && receipt.fact_id != fact_id {
                     let edge_type = if action == "correct" { super::truth::EdgeKind::Corrects.as_str() } else { super::truth::EdgeKind::Contradicts.as_str() };
                     let edge = upsert_fact_edge_tx(&tx, &FactEdgeSpec {
@@ -417,18 +418,24 @@ pub fn submit_belief_feedback(
                         edge_type: edge_type.to_string(),
                         revision: String::new(),
                     })?;
+                    edge_changed = edge.status == "inserted";
                     edge_id = Some(edge.edge_id);
                 }
                 tx.execute(
                     "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'feedback', '', ?2)",
                     params![now_rfc3339(), format!("belief {action} on {fact_id} in {project} by {actor}: {reason}")],
                 )?;
-                Ok::<_, StoreError>((receipt, edge_id))
+                Ok::<_, StoreError>((receipt, edge_id, effects, edge_changed))
             })();
             match receipt {
-                Ok((receipt, edge_id)) => {
+                Ok((receipt, edge_id, effects, edge_changed)) => {
                     tx.commit()?;
-                    store.note_content_mutation();
+                    // Exact replays — a no-op fact write with no new edge —
+                    // change no read-visible state: the mutation generation
+                    // only advances when retrieval-affecting content moved.
+                    if effects.retrieval_changed || edge_changed {
+                        store.note_content_mutation();
+                    }
                     Ok(FeedbackReceipt {
                         status: receipt.status,
                         kind: "belief".to_string(),

@@ -1270,6 +1270,46 @@ fn idempotent_replays_preserve_mutation_generation() {
     assert_eq!(store.mutation_gen.get(), gen_before, "edge replay did not bump mutation generation");
 }
 
+/// No-op preservation consistency across the remaining write surfaces:
+/// resolving an existing entity unchanged, a zero-row archive scan and a
+/// replayed belief-feedback confirm all leave the mutation generation put.
+#[test]
+fn no_op_entity_archive_and_confirm_preserve_mutation_generation() {
+    let (_d, mut store) = test_store();
+    let fact_id = write_grounded(&mut store, "np-a", "npka", "NpAlice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+
+    // No-op entity resolution: same canonical name and aliases, nothing new.
+    let gen_before = store.mutation_gen.get();
+    crate::facts::write::resolve_or_create_entity(&mut store, "alpha", "NpAlice", &["npalice-alias".to_string()], "person").unwrap();
+    let gen_after_first = store.mutation_gen.get();
+    crate::facts::write::resolve_or_create_entity(&mut store, "alpha", "NpAlice", &["npalice-alias".to_string()], "person").unwrap();
+    assert_eq!(store.mutation_gen.get(), gen_after_first,
+        "second no-op resolution must not bump the generation (first may register the alias)");
+    let _ = gen_before;
+
+    // Zero-archive scan: every fact is fresh at this as_of, so nothing moves.
+    let gen_before = store.mutation_gen.get();
+    let report = crate::facts::lifecycle::archive_stale_facts_in_projects(
+        &store,
+        &crate::facts::StalenessPolicy { as_of: "2026-01-02".into(), stale_after_days: 3650 },
+        &["alpha".to_string()],
+    ).unwrap();
+    assert_eq!(report.archived, 0, "zero rows archived at a fresh as_of");
+    assert_eq!(store.mutation_gen.get(), gen_before, "zero-archive scan did not bump mutation generation");
+
+    // Replayed belief confirm: identical object/valid_from/support evidence
+    // folds to an exact already_present replay.
+    let (pid, ptext) = passage(&store, "np-a");
+    let s = support(&pid, &ptext, "NpAlice Paris");
+    let first = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, Some("2026-01-01"), vec![s.clone()], vec![], "test", "tester").unwrap();
+    let gen_before = store.mutation_gen.get();
+    let replayed = feedback::submit_belief_feedback(
+        &mut store, "alpha", &fact_id, "confirm", None, Some("2026-01-01"), vec![s], vec![], "test", "tester").unwrap();
+    assert_eq!(replayed.status, "already_present", "exact confirm replay is a no-op: {replayed:?} (first {first:?})");
+    assert_eq!(store.mutation_gen.get(), gen_before, "confirm replay did not bump mutation generation");
+}
+
 
 
 // ---------- Failure-injection atomicity proofs ----------

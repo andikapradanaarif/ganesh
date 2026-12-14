@@ -45,106 +45,98 @@ pub(crate) fn collect_alert_pairs(
     scope: &str,
     as_of_epoch: i64,
 ) -> Vec<AlertPairCapture> {
-// Superseded-premise alert pairs, pointwise in as_of and scope-safe.
-// A row valid at as_of — including a singleton stamped chain-level
-// "superseded" whose interval still CONTAINS as_of — is truth at as_of,
-// never an outdated premise. Scope rules mirror belief visibility: in
-// scoped reads only compatible rows pair; in unscoped reads rows pair
-// strictly within their durable claim_slot so a scoped belief never
-// cross-contaminates another scope's alerts. Private or revoked
-// premises are invisible here exactly as everywhere else.
-let scope_visible = |row: &FactRow| {
-    scope.is_empty() || row.scope.is_empty() || row.scope.eq_ignore_ascii_case(scope)
-};
-let active_at_asof = |row: &FactRow| {
-    valid_time_contains(row, as_of_epoch)
-        && matches!(super::truth::BeliefStatus::parse(&row.status), Some(super::truth::BeliefStatus::Active | super::truth::BeliefStatus::Conflicted | super::truth::BeliefStatus::Superseded))
-        && evidence_ok.get(&row.fact_id).copied().unwrap_or(false)
-};
-let mut active_slots: HashMap<(String, String, String), Vec<&FactRow>> = HashMap::new();
-for fact in facts.iter() {
-    if fact.slot_cardinality == "single" && scope_visible(fact) && active_at_asof(fact) {
-        active_slots.entry(logical_slot(fact)).or_default().push(fact);
-    }
-}
-let mut pairs = Vec::new();
-for fact in facts.iter() {
-    if fact.slot_cardinality != "single" || !evidence_ok.get(&fact.fact_id).copied().unwrap_or(false) {
-        continue;
-    }
-    if !scope_visible(fact) {
-        continue;
-    }
-    // Rows valid at as_of are current truth at as_of, never outdated
-    // premises — regardless of their chain-level status stamp.
-    if active_at_asof(fact) {
-        continue;
-    }
-    // Future facts are not superseded at all: their interval has not
-    // even started at as_of, so there is nothing to warn about.
-    if fact.valid_from_epoch > as_of_epoch {
-        continue;
-    }
-    let winners: Vec<&&FactRow> = active_slots
-        .get(&logical_slot(fact))
-        .map(|rows| {
-            rows.iter()
-                .filter(|row| {
-                    row.fact_id != fact.fact_id
-                        // Unscoped reads pair strictly within the durable
-                        // claim_slot: cross-scope pairings would leak one
-                        // scope's truth maintenance into another's alerts.
-                        && (!scope.is_empty() || row.claim_slot == fact.claim_slot)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // Winner selection mirrors belief dominance exactly: scope specificity
-    // breaks ties the same way resolve_visible_beliefs does, so a scoped
-    // correction sharing valid_from with the unscoped base row is the
-    // current truth in its own scope's alerts.
-    let Some(winner) = winners.iter().max_by_key(|row| (dominance_key(row, scope), row.fact_id.as_str())) else {
-        continue;
+    let scope_visible = |row: &FactRow| {
+        scope.is_empty() || row.scope.is_empty() || row.scope.eq_ignore_ascii_case(scope)
     };
-    // A premise is outdated only when its replacement is not older than
-    // the premise itself (or the row was explicitly corrected) — a
-    // future-dated belief can never retroactively supersede the past.
-    if fact.valid_from_epoch > winner.valid_from_epoch && !evaluation.corrected.contains(&fact.fact_id) {
-        continue;
+    let active_at_asof = |row: &FactRow| {
+        valid_time_contains(row, as_of_epoch)
+            && matches!(super::truth::BeliefStatus::parse(&row.status), Some(super::truth::BeliefStatus::Active | super::truth::BeliefStatus::Conflicted | super::truth::BeliefStatus::Superseded))
+            && evidence_ok.get(&row.fact_id).copied().unwrap_or(false)
+    };
+    let mut active_slots: HashMap<(String, String, String), Vec<&FactRow>> = HashMap::new();
+    for fact in facts.iter() {
+        if fact.slot_cardinality == "single" && scope_visible(fact) && active_at_asof(fact) {
+            active_slots.entry(logical_slot(fact)).or_default().push(fact);
+        }
     }
-    // A superseded row whose object identity matches the current winner
-    // is not an outdated premise — the belief content is current truth
-    // again (interrupted-validity restoration), so pairing it would cry
-    // wolf on every correct answer.
-    if super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text)
-        == super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text)
-    {
-        continue;
+    let mut pairs = Vec::new();
+    for fact in facts.iter() {
+        if fact.slot_cardinality != "single" || !evidence_ok.get(&fact.fact_id).copied().unwrap_or(false) {
+            continue;
+        }
+        if !scope_visible(fact) {
+            continue;
+        }
+        // Rows valid at as_of are current truth at as_of, never outdated
+        // premises — regardless of their chain-level status stamp.
+        if active_at_asof(fact) {
+            continue;
+        }
+        // Future facts are not superseded at all: their interval has not
+        // even started at as_of, so there is nothing to warn about.
+        if fact.valid_from_epoch > as_of_epoch {
+            continue;
+        }
+        let winners: Vec<&&FactRow> = active_slots
+            .get(&logical_slot(fact))
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.fact_id != fact.fact_id
+                            // Unscoped reads pair strictly within the durable
+                            // claim_slot: cross-scope pairings would leak one
+                            // scope's truth maintenance into another's alerts.
+                            && (!scope.is_empty() || row.claim_slot == fact.claim_slot)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Winner selection mirrors belief dominance exactly: scope specificity
+        // breaks ties the same way resolve_visible_beliefs does, so a scoped
+        // correction sharing valid_from with the unscoped base row is the
+        // current truth in its own scope's alerts.
+        let Some(winner) = winners.iter().max_by_key(|row| (dominance_key(row, scope), row.fact_id.as_str())) else {
+            continue;
+        };
+        // A premise is outdated only when its replacement is not older than
+        // the premise itself (or the row was explicitly corrected) — a
+        // future-dated belief can never retroactively supersede the past.
+        if fact.valid_from_epoch > winner.valid_from_epoch && !evaluation.corrected.contains(&fact.fact_id) {
+            continue;
+        }
+        // A superseded row whose object identity matches the current winner
+        // is not an outdated premise — the belief content is current truth
+        // again (interrupted-validity restoration), so pairing it would cry
+        // wolf on every correct answer.
+        if super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text)
+            == super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text)
+        {
+            continue;
+        }
+        let superseded_citations = fact_evidence_citations(fact, readout, eligible);
+        let current_citations = fact_evidence_citations(winner, readout, eligible);
+        if superseded_citations.is_empty() || current_citations.is_empty() {
+            continue;
+        }
+        pairs.push(AlertPairCapture {
+            superseded_fact_id: fact.fact_id.clone(),
+            subject: fact.subject_entity_id.clone(),
+            predicate: fact.predicate.clone(),
+            superseded_object: fact.object_text.clone(),
+            superseded_valid_from: fact.valid_from.clone(),
+            superseded_valid_until: Some(winner.valid_from.clone()),
+            superseded_citations,
+            current_fact_id: winner.fact_id.clone(),
+            current_object: winner.object_text.clone(),
+            current_valid_from: winner.valid_from.clone(),
+            current_citations,
+            reason: if evaluation.stale_premises.contains(&fact.fact_id) {
+                "stale_dependency".to_string()
+            } else {
+                "superseded_premise".to_string()
+            },
+        });
     }
-    let superseded_citations = fact_evidence_citations(fact, readout, eligible);
-    let current_citations = fact_evidence_citations(winner, readout, eligible);
-    if superseded_citations.is_empty() || current_citations.is_empty() {
-        continue;
-    }
-    pairs.push(AlertPairCapture {
-        superseded_fact_id: fact.fact_id.clone(),
-        subject: fact.subject_entity_id.clone(),
-        predicate: fact.predicate.clone(),
-        superseded_object: fact.object_text.clone(),
-        superseded_valid_from: fact.valid_from.clone(),
-        superseded_valid_until: Some(winner.valid_from.clone()),
-        superseded_citations,
-        current_fact_id: winner.fact_id.clone(),
-        current_object: winner.object_text.clone(),
-        current_valid_from: winner.valid_from.clone(),
-        current_citations,
-        reason: if evaluation.stale_premises.contains(&fact.fact_id) {
-            "stale_dependency".to_string()
-        } else {
-            "superseded_premise".to_string()
-        },
-    });
-}
     pairs
 }
 

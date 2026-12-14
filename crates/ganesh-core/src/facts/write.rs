@@ -54,9 +54,13 @@ pub fn resolve_or_create_entity(
 ) -> Result<String, StoreError> {
     validate_project(project)?;
     let tx = store.conn.transaction()?;
-    let (id, _) = resolve_or_create_entity_tx(&tx, project, canonical_name, aliases, entity_kind)?;
+    let (id, changed) = resolve_or_create_entity_tx(&tx, project, canonical_name, aliases, entity_kind)?;
     tx.commit()?;
-    store.note_content_mutation();
+    // A no-op resolution of an existing entity writes nothing: the mutation
+    // generation must not advance, mirroring exact-replay fact writes.
+    if changed {
+        store.note_content_mutation();
+    }
     Ok(id)
 }
 

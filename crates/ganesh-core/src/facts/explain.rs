@@ -73,7 +73,7 @@ pub fn explain_fact(
     caller_projects: &[String],
     req: &ExplainRequest,
 ) -> Result<ExplainResponse, StoreError> {
-    explain_fact_counted(store, caller_projects, req).map(|(response, _)| response)
+    explain_fact_counted(store, caller_projects, req).map(|(response, _, _)| response)
 }
 
 /// `explain_fact` with the resolution counters of its truth pipeline
@@ -84,7 +84,7 @@ pub(crate) fn explain_fact_counted(
     store: &Store,
     caller_projects: &[String],
     req: &ExplainRequest,
-) -> Result<(ExplainResponse, super::truth::ResolutionCounters), StoreError> {
+) -> Result<(ExplainResponse, super::truth::ResolutionCounters, super::truth::ResolutionCompleteness), StoreError> {
     let as_of = req.as_of.clone().unwrap_or_else(crate::types::now_iso);
     if !crate::types::valid_calendar_date(&as_of) {
         return Err(super::invalid_fact(format!("as_of must be YYYY-MM-DD, got {as_of:?}")));
@@ -142,18 +142,22 @@ pub(crate) fn explain_fact_counted(
     // shared by the closure, edge evaluation and the diagnostic report.
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
     let all_edges = &edge_snapshot.rows;
+    let mut closure_completeness = super::truth::ResolutionCompleteness::Complete;
     let mut facts = if initial_slots.is_empty() {
         Vec::new()
     } else {
-        expand_slots_with_edge_closure(store, initial_slots, all_edges)?.0
+        let (rows, completeness) = expand_slots_with_edge_closure(store, initial_slots, all_edges)?;
+        closure_completeness = completeness;
+        rows
     };
 
     // Truth is computed over EXACTLY the shared closure slice — the same
     // rows profiles evaluate — so explain can never disagree with profile or
     // search truth. Diagnostic-only 1-hop endpoints are loaded strictly
     // AFTER evaluation below and never join this slice.
-    let truth = super::truth::resolve_truth(store, &mut facts, &eligible, as_of_epoch, &scope, &edge_snapshot)?;
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, &scope, &edge_snapshot, closure_completeness)?;
     let counters = truth.counters;
+    let completeness = truth.completeness;
     let readout = truth.readout;
     let alert_pairs = truth.alert_pairs;
     let retractions = readout.retractions.clone();
@@ -206,7 +210,7 @@ pub(crate) fn explain_fact_counted(
         None
     };
     let Some(fact) = target else {
-        return Ok((not_found(&as_of), counters));
+        return Ok((not_found(&as_of), counters, completeness));
     };
 
     // Oracle boundary: anything the caller cannot see is indistinguishable
@@ -214,7 +218,7 @@ pub(crate) fn explain_fact_counted(
     let owned = caller_projects.iter().any(|p| p == &fact.project);
     let visible_citations = super::truth::fact_evidence_citations(fact, &readout, &eligible);
     if !owned && visible_citations.is_empty() {
-        return Ok((not_found(&as_of), counters));
+        return Ok((not_found(&as_of), counters, completeness));
     }
 
     // Scoped-overlay dominance: exact parity with search and profiles — the
@@ -451,5 +455,5 @@ pub(crate) fn explain_fact_counted(
         edges: edge_reports,
         stale_premise_alerts: alerts,
         ranking_bias: bias,
-    }, counters))
+    }, counters, completeness))
 }

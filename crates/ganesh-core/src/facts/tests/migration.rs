@@ -218,3 +218,60 @@ fn legacy_backfill_preserves_per_revision_tags_without_resurrection() {
     assert_eq!(visible_tags(&store), vec!["art", "music"], "tagged merge union without resurrection");
 }
 
+/// Reopening regression: a legacy assertion-free singleton durably closed
+/// (and tier-archived) by a newer assertion-backed singleton in the same
+/// slot must flip back to `staleness_tier == "hot"` when revocation of the
+/// newer revision reopens its interval in projection — the row participates
+/// in the recomputed singleton slot through the legacy fallback, so tier
+/// reconciliation must cover it even though it carries no assertion rows.
+#[test]
+fn legacy_singleton_reopened_by_revocation_reconciles_back_to_hot() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ro1", "cities", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("ro2", "cities", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+    let (p1, t1) = passage(&store, "ro1");
+    let (p2, t2) = passage(&store, "ro2");
+    // Legacy singleton written in January, assertions stripped to the
+    // pre-M3.6-C durable shape.
+    let legacy_id = upsert_fact(&mut store, &spec("ro-legacy", "Paris", "single", "2026-01-01",
+        vec![support(&p1, &t1, "Paris")])).unwrap().fact_id;
+    store.conn.execute(
+        "DELETE FROM fact_support_groups WHERE assertion_id IN (SELECT assertion_id FROM fact_assertions WHERE fact_id = ?1)",
+        params![legacy_id]).unwrap();
+    store.conn.execute("DELETE FROM fact_assertions WHERE fact_id = ?1", params![legacy_id]).unwrap();
+    // The newer assertion-backed singleton closes the legacy row durably:
+    // write-time supersession sets valid_until AND archives the tier.
+    upsert_fact(&mut store, &spec("ro-newer", "Berlin", "single", "2026-02-01",
+        vec![support(&p2, &t2, "Berlin")])).unwrap();
+    let (closed_until, closed_tier): (Option<String>, String) = store.conn.query_row(
+        "SELECT valid_until, staleness_tier FROM facts WHERE fact_id = ?1", params![legacy_id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(closed_until.is_some(), "newer singleton durably closes the legacy row: {closed_until:?}");
+    assert_eq!(closed_tier, "archived", "write-time closing archives the legacy tier");
+
+    // Revoking the newer revision reopens the legacy interval in projection.
+    revoke(&store, "ro2", "alpha").unwrap();
+
+    // Default non-archived search returns the reopened legacy singleton.
+    let out = search_facts(&store, &projects(), "Alice lives_in", "2026-03-01", "", false, 10).unwrap();
+    assert_eq!(out.status, "ok", "reopened legacy singleton is visible: {out:?}");
+    assert!(out.facts.iter().any(|h| h.object == "Paris" && h.fact_id == legacy_id),
+        "legacy Paris row surfaces by default: {:?}", out.facts.iter().map(|h| (&h.object, &h.status)).collect::<Vec<_>>());
+    // The tier reconciled back to hot inside the resolution: an archived row
+    // would have been invisible to the default read above — prove the
+    // mechanism directly through the resolved belief rows.
+    let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-03-01", "").unwrap();
+    let as_of_epoch = unix_seconds_from_iso("2026-03-01").unwrap();
+    let mut facts = crate::facts::query::load_all_facts(&store).unwrap();
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
+    let truth = crate::facts::truth::resolve_truth(&store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
+    let legacy_row = facts.iter().find(|f| f.fact_id == legacy_id).expect("legacy row present");
+    assert_eq!(legacy_row.staleness_tier, "hot", "reopened legacy singleton reconciles back to hot");
+    assert!(legacy_row.valid_until_epoch.is_none(), "interval reopened");
+    assert!(truth.beliefs.iter().any(|b| b.fact.fact_id == legacy_id), "reopened row resolves as a visible belief");
+
+    // Entity profiles (default non-archived) surface it as well.
+    let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "Where does Alice live?", "2026-03-01", "", false, 80).unwrap();
+    assert_eq!(profiles.status, "ok");
+    let rendered = serde_json::to_string(&profiles).unwrap_or_default();
+    assert!(rendered.contains("Paris"), "profile surfaces the reopened legacy belief: {rendered}");
+}

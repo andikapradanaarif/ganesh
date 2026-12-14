@@ -277,4 +277,3 @@ pub(crate) fn certify_fact_embedding_watermark_tx(conn: &Connection) -> Result<(
     }
     Ok(())
 }
-
