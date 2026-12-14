@@ -156,6 +156,7 @@ pub(crate) fn upsert_fact_edge_tx(tx: &rusqlite::Connection, spec: &FactEdgeSpec
 /// applied at evaluation time; the durable set itself is project-scoped and
 /// never crosses projects because writes reject cross-project endpoints.
 pub(crate) fn load_fact_edges(store: &Store) -> Result<Vec<FactEdgeRow>, StoreError> {
+    store.edge_scans.set(store.edge_scans.get() + 1);
     let mut stmt = store.conn.prepare(
         "SELECT edge_id, project, from_fact_id, to_fact_id, edge_type, revision FROM fact_edges ORDER BY edge_id"
     )?;
@@ -190,6 +191,11 @@ pub(crate) struct EdgeEvaluation {
     /// is identical either way — oscillating nodes already degrade to
     /// needs_recheck fail-closed — this flag only makes the halt observable.
     pub non_convergent: bool,
+    /// True when any dependency subgraph exceeded the depth budget. Pure
+    /// resolution observability — the degraded statuses are already applied.
+    pub depth_exceeded: bool,
+    /// True when any dependency subgraph exceeded the breadth budget.
+    pub breadth_exceeded: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -236,6 +242,11 @@ struct EvalCtx<'a> {
     facts: HashMap<String, &'a FactRow>,
     evidence_ok: &'a HashMap<String, bool>,
     as_of_epoch: i64,
+    /// Fail-closed uncertainty surface: facts whose correction or
+    /// contradiction contribution cannot be determined because a resolution
+    /// budget truncated the closure. They are never active premises, never
+    /// suppress anything, and their own effective status is unverifiable.
+    uncertain: &'a HashSet<String>,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -389,6 +400,11 @@ struct DepEval {
     /// Per-fact depends_on status for active non-corrected nodes only.
     status: HashMap<String, NodeStatus>,
     stale_premises: HashSet<String>,
+    /// True when any node's dependency subgraph exceeded the depth budget —
+    /// resolution observability only, never an input to truth.
+    depth_exceeded: bool,
+    /// True when any node's dependency subgraph exceeded the breadth budget.
+    breadth_exceeded: bool,
 }
 
 /// Evaluate `depends_on` over the active-at-as_of (and non-corrected)
@@ -410,7 +426,7 @@ struct DepEval {
 ///   one another; degradation is per-node exact: a node is unverifiable iff
 ///   ITS OWN subgraph exceeds MAX_EDGE_DEPTH or MAX_EDGE_VISITED.
 fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet<String>) -> DepEval {
-    let is_active = |id: &str| ctx.active_at(id) && !corrected.contains(id);
+    let is_active = |id: &str| ctx.active_at(id) && !corrected.contains(id) && !ctx.uncertain.contains(id);
 
     // Active winners per logical slot over the same node set the subgraph
     // uses — a corrected or inactive row is never a current winner.
@@ -611,6 +627,8 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
     // is over budget on its own.
     let mut status: HashMap<String, NodeStatus> = HashMap::new();
     let mut stale_premises = HashSet::new();
+    let mut depth_exceeded = false;
+    let mut breadth_exceeded = false;
     for (idx, members) in sccs.iter().enumerate() {
         for member in members {
             let mut node_status = scc_quality[idx].as_status();
@@ -620,11 +638,15 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
                 // keep their conflicted status (they are the unsettled
                 // truth, not victims of it).
                 let intra_conflicted = scc_intra_conflicted[idx] && !conflicted.contains(*member);
+                if scc_depth[idx] > MAX_EDGE_DEPTH {
+                    depth_exceeded = true;
+                }
                 if intra_conflicted || scc_depth[idx] > MAX_EDGE_DEPTH {
                     node_status = NodeStatus::NeedsRecheck;
                 } else {
                     let reachable = reachable_count(&adj, &externals, member);
                     if reachable > MAX_EDGE_VISITED {
+                        breadth_exceeded = true;
                         node_status = NodeStatus::NeedsRecheck;
                     }
                 }
@@ -645,7 +667,7 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
             }
         }
     }
-    DepEval { status, stale_premises }
+    DepEval { status, stale_premises, depth_exceeded, breadth_exceeded }
 }
 
 /// Distinct nodes reachable from `root` through depends_on edges, computed
@@ -765,10 +787,11 @@ fn compute_contradicted(
 ///    effectively active (active at as_of, uncorrected, neither
 ///    needs_recheck nor stale_dependency).
 pub(crate) fn evaluate_edges(
-    edges: &[FactEdgeRow],
+    edges: &[&FactEdgeRow],
     facts: &[FactRow],
     evidence_ok: &HashMap<String, bool>,
     as_of_epoch: i64,
+    unloaded_neighbors: &HashSet<String>,
 ) -> EdgeEvaluation {
     let fact_index: HashMap<String, &FactRow> = facts.iter().map(|f| (f.fact_id.clone(), f)).collect();
     let mut depends_on_by_from: HashMap<&str, Vec<&FactEdgeRow>> = HashMap::new();
@@ -782,7 +805,50 @@ pub(crate) fn evaluate_edges(
             _ => {}
         }
     }
-    let ctx = EvalCtx { depends_on_by_from, corrects_edges, contradicts_edges, facts: fact_index, evidence_ok, as_of_epoch };
+    // Fail-closed uncertainty propagation over the VALID edge set: missing
+    // graph information must never allow a corrected or contradicted belief
+    // to remain active. Seeds are the closure-truncated neighbors; the
+    // fixed point propagates forward across corrects (a corrector whose own
+    // status is unverifiable cannot verify its target's suppression) and
+    // symmetrically across contradicts. Facts outside the affected
+    // component — disconnected or reached only through depends_on — are
+    // never touched: depends_on truncation already degrades fail-closed
+    // through ordinary dependency evaluation.
+    let mut uncertain: HashSet<String> = unloaded_neighbors.clone();
+    {
+        let corrects_pairs: Vec<(&str, &str)> = edges
+            .iter()
+            .filter(|e| e.edge_type == "corrects")
+            .map(|e| (e.from_fact_id.as_str(), e.to_fact_id.as_str()))
+            .collect();
+        let contradicts_pairs: Vec<(&str, &str)> = edges
+            .iter()
+            .filter(|e| e.edge_type == "contradicts")
+            .map(|e| (e.from_fact_id.as_str(), e.to_fact_id.as_str()))
+            .collect();
+        loop {
+            let before = uncertain.len();
+            for (from, to) in &corrects_pairs {
+                if uncertain.contains(*from) && !uncertain.contains(*to) {
+                    uncertain.insert((*to).to_string());
+                }
+            }
+            for (from, to) in &contradicts_pairs {
+                let f = uncertain.contains(*from);
+                let t = uncertain.contains(*to);
+                if f && !t {
+                    uncertain.insert((*to).to_string());
+                }
+                if t && !f {
+                    uncertain.insert((*from).to_string());
+                }
+            }
+            if uncertain.len() == before {
+                break;
+            }
+        }
+    }
+    let ctx = EvalCtx { depends_on_by_from, corrects_edges, contradicts_edges, facts: fact_index, evidence_ok, as_of_epoch, uncertain: &uncertain };
 
     // Pre-index corrects edges by target once — the oscillation halt and
     // the per-round graph construction otherwise rescan the full edge list
@@ -821,16 +887,21 @@ pub(crate) fn evaluate_edges(
     let mut history: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
     let mut rounds = 0usize;
     let max_rounds = MAX_EDGE_DEPTH + 2;
+    let mut depth_exceeded_any = false;
+    let mut breadth_exceeded_any = false;
     let (final_status, stale_premises, final_contradicted, non_convergent) = loop {
         rounds += 1;
         let mut conflicted_input = temporal_conflicted.clone();
         conflicted_input.extend(contradicted.iter().cloned());
         let dep = eval_depends(&ctx, &corrected, &conflicted_input);
+        depth_exceeded_any |= dep.depth_exceeded;
+        breadth_exceeded_any |= dep.breadth_exceeded;
         let dep_ok = |id: &str| -> bool {
             ctx.active_at(id)
                 // A temporally conflicted fact is unsettled truth: it cannot
                 // unilaterally suppress another fact through corrects.
                 && ctx.facts.get(id).is_some_and(|fact| fact.status != "conflicted")
+                && !uncertain.contains(id)
                 && !matches!(dep.status.get(id), Some(NodeStatus::NeedsRecheck) | Some(NodeStatus::StaleDependency))
         };
 
@@ -905,6 +976,7 @@ pub(crate) fn evaluate_edges(
         let effectively_active = |id: &str| -> bool {
             ctx.active_at(id)
                 && !next.contains(id)
+                && !uncertain.contains(id)
                 && !matches!(dep.status.get(id), Some(NodeStatus::NeedsRecheck) | Some(NodeStatus::StaleDependency))
         };
         // Contradicts last within the round: both endpoints must be
@@ -959,22 +1031,40 @@ pub(crate) fn evaluate_edges(
     };
 
     let mut status_overrides = HashMap::new();
+    // Fail-closed override: every LOADED uncertain fact is unverifiable,
+    // never active — regardless of what the ordinary rounds computed for it.
+    for fact in facts {
+        if uncertain.contains(fact.fact_id.as_str()) {
+            status_overrides.insert(fact.fact_id.clone(), "needs_recheck".to_string());
+        }
+    }
     for (fact_id, status) in final_status {
         if status != NodeStatus::Active {
             status_overrides.insert(fact_id, status.as_str().to_string());
         }
     }
 
-    EdgeEvaluation { status_overrides, contradicted: final_contradicted, corrected, stale_premises, non_convergent }
+    EdgeEvaluation {
+        status_overrides,
+        contradicted: final_contradicted,
+        corrected,
+        stale_premises,
+        non_convergent,
+        depth_exceeded: depth_exceeded_any,
+        breadth_exceeded: breadth_exceeded_any,
+    }
 }
 
 /// Drop edges whose establishing revision is set but no longer eligible.
-pub(crate) fn valid_edges(
-    edges: Vec<FactEdgeRow>,
+/// Borrowing edge-validity filter: the edge table snapshot is immutable
+/// during evaluation, so neither evaluation nor diagnostics ever needs to
+/// clone the row vector — validity is a predicate over borrowed rows.
+pub(crate) fn valid_edge_refs<'a>(
+    edges: &'a [FactEdgeRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
-) -> Vec<FactEdgeRow> {
+) -> Vec<&'a FactEdgeRow> {
     edges
-        .into_iter()
+        .iter()
         .filter(|edge| edge.revision.is_empty() || eligible.contains_key(&edge.revision))
         .collect()
 }

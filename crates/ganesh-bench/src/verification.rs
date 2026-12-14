@@ -27,35 +27,76 @@ pub(crate) enum CitationCheck {
     TransportError,
 }
 
-/// Strict typed citation validation of two already-fetched payloads.
-/// Pure classification — no IO — so gate logic and unit tests share it.
-pub(crate) fn validate_citation_pair(rest: &Value, mcp: &Value, token: &str) -> CitationCheck {
-    let parse = |v: &Value| -> Option<ganesh_core::types::CitationOpen> {
-        if v.get("status").is_some() {
-            return None;
-        }
-        serde_json::from_value(v.clone()).ok()
-    };
-    let rest_open = parse(rest);
-    let mcp_open = parse(mcp);
-    if rest_open.is_none() || mcp_open.is_none() {
-        return CitationCheck::TransportError;
+/// Per-adapter outcome of one citation open, accounting each adapter
+/// independently so a healthy adapter is never blamed for its peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdapterOutcome {
+    /// Payload decoded as a sound typed `CitationOpen` echoing the token.
+    Valid,
+    /// Payload decoded but was wrong — empty identity fields or a
+    /// mismatched citation echo.
+    InvalidContent,
+    /// Fetch failure, adapter error envelope, or undecodable payload.
+    TransportError,
+}
+
+/// Classify one adapter payload independently of its peer.
+fn classify_adapter(v: &Value, token: &str) -> (AdapterOutcome, Option<ganesh_core::types::CitationOpen>) {
+    if v.get("status").is_some() {
+        return (AdapterOutcome::TransportError, None);
     }
-    let rest_open = rest_open.unwrap();
-    let mcp_open = mcp_open.unwrap();
-    let sound = |open: &ganesh_core::types::CitationOpen| {
-        open.citation == token && !open.passage_id.is_empty() && !open.revision.is_empty() && !open.text.is_empty()
+    let Ok(open) = serde_json::from_value::<ganesh_core::types::CitationOpen>(v.clone()) else {
+        return (AdapterOutcome::TransportError, None);
     };
-    if sound(&rest_open)
-        && sound(&mcp_open)
-        && rest_open.passage_id == mcp_open.passage_id
-        && rest_open.revision == mcp_open.revision
-        && rest_open.text == mcp_open.text
-    {
-        CitationCheck::Verified
+    let sound = open.citation == token && !open.passage_id.is_empty() && !open.revision.is_empty() && !open.text.is_empty();
+    if sound {
+        (AdapterOutcome::Valid, Some(open))
     } else {
-        CitationCheck::InvalidItem
+        (AdapterOutcome::InvalidContent, None)
     }
+}
+
+/// Independently accounted outcome of one citation token opened through
+/// both adapters: each adapter's own verdict plus whether the two sound
+/// payloads agree byte-for-byte on passage, revision and text.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CitationPairOutcome {
+    pub rest: AdapterOutcome,
+    pub mcp: AdapterOutcome,
+    pub identity_matches: bool,
+}
+
+impl CitationPairOutcome {
+    /// The collapsed three-way check of the pair: both adapters sound and
+    /// agreeing is Verified; ANY content failure — including both-valid
+    /// payloads that disagree — is InvalidItem; everything else is transport
+    /// interference. Content failure always dominates transport interference
+    /// because it is positive evidence about the engine.
+    pub(crate) fn check(&self) -> CitationCheck {
+        let both_valid = self.rest == AdapterOutcome::Valid && self.mcp == AdapterOutcome::Valid;
+        if both_valid && self.identity_matches {
+            CitationCheck::Verified
+        } else if self.rest == AdapterOutcome::InvalidContent
+            || self.mcp == AdapterOutcome::InvalidContent
+            || (both_valid && !self.identity_matches)
+        {
+            CitationCheck::InvalidItem
+        } else {
+            CitationCheck::TransportError
+        }
+    }
+}
+
+/// Detailed strict validation of two already-fetched payloads, accounting
+/// each adapter independently. Pure classification — no IO.
+pub(crate) fn validate_citation_pair_detailed(rest: &Value, mcp: &Value, token: &str) -> CitationPairOutcome {
+    let (rest_outcome, rest_open) = classify_adapter(rest, token);
+    let (mcp_outcome, mcp_open) = classify_adapter(mcp, token);
+    let identity_matches = match (rest_open, mcp_open) {
+        (Some(r), Some(m)) => r.passage_id == m.passage_id && r.revision == m.revision && r.text == m.text,
+        _ => false,
+    };
+    CitationPairOutcome { rest: rest_outcome, mcp: mcp_outcome, identity_matches }
 }
 
 /// Fetch one citation payload over REST with the caller's credential.
@@ -74,26 +115,39 @@ fn get_citation_json(url: &str, api_key: &str) -> Result<Value, String> {
 /// Fetch one citation through both adapters exactly once each and classify
 /// the pair strictly. A REST transport failure synthesizes an error envelope,
 /// which the pair validation then classifies as a transport error.
-pub(crate) fn verify_citation_pair(rest: &str, api_key: &str, mcp: &mut Mcp, token: &str) -> CitationCheck {
+pub(crate) fn verify_citation_pair_detailed(rest: &str, api_key: &str, mcp: &mut Mcp, token: &str) -> CitationPairOutcome {
     let rest_json = get_citation_json(&format!("{rest}/v1/citations/{token}"), api_key)
         .unwrap_or(serde_json::json!({"status":"rest_error"}));
     let mcp_json = mcp.open(token);
-    validate_citation_pair(&rest_json, &mcp_json, token)
+    validate_citation_pair_detailed(&rest_json, &mcp_json, token)
 }
 
-/// Citation tokens carried on one fact row: `None` when the row carries no
-/// usable citation at all — a hard verification failure, since a surfaced
-/// belief must always cite its evidence.
-pub(crate) fn row_citation_tokens(row: &Value) -> Option<Vec<String>> {
-    let tokens: Vec<String> = row["citations"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|t| t.as_str().map(str::to_string))
-        .filter(|t| !t.is_empty())
-        .collect();
-    (!tokens.is_empty()).then_some(tokens)
+/// Strict extraction of one citation array field: well-formed tokens are
+/// kept in order, while non-string or empty-string entries count as invalid
+/// references instead of disappearing silently — a partially malformed
+/// citation array is positive evidence of engine failure.
+#[derive(Debug, Default)]
+pub(crate) struct CitationExtraction {
+    pub tokens: Vec<String>,
+    pub invalid_entries: usize,
+}
+
+/// Extract the tokens of one citation array field strictly. A missing,
+/// non-array or empty array yields zero tokens — the caller decides whether
+/// that means absent citations (a missing-citation failure) — while malformed
+/// entries inside an array always surface in `invalid_entries`.
+pub(crate) fn extract_citation_tokens(field: &Value) -> CitationExtraction {
+    let mut out = CitationExtraction::default();
+    let Some(entries) = field.as_array() else {
+        return out;
+    };
+    for entry in entries {
+        match entry.as_str() {
+            Some(token) if !token.is_empty() => out.tokens.push(token.to_string()),
+            _ => out.invalid_entries += 1,
+        }
+    }
+    out
 }
 
 /// Shared accumulation report for citation verification across a gate run,
@@ -111,6 +165,11 @@ pub(crate) struct VerificationReport {
     pub identity_matches: usize,
     pub invalid_items: usize,
     pub transport_errors: usize,
+    /// Physical adapter opens performed: one per unique token actually
+    /// fetched. Logical `citation_references` counts every emitted reference
+    /// including cache-reused ones, so on valid runs references >= items
+    /// while physical opens stay deduplicated per unique token.
+    pub adapter_open_attempts: usize,
     seen_tokens: std::collections::HashSet<String>,
 }
 
@@ -122,22 +181,71 @@ pub(crate) enum VerificationStatus {
     Incomplete,
 }
 
+/// Shared three-state gate verdict, identical across every benchmark gate:
+/// any content failure is FAIL, transport-or-decode interference without
+/// content failure is INCOMPLETE, and only a clean sweep PASSes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateVerdict {
+    Pass,
+    Fail,
+    Incomplete,
+}
+
+impl GateVerdict {
+    pub(crate) fn exit_code(self) -> i32 {
+        match self {
+            GateVerdict::Pass => 0,
+            GateVerdict::Fail => 1,
+            GateVerdict::Incomplete => 3,
+        }
+    }
+
+    pub(crate) fn status_str(self) -> &'static str {
+        match self {
+            GateVerdict::Pass => "PASS",
+            GateVerdict::Fail => "FAIL",
+            GateVerdict::Incomplete => "INCOMPLETE",
+        }
+    }
+}
+
+/// The one shared verdict computation: `content_failed` covers every engine
+/// or content regression the gate measured, while the verification status
+/// contributes citation-content failures (Fail) and transport interference
+/// (Incomplete) — content failure always dominates.
+pub(crate) fn gate_verdict(content_failed: bool, verification: VerificationStatus) -> GateVerdict {
+    if content_failed || verification == VerificationStatus::Fail {
+        GateVerdict::Fail
+    } else if verification == VerificationStatus::Incomplete {
+        GateVerdict::Incomplete
+    } else {
+        GateVerdict::Pass
+    }
+}
+
 impl VerificationReport {
     /// Record one verified reference outcome. Counts the reference and, for
     /// verified pairs, both per-adapter verification and the identity match;
     /// transport errors and content mismatches accumulate separately so the
     /// final verdict can never conflate them.
-    pub(crate) fn record(&mut self, token: &str, check: CitationCheck) {
+    /// Shared per-reference accounting: every emitted reference counts,
+    /// whether freshly opened or reused from cache.
+    fn record_reference(&mut self, token: &str, outcome: CitationPairOutcome) {
         self.citation_references += 1;
         if self.seen_tokens.insert(token.to_string()) {
             self.unique_citations += 1;
         }
-        match check {
-            CitationCheck::Verified => {
-                self.rest_verified += 1;
-                self.mcp_verified += 1;
-                self.identity_matches += 1;
-            }
+        if outcome.rest == AdapterOutcome::Valid {
+            self.rest_verified += 1;
+        }
+        if outcome.mcp == AdapterOutcome::Valid {
+            self.mcp_verified += 1;
+        }
+        if outcome.identity_matches {
+            self.identity_matches += 1;
+        }
+        match outcome.check() {
+            CitationCheck::Verified => {}
             CitationCheck::InvalidItem => {
                 self.invalid_items += 1;
             }
@@ -146,6 +254,22 @@ impl VerificationReport {
             }
         }
     }
+
+    /// Record one freshly opened reference: physical adapter attempts plus
+    /// the independently accounted per-adapter outcomes.
+    pub(crate) fn record_outcome(&mut self, token: &str, outcome: CitationPairOutcome) {
+        self.adapter_open_attempts += 2;
+        self.record_reference(token, outcome);
+    }
+
+    /// Record one logical reference served from the per-response cache of an
+    /// already-performed open: counts the reference without new adapter
+    /// attempts, so references reflect what rows actually emit while physical
+    /// opens stay deduplicated per unique token.
+    pub(crate) fn record_reference_reused(&mut self, token: &str, outcome: CitationPairOutcome) {
+        self.record_reference(token, outcome);
+    }
+
 
     /// Record one surfaced item that carries no usable citation at all.
     /// A belief or alert without evidence is positive proof of failure —
@@ -173,10 +297,18 @@ impl VerificationReport {
 mod tests {
     use super::*;
 
+    fn outcome_for(check: CitationCheck) -> CitationPairOutcome {
+        match check {
+            CitationCheck::Verified => CitationPairOutcome { rest: AdapterOutcome::Valid, mcp: AdapterOutcome::Valid, identity_matches: true },
+            CitationCheck::InvalidItem => CitationPairOutcome { rest: AdapterOutcome::Valid, mcp: AdapterOutcome::InvalidContent, identity_matches: false },
+            CitationCheck::TransportError => CitationPairOutcome { rest: AdapterOutcome::TransportError, mcp: AdapterOutcome::TransportError, identity_matches: false },
+        }
+    }
+
     fn report_with(checks: &[(&str, CitationCheck)]) -> VerificationReport {
         let mut r = VerificationReport::default();
         for (token, check) in checks {
-            r.record(token, *check);
+            r.record_outcome(token, outcome_for(*check));
         }
         r
     }

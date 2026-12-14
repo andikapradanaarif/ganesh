@@ -165,32 +165,40 @@ fn subject_rows(response: &Value, subject: &str, predicate: &str) -> Vec<Value> 
 }
 
 fn verify_citations(score: &mut Score, rest: &str, mcp: &mut Mcp, response: &Value) {
-    let mut tokens = std::collections::BTreeSet::new();
+    // Every emitted reference counts — citation_references tracks what rows
+    // actually carry — while physical adapter opens deduplicate per unique
+    // token within one response: a shared token is fetched once and every
+    // row referencing it is accounted against the same outcome.
+    let mut cache: std::collections::HashMap<String, crate::verification::CitationPairOutcome> = std::collections::HashMap::new();
     for f in response["facts"].as_array().cloned().unwrap_or_default() {
         score.verification.evidence_items += 1;
-        let row_tokens: Vec<String> = f["citations"].as_array().cloned().unwrap_or_default()
-            .iter().filter_map(|c| c.as_str()).filter(|t| !t.is_empty()).map(str::to_string).collect();
-        if row_tokens.is_empty() {
+        let extraction = crate::verification::extract_citation_tokens(&f["citations"]);
+        if extraction.tokens.is_empty() {
             // A surfaced belief without evidence is positive proof of failure.
             score.verification.record_missing_citations();
             println!("  [FAIL] fact row {} carries no citations", f["fact_id"].as_str().unwrap_or("?"));
         }
-        for t in row_tokens {
-            tokens.insert(t.to_string());
+        for _ in 0..extraction.invalid_entries {
+            score.verification.record_missing_citations();
+            println!("  [FAIL] fact row {} carries a malformed citation entry", f["fact_id"].as_str().unwrap_or("?"));
         }
-    }
-    for token in tokens {
-        score.citations_total += 1;
-        // Strict typed validation shared with the stale gate: error envelopes
-        // and decode failures are transport interference, never a pass —
-        // only sound, mutually identical typed payloads count as verified.
-        // Each token is opened exactly once per adapter, even on failure.
-        let check = crate::verification::verify_citation_pair(rest, KEY, mcp, &token);
-        score.verification.record(&token, check);
-        if check == crate::verification::CitationCheck::Verified {
-            score.citations_ok += 1;
-        } else {
-            println!("  [FAIL] citation {token} failed strict REST+MCP validation");
+        for token in extraction.tokens {
+            if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(token.clone()) {
+                // Strict typed validation shared with the stale gate: error
+                // envelopes and decode failures are transport interference,
+                // never a pass. Each unique token is opened exactly once per
+                // adapter per response, even on failure.
+                e.insert(crate::verification::verify_citation_pair_detailed(rest, KEY, mcp, &token));
+                score.verification.record_outcome(&token, cache[&token]);
+                score.citations_total += 1;
+                if cache[&token].check() == crate::verification::CitationCheck::Verified {
+                    score.citations_ok += 1;
+                } else {
+                    println!("  [FAIL] citation {token} failed strict REST+MCP validation");
+                }
+            } else {
+                score.verification.record_reference_reused(&token, cache[&token]);
+            }
         }
     }
 }
@@ -636,15 +644,12 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     }
     let parity_pct = if score.adapter_total == 0 { 0.0 } else { score.adapter_ok as f64 * 100.0 / score.adapter_total as f64 };
     all &= score.adapter_total > 0 && score.adapter_ok == score.adapter_total;
-    use crate::verification::VerificationStatus;
-    let verification_status = score.verification.status();
-    let (status_str, exit_code) = if !all || verification_status == VerificationStatus::Fail {
-        ("FAIL", 1)
-    } else if verification_status == VerificationStatus::Incomplete {
-        ("INCOMPLETE", 3)
-    } else {
-        ("PASS", 0)
-    };
+    // The shared three-state verdict, identical across every gate: content
+    // failure is FAIL, transport interference without content failure is
+    // INCOMPLETE, a clean sweep PASSes.
+    let verdict = crate::verification::gate_verdict(!all, score.verification.status());
+    let status_str = verdict.status_str();
+    let exit_code = verdict.exit_code();
     let result = json!({
         "kind": "memory-lifecycle-result.v1",
         "sessions": [10, 50, 200],
@@ -660,6 +665,7 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
             "identity_matches": score.verification.identity_matches,
             "invalid_items": score.verification.invalid_items,
             "transport_errors": score.verification.transport_errors,
+            "adapter_open_attempts": score.verification.adapter_open_attempts,
             "status": format!("{:?}", score.verification.status()).to_uppercase(),
         },
         "storage": stats,

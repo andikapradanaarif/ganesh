@@ -431,6 +431,7 @@ impl Store {
         Ok(Store {
             conn,
             mutation_gen: std::cell::Cell::new(0),
+            edge_scans: std::cell::Cell::new(0),
             eligibility_cache: std::cell::RefCell::new(Vec::new()),
             passage_count_cache: std::cell::RefCell::new(None),
             dense_cache: std::cell::RefCell::new(None),

@@ -6,7 +6,7 @@
 //! evidence written through the authenticated write surface.
 
 use crate::benchutil::{post_json, spawn_server};
-use crate::verification::{row_citation_tokens, verify_citation_pair, CitationCheck, VerificationReport};
+use crate::verification::{extract_citation_tokens, verify_citation_pair_detailed, CitationCheck, VerificationReport};
 use crate::mcpx::Mcp;
 use ganesh_core::facts::sha256_span_prefix;
 use serde_json::{json, Value};
@@ -46,66 +46,99 @@ impl Score {
         ok
     }
     /// Every citation token carried on fact rows of a search response must
-    /// resolve through both adapters.
+    /// resolve through both adapters. Returns CONTENT correctness only:
+    /// missing or malformed citation entries and content mismatches are
+    /// engine failures, while transport or decode interference is recorded
+    /// into the verification report without failing the content verdict —
+    /// it can only move the gate to INCOMPLETE, never to FAIL or PASS.
     fn verify_row_citations(&mut self, rest: &str, mcp: &mut Mcp, response: &Value) -> bool {
-        let mut all = true;
+        let mut content_ok = true;
         for row in response["facts"].as_array().cloned().unwrap_or_default() {
             self.verification.evidence_items += 1;
-            let Some(tokens) = row_citation_tokens(&row) else {
-                all = false;
+            let extraction = extract_citation_tokens(&row["citations"]);
+            if extraction.tokens.is_empty() {
+                content_ok = false;
                 self.verification.record_missing_citations();
                 println!("  [FAIL] fact row {} carries no citations", row["fact_id"].as_str().unwrap_or("?"));
-                continue;
-            };
-            for token in tokens {
-                self.citations_total += 1;
-                let check = verify_citation_pair(rest, KEY, mcp, &token);
-                self.verification.record(&token, check);
-                if check == CitationCheck::Verified {
-                    self.citations_ok += 1;
-                } else {
-                    all = false;
-                    println!("  [FAIL] row citation {token} failed strict REST+MCP validation");
-                }
             }
-        }
-        all
-    }
-
-    fn verify_alert_citations(&mut self, rest: &str, mcp: &mut Mcp, alerts: &[Value]) -> bool {
-        let mut all = true;
-        for alert in alerts {
-            self.verification.evidence_items += 1;
-            for field in ["superseded_citations", "current_citations"] {
-                let tokens: Vec<String> = alert[field]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|t| t.as_str().map(str::to_string))
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if tokens.is_empty() {
-                    all = false;
-                    self.verification.record_missing_citations();
-                    println!("  [FAIL] alert carries empty {field}");
-                    continue;
-                }
-                for token in tokens {
-                    self.citations_total += 1;
-                    let check = verify_citation_pair(rest, KEY, mcp, &token);
-                    self.verification.record(&token, check);
-                    if check == CitationCheck::Verified {
+            for _ in 0..extraction.invalid_entries {
+                content_ok = false;
+                self.verification.record_missing_citations();
+                println!("  [FAIL] fact row {} carries a malformed citation entry", row["fact_id"].as_str().unwrap_or("?"));
+            }
+            for token in extraction.tokens {
+                self.citations_total += 1;
+                let outcome = verify_citation_pair_detailed(rest, KEY, mcp, &token);
+                self.verification.record_outcome(&token, outcome);
+                match outcome.check() {
+                    CitationCheck::Verified => {
                         self.citations_ok += 1;
-                    } else {
-                        all = false;
-                        println!("  [FAIL] alert citation {token} failed strict REST+MCP validation");
+                    }
+                    CitationCheck::InvalidItem => {
+                        content_ok = false;
+                        println!("  [FAIL] row citation {token} failed strict REST+MCP validation");
+                    }
+                    CitationCheck::TransportError => {
+                        println!("  [INCOMPLETE] row citation {token} could not be verified through both adapters");
                     }
                 }
             }
         }
-        all
+        content_ok
     }
+
+    fn verify_alert_citations(&mut self, rest: &str, mcp: &mut Mcp, alerts: &[Value]) -> bool {
+        let mut content_ok = true;
+        for alert in alerts {
+            self.verification.evidence_items += 1;
+            for field in ["superseded_citations", "current_citations"] {
+                let extraction = extract_citation_tokens(&alert[field]);
+                if extraction.tokens.is_empty() {
+                    content_ok = false;
+                    self.verification.record_missing_citations();
+                    println!("  [FAIL] alert carries empty {field}");
+                    continue;
+                }
+                for _ in 0..extraction.invalid_entries {
+                    content_ok = false;
+                    self.verification.record_missing_citations();
+                    println!("  [FAIL] alert carries a malformed citation entry in {field}");
+                }
+                for token in extraction.tokens {
+                    self.citations_total += 1;
+                    let outcome = verify_citation_pair_detailed(rest, KEY, mcp, &token);
+                    self.verification.record_outcome(&token, outcome);
+                    match outcome.check() {
+                        CitationCheck::Verified => {
+                            self.citations_ok += 1;
+                        }
+                        CitationCheck::InvalidItem => {
+                            content_ok = false;
+                            println!("  [FAIL] alert citation {token} failed strict REST+MCP validation");
+                        }
+                        CitationCheck::TransportError => {
+                            println!("  [INCOMPLETE] alert citation {token} could not be verified through both adapters");
+                        }
+                    }
+                }
+            }
+        }
+        content_ok
+    }
+}
+
+/// The stale gate verdict, extracted for deterministic unit testing:
+/// content failure covers the check suite, adapter parity and citation
+/// presence; citation content-vs-transport classification lives in the
+/// shared verification report.
+pub(crate) fn stale_verdict(
+    checks_pass: bool,
+    parity_pass: bool,
+    citations_total: usize,
+    verification: &crate::verification::VerificationReport,
+) -> crate::verification::GateVerdict {
+    let content_failed = !checks_pass || !parity_pass || citations_total == 0;
+    crate::verification::gate_verdict(content_failed, verification.status())
 }
 
 pub(crate) fn get_json(url: &str) -> Result<Value, String> {
@@ -473,18 +506,11 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
     let parity_pass = score.adapter_total > 0 && score.adapter_ok == score.adapter_total;
     // Content verdicts and citation-content failures are FAIL; transport or
     // decode interference without any content mismatch is INCOMPLETE (exit 3),
-    // never PASS and never a content-FAIL — the gate verdict mirrors the
-    // shared three-state verification semantics exactly.
-    let base_ok = checks_pass && parity_pass && score.citations_total > 0;
-    let verification_status = score.verification.status();
-    use crate::verification::VerificationStatus;
-    let (status_str, exit_code) = if !base_ok || verification_status == VerificationStatus::Fail {
-        ("FAIL", 1)
-    } else if verification_status == VerificationStatus::Incomplete {
-        ("INCOMPLETE", 3)
-    } else {
-        ("PASS", 0)
-    };
+    // never PASS and never a content-FAIL — the gate verdict is the shared
+    // three-state computation, identical across every gate.
+    let verdict = stale_verdict(checks_pass, parity_pass, score.citations_total, &score.verification);
+    let status_str = verdict.status_str();
+    let exit_code = verdict.exit_code();
     let pct = |ok: usize, total: usize| if total == 0 { 0.0 } else { ok as f64 * 100.0 / total as f64 };
     let result = json!({
         "kind": "stale-result.v1",
@@ -501,6 +527,7 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
             "identity_matches": score.verification.identity_matches,
             "invalid_items": score.verification.invalid_items,
             "transport_errors": score.verification.transport_errors,
+            "adapter_open_attempts": score.verification.adapter_open_attempts,
             "status": format!("{:?}", score.verification.status()).to_uppercase(),
         },
         "provider_calls": 0,
@@ -521,7 +548,11 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verification::validate_citation_pair;
+    use crate::verification::{validate_citation_pair_detailed, AdapterOutcome, CitationCheck, GateVerdict, VerificationReport};
+
+    fn validate_citation_pair(rest: &serde_json::Value, mcp: &serde_json::Value, token: &str) -> CitationCheck {
+        validate_citation_pair_detailed(rest, mcp, token).check()
+    }
 
     fn valid_open(token: &str) -> Value {
         json!({
@@ -591,11 +622,105 @@ mod tests {
     }
 
     #[test]
-    fn row_citation_tokens_rejects_empty_citations() {
-        assert!(row_citation_tokens(&json!({"citations": []})).is_none());
-        assert!(row_citation_tokens(&json!({"citations": ["", ""]})).is_none());
-        assert!(row_citation_tokens(&json!({})).is_none());
-        let tokens = row_citation_tokens(&json!({"citations": ["tok1", "", "tok2"]})).expect("non-empty");
-        assert_eq!(tokens, vec!["tok1".to_string(), "tok2".to_string()]);
+    fn extract_citation_tokens_strictly_counts_malformed_entries() {
+        use crate::verification::extract_citation_tokens;
+        // Missing, empty or non-array fields extract zero tokens: the caller
+        // treats that as absent citations, a missing-citation failure.
+        assert!(extract_citation_tokens(&json!([])).tokens.is_empty());
+        assert!(extract_citation_tokens(&json!(null)).tokens.is_empty());
+        // Malformed entries no longer disappear silently — they count.
+        let extraction = extract_citation_tokens(&json!(["", ""]));
+        assert!(extraction.tokens.is_empty());
+        assert_eq!(extraction.invalid_entries, 2);
+        let extraction = extract_citation_tokens(&json!(["tok1", "", "tok2"]));
+        assert_eq!(extraction.tokens, vec!["tok1".to_string(), "tok2".to_string()]);
+        assert_eq!(extraction.invalid_entries, 1);
     }
+
+    fn verified_outcome() -> crate::verification::CitationPairOutcome {
+        crate::verification::CitationPairOutcome { rest: AdapterOutcome::Valid, mcp: AdapterOutcome::Valid, identity_matches: true }
+    }
+
+    fn report_with_outcomes(outcomes: &[(&str, crate::verification::CitationPairOutcome)]) -> VerificationReport {
+        let mut r = VerificationReport::default();
+        for (token, outcome) in outcomes {
+            r.record_outcome(token, *outcome);
+        }
+        r
+    }
+
+    #[test]
+    fn stale_transport_only_returns_incomplete() {
+        let transport = crate::verification::CitationPairOutcome { rest: AdapterOutcome::TransportError, mcp: AdapterOutcome::TransportError, identity_matches: false };
+        let report = report_with_outcomes(&[("t1", transport), ("t2", transport)]);
+        assert_eq!(stale_verdict(true, true, 2, &report), GateVerdict::Incomplete);
+        assert_eq!(GateVerdict::Incomplete.exit_code(), 3);
+    }
+
+    #[test]
+    fn stale_decode_only_returns_incomplete() {
+        // Decode failures classify as transport interference identically.
+        let token = "abc123";
+        let garbage = json!({"unexpected": "shape", "citation": token});
+        let outcome = validate_citation_pair_detailed(&valid_open(token), &garbage, token);
+        assert_eq!(outcome.mcp, AdapterOutcome::TransportError);
+        assert_eq!(outcome.rest, AdapterOutcome::Valid);
+        let mut report = VerificationReport::default();
+        report.record_outcome(token, outcome);
+        assert_eq!(stale_verdict(true, true, 1, &report), GateVerdict::Incomplete);
+        assert_eq!(GateVerdict::Incomplete.exit_code(), 3);
+    }
+
+    #[test]
+    fn stale_transport_plus_content_failure_returns_fail() {
+        let transport = crate::verification::CitationPairOutcome { rest: AdapterOutcome::TransportError, mcp: AdapterOutcome::TransportError, identity_matches: false };
+        let invalid = crate::verification::CitationPairOutcome { rest: AdapterOutcome::Valid, mcp: AdapterOutcome::InvalidContent, identity_matches: false };
+        let report = report_with_outcomes(&[("t1", transport), ("t2", invalid)]);
+        assert_eq!(stale_verdict(true, true, 2, &report), GateVerdict::Fail);
+        assert_eq!(GateVerdict::Fail.exit_code(), 1);
+    }
+
+    #[test]
+    fn valid_rest_failed_mcp_accounted_independently() {
+        let token = "abc123";
+        let err = json!({"status": "mcp_error", "raw": "boom"});
+        let outcome = validate_citation_pair_detailed(&valid_open(token), &err, token);
+        let mut report = VerificationReport::default();
+        report.record_outcome(token, outcome);
+        assert_eq!(report.rest_verified, 1, "REST counted independently");
+        assert_eq!(report.mcp_verified, 0);
+        assert_eq!(report.identity_matches, 0);
+        assert_eq!(report.transport_errors, 1);
+        assert_eq!(report.status(), crate::verification::VerificationStatus::Incomplete);
+    }
+
+    #[test]
+    fn both_valid_but_disagree_counted_independently() {
+        let token = "abc123";
+        let mut other = valid_open(token);
+        other["text"] = json!("Completely different text.");
+        let outcome = validate_citation_pair_detailed(&valid_open(token), &other, token);
+        let mut report = VerificationReport::default();
+        report.record_outcome(token, outcome);
+        assert_eq!(report.rest_verified, 1);
+        assert_eq!(report.mcp_verified, 1, "both adapters individually valid");
+        assert_eq!(report.identity_matches, 0);
+        assert_eq!(report.invalid_items, 1);
+        assert_eq!(report.status(), crate::verification::VerificationStatus::Fail);
+    }
+
+    #[test]
+    fn partial_citation_array_rejected() {
+        let extraction = crate::verification::extract_citation_tokens(&json!(["valid-token", "", null]));
+        assert_eq!(extraction.tokens, vec!["valid-token".to_string()]);
+        assert_eq!(extraction.invalid_entries, 2, "empty string and null count as invalid references");
+        let mut report = VerificationReport::default();
+        for _ in 0..extraction.invalid_entries {
+            report.record_missing_citations();
+        }
+        report.record_outcome("valid-token", verified_outcome());
+        assert_eq!(report.invalid_items, 2);
+        assert_eq!(report.status(), crate::verification::VerificationStatus::Fail);
+    }
+
 }

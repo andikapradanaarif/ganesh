@@ -1412,3 +1412,188 @@ fn edge_write_failure_injection_rolls_back_atomically() {
     assert!(!retried.edge_id.is_empty(), "retry succeeds after trigger drop");
     assert_eq!(count(&store, "SELECT COUNT(*) FROM fact_edges"), edges_before + 1);
 }
+
+
+
+fn install_entity_mutation_guards(store: &Store) {
+    for sql in [
+        "CREATE TRIGGER guard_entities_update BEFORE UPDATE ON entities BEGIN SELECT RAISE(ABORT, 'entities mutated'); END",
+        "CREATE TRIGGER guard_entities_insert BEFORE INSERT ON entities BEGIN SELECT RAISE(ABORT, 'entities mutated'); END",
+        "CREATE TRIGGER guard_aliases_insert BEFORE INSERT ON entity_aliases BEGIN SELECT RAISE(ABORT, 'aliases mutated'); END",
+        "CREATE TRIGGER guard_aliases_update BEFORE UPDATE ON entity_aliases BEGIN SELECT RAISE(ABORT, 'aliases mutated'); END",
+    ] {
+        store.conn.execute(sql, []).expect("install entity mutation guard");
+    }
+}
+
+
+fn drop_entity_mutation_guards(store: &Store) {
+    for name in ["guard_entities_update", "guard_entities_insert", "guard_aliases_insert", "guard_aliases_update"] {
+        store.conn.execute(&format!("DROP TRIGGER IF EXISTS {name}"), []).unwrap();
+    }
+}
+
+
+fn last_seen(store: &Store, entity_id: &str) -> String {
+    store.conn.query_row("SELECT last_seen_at FROM entities WHERE entity_id = ?1", rusqlite::params![entity_id], |r| r.get(0)).unwrap()
+}
+
+
+#[test]
+fn exact_replay_preserves_durable_entity_state() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "r1");
+    let f = spec("replay-guard", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    let first = upsert_fact(&mut store, &f).unwrap();
+    assert_eq!(first.status, "inserted");
+    let entities_before = count(&store, "SELECT COUNT(*) FROM entities");
+    let subject_seen_before = last_seen(&store, &first.subject_entity_id);
+
+    install_entity_mutation_guards(&store);
+    let gen_before = store.mutation_gen.get();
+    // The replay must succeed with zero entity writes: any UPDATE on entities
+    // or INSERT into entities/entity_aliases aborts the transaction here.
+    let replay = upsert_fact(&mut store, &f).expect("exact replay must be side-effect-free");
+    drop_entity_mutation_guards(&store);
+    assert_eq!(replay.status, "already_present");
+    assert_eq!(replay.fact_id, first.fact_id);
+    assert_eq!(replay.subject_entity_id, first.subject_entity_id);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM entities"), entities_before, "no new entities");
+    assert_eq!(last_seen(&store, &first.subject_entity_id), subject_seen_before, "last_seen_at untouched");
+    assert_eq!(store.mutation_gen.get(), gen_before, "exact replay must not advance mutation generation");
+}
+
+
+#[test]
+fn replay_after_subject_alias_becomes_ambiguous() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "r1");
+    // Establish canonical entity "Alice Smith" carrying alias "Alice".
+    let mut setup = spec("setup-canonical", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    setup.subject = "Alice Smith".into();
+    setup.subject_aliases = vec!["Alice".into()];
+    let setup_receipt = upsert_fact(&mut store, &setup).unwrap();
+    let smith_id = setup_receipt.subject_entity_id.clone();
+    // The replayed fact names subject "Alice": with exactly one alias owner
+    // it resolves to Alice Smith.
+    let mut key_fact = spec("ambiguous-subject-replay", "London", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    key_fact.subject = "Alice".into();
+    key_fact.subject_aliases = vec![];
+    key_fact.object_text = "London".into();
+    let original = upsert_fact(&mut store, &key_fact).unwrap();
+    assert_eq!(original.subject_entity_id, smith_id, "unique alias owner resolves to Alice Smith");
+    // Alias churn: a second entity now also carries alias "Alice".
+    let mut garcia = spec("setup-garcia", "Rome", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    garcia.subject = "Alice Garcia".into();
+    garcia.subject_aliases = vec!["Alice".into()];
+    upsert_fact(&mut store, &garcia).unwrap();
+    let entities_before = count(&store, "SELECT COUNT(*) FROM entities");
+
+    install_entity_mutation_guards(&store);
+    let replay = upsert_fact(&mut store, &key_fact).expect("replay survives alias ambiguity");
+    drop_entity_mutation_guards(&store);
+    assert_eq!(replay.status, "already_present");
+    assert_eq!(replay.fact_id, original.fact_id);
+    assert_eq!(replay.subject_entity_id, smith_id, "receipt echoes the stored stable attribution, not fresh ambiguous resolution");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM entities"), entities_before, "ambiguous replay creates zero entities");
+}
+
+
+#[test]
+fn replay_after_object_alias_becomes_ambiguous() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice moved to Springfield.");
+    let (pid, text) = passage(&store, "r1");
+    // Canonical object entity "Springfield Illinois" carrying alias "Springfield".
+    let mut setup = spec_scoped_object("setup-object", "Springfield Illinois", Some("Springfield Illinois"), "single", "2026-01-01", "", vec![support(&pid, &text, "Alice moved to Springfield")]);
+    setup.object_entity_aliases = vec!["Springfield".into()];
+    let setup_receipt = upsert_fact(&mut store, &setup).unwrap();
+    let illinois_id = setup_receipt.object_entity_id.clone().expect("object entity");
+    // The replayed fact names object entity "Springfield": one alias owner.
+    let mut key_fact = spec_scoped_object("ambiguous-object-replay", "Springfield", Some("Springfield"), "single", "2026-01-01", "", vec![support(&pid, &text, "Alice moved to Springfield")]);
+    key_fact.object_entity_aliases = vec![];
+    let original = upsert_fact(&mut store, &key_fact).unwrap();
+    assert_eq!(original.object_entity_id.as_deref(), Some(illinois_id.as_str()));
+    // Alias churn on the object side.
+    let mut other = spec_scoped_object("setup-object-other", "Springfield Missouri", Some("Springfield Missouri"), "single", "2026-01-01", "", vec![support(&pid, &text, "Alice moved to Springfield")]);
+    other.object_entity_aliases = vec!["Springfield".into()];
+    upsert_fact(&mut store, &other).unwrap();
+    let entities_before = count(&store, "SELECT COUNT(*) FROM entities");
+
+    install_entity_mutation_guards(&store);
+    let replay = upsert_fact(&mut store, &key_fact).expect("replay survives object alias ambiguity");
+    drop_entity_mutation_guards(&store);
+    assert_eq!(replay.status, "already_present");
+    assert_eq!(replay.object_entity_id.as_deref(), Some(illinois_id.as_str()), "object attribution stable");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM entities"), entities_before, "ambiguous object replay creates zero entities");
+}
+
+
+#[test]
+fn replay_after_additional_canonical_entities_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restart-replay.db");
+    let (first_id, first_subject, first_slot);
+    {
+        let mut store = Store::open(&path).unwrap();
+        imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (pid, text) = passage(&store, "r1");
+        let f = spec("restart-stable", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+        let first = upsert_fact(&mut store, &f).unwrap();
+        first_id = first.fact_id.clone();
+        first_subject = first.subject_entity_id.clone();
+        first_slot = first.claim_slot.clone();
+        // Entity churn: several unrelated canonical entities join the project.
+        for (key, name) in [("extra-1", "Bob"), ("extra-2", "Carol"), ("extra-3", "Alicia")] {
+            let mut extra = spec(key, "Rome", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+            extra.subject = name.into();
+            extra.subject_aliases = vec![];
+            upsert_fact(&mut store, &extra).unwrap();
+        }
+    }
+    // Reopen the store: resolution caches and in-memory state must not matter.
+    let mut store = Store::open(&path).unwrap();
+    let (pid, text) = passage(&store, "r1");
+    let f = spec("restart-stable", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    let entities_before = count(&store, "SELECT COUNT(*) FROM entities");
+    install_entity_mutation_guards(&store);
+    let replay = upsert_fact(&mut store, &f).expect("replay after restart");
+    drop_entity_mutation_guards(&store);
+    assert_eq!(replay.status, "already_present");
+    assert_eq!(replay.fact_id, first_id);
+    assert_eq!(replay.subject_entity_id, first_subject, "attribution stable across restart");
+    assert_eq!(replay.claim_slot, first_slot, "claim slot stable across restart");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM entities"), entities_before);
+}
+
+
+#[test]
+fn replay_after_enriched_merge() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("r2", "b", "alpha", "2026-01-02"), "Alice lives in Paris, confirmed.");
+    let (p1, t1) = passage(&store, "r1");
+    let (p2, t2) = passage(&store, "r2");
+    let first_spec = spec("merge-base", "Paris", "single", "2026-01-01", vec![support(&p1, &t1, "Alice lives in Paris")]);
+    let first = upsert_fact(&mut store, &first_spec).unwrap();
+    assert_eq!(first.status, "inserted");
+    // A duplicate write with additional supporting evidence folds in.
+    let dup_spec = spec("merge-enricher", "Paris", "single", "2026-01-01", vec![support(&p2, &t2, "Alice lives in Paris")]);
+    let merged = upsert_fact(&mut store, &dup_spec).unwrap();
+    assert_eq!(merged.status, "merged");
+    assert_eq!(merged.fact_id, first.fact_id);
+
+    install_entity_mutation_guards(&store);
+    // Both the original key and the merging key replay side-effect-free.
+    let replay_original = upsert_fact(&mut store, &first_spec).expect("original key replay");
+    let replay_merger = upsert_fact(&mut store, &dup_spec).expect("merging key replay");
+    drop_entity_mutation_guards(&store);
+    assert_eq!(replay_original.status, "already_present");
+    assert_eq!(replay_original.fact_id, first.fact_id);
+    assert_eq!(replay_merger.status, "already_present");
+    assert_eq!(replay_merger.fact_id, first.fact_id, "merging key maps to the folded fact");
+    assert_eq!(replay_merger.subject_entity_id, first.subject_entity_id);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1, "no duplicate resurrection");
+}

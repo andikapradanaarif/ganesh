@@ -158,6 +158,61 @@ pub(crate) fn resolve_or_create_entity_tx(
     Ok((entity_id, aliases_changed))
 }
 
+/// Read-only mirror of entity resolution: canonical-name matches use the
+/// exact same normalization and ordering as `resolve_or_create_entity_tx`,
+/// and a unique alias owner resolves identically — but nothing is ever
+/// created, `last_seen_at` is never touched, and no alias is registered.
+/// Returns `None` when resolution would have created a new entity (zero or
+/// ambiguous alias owners without an exact canonical owner), which legacy
+/// identity comparison treats as a mismatch.
+fn lookup_entity_readonly_tx(conn: &Connection, project: &str, canonical_name: &str) -> Result<Option<String>, StoreError> {
+    let display = display_name(canonical_name);
+    let canonical_norm = normalize_entity_key(&display);
+    if canonical_norm.is_empty() {
+        return Ok(None);
+    }
+    let mut canonical_matches = Vec::new();
+    let expected_id = entity_id_for(project, &canonical_norm);
+    let direct: Option<String> = conn.query_row(
+        "SELECT canonical_name FROM entities WHERE entity_id = ?1 AND project = ?2",
+        params![expected_id, project], |r| r.get(0),
+    ).optional()?;
+    if direct.is_some_and(|name| normalize_entity_key(&name) == canonical_norm) {
+        canonical_matches.push(expected_id);
+    } else {
+        let mut stmt = conn.prepare("SELECT entity_id, canonical_name FROM entities WHERE project = ?1")?;
+        let rows = stmt.query_map(params![project], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, name) = row?;
+            if normalize_entity_key(&name) == canonical_norm {
+                canonical_matches.push(id);
+            }
+        }
+    }
+    canonical_matches.sort();
+    canonical_matches.dedup();
+    if let Some(id) = canonical_matches.first() {
+        return Ok(Some(id.clone()));
+    }
+    let mut alias_matches = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT entity_id FROM entity_aliases WHERE project = ?1 AND alias_norm = ?2 ORDER BY entity_id",
+        )?;
+        let rows = stmt.query_map(params![project, canonical_norm], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            alias_matches.push(row?);
+        }
+    }
+    if alias_matches.len() == 1 {
+        Ok(Some(alias_matches[0].clone()))
+    } else {
+        Ok(None)
+    }
+}
+
 fn support_set_tx(conn: &Connection, fact_id: &str) -> Result<Vec<(String, i64, i64, String)>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT passage_id, span_start, span_end, span_digest FROM fact_supports WHERE fact_id = ?1
@@ -303,21 +358,6 @@ fn load_fact_by_key_tx(conn: &Connection, project: &str, idempotency_key: &str) 
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
     }
-}
-
-fn same_fact_identity(row: &FactRow, spec: &FactWriteSpec, subject_id: &str, object_id: Option<&str>) -> bool {
-    row.project == spec.project
-        && row.scope == spec.scope
-        && row.subject_entity_id == subject_id
-        && row.predicate == spec.predicate
-        && row.object_text == spec.object_text
-        && row.object_entity_id.as_deref() == object_id
-        && row.slot_cardinality == spec.slot_cardinality
-        && row.valid_from == spec.valid_from.as_deref().unwrap_or(&row.valid_from)
-        && row.authority == spec.authority
-        && row.extractor_id == spec.extractor_id
-        && row.tags == normalize_tags(&spec.tags)
-        && row.semantics() == normalize_fact_semantics(&spec.fact_semantics, &spec.slot_cardinality)
 }
 
 
@@ -551,14 +591,18 @@ fn duplicate_match(
         // insertion order must not decide which one absorbs the other.
         if semantics != row.semantics() { return false; }
         if row.valid_from_epoch == valid_from_epoch { return true; }
-        row.valid_until_epoch.is_none() && match (semantics, row.semantics()) {
-            (a, b) if super::truth::FactSemantics::parse(a) == Some(super::truth::FactSemantics::Membership)
-                && super::truth::FactSemantics::parse(b) == Some(super::truth::FactSemantics::Membership) => true,
+        row.valid_until_epoch.is_none() && match (
+            super::truth::FactSemantics::parse(semantics),
+            super::truth::FactSemantics::parse(row.semantics()),
+        ) {
+            (Some(super::truth::FactSemantics::Membership), Some(super::truth::FactSemantics::Membership)) => true,
             // Singleton reconfirmation merges only into an unambiguous active
             // row. Agreeing with one side of an open conflict must instead
             // insert a new valid-time boundary, letting the timeline close
             // the conflict at that instant rather than reinforcing it forever.
-            ("state", "state") => row.status == "active" && valid_from_epoch > row.valid_from_epoch,
+            (Some(super::truth::FactSemantics::State), Some(super::truth::FactSemantics::State)) => {
+                row.status == "active" && valid_from_epoch > row.valid_from_epoch
+            }
             _ => false,
         }
     };
@@ -930,6 +974,84 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
 
     let fact_id = fact_id_for(&spec.project, &spec.idempotency_key);
     let now = crate::types::now_rfc3339();
+
+    // Idempotency fast paths run before ANY entity mutation or neural
+    // inference: an exact replay is pure read-only SQL plus at most the
+    // receipt-table backfill. The receipt echoes the STORED fact row's stable
+    // entity attribution, so a replay is bit-identical even after later alias
+    // or entity churn would resolve the same names differently.
+    if let Some((mapped_fact_id, expected_hash)) = load_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key)? {
+        let stored_supports = support_set_tx(tx, &mapped_fact_id)?;
+        if expected_hash != payload_hash || !supports_subset(&stored_supports, &input_supports) {
+            return Err(invalid_fact_conflict(format!(
+                "idempotency_key {:?} already exists with different fact payload",
+                spec.idempotency_key
+            )));
+        }
+        // Facts are never hard-deleted, so a mapped row always exists; a
+        // missing row is a corruption invariant violation, never silently
+        // reinterpreted as a fresh write.
+        let existing = load_fact_tx(tx, &mapped_fact_id)?
+            .ok_or_else(|| invalid_fact(format!(
+                "idempotency_key {:?} maps to missing fact row {mapped_fact_id}",
+                spec.idempotency_key
+            )))?;
+        return Ok((FactWriteReceipt {
+            status: "already_present".to_string(),
+            fact_id: existing.fact_id,
+            idempotency_key: spec.idempotency_key.clone(),
+            subject_entity_id: existing.subject_entity_id,
+            object_entity_id: existing.object_entity_id,
+            claim_slot: existing.claim_slot,
+        }, MutationEffects::UNCHANGED));
+    }
+    // Compatibility with rows written before the separate receipt table
+    // existed: exact original writes may still be looked up from facts itself.
+    // Identity comparison is read-only — a mirror of entity resolution that
+    // never creates entities, never touches last_seen_at, and never registers
+    // aliases — because this path also runs before any entity mutation.
+    // The subset check is deliberate — later duplicate folds may have added
+    // supports without making the original replay a different write.
+    if let Some(existing) = load_fact_by_key_tx(tx, &spec.project, &spec.idempotency_key)? {
+        let readonly_subject = lookup_entity_readonly_tx(tx, &spec.project, &spec.subject)?;
+        let readonly_object = match spec.object_entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => lookup_entity_readonly_tx(tx, &spec.project, name)?,
+            None => None,
+        };
+        let stored_supports = support_set_tx(tx, &existing.fact_id)?;
+        let identity_matches = existing.fact_id == fact_id
+            && readonly_subject.as_deref() == Some(existing.subject_entity_id.as_str())
+            && readonly_object.as_deref() == existing.object_entity_id.as_deref()
+            && existing.project == normalized_spec.project
+            && existing.scope == normalized_spec.scope
+            && existing.predicate == normalized_spec.predicate
+            && existing.object_text == normalized_spec.object_text
+            && existing.slot_cardinality == normalized_spec.slot_cardinality
+            && existing.valid_from == normalized_spec.valid_from.as_deref().unwrap_or(&existing.valid_from)
+            && existing.authority == normalized_spec.authority
+            && existing.extractor_id == normalized_spec.extractor_id
+            && existing.tags == normalize_tags(&normalized_spec.tags)
+            && existing.semantics() == normalize_fact_semantics(&normalized_spec.fact_semantics, &normalized_spec.slot_cardinality)
+            && supports_subset(&stored_supports, &input_supports);
+        if !identity_matches {
+            return Err(invalid_fact_conflict(format!(
+                "idempotency_key {:?} already exists with different fact payload",
+                spec.idempotency_key
+            )));
+        }
+        insert_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
+        return Ok((FactWriteReceipt {
+            status: "already_present".to_string(),
+            fact_id: existing.fact_id.clone(),
+            idempotency_key: spec.idempotency_key.clone(),
+            subject_entity_id: existing.subject_entity_id,
+            object_entity_id: existing.object_entity_id,
+            claim_slot: existing.claim_slot,
+        }, MutationEffects { durable_changed: true, retrieval_changed: false }));
+    }
+
+    // Genuine writes beyond this point: entity resolution mutates durable
+    // entity state exactly once per write.
     let (subject_id, subject_aliases_added) = resolve_or_create_entity_tx(
         tx,
         &spec.project,
@@ -946,52 +1068,6 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
     };
     let aliases_changed = subject_aliases_added || object_aliases_added;
     let claim_slot = format!("{}|{}|{}|{}", spec.project, subject_id, spec.predicate, spec.scope);
-
-    // Idempotency fast paths run before ANY neural inference: a replay of an
-    // already-recorded write is pure SQL. This ordering is what makes capture
-    // retries and cache replays cost zero ONNX calls per duplicate.
-    if let Some((mapped_fact_id, expected_hash)) = load_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key)? {
-        let stored_supports = support_set_tx(tx, &mapped_fact_id)?;
-        if expected_hash != payload_hash || !supports_subset(&stored_supports, &input_supports) {
-            return Err(invalid_fact_conflict(format!(
-                "idempotency_key {:?} already exists with different fact payload",
-                spec.idempotency_key
-            )));
-        }
-        return Ok((FactWriteReceipt {
-            status: "already_present".to_string(),
-            fact_id: mapped_fact_id,
-            idempotency_key: spec.idempotency_key.clone(),
-            subject_entity_id: subject_id,
-            object_entity_id: object_id,
-            claim_slot,
-        }, MutationEffects::UNCHANGED));
-    }
-    // Compatibility with rows written before the separate receipt table
-    // existed: exact original writes may still be looked up from facts itself.
-    // The subset check is deliberate — later duplicate folds may have added
-    // supports without making the original replay a different write.
-    if let Some(existing) = load_fact_by_key_tx(tx, &spec.project, &spec.idempotency_key)? {
-        let stored_supports = support_set_tx(tx, &existing.fact_id)?;
-        let identity_matches = existing.fact_id == fact_id
-            && same_fact_identity(&existing, &normalized_spec, &subject_id, object_id.as_deref())
-            && supports_subset(&stored_supports, &input_supports);
-        if !identity_matches {
-            return Err(invalid_fact_conflict(format!(
-                "idempotency_key {:?} already exists with different fact payload",
-                spec.idempotency_key
-            )));
-        }
-        insert_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
-        return Ok((FactWriteReceipt {
-            status: "already_present".to_string(),
-            fact_id: existing.fact_id,
-            idempotency_key: spec.idempotency_key.clone(),
-            subject_entity_id: subject_id,
-            object_entity_id: object_id,
-            claim_slot,
-        }, MutationEffects { durable_changed: true, retrieval_changed: false }));
-    }
 
     // Targeted confirmation: bypass lexical/dense duplicate resolution
     // entirely and merge directly into the pinned target fact. Identity is

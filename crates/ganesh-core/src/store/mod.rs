@@ -191,6 +191,11 @@ pub struct Store {
     /// same-connection half of cache validity; `PRAGMA data_version` covers
     /// mutations committed through OTHER connections.
     pub(crate) mutation_gen: std::cell::Cell<u64>,
+    /// Diagnostic scan counter for the fact-edge table: every
+    /// `load_fact_edges` call increments it, so resolution work counters
+    /// measure actual scan counts instead of assuming the single-scan
+    /// discipline. Test-only observability — never read on production paths.
+    pub(crate) edge_scans: std::cell::Cell<usize>,
     /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
     pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,
     pub(crate) eligibility_cache: std::cell::RefCell<Vec<EligibilityCacheEntry>>,

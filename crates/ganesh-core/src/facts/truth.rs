@@ -181,6 +181,18 @@ pub(crate) struct ResolutionCounters {
     pub facts_loaded: usize,
     pub slot_members_processed: usize,
     pub edges_loaded: usize,
+    /// Measured edge-table scans across the whole read, computed as the
+    /// store counter delta from before the snapshot load to the end of
+    /// resolution — an accidental second `load_fact_edges` genuinely
+    /// increments this to 2.
+    pub edge_scans: usize,
+    /// Edge rows the snapshot loaded.
+    pub edge_rows_loaded: usize,
+    /// Fact rows fed into truth resolution (closure slice or full table).
+    pub truth_rows_loaded: usize,
+    /// Diagnostic-only rows loaded strictly after evaluation — explain's
+    /// 1-hop endpoints. Never part of the truth slice.
+    pub diagnostic_rows_loaded: usize,
 }
 
 /// The durable edge table, loaded exactly once per read and shared by the
@@ -189,11 +201,17 @@ pub(crate) struct ResolutionCounters {
 /// deliberate, visible act rather than an accident.
 pub(crate) struct EdgeSnapshot {
     pub rows: Vec<super::edges::FactEdgeRow>,
+    /// The store scan counter value BEFORE this snapshot's own scan: the
+    /// delta measured at the end of resolution is the exact number of edge
+    /// scans the whole read performed — one for a properly unified read,
+    /// two or more only when a second scan genuinely happened.
+    scans_before: usize,
 }
 
 impl EdgeSnapshot {
     pub(crate) fn load(store: &Store) -> Result<Self, StoreError> {
-        Ok(Self { rows: super::edges::load_fact_edges(store)? })
+        let scans_before = store.edge_scans.get();
+        Ok(Self { rows: super::edges::load_fact_edges(store)?, scans_before })
     }
 }
 
@@ -216,14 +234,14 @@ pub(crate) struct ResolvedTruth {
     pub counters: ResolutionCounters,
 }
 
-/// One effective belief row with the post-resolution fact row owned outright.
-/// Cloning the row once per read is what releases the mutable borrow of the
-/// fact slice when `resolve_truth` returns — consumers may then freely use
-/// the post-mutation slice alongside the beliefs, exactly as they could
-/// before this pipeline was consolidated.
+/// One effective belief row as an INDEX into the post-resolution fact
+/// slice the caller already owns. Indexing releases the mutable borrow of
+/// the fact slice exactly like the previous owned clone did — consumers may
+/// freely use the post-mutation slice alongside the beliefs — but copies
+/// neither the row nor its embedding buffers.
 #[derive(Debug, Clone)]
 pub(crate) struct EffectiveBelief {
-    pub fact: FactRow,
+    pub fact_idx: usize,
     pub tags: Vec<String>,
     pub citations: Vec<String>,
     pub asserted_at: String,
@@ -243,7 +261,25 @@ pub(crate) fn resolve_truth(
     scope: &str,
     snapshot: &EdgeSnapshot,
 ) -> Result<ResolvedTruth, StoreError> {
-    resolve_truth_with_closure(store, facts, eligible, as_of_epoch, scope, snapshot, ResolutionCompleteness::Complete)
+    resolve_truth_with_closure(store, facts, eligible, as_of_epoch, scope, snapshot, &ClosureArtifacts::complete())
+}
+
+/// The closure artifacts a targeted read carries into truth resolution:
+/// how completely the closure materialized, plus the fail-closed surface of
+/// neighbors whose truth contribution is genuinely missing. Bundled as one
+/// parameter because they are always produced together by
+/// `expand_slots_with_edge_closure` — or empty together for full-table reads.
+pub(crate) struct ClosureArtifacts {
+    pub completeness: ResolutionCompleteness,
+    pub unloaded_neighbors: HashSet<String>,
+}
+
+impl ClosureArtifacts {
+    /// Full-table resolution sees the whole graph by construction: nothing
+    /// is truncated and nothing is missing.
+    pub(crate) fn complete() -> Self {
+        Self { completeness: ResolutionCompleteness::Complete, unloaded_neighbors: HashSet::new() }
+    }
 }
 
 /// `resolve_truth` for closure-narrowed reads (explain, profiles): the
@@ -257,19 +293,24 @@ pub(crate) fn resolve_truth_with_closure(
     as_of_epoch: i64,
     scope: &str,
     snapshot: &EdgeSnapshot,
-    closure_completeness: ResolutionCompleteness,
+    closure: &ClosureArtifacts,
 ) -> Result<ResolvedTruth, StoreError> {
+    let closure_completeness = closure.completeness;
+    let unloaded_neighbors = &closure.unloaded_neighbors;
     let mut counters = ResolutionCounters {
         facts_loaded: facts.len(),
+        truth_rows_loaded: facts.len(),
         edges_loaded: 1,
         ..ResolutionCounters::default()
     };
     let readout = project_assertion_state_counted(store, facts, eligible, as_of_epoch, &mut counters)?;
-    let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows)?;
+    let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows, unloaded_neighbors)?;
+    counters.edge_scans = store.edge_scans.get().saturating_sub(snapshot.scans_before);
+    counters.edge_rows_loaded = snapshot.rows.len();
     let beliefs = resolve_visible_beliefs(store, facts, eligible, as_of_epoch, scope, &readout)?
         .into_iter()
         .map(|row| EffectiveBelief {
-            fact: row.fact.clone(),
+            fact_idx: row.fact_idx,
             tags: row.tags,
             citations: row.citations,
             asserted_at: row.asserted_at,
@@ -279,11 +320,22 @@ pub(crate) fn resolve_truth_with_closure(
         beliefs,
         readout,
         alert_pairs: application.pairs,
-        completeness: closure_completeness.merge(if application.non_convergent {
-            ResolutionCompleteness::NonConvergent
-        } else {
-            ResolutionCompleteness::Complete
-        }),
+        completeness: closure_completeness
+            .merge(if application.non_convergent {
+                ResolutionCompleteness::NonConvergent
+            } else {
+                ResolutionCompleteness::Complete
+            })
+            .merge(if application.depth_exceeded {
+                ResolutionCompleteness::DepthExceeded
+            } else {
+                ResolutionCompleteness::Complete
+            })
+            .merge(if application.breadth_exceeded {
+                ResolutionCompleteness::BreadthExceeded
+            } else {
+                ResolutionCompleteness::Complete
+            }),
         counters,
     })
 }
@@ -312,6 +364,8 @@ pub(crate) fn assertion_time_for_supports(
 /// valid belief state before either applies its own display projection.
 pub(crate) struct BeliefRow<'a> {
     pub fact: &'a FactRow,
+    /// Position of this fact inside the resolution input slice.
+    pub fact_idx: usize,
     pub tags: Vec<String>,
     pub citations: Vec<String>,
     pub asserted_at: String,
@@ -1006,6 +1060,11 @@ fn evidence_ok_map(
 pub(crate) struct EdgeApplication {
     pub pairs: Vec<AlertPairCapture>,
     pub non_convergent: bool,
+    /// True when any dependency subgraph exceeded the depth budget during
+    /// evaluation — full-table resolutions merge this into completeness.
+    pub depth_exceeded: bool,
+    /// True when any dependency subgraph exceeded the breadth budget.
+    pub breadth_exceeded: bool,
 }
 
 pub(crate) fn evaluate_and_apply_edges(
@@ -1015,15 +1074,16 @@ pub(crate) fn evaluate_and_apply_edges(
     readout: &AssertionReadout,
     scope: &str,
     all_edges: &[super::edges::FactEdgeRow],
+    unloaded_neighbors: &HashSet<String>,
 ) -> Result<EdgeApplication, StoreError> {
-    let edges = super::edges::valid_edges(all_edges.to_vec(), eligible);
+    let edges = super::edges::valid_edge_refs(all_edges, eligible);
     // Retractions were already applied upstream: `project_assertion_state`
     // excluded retracted facts from eligible assertions and legacy evidence,
     // and `evidence_ok_map` treats them as evidence-free — so edge evaluation
     // here already sees a retracted premise as dead, a retracted correction
     // as inert and a retracted contradiction side as withdrawn.
     let evidence_ok = evidence_ok_map(facts, readout, eligible);
-    let evaluation = super::edges::evaluate_edges(&edges, facts, &evidence_ok, as_of_epoch);
+    let evaluation = super::edges::evaluate_edges(&edges, facts, &evidence_ok, as_of_epoch, unloaded_neighbors);
     let retractions = &readout.retractions;
 
     // Effect application order: owner retraction withdrawal, correction
@@ -1051,7 +1111,12 @@ pub(crate) fn evaluate_and_apply_edges(
     }
 
     let pairs = super::alerts::collect_alert_pairs(facts, &evidence_ok, &evaluation, readout, eligible, scope, as_of_epoch);
-    Ok(EdgeApplication { pairs, non_convergent: evaluation.non_convergent })
+    Ok(EdgeApplication {
+        pairs,
+        non_convergent: evaluation.non_convergent,
+        depth_exceeded: evaluation.depth_exceeded,
+        breadth_exceeded: evaluation.breadth_exceeded,
+    })
 }
 
 pub(crate) fn resolve_visible_beliefs<'a>(
@@ -1084,7 +1149,7 @@ pub(crate) fn resolve_visible_beliefs<'a>(
         }
     }
     let mut valid_rows: Vec<BeliefRow> = Vec::new();
-    for fact in facts {
+    for (fact_idx, fact) in facts.iter().enumerate() {
         if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
             continue;
         }
@@ -1122,6 +1187,7 @@ pub(crate) fn resolve_visible_beliefs<'a>(
             continue;
         }
         valid_rows.push(BeliefRow {
+            fact_idx,
             asserted_at: assertion_time_for_supports(&assertion_rows, eligible, &fact.valid_from),
             citations,
             tags: visible_tags.unwrap_or_else(|| {
@@ -1183,8 +1249,21 @@ pub(crate) type FactSlot = (String, String, String);
 /// fail-closed by construction: a premise whose slot could not be loaded is
 /// simply absent from the row set, so edge evaluation treats it as dead and
 /// the dependent degrades to needs_recheck — never silently active.
-pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashSet<FactSlot>, edges: &[super::edges::FactEdgeRow]) -> Result<(Vec<FactRow>, ResolutionCompleteness), StoreError> {
+/// The bounded targeted-load result: the closed fact slice, resolution
+/// completeness, and the fail-closed uncertainty surface — every fact
+/// reachable through a truth-affecting edge whose slot could NOT be loaded
+/// because a resolution budget fired. Evaluation must never treat missing
+/// graph information as absence: an unloaded correction or contradiction
+/// neighbor makes its loaded peers unverifiable rather than happily active.
+pub(crate) struct ClosureResult {
+    pub facts: Vec<FactRow>,
+    pub completeness: ResolutionCompleteness,
+    pub unloaded_neighbors: HashSet<String>,
+}
+
+pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashSet<FactSlot>, edges: &[super::edges::FactEdgeRow]) -> Result<ClosureResult, StoreError> {
     let mut completeness = ResolutionCompleteness::Complete;
+    let mut unloaded_neighbors: HashSet<String> = HashSet::new();
     let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in edges {
         match edge.edge_type.as_str() {
@@ -1249,16 +1328,24 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
     // waste in dense graphs.
     let mut loaded: HashSet<String> = HashSet::new();
     let mut loaded_slots: HashSet<FactSlot> = HashSet::new();
-    let mut visited_facts: HashSet<String> = HashSet::new();
     let mut depth_of: HashMap<String, usize> = HashMap::new();
     // Depth is a property of the SLOT, not of the individual row that
     // discovered it: every row loaded from an expanded slot inherits that
     // slot's depth, so a sibling fact sharing the slot can never reset its
     // own depth to 0 and bypass MAX_EDGE_DEPTH through slot-mate expansion.
     let mut slot_depth: HashMap<FactSlot, usize> = initial_slots.iter().map(|slot| (slot.clone(), 0usize)).collect();
+    let mut slot_facts: HashMap<FactSlot, Vec<String>> = HashMap::new();
+    // Which neighbor fact ids caused a slot to be queued: when a frontier is
+    // rejected wholesale by the breadth cap, these are exactly the unloaded
+    // neighbors the fail-closed uncertainty surface must carry.
+    let mut slot_sources: HashMap<FactSlot, Vec<String>> = HashMap::new();
     let mut expansion_loaded = 0usize;
     let mut initial_loaded = 0usize;
     let mut frontier: HashSet<FactSlot> = initial_slots;
+    // Persistent expansion worklist: a fact re-enters it whenever relaxation
+    // discovers a strictly smaller condensed depth for it, so a longer path
+    // discovered first can never block a shorter valid path.
+    let mut pending_expand: Vec<String> = Vec::new();
     let mut first_round = true;
     let slot_sql = format!("SELECT {FACT_COLUMNS} FROM facts
         WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3");
@@ -1276,6 +1363,16 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
                 .clamp(super::edges::MAX_EDGE_VISITED, 4096);
             if expansion_loaded + batch.len() > breadth_cap {
                 completeness = ResolutionCompleteness::BreadthExceeded;
+                // Every fact that routed into this rejected frontier is an
+                // unloaded neighbor: its truth contribution is missing, so
+                // nothing it corrects or contradicts may stay happily active.
+                for slot in &batch {
+                    if let Some(sources) = slot_sources.get(slot) {
+                        for fact_id in sources {
+                            unloaded_neighbors.insert(fact_id.clone());
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -1287,6 +1384,7 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
             let depth = slot_depth.get(&slot).copied().unwrap_or(0);
             for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
                 let row = row?;
+                slot_facts.entry(slot.clone()).or_default().push(row.fact_id.clone());
                 if loaded.insert(row.fact_id.clone()) {
                     depth_of
                         .entry(row.fact_id.clone())
@@ -1304,36 +1402,47 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
             initial_loaded = round_new.len();
         }
         first_round = false;
-        if round_new.is_empty() {
+        pending_expand.extend(round_new);
+        if pending_expand.is_empty() {
             continue;
         }
-        // Collect the expandable neighborhood in one batch: endpoint slot
-        // lookups are chunked IN queries, never one round-trip per neighbor.
-        // Depth is measured in CONDENSED SCC hops: intra-ring edges cost 0,
-        // so closed dependency rings of any size materialize completely at
-        // depth 0 while acyclic chains stop strictly at MAX_EDGE_DEPTH —
-        // exactly the depth semantics eval_depends enforces.
+        // Depth is measured in CONDENSED SCC hops and evaluated PER EDGE:
+        // an intra-ring edge costs 0, so a node already at MAX_EDGE_DEPTH
+        // still expands its zero-cost ring mates completely (8 + 0 = 8 is
+        // never rejected), while any edge that would push past the cap is
+        // rejected individually — and its target joins the fail-closed
+        // unloaded surface rather than silently vanishing.
         let mut neighbor_depth: HashMap<String, usize> = HashMap::new();
-        for fact_id in &round_new {
-            if !visited_facts.insert(fact_id.clone()) {
-                continue;
-            }
+        let expanding: Vec<String> = std::mem::take(&mut pending_expand);
+        for fact_id in &expanding {
             let depth = depth_of.get(fact_id).copied().unwrap_or(0);
-            if depth >= super::edges::MAX_EDGE_DEPTH {
-                if adjacency.get(fact_id.as_str()).is_some_and(|targets| !targets.is_empty())
-                    && completeness == ResolutionCompleteness::Complete
-                {
-                    completeness = ResolutionCompleteness::DepthExceeded;
-                }
-                continue;
-            }
             for neighbor in adjacency.get(fact_id.as_str()).into_iter().flatten() {
-                if visited_facts.contains(*neighbor) {
+                let next_depth = depth + condensed_step(fact_id, neighbor);
+                if next_depth > super::edges::MAX_EDGE_DEPTH {
+                    if completeness == ResolutionCompleteness::Complete {
+                        completeness = ResolutionCompleteness::DepthExceeded;
+                    }
+                    unloaded_neighbors.insert((*neighbor).to_string());
                     continue;
                 }
-                let step = condensed_step(fact_id, neighbor);
-                let entry = neighbor_depth.entry((*neighbor).to_string()).or_insert(depth + step);
-                *entry = (*entry).min(depth + step);
+                let existing = depth_of.get(*neighbor).copied();
+                match existing {
+                    None => {
+                        let entry = neighbor_depth.entry((*neighbor).to_string()).or_insert(next_depth);
+                        *entry = (*entry).min(next_depth);
+                    }
+                    Some(current) if next_depth < current => {
+                        // Relaxation: a strictly shorter condensed path
+                        // reached later re-expands the fact at its improved
+                        // depth, so discovery order can never freeze a
+                        // longer path into the closure.
+                        depth_of.insert((*neighbor).to_string(), next_depth);
+                        pending_expand.push((*neighbor).to_string());
+                        let entry = neighbor_depth.entry((*neighbor).to_string()).or_insert(next_depth);
+                        *entry = (*entry).min(next_depth);
+                    }
+                    _ => {}
+                }
             }
         }
         let mut neighbors: Vec<String> = neighbor_depth.keys().cloned().collect();
@@ -1355,17 +1464,37 @@ pub(crate) fn expand_slots_with_edge_closure(store: &Store, initial_slots: HashS
                     .and_modify(|d| *d = (*d).min(depth))
                     .or_insert(depth);
                 let slot = (project, subject, predicate);
-                slot_depth
-                    .entry(slot.clone())
-                    .and_modify(|d| *d = (*d).min(depth))
-                    .or_insert(depth);
+                // Relaxation is slot-wide: every already-loaded mate of a
+                // re-deepened slot re-expands at the improved depth too.
+                if let Some(current) = slot_depth.get(&slot).copied() {
+                    if depth < current {
+                        slot_depth.insert(slot.clone(), depth);
+                        if let Some(mates) = slot_facts.get(&slot) {
+                            for mate in mates {
+                                if depth_of.get(mate).is_some_and(|d| depth < *d) {
+                                    depth_of.insert(mate.clone(), depth);
+                                }
+                                pending_expand.push(mate.clone());
+                            }
+                        }
+                    }
+                } else {
+                    slot_depth.insert(slot.clone(), depth);
+                }
+                slot_sources.entry(slot.clone()).or_default().push(fact_id.clone());
                 frontier.insert(slot);
             }
         }
     }
+    // A neighbor that was ultimately loaded through another path carries no
+    // uncertainty: only facts whose truth contribution is genuinely absent
+    // seed the fail-closed surface.
+    for fact_id in loaded.iter() {
+        unloaded_neighbors.remove(fact_id);
+    }
     facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
     facts.dedup_by(|a, b| a.fact_id == b.fact_id);
-    Ok((facts, completeness))
+    Ok(ClosureResult { facts, completeness, unloaded_neighbors })
 }
 
 pub(crate) fn logical_slot(fact: &FactRow) -> (String, String, String) {

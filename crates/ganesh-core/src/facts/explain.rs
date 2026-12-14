@@ -9,7 +9,7 @@
 
 use crate::store::{Store, StoreError};
 
-use super::edges::valid_edges;
+use super::edges::valid_edge_refs;
 use super::feedback::bias_for;
 use super::truth::{expand_slots_with_edge_closure, project_assertion_state, valid_time_contains, FactSlot};
 use super::{fact_from_row, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
@@ -142,21 +142,24 @@ pub(crate) fn explain_fact_counted(
     // shared by the closure, edge evaluation and the diagnostic report.
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
     let all_edges = &edge_snapshot.rows;
-    let mut closure_completeness = super::truth::ResolutionCompleteness::Complete;
+    let mut closure_artifacts = super::truth::ClosureArtifacts::complete();
     let mut facts = if initial_slots.is_empty() {
         Vec::new()
     } else {
-        let (rows, completeness) = expand_slots_with_edge_closure(store, initial_slots, all_edges)?;
-        closure_completeness = completeness;
-        rows
+        let closure = expand_slots_with_edge_closure(store, initial_slots, all_edges)?;
+        closure_artifacts = super::truth::ClosureArtifacts {
+            completeness: closure.completeness,
+            unloaded_neighbors: closure.unloaded_neighbors,
+        };
+        closure.facts
     };
 
     // Truth is computed over EXACTLY the shared closure slice — the same
     // rows profiles evaluate — so explain can never disagree with profile or
     // search truth. Diagnostic-only 1-hop endpoints are loaded strictly
     // AFTER evaluation below and never join this slice.
-    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, &scope, &edge_snapshot, closure_completeness)?;
-    let counters = truth.counters;
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, &scope, &edge_snapshot, &closure_artifacts)?;
+    let mut counters = truth.counters;
     let completeness = truth.completeness;
     let readout = truth.readout;
     let alert_pairs = truth.alert_pairs;
@@ -228,7 +231,7 @@ pub(crate) fn explain_fact_counted(
     // suppressed by a scoped correction overlaying its logical slot.
     let mut dominated = false;
     if !scope.is_empty() && scope_compatible(fact) {
-        dominated = !truth.beliefs.iter().any(|row| row.fact.fact_id == fact.fact_id);
+        dominated = !truth.beliefs.iter().any(|row| facts[row.fact_idx].fact_id == fact.fact_id);
     }
 
     // Scope parity: a fact invisible in this scoped read can never explain
@@ -355,7 +358,8 @@ pub(crate) fn explain_fact_counted(
     // closure slice are loaded and projected into a SEPARATE throwaway
     // slice purely as a citation oracle, so the diagnostic report can never
     // feed back into the target's truth.
-    let edges = valid_edges(all_edges.clone(), &eligible);
+    let edges = valid_edge_refs(all_edges, &eligible);
+    let valid_edge_ids: std::collections::HashSet<&str> = edges.iter().map(|e| e.edge_id.as_str()).collect();
     let truth_ids: std::collections::HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
     let mut endpoint_ids: Vec<String> = Vec::new();
     {
@@ -379,6 +383,7 @@ pub(crate) fn explain_fact_counted(
             endpoint_facts.push(row?);
         }
     }
+    counters.diagnostic_rows_loaded = endpoint_facts.len();
     let endpoint_readout = if endpoint_facts.is_empty() {
         None
     } else {
@@ -395,7 +400,7 @@ pub(crate) fn explain_fact_counted(
     };
     let mut edge_reports = Vec::new();
     for edge in all_edges.iter().filter(|e| e.from_fact_id == fact.fact_id || e.to_fact_id == fact.fact_id) {
-        let valid = edges.iter().any(|v| v.edge_id == edge.edge_id);
+        let valid = valid_edge_ids.contains(edge.edge_id.as_str());
         let caller_edge = caller_projects.iter().any(|p| p == &edge.project);
         let shared_visible = valid
             && !endpoint_citations(&edge.from_fact_id).is_empty()

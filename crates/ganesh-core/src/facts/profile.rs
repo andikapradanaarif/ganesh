@@ -119,7 +119,7 @@ fn category_for(fact: &FactRow) -> &'static str {
 /// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[super::edges::FactEdgeRow]) -> Result<(Vec<FactRow>, super::truth::ResolutionCompleteness), StoreError> {
+fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[super::edges::FactEdgeRow]) -> Result<super::truth::ClosureResult, StoreError> {
     let mut slots = HashSet::<Slot>::new();
     let mut collect = |sql: String, args: &[&String]| -> Result<(), StoreError> {
         let mut stmt = store.conn.prepare(&sql)?;
@@ -354,17 +354,22 @@ pub fn profile_snapshot(
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
-    let (mut facts, closure_completeness) = load_slots(store, &ids, &foreign, &edge_snapshot.rows)?;
-    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &edge_snapshot, closure_completeness)?;
+    let closure = load_slots(store, &ids, &foreign, &edge_snapshot.rows)?;
+    let closure_artifacts = super::truth::ClosureArtifacts {
+        completeness: closure.completeness,
+        unloaded_neighbors: closure.unloaded_neighbors,
+    };
+    let mut facts = closure.facts;
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &edge_snapshot, &closure_artifacts)?;
     let assertion_readout = truth.readout;
     let resolved = truth.beliefs;
     let mut visible = HashMap::new();
     let mut referenced = HashSet::new();
     for row in resolved {
-        let fact = row.fact;
+        let fact = &facts[row.fact_idx];
         let dependency_inspectable = include_archived && matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency");
         if !(fact.status == "active" || dependency_inspectable || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
-            || !temporally_visible(&fact, as_of_epoch, include_archived) { continue; }
+            || !temporally_visible(fact, as_of_epoch, include_archived) { continue; }
         if !caller_projects.contains(&fact.project) {
             referenced.insert(fact.subject_entity_id.clone());
             referenced.extend(fact.object_entity_id.iter().cloned());

@@ -238,3 +238,121 @@ fn oscillating_correction_reports_non_convergent() {
     assert_eq!(RC::DepthExceeded.merge(RC::Complete), RC::DepthExceeded);
     assert_eq!(RC::Complete.merge(RC::Complete), RC::Complete);
 }
+
+
+/// Work-counter integrity (a): the measured scan counter must observe a
+/// repeated edge-table scan as exactly 2 — the measurement is real, not an
+/// assumed constant. A normal unified read scans exactly once.
+#[test]
+fn edge_scan_counter_detects_repeated_loading() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("scan-r1", "a", "alpha", "2026-01-01"), "Scan counter notes.");
+    let (pid, ptext) = passage(&store, "scan-r1");
+    let sp = support(&pid, &ptext, "Scan");
+    let f = spec_full("scan-k", "ScanEntity", "measures", "depth", "multi", "2026-01-01", vec![sp]);
+    upsert_fact(&mut store, &f).unwrap();
+
+    // Normal unified read: exactly one scan across the whole pipeline.
+    let before = store.edge_scans.get();
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
+    let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-01-15", "").unwrap();
+    let as_of_epoch = unix_seconds_from_iso("2026-01-15").unwrap();
+    let mut facts = crate::facts::query::load_all_facts(&store).unwrap();
+    let truth = crate::facts::truth::resolve_truth(&store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
+    let after = store.edge_scans.get();
+    assert_eq!(after - before, 1, "unified read scans the edge table exactly once");
+    assert_eq!(truth.counters.edge_scans, 1, "measured counter observes exactly one scan");
+    assert!(truth.counters.edge_rows_loaded == snapshot.rows.len(), "row count measured");
+
+    // A deliberate second scan inside the measured window increments to 2.
+    let before = store.edge_scans.get();
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
+    let _again = crate::facts::edges::load_fact_edges(&store).unwrap();
+    let mut facts = crate::facts::query::load_all_facts(&store).unwrap();
+    let truth = crate::facts::truth::resolve_truth(&store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
+    let after = store.edge_scans.get();
+    assert_eq!(after - before, 2, "repeated scan is real");
+    assert_eq!(truth.counters.edge_scans, 2, "measured counter exposes the accidental second scan");
+}
+
+
+/// Work-counter integrity (b): explain's diagnostic-only 1-hop endpoints are
+/// counted separately from truth rows — an un-closed related_to endpoint is
+/// loaded strictly after evaluation and lands in diagnostic_rows_loaded.
+#[test]
+fn diagnostic_endpoint_rows_are_counted() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("diag-r1", "a", "alpha", "2026-01-01"), "Diagnostic endpoint notes.");
+    let (pid, ptext) = passage(&store, "diag-r1");
+    let sp = support(&pid, &ptext, "Diagnostic");
+    let af = spec_full("diag-a", "DiagSubjectA", "knows", "fact-a", "multi", "2026-01-01", vec![sp.clone()]);
+    let a = upsert_fact(&mut store, &af).unwrap().fact_id;
+    let bf = spec_full("diag-b", "DiagSubjectB", "knows", "fact-b", "multi", "2026-01-01", vec![sp]);
+    let b = upsert_fact(&mut store, &bf).unwrap().fact_id;
+    // related_to is informational only: the closure must NOT pull the
+    // endpoint into the truth slice — it is diagnostic output purely.
+    edge(&mut store, &a, &b, "related_to");
+
+    let req = crate::facts::explain::ExplainRequest {
+        fact_id: Some(a.clone()),
+        subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    assert_eq!(counters.diagnostic_rows_loaded, 1,
+        "the un-closed related_to endpoint is exactly one diagnostic row: {counters:?}");
+    assert!(counters.truth_rows_loaded <= 2, "endpoint never joined the truth slice: {counters:?}");
+}
+
+
+/// Full-store completeness (c): full-table resolution (search's path, no
+/// closure truncation) still reports dependency-budget exhaustion — a
+/// 12-node acyclic chain trips DepthExceeded and a 300-wide dependency hub
+/// trips BreadthExceeded through the merged EdgeApplication flags.
+#[test]
+fn full_resolution_reports_dependency_exhaustion() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("full-r1", "a", "alpha", "2026-01-01"), "Full resolution notes.");
+    let (pid, ptext) = passage(&store, "full-r1");
+    let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-01-15", "").unwrap();
+    let as_of_epoch = unix_seconds_from_iso("2026-01-15").unwrap();
+
+    // Depth arm: 12-node acyclic depends_on chain exceeds MAX_EDGE_DEPTH.
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let sp = support(&pid, &ptext, "Full");
+        let f = spec_full(&format!("full-dep{i}"), &format!("FullChain{i}"), "needs",
+            &format!("stage{i}"), "multi", "2026-01-01", vec![sp]);
+        ids.push(upsert_fact(&mut store, &f).unwrap().fact_id);
+    }
+    for w in ids.windows(2) {
+        edge(&mut store, &w[0], &w[1], "depends_on");
+    }
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
+    let mut facts = crate::facts::query::load_all_facts(&store).unwrap();
+    let truth = crate::facts::truth::resolve_truth(&store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
+    assert_eq!(truth.completeness, crate::facts::truth::ResolutionCompleteness::DepthExceeded,
+        "full-table resolution observes the dependency depth budget");
+
+    // Breadth arm: one hub depending on 300 premises in independent slots —
+    // the reachable-node count trips MAX_EDGE_VISITED inside eval_depends.
+    let (_d2, mut store2) = test_store();
+    imp(&mut store2, entry("full-r2", "a", "alpha", "2026-01-01"), "Full breadth notes.");
+    let (pid2, ptext2) = passage(&store2, "full-r2");
+    let sp = support(&pid2, &ptext2, "Full");
+    let hubf = spec_full("full-hub", "FullHub", "plans", "expand", "multi", "2026-01-01", vec![sp.clone()]);
+    let hub = upsert_fact(&mut store2, &hubf).unwrap().fact_id;
+    for i in 0..300 {
+        let sp = support(&pid2, &ptext2, "Full");
+        let f = spec_full(&format!("full-p{i}"), &format!("FullPremise{i}"), "exists",
+            &format!("p{i}"), "multi", "2026-01-01", vec![sp]);
+        let premise = upsert_fact(&mut store2, &f).unwrap().fact_id;
+        edge(&mut store2, &hub, &premise, "depends_on");
+    }
+    let eligible2 = crate::store::eligible_revisions(&store2, &projects(), "2026-01-15", "").unwrap();
+    let snapshot2 = crate::facts::truth::EdgeSnapshot::load(&store2).unwrap();
+    let mut facts2 = crate::facts::query::load_all_facts(&store2).unwrap();
+    let truth2 = crate::facts::truth::resolve_truth(&store2, &mut facts2, &eligible2, as_of_epoch, "", &snapshot2).unwrap();
+    assert_eq!(truth2.completeness, crate::facts::truth::ResolutionCompleteness::BreadthExceeded,
+        "full-table resolution observes the dependency breadth budget");
+}

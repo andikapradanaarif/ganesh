@@ -1028,7 +1028,7 @@ fn slot_closure_follows_truth_edges_but_never_related_to() {
         "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![a1], |r| r.get(0)).unwrap();
     let initial: HashSet<crate::facts::truth::FactSlot> = HashSet::from([
         ("alpha".to_string(), entity_id, "lives_in".to_string())]);
-    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap().0;
+    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap().facts;
     let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
     assert!(ids.contains(&a1), "initial slot loaded");
     assert!(ids.contains(&p1), "depends_on premise loaded");
@@ -1149,7 +1149,7 @@ fn slot_siblings_inherit_expansion_depth() {
         "SELECT subject_entity_id FROM facts WHERE fact_id = ?1", params![x], |r| r.get(0)).unwrap();
     let initial: HashSet<crate::facts::truth::FactSlot> = HashSet::from([
         ("alpha".to_string(), x_entity, "chainrel".to_string())]);
-    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap().0;
+    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &crate::facts::edges::load_fact_edges(&store).unwrap()).unwrap().facts;
     let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
     assert!(ids.contains(&a1) && ids.contains(&a2), "both slot siblings load");
     assert!(ids.contains(&chain[0]), "chain head loads: depth 2");
@@ -1496,4 +1496,357 @@ fn reference_model_revoke_and_restore_transitions() {
     assert_eq!(restored.status, "merged", "fresh evidence folds into the premise fact");
     assert_eq!(reference_resolve(&facts(), &edges), vec!["active", "active"]);
     assert_eq!(explain_status(&store, &dependent, "2026-03-01"), "active", "dependent recovers with restored evidence");
+}
+
+
+/// Shared correction-hub fixture: one target fact plus `count` independent
+/// active correctors, each in its own slot, each carrying a valid corrects
+/// edge into the target. The closure breadth boundary sits exactly at 256
+/// correctors — the expansion frontier equals MAX_EDGE_VISITED there.
+fn correction_hub(store: &mut Store, pid: &str, ptext: &str, count: usize) -> (String, Vec<String>) {
+    let sp = support(pid, ptext, "Target");
+    let targetf = spec_full("hub-target", "HubTarget", "endorses", "old-plan", "multi", "2026-01-01", vec![sp]);
+    let target = upsert_fact(store, &targetf).unwrap().fact_id;
+    let mut correctors = Vec::new();
+    for i in 0..count {
+        let sp = support(pid, ptext, "Target");
+        let f = spec_full(&format!("hub-c{i}"), &format!("HubCorrector{i}"), "disproves",
+            &format!("reason{i}"), "multi", "2026-01-01", vec![sp]);
+        let corrector = upsert_fact(store, &f).unwrap().fact_id;
+        edge(store, &corrector, &target, "corrects");
+        correctors.push(corrector);
+    }
+    (target, correctors)
+}
+
+
+/// A3 exactness, below the boundary: 256 active correctors fit the breadth
+/// budget exactly, so the closure materializes all of them and correction
+/// suppression computes fully — search, profile and explain all suppress
+/// the target.
+#[test]
+fn correction_breadth_256_preserves_suppression() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cb256", "a", "alpha", "2026-01-01"), "Target correction hub evidence.");
+    let (pid, ptext) = passage(&store, "cb256");
+    let (target, _correctors) = correction_hub(&mut store, &pid, &ptext, 256);
+    assert_eq!(explain_status(&store, &target, "2026-01-15"), "superseded",
+        "256 correctors inside the budget suppress the target in explain");
+    let rows = search_facts(&store, &projects(), "old-plan", "2026-01-15", "", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == target);
+    assert!(hit.is_none_or(|h| h.status == "superseded"), "search suppresses: {:?}", hit.map(|h| h.status.as_str()));
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "HubTarget", "2026-01-15", "", false, 80).unwrap();
+    let rendered = serde_json::to_string(&prof).unwrap_or_default();
+    assert!(!rendered.contains("old-plan") || rendered.contains("superseded"),
+        "profile never presents the corrected value as active");
+}
+
+
+/// A2 fail-closed, above the boundary: the 257-wide correction frontier
+/// exceeds the breadth budget, so correction information is genuinely
+/// missing — the target must NEVER stay active on truncated evidence.
+/// Explain reports needs_recheck, the profile contracts to
+/// insufficient_context, and a disconnected unrelated entity in the same
+/// store is completely unaffected.
+#[test]
+fn correction_breadth_257_never_resurrects_target() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cb257", "a", "alpha", "2026-01-15"), "Target correction hub evidence.");
+    let (pid, ptext) = passage(&store, "cb257");
+    let (target, _correctors) = correction_hub(&mut store, &pid, &ptext, 257);
+    // Disconnected control: shares the store, shares no edges.
+    let sp = support(&pid, &ptext, "Target");
+    let controlf = spec_full("control-fact", "ControlEntity", "likes", "tea", "multi", "2026-01-01", vec![sp]);
+    let control = upsert_fact(&mut store, &controlf).unwrap().fact_id;
+
+    let explain = explain_status(&store, &target, "2026-01-15");
+    assert_eq!(explain, "needs_recheck", "truncated correction never leaves the target active: {explain}");
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "HubTarget", "2026-01-15", "", false, 80).unwrap();
+    assert_eq!(prof.status, "insufficient_context", "no active belief survives for the truncated target: {}", prof.status);
+    let rows = search_facts(&store, &projects(), "old-plan", "2026-01-15", "", false, 50).unwrap();
+    assert!(rows.facts.iter().all(|h| h.fact_id != target || h.status != "active"),
+        "search never presents the target as active: {:?}", rows.facts.iter().map(|h| (&h.fact_id, &h.status)).collect::<Vec<_>>());
+    // Independence: the disconnected control is active in every consumer.
+    assert_eq!(explain_status(&store, &control, "2026-01-15"), "active", "unaffected control stays active in explain");
+    let rows = search_facts(&store, &projects(), "tea", "2026-01-15", "", false, 50).unwrap();
+    assert!(rows.facts.iter().any(|h| h.fact_id == control && h.status == "active"), "control active in search");
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "ControlEntity", "2026-01-15", "", false, 80).unwrap();
+    assert_eq!(prof.status, "ok", "control profile unaffected: {}", prof.status);
+}
+
+
+/// A2 fail-closed for contradiction: 257 active contradictors overwhelm the
+/// closure breadth identically — the target must never read as active.
+#[test]
+fn contradiction_breadth_257_never_resurrects_target() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("xb257", "a", "alpha", "2026-01-15"), "Target contradiction hub evidence.");
+    let (pid, ptext) = passage(&store, "xb257");
+    let sp = support(&pid, &ptext, "Target");
+    let targetf = spec_full("xhub-target", "XHubTarget", "endorses", "old-plan", "multi", "2026-01-01", vec![sp]);
+    let target = upsert_fact(&mut store, &targetf).unwrap().fact_id;
+    for i in 0..257 {
+        let sp = support(&pid, &ptext, "Target");
+        let f = spec_full(&format!("xhub-c{i}"), &format!("XHubPeer{i}"), "rejects",
+            &format!("reason{i}"), "multi", "2026-01-01", vec![sp]);
+        let peer = upsert_fact(&mut store, &f).unwrap().fact_id;
+        edge(&mut store, &peer, &target, "contradicts");
+    }
+    let explain = explain_status(&store, &target, "2026-01-15");
+    assert_ne!(explain, "active", "truncated contradiction never leaves the target active: {explain}");
+    assert_eq!(explain, "needs_recheck", "fail-closed status is needs_recheck: {explain}");
+    let prof = crate::facts::profile::build_entity_profiles(&store, &projects(), "XHubTarget", "2026-01-15", "", false, 80).unwrap();
+    assert_ne!(prof.status, "ok", "profile never presents the truncated target as healthy");
+}
+
+
+/// Ring-at-depth boundary fixture: a leading acyclic depends_on chain of
+/// `chain_nodes` nodes feeding a closed 2-node dependency ring. Returns the
+/// chain head fact id (the dependent everything hangs off).
+fn chain_into_ring(store: &mut Store, pid: &str, ptext: &str, prefix: &str, chain_nodes: usize) -> String {
+    let mut ids = Vec::new();
+    for i in 0..chain_nodes {
+        let sp = support(pid, ptext, "Chain");
+        let f = spec_full(&format!("{prefix}-n{i}"), &format!("{prefix}subj{i}"), "needs",
+            &format!("stage{i}"), "multi", "2026-01-01", vec![sp]);
+        ids.push(upsert_fact(store, &f).unwrap().fact_id);
+    }
+    let mut ring_ids = Vec::new();
+    for i in 0..2 {
+        let sp = support(pid, ptext, "Chain");
+        let f = spec_full(&format!("{prefix}-ring{i}"), &format!("{prefix}ringsubj{i}"), "needs",
+            &format!("ringstage{i}"), "multi", "2026-01-01", vec![sp]);
+        ring_ids.push(upsert_fact(store, &f).unwrap().fact_id);
+    }
+    for w in ids.windows(2) {
+        edge(store, &w[0], &w[1], "depends_on");
+    }
+    edge(store, ids.last().unwrap(), &ring_ids[0], "depends_on");
+    edge(store, &ring_ids[0], &ring_ids[1], "depends_on");
+    edge(store, &ring_ids[1], &ring_ids[0], "depends_on");
+    ids[0].clone()
+}
+
+
+fn ring_consumer_statuses(store: &Store, head: &str, object: &str, subject: &str, as_of: &str) -> (String, String, String) {
+    ring_consumer_statuses_archived(store, head, object, subject, as_of, false)
+}
+
+
+/// Degraded rows are inspectable only under include_archived — the above-cap
+/// arm reads with it so needs_recheck is visible instead of merely absent.
+fn ring_consumer_statuses_archived(store: &Store, head: &str, object: &str, subject: &str, as_of: &str, include_archived: bool) -> (String, String, String) {
+    let explain = explain_status(store, head, as_of);
+    let rows = search_facts(store, &projects(), object, as_of, "", include_archived, 50).unwrap();
+    let search = rows.facts.iter().find(|h| h.fact_id == head).map(|h| h.status.clone()).unwrap_or_else(|| "<absent>".into());
+    let prof = crate::facts::profile::build_entity_profiles(store, &projects(), subject, as_of, "", false, 80).unwrap();
+    let rendered = serde_json::to_string(&prof).unwrap_or_default();
+    let profile = if prof.status != "ok" {
+        prof.status.clone()
+    } else if rendered.contains(&format!("\"{object}\"")) || rendered.contains(object) {
+        "active".to_string()
+    } else {
+        "<absent>".to_string()
+    };
+    (explain, search, profile)
+}
+
+
+/// A3 exactness below the cap: the ring closes at condensed depth 7 —
+/// strictly below the budget — so every consumer agrees active.
+#[test]
+fn dependency_ring_one_below_depth_limit() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ring-lo", "a", "alpha", "2026-01-15"), "Chain ring evidence.");
+    let (pid, ptext) = passage(&store, "ring-lo");
+    let head = chain_into_ring(&mut store, &pid, &ptext, "rlo", 7);
+    let (explain, search, profile) = ring_consumer_statuses(&store, &head, "stage0", "rlosubj0", "2026-01-15");
+    assert_eq!(explain, "active", "explain active below the cap: {explain}");
+    assert_eq!(search, "active", "search agrees: {search}");
+    assert_eq!(profile, "active", "profile agrees: {profile}");
+}
+
+
+/// A3 exactness AT the cap: the ring enters at condensed depth exactly
+/// MAX_EDGE_DEPTH — intra-ring zero-cost edges must still expand completely
+/// (8 + 0 = 8 is never rejected), so the intact ring evaluates healthy and
+/// every consumer agrees active.
+#[test]
+fn dependency_ring_exactly_at_depth_limit() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ring-eq", "a", "alpha", "2026-01-15"), "Chain ring evidence.");
+    let (pid, ptext) = passage(&store, "ring-eq");
+    let head = chain_into_ring(&mut store, &pid, &ptext, "req", 8);
+    let (explain, search, profile) = ring_consumer_statuses(&store, &head, "stage0", "reqsubj0", "2026-01-15");
+    assert_eq!(explain, "active", "explain active exactly at the cap — zero-cost ring edges expand: {explain}");
+    assert_eq!(search, "active", "search agrees: {search}");
+    assert_eq!(profile, "active", "profile agrees: {profile}");
+}
+
+
+/// A3 exactness above the cap: the ring-entering edge crosses the depth
+/// budget — the ring never materializes, the missing premise degrades the
+/// chain fail-closed, and every consumer agrees needs_recheck.
+#[test]
+fn dependency_ring_one_above_depth_limit() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ring-hi", "a", "alpha", "2026-01-15"), "Chain ring evidence.");
+    let (pid, ptext) = passage(&store, "ring-hi");
+    let head = chain_into_ring(&mut store, &pid, &ptext, "rhi", 9);
+    let (explain, search, profile) = ring_consumer_statuses_archived(&store, &head, "stage0", "rhisubj0", "2026-01-15", true);
+    assert_eq!(explain, "needs_recheck", "explain fail-closed above the cap: {explain}");
+    assert_eq!(search, "needs_recheck", "search agrees fail-closed: {search}");
+    assert!(profile != "active", "profile never presents the truncated chain as active: {profile}");
+}
+
+
+/// Full-table truth statuses exactly as search resolves them: the reference
+/// surface every closure-narrowed read must agree with.
+fn full_table_statuses(store: &Store, as_of: &str) -> std::collections::HashMap<String, String> {
+    let eligible = crate::store::eligible_revisions(store, &projects(), as_of, "").unwrap();
+    let as_of_epoch = unix_seconds_from_iso(as_of).unwrap();
+    let mut facts = crate::facts::query::load_all_facts(store).unwrap();
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(store).unwrap();
+    let _truth = crate::facts::truth::resolve_truth(store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
+    facts.iter().map(|f| (f.fact_id.clone(), f.status.clone())).collect()
+}
+
+
+/// Assert explain's closure-narrowed truth equals full-table truth for every
+/// fact — the targeted read can never disagree with the global read.
+fn assert_targeted_matches_full(store: &Store, fact_ids: &[String], as_of: &str, label: &str) {
+    let full = full_table_statuses(store, as_of);
+    for id in fact_ids {
+        let targeted = explain_status(store, id, as_of);
+        let full_status = full.get(id).map(String::as_str).unwrap_or("<missing>");
+        // Pointwise validity filtering mirrors the consumer contract exactly:
+        // rows whose interval closed before as_of are not explainable as
+        // active regardless — the comparison is over the shared effective
+        // status vocabulary.
+        assert_eq!(targeted, full_status, "{label}: targeted explain diverges from full-table truth for {id}");
+    }
+}
+
+
+/// Targeted-vs-full equivalence matrix: chains, cyclic components, boundary
+/// rings, wide corrections, mixed correction+dependency, restored premises
+/// and disconnected components must all resolve identically through the
+/// closure-narrowed explain read and the full-table search read.
+#[test]
+fn targeted_explain_matches_full_table_resolution_matrix() {
+    let as_of = "2026-01-15";
+
+    // 1. Plain acyclic chain.
+    {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("mx-chain", "a", "alpha", "2026-01-01"), "Matrix chain evidence.");
+        let (pid, ptext) = passage(&store, "mx-chain");
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let sp = support(&pid, &ptext, "Matrix");
+            let f = spec_full(&format!("mxc{i}"), &format!("MxChainSubj{i}"), "needs", &format!("stage{i}"), "multi", "2026-01-01", vec![sp]);
+            ids.push(upsert_fact(&mut store, &f).unwrap().fact_id);
+        }
+        for w in ids.windows(2) {
+            edge(&mut store, &w[0], &w[1], "depends_on");
+        }
+        assert_targeted_matches_full(&store, &ids, as_of, "chain");
+    }
+
+    // 2. Cyclic dependency component.
+    {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("mx-cyc", "a", "alpha", "2026-01-01"), "Matrix cycle evidence.");
+        let (pid, ptext) = passage(&store, "mx-cyc");
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let sp = support(&pid, &ptext, "Matrix");
+            let f = spec_full(&format!("mxcy{i}"), &format!("MxCycSubj{i}"), "needs", &format!("stage{i}"), "multi", "2026-01-01", vec![sp]);
+            ids.push(upsert_fact(&mut store, &f).unwrap().fact_id);
+        }
+        edge(&mut store, &ids[0], &ids[1], "depends_on");
+        edge(&mut store, &ids[1], &ids[2], "depends_on");
+        edge(&mut store, &ids[2], &ids[0], "depends_on");
+        assert_targeted_matches_full(&store, &ids, as_of, "cycle");
+    }
+
+    // 3. Boundary ring at the exact depth cap.
+    {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("mx-ring", "a", "alpha", "2026-01-01"), "Chain matrix ring evidence.");
+        let (pid, ptext) = passage(&store, "mx-ring");
+        let head = chain_into_ring(&mut store, &pid, &ptext, "mxr", 8);
+        let all: Vec<String> = crate::facts::query::load_all_facts(&store).unwrap().iter().map(|f| f.fact_id.clone()).collect();
+        assert!(all.contains(&head));
+        assert_targeted_matches_full(&store, &all, as_of, "boundary-ring");
+    }
+
+    // 4. Wide correction exactly inside the breadth budget.
+    {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("mx-wide", "a", "alpha", "2026-01-01"), "Target matrix correction evidence.");
+        let (pid, ptext) = passage(&store, "mx-wide");
+        let (target, correctors) = correction_hub(&mut store, &pid, &ptext, 256);
+        let mut all = correctors.clone();
+        all.push(target.clone());
+        assert_targeted_matches_full(&store, &all, as_of, "wide-correction");
+    }
+
+    // 5. Mixed correction + dependency: corrector depends on a premise;
+    // revoking the premise cascades into the correction surface.
+    {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("mx-mix", "a", "alpha", "2026-01-01"), "Matrix mixed evidence.");
+        let (pid, ptext) = passage(&store, "mx-mix");
+        let sp = support(&pid, &ptext, "Matrix");
+        let targetf = spec_full("mxm-target", "MxMixTarget", "endorses", "plan", "multi", "2026-01-01", vec![sp.clone()]);
+        let target = upsert_fact(&mut store, &targetf).unwrap().fact_id;
+        let cf = spec_full("mxm-corr", "MxMixCorrector", "disproves", "plan", "multi", "2026-01-01", vec![sp.clone()]);
+        let corrector = upsert_fact(&mut store, &cf).unwrap().fact_id;
+        let pf = spec_full("mxm-prem", "MxMixPremise", "exists", "foundation", "multi", "2026-01-01", vec![sp]);
+        let premise = upsert_fact(&mut store, &pf).unwrap().fact_id;
+        edge(&mut store, &corrector, &target, "corrects");
+        edge(&mut store, &corrector, &premise, "depends_on");
+        assert_targeted_matches_full(&store, &[target, corrector, premise], as_of, "mixed-correction-dependency");
+    }
+
+    // 6. Restored premise: superseded premise whose value currently wins its
+    // slot routes the restoration through the winner.
+    {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("mx-rest", "a", "alpha", "2026-01-01"), "Matrix restoration evidence.");
+        let (pid, ptext) = passage(&store, "mx-rest");
+        let sp = support(&pid, &ptext, "Matrix");
+        let mut old = spec_full("mxr-old", "MxRestPremise", "lives_in", "Paris", "single", "2026-01-01", vec![sp.clone()]);
+        old.subject = "MxRestPremise".into();
+        let old_id = upsert_fact(&mut store, &old).unwrap().fact_id;
+        let mut newf = spec_full("mxr-new", "MxRestPremise", "lives_in", "Paris", "single", "2026-01-03", vec![sp.clone()]);
+        newf.subject = "MxRestPremise".into();
+        let new_id = upsert_fact(&mut store, &newf).unwrap().fact_id;
+        let df = spec_full("mxr-dep", "MxRestDependent", "visits", "premise-city", "multi", "2026-01-05", vec![sp]);
+        let dependent = upsert_fact(&mut store, &df).unwrap().fact_id;
+        edge(&mut store, &dependent, &old_id, "depends_on");
+        assert_targeted_matches_full(&store, &[old_id, new_id, dependent], as_of, "restored-premise");
+    }
+
+    // 7. Disconnected components: two independent graphs share the store —
+    // neither side may perturb the other's targeted truth.
+    {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("mx-disc", "a", "alpha", "2026-01-01"), "Matrix disconnected evidence.");
+        let (pid, ptext) = passage(&store, "mx-disc");
+        let sp = support(&pid, &ptext, "Matrix");
+        let af = spec_full("mxd-a", "MxDiscA", "needs", "bval", "multi", "2026-01-01", vec![sp.clone()]);
+        let a = upsert_fact(&mut store, &af).unwrap().fact_id;
+        let bf = spec_full("mxd-b", "MxDiscB", "exists", "bthing", "multi", "2026-01-01", vec![sp.clone()]);
+        let b = upsert_fact(&mut store, &bf).unwrap().fact_id;
+        edge(&mut store, &a, &b, "depends_on");
+        // Independent correction pair sharing nothing.
+        let tf = spec_full("mxd-t", "MxDiscTarget", "endorses", "tplan", "multi", "2026-01-01", vec![sp.clone()]);
+        let t = upsert_fact(&mut store, &tf).unwrap().fact_id;
+        let cf = spec_full("mxd-c", "MxDiscCorr", "disproves", "tplan", "multi", "2026-01-01", vec![sp]);
+        let c = upsert_fact(&mut store, &cf).unwrap().fact_id;
+        edge(&mut store, &c, &t, "corrects");
+        assert_targeted_matches_full(&store, &[a, b, t, c], as_of, "disconnected");
+    }
 }

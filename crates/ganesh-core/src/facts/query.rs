@@ -329,7 +329,7 @@ pub fn fact_search_snapshot(
     let query_content_terms: HashSet<String> = query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_string).collect();
     let mut admissible = HashSet::new();
     for row in &belief_rows {
-        let fact = &row.fact;
+        let fact = &facts[row.fact_idx];
         if !temporally_visible(fact, as_of_epoch, include_archived) {
             continue;
         }
@@ -385,7 +385,7 @@ pub fn fact_search_snapshot(
     // both as wholes and as stemmed parts, symmetric with stemmed query terms.
     if !query_terms.is_empty() {
         for row in &belief_rows {
-            let fact = &row.fact;
+            let fact = &facts[row.fact_idx];
             if !admissible.contains(&fact.fact_id) || row.tags.is_empty() {
                 continue;
             }
@@ -449,11 +449,12 @@ pub fn fact_search_snapshot(
     // MiniLM rerank strings and the final hit construction, all off-lock.
     let mut ids_needed: Vec<String> = Vec::new();
     for row in &belief_rows {
-        if !admissible.contains(&row.fact.fact_id) {
+        let fact = &facts[row.fact_idx];
+        if !admissible.contains(&fact.fact_id) {
             continue;
         }
-        ids_needed.push(row.fact.subject_entity_id.clone());
-        ids_needed.extend(row.fact.object_entity_id.iter().cloned());
+        ids_needed.push(fact.subject_entity_id.clone());
+        ids_needed.extend(fact.object_entity_id.iter().cloned());
     }
     // Alert-pair subjects need display names too: a superseded premise is
     // typically NOT an admissible current fact, so without preloading here
@@ -473,8 +474,8 @@ pub fn fact_search_snapshot(
     if !query_terms.is_empty() {
         let withdrawn: Vec<&FactRow> = belief_rows
             .iter()
-            .filter(|row| admissible.contains(&row.fact.fact_id))
-            .map(|row| &row.fact)
+            .filter(|row| admissible.contains(&facts[row.fact_idx].fact_id))
+            .map(|row| &facts[row.fact_idx])
             .filter(|fact| {
                 assertion_readout
                     .facts
@@ -529,21 +530,16 @@ pub fn fact_search_snapshot(
         }
     }
 
-    let index_of: HashMap<String, usize> = facts
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.fact_id.clone(), i))
-        .collect();
     let rows = belief_rows
         .iter()
         .map(|row| OwnedVisibleRow {
-            fact_idx: index_of[&row.fact.fact_id],
+            fact_idx: row.fact_idx,
             tags: row.tags.clone(),
             citations: row.citations.clone(),
             asserted_at: row.asserted_at.clone(),
             object_enrichment_withdrawn: assertion_readout
                 .facts
-                .get(&row.fact.fact_id)
+                .get(&facts[row.fact_idx].fact_id)
                 .is_some_and(|projection| projection.object_enrichment_withdrawn),
         })
         .collect();

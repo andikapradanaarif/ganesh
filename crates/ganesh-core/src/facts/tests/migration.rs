@@ -267,7 +267,7 @@ fn legacy_singleton_reopened_by_revocation_reconciles_back_to_hot() {
     let legacy_row = facts.iter().find(|f| f.fact_id == legacy_id).expect("legacy row present");
     assert_eq!(legacy_row.staleness_tier, "hot", "reopened legacy singleton reconciles back to hot");
     assert!(legacy_row.valid_until_epoch.is_none(), "interval reopened");
-    assert!(truth.beliefs.iter().any(|b| b.fact.fact_id == legacy_id), "reopened row resolves as a visible belief");
+    assert!(truth.beliefs.iter().any(|b| facts[b.fact_idx].fact_id == legacy_id), "reopened row resolves as a visible belief");
 
     // Entity profiles (default non-archived) surface it as well.
     let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "Where does Alice live?", "2026-03-01", "", false, 80).unwrap();
