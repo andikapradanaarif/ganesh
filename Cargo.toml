@@ -1,12 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ganesh-core",
-    "crates/ganesh-server",
-    "crates/ganesh-mcp",
-    "crates/ganesh-bench",
-    "crates/ganesh-capture",
-    "crates/ganesh-corpus-tool",
+    "crates/mem-brand",
+    "crates/mem-core",
+    "crates/mem-server",
+    "crates/mem-mcp",
+    "crates/mem-bench",
+    "crates/mem-capture",
+    "crates/mem-corpus-tool",
 ]
 
 [workspace.package]

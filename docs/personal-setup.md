@@ -1,7 +1,7 @@
 # Personal daily-driver setup
 
-Run Ganesh as your own second memory: a local `ganesh-server` under
-launchd/systemd, `ganesh-mcp` wired into your coding agents, and — strictly
+Run mem as your own second memory: a local `mem-server` under
+launchd/systemd, `mem-mcp` wired into your coding agents, and — strictly
 opt-in — a nightly write-time consolidation pass. Everything on the read
 path is local and deterministic; the server never calls an external model
 provider. Consolidation is the only place an LLM may touch the system, it
@@ -12,30 +12,32 @@ same hardened tier-2 validation as any other write.
 
 ```
 cargo build --release --workspace
-install -m755 target/release/ganesh-server target/release/ganesh-capture target/release/ganesh-mcp ~/.local/bin/
+install -m755 target/release/mem-server target/release/mem-capture target/release/mem-mcp ~/.local/bin/
 ```
 
 Place the three certified INT8 ONNX model directories anywhere stable, e.g.
-`~/.ganesh/models/embedder-model/`, `~/.ganesh/models/reranker-model/`,
-`~/.ganesh/models/qa-verifier-model/` (each containing its `.onnx` weights,
+`~/.mem/models/embedder-model/`, `~/.mem/models/reranker-model/`,
+`~/.mem/models/qa-verifier-model/` (each containing its `.onnx` weights,
 tokenizer and config). Point the server at them through
-`GANESH_EMBEDDER_MODEL_DIR`, `GANESH_RERANKER_MODEL_DIR`,
-`GANESH_QA_VERIFIER_MODEL_DIR`. Without models the server still runs —
+`MEM_EMBEDDER_MODEL_DIR`, `MEM_RERANKER_MODEL_DIR`,
+`MEM_QA_VERIFIER_MODEL_DIR`. (Every `MEM_*` variable also accepts its legacy
+pre-rename `GANESH_*` spelling as a fallback, and the server accepts the
+legacy `X-Ganesh-Key` header in addition to `X-Api-Key`.) Without models the server still runs —
 retrieval degrades honestly and `/v1/health` says so — but dense recall,
 reranking and verification are weaker. Never substitute other weights for
 certified runs; substitution invalidates comparability.
 
-## 2. Bootstrap with `ganesh-capture init`
+## 2. Bootstrap with `mem-capture init`
 
 ```
-ganesh-capture init --project personal
+mem-capture init --project personal
 ```
 
 This writes, idempotently (never clobbering without `--force`):
 
-- `~/.ganesh/policy.json` — fresh random bearer keys (owner + agent), mode 0600
-- `~/.ganesh/agent.env` — `GANESH_REST_URL` / `GANESH_API_KEY` / `GANESH_SPOOL_DIR`, mode 0600
-- `~/.ganesh/spool/` — the durable capture spool
+- `~/.mem/policy.json` — fresh random bearer keys (owner + agent), mode 0600
+- `~/.mem/agent.env` — `MEM_REST_URL` / `MEM_API_KEY` / `MEM_SPOOL_DIR`, mode 0600
+- `~/.mem/spool/` — the durable capture spool
 
 Raw keys are never printed — stdout shows masked prefixes only. The full
 keys live exclusively in the two 0600 files. Use `--dir`, `--installation`,
@@ -44,7 +46,7 @@ keys live exclusively in the two 0600 files. Use `--dir`, `--installation`,
 
 Laptop + server installations: run `init` once per machine with a distinct
 `--installation` label, then merge the keys into ONE `policy.json` on the
-machine that hosts `ganesh-server` (or run one server per machine — keys
+machine that hosts `mem-server` (or run one server per machine — keys
 never need to leave their host).
 
 ## 3. Run the server daily
@@ -52,22 +54,22 @@ never need to leave their host).
 ### macOS (launchd)
 
 ```
-sed -e "s|__HOME__|$HOME|g" examples/com.ganesh.server.plist > ~/Library/LaunchAgents/com.ganesh.server.plist
-launchctl load ~/Library/LaunchAgents/com.ganesh.server.plist
+sed -e "s|__HOME__|$HOME|g" examples/com.mem.server.plist > ~/Library/LaunchAgents/com.mem.server.plist
+launchctl load ~/Library/LaunchAgents/com.mem.server.plist
 ```
 
 ### Linux (systemd --user)
 
 ```
-cat > ~/.ganesh/server.env <<EOF
-GANESH_EMBEDDER_MODEL_DIR=$HOME/.ganesh/models/embedder
-GANESH_RERANKER_MODEL_DIR=$HOME/.ganesh/models/reranker
-GANESH_QA_VERIFIER_MODEL_DIR=$HOME/.ganesh/models/qa-verifier
+cat > ~/.mem/server.env <<EOF
+MEM_EMBEDDER_MODEL_DIR=$HOME/.mem/models/embedder
+MEM_RERANKER_MODEL_DIR=$HOME/.mem/models/reranker
+MEM_QA_VERIFIER_MODEL_DIR=$HOME/.mem/models/qa-verifier
 EOF
-chmod 600 ~/.ganesh/server.env
-sed -e "s|__HOME__|$HOME|g" examples/ganesh-server.service > ~/.config/systemd/user/ganesh-server.service
+chmod 600 ~/.mem/server.env
+sed -e "s|__HOME__|$HOME|g" examples/mem-server.service > ~/.config/systemd/user/mem-server.service
 systemctl --user daemon-reload
-systemctl --user enable --now ganesh-server
+systemctl --user enable --now mem-server
 ```
 
 The `server.env` step is not optional decoration: the unit sources it with
@@ -75,12 +77,12 @@ systemd's lenient `-` prefix, so if the file is missing the server starts
 anyway — **degraded, with no retrieval models loaded**, and the only signal
 is in the journal. Create it before enabling, adjust the paths to wherever
 your models actually live, and confirm the models loaded in the journal
-(`journalctl --user -u ganesh-server`) or via the health endpoint's model
+(`journalctl --user -u mem-server`) or via the health endpoint's model
 status.
 
 Both templates are placeholders — they reference `__HOME__` only and
 contain no real paths or secrets. The **systemd** unit sources
-`~/.ganesh/server.env` for the model directories; the **launchd** template
+`~/.mem/server.env` for the model directories; the **launchd** template
 cannot read env files (a launchd limitation), so it carries the default
 model paths in its `EnvironmentVariables` dict — adjust them in the plist
 before loading if your models live elsewhere. Verify:
@@ -96,11 +98,11 @@ curl -s http://127.0.0.1:4315/v1/health
 ```json
 {
   "mcpServers": {
-    "ganesh": {
-      "command": "/Users/you/.local/bin/ganesh-mcp",
+    "mem": {
+      "command": "/Users/you/.local/bin/mem-mcp",
       "env": {
-        "GANESH_REST_URL": "http://127.0.0.1:4315",
-        "GANESH_API_KEY": "your-agent-key-from-policy.json"
+        "MEM_REST_URL": "http://127.0.0.1:4315",
+        "MEM_API_KEY": "your-agent-key-from-policy.json"
       }
     }
   }
@@ -114,7 +116,7 @@ The six tools: `search_context`, `open_citation`, `get_brief`,
 ### Agent instruction snippet (CLAUDE.md / AGENTS.md / system prompt)
 
 ```
-You have a persistent second memory through the ganesh MCP tools.
+You have a persistent second memory through the mem MCP tools.
 - At session start call get_brief for the active project and continue from
   the recorded next_step exactly as written.
 - Call search_context before re-deriving anything a past session may have
@@ -130,7 +132,7 @@ You have a persistent second memory through the ganesh MCP tools.
 
 ## 5. Automatic capture hooks
 
-`ganesh-capture hook git-commit --project personal` spools a grounded
+`mem-capture hook git-commit --project personal` spools a grounded
 evidence event for the latest commit — hash, subject, file stats and names
 only, never diff contents (diffs are where secrets live). The event id is
 the deterministic `git-<project>-<full-sha>` (project names outside the
@@ -142,8 +144,8 @@ Wire it into a git `post-commit` hook:
 ```
 cat > .git/hooks/post-commit <<'EOF'
 #!/bin/sh
-. ~/.ganesh/agent.env
-"$HOME/.local/bin/ganesh-capture" hook git-commit --project personal
+. ~/.mem/agent.env
+"$HOME/.local/bin/mem-capture" hook git-commit --project personal
 EOF
 chmod +x .git/hooks/post-commit
 ```
@@ -155,7 +157,7 @@ your commit output where you can see it, instead of silently never
 capturing again.
 
 The spool is durable offline-first capture: events persist locally before
-any delivery, and `ganesh-capture flush` replays exactly what the service
+any delivery, and `mem-capture flush` replays exactly what the service
 has not confirmed. Add a periodic flush (cron/launchd) or flush on demand.
 
 ## 6. Optional write-time consolidation ("sleep-time")
@@ -164,20 +166,20 @@ OFF by default. When you want it, distill session transcripts into
 grounded memory explicitly:
 
 ```
-# Source credentials first — both --apply and flush need GANESH_SPOOL_DIR.
-. ~/.ganesh/agent.env
+# Source credentials first — both --apply and flush need MEM_SPOOL_DIR.
+. ~/.mem/agent.env
 
 # Always dry-run first — nothing is written without --apply.
-ganesh-capture consolidate --project personal \
-  --input ~/.ganesh/transcripts/2026-01-15.md \
+mem-capture consolidate --project personal \
+  --input ~/.mem/transcripts/2026-01-15.md \
   --processor-cmd /path/to/your/distill-script
 
 # Then apply through the durable spool:
-ganesh-capture consolidate --project personal \
-  --input ~/.ganesh/transcripts/2026-01-15.md \
+mem-capture consolidate --project personal \
+  --input ~/.mem/transcripts/2026-01-15.md \
   --processor-cmd /path/to/your/distill-script \
   --apply
-ganesh-capture flush
+mem-capture flush
 ```
 
 - `--processor-cmd` is any local stdin→stdout JSON script — ideal for
@@ -257,7 +259,7 @@ ganesh-capture flush
 Nightly consolidation example (cron):
 
 ```
-15 3 * * * . "$HOME/.ganesh/agent.env" && { "$HOME/.local/bin/ganesh-capture" consolidate --project personal --source-dir "$HOME/.ganesh/transcripts" --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd "$HOME/bin/distill" --apply; rc=$?; "$HOME/.local/bin/ganesh-capture" flush; frc=$?; [ $rc -eq 0 ] && [ $frc -eq 0 ]; }
+15 3 * * * . "$HOME/.mem/agent.env" && { "$HOME/.local/bin/mem-capture" consolidate --project personal --source-dir "$HOME/.mem/transcripts" --since $(date -v-1d +\%F 2>/dev/null || date -d yesterday +\%F) --processor-cmd "$HOME/bin/distill" --apply; rc=$?; "$HOME/.local/bin/mem-capture" flush; frc=$?; [ $rc -eq 0 ] && [ $frc -eq 0 ]; }
 ```
 
 Flush must run **independently of consolidation success**, never chained
@@ -285,7 +287,7 @@ it requires a service-level decision about what "the same memory stated
 twice" means, and is deliberately out of this PR's write-side-only scope.
 
 Cron commonly runs with a minimal `PATH` (often only `/usr/bin:/bin`), so
-every binary above is referenced by absolute path — a bare `ganesh-capture`
+every binary above is referenced by absolute path — a bare `mem-capture`
 in crontab silently never runs. `--source-dir` ingests files ending in
 `.md`, `.txt`, `.jsonl` or `.log` **only**; any other regular file in the
 directory is a hard error rather than a silent skip, so a stray `.json`

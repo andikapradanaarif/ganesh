@@ -4,7 +4,7 @@ Guidance for agents working in this repository.
 
 ## What this is
 
-Ganesh: an offline, source-cited passage retrieval engine in Rust. Given a
+mem: an offline, source-cited passage retrieval engine in Rust. Given a
 question it returns up to `top_k` verbatim passages with stable citation
 tokens, or an explicit `insufficient_context`, with zero model-provider calls
 (no network at query time).
@@ -27,18 +27,18 @@ code disagree, trust the code plus the newest evaluation doc.
 
 | Path | Role |
 | --- | --- |
-| `crates/ganesh-core` | All retrieval logic. `store` (SQLite schema, import, eligibility, citations), `segment`, `search` (recall, fusion, rerank, selection, abstention), `accept` (typed acceptance checks), `embed` / `rerank` / `qa_verify` (ONNX models), `citation` (tokens, digests), `types` (request/response envelopes) |
-| `crates/ganesh-server` | axum REST adapter: `POST /v1/search`, `GET /v1/citations/:token`, `GET /v1/health` |
-| `crates/ganesh-mcp` | Sync stdio JSON-RPC bridge exposing `search_context` and `open_citation`; pure HTTP forwarder, no retrieval logic |
-| `crates/ganesh-capture` | Local durable capture adapter: write-ahead spool for checkpoints, lessons and evidence, plus crash-safe idempotent flush to the service |
-| `crates/ganesh-bench` | Offline harness: `run`, `probe`, `preflight`, `lifecycle`, `lifecheck` |
-| `crates/ganesh-corpus-tool` | Fixture preparation only (`fetch` hits the Wikipedia API, `segment` writes passage enumerations) |
+| `crates/mem-core` | All retrieval logic. `store` (SQLite schema, import, eligibility, citations), `segment`, `search` (recall, fusion, rerank, selection, abstention), `accept` (typed acceptance checks), `embed` / `rerank` / `qa_verify` (ONNX models), `citation` (tokens, digests), `types` (request/response envelopes) |
+| `crates/mem-server` | axum REST adapter: `POST /v1/search`, `GET /v1/citations/:token`, `GET /v1/health` |
+| `crates/mem-mcp` | Sync stdio JSON-RPC bridge exposing `search_context` and `open_citation`; pure HTTP forwarder, no retrieval logic |
+| `crates/mem-capture` | Local durable capture adapter: write-ahead spool for checkpoints, lessons and evidence, plus crash-safe idempotent flush to the service |
+| `crates/mem-bench` | Offline harness: `run`, `probe`, `preflight`, `lifecycle`, `lifecheck` |
+| `crates/mem-corpus-tool` | Fixture preparation only (`fetch` hits the Wikipedia API, `segment` writes passage enumerations) |
 | `fixtures/` | Frozen corpora, question keys, scoring specs, ONNX models, lifecycle scenarios |
 | `evidence/` | Frozen run outputs and acceptance/contract reports |
 | `bin/` | Untracked prebuilt binaries, do not rely on them |
 | `.local/` | Untracked scratch (worktrees, capture artifacts), ignore |
 
-Both adapters call the same `ganesh-core` functions, so a behavior change in
+Both adapters call the same `mem-core` functions, so a behavior change in
 core changes REST and MCP together. Adapter agreement is a gate, never
 "fix" one adapter only.
 
@@ -55,7 +55,7 @@ cargo test --release --workspace
 Benchmark (the executable gate; exit 0 PASS, 1 FAIL, 3 INCOMPLETE, 2 usage):
 
 ```bash
-cargo run --release -p ganesh-bench -- run \
+cargo run --release -p mem-bench -- run \
   --questions fixtures/questions/heldout.v1.json \
   --report out/heldout-report.md
 ```
@@ -75,17 +75,17 @@ Other subcommands:
 ```bash
 # Per-question diagnostics without a server: candidate pool, selected IDs,
 # rerank scores, coverage, and the acceptance trace with relied-on sentences.
-cargo run --release -p ganesh-bench -- probe --questions <key.json> [--corpus <dir>]
+cargo run --release -p mem-bench -- probe --questions <key.json> [--corpus <dir>]
 
 # Fixture validation before freezing: digests, resolvable passage locators,
 # span presence, family overlap with earlier manifests, duplicate facts.
-cargo run --release -p ganesh-bench -- preflight --questions <key> --corpus <dir>
+cargo run --release -p mem-bench -- preflight --questions <key> --corpus <dir>
 
 # Five hardcoded M2 lifecycle scenarios over REST and MCP, incl. restart.
-cargo run --release -p ganesh-bench -- lifecycle [--corpus fixtures/m2-lifecycle]
+cargo run --release -p mem-bench -- lifecycle [--corpus fixtures/m2-lifecycle]
 
 # Data-driven lifecycle replay for transfer packets (any revision IDs).
-cargo run --release -p ganesh-bench -- lifecheck --corpus <dir> --scenario <scenario.json>
+cargo run --release -p mem-bench -- lifecheck --corpus <dir> --scenario <scenario.json>
 ```
 
 Gate fixtures demonstrate all three exit paths offline (`fixtures/gate/{pass,fail,incomplete}.questions.json`;
@@ -93,7 +93,7 @@ pass also contains `d01` a cited lookup and `d12` an abstention):
 
 ```bash
 for f in pass fail incomplete; do
-  cargo run --release -p ganesh-bench -- run \
+  cargo run --release -p mem-bench -- run \
     --questions fixtures/gate/$f.questions.json --report out/gate-$f.md
   echo "$f exit=$?"
 done
@@ -102,10 +102,10 @@ done
 Manual service use:
 
 ```bash
-target/release/ganesh-server --db /tmp/ganesh.db --bind 127.0.0.1:4315 [--policy policy.json]
+target/release/mem-server --db /tmp/mem.db --bind 127.0.0.1:4315 [--policy policy.json]
 curl -s -X POST localhost:4315/v1/search -H 'content-type: application/json' \
   -d '{"query": "Who created Node.js?", "key": "key-alpha", "as_of": "2026-06-15", "top_k": 3}'
-GANESH_REST_URL=http://127.0.0.1:4315 GANESH_API_KEY=key-alpha target/release/ganesh-mcp
+MEM_REST_URL=http://127.0.0.1:4315 MEM_API_KEY=key-alpha target/release/mem-mcp
 ```
 
 The server prints a machine-readable `listening <addr>` line on stdout once
@@ -113,12 +113,12 @@ bound; the harness parses that line, so keep it.
 
 ## Harness mechanics you must know
 
-- `run`, `lifecycle` and `lifecheck` spawn `ganesh-server` and `ganesh-mcp` as
+- `run`, `lifecycle` and `lifecheck` spawn `mem-server` and `mem-mcp` as
   **sibling binaries in the directory of the running bench executable** (with a
   fallback to the parent directory). They do not invoke `cargo`. Build the whole
   workspace in the same profile first, or the effective-time model wiring will
-  silently exercise a stale server. A debug `cargo run -p ganesh-bench` needs
-  debug `ganesh-server`/`ganesh-mcp`; a release run needs release ones.
+  silently exercise a stale server. A debug `cargo run -p mem-bench` needs
+  debug `mem-server`/`mem-mcp`; a release run needs release ones.
 - `run` creates a temp store, imports every manifest article with digest
   verification, rebuilds the index, reimports everything to prove idempotency
   (`AlreadyPresent`; an `Imported` result there is a panic), then executes every
@@ -140,9 +140,9 @@ claim that the current pipeline was exercised:
 
 | Purpose | Directory | Env override |
 | --- | --- | --- |
-| Dense bi-encoder, bge-small-en-v1.5, 384-dim | `fixtures/embedder-model` | `GANESH_EMBEDDER_MODEL_DIR` |
-| Cross-encoder reranker, ms-marco MiniLM | `fixtures/reranker-model` | `GANESH_RERANKER_MODEL_DIR` |
-| SQuAD 2.0 answerability verifier, MiniLM | `fixtures/qa-verifier-model` | `GANESH_QA_VERIFIER_MODEL_DIR` |
+| Dense bi-encoder, bge-small-en-v1.5, 384-dim | `fixtures/embedder-model` | `MEM_EMBEDDER_MODEL_DIR` |
+| Cross-encoder reranker, ms-marco MiniLM | `fixtures/reranker-model` | `MEM_RERANKER_MODEL_DIR` |
+| SQuAD 2.0 answerability verifier, MiniLM | `fixtures/qa-verifier-model` | `MEM_QA_VERIFIER_MODEL_DIR` |
 
 Each directory needs `model-int8.onnx` plus `tokenizer.json` (and
 `config.json`; the QA model also has `vocab.txt`).
@@ -151,36 +151,38 @@ Important: every `model-int8.onnx` is gitignored (the reranker and QA
 directories in full, the embedder weights individually), so a fresh clone has
 no weights and there is no in-repo download script. Without them the pipeline
 degrades silently: no dense recall (BM25 only), no reranking, no QA verifier.
-Guard runs that must not degrade with `GANESH_REQUIRE_RERANKER=1`,
-`GANESH_REQUIRE_QA_VERIFIER=1`, `GANESH_REQUIRE_EMBEDDER=1`; each makes a
-missing model a fatal exit 2 at startup of `ganesh-server` and
-`ganesh-bench` (`ganesh-mcp` loads no models). Evaluation reports certify weight sizes
+Guard runs that must not degrade with `MEM_REQUIRE_RERANKER=1`,
+`MEM_REQUIRE_QA_VERIFIER=1`, `MEM_REQUIRE_EMBEDDER=1`; each makes a
+missing model a fatal exit 2 at startup of `mem-server` and
+`mem-bench` (`mem-mcp` loads no models). Evaluation reports certify weight sizes
 and SHA-256 prefixes, so substituting a different quantization invalidates
 comparability.
 
 ## Configuration
 
 Retrieval is tuned with environment variables, read in
-`RetrievalConfig::default()` and the model modules. Treat the defaults as the
+`RetrievalConfig::default()` and the model modules. Every `MEM_*` variable
+also accepts its legacy pre-rename `GANESH_*` spelling as a fallback when the
+`MEM_*` form is unset. Treat the defaults as the
 current frozen configuration; the M1 experiment flags exist so evaluation
 reports can reproduce a pinned arm by unsetting them.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `GANESH_RERANK_POOL` | 32 | Candidates pulled from recall before reranking (`candidate_limit`) |
-| `GANESH_ORT_THREADS` | 6 | ONNX Runtime intra-op threads for all three models |
-| `GANESH_RERANK_WIDE_WORKERS` | 8 | Worker sessions used only by `top_k > 3` parallel wide reranking |
-| `GANESH_WIDE_PRECISE_RERANK_N` | 12 | Fusion-ordered wide candidates precisely rescored before deterministic backfill |
-| `GANESH_PREWARM_WIDE` | off | Initialize wide-rerank workers before the server readiness line (used for per-query benchmark latency) |
+| `MEM_RERANK_POOL` | 32 | Candidates pulled from recall before reranking (`candidate_limit`) |
+| `MEM_ORT_THREADS` | 6 | ONNX Runtime intra-op threads for all three models |
+| `MEM_RERANK_WIDE_WORKERS` | 8 | Worker sessions used only by `top_k > 3` parallel wide reranking |
+| `MEM_WIDE_PRECISE_RERANK_N` | 12 | Fusion-ordered wide candidates precisely rescored before deterministic backfill |
+| `MEM_PREWARM_WIDE` | off | Initialize wide-rerank workers before the server readiness line (used for per-query benchmark latency) |
 | soft wide reads | opt-in | `include_abstained_passages && top_k > 3` skips the SQuAD QA verifier for latency: `qa_margin` is `None`, `ok` confidence caps at `uncertain`, and the semantic coverage override is inert; strict and `top_k <= 3` reads keep verification |
-| `GANESH_QUANTITY_BINDING` | on | Quantity answers must bind a digit/number word to a measured property in one sentence |
-| `GANESH_TRANSITION_CHECK` | on | State/transition questions need cue-class, polarity and environment-compatible evidence |
-| `GANESH_PROPOSITION_CHECK` | on | Explicit contradiction of the asked predicate settles yes/no questions |
-| `GANESH_CONTEXT_CHAIN` | on | Section headings / single-subject antecedents augment continuation sentences |
-| `GANESH_ACTION_CHECK` | on | Action-aware positive support (start vs finish, antonym outcomes) |
+| `MEM_QUANTITY_BINDING` | on | Quantity answers must bind a digit/number word to a measured property in one sentence |
+| `MEM_TRANSITION_CHECK` | on | State/transition questions need cue-class, polarity and environment-compatible evidence |
+| `MEM_PROPOSITION_CHECK` | on | Explicit contradiction of the asked predicate settles yes/no questions |
+| `MEM_CONTEXT_CHAIN` | on | Section headings / single-subject antecedents augment continuation sentences |
+| `MEM_ACTION_CHECK` | on | Action-aware positive support (start vs finish, antonym outcomes) |
 
 The five check flags are parsed as "anything except `0` enables", so
-`GANESH_ACTION_CHECK=0` is how a pre-experiment reference arm is reproduced.
+`MEM_ACTION_CHECK=0` is how a pre-experiment reference arm is reproduced.
 Evaluation docs run with `env A=1 B=1 ... cargo run ...`; keep that form.
 
 ## Data model
@@ -263,7 +265,7 @@ socially and by tests, and breaking them invalidates results.
   evidence. Supersede with a new document and say what changed.
 - Keys are scorer input only: never import them into the index or feed them to
   the retrieval path. `probe` joins the key on the evaluator side only.
-- Segmenter conformance is a hard contract: `crates/ganesh-core/tests/conformance.rs`
+- Segmenter conformance is a hard contract: `crates/mem-core/tests/conformance.rs`
   requires `segment()` to reproduce `fixtures/corpus/passages/*.json`
   byte-for-byte, and also asserts FTS5 availability. Changing `segment.rs`
   almost certainly breaks a frozen key, so treat the exclusion list and heading
@@ -273,7 +275,7 @@ socially and by tests, and breaking them invalidates results.
 
 - `cargo test --release --workspace` is the documented verification command.
   Tests are in-module `#[cfg(test)]` modules at the bottom of each source file,
-  plus `crates/ganesh-core/tests/conformance.rs`. Tests resolve fixtures via
+  plus `crates/mem-core/tests/conformance.rs`. Tests resolve fixtures via
   `CARGO_MANIFEST_DIR`, so they work from any CWD.
 - Unit tests assert the specific published failure that motivated a rule
   (e.g. "pronominal one and code literals do not satisfy operator count",
@@ -333,11 +335,11 @@ socially and by tests, and breaking them invalidates results.
 
 | Question | File |
 | --- | --- |
-| Search/abstain behavior | `crates/ganesh-core/src/search/`, `crates/ganesh-core/src/accept/` |
-| Schema, import, eligibility, citations | `crates/ganesh-core/src/store/` |
-| Segmentation spec | `crates/ganesh-core/src/segment.rs`, `fixtures/questions/FREEZE.md` §2 |
-| Scoring and exit codes | `crates/ganesh-bench/src/main.rs` |
-| Lifecycle scenarios | `crates/ganesh-bench/src/lifecycle.rs`, `lifecheck.rs`, `fixtures/m2-lifecycle/` |
-| Model wiring and guards | `crates/ganesh-core/src/{embed,rerank,qa_verify}.rs` |
+| Search/abstain behavior | `crates/mem-core/src/search/`, `crates/mem-core/src/accept/` |
+| Schema, import, eligibility, citations | `crates/mem-core/src/store/` |
+| Segmentation spec | `crates/mem-core/src/segment.rs`, `fixtures/questions/FREEZE.md` §2 |
+| Scoring and exit codes | `crates/mem-bench/src/main.rs` |
+| Lifecycle scenarios | `crates/mem-bench/src/lifecycle.rs`, `lifecheck.rs`, `fixtures/m2-lifecycle/` |
+| Model wiring and guards | `crates/mem-core/src/{embed,rerank,qa_verify}.rs` |
 | Milestone requirements | `docs/personal-second-memory-roadmap.md` §5, §7, §8 |
 | What passed and why | `evaluations/EVALUATION-m2-phase1.md`, `evaluations/EVALUATION-v6.md`, `evidence/` |

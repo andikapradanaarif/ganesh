@@ -1,13 +1,13 @@
 # M3 client setup — MCP tools and local capture
 
 This document is the copy-paste setup for connecting a coding assistant to a
-running Ganesh service (M3 Phase 1). Everything on the read path is local and
+running mem service (M3 Phase 1). Everything on the read path is local and
 deterministic; the service never calls an external model provider.
 
 ## 1. The service
 
 ```
-target/release/ganesh-server --db /path/to/ganesh.db --bind 127.0.0.1:4315 --policy /path/to/policy.json
+target/release/mem-server --db /path/to/mem.db --bind 127.0.0.1:4315 --policy /path/to/policy.json
 ```
 
 The policy maps bearer keys to installations and projects:
@@ -22,7 +22,8 @@ The policy maps bearer keys to installations and projects:
 }
 ```
 
-Keys are secrets. They travel only in the `X-Ganesh-Key` header (or
+Keys are secrets. They travel only in the `X-Api-Key` header (the legacy
+`X-Ganesh-Key` header is still accepted as a fallback) or
 `Authorization: Bearer`), never in URLs, and the service
 never persists them — audit and authorship record the non-secret installation
 label.
@@ -37,11 +38,11 @@ Six tools are exposed: `search_context`, `open_citation`, `get_brief`,
 ```json
 {
   "mcpServers": {
-    "ganesh": {
-      "command": "/path/to/target/release/ganesh-mcp",
+    "mem": {
+      "command": "/path/to/target/release/mem-mcp",
       "env": {
-        "GANESH_REST_URL": "http://127.0.0.1:4315",
-        "GANESH_API_KEY": "key-server"
+        "MEM_REST_URL": "http://127.0.0.1:4315",
+        "MEM_API_KEY": "key-server"
       }
     }
   }
@@ -51,14 +52,14 @@ Six tools are exposed: `search_context`, `open_citation`, `get_brief`,
 ### Codex
 
 ```toml
-[mcp_servers.ganesh]
-command = "/path/to/target/release/ganesh-mcp"
-env = { GANESH_REST_URL = "http://127.0.0.1:4315", GANESH_API_KEY = "key-server" }
+[mcp_servers.mem]
+command = "/path/to/target/release/mem-mcp"
+env = { MEM_REST_URL = "http://127.0.0.1:4315", MEM_API_KEY = "key-server" }
 ```
 
 ### Generic MCP clients
 
-Spawn `ganesh-mcp` on stdio with the two environment variables above. The
+Spawn `mem-mcp` on stdio with the two environment variables above. The
 bridge is a thin pure-HTTP forwarder — all retrieval, access and validation
 logic lives in the service.
 
@@ -81,12 +82,12 @@ permitted lesson trigger map. Unknown fields are absent, never invented.
 even when the laptop is offline:
 
 ```
-ganesh-capture checkpoint \
-  --spool ~/.ganesh/spool \
+mem-capture checkpoint \
+  --spool ~/.mem/spool \
   --project project-a \
   --objective "implement the retry handler" \
   --completed-work "handler written, unit tests pass" \
-  --last-verified-action "cargo test -p ganesh-core: 94/94 passed" \
+  --last-verified-action "cargo test -p mem-core: 94/94 passed" \
   --blocker "integration test times out on CI" \
   --next-step "reproduce locally with --nocapture" \
   --workspace-rev "ca6bc53" \
@@ -111,7 +112,7 @@ later flush's work — **4 means durably captured but permanently rejected**
 (dead-lettered: the bytes can never be accepted, operator attention
 required), 1 means the capture itself was not durable, 2 usage errors.
 Unrelated spool events pending or dead-lettering in the same flush never
-produce false failure or false success for the capture at hand. `ganesh-capture flush` mirrors this:
+produce false failure or false success for the capture at hand. `mem-capture flush` mirrors this:
 0 fully converged, 1 deliveries pending, 2 events newly dead-lettered.
 Re-capturing an already-accepted event id with the same payload is a no-op
 that never regresses the accepted state. Automation keying retries on exit
@@ -124,7 +125,7 @@ shell hooks because every event carries a stable idempotent identity.
 ```sh
 #!/bin/sh
 rev=$(git rev-parse --short HEAD)
-ganesh-capture checkpoint --spool ~/.ganesh/spool --project project-a \
+mem-capture checkpoint --spool ~/.mem/spool --project project-a \
   --objective "$(git log -1 --pretty=%s)" \
   --last-verified-action "committed $rev" \
   --workspace-rev "$rev" \
@@ -138,9 +139,9 @@ whenever the laptop is offline.
 **Flush after offline periods** (cron, systemd timer, or manual):
 
 ```
-export GANESH_API_KEY=key-server
-ganesh-capture flush --spool ~/.ganesh/spool --url http://127.0.0.1:4315
-ganesh-capture status --spool ~/.ganesh/spool
+export MEM_API_KEY=key-server
+mem-capture flush --spool ~/.mem/spool --url http://127.0.0.1:4315
+mem-capture status --spool ~/.mem/spool
 ```
 
 Flush is idempotent: safe to re-run after crashes or overlapping schedules.
@@ -150,8 +151,8 @@ The service dedupes by event identity, so a retried delivery reports
 ## 4. Lessons across projects
 
 ```
-ganesh-capture lesson \
-  --spool ~/.ganesh/spool \
+mem-capture lesson \
+  --spool ~/.mem/spool \
   --project project-a --audience project-b \
   --category task --scope generated-clients \
   --use-when "Use when a generated API client fails to compile after a schema change" \
@@ -177,7 +178,7 @@ delivered and ignored still counts as delivered.
 
 ## Chronology note
 
-The MCP write tools deliberately do not expose `occurred_at`: MCP-written records carry server-now chronology, which is correct for real-time agents. Honest historical chronology flows through `ganesh-capture` (offline capture stamps) or the REST write endpoints directly — use those when replaying offline batches where original ordering matters.
+The MCP write tools deliberately do not expose `occurred_at`: MCP-written records carry server-now chronology, which is correct for real-time agents. Honest historical chronology flows through `mem-capture` (offline capture stamps) or the REST write endpoints directly — use those when replaying offline batches where original ordering matters.
 
 ## Telemetry attribution for multi-project keys
 

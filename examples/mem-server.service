@@ -1,0 +1,16 @@
+# mem-server systemd --user template — placeholders only, zero real paths
+# or secrets. Replace __HOME__ (sed example in docs/personal-setup.md) and
+# create ~/.mem/server.env with the model dir exports before enabling.
+[Unit]
+Description=mem personal second-memory server
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-__HOME__/.mem/server.env
+ExecStart=__HOME__/.local/bin/mem-server --db __HOME__/.mem/mem.db --bind 127.0.0.1:4315 --policy __HOME__/.mem/policy.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

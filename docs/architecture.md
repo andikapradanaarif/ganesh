@@ -9,27 +9,27 @@ the code disagree, the code wins — file a correction.
 
 ```
                     ┌──────────────┐
-                    │  ganesh-core │   all retrieval, storage, acceptance logic
+                    │  mem-core │   all retrieval, storage, acceptance logic
                     └──────┬───────┘   the ONLY crate that links rusqlite/ort
            ┌───────────────┼───────────────────┐
            ▼               ▼                   ▼
    ┌──────────────┐ ┌─────────────┐   ┌──────────────────┐
-   │ ganesh-server│ │ ganesh-bench│   │ganesh-corpus-tool│
+   │ mem-server│ │ mem-bench│   │mem-corpus-tool│
    │  axum REST   │ │ harness     │   │ fixture prep only │
    └──────┬───────┘ └──────┬──────┘   └──────────────────┘
           │                │ spawns as sibling binaries
           ▼                ▼
    ┌──────────────┐ ┌─────────────┐
-   │  ganesh-mcp  │ │ganesh-capture│  pure HTTP clients — zero SQLite,
+   │  mem-mcp  │ │mem-capture│  pure HTTP clients — zero SQLite,
    │ stdio JSONRPC│ │ local capture│  zero core linkage, no retrieval logic
    └──────────────┘ └─────────────┘
 ```
 
 Rules that keep the graph honest:
 
-- `rusqlite` appears in `ganesh-core/Cargo.toml` **only**. Server, bench, MCP
+- `rusqlite` appears in `mem-core/Cargo.toml` **only**. Server, bench, MCP
   and capture never link SQLite; they use typed core APIs or plain HTTP.
-- `ganesh-mcp` and `ganesh-capture` are pure HTTP clients. Anything they need
+- `mem-mcp` and `mem-capture` are pure HTTP clients. Anything they need
   must be exposed as a REST endpoint — never by linking core.
 - Both server-driven adapters call the same core functions, so a behavior
   change in core changes REST and MCP together. Adapter agreement is a gate;
@@ -37,7 +37,7 @@ Rules that keep the graph honest:
 
 ## Module map
 
-### `ganesh-core`
+### `mem-core`
 
 | Module | Responsibility |
 | --- | --- |
@@ -60,7 +60,7 @@ Rules that keep the graph honest:
 | `citation.rs` | Token derivation (frozen salt), digests |
 | `types.rs` | Request/response envelopes, hand-rolled ISO date helpers |
 
-### `ganesh-server`
+### `mem-server`
 
 | Module | Responsibility |
 | --- | --- |
@@ -68,7 +68,7 @@ Rules that keep the graph honest:
 | `owner/` | Owner-authenticated mutation API: correct, withdraw, revoke, delete source/revision, value view, embedded UI (`ui.html`, zero external deps) |
 | `tier2api.rs` | Thin forwarders for tier-2 writes — all logic in core |
 
-### `ganesh-bench`
+### `mem-bench`
 
 `main.rs` is only the CLI dispatcher. `run.rs` (benchmark execution + scoring +
 report), `probe.rs` (diagnostics), `handoff.rs`, `lifecycle.rs`, `lifecheck.rs`,
@@ -87,9 +87,9 @@ Every PR must preserve these. They are ordered roughly by blast radius.
 | 5 | **Actor labels are never credentials.** Audit trails record the policy identity (`installation`) plus owner reason — never raw bearer keys. Keys must not persist in cleartext anywhere in the database or responses. | `owner/` handlers, startup redaction migration |
 | 6 | **Active-backend identity is what gets watermarked/certified.** Embedding validity, watermark identity, and certification lines describe the backend that actually produced inference — including registry overrides — never just the local artifact. | `embed.rs`, `models.rs`, `rerank.rs`, `qa_verify.rs` |
 | 7 | **Zero raw SQL outside core; `rusqlite` types do not leak through the public API surface** (the narrowed `From<rusqlite::Error>` construction convenience is the documented exception, see PR #224). | `store/` encapsulation, `api_probe` test |
-| 8 | **The crate-API surface is compile-pinned.** `tests/api_probe.rs` fails to build if any pre-refactor public item loses visibility. | `crates/ganesh-core/tests/api_probe.rs` |
+| 8 | **The crate-API surface is compile-pinned.** `tests/api_probe.rs` fails to build if any pre-refactor public item loses visibility. | `crates/mem-core/tests/api_probe.rs` |
 | 9 | **Frozen artifacts are immutable.** Fixtures, `evidence/`, `evaluations/EVALUATION-*.md`, retrieval/acceptance thresholds (RRF k=60, Jaccard 0.7, QA tau 0.0, IDF 0.75) are never tuned in place. New material means new directories, manifests, and freeze commits. | AGENTS.md, conformance tests |
-| 10 | **Certified models gate certified runs.** `GANESH_REQUIRE_EMBEDDER/RERANKER/QA_VERIFIER=1` turn silent degradation into fatal exit 2. Reports embed model identity lines; substituting weights invalidates comparability. | server/bench startup |
+| 10 | **Certified models gate certified runs.** `MEM_REQUIRE_EMBEDDER/RERANKER/QA_VERIFIER=1` turn silent degradation into fatal exit 2. Reports embed model identity lines; substituting weights invalidates comparability. | server/bench startup |
 | 11 | **Derived caches are generation-keyed, never TTL-keyed.** The dense matrix cache and the server search-response cache key on `(mutation generation, PRAGMA data_version)`: same-connection content writes bump the generation at commit; external-connection commits advance the data version. Delivery telemetry (`usage_events`) and audit rows deliberately do not bump the generation — they are never read by retrieval, and counting them would invalidate on every search. A cache hit is bit-identical to recomputation by key construction. | `store/dense_cache.rs`, `store/mod.rs` (`note_content_mutation`), server `qcache.rs` |
 
 ## Contributor pre-PR self-adversarial checklist
@@ -100,7 +100,7 @@ evidence in the PR description:
 1. **Build + lint**: `cargo build --release --workspace` and
    `cargo clippy --workspace --all-targets -- -D warnings` — zero warnings.
 2. **Tests**: `cargo test --release --workspace` green, including with the
-   three `GANESH_REQUIRE_*` guards set. Also run once with nonexistent model
+   three `MEM_REQUIRE_*` guards set. Also run once with nonexistent model
    dirs (the CI shape) — must pass with skips, not failures.
 3. **Adapter agreement**: anything touching retrieval/acceptance is exercised
    through BOTH REST and MCP (the `run` harness does this; check `30/30` or
@@ -109,7 +109,7 @@ evidence in the PR description:
    numbers exactly (handoff 46/46, lifecycle 37/37, web-acceptance 21/0,
    v6-core gate). If a number moves, the change is behavioral — say so
    explicitly and treat it as an experiment, not a refactor.
-5. **Encapsulation**: no new raw SQL outside `ganesh-core`; no new
+5. **Encapsulation**: no new raw SQL outside `mem-core`; no new
    `rusqlite` dependency edges; no expansion of the public crate surface
    without an explicit note (the `api_probe` compile pin will catch drift).
 6. **Authority vs visibility**: new mutation endpoints key on ownership,
