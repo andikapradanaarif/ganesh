@@ -228,6 +228,11 @@ pub(crate) struct EdgeEvaluation {
     /// True when any dependency subgraph exceeded the breadth budget.
     pub breadth_exceeded: bool,
     pub uncertainty_edge_visits: usize,
+    /// Measured resolution work — observability only, never decision input.
+    pub effective_premise_resolutions: usize,
+    pub winner_candidates_examined: usize,
+    pub correction_rounds: usize,
+    pub uncertainty_rounds: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -280,6 +285,11 @@ struct EvalCtx<'a> {
     /// budget truncated the closure. They are never active premises, never
     /// suppress anything, and their own effective status is unverifiable.
     uncertain: HashSet<&'a str>,
+    /// Measured resolution work: effective premise resolutions performed and
+    /// winner candidates scanned across all rounds and dominance-layer
+    /// passes. Pure observability — never input to any decision.
+    premise_resolutions: std::cell::Cell<usize>,
+    winner_candidates: std::cell::Cell<usize>,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -315,27 +325,15 @@ impl<'a> EvalCtx<'a> {
     }
 }
 
-/// One multi-winner restoration uncertainty group: the dependent's
-/// restoration is unverifiable only when EVERY carrier of the restored value
-/// is uncertain — a single conclusively healthy carrier preserves it.
-struct UncertaintyRestoreGroup<'a> {
-    dependent: &'a str,
-    remaining: usize,
-}
-
-/// Drain the uncertainty queue once: stored-edge adjacency plus restoration
-/// group decrements. A node enters `uncertain` at most once over the whole
-/// evaluation, so it is pushed and popped at most once ACROSS ALL DRAINS —
-/// total adjacency examinations stay strictly linear in the edge count no
-/// matter how many times the fixpoint re-seeds the same queue. Group
-/// decrements count as edge visits: one per (winner, group) incidence,
-/// itself bounded by the restoration structure's total size.
+/// Drain the uncertainty queue once over stored-edge adjacency. A node enters
+/// `uncertain` at most once over the whole evaluation, so it is pushed and
+/// popped at most once ACROSS ALL DRAINS — total adjacency examinations stay
+/// strictly linear in the edge count no matter how many times the fixpoint
+/// re-seeds the same queue.
 fn drain_uncertainty<'a>(
     queue: &mut VecDeque<&'a str>,
     uncertain: &mut HashSet<&'a str>,
     affected_by: &HashMap<&'a str, Vec<&'a str>>,
-    winner_groups: &HashMap<&'a str, Vec<usize>>,
-    restore_groups: &mut [UncertaintyRestoreGroup<'a>],
     visits: &mut usize,
 ) {
     while let Some(id) = queue.pop_front() {
@@ -343,16 +341,6 @@ fn drain_uncertainty<'a>(
             *visits += 1;
             if uncertain.insert(affected) {
                 queue.push_back(affected);
-            }
-        }
-        for &group_idx in winner_groups.get(id).into_iter().flatten() {
-            *visits += 1;
-            let group = &mut restore_groups[group_idx];
-            if group.remaining > 0 {
-                group.remaining -= 1;
-                if group.remaining == 0 && uncertain.insert(group.dependent) {
-                    queue.push_back(group.dependent);
-                }
             }
         }
     }
@@ -422,6 +410,7 @@ impl<'c, 'a> SlotView<'c, 'a> {
     /// staging override is not direct truth in the staging read, it is
     /// superseded (or restored through the overriding same-value winner).
     fn resolve_premise(&self, edge: &'a FactEdgeRow, is_active: impl Fn(&str) -> bool) -> PremiseResolution<'a> {
+        self.ctx.premise_resolutions.set(self.ctx.premise_resolutions.get() + 1);
         if !edge_applies_in_scope(self.ctx.scope, edge) {
             return PremiseResolution::Unavailable;
         }
@@ -435,6 +424,9 @@ impl<'c, 'a> SlotView<'c, 'a> {
             return PremiseResolution::Direct(to);
         }
         let premise_key = super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
+        if let Some(w) = winners {
+            self.ctx.winner_candidates.set(self.ctx.winner_candidates.get() + w.len());
+        }
         let mut same_value: Vec<&'a str> = winners
             .map(|w| {
                 w.iter().filter(|id| **id != to).filter_map(|id| {
@@ -454,27 +446,6 @@ impl<'c, 'a> SlotView<'c, 'a> {
         } else {
             PremiseResolution::Unavailable
         }
-    }
-
-    /// The winners currently dominating the premise's slot, excluding the
-    /// premise itself — the rows whose PRESENCE (not their truth quality)
-    /// keeps a temporally valid premise ejected from its own slot. When every
-    /// dominator is uncertain, the dominance itself is unverifiable: the
-    /// premise could fall back into the winner set and resurrect its
-    /// dependents, so fail-closed uncertainty must propagate through these
-    /// rows exactly like through restoration carriers.
-    fn dominating_winners(&self, premise_id: &str) -> Vec<&'a str> {
-        let Some(fact) = self.ctx.facts.get(premise_id) else { return Vec::new() };
-        if fact.slot_cardinality != "single" {
-            return Vec::new();
-        }
-        let mut out: Vec<&'a str> = self.active_slots
-            .get(&self.ctx.slot_key(fact))
-            .map(|winners| winners.iter().filter(|id| **id != premise_id).copied().collect())
-            .unwrap_or_default();
-        out.sort_unstable();
-        out.dedup();
-        out
     }
 }
 
@@ -953,6 +924,8 @@ pub(crate) fn evaluate_edges(
         as_of_epoch,
         scope,
         uncertain: unloaded_neighbors.iter().map(String::as_str).collect(),
+        premise_resolutions: std::cell::Cell::new(0),
+        winner_candidates: std::cell::Cell::new(0),
     };
     // Follow uncertainty from missing premises to their dependents, from
     // unverifiable correctors to their targets, and across contradictions in
@@ -989,63 +962,49 @@ pub(crate) fn evaluate_edges(
         }
     }
 
-    // Restoration-aware uncertainty links. The POTENTIAL winner arrangement
-    // (pure evidence/time activity, before uncertainty excludes winners) is
-    // what determines which carriers a superseded premise's value flows
-    // through: when every carrier is uncertain, the restoration — and with
-    // it the dependent — is unverifiable even though no stored edge ever
-    // names the winner directly. A sole winner links like an ordinary edge;
-    // a multi-winner tie is a conjunctive-uncertainty group: the dependent
-    // becomes uncertain only when EVERY carrier is uncertain, because one
-    // conclusively healthy carrier preserves the restoration.
-    let mut potential_restorations: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
-    // Dominance links: a premise that is still temporally valid and
-    // evidence-backed but ejected from its slot purely by scope dominance
-    // stays superseded ONLY while a dominator row occupies the slot. When
-    // the dominator's own truth is truncated-uncertain, the dominance is
-    // unverifiable — dropping the dominator from the winner arrangement
-    // would let the premise fall back into the slot and resurrect the
-    // dependent as active truth. Uncertainty must therefore propagate from
-    // dominators to the dependent exactly like through restoration
-    // carriers, so a truncated scoped override can never resurrect what
-    // complete evaluation suppresses.
-    let mut potential_dominations: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
-    {
-        let potential_slots = SlotView::build(&ctx, |id| ctx.active_at(id));
-        for (from, edge_list) in &ctx.depends_on_by_from {
-            if !ctx.may_be_active(from) {
-                continue;
-            }
-            for edge in edge_list {
-                if !edge_applies_in_scope(scope, edge) {
-                    continue;
-                }
-                match potential_slots.resolve_premise(edge, |id| ctx.active_at(id)) {
-                    PremiseResolution::Restored(winners) => {
-                        potential_restorations.entry(*from).or_default().push(winners);
-                    }
-                    PremiseResolution::Superseded if ctx.active_at(edge.to_fact_id.as_str()) => {
-                        let dominators = potential_slots.dominating_winners(edge.to_fact_id.as_str());
-                        if !dominators.is_empty() {
-                            potential_dominations.entry(*from).or_default().push(dominators);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+    // Dynamic post-fixpoint dominance-layer uncertainty analysis pre-index.
+    // Static pre-fixpoint winner snapshots cannot capture how `corrected`
+    // and `uncertain` re-arrange dominance layers during the fixpoint — a
+    // corrected scoped override can expose a lower same-value restoration
+    // layer, and a truncated higher layer can re-eject what the pre-pass
+    // never wired — so the layer structure is evaluated POST-fixpoint
+    // against the converged round state instead. These two indexes are the
+    // only inputs that stay constant across outer passes: which singletons
+    // CAN carry their slots at all, and which dependents listen to each
+    // singleton slot.
+    let mut slot_candidates: HashMap<(&str, &str, &str), Vec<&FactRow>> = HashMap::new();
+    for fact in ctx.facts.values() {
+        if fact.slot_cardinality == "single" && ctx.active_at(&fact.fact_id) {
+            slot_candidates.entry(ctx.slot_key(fact)).or_default().push(*fact);
         }
     }
-    let mut unc_restore_groups: Vec<UncertaintyRestoreGroup> = Vec::new();
-    let mut winner_groups: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (from, groups) in potential_restorations.iter().chain(potential_dominations.iter()) {
-        for winners in groups {
-            if winners.len() == 1 {
-                affected_by.entry(winners[0]).or_default().push(*from);
-            } else {
-                let idx = unc_restore_groups.len();
-                unc_restore_groups.push(UncertaintyRestoreGroup { dependent: from, remaining: winners.len() });
-                for winner in winners {
-                    winner_groups.entry(winner).or_default().push(idx);
+    if !scope.is_empty() {
+        for candidates in slot_candidates.values_mut() {
+            candidates.sort_by(|a, b| {
+                super::truth::dominance_key(b, scope).cmp(&super::truth::dominance_key(a, scope)).then_with(|| a.fact_id.cmp(&b.fact_id))
+            });
+        }
+    } else {
+        for candidates in slot_candidates.values_mut() {
+            candidates.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
+        }
+    }
+    type SlotKey<'a> = (&'a str, &'a str, &'a str);
+    let mut singleton_dependents_by_slot: HashMap<SlotKey, Vec<(&str, &FactEdgeRow)>> = HashMap::new();
+    for (from, edge_list) in &ctx.depends_on_by_from {
+        if !ctx.facts.contains_key(*from) || !ctx.active_at(from) {
+            continue;
+        }
+        for edge in edge_list {
+            if !edge_applies_in_scope(scope, edge) {
+                continue;
+            }
+            if let Some(to_fact) = ctx.facts.get(edge.to_fact_id.as_str()) {
+                if to_fact.slot_cardinality == "single" {
+                    singleton_dependents_by_slot
+                        .entry(ctx.slot_key(to_fact))
+                        .or_default()
+                        .push((*from, *edge));
                 }
             }
         }
@@ -1058,14 +1017,7 @@ pub(crate) fn evaluate_edges(
     // strictly linear in the adjacency size.
     let mut queue: VecDeque<&str> = ctx.uncertain.iter().copied().collect();
     let mut uncertainty_edge_visits = 0;
-    drain_uncertainty(
-        &mut queue,
-        &mut ctx.uncertain,
-        &affected_by,
-        &winner_groups,
-        &mut unc_restore_groups,
-        &mut uncertainty_edge_visits,
-    );
+    drain_uncertainty(&mut queue, &mut ctx.uncertain, &affected_by, &mut uncertainty_edge_visits);
 
     // Pre-index corrects edges by target once — the oscillation halt and
     // the per-round graph construction otherwise rescan the full edge list
@@ -1102,6 +1054,10 @@ pub(crate) fn evaluate_edges(
     let mut depth_exceeded_any = false;
     let mut breadth_exceeded_any = false;
     let mut non_convergent_any = false;
+    // Measured work counters: total inner fixpoint iterations and total
+    // outer dominance-layer passes across the whole evaluation.
+    let mut correction_rounds = 0usize;
+    let mut uncertainty_rounds = 0usize;
     // Outer restoration-uncertainty loop: the fixpoint can expose dependents
     // whose multi-winner restoration degraded because every CONCLUSIVE
     // carrier is dead while the only remaining carriers are uncertain —
@@ -1256,18 +1212,30 @@ pub(crate) fn evaluate_edges(
         contradicted = round_contradicted;
         };
         non_convergent_any |= non_convergent;
+        correction_rounds += rounds;
 
-        // Exact per-group survivor analysis. A restoration group is
-        // unverifiable only when it has at least one uncertain carrier AND
-        // no conclusively surviving carrier: a survivor must be active,
-        // certain, uncorrected, unconflicted and dependency-healthy in this
-        // very round — anything less cannot carry active restoration truth.
-        // This per-group exactness prevents false uncertainty on
-        // multi-premise dependents: a dependent already degraded for an
-        // independent conclusive reason (a stale external premise) keeps
-        // its honest stale status when one healthy carrier survives, even
-        // while another carrier of the same group is truncated-uncertain.
-        let restoration_carrier_survived = |w: &str| -> bool {
+        // Dynamic dominance-layer uncertainty analysis. The converged round
+        // state determines the LIVE layer structure of every singleton slot
+        // an uncertain row participates in: corrected rows are conclusively
+        // out, uncertain rows hold their layers provisionally. The exact
+        // layer winning eval_depends's winner arrangement is the highest
+        // layer with at least one non-uncertain member — layers strictly
+        // below it can never win, layers strictly above it are entirely
+        // uncertain. A dependent of that slot is unverifiable exactly when
+        // some uncertain row could FLIP its premise resolution: an uncertain
+        // same-value row while no healthy same-value carrier currently wins
+        // (the restoration may or may not stand), or an uncertain
+        // different-value row while a healthy carrier currently does (the
+        // restoration may or may not be ejected). Same-value-with-carrier
+        // and different-value-without-carrier rows cannot change the
+        // outcome either way — the dependent keeps its conclusive status,
+        // which is what preserves an honest `stale_dependency` instead of
+        // blanketing multi-premise dependents into `needs_recheck`.
+        if ctx.uncertain.is_empty() {
+            break (round_status, round_stale, round_contra, corrected);
+        }
+        uncertainty_rounds += 1;
+        let is_healthy_carrier = |w: &str| -> bool {
             ctx.active_at(w)
                 && !ctx.uncertain.contains(w)
                 && !corrected.contains(w)
@@ -1275,46 +1243,96 @@ pub(crate) fn evaluate_edges(
                 && !temporal_conflicted.contains(w)
                 && matches!(round_status.get(w).copied().unwrap_or(NodeStatus::Active), NodeStatus::Active)
         };
-        // A dominator only needs to REMAIN IN THE SLOT to keep the premise
-        // ejected — dominance is presence, not truth quality: even a stale
-        // or conflicted dominator still suppresses the overridden premise.
-        // Dominance groups are therefore checked even when the dependent
-        // computed Active this round, because losing every dominator is
-        // precisely what let the premise fall back into its slot and the
-        // dependent fall back to Active — that apparent health is itself
-        // unverifiable.
-        let dominator_remained_in_slot = |w: &str| -> bool {
-            ctx.active_at(w) && !corrected.contains(w) && !ctx.uncertain.contains(w)
-        };
-        let mut seeds: Vec<&str> = Vec::new();
-        for (from, groups) in &potential_restorations {
-            if !ctx.facts.contains_key(*from) {
-                continue;
+        let mut uncertain_slots: Vec<(&str, &str, &str)> = Vec::new();
+        {
+            let mut seen = HashSet::new();
+            for id in &ctx.uncertain {
+                if let Some(fact) = ctx.facts.get(id) {
+                    if fact.slot_cardinality == "single" && seen.insert(ctx.slot_key(fact)) {
+                        uncertain_slots.push(ctx.slot_key(fact));
+                    }
+                }
             }
-            let fires = groups.iter().any(|winners| {
-                winners.iter().any(|w| ctx.uncertain.contains(*w))
-                    && !winners.iter().any(|w| restoration_carrier_survived(w))
-            });
-            if fires {
-                seeds.push(from);
-            }
+            uncertain_slots.sort_unstable();
         }
-        for (from, groups) in &potential_dominations {
-            if !ctx.facts.contains_key(*from) {
+        let mut seeds: Vec<&str> = Vec::new();
+        for slot_key in uncertain_slots {
+            let (Some(dependents), Some(candidates)) =
+                (singleton_dependents_by_slot.get(&slot_key), slot_candidates.get(&slot_key))
+            else {
                 continue;
+            };
+            // Live layers in descending dominance order, corrected rows
+            // conclusively excluded. Scoped reads group rows of equal
+            // dominance key (valid time, authority, scope exactness);
+            // unscoped reads arrange one layer because the unscoped winner
+            // set never narrows by dominance — every active row of the slot
+            // co-wins (temporal supersession already ordered the timeline).
+            let mut layers: Vec<Vec<&FactRow>> = Vec::new();
+            for fact in candidates.iter().filter(|fact| !corrected.contains(&fact.fact_id)) {
+                let dominated_new_layer = !scope.is_empty()
+                    && layers.last().is_some_and(|layer: &Vec<&FactRow>| {
+                        super::truth::dominance_key(layer[0], scope) != super::truth::dominance_key(fact, scope)
+                    });
+                if layers.is_empty() || dominated_new_layer {
+                    layers.push(vec![fact]);
+                } else {
+                    layers.last_mut().expect("non-empty").push(fact);
+                }
             }
-            let fires = groups.iter().any(|dominators| {
-                dominators.iter().any(|w| ctx.uncertain.contains(*w))
-                    && !dominators.iter().any(|w| dominator_remained_in_slot(w))
-            });
-            if fires {
-                seeds.push(from);
+            // The exact layer eval_depends's arrangement crowns: the first
+            // whose non-uncertain subset is non-empty. When every live row
+            // is uncertain no layer wins — inspect all of them.
+            let win_layer = layers.iter().position(|layer| layer.iter().any(|fact| !ctx.uncertain.contains(fact.fact_id.as_str())));
+            for &(from, edge) in dependents {
+                if ctx.uncertain.contains(from) || corrected.contains(from) {
+                    continue;
+                }
+                let Some(to_fact) = ctx.facts.get(edge.to_fact_id.as_str()) else { continue };
+                let to_key = super::object_identity_key(to_fact.object_entity_id.as_deref(), &to_fact.object_text);
+                let current_positive = win_layer.is_some_and(|k| {
+                    layers[k].iter().any(|fact| {
+                        !ctx.uncertain.contains(fact.fact_id.as_str())
+                            && super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text) == to_key
+                            && is_healthy_carrier(&fact.fact_id)
+                    })
+                });
+                let mut fire = false;
+                for (layer_idx, layer) in layers.iter().enumerate() {
+                    let relevant = match win_layer {
+                        Some(k) => layer_idx <= k,
+                        None => true,
+                    };
+                    if !relevant {
+                        break;
+                    }
+                    for fact in layer {
+                        if !ctx.uncertain.contains(fact.fact_id.as_str()) {
+                            continue;
+                        }
+                        ctx.winner_candidates.set(ctx.winner_candidates.get() + 1);
+                        let same_value =
+                            super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text) == to_key;
+                        if same_value != current_positive {
+                            fire = true;
+                            break;
+                        }
+                    }
+                    if fire {
+                        break;
+                    }
+                }
+                if fire {
+                    seeds.push(from);
+                }
             }
         }
         // Seed the unverifiable dependents into the uncertainty set, drain
         // the same BFS queue (each node pops at most once across all
         // drains, preserving the linear bound), and re-run the fixpoint
         // against the enlarged uncertainty set.
+        seeds.sort_unstable();
+        seeds.dedup();
         let mut seeded = false;
         for from in seeds {
             if ctx.uncertain.insert(from) {
@@ -1325,14 +1343,7 @@ pub(crate) fn evaluate_edges(
         if !seeded {
             break (round_status, round_stale, round_contra, corrected);
         }
-        drain_uncertainty(
-            &mut queue,
-            &mut ctx.uncertain,
-            &affected_by,
-            &winner_groups,
-            &mut unc_restore_groups,
-            &mut uncertainty_edge_visits,
-        );
+        drain_uncertainty(&mut queue, &mut ctx.uncertain, &affected_by, &mut uncertainty_edge_visits);
     };
 
     let mut status_overrides = HashMap::new();
@@ -1358,6 +1369,10 @@ pub(crate) fn evaluate_edges(
         depth_exceeded: depth_exceeded_any,
         breadth_exceeded: breadth_exceeded_any,
         uncertainty_edge_visits,
+        effective_premise_resolutions: ctx.premise_resolutions.get(),
+        winner_candidates_examined: ctx.winner_candidates.get(),
+        correction_rounds,
+        uncertainty_rounds,
     }
 }
 

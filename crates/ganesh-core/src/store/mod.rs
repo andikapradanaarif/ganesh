@@ -198,6 +198,11 @@ pub struct Store {
     pub(crate) edge_scans: std::cell::Cell<usize>,
     /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
     pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,
+    /// Token-validated fact-edge graph cache (C4/E6): one shared immutable
+    /// edge-table snapshot with a prebuilt endpoint index, reused across
+    /// consecutive reads until any content mutation. Structural index only —
+    /// no schema, no DDL.
+    pub(crate) edge_graph_cache: std::cell::RefCell<Option<std::sync::Arc<crate::facts::truth::CachedEdgeGraph>>>,
     pub(crate) eligibility_cache: std::cell::RefCell<Vec<EligibilityCacheEntry>>,
     pub(crate) passage_count_cache: std::cell::RefCell<PassageCountCache>,
 }
@@ -210,6 +215,7 @@ impl Store {
     pub(crate) fn note_content_mutation(&self) {
         self.mutation_gen.set(self.mutation_gen.get() + 1);
         self.dense_cache.borrow_mut().take();
+        self.edge_graph_cache.borrow_mut().take();
         self.eligibility_cache.borrow_mut().clear();
         self.passage_count_cache.borrow_mut().take();
     }
@@ -279,6 +285,15 @@ impl Store {
             )
             .map(|n| n > 0)
             .unwrap_or(true)
+    }
+
+    /// Cache-validity token for the shared edge graph: the same
+    /// mutation-generation + `PRAGMA data_version` pair backing every other
+    /// derived read cache — same-connection writes advance the generation,
+    /// cross-connection commits advance the data version, so a matching
+    /// token always means fresh.
+    pub(crate) fn cache_token(&self) -> (u64, i64) {
+        self.storage_version_token()
     }
 
     pub fn storage_version_token(&self) -> (u64, i64) {

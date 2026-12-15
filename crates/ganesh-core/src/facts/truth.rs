@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::store::{Store, StoreError};
+use rusqlite::OptionalExtension;
 
 use super::alerts::AlertPairCapture;
 use super::*;
@@ -189,21 +190,66 @@ pub(crate) struct ResolutionCounters {
     pub edge_rows_loaded: usize,
     /// Fact rows fed into truth resolution (closure slice or full table).
     pub truth_rows_loaded: usize,
+    /// Measured full-resolver work: edges fed into `evaluate_edges` (the
+    /// component slice on targeted reads, the full eligible table on
+    /// full-table reads).
+    pub component_edges_evaluated: usize,
+    /// Effective premise resolutions performed across all fixpoint rounds.
+    pub effective_premise_resolutions: usize,
+    /// Winner candidates scanned inside premise resolution and the
+    /// dominance-layer uncertainty analysis.
+    pub winner_candidates_examined: usize,
+    /// Total inner (corrected, contradicted) fixpoint iterations.
+    pub correction_rounds: usize,
+    /// Total outer dominance-layer uncertainty passes.
+    pub uncertainty_rounds: usize,
     /// Diagnostic-only rows loaded strictly after evaluation — explain's
     /// 1-hop endpoints. Never part of the truth slice.
     pub diagnostic_rows_loaded: usize,
 }
 
-/// The durable edge table, loaded exactly once per read and shared by the
-/// slot closure, edge evaluation, alert pairing and diagnostics. Reusing
-/// this snapshot across all of them is what makes a second scan a
-/// deliberate, visible act rather than an accident.
-pub(crate) struct EdgeSnapshot {
+/// The cached immutable fact-edge graph: the durable edge table plus a
+/// prebuilt endpoint index, built once per content generation and shared
+/// across every read until any mutation invalidates it. `by_endpoint` maps
+/// every incident fact id to the indices of its edges, so targeted reads
+/// discover their connected component in O(component) instead of scanning
+/// the global edge table.
+pub(crate) struct CachedEdgeGraph {
+    /// The `store.cache_token()` generation this graph was built against —
+    /// covers same-connection mutation generations AND cross-connection
+    /// `PRAGMA data_version` advances.
+    pub(crate) token: (u64, i64),
     pub rows: Vec<super::edges::FactEdgeRow>,
+    /// fact id -> indices of every edge row incident to it (as source or
+    /// target; self-loops index once).
+    pub by_endpoint: HashMap<String, Vec<usize>>,
+}
+
+impl CachedEdgeGraph {
+    fn build(token: (u64, i64), rows: Vec<super::edges::FactEdgeRow>) -> Self {
+        let mut by_endpoint: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, edge) in rows.iter().enumerate() {
+            by_endpoint.entry(edge.from_fact_id.clone()).or_default().push(idx);
+            if edge.to_fact_id != edge.from_fact_id {
+                by_endpoint.entry(edge.to_fact_id.clone()).or_default().push(idx);
+            }
+        }
+        Self { token, rows, by_endpoint }
+    }
+}
+
+/// A lightweight handle to the shared cached edge graph, loaded once per
+/// read and shared by the slot closure, edge evaluation, alert pairing and
+/// diagnostics. Cache hits clone one `Arc` — zero SQL scans, zero row
+/// copies, zero index rebuilds; a miss scans the table once, builds the
+/// endpoint index once, and caches it for the next read.
+pub(crate) struct EdgeSnapshot {
+    pub(crate) graph: std::sync::Arc<CachedEdgeGraph>,
     /// The store scan counter value BEFORE this snapshot's own scan: the
     /// delta measured at the end of resolution is the exact number of edge
-    /// scans the whole read performed — one for a properly unified read,
-    /// two or more only when a second scan genuinely happened.
+    /// scans the whole read performed — zero for a cache hit, one for a
+    /// cold or post-mutation read, two or more only when a second scan
+    /// genuinely happened.
     scans_before: usize,
 }
 
@@ -214,18 +260,65 @@ pub(crate) struct EligibleEdgeSnapshot<'a> {
     total_rows: usize,
 }
 
+impl<'a> EligibleEdgeSnapshot<'a> {
+    /// The component-narrowed eligible view for targeted reads: only the
+    /// edges incident to the read's reachable component (pre-filtered to
+    /// revision-eligible indices by the closure expansion), never the
+    /// unrelated global graph.
+    pub(crate) fn from_component(
+        graph: &'a CachedEdgeGraph,
+        component_edges: &[usize],
+        scans_before: usize,
+    ) -> Self {
+        EligibleEdgeSnapshot {
+            rows: component_edges.iter().map(|&idx| &graph.rows[idx]).collect(),
+            scans_before,
+            total_rows: graph.rows.len(),
+        }
+    }
+}
+
 impl EdgeSnapshot {
     pub(crate) fn load(store: &Store) -> Result<Self, StoreError> {
         let scans_before = store.edge_scans.get();
-        Ok(Self { rows: super::edges::load_fact_edges(store)?, scans_before })
+        let token = store.cache_token();
+        let cached = store.edge_graph_cache.borrow();
+        if let Some(graph) = cached.as_ref() {
+            if graph.token == token {
+                return Ok(Self { graph: std::sync::Arc::clone(graph), scans_before });
+            }
+        }
+        drop(cached);
+        let rows = super::edges::load_fact_edges(store)?;
+        let graph = std::sync::Arc::new(CachedEdgeGraph::build(token, rows));
+        *store.edge_graph_cache.borrow_mut() = Some(std::sync::Arc::clone(&graph));
+        Ok(Self { graph, scans_before })
+    }
+
+    /// The edges incident to one fact in O(deg(fact)) through the prebuilt
+    /// endpoint index — never a scan of the global edge table.
+    pub(crate) fn incident<'a>(&'a self, fact_id: &str) -> impl Iterator<Item = &'a super::edges::FactEdgeRow> + 'a {
+        self.graph
+            .by_endpoint
+            .get(fact_id)
+            .into_iter()
+            .flatten()
+            .map(|&idx| &self.graph.rows[idx])
     }
 
     pub(crate) fn eligible(&self, eligible: &HashMap<String, crate::store::RevisionMeta>) -> EligibleEdgeSnapshot<'_> {
         EligibleEdgeSnapshot {
-            rows: super::edges::valid_edge_refs(&self.rows, eligible),
+            rows: super::edges::valid_edge_refs(&self.graph.rows, eligible),
             scans_before: self.scans_before,
-            total_rows: self.rows.len(),
+            total_rows: self.graph.rows.len(),
         }
+    }
+
+    /// The scan-counter baseline of this snapshot, exposed for
+    /// component-narrowed eligible views that must measure scans against
+    /// the same baseline.
+    pub(crate) fn scans_before(&self) -> usize {
+        self.scans_before
     }
 }
 
@@ -321,6 +414,11 @@ pub(crate) fn resolve_truth_with_closure(
     counters.edge_scans = store.edge_scans.get().saturating_sub(snapshot.scans_before);
     counters.edge_rows_loaded = snapshot.total_rows;
     counters.uncertainty_edge_visits = application.uncertainty_edge_visits;
+    counters.component_edges_evaluated = snapshot.rows.len();
+    counters.effective_premise_resolutions = application.effective_premise_resolutions;
+    counters.winner_candidates_examined = application.winner_candidates_examined;
+    counters.correction_rounds = application.correction_rounds;
+    counters.uncertainty_rounds = application.uncertainty_rounds;
     let beliefs = resolve_visible_beliefs(store, facts, eligible, as_of_epoch, scope, &readout)?
         .into_iter()
         .map(|row| EffectiveBelief {
@@ -1080,6 +1178,11 @@ pub(crate) struct EdgeApplication {
     /// True when any dependency subgraph exceeded the breadth budget.
     pub breadth_exceeded: bool,
     pub uncertainty_edge_visits: usize,
+    /// Measured resolver work forwarded from edge evaluation.
+    pub effective_premise_resolutions: usize,
+    pub winner_candidates_examined: usize,
+    pub correction_rounds: usize,
+    pub uncertainty_rounds: usize,
 }
 
 pub(crate) fn evaluate_and_apply_edges(
@@ -1131,6 +1234,10 @@ pub(crate) fn evaluate_and_apply_edges(
         depth_exceeded: evaluation.depth_exceeded,
         breadth_exceeded: evaluation.breadth_exceeded,
         uncertainty_edge_visits: evaluation.uncertainty_edge_visits,
+        effective_premise_resolutions: evaluation.effective_premise_resolutions,
+        winner_candidates_examined: evaluation.winner_candidates_examined,
+        correction_rounds: evaluation.correction_rounds,
+        uncertainty_rounds: evaluation.uncertainty_rounds,
     })
 }
 
@@ -1274,34 +1381,165 @@ pub(crate) struct ClosureResult {
     pub facts: Vec<FactRow>,
     pub completeness: ResolutionCompleteness,
     pub unloaded_neighbors: HashSet<String>,
+    /// Revision-eligible edge indices (into the shared cached graph)
+    /// incident to the reachable component — including out-of-scope
+    /// `depends_on` edges of loaded facts so evaluation still classifies
+    /// out-of-scope premises as unavailable. Empty for edge-free isolated
+    /// targets and full-table reads never use it.
+    pub component_edges: Vec<usize>,
 }
 
 pub(crate) fn expand_slots_with_edge_closure(
     store: &Store,
     initial_slots: HashSet<FactSlot>,
-    edges: &[&super::edges::FactEdgeRow],
+    edge_snapshot: &EdgeSnapshot,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
     scope: &str,
 ) -> Result<ClosureResult, StoreError> {
     let mut completeness = ResolutionCompleteness::Complete;
     let mut unloaded_neighbors: HashSet<String> = HashSet::new();
-    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
-    for edge in edges.iter().filter(|edge| super::edges::edge_applies_in_scope(scope, edge)) {
-        match edge.edge_type.as_str() {
-            "depends_on" => adjacency
-                .entry(edge.from_fact_id.as_str())
-                .or_default()
-                .push(edge.to_fact_id.as_str()),
-            "corrects" | "contradicts" => {
-                adjacency
-                    .entry(edge.from_fact_id.as_str())
-                    .or_default()
-                    .push(edge.to_fact_id.as_str());
-                adjacency
-                    .entry(edge.to_fact_id.as_str())
-                    .or_default()
-                    .push(edge.from_fact_id.as_str());
+    let graph = &edge_snapshot.graph;
+    let revision_eligible = |edge: &super::edges::FactEdgeRow| {
+        edge.revision.is_empty() || eligible.contains_key(&edge.revision)
+    };
+
+    // Load the initial target slots FIRST: the reachable-component
+    // discovery below seeds from the actual initial rows, and an edge-free
+    // target short-circuits before any graph work at all.
+    let slot_sql = format!("SELECT {FACT_COLUMNS} FROM facts
+        WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3");
+    let mut slot_stmt = store.conn.prepare(&slot_sql)?;
+    let mut initial_rows: Vec<String> = Vec::new();
+    {
+        let mut initial_list: Vec<FactSlot> = initial_slots.iter().cloned().collect();
+        initial_list.sort_unstable();
+        for slot in &initial_list {
+            for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
+                initial_rows.push(row?.fact_id.clone());
             }
-            _ => {}
+        }
+        initial_rows.sort_unstable();
+        initial_rows.dedup();
+    }
+    // Fast path: no initial row is incident to ANY edge — the truth of the
+    // target surface cannot depend on the graph at all. Zero edges scanned,
+    // zero Tarjan work, zero unrelated-graph overhead: exactly the rows of
+    // the initial slots, complete, with an empty component.
+    if initial_rows.iter().all(|id| !graph.by_endpoint.contains_key(id)) {
+        let mut facts_out: Vec<FactRow> = Vec::new();
+        {
+            let mut initial_list: Vec<FactSlot> = initial_slots.iter().cloned().collect();
+            initial_list.sort_unstable();
+            for slot in &initial_list {
+                for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
+                    facts_out.push(row?);
+                }
+            }
+        }
+        facts_out.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
+        facts_out.dedup_by(|a, b| a.fact_id == b.fact_id);
+        return Ok(ClosureResult {
+            facts: facts_out,
+            completeness: ResolutionCompleteness::Complete,
+            unloaded_neighbors: HashSet::new(),
+            component_edges: Vec::new(),
+        });
+    }
+
+    // Discover ONLY the connected truth-affecting component reachable from
+    // the initial rows through the prebuilt endpoint index, as a fixpoint
+    // over edge reachability AND slot-mate closure: a premise's slot-mates
+    // load together with its slot during expansion, so the correction and
+    // contradiction edges incident to those mates are exactly as
+    // truth-relevant as the edges of edge-reached facts — a corrector of a
+    // scoped slot override must reach evaluation or the dominance layering
+    // it converges to is invisible. Edge traversal follows depends_on
+    // forward (dependent to premise) and corrects/contradicts in both
+    // directions over revision-eligible, scope-applicable edges. Unrelated
+    // components of the global graph are never scanned, never indexed and
+    // never condensed; depth and breadth caps still govern row loading in
+    // the expansion below, not this id-only reachability pass.
+    let mut component: HashSet<String> = initial_rows.iter().cloned().collect();
+    {
+        let mut stack: Vec<String> = initial_rows.clone();
+        let mut slots_done: HashSet<FactSlot> = HashSet::new();
+        let mut slot_of_stmt = store.conn.prepare_cached(
+            "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1")?;
+        let mut mates_stmt = store.conn.prepare_cached(
+            "SELECT fact_id FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3")?;
+        while let Some(node) = stack.pop() {
+            for &idx in graph.by_endpoint.get(node.as_str()).into_iter().flatten() {
+                let edge = &graph.rows[idx];
+                if !revision_eligible(edge) || !super::edges::edge_applies_in_scope(scope, edge) {
+                    continue;
+                }
+                let next: Option<&str> = match edge.edge_type.as_str() {
+                    "depends_on" if edge.from_fact_id == node => Some(edge.to_fact_id.as_str()),
+                    "corrects" | "contradicts" => {
+                        if edge.from_fact_id == node {
+                            Some(edge.to_fact_id.as_str())
+                        } else {
+                            Some(edge.from_fact_id.as_str())
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    if next != node && component.insert(next.to_string()) {
+                        stack.push(next.to_string());
+                    }
+                }
+            }
+            let slot: Option<FactSlot> = slot_of_stmt
+                .query_row([&node], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                })
+                .optional()?;
+            if let Some(slot) = slot {
+                if slots_done.insert(slot.clone()) {
+                    let mates: Vec<String> = mates_stmt
+                        .query_map(slot.clone(), |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for mate in mates {
+                        if component.insert(mate.clone()) {
+                            stack.push(mate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The component-restricted truth-affecting adjacency, exactly mirroring
+    // the shape eval_depends uses — depends_on dependent-to-premise,
+    // corrects/contradicts symmetric — but only among reachable nodes.
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    for node in &component {
+        for &idx in graph.by_endpoint.get(node.as_str()).into_iter().flatten() {
+            let edge = &graph.rows[idx];
+            if !revision_eligible(edge) || !super::edges::edge_applies_in_scope(scope, edge) {
+                continue;
+            }
+            match edge.edge_type.as_str() {
+                "depends_on" if edge.from_fact_id == *node => {
+                    if component.contains(edge.to_fact_id.as_str()) {
+                        adjacency
+                            .entry(edge.from_fact_id.as_str())
+                            .or_default()
+                            .push(edge.to_fact_id.as_str());
+                    }
+                }
+                "corrects" | "contradicts" => {
+                    let other = if edge.from_fact_id == *node {
+                        edge.to_fact_id.as_str()
+                    } else {
+                        edge.from_fact_id.as_str()
+                    };
+                    if other != node.as_str() && component.contains(other) {
+                        adjacency.entry(node.as_str()).or_default().push(other);
+                    }
+                }
+                _ => {}
+            }
         }
     }
     for targets in adjacency.values_mut() {
@@ -1309,11 +1547,12 @@ pub(crate) fn expand_slots_with_edge_closure(
         targets.dedup();
     }
 
-    // SCC condensation over the truth-affecting graph, exactly mirroring
+    // SCC condensation over the REACHABLE COMPONENT ONLY, exactly mirroring
     // eval_depends: closure depth is measured in CONDENSED hops, so members
     // of one dependency ring (any size) sit at condensed depth 0 relative to
     // each other and materialize completely, while acyclic chains — whose
     // SCCs are all singletons — still stop strictly at MAX_EDGE_DEPTH.
+    // Unrelated components never enter the condensation.
     let mut scc_nodes: Vec<&str> = Vec::new();
     {
         let mut seen = HashSet::new();
@@ -1367,9 +1606,6 @@ pub(crate) fn expand_slots_with_edge_closure(
     // discovered first can never block a shorter valid path.
     let mut pending_expand: Vec<String> = Vec::new();
     let mut first_round = true;
-    let slot_sql = format!("SELECT {FACT_COLUMNS} FROM facts
-        WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3");
-    let mut slot_stmt = store.conn.prepare(&slot_sql)?;
     while !frontier.is_empty() || !pending_expand.is_empty() {
         let mut batch: Vec<FactSlot> = frontier.drain().filter(|slot| !loaded_slots.contains(slot)).collect();
         let initial_round = first_round;
@@ -1517,7 +1753,24 @@ pub(crate) fn expand_slots_with_edge_closure(
     }
     facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
     facts.dedup_by(|a, b| a.fact_id == b.fact_id);
-    Ok(ClosureResult { facts, completeness, unloaded_neighbors })
+    // Every revision-eligible edge incident to the reachable component —
+    // unfiltered by scope applicability: out-of-scope `depends_on` edges of
+    // loaded facts must reach evaluation so their premises classify as
+    // unavailable rather than absent, while edges between two unloaded
+    // component nodes are simply inert extra rows evaluation ignores.
+    let mut component_edges: Vec<usize> = Vec::new();
+    {
+        let mut seen = HashSet::new();
+        for node in &component {
+            for &idx in graph.by_endpoint.get(node.as_str()).into_iter().flatten() {
+                if revision_eligible(&graph.rows[idx]) && seen.insert(idx) {
+                    component_edges.push(idx);
+                }
+            }
+        }
+        component_edges.sort_unstable();
+    }
+    Ok(ClosureResult { facts, completeness, unloaded_neighbors, component_edges })
 }
 
 pub(crate) fn logical_slot(fact: &FactRow) -> (String, String, String) {

@@ -141,11 +141,13 @@ pub(crate) fn explain_fact_counted(
     // shared by the closure, edge evaluation and the diagnostic report.
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
     let eligible_edges = edge_snapshot.eligible(&eligible);
+    let mut component_edges: Vec<usize> = Vec::new();
     let mut closure_artifacts = super::truth::ClosureArtifacts::complete();
     let mut facts = if initial_slots.is_empty() {
         Vec::new()
     } else {
-        let closure = expand_slots_with_edge_closure(store, initial_slots, &eligible_edges.rows, &scope)?;
+        let closure = expand_slots_with_edge_closure(store, initial_slots, &edge_snapshot, &eligible, &scope)?;
+        component_edges = closure.component_edges;
         closure_artifacts = super::truth::ClosureArtifacts {
             completeness: closure.completeness,
             unloaded_neighbors: closure.unloaded_neighbors,
@@ -157,7 +159,17 @@ pub(crate) fn explain_fact_counted(
     // rows profiles evaluate — so explain can never disagree with profile or
     // search truth. Diagnostic-only 1-hop endpoints are loaded strictly
     // AFTER evaluation below and never join this slice.
-    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, &scope, &eligible_edges, &closure_artifacts)?;
+    // Truth evaluation sees ONLY the edges incident to the read's reachable
+    // component — unrelated components of the global graph never enter
+    // resolution. The component slice already includes out-of-scope
+    // depends_on edges of loaded facts, so premise classification is
+    // identical to full-table evaluation.
+    let component_eligible = super::truth::EligibleEdgeSnapshot::from_component(
+        &edge_snapshot.graph,
+        &component_edges,
+        edge_snapshot.scans_before(),
+    );
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, &scope, &component_eligible, &closure_artifacts)?;
     let mut counters = truth.counters;
     let completeness = truth.completeness;
     let readout = truth.readout;
@@ -357,9 +369,7 @@ pub(crate) fn explain_fact_counted(
     // closure slice are loaded and projected into a SEPARATE throwaway
     // slice purely as a citation oracle, so the diagnostic report can never
     // feed back into the target's truth.
-    let target_edges: Vec<_> = edge_snapshot.rows.iter()
-        .filter(|e| e.from_fact_id == fact.fact_id || e.to_fact_id == fact.fact_id)
-        .collect();
+    let target_edges: Vec<_> = edge_snapshot.incident(&fact.fact_id).collect();
     let valid_edge_ids: std::collections::HashSet<&str> = eligible_edges.rows.iter().map(|e| e.edge_id.as_str()).collect();
     let truth_ids: std::collections::HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
     let mut endpoint_ids: Vec<String> = Vec::new();

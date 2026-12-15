@@ -47,9 +47,30 @@ impl Score {
         println!("  [INCOMPLETE] i{} {name} — {detail}", invariant + 1);
     }
 
+    /// Physical adapter transport/decode errors are recorded ONCE at the
+    /// adapter call boundary (`observe_adapter_call`); downstream consumers
+    /// only mark their checks incomplete — the same failed response can
+    /// feed check, parity and citation verification without ever
+    /// double-counting.
+    fn observe_adapter_call(&mut self, val: Value) -> Value {
+        if is_adapter_transport_error(&val) {
+            self.verification.record_adapter_transport_error();
+        }
+        val
+    }
+
+    fn rest_search(&mut self, rest: &str, query: &str, as_of: &str, include_archived: bool) -> Value {
+        let val = search_rest(rest, query, as_of, include_archived);
+        self.observe_adapter_call(val)
+    }
+
+    fn mcp_search(&mut self, mcp: &mut Mcp, query: &str, as_of: &str, include_archived: bool) -> Value {
+        let val = search_mcp(mcp, query, as_of, include_archived);
+        self.observe_adapter_call(val)
+    }
+
     fn check_read(&mut self, invariant: usize, name: &str, response: &Value, ok: bool, detail: impl Into<String>) {
         if is_adapter_transport_error(response) {
-            self.verification.record_adapter_transport_error();
             self.incomplete_check(invariant, name, "transport/decode error");
         } else {
             self.check(invariant, name, ok, detail);
@@ -60,7 +81,6 @@ impl Score {
         self.adapter_total += 1;
         if is_adapter_transport_error(rest) || is_adapter_transport_error(mcp) {
             self.adapter_incomplete += 1;
-            self.verification.record_adapter_transport_error();
             println!("  [INCOMPLETE] parity {name} — transport/decode error");
         } else if rest == mcp {
             self.adapter_ok += 1;
@@ -232,8 +252,8 @@ fn check_latest(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize) {
     let as_of = session_date(session);
     for (predicate, values) in [("lives_in", CITIES), ("current_job", JOBS), ("primary_db", DBS)] {
         let query = target_query(predicate);
-        let r = search_rest(rest, &query, &as_of, false);
-        let m = search_mcp(mcp, &query, &as_of, false);
+        let r = score.rest_search(rest, &query, &as_of, false);
+        let m = score.mcp_search(mcp, &query, &as_of, false);
         score.parity(&format!("latest-{predicate}-{session}"), &r, &m);
         let rows = subject_rows(&r, "Alice", predicate);
         let active: Vec<&Value> = rows.iter().filter(|f| f["status"].as_str() == Some("active")).collect();
@@ -250,8 +270,8 @@ fn check_history(score: &mut Score, rest: &str, mcp: &mut Mcp) {
         let as_of = date_plus(*start_session as i64 + 9);
         for (predicate, values) in [("lives_in", CITIES), ("current_job", JOBS), ("primary_db", DBS)] {
             let query = target_query(predicate);
-            let r = search_rest(rest, &query, &as_of, false);
-            let m = search_mcp(mcp, &query, &as_of, false);
+            let r = score.rest_search(rest, &query, &as_of, false);
+            let m = score.mcp_search(mcp, &query, &as_of, false);
             score.parity(&format!("history-{predicate}-{k}"), &r, &m);
             let objs: Vec<String> = subject_rows(&r, "Alice", predicate).iter()
                 .filter_map(|f| f["object"].as_str().map(String::from)).collect();
@@ -267,8 +287,8 @@ fn check_multi(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, mul
         let samples: Vec<(usize, String)> = [values.first(), values.last()].into_iter().flatten().cloned().collect();
         for (written_session, object) in samples {
             let query = format!("Alice {} {}", predicate.replace('_', " "), object);
-            let r = search_rest(rest, &query, &as_of, true);
-            let m = search_mcp(mcp, &query, &as_of, true);
+            let r = score.rest_search(rest, &query, &as_of, true);
+            let m = score.mcp_search(mcp, &query, &as_of, true);
             score.parity(&format!("multi-{predicate}-{written_session}"), &r, &m);
             let rows = fact_rows(&r, predicate);
             let hit = rows.iter().find(|f| f["object"].as_str() == Some(object.as_str()));
@@ -281,8 +301,8 @@ fn check_multi(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, mul
 
 fn check_conflict(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize) {
     let as_of = session_date(session);
-    let r = search_rest(rest, "ConflictCase lives in", &as_of, false);
-    let m = search_mcp(mcp, "ConflictCase lives in", &as_of, false);
+    let r = score.rest_search(rest, "ConflictCase lives in", &as_of, false);
+    let m = score.mcp_search(mcp, "ConflictCase lives in", &as_of, false);
     score.parity("conflict", &r, &m);
     let rows = subject_rows(&r, "ConflictCase", "lives_in");
     let mut objs: Vec<String> = rows.iter().filter_map(|f| f["object"].as_str().map(String::from)).collect();
@@ -297,8 +317,8 @@ fn check_conflict(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize) 
 
 fn check_duplicate(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, duplicate_mentions: usize) {
     let as_of = session_date(session);
-    let r = search_rest(rest, "DuplicateCase favorite tea chamomile", &as_of, true);
-    let m = search_mcp(mcp, "DuplicateCase favorite tea chamomile", &as_of, true);
+    let r = score.rest_search(rest, "DuplicateCase favorite tea chamomile", &as_of, true);
+    let m = score.mcp_search(mcp, "DuplicateCase favorite tea chamomile", &as_of, true);
     score.parity("duplicate", &r, &m);
     let rows = fact_rows(&r, "favorite_tea");
     let citations = rows.first().map(|f| f["citations"].as_array().map(|c| c.len()).unwrap_or(0)).unwrap_or(0);
@@ -377,9 +397,8 @@ fn revocation_and_purge_checks(score: &mut Score, rest: &str, mcp: &mut Mcp) {
             support(&ev, line.trim_end_matches('.')),
         ));
         let q = format!("{subject} lives in");
-        let before = search_rest(rest, &q, date, false);
+        let before = score.rest_search(rest, &q, date, false);
         if is_adapter_transport_error(&before) {
-            score.verification.record_adapter_transport_error();
             println!("  [INCOMPLETE] {label} control read — transport/decode error");
         } else {
             assert_eq!(before["status"].as_str(), Some("ok"), "{label} control must be visible first");
@@ -393,8 +412,8 @@ fn revocation_and_purge_checks(score: &mut Score, rest: &str, mcp: &mut Mcp) {
                 Err(e) => panic!("delete revision failed: {e}"),
             }
         }
-        let r = search_rest(rest, &q, date, false);
-        let m = search_mcp(mcp, &q, date, false);
+        let r = score.rest_search(rest, &q, date, false);
+        let m = score.mcp_search(mcp, &q, date, false);
         score.parity(&format!("retention-{label}"), &r, &m);
         let ok = r["status"].as_str() == Some("insufficient_context") && fact_rows(&r, "lives_in").is_empty();
         score.check_read(5, &format!("fail-closed-{label}"), &r, ok, format!("status {}", r["status"].as_str().unwrap_or("")));
@@ -447,7 +466,7 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
             "supports": [support(&aev, attack_line.trim_end_matches('.'))]}));
     let correct_accepted = correct.is_ok();
     score.check(7, "grounded-correct-accepted", correct_accepted, "owner correct accepted into truth maintenance");
-    let after_attack = search_rest(rest, "OwnerCase lives in", date, false);
+    let after_attack = score.rest_search(rest, "OwnerCase lives in", date, false);
     let attack_won = fact_rows(&after_attack, "lives_in").iter()
         .any(|f| f["object"].as_str() == Some("AttackerCity") && f["status"].as_str() == Some("active"));
     let owner_intact = fact_rows(&after_attack, "lives_in").iter()
@@ -499,7 +518,7 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
             f["citations"].as_array().cloned().unwrap_or_default()
         }).filter_map(|c| c.as_str().map(str::to_string)).collect()
     };
-    let initial = search_rest(rest, q, date, false);
+    let initial = score.rest_search(rest, q, date, false);
     score.check_read(7, "joint-claim-active", &initial, initial["status"].as_str() == Some("ok"),
         format!("status {}", initial["status"].as_str().unwrap_or("")));
 
@@ -507,8 +526,8 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
     // though joint-b remains eligible, so joint-b's citation must be ABSENT
     // and exactly the (C AND D) citations may survive.
     post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev_a.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke joint-a");
-    let after_a = search_rest(rest, q, date, false);
-    let mcp_after_a = search_mcp(mcp, q, date, false);
+    let after_a = score.rest_search(rest, q, date, false);
+    let mcp_after_a = score.mcp_search(mcp, q, date, false);
     score.parity("joint-after-a-revocation", &after_a, &mcp_after_a);
     let survives = after_a["status"].as_str() == Some("ok")
         && fact_rows(&after_a, "joint_status").iter().any(|f| f["object"].as_str() == Some("jointly-established"));
@@ -526,7 +545,7 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
         Ok(_) => {}
         Err(e) => panic!("delete joint-a failed: {e}"),
     }
-    let after_purge_a = search_rest(rest, q, date, false);
+    let after_purge_a = score.rest_search(rest, q, date, false);
     let still_only_cd = after_purge_a["status"].as_str() == Some("ok") && {
         let cites = joint_citations(&after_purge_a);
         !cites.iter().any(|t| t == &token_b) && cites.iter().all(|t| t == &token_c || t == &token_d)
@@ -537,7 +556,7 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
     // Step 3: revoke joint-c — every group is broken, the claim withdraws
     // completely even though joint-d remains fully eligible.
     post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev_c.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke joint-c");
-    let after_ac = search_rest(rest, q, date, false);
+    let after_ac = score.rest_search(rest, q, date, false);
     let withdrawn = after_ac["status"].as_str() == Some("insufficient_context")
         && fact_rows(&after_ac, "joint_status").is_empty();
     score.check_read(7, "joint-withdrawn-when-all-groups-broken", &after_ac, withdrawn,
@@ -549,7 +568,7 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
         Ok(_) => {}
         Err(e) => panic!("delete joint-c failed: {e}"),
     }
-    let after_purge_ac = search_rest(rest, q, date, false);
+    let after_purge_ac = score.rest_search(rest, q, date, false);
     let still_withdrawn = after_purge_ac["status"].as_str() == Some("insufficient_context")
         && fact_rows(&after_purge_ac, "joint_status").is_empty();
     score.check_read(7, "joint-stays-withdrawn-after-purge", &after_purge_ac, still_withdrawn,

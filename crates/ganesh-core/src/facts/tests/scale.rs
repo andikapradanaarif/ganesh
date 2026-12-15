@@ -252,7 +252,8 @@ fn edge_scan_counter_detects_repeated_loading() {
     let f = spec_full("scan-k", "ScanEntity", "measures", "depth", "multi", "2026-01-01", vec![sp]);
     upsert_fact(&mut store, &f).unwrap();
 
-    // Normal unified read: exactly one scan across the whole pipeline.
+    // (a) Cold read: the first snapshot load scans the edge table exactly
+    // once and caches the shared graph.
     let before = store.edge_scans.get();
     let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
     let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-01-15", "").unwrap();
@@ -260,19 +261,147 @@ fn edge_scan_counter_detects_repeated_loading() {
     let mut facts = crate::facts::query::load_all_facts(&store).unwrap();
     let truth = crate::facts::truth::resolve_truth(&store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
     let after = store.edge_scans.get();
-    assert_eq!(after - before, 1, "unified read scans the edge table exactly once");
+    assert_eq!(after - before, 1, "cold unified read scans the edge table exactly once");
     assert_eq!(truth.counters.edge_scans, 1, "measured counter observes exactly one scan");
-    assert!(truth.counters.edge_rows_loaded == snapshot.rows.len(), "row count measured");
+    assert!(truth.counters.edge_rows_loaded == snapshot.graph.rows.len(), "row count measured");
 
-    // A deliberate second scan inside the measured window increments to 2.
+    // (b) Warm read at the same content generation: the cache hit clones
+    // the shared graph — zero SQL scans, zero row copies, zero rebuilds.
+    let before = store.edge_scans.get();
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
+    let mut facts = crate::facts::query::load_all_facts(&store).unwrap();
+    let truth = crate::facts::truth::resolve_truth(&store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
+    let after = store.edge_scans.get();
+    assert_eq!(after - before, 0, "warm read is a cache hit with zero edge scans");
+    assert_eq!(truth.counters.edge_scans, 0, "measured counter observes the cache hit");
+
+    // (c) A content mutation invalidates the cached graph immediately: the
+    // next snapshot scans exactly once and re-caches.
+    let sp2 = support(&pid, &ptext, "Scan");
+    let f2 = spec_full("scan-k2", "ScanEntity", "measures", "depth2", "multi", "2026-01-02", vec![sp2]);
+    upsert_fact(&mut store, &f2).unwrap();
+    let before = store.edge_scans.get();
+    let _snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
+    let after = store.edge_scans.get();
+    assert_eq!(after - before, 1, "post-mutation read scans exactly once again");
+
+    // (d) A deliberate extra scan inside the measured window still
+    // increments the counter — the cache makes accidents visible, never
+    // invisible.
     let before = store.edge_scans.get();
     let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
     let _again = crate::facts::edges::load_fact_edges(&store).unwrap();
     let mut facts = crate::facts::query::load_all_facts(&store).unwrap();
     let truth = crate::facts::truth::resolve_truth(&store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
     let after = store.edge_scans.get();
-    assert_eq!(after - before, 2, "repeated scan is real");
-    assert_eq!(truth.counters.edge_scans, 2, "measured counter exposes the accidental second scan");
+    assert_eq!(after - before, 1, "the deliberate extra scan is real even on a cache hit");
+    assert_eq!(truth.counters.edge_scans, 1, "measured counter exposes the deliberate scan inside the window");
+}
+
+/// C4/E6 component boundedness: a targeted explain of an isolated fact in a
+/// store dominated by a large unrelated correction chain performs ZERO edge
+/// scans on a warm cache, evaluates ZERO component edges, loads exactly its
+/// own row — and a mutation touching the target invalidates the cache
+/// immediately and surfaces the new effect.
+#[test]
+fn unrelated_graph_explain_is_component_bounded() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cb-r1", "a", "alpha", "2026-01-01"), "Batch component boundedness notes.");
+    let (pid, ptext) = passage(&store, "cb-r1");
+
+    // 2,000+ unrelated facts in one correction chain: a global graph the
+    // isolated target's read must never scan, index or evaluate.
+    let mut prev: Option<String> = None;
+    for i in 0..2_001 {
+        let name = format!("CbNoise{i}");
+        let node = batch_fact(&mut store, &pid, &ptext, &format!("cb-n{i}"), &name, "noise claim");
+        if let Some(p) = &prev {
+            edge(&mut store, &node, p, "corrects");
+        }
+        prev = Some(node);
+    }
+    let target = batch_fact(&mut store, &pid, &ptext, "cb-t", "CbTarget", "isolated truth");
+
+    // Prime the cache with one cold read, then measure the warm explain.
+    let req = || crate::facts::explain::ExplainRequest {
+        fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    let _cold = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
+    let scans_before = store.edge_scans.get();
+    let (response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
+    assert_eq!(store.edge_scans.get() - scans_before, 0, "warm explain performs zero edge scans");
+    assert_eq!(counters.component_edges_evaluated, 0,
+        "isolated target evaluates zero component edges: {counters:?}");
+    assert_eq!(counters.truth_rows_loaded, 1, "exactly the target row enters truth: {counters:?}");
+    assert_eq!(counters.diagnostic_rows_loaded, 0, "no diagnostic endpoints: {counters:?}");
+    assert_eq!(response.belief_status.as_deref(), Some("active"), "isolated target is honestly active");
+
+    // Mutating the store with an edge touching the target invalidates the
+    // cache immediately: the very next explain rescans, discovers the new
+    // correction and surfaces the effect — no stale cache truth.
+    let corrector = batch_fact(&mut store, &pid, &ptext, "cb-c", "CbCorrector", "replacement truth");
+    edge(&mut store, &corrector, &target, "corrects");
+    let (response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
+    assert!(counters.component_edges_evaluated >= 1, "the new edge enters the component: {counters:?}");
+    assert_eq!(response.belief_status.as_deref(), Some("superseded"),
+        "the fresh correction suppresses the target immediately");
+}
+
+/// E5 measured-work integrity: a multi-winner restored + corrected graph
+/// truncated into uncertainty reports non-zero measured resolution work on
+/// every instrumented counter, while an isolated explain evaluates zero
+/// component edges.
+#[test]
+fn winner_candidate_work_is_measured() {
+    let (_d, mut store) = test_store();
+    // Multi-winner restoration with a corrector: tied same-value winners,
+    // one truncated-uncertain through a wide hub so the dominance-layer
+    // analysis performs real passes.
+    let (_dir_store, p1) = {
+        imp(&mut store, entry("wm-batch", "a", "alpha", "2026-01-01"), "Batch measured work notes.");
+        let p1 = write_grounded(&mut store, "wm-p1", "wm-p1", "WmCity", "lives_in", "Paris",
+            "single", "2026-01-01", "2026-01-01");
+        ((), p1)
+    };
+    let (pid, ptext) = passage(&store, "wm-batch");
+    write_grounded(&mut store, "wm-p2", "wm-p2", "WmCity", "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    let _wa = write_grounded_scoped(&mut store, "wm-wa", "wm-wa", "WmCity", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "staging");
+    let wb = write_grounded_scoped(&mut store, "wm-wb", "wm-wb", "WmCity", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "STAGING");
+    let hub = batch_fact(&mut store, &pid, &ptext, "wm-hub", "WmHub", "hub foundation");
+    edge(&mut store, &wb, &hub, "depends_on");
+    for i in 0..253 {
+        let name = format!("WmLeaf{i}");
+        let leaf = batch_fact(&mut store, &pid, &ptext, &format!("wm-x{i}"), &name, "leaf foundation");
+        edge(&mut store, &hub, &leaf, "depends_on");
+    }
+    let corrector_target = batch_fact(&mut store, &pid, &ptext, "wm-ct", "WmCorrTarget", "outdated claim");
+    let d = batch_fact(&mut store, &pid, &ptext, "wm-d", "WmDep", "depends on paris");
+    edge(&mut store, &d, &p1, "depends_on");
+    edge(&mut store, &d, &corrector_target, "corrects");
+
+    let req = crate::facts::explain::ExplainRequest {
+        fact_id: Some(d.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-02-01".into()), scope: Some("staging".into()),
+    };
+    let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    assert!(counters.component_edges_evaluated > 0, "component edges measured: {counters:?}");
+    assert!(counters.effective_premise_resolutions > 0, "premise resolutions measured: {counters:?}");
+    assert!(counters.winner_candidates_examined > 0, "winner candidate scans measured: {counters:?}");
+    assert!(counters.correction_rounds > 0, "correction rounds measured: {counters:?}");
+    assert!(counters.uncertainty_rounds > 0, "dominance-layer passes measured: {counters:?}");
+
+    // Isolated explain: zero component edges evaluated.
+    let isolated = batch_fact(&mut store, &pid, &ptext, "wm-iso", "WmIso", "isolated truth");
+    let req = crate::facts::explain::ExplainRequest {
+        fact_id: Some(isolated), subject: None, predicate: None, query: None,
+        as_of: Some("2026-02-01".into()), scope: Some("staging".into()),
+    };
+    let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    assert_eq!(counters.component_edges_evaluated, 0, "isolated explain evaluates zero edges: {counters:?}");
 }
 
 
@@ -614,6 +743,261 @@ fn scoped_explain_status(store: &Store, fact_id: &str, as_of: &str, scope: &str)
         fact_id: Some(fact_id.into()), subject: None, predicate: None, query: None,
         as_of: Some(as_of.into()), scope: Some(scope.into()),
     }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
+}
+
+/// E1/E2 shared fixture: a global restoration timeline (Paris -> London ->
+/// Paris) whose restored value carrier P3 is dominated in staging reads by
+/// the scoped Berlin override P4, plus a dependent D on the original Paris
+/// premise P1. `p4_leaves` breadth-calibrates P4's own dependency frontier:
+/// exactly at the expansion budget the read is complete, one leaf over and
+/// the override truncates uncertain.
+fn scoped_restoration_fixture(store: &mut Store, tag: &str, p4_leaves: usize) -> (String, String, String) {
+    imp(store, entry(&format!("{tag}-batch"), "a", "alpha", "2026-01-01"), "Batch scoped restoration evidence.");
+    let (pid, ptext) = passage(store, &format!("{tag}-batch"));
+    let subj = format!("{tag}City");
+    let p1 = write_grounded(store, &format!("{tag}-p1"), &format!("{tag}-p1"), &subj, "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(store, &format!("{tag}-p2"), &format!("{tag}-p2"), &subj, "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    write_grounded(store, &format!("{tag}-p3"), &format!("{tag}-p3"), &subj, "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03");
+    let p4 = write_grounded_scoped(store, &format!("{tag}-p4"), &format!("{tag}-p4"), &subj, "lives_in", "Berlin",
+        "single", "2026-02-01", "2026-01-04", "staging");
+    let d = batch_fact(store, &pid, &ptext, &format!("{tag}-d"), &format!("{tag}Dep"), "depends on paris");
+    edge(store, &d, &p1, "depends_on");
+    for i in 0..p4_leaves {
+        let name = format!("{tag}Leaf{i}");
+        let leaf = batch_fact(store, &pid, &ptext, &format!("{tag}-x{i}"), &name, "leaf foundation");
+        edge(store, &p4, &leaf, "depends_on");
+    }
+    (d, p1, p4)
+}
+
+/// E1 (at the breadth cap): the scoped Berlin override hides the historical
+/// Paris restoration in staging — complete evaluation never restores through
+/// a dominated layer, so the dependent is conclusively `stale_dependency` on
+/// every surface while prod (where the staging row is invisible) stays
+/// exactly active through the healthy restoration.
+#[test]
+fn historical_restoration_hidden_by_scoped_override_at_cap() {
+    let (_dir, mut store) = test_store();
+    let (d, _p1, _p4) = scoped_restoration_fixture(&mut store, "e1cap", 250);
+    let as_of = "2026-02-15";
+    let rows = search_facts(&store, &projects(), "e1capDep", as_of, "staging", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == d);
+    assert_eq!(hit.map(|h| h.status.as_str()), Some("stale_dependency"),
+        "complete staging evaluation: the dominated restoration never carries the premise");
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "stale_dependency",
+        "exact targeted explain agrees with the full table");
+    let prof = profile::build_entity_profiles(&store, &projects(), "e1capDep", as_of, "staging", false, 80).unwrap();
+    let item = prof.entity_profiles.iter().flat_map(|e| &e.categories).flat_map(|c| &c.items)
+        .find(|i| i.fact_id == d);
+    assert!(item.is_none(), "profile never surfaces the stale dependent as profile truth");
+    // The prod read is unaffected: no staging row exists there, the healthy
+    // restoration carries the premise and the dependent is exactly active.
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "prod"), "active",
+        "prod keeps the exact restored active dependent");
+}
+
+/// E1 (over the cap): truncating the scoped override's own dependency
+/// frontier makes the override uncertain. Without dominance-layer
+/// uncertainty analysis the override would drop out of the winner
+/// arrangement, the lower Paris restoration layer would reappear, and the
+/// dependent would resurrect to active — precisely what complete evaluation
+/// suppresses. The layers above the winning layer are purely uncertain and
+/// their Berlin value differs from the premise's Paris: fail-closed
+/// `needs_recheck`, NEVER active, while prod stays exactly active.
+#[test]
+fn historical_restoration_hidden_by_truncated_scoped_override() {
+    let (_dir, mut store) = test_store();
+    let (d, _p1, _p4) = scoped_restoration_fixture(&mut store, "e1tr", 253);
+    let as_of = "2026-02-15";
+    // Complete evaluation agrees the dependent is stale — the truncation is
+    // an artifact of the targeted closure only.
+    let rows = search_facts(&store, &projects(), "e1trDep", as_of, "staging", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == d);
+    assert_eq!(hit.map(|h| h.status.as_str()), Some("stale_dependency"),
+        "full-table staging evaluation is exact and stale");
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "needs_recheck",
+        "truncated staging explain fails closed, never active");
+    let prof = profile::build_entity_profiles(&store, &projects(), "e1trDep", as_of, "staging", false, 80).unwrap();
+    assert_eq!(prof.status, "insufficient_context", "truncated staging profile never reports ok");
+    let item = prof.entity_profiles.iter().flat_map(|e| &e.categories).flat_map(|c| &c.items)
+        .find(|i| i.fact_id == d);
+    assert!(item.is_none(), "dependent never surfaces as profile truth");
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "prod"), "active",
+        "prod stays exactly active under staging truncation");
+}
+
+/// E2 fixture: the scoped restoration fixture plus a healthy corrector C
+/// suppressing the staging override P4, a corrector chain D corrects T, and
+/// `p3_leaves` breadth-calibrating the restoration carrier P3.
+fn corrected_override_fixture(store: &mut Store, tag: &str, p3_leaves: usize) -> (String, String) {
+    imp(store, entry(&format!("{tag}-batch"), "a", "alpha", "2026-01-01"), "Batch corrected override evidence.");
+    let (pid, ptext) = passage(store, &format!("{tag}-batch"));
+    let subj = format!("{tag}City");
+    let p1 = write_grounded(store, &format!("{tag}-p1"), &format!("{tag}-p1"), &subj, "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(store, &format!("{tag}-p2"), &format!("{tag}-p2"), &subj, "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    let p3 = write_grounded(store, &format!("{tag}-p3"), &format!("{tag}-p3"), &subj, "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03");
+    let p4 = write_grounded_scoped(store, &format!("{tag}-p4"), &format!("{tag}-p4"), &subj, "lives_in", "Berlin",
+        "single", "2026-02-01", "2026-01-04", "staging");
+    let c = batch_fact(store, &pid, &ptext, &format!("{tag}-c"), &format!("{tag}Corr"), "correction of the override");
+    edge(store, &c, &p4, "corrects");
+    let t = batch_fact(store, &pid, &ptext, &format!("{tag}-t"), &format!("{tag}Target"), "outdated claim");
+    let d = batch_fact(store, &pid, &ptext, &format!("{tag}-d"), &format!("{tag}Dep"), "replacement claim");
+    edge(store, &d, &p1, "depends_on");
+    edge(store, &d, &t, "corrects");
+    for i in 0..p3_leaves {
+        let name = format!("{tag}Leaf{i}");
+        let leaf = batch_fact(store, &pid, &ptext, &format!("{tag}-x{i}"), &name, "leaf foundation");
+        edge(store, &p3, &leaf, "depends_on");
+    }
+    (t, d)
+}
+
+/// E2 (exact): correcting the scoped override conclusively exposes the
+/// lower healthy restoration layer — the dependent stands active through
+/// the restored Paris carrier and corrects its target exactly. The static
+/// pre-fixpoint arrangement could never see this layer because correction
+/// only converges inside the fixpoint.
+#[test]
+fn corrected_override_exposes_healthy_restoration() {
+    let (_dir, mut store) = test_store();
+    let (t, _d) = corrected_override_fixture(&mut store, "e2ex", 240);
+    let as_of = "2026-02-15";
+    let rows = search_facts(&store, &projects(), "e2exTarget", as_of, "staging", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == t);
+    assert!(hit.is_none_or(|h| h.status == "superseded"),
+        "complete staging evaluation corrects the target through the exposed restoration: {:?}",
+        hit.map(|h| h.status.as_str()));
+    assert_eq!(scoped_explain_status(&store, &t, as_of, "staging"), "superseded",
+        "targeted explain agrees exactly at the budget boundary");
+}
+
+/// E2 (truncated carrier): the exposed restoration carrier itself truncates
+/// uncertain — the restoration may or may not stand, so the corrector chain
+/// is unverifiable and the target degrades fail-closed `needs_recheck`,
+/// NEVER the active answer a layer-blind evaluation would produce when the
+/// inert corrector simply fails to suppress.
+#[test]
+fn corrected_override_exposes_uncertain_restoration() {
+    let (_dir, mut store) = test_store();
+    let (t, _d) = corrected_override_fixture(&mut store, "e2tr", 253);
+    let as_of = "2026-02-15";
+    let rows = search_facts(&store, &projects(), "e2trTarget", as_of, "staging", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == t);
+    assert!(hit.is_none_or(|h| h.status == "superseded"),
+        "full-table staging evaluation stays exact and superseded: {:?}",
+        hit.map(|h| h.status.as_str()));
+    assert_eq!(scoped_explain_status(&store, &t, as_of, "staging"), "needs_recheck",
+        "truncated restoration carrier fails the corrector chain closed, never active");
+    let prof = profile::build_entity_profiles(&store, &projects(), "e2trTarget", as_of, "staging", false, 80).unwrap();
+    assert_eq!(prof.status, "insufficient_context", "truncated staging profile never reports ok");
+    let item = prof.entity_profiles.iter().flat_map(|e| &e.categories).flat_map(|c| &c.items)
+        .find(|i| i.fact_id == t);
+    assert!(item.is_none(), "target never surfaces as profile truth");
+}
+
+/// E1/E2 scope isolation: while staging reads truncate the override or the
+/// restoration carrier into uncertainty, prod reads never even see the
+/// scoped rows — they stay exact and active on every surface.
+#[test]
+fn scoped_restoration_truncation_preserves_prod() {
+    let (_dir, mut store) = test_store();
+    let (d, _p1, _p4) = scoped_restoration_fixture(&mut store, "eprod", 253);
+    let as_of = "2026-02-15";
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "prod"), "active",
+        "prod explain is exactly active under staging truncation");
+    let rows = search_facts(&store, &projects(), "eprodDep", as_of, "prod", true, 50).unwrap();
+    let hit = rows.facts.iter().find(|h| h.fact_id == d);
+    assert_eq!(hit.map(|h| h.status.as_str()), Some("active"),
+        "prod full-table evaluation is exactly active");
+    let prof = profile::build_entity_profiles(&store, &projects(), "eprodDep", as_of, "prod", false, 80).unwrap();
+    assert_eq!(prof.status, "ok", "prod profile stays exactly ok");
+}
+
+/// E1/E2 multi-layer exactness: three dominance layers in staging —
+/// corrected Berlin (top), truncated-uncertain London (middle), healthy
+/// global restoration (bottom). The main dependent relies on Paris: the
+/// uncertain London layer differs from Paris while the healthy Paris
+/// carrier below currently wins — losing the middle layer restores, keeping
+/// it supersedes — genuinely unverifiable, fail-closed `needs_recheck`.
+/// The control dependent relies on a value NO healthy layer carries: every
+/// layer above or at the winner differs from its premise either way, so the
+/// supersession is conclusive regardless of the uncertain layer — the
+/// dependent keeps its honest `stale_dependency` and is never blanketed
+/// into false uncertainty.
+#[test]
+fn multiple_dominance_layers_with_corrected_winners() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("e3l-batch", "a", "alpha", "2026-01-01"), "Batch three-layer evidence.");
+    let (pid, ptext) = passage(&store, "e3l-batch");
+    let subj = "E3LCity";
+    let p1 = write_grounded(&mut store, "e3l-p1", "e3l-p1", subj, "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "e3l-p2", "e3l-p2", subj, "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    write_grounded(&mut store, "e3l-p3", "e3l-p3", subj, "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03");
+    // Middle layer: STAGING London (Jan 5) — strictly between the global
+    // restoration (Jan 3) and the top Berlin override (Feb 1). The
+    // case-variant scope is load-bearing: each layer must be the temporally
+    // alive tip of its OWN write-time claim lane, or the later override
+    // would supersede it temporally and no correction could ever expose it.
+    let pmid = write_grounded_scoped(&mut store, "e3l-pmid", "e3l-pmid", subj, "lives_in", "London",
+        "single", "2026-01-05", "2026-01-05", "STAGING");
+    // Top layer: staging Berlin (Feb 1), conclusively corrected — the live
+    // layer structure excludes it, exposing the middle layer.
+    let ptop = write_grounded_scoped(&mut store, "e3l-ptop", "e3l-ptop", subj, "lives_in", "Berlin",
+        "single", "2026-02-01", "2026-01-06", "staging");
+    let corrector = batch_fact(&mut store, &pid, &ptext, "e3l-c", "E3LCorr", "correction of the top override");
+    edge(&mut store, &corrector, &ptop, "corrects");
+    let d = batch_fact(&mut store, &pid, &ptext, "e3l-d", "E3LDep", "depends on paris");
+    edge(&mut store, &d, &p1, "depends_on");
+    // Control slot: NO Paris restoration — the global timeline ends on
+    // London, so every healthy layer differs from the control premise's
+    // Paris value. Its middle/top layers mirror the main slot exactly.
+    let csubj = "E3LControl";
+    let q1 = write_grounded(&mut store, "e3l-q1", "e3l-q1", csubj, "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "e3l-q2", "e3l-q2", csubj, "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    let qmid = write_grounded_scoped(&mut store, "e3l-qmid", "e3l-qmid", csubj, "lives_in", "Rome",
+        "single", "2026-01-05", "2026-01-05", "STAGING");
+    let qtop = write_grounded_scoped(&mut store, "e3l-qtop", "e3l-qtop", csubj, "lives_in", "Berlin",
+        "single", "2026-02-01", "2026-01-06", "staging");
+    edge(&mut store, &corrector, &qtop, "corrects");
+    let dctl = batch_fact(&mut store, &pid, &ptext, "e3l-dctl", "E3LControlDep", "depends on control paris");
+    edge(&mut store, &dctl, &q1, "depends_on");
+    // Truncate both middle layers uncertain through wide leaf frontiers;
+    // complete evaluation still evaluates them exactly.
+    for i in 0..253 {
+        let name = format!("E3LLeaf{i}");
+        let leaf = batch_fact(&mut store, &pid, &ptext, &format!("e3l-x{i}"), &name, "leaf foundation");
+        edge(&mut store, &pmid, &leaf, "depends_on");
+        edge(&mut store, &qmid, &leaf, "depends_on");
+    }
+    let as_of = "2026-02-15";
+    // Complete staging evaluation: the corrected top layers are out, the
+    // middle layers dominate — both dependents honestly stale.
+    for (query, target) in [("E3LDep", &d), ("E3LControlDep", &dctl)] {
+        let rows = search_facts(&store, &projects(), query, as_of, "staging", true, 50).unwrap();
+        let hit = rows.facts.iter().find(|h| &h.fact_id == target);
+        assert_eq!(hit.map(|h| h.status.as_str()), Some("stale_dependency"),
+            "complete staging evaluation is stale for {query}");
+    }
+    // Truncated targeted reads: the main dependent's restoration genuinely
+    // depends on the uncertain London layer — fail-closed needs_recheck.
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "needs_recheck",
+        "uncertain different-value layer above a healthy carrier fails closed");
+    // The control's premise value is carried by NO layer — whether the
+    // uncertain Rome layer stands or drops, the premise stays superseded.
+    // Conclusive stale, never false uncertainty, never active.
+    assert_eq!(scoped_explain_status(&store, &dctl, as_of, "staging"), "stale_dependency",
+        "all-layers-differ control stays conclusively stale under truncation");
 }
 
 /// D1: a truncated scope-overriding winner must never resurrect the

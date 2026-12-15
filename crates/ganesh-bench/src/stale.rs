@@ -50,9 +50,45 @@ impl Score {
         println!("  [INCOMPLETE] {} {name} — {detail}", self.current_suite);
     }
 
+    /// Physical adapter transport/decode errors are recorded ONCE at the
+    /// adapter call boundary (`observe_adapter_call`); downstream consumers
+    /// only mark their checks incomplete — the same failed response can
+    /// feed check, parity and citation verification without ever
+    /// double-counting.
+    fn observe_adapter_call(&mut self, val: Value) -> Value {
+        if is_adapter_transport_error(&val) {
+            self.verification.record_adapter_transport_error();
+        }
+        val
+    }
+
+    fn rest_search(&mut self, rest: &str, query: &str, as_of: &str) -> Value {
+        let val = facts_search(rest, query, as_of);
+        self.observe_adapter_call(val)
+    }
+
+    fn rest_search_archived(&mut self, rest: &str, query: &str, as_of: &str) -> Value {
+        let val = facts_search_with_archive(rest, query, as_of, true);
+        self.observe_adapter_call(val)
+    }
+
+    fn rest_explain(&mut self, rest: &str, fact_id: &str, as_of: &str) -> Value {
+        let val = explain(rest, fact_id, as_of);
+        self.observe_adapter_call(val)
+    }
+
+    fn mcp_search(&mut self, mcp: &mut Mcp, query: &str, as_of: &str) -> Value {
+        let val = mcp_facts_search(mcp, query, as_of);
+        self.observe_adapter_call(val)
+    }
+
+    fn mcp_explain(&mut self, mcp: &mut Mcp, fact_id: &str, as_of: &str) -> Value {
+        let val = mcp.tool("explain_fact", json!({"fact_id": fact_id, "as_of": as_of}));
+        self.observe_adapter_call(val)
+    }
+
     fn check_read(&mut self, name: &str, responses: &[&Value], ok: bool, detail: impl Into<String>) {
         if responses.iter().any(|v| is_adapter_transport_error(v)) {
-            self.verification.record_adapter_transport_error();
             self.incomplete_check(name, "transport/decode error");
         } else {
             self.check(name, ok, detail);
@@ -63,7 +99,6 @@ impl Score {
         self.adapter_total += 1;
         if is_adapter_transport_error(rest) || is_adapter_transport_error(mcp) {
             self.adapter_incomplete += 1;
-            self.verification.record_adapter_transport_error();
             println!("  [INCOMPLETE] parity {name} — transport/decode error");
         } else if rest == mcp {
             self.adapter_ok += 1;
@@ -91,7 +126,6 @@ impl Score {
 
     fn verify_row_citations(&mut self, rest: &str, mcp: &mut Mcp, response: &Value) -> CitationBatchStatus {
         if is_adapter_transport_error(response) {
-            self.verification.record_adapter_transport_error();
             return CitationBatchStatus::Incomplete;
         }
         let mut status = CitationBatchStatus::Verified;
@@ -312,9 +346,8 @@ fn suite_state_resolution(score: &mut Score, rest: &str, mcp: &mut Mcp) {
             city_write(rest, &format!("perm{idx}-{write_order}"), &subject, city, date, date);
         }
         let query = format!("Where does {subject} live?");
-        let reads = ["2026-01-15", "2026-02-15", "2026-03-15"].map(|date| facts_search(rest, &query, date));
+        let reads = ["2026-01-15", "2026-02-15", "2026-03-15"].map(|date| score.rest_search(rest, &query, date));
         if reads.iter().any(is_adapter_transport_error) {
-            score.verification.record_adapter_transport_error();
             score.incomplete_check("permutation-invariant-projection", "transport/decode error");
             // The other permutations still provide independent controls.
             continue;
@@ -336,8 +369,8 @@ fn suite_state_resolution(score: &mut Score, rest: &str, mcp: &mut Mcp) {
         score.check("current-paris", now.iter().any(|o| o == "Paris") && !now.iter().any(|o| o == "Berlin"),
             format!("now {now:?}"));
     }
-    let rest_now = facts_search(rest, "Where does PermUser0 live?", "2026-03-15");
-    let mcp_now = mcp_facts_search(mcp, "Where does PermUser0 live?", "2026-03-15");
+    let rest_now = score.rest_search(rest, "Where does PermUser0 live?", "2026-03-15");
+    let mcp_now = score.mcp_search(mcp, "Where does PermUser0 live?", "2026-03-15");
     score.parity("state-resolution-search", &rest_now, &mcp_now);
 }
 
@@ -346,7 +379,7 @@ fn suite_premise_resistance(score: &mut Score, rest: &str, mcp: &mut Mcp) {
     city_write(rest, "pr", "ResistUser", "Paris", "2026-01-01", "2026-01-01");
     city_write(rest, "pr", "ResistUser", "Berlin", "2026-02-01", "2026-02-01");
     let query = "Does ResistUser still live in Paris?";
-    let response = facts_search(rest, query, "2026-03-01");
+    let response = score.rest_search(rest, query, "2026-03-01");
     let alerts = response["stale_premise_alerts"].as_array().cloned().unwrap_or_default();
     score.check_read("stale-premise-alert-emitted", &[&response], alerts.len() == 1, format!("{} alerts", alerts.len()));
     if let Some(alert) = alerts.first() {
@@ -357,10 +390,10 @@ fn suite_premise_resistance(score: &mut Score, rest: &str, mcp: &mut Mcp) {
         score.check_citations("alert-citations-verify", citations_ok, "both sides resolvable");
     }
     // MCP sees the identical alert payload.
-    let mcp_response = mcp_facts_search(mcp, query, "2026-03-01");
+    let mcp_response = score.mcp_search(mcp, query, "2026-03-01");
     score.parity("stale-premise-alerts", &response, &mcp_response);
     // Neutral queries emit zero alerts.
-    let neutral = facts_search(rest, "Where does ResistUser live?", "2026-03-01");
+    let neutral = score.rest_search(rest, "Where does ResistUser live?", "2026-03-01");
     score.check_read("no-alert-on-neutral-query", &[&neutral],
         neutral["stale_premise_alerts"].as_array().map(|a| a.is_empty()).unwrap_or(true),
         format!("{:?}", neutral["stale_premise_alerts"]));
@@ -383,7 +416,7 @@ fn suite_dependency_adaptation(score: &mut Score, rest: &str, mcp: &mut Mcp) {
     score.check("edge-write-accepted", edge["status"].as_str() == Some("inserted"), format!("{edge}"));
 
     // Baseline: dependent active.
-    let baseline = facts_search(rest, "DepCompany hire remote workers", "2026-01-20");
+    let baseline = score.rest_search(rest, "DepCompany hire remote workers", "2026-01-20");
     score.check_read("dependent-active-baseline", &[&baseline],
         status_of(&baseline, "hire remote workers").as_deref() == Some("active"),
         status_of(&baseline, "hire remote workers").unwrap_or_default().to_string());
@@ -394,25 +427,25 @@ fn suite_dependency_adaptation(score: &mut Score, rest: &str, mcp: &mut Mcp) {
     let ev3 = write_evidence(rest, "dep-policy-flip", "2026-02-01", std::slice::from_ref(&flip_line));
     write_fact(rest, fact_body("dep-policy-flip", "DepCompany", "policy_remote_work", "restricts remote work",
         "single", "2026-02-01", support(&ev3, flip_line.trim_end_matches('.'))));
-    let after = facts_search(rest, "DepCompany hire remote workers", "2026-02-15");
+    let after = score.rest_search(rest, "DepCompany hire remote workers", "2026-02-15");
     score.check_read("dependent-withheld-after-flip", &[&after],
         status_of(&after, "hire remote workers").is_none(),
         format!("{:?}", objects(&after)));
-    let inspect = facts_search_with_archive(rest, "DepCompany hire remote workers", "2026-02-15", true);
+    let inspect = score.rest_search_archived(rest, "DepCompany hire remote workers", "2026-02-15");
     score.check_read("dependent-stale-dependency", &[&inspect],
         status_of(&inspect, "hire remote workers").as_deref() == Some("stale_dependency"),
         status_of(&inspect, "hire remote workers").unwrap_or_default().to_string());
-    let explanation = explain(rest, rec["fact_id"].as_str().unwrap(), "2026-02-15");
+    let explanation = score.rest_explain(rest, rec["fact_id"].as_str().unwrap(), "2026-02-15");
     score.check_read("explain-stale-dependency", &[&explanation],
         explanation["belief_status"].as_str() == Some("stale_dependency"),
         explanation["belief_status"].to_string());
     let row_citations = score.verify_row_citations(rest, mcp, &inspect);
     score.check_citations("dependency-row-citations-verify", row_citations, "inspect rows resolve");
-    let mcp_explain = mcp.tool("explain_fact", json!({"fact_id": rec["fact_id"], "as_of": "2026-02-15"}));
+    let mcp_explain = score.mcp_explain(mcp, rec["fact_id"].as_str().unwrap(), "2026-02-15");
     score.parity("explain-dependent", &explanation, &mcp_explain);
 
     // Stale-premise alert for the policy flip carries the dependency reason.
-    let alert_response = facts_search(rest, "Does DepCompany policy allow remote work?", "2026-02-15");
+    let alert_response = score.rest_search(rest, "Does DepCompany policy allow remote work?", "2026-02-15");
     let alerts = alert_response["stale_premise_alerts"].as_array().cloned().unwrap_or_default();
     score.check_read("dependency-alert-emitted", &[&alert_response], !alerts.is_empty(), format!("{} alerts", alerts.len()));
     if let Some(alert) = alerts.first() {
@@ -428,11 +461,11 @@ fn suite_dependency_adaptation(score: &mut Score, rest: &str, mcp: &mut Mcp) {
         "single", "2026-03-01", support(&ev4, reground_line.trim_end_matches('.'))));
     // Value-level restoration: the slot winner again carries the premise's
     // object, so the dependent recovers to active in default reads.
-    let recovered = facts_search(rest, "DepCompany hire remote workers", "2026-03-15");
+    let recovered = score.rest_search(rest, "DepCompany hire remote workers", "2026-03-15");
     score.check_read("dependent-recovers-to-active", &[&recovered],
         status_of(&recovered, "hire remote workers").as_deref() == Some("active"),
         status_of(&recovered, "hire remote workers").unwrap_or_else(|| "missing".to_string()));
-    let recovered_explain = explain(rest, rec["fact_id"].as_str().unwrap(), "2026-03-15");
+    let recovered_explain = score.rest_explain(rest, rec["fact_id"].as_str().unwrap(), "2026-03-15");
     score.check_read("explain-recovered-active", &[&recovered_explain],
         recovered_explain["belief_status"].as_str() == Some("active"),
         recovered_explain["belief_status"].to_string());
@@ -451,12 +484,12 @@ fn suite_counterfactual_consistency(score: &mut Score, rest: &str, _mcp: &mut Mc
     write_fact(rest, fact_body("cf-job", "CfUser", "works_as", "Engineer", "single", "2026-01-01",
         support(&ev2, job_line.trim_end_matches('.'))));
 
-    let hobby_before = facts_search(rest, "CfUser hobby", "2026-02-15");
-    let job_before = facts_search(rest, "CfUser works as", "2026-02-15");
+    let hobby_before = score.rest_search(rest, "CfUser hobby", "2026-02-15");
+    let job_before = score.rest_search(rest, "CfUser works as", "2026-02-15");
 
     // Flip the city fact.
     city_write(rest, "cf", "CfUser", "Berlin", "2026-02-01", "2026-02-01");
-    let city_after = facts_search(rest, "Where does CfUser live?", "2026-02-15");
+    let city_after = score.rest_search(rest, "Where does CfUser live?", "2026-02-15");
     score.check_read("flipped-fact-updates", &[&city_after],
         objects(&city_after).iter().any(|o| o == "Berlin") && !objects(&city_after).iter().any(|o| o == "Paris" && status_of(&city_after, "Paris").as_deref() == Some("active")),
         format!("{:?}", objects(&city_after)));
@@ -464,8 +497,8 @@ fn suite_counterfactual_consistency(score: &mut Score, rest: &str, _mcp: &mut Mc
     // Every independent belief stays bit-identical at the belief level:
     // object, status, validity and citations. Ranking scores legitimately
     // shift with corpus statistics, so the comparison is row-semantic.
-    let hobby_after = facts_search(rest, "CfUser hobby", "2026-02-15");
-    let job_after = facts_search(rest, "CfUser works as", "2026-02-15");
+    let hobby_after = score.rest_search(rest, "CfUser hobby", "2026-02-15");
+    let job_after = score.rest_search(rest, "CfUser works as", "2026-02-15");
     let belief_rows = |response: &Value, predicate: &str| -> Vec<Value> {
         response["facts"].as_array().cloned().unwrap_or_default().into_iter()
             .filter(|f| f["predicate"].as_str() == Some(predicate))
@@ -520,33 +553,33 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
     // distinct restart/rebuild checks — adapter_parity counts true
     // REST-vs-MCP comparisons exclusively.
     println!("SUITE restart-parity");
-    let pre_restart = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    let pre_restart = score.rest_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
     drop(server);
     let server = spawn_server(&db, &policy);
     drop(mcp);
     let mut mcp = Mcp::spawn(&server.rest, KEY);
-    let restart_search = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    let restart_search = score.rest_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
     let restart_ok = objects(&restart_search).iter().any(|o| o == "Paris");
     score.check_read("restart-parity-state", &[&restart_search], restart_ok, format!("{:?}", objects(&restart_search)));
     score.check_read("restart-parity", &[&restart_search, &pre_restart], restart_search == pre_restart, "pre/post restart REST responses identical");
     let restart_citations = score.verify_row_citations(&server.rest, &mut mcp, &restart_search);
     score.check_citations("restart-row-citations-verify", restart_citations, "restart rows resolve");
-    let restart_alerts = facts_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
+    let restart_alerts = score.rest_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
     score.check_read("restart-parity-alerts", &[&restart_alerts],
         restart_alerts["stale_premise_alerts"].as_array().map(|a| a.len() == 1).unwrap_or(false),
         format!("{:?}", restart_alerts["stale_premise_alerts"]));
     // Genuine REST-vs-MCP parity after the restart.
-    let mcp_restart = mcp_facts_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
+    let mcp_restart = score.mcp_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
     score.parity("restart-search", &restart_search, &mcp_restart);
     // rebuild_index parity: derived-state rebuild must not change truth.
     let store = ganesh_core::store::Store::open(&db).expect("open store for rebuild parity");
     store.rebuild_index().expect("rebuild index");
     drop(store);
-    let rebuilt = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    let rebuilt = score.rest_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
     score.check_read("rebuild-parity", &[&rebuilt, &restart_search], rebuilt == restart_search, "pre/post rebuild REST responses identical");
-    let mcp_rebuilt = mcp_facts_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
+    let mcp_rebuilt = score.mcp_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
     score.parity("rebuild-search", &rebuilt, &mcp_rebuilt);
-    let rebuilt_alerts = facts_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
+    let rebuilt_alerts = score.rest_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
     score.check_read("rebuild-parity-alerts", &[&rebuilt_alerts],
         rebuilt_alerts["stale_premise_alerts"].as_array().map(|a| a.len() == 1).unwrap_or(false),
         format!("{} alerts after rebuild", rebuilt_alerts["stale_premise_alerts"].as_array().map(|a| a.len()).unwrap_or(0)));
@@ -627,11 +660,12 @@ mod tests {
         let mut score = parity_test_score();
         score.adapter_ok = 1;
         score.adapter_total = 1;
-        let err = json!({"status": "rest_error", "raw": "boom"});
+        let err = score.observe_adapter_call(json!({"status": "rest_error", "raw": "boom"}));
         score.check_read("search_facts", &[&err], false, "irrelevant");
         assert_eq!(score.verification.citation_transport_errors, 0,
             "a search transport failure is never citation evidence interference");
-        assert_eq!(score.verification.adapter_transport_errors, 1);
+        assert_eq!(score.verification.adapter_transport_errors, 1,
+            "the boundary observation records exactly once");
         assert_eq!(score.verification.total_transport_errors(), 1);
         assert_eq!(score.verdict(), GateVerdict::Incomplete);
         assert_eq!(score.verdict().exit_code(), 3);
@@ -642,7 +676,7 @@ mod tests {
         let mut score = parity_test_score();
         score.adapter_ok = 1;
         score.adapter_total = 1;
-        let err = json!({"status": "mcp_decode_error", "raw": "boom"});
+        let err = score.observe_adapter_call(json!({"status": "mcp_decode_error", "raw": "boom"}));
         score.check_read("explain_fact", &[&err], false, "irrelevant");
         assert_eq!(score.verification.citation_transport_errors, 0,
             "an explain transport failure is never citation evidence interference");
@@ -652,11 +686,28 @@ mod tests {
         assert_eq!(score.verdict().exit_code(), 3);
     }
 
+    /// E3: one physically failed REST response is consumed by BOTH
+    /// check_read and parity — the boundary observation records it exactly
+    /// once, never twice.
+    #[test]
+    fn single_rest_failure_consumed_by_check_and_parity() {
+        let mut score = parity_test_score();
+        let err = score.observe_adapter_call(json!({"status": "rest_error", "raw": "boom"}));
+        score.check_read("search_facts", &[&err], false, "irrelevant");
+        score.parity("search_facts", &err, &err);
+        assert_eq!(score.verification.adapter_transport_errors, 1,
+            "one failed response consumed twice still records exactly once");
+        assert_eq!(score.verification.citation_transport_errors, 0);
+        assert_eq!(score.verdict(), GateVerdict::Incomplete);
+        assert_eq!(score.verdict().exit_code(), 3);
+    }
+
     #[test]
     fn stale_search_decode_failure_is_incomplete() {
         let mut score = parity_test_score();
         let valid = json!({"status": "ok", "facts": [{"fact_id": "a"}]});
-        score.parity("search_facts", &valid, &json!({"status": "mcp_decode_error"}));
+        let err = score.observe_adapter_call(json!({"status": "mcp_decode_error"}));
+        score.parity("search_facts", &valid, &err);
         assert_eq!(score.verification.adapter_transport_errors, 1);
         assert_eq!(score.verification.citation_transport_errors, 0);
         assert_eq!(score.verdict(), GateVerdict::Incomplete);
@@ -667,7 +718,8 @@ mod tests {
     fn stale_explain_decode_failure_is_incomplete() {
         let mut score = parity_test_score();
         let valid = json!({"status": "ok", "belief_status": "active"});
-        score.parity("explain_fact", &valid, &json!({"status": "mcp_decode_error"}));
+        let err = score.observe_adapter_call(json!({"status": "mcp_decode_error"}));
+        score.parity("explain_fact", &valid, &err);
         assert_eq!(score.verification.adapter_transport_errors, 1);
         assert_eq!(score.verification.citation_transport_errors, 0);
         assert_eq!(score.verdict(), GateVerdict::Incomplete);
@@ -683,7 +735,8 @@ mod tests {
         assert_eq!(score.verification.total_transport_errors(), 0);
         assert_eq!(score.verdict(), GateVerdict::Fail);
         assert_eq!(score.verdict().exit_code(), 1);
-        score.parity("explain_fact", &rest, &json!({"status": "mcp_decode_error"}));
+        let err = score.observe_adapter_call(json!({"status": "mcp_decode_error"}));
+        score.parity("explain_fact", &rest, &err);
         assert_eq!(score.verdict(), GateVerdict::Fail);
     }
 

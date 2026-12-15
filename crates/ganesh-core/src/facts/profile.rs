@@ -119,7 +119,14 @@ fn category_for(fact: &FactRow) -> &'static str {
 /// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[&super::edges::FactEdgeRow], scope: &str) -> Result<super::truth::ClosureResult, StoreError> {
+fn load_slots(
+    store: &Store,
+    ids: &HashSet<String>,
+    foreign: &[&String],
+    edge_snapshot: &super::truth::EdgeSnapshot,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    scope: &str,
+) -> Result<super::truth::ClosureResult, StoreError> {
     let mut slots = HashSet::<Slot>::new();
     let mut collect = |sql: String, args: &[&String]| -> Result<(), StoreError> {
         let mut stmt = store.conn.prepare(&sql)?;
@@ -143,7 +150,7 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: 
     // Truth-affecting edge closure, shared with explain: depends_on outgoing,
     // corrects/contradicts bidirectional, never informational related_to.
     // Depth and breadth are bounded fail-closed.
-    super::truth::expand_slots_with_edge_closure(store, slots, edges, scope)
+    super::truth::expand_slots_with_edge_closure(store, slots, edge_snapshot, eligible, scope)
 }
 
 #[derive(Clone)]
@@ -354,14 +361,21 @@ pub fn profile_snapshot(
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
-    let eligible_edges = edge_snapshot.eligible(&eligible);
-    let closure = load_slots(store, &ids, &foreign, &eligible_edges.rows, scope)?;
+    let closure = load_slots(store, &ids, &foreign, &edge_snapshot, &eligible, scope)?;
     let closure_artifacts = super::truth::ClosureArtifacts {
         completeness: closure.completeness,
         unloaded_neighbors: closure.unloaded_neighbors,
     };
+    let component_edges = closure.component_edges;
     let mut facts = closure.facts;
-    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &eligible_edges, &closure_artifacts)?;
+    // Component-narrowed resolution, identical to explain: only edges
+    // incident to the reachable component enter truth evaluation.
+    let component_eligible = super::truth::EligibleEdgeSnapshot::from_component(
+        &edge_snapshot.graph,
+        &component_edges,
+        edge_snapshot.scans_before(),
+    );
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &component_eligible, &closure_artifacts)?;
     let assertion_readout = truth.readout;
     let resolved = truth.beliefs;
     let mut visible = HashMap::new();

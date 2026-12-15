@@ -435,6 +435,7 @@ impl Store {
             eligibility_cache: std::cell::RefCell::new(Vec::new()),
             passage_count_cache: std::cell::RefCell::new(None),
             dense_cache: std::cell::RefCell::new(None),
+            edge_graph_cache: std::cell::RefCell::new(None),
         })
     }
 }

@@ -1030,7 +1030,7 @@ fn slot_closure_follows_truth_edges_but_never_related_to() {
         ("alpha".to_string(), entity_id, "lives_in".to_string())]);
     let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
     let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-01-15", "").unwrap();
-    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &snapshot.eligible(&eligible).rows, "").unwrap().facts;
+    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &snapshot, &eligible, "").unwrap().facts;
     let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
     assert!(ids.contains(&a1), "initial slot loaded");
     assert!(ids.contains(&p1), "depends_on premise loaded");
@@ -1153,7 +1153,7 @@ fn slot_siblings_inherit_expansion_depth() {
         ("alpha".to_string(), x_entity, "chainrel".to_string())]);
     let snapshot = crate::facts::truth::EdgeSnapshot::load(&store).unwrap();
     let eligible = crate::store::eligible_revisions(&store, &projects(), "2026-01-15", "").unwrap();
-    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &snapshot.eligible(&eligible).rows, "").unwrap().facts;
+    let rows = crate::facts::truth::expand_slots_with_edge_closure(&store, initial, &snapshot, &eligible, "").unwrap().facts;
     let ids: HashSet<String> = rows.iter().map(|r| r.fact_id.clone()).collect();
     assert!(ids.contains(&a1) && ids.contains(&a2), "both slot siblings load");
     assert!(ids.contains(&chain[0]), "chain head loads: depth 2");
@@ -2405,6 +2405,21 @@ struct GenFact {
     revoked: bool,
 }
 
+/// The truth-role a fact plays in its topology, used to vary WHERE the
+/// truncation bomb lands: truncating a dependent exercises dependency-chain
+/// uncertainty, truncating a restoration carrier exercises winner-layer
+/// restoration analysis, truncating a scoped dominator exercises
+/// dominance-layer ejection analysis, and truncating a corrector or
+/// contradiction peer exercises effect-channel uncertainty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TruncationSite {
+    Dependent,
+    RestorationCarrier,
+    ScopedDominator,
+    Corrector,
+    ContradictionPeer,
+}
+
 /// One generated topology: facts, edges over fact indices, and the order
 /// facts are written in (write-order permutation is a variation dimension —
 /// within one temporal chain the relative day order is always preserved).
@@ -2413,8 +2428,10 @@ struct GenTopology {
     facts: Vec<GenFact>,
     edges: Vec<(usize, usize, &'static str)>,
     write_order: Vec<usize>,
-    /// Fact index carrying the truncation bomb in the truncated variant.
-    bomb_target: usize,
+    /// Every applicable (role, fact index) truncation site of this
+    /// topology — the truncated variants bomb each representative role in
+    /// turn, never one hardcoded target.
+    truncation_sites: Vec<(TruncationSite, usize)>,
 }
 
 /// The independent naive reference: one expected readout status per fact
@@ -2759,6 +2776,10 @@ fn gen_topologies() -> Vec<GenTopology> {
         ("g12", 4, 0, 1, false, false),
         ("g13", 1, 2, 2, false, true),
         ("g14", 2, 0, 3, true, true),
+        // E1: historical restoration hidden by a scoped override.
+        ("g15", 1, 1, 1, false, true),
+        // E2: corrected scoped override exposing the restoration layer.
+        ("g16", 1, 5, 6, false, false),
     ];
     for (name, timeline, overrid, composition, independent_revocation, reversed) in table {
         let city = format!("{name}City");
@@ -2783,20 +2804,30 @@ fn gen_topologies() -> Vec<GenTopology> {
             chain_indices.push(idx);
         }
         let p1 = chain_indices[0];
+        // The restoration carrier: the final same-value row of a restoring
+        // timeline — truncating it exercises the winner-layer analysis.
+        let restoration_carrier = (*timeline == 1).then(|| chain_indices[2]);
         // Scoped staging overrides in the same logical slot.
+        let mut scoped_dominator: Option<usize> = None;
         match overrid {
             1 => {
-                push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, false, &mut facts);
+                scoped_dominator = Some(push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, false, &mut facts));
             }
             2 => {
-                push(format!("{name}-sp"), city.clone(), "lives_in", "Paris", "staging", true, 3, false, &mut facts);
+                scoped_dominator = Some(push(format!("{name}-sp"), city.clone(), "lives_in", "Paris", "staging", true, 3, false, &mut facts));
             }
             3 => {
-                push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, true, &mut facts);
+                scoped_dominator = Some(push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, true, &mut facts));
             }
             4 => {
-                push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, false, &mut facts);
+                scoped_dominator = Some(push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, false, &mut facts));
                 push(format!("{name}-sr"), city.clone(), "lives_in", "Rome", "staging", true, 3, false, &mut facts);
+            }
+            5 => {
+                // E2 shape: the dominator exists and the composition phase
+                // adds a corrector suppressing it, exposing the lower
+                // restoration layer.
+                scoped_dominator = Some(push(format!("{name}-sb"), city.clone(), "lives_in", "Berlin", "staging", true, 3, false, &mut facts));
             }
             _ => {}
         }
@@ -2805,6 +2836,8 @@ fn gen_topologies() -> Vec<GenTopology> {
         let d = push(format!("{name}-d"), subject("Dep"), "chainrel", &format!("{name} depval"), "", false, 1, false, &mut facts);
         let mut edges: Vec<(usize, usize, &'static str)> = vec![(d, p1, "depends_on")];
         let mut component_indices: Vec<usize> = vec![d];
+        let mut corrector_idx: Option<usize> = None;
+        let mut contradiction_peer: Option<usize> = None;
         match composition {
             1 => {
                 let t = push(format!("{name}-t"), subject("Target"), "chainrel", &format!("{name} targetval"), "", false, 1, false, &mut facts);
@@ -2812,11 +2845,13 @@ fn gen_topologies() -> Vec<GenTopology> {
                 edges.push((c, d, "depends_on"));
                 edges.push((c, t, "corrects"));
                 component_indices.extend([t, c]);
+                corrector_idx = Some(c);
             }
             2 => {
                 let x = push(format!("{name}-x"), subject("X"), "chainrel", &format!("{name} xval"), "", false, 1, false, &mut facts);
                 edges.push((x, d, "contradicts"));
                 component_indices.push(x);
+                contradiction_peer = Some(x);
             }
             3 => {
                 let r1 = push(format!("{name}-r1"), subject("R1"), "chainrel", &format!("{name} r1val"), "", false, 1, false, &mut facts);
@@ -2831,6 +2866,17 @@ fn gen_topologies() -> Vec<GenTopology> {
                 edges.push((m1, m2, "corrects"));
                 edges.push((m2, m1, "corrects"));
                 component_indices.extend([m1, m2]);
+            }
+            6 => {
+                // E2 mechanics: a healthy corrector suppresses the scoped
+                // dominator itself, exposing whatever restoration layer sits
+                // underneath it in the staging read.
+                if let Some(dominator) = scoped_dominator {
+                    let oc = push(format!("{name}-oc"), subject("OCorr"), "chainrel", &format!("{name} ocorrval"), "", false, 1, false, &mut facts);
+                    edges.push((oc, dominator, "corrects"));
+                    component_indices.push(oc);
+                    corrector_idx = Some(oc);
+                }
             }
             _ => {}
         }
@@ -2849,12 +2895,25 @@ fn gen_topologies() -> Vec<GenTopology> {
         } else {
             chain_indices.iter().chain(non_chain.iter()).copied().collect()
         };
+        let mut truncation_sites: Vec<(TruncationSite, usize)> = vec![(TruncationSite::Dependent, d)];
+        if let Some(carrier) = restoration_carrier {
+            truncation_sites.push((TruncationSite::RestorationCarrier, carrier));
+        }
+        if let Some(dominator) = scoped_dominator {
+            truncation_sites.push((TruncationSite::ScopedDominator, dominator));
+        }
+        if let Some(c) = corrector_idx {
+            truncation_sites.push((TruncationSite::Corrector, c));
+        }
+        if let Some(x) = contradiction_peer {
+            truncation_sites.push((TruncationSite::ContradictionPeer, x));
+        }
         out.push(GenTopology {
             name: (*name).into(),
             facts,
             edges,
             write_order,
-            bomb_target: d,
+            truncation_sites,
         });
     }
     out
@@ -2987,37 +3046,78 @@ fn generated_small_graph_differential_equivalence() {
             assert_topology_surfaces(&store, topology, &fact_ids, scope, &expected);
         }
 
-        // Truncated variant: the bomb target's truth becomes unverifiable
-        // in closure-narrowed reads through a 253-leaf hub, while complete
-        // evaluation is unaffected (healthy leaves change no quality). For
-        // every fact the complete reference suppresses in any scope, the
-        // truncated targeted explain must NEVER report active.
-        let (_dir2, mut store2) = test_store();
-        let fact_ids2 = write_topology(&mut store2, topology);
-        imp(&mut store2, entry(&format!("{}-bomb", topology.name), "a", "alpha", "2026-01-01"),
-            "Batch bomb notes. Batch bomb notes.");
-        let (bpid, bptext) = passage(&store2, &format!("{}-bomb", topology.name));
-        let hub = batch_fact(&mut store2, &bpid, &bptext, &format!("{}-hub", topology.name),
-            &format!("{}Hub", topology.name), "hub foundation");
-        edge(&mut store2, &fact_ids2[topology.bomb_target], &hub, "depends_on");
-        for i in 0..253 {
-            let name = format!("{}BombLeaf{i}", topology.name);
-            let leaf = batch_fact(&mut store2, &bpid, &bptext, &format!("{}-bx{i}", topology.name), &name, "leaf foundation");
-            edge(&mut store2, &hub, &leaf, "depends_on");
-        }
-        for scope in ["", "prod", "staging"] {
-            let expected = reference_eval_scoped(&topology.facts, &topology.edges, scope);
-            for (i, fact) in topology.facts.iter().enumerate() {
-                if matches!(expected[i], "gone" | "invisible" | "active") {
-                    continue;
+        // Truncated variants: bomb EVERY representative truncation role of
+        // the topology in turn (deduplicated by role — one store build per
+        // role). The bomb target's truth becomes unverifiable in
+        // closure-narrowed reads through a slot-mate amplified leaf hub,
+        // while complete evaluation is unaffected (healthy leaves change no
+        // quality, and the reachable-node count stays far under the
+        // evaluation budget). The oracle is the ACTUAL expanded graph:
+        // full-table search_facts on the bombed store itself. Whenever
+        // complete evaluation does not activate a fact, the truncated
+        // targeted explain must NEVER return active and the default profile
+        // must NEVER surface it.
+        let mut bombed_roles: HashSet<TruncationSite> = HashSet::new();
+        for &(site, bomb_idx) in &topology.truncation_sites {
+            if !bombed_roles.insert(site) {
+                continue;
+            }
+            let (_dir2, mut store2) = test_store();
+            let fact_ids2 = write_topology(&mut store2, topology);
+            imp(&mut store2, entry(&format!("{}-bomb-{}", topology.name, bomb_idx), "a", "alpha", "2026-01-01"),
+                "Batch bomb notes. Batch bomb notes.");
+            let (bpid, bptext) = passage(&store2, &format!("{}-bomb-{}", topology.name, bomb_idx));
+            let hub = batch_fact(&mut store2, &bpid, &bptext, &format!("{}-hub-{}", topology.name, bomb_idx),
+                &format!("{}Hub{}", topology.name, bomb_idx), "hub foundation");
+            edge(&mut store2, &fact_ids2[bomb_idx], &hub, "depends_on");
+            // Slot-mate amplified breadth bomb: every leaf slot carries 8
+            // multi-cardinality rows, so a closure that reaches the leaf
+            // frontier loads 8 rows per leaf (320 rows total — far over the
+            // 256-row breadth cap), while the depends_on-reachable node
+            // count stays tiny (40 leaves + hub). Complete full-table
+            // evaluation is therefore genuinely unaffected — no budget
+            // degradation contaminates the oracle — while closure-narrowed
+            // targeted reads still truncate the frontier fail-closed.
+            for i in 0..40 {
+                let name = format!("{}BombLeaf{i}", topology.name);
+                let mut first: Option<String> = None;
+                for j in 0..8 {
+                    let leaf = batch_fact(&mut store2, &bpid, &bptext, &format!("{}-bx{i}-{j}", topology.name),
+                        &name, &format!("leaf foundation {i}/{j}"));
+                    if j == 0 {
+                        first = Some(leaf);
+                    }
                 }
-                let explain = explain::explain_fact(&store2, &projects(), &explain::ExplainRequest {
-                    fact_id: Some(fact_ids2[i].clone()), subject: None, predicate: None, query: None,
-                    as_of: Some(as_of.into()), scope: Some(scope.into()),
-                }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
-                assert_ne!(explain, "active",
-                    "topology {} truncated read in scope {scope:?} never activates suppressed fact {} ({}): reference {}",
-                    topology.name, i, fact.object, expected[i]);
+                edge(&mut store2, &hub, &first.unwrap(), "depends_on");
+            }
+            for scope in ["", "prod", "staging"] {
+                for (i, fact) in topology.facts.iter().enumerate() {
+                    // Complete evaluation of the ACTUAL expanded graph:
+                    // full-table search on the bombed store. A fact counts
+                    // as activated only when complete evaluation surfaces it
+                    // active — collapsed, suppressed, degraded and invisible
+                    // rows are all non-activated.
+                    let rows = search_facts(&store2, &projects(), &fact.object, as_of, scope, true, 50).unwrap();
+                    let complete_activated = rows.facts.iter().any(|h| h.fact_id == fact_ids2[i] && h.status == "active");
+                    if complete_activated {
+                        continue;
+                    }
+                    let explain = explain::explain_fact(&store2, &projects(), &explain::ExplainRequest {
+                        fact_id: Some(fact_ids2[i].clone()), subject: None, predicate: None, query: None,
+                        as_of: Some(as_of.into()), scope: Some(scope.into()),
+                    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+                    assert_ne!(explain, "active",
+                        "topology {} site {:?} truncated explain in scope {scope:?} never activates non-activated fact {} ({})",
+                        topology.name, site, i, fact.object);
+                    let prof = profile::build_entity_profiles(&store2, &projects(), &fact.subject, as_of, scope, false, 80).unwrap();
+                    let surfaced = prof.entity_profiles.iter()
+                        .flat_map(|e| e.categories.iter())
+                        .flat_map(|c| c.items.iter())
+                        .any(|item| item.fact_id == fact_ids2[i]);
+                    assert!(!surfaced,
+                        "topology {} site {:?} truncated default profile in scope {scope:?} never surfaces non-activated fact {} ({})",
+                        topology.name, site, i, fact.object);
+                }
             }
         }
     }
