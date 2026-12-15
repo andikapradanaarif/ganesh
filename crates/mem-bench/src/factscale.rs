@@ -786,6 +786,22 @@ pub fn run_factscale(sizes: &[usize], iters: usize) -> Value {
         // primary name is sufficient even when a legacy spelling is present.
         std::env::set_var(format!("MEM_{suffix}"), "/nonexistent/factscale-no-models");
     }
+    // Strip every requirement guard in both spellings: a inherited
+    // MEM_REQUIRE_*=1 must never force a model load inside a benchmark that
+    // certifies pure SQL/truth-maintenance scaling.
+    for suffix in ["REQUIRE_EMBEDDER", "REQUIRE_RERANKER", "REQUIRE_QA_VERIFIER"] {
+        std::env::remove_var(format!("MEM_{suffix}"));
+        std::env::remove_var(format!("GANESH_{suffix}"));
+    }
+    // Hard certification gate: the lazy model OnceLocks must resolve to
+    // unavailable. Because main dispatches fact-scale before any requirement
+    // enforcement, these calls are the FIRST time the models initialize —
+    // against the redirected directories — so a failure here means the
+    // isolation genuinely broke, not that the check is vacuous.
+    assert!(
+        !mem_core::embed::available() && !mem_core::rerank::available() && !mem_core::qa_verify::available(),
+        "fact-scale must run with neural inference genuinely disabled"
+    );
 
     let mut workloads: Vec<WorkloadOut> = Vec::new();
     workload_independent_singletons(sizes, iters, &mut workloads);

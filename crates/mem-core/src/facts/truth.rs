@@ -517,6 +517,19 @@ pub(crate) struct ResolvedTruth {
     pub beliefs: Vec<EffectiveBelief>,
     pub readout: AssertionReadout,
     pub alert_pairs: Vec<AlertPairCapture>,
+    /// Facts whose status was `conflicted` immediately after temporal
+    /// assertion projection — BEFORE edge evaluation. Membership here is the
+    /// authoritative proof that the conflict is temporal in origin; edge-only
+    /// conflicts never appear in this set.
+    pub temporal_conflicted_facts: HashSet<String>,
+    /// The exact `corrected` set produced by edge evaluation — facts with an
+    /// effectively-active incoming correction. Dead premises, retracted or
+    /// out-of-scope corrections never enter this set.
+    pub corrected_facts: HashSet<String>,
+    /// The exact `contradicted` set produced by edge evaluation — endpoints
+    /// of effective `contradicts` edges AND members of effective
+    /// mutual-correction cycles.
+    pub edge_contradicted_facts: HashSet<String>,
     /// Resolution observability: consumed by the deterministic scale and
     /// work-counter regression tests. Production read paths derive the same
     /// truth regardless of what these fields report — they are measurement,
@@ -706,6 +719,14 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         ..ResolutionCounters::default()
     };
     let readout = projection_from_snapshot(sql_snapshot, facts, eligible, as_of_epoch, &mut counters);
+    // Snapshot the temporal-conflict set BEFORE edge evaluation mutates
+    // statuses: only projection can mark a fact conflicted for temporal
+    // reasons, so this set is the exact boundary between temporal and
+    // edge-derived conflicts downstream diagnostics rely on.
+    let temporal_conflicted_facts: HashSet<String> = facts.iter()
+        .filter(|fact| fact.status == BeliefStatus::Conflicted.as_str())
+        .map(|fact| fact.fact_id.clone())
+        .collect();
     let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows, unloaded_neighbors)?;
     counters.edge_scans = scans_after_sql.saturating_sub(snapshot.scans_before);
     counters.edge_rows_loaded = snapshot.total_rows;
@@ -736,6 +757,9 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         beliefs,
         readout,
         alert_pairs: application.pairs,
+        temporal_conflicted_facts,
+        corrected_facts: application.corrected,
+        edge_contradicted_facts: application.contradicted,
         completeness: closure_completeness
             .merge(if application.non_convergent {
                 ResolutionCompleteness::NonConvergent
@@ -1495,6 +1519,11 @@ pub(crate) struct EdgeApplication {
     pub winner_candidates_examined: usize,
     pub correction_rounds: usize,
     pub uncertainty_rounds: usize,
+    /// Exact corrected/contradicted endpoint sets from edge evaluation —
+    /// the authoritative oracle diagnostics must consult rather than raw
+    /// incident edges.
+    pub corrected: HashSet<String>,
+    pub contradicted: HashSet<String>,
 }
 
 pub(crate) fn evaluate_and_apply_edges(
@@ -1540,6 +1569,8 @@ pub(crate) fn evaluate_and_apply_edges(
     }
 
     let pairs = super::alerts::collect_alert_pairs(facts, &evidence_ok, &evaluation, readout, eligible, scope, as_of_epoch);
+    let corrected = evaluation.corrected.clone();
+    let contradicted = evaluation.contradicted.clone();
     Ok(EdgeApplication {
         pairs,
         non_convergent: evaluation.non_convergent,
@@ -1550,6 +1581,8 @@ pub(crate) fn evaluate_and_apply_edges(
         winner_candidates_examined: evaluation.winner_candidates_examined,
         correction_rounds: evaluation.correction_rounds,
         uncertainty_rounds: evaluation.uncertainty_rounds,
+        corrected,
+        contradicted,
     })
 }
 

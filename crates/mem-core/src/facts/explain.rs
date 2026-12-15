@@ -299,7 +299,28 @@ pub fn explain_snapshot(
     {
         let mut seen_edges = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
-        for fact in &facts {
+        // The preload oracle is consumed ONLY by the diagnostic report of
+        // the single explained target — edges incident to other closure
+        // facts can never appear in the response — so the scan is restricted
+        // to the candidate target rows: exactly the requested fact_id, or
+        // the closure rows matching the requested predicate for a
+        // subject+predicate lookup. Either way the candidates are a strict
+        // superset of the final target selection, so the oracle content is
+        // unchanged while wide closures no longer preload endpoints for
+        // edges the report can never print.
+        let candidate_ids: std::collections::HashSet<&str> = if let Some(fact_id) = req.fact_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            facts.iter()
+                .filter(|f| f.fact_id == fact_id)
+                .map(|f| f.fact_id.as_str())
+                .collect()
+        } else {
+            let predicate = req.predicate.as_deref().unwrap_or("");
+            facts.iter()
+                .filter(|f| f.predicate == predicate)
+                .map(|f| f.fact_id.as_str())
+                .collect()
+        };
+        for fact in facts.iter().filter(|f| candidate_ids.contains(f.fact_id.as_str())) {
             for edge in edge_snapshot.incident(&fact.fact_id) {
                 if !seen_edges.insert(edge.edge_id.as_str()) {
                     continue;
@@ -433,6 +454,9 @@ impl ExplainSnapshot {
     let completeness = truth.completeness;
     let readout = truth.readout;
     let alert_pairs = truth.alert_pairs;
+    let temporal_conflicted_facts = truth.temporal_conflicted_facts;
+    let corrected_facts = truth.corrected_facts;
+    let edge_contradicted_facts = truth.edge_contradicted_facts;
     let retractions = readout.retractions.clone();
     let facts = &self.facts;
     let eligible = &self.eligible;
@@ -714,22 +738,17 @@ impl ExplainSnapshot {
     let bias = (bias_value != 0.0).then_some(bias_value);
 
     // Structured resolution diagnosis, derived deterministically from the
-    // belief status, temporal projection, evidence oracle, edge reports and
-    // completeness this response already computed — truth is never
-    // re-evaluated. Edge-derived refinements consult only the target's
-    // incident edges and the caller-eligible revision set, both already
-    // loaded.
-    let target_has_valid_corrects_incoming = self.edge_snapshot.incident(&fact.fact_id).any(|edge| {
-        edge.edge_type == "corrects"
-            && edge.to_fact_id == fact.fact_id
-            && super::edges::edge_revision_eligible(edge, eligible)
-    });
-    let target_has_valid_contradicts = self.edge_snapshot.incident(&fact.fact_id).any(|edge| {
-        edge.edge_type == "contradicts" && super::edges::edge_revision_eligible(edge, eligible)
-    });
+    // exact authoritative sets truth resolution already computed — never
+    // from raw incident edges. A retracted, revoked, dead-premise or
+    // out-of-scope edge never enters these sets, and mutual-correction
+    // cycles are indistinguishable from direct contradictions here because
+    // resolution itself treats them identically.
+    let actually_temporal_conflicted = temporal_conflicted_facts.contains(&fact.fact_id);
+    let actually_corrected = corrected_facts.contains(&fact.fact_id);
+    let actually_edge_conflicted = edge_contradicted_facts.contains(&fact.fact_id);
     let resolution = derive_resolution(
         belief_status, fact, as_of_epoch, &retractions, &visible_citations,
-        target_has_valid_corrects_incoming, target_has_valid_contradicts, completeness,
+        actually_temporal_conflicted, actually_corrected, actually_edge_conflicted, completeness,
         facts,
     );
     let include_metrics = self.include_metrics || mem_brand::env_var("DEBUG_RESPONSE").is_ok_and(|v| v == "1");
@@ -778,8 +797,9 @@ fn derive_resolution(
     as_of_epoch: i64,
     retractions: &std::collections::HashSet<String>,
     visible_citations: &[String],
-    corrected_incoming: bool,
-    contradicts_incident: bool,
+    actually_temporal_conflicted: bool,
+    actually_corrected: bool,
+    actually_edge_conflicted: bool,
     completeness: super::truth::ResolutionCompleteness,
     facts: &[FactRow],
 ) -> ExplainResolution {
@@ -789,7 +809,10 @@ fn derive_resolution(
     // supersession when a same-slot successor continues it, expiry when the
     // window simply ended — both derived from rows already in the closure.
     let in_window = valid_time_contains(fact, as_of_epoch);
-    let temporal = if fact.status == "conflicted" && in_window {
+    let temporal = if actually_temporal_conflicted && in_window {
+        // Only projection-origin conflicts count as temporal conflict: an
+        // edge-contradicted non-overlapping fact is temporally in-window and
+        // carries its conflict in the dependency dimension instead.
         "conflicted"
     } else if as_of_epoch < fact.valid_from_epoch {
         "not_yet_valid"
@@ -816,12 +839,20 @@ fn derive_resolution(
     } else {
         "grounded"
     };
-    let dependency = match fact.status.as_str() {
-        "stale_dependency" => "stale_dependency",
-        "needs_recheck" => "needs_recheck",
-        "conflicted" => "conflicted",
-        _ if corrected_incoming => "corrected",
-        _ => "satisfied",
+    let dependency = if fact.status == "stale_dependency" {
+        "stale_dependency"
+    } else if fact.status == "needs_recheck" {
+        "needs_recheck"
+    } else if actually_edge_conflicted {
+        "conflicted"
+    } else if actually_corrected {
+        "corrected"
+    } else {
+        // An active fact with a retracted/revoked/out-of-scope incoming
+        // corrects edge has NO effective dependency annotation: resolution
+        // already proved the edge inert by excluding it from the corrected
+        // set.
+        "satisfied"
     };
     let reason = match belief_status {
         "needs_recheck" => match completeness {
@@ -831,10 +862,10 @@ fn derive_resolution(
             super::truth::ResolutionCompleteness::Complete => "needs_recheck_premise",
         },
         "conflicted" => {
-            if contradicts_incident { "conflicted_edge" } else { "conflicted_temporal" }
+            if actually_edge_conflicted { "conflicted_edge" } else { "conflicted_temporal" }
         }
         "superseded" => {
-            if corrected_incoming { "corrected_by_edge" } else { "superseded" }
+            if actually_corrected { "corrected_by_edge" } else { "superseded" }
         }
         other => other,
     };

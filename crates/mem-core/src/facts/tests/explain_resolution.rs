@@ -74,16 +74,24 @@ fn resolution_superseded_and_corrected_by_edge() {
     assert_eq!(resolution.reason, "superseded", "{resolution:?}");
     assert_eq!(resolution.temporal, "superseded");
 
-    // Corrected by edge: a valid corrects edge incoming refines the same
-    // superseded status into corrected_by_edge.
+    // Corrected by edge: a genuinely effective corrects edge — cross-slot,
+    // so the corrector is simultaneously active with its target — suppresses
+    // the target while it is still in-window. (A same-slot successor can
+    // never correct: the temporal windows are contiguous, so target and
+    // corrector are never active at the same instant and the edge is moot.)
     let (_d2, mut store2) = test_store();
     let x = write_grounded(&mut store2, "rc1", "krc1", "Bob", "lives_in", "Rome", "single", "2026-01-01", "2026-01-01");
-    let y = write_grounded(&mut store2, "rc2", "krc2", "Bob", "lives_in", "Milan", "single", "2026-02-01", "2026-02-01");
+    let y = write_grounded(&mut store2, "rc2", "krc2", "Bob", "works_at", "Globex", "single", "2026-01-01", "2026-01-01");
     edge(&mut store2, &y, &x, "corrects");
-    let response = explain_full(&store2, &x, "2026-03-01");
+    let response = explain_full(&store2, &x, "2026-02-01");
+    assert_eq!(response.belief_status.as_deref(), Some("superseded"), "effective edge correction suppresses in-window: {:?}", response.belief_status);
     let resolution = response.resolution.unwrap();
-    assert_eq!(resolution.reason, "corrected_by_edge", "valid incoming corrects edge refines the reason: {resolution:?} status={:?}", response.belief_status);
+    assert_eq!(resolution.reason, "corrected_by_edge", "effective incoming corrects edge refines the reason: {resolution:?} status={:?}", response.belief_status);
     assert_eq!(resolution.dependency, "corrected");
+    // Edge suppression collapses the row's effective window to zero length,
+    // so the temporal dimension honestly reads expired for the effective
+    // interval — the edge origin is carried by reason/dependency instead.
+    assert_eq!(resolution.temporal, "expired", "suppression collapses the effective window: {resolution:?}");
 }
 
 #[test]
@@ -172,7 +180,9 @@ fn resolution_conflicted_temporal_vs_edge() {
         let resolution = response.resolution.unwrap();
         assert_eq!(resolution.reason, "conflicted_temporal", "no contradicts edge incident: {resolution:?}");
         assert_eq!(resolution.temporal, "conflicted");
-        assert_eq!(resolution.dependency, "conflicted");
+        // The dependency dimension reports EDGE-derived state only: a purely
+        // temporal conflict carries no dependency annotation.
+        assert_eq!(resolution.dependency, "satisfied");
     } else {
         panic!("equal-authority singleton conflict must be conflicted, got {:?}", response.belief_status);
     }
@@ -297,4 +307,96 @@ fn resolution_stale_dependency() {
         // needs_recheck is the fail-closed sibling — assert coherence either way.
         assert_eq!(resolution.dependency, status.as_deref().unwrap_or("satisfied"), "dependency dimension mirrors status: {resolution:?}");
     }
+}
+
+#[test]
+fn resolution_inert_corrects_edge_leaves_active_fact_satisfied() {
+    // Retracted corrector: the correction edge is dead because its premise
+    // is dead — the target must report active/satisfied/active, never
+    // corrected.
+    let (_d, mut store) = test_store();
+    let target = write_grounded(&mut store, "ic1", "kic1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let corrector = write_grounded(&mut store, "ic2", "kic2", "Carol", "works_at", "Globex", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &corrector, &target, "corrects");
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &corrector, "retract", None, None, vec![], vec![], "withdrawn", "tester").unwrap();
+    let response = explain_full(&store, &target, "2026-02-01");
+    assert_eq!(response.belief_status.as_deref(), Some("active"), "inert correction must not suppress: {:?}", response.belief_status);
+    let resolution = response.resolution.unwrap();
+    assert_eq!(resolution.dependency, "satisfied", "retracted corrects edge is no dependency annotation: {resolution:?}");
+    assert_eq!(resolution.reason, "active", "{resolution:?}");
+
+    // Revoked corrector: grounding revision withdrawn — same inertness.
+    let (_d2, mut store2) = test_store();
+    imp(&mut store2, entry("icr1", "a", "alpha", "2026-01-01"), "Dave lives in Rome.");
+    let (pid, ptext) = passage(&store2, "icr1");
+    let target2 = upsert_fact(&mut store2, &spec_full("kicr1", "Dave", "lives_in", "Rome", "single", "2026-01-01",
+        vec![support(&pid, &ptext, "Dave lives in Rome")])).unwrap().fact_id;
+    let corrector2 = write_grounded(&mut store2, "icr2", "kicr2", "Erin", "works_at", "Initech", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store2, &corrector2, &target2, "corrects");
+    revoke(&store2, "icr2", "alpha").unwrap();
+    let response = explain_full(&store2, &target2, "2026-02-01");
+    assert_eq!(response.belief_status.as_deref(), Some("active"), "revoked corrector must not suppress: {:?}", response.belief_status);
+    let resolution = response.resolution.unwrap();
+    assert_eq!(resolution.dependency, "satisfied", "revoked corrects edge is no dependency annotation: {resolution:?}");
+    assert_eq!(resolution.reason, "active", "{resolution:?}");
+}
+
+#[test]
+fn resolution_inert_corrects_edge_on_superseded_fact_reports_superseded() {
+    // Temporal supersession by a same-slot successor, PLUS an incoming
+    // corrects edge whose premise is retracted: the reason must stay plain
+    // "superseded" — never corrected_by_edge — and dependency satisfied.
+    let (_d, mut store) = test_store();
+    let v1 = write_grounded(&mut store, "is1", "kis1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let _v2 = write_grounded(&mut store, "is2", "kis2", "Alice", "lives_in", "Berlin", "single", "2026-02-01", "2026-02-01");
+    let corrector = write_grounded(&mut store, "is3", "kis3", "Carol", "works_at", "Globex", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &corrector, &v1, "corrects");
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &corrector, "retract", None, None, vec![], vec![], "withdrawn", "tester").unwrap();
+    let response = explain_full(&store, &v1, "2026-03-01");
+    assert_eq!(response.belief_status.as_deref(), Some("superseded"), "temporal supersession stands: {:?}", response.belief_status);
+    let resolution = response.resolution.unwrap();
+    assert_eq!(resolution.dependency, "satisfied", "inert correction carries no dependency annotation: {resolution:?}");
+    assert_eq!(resolution.reason, "superseded", "must NOT refine to corrected_by_edge through a dead edge: {resolution:?}");
+}
+
+#[test]
+fn resolution_mutual_correction_cycle_is_conflicted_edge() {
+    // A corrects B and B corrects A over non-overlapping slots: the cycle is
+    // unverifiable — resolution treats it exactly like a contradiction, and
+    // the diagnostic must say so through the EDGE conflict vocabulary with a
+    // clean temporal dimension.
+    let (_d, mut store) = test_store();
+    let a = write_grounded(&mut store, "mc1", "kmc1", "Alice", "lives_in", "Paris", "single", "2026-01-01", "2026-01-01");
+    let b = write_grounded(&mut store, "mc2", "kmc2", "Bob", "lives_in", "Rome", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &a, &b, "corrects");
+    edge(&mut store, &b, &a, "corrects");
+    let response = explain_full(&store, &a, "2026-02-01");
+    assert_eq!(response.belief_status.as_deref(), Some("conflicted"), "mutual correction is unverifiable: {:?}", response.belief_status);
+    let resolution = response.resolution.unwrap();
+    assert_eq!(resolution.temporal, "in_window", "the conflict is edge-derived, not temporal: {resolution:?}");
+    assert_eq!(resolution.dependency, "conflicted", "{resolution:?}");
+    assert_eq!(resolution.reason, "conflicted_edge", "mutual-correction cycles report as edge conflicts: {resolution:?}");
+}
+
+#[test]
+fn resolution_pure_contradicts_edge_reports_in_window_temporal() {
+    // Non-overlapping multi facts joined by a contradicts edge: the conflict
+    // is purely edge-derived — temporal must read in_window, dependency
+    // conflicted, reason conflicted_edge.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("pc1", "a", "alpha", "2026-01-01"), "Conflict edge notes.");
+    let (pid, ptext) = passage(&store, "pc1");
+    let sp = support(&pid, &ptext, "Conflict");
+    let x = upsert_fact(&mut store, &spec_full("kpc1", "SubA", "endorses", "alpha-value", "multi", "2026-01-01", vec![sp.clone()])).unwrap().fact_id;
+    let _y = upsert_fact(&mut store, &spec_full("kpc2", "SubB", "endorses", "beta-value", "multi", "2026-01-01", vec![sp])).unwrap().fact_id;
+    let y_target = x.clone();
+    edge(&mut store, &x, &_y, "contradicts");
+    let response = explain_full(&store, &y_target, "2026-02-01");
+    assert_eq!(response.belief_status.as_deref(), Some("conflicted"), "contradicts edge conflicts endpoints: {:?}", response.belief_status);
+    let resolution = response.resolution.unwrap();
+    assert_eq!(resolution.temporal, "in_window", "no temporal overlap — the conflict is not temporal: {resolution:?}");
+    assert_eq!(resolution.dependency, "conflicted", "{resolution:?}");
+    assert_eq!(resolution.reason, "conflicted_edge", "{resolution:?}");
 }

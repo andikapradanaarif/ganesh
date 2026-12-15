@@ -48,19 +48,23 @@ Credential levels, weakest to strongest: *public* (no key), *registered key*
 (project membership), *project member* (key listing the project), *owner*
 (registered key flagged `owner: true`). Authentication precedence:
 `X-Api-Key` header → `Authorization: Bearer` → legacy `X-Ganesh-Key` header →
-`key` body field (backward compatibility only). **Zero raw secrets in
-SQLite**: keys are stored hashed; the database never contains a usable
-credential.
+`key` body field or `?key=` query parameter (backward compatibility only —
+headers are the supported surface). **Zero secrets in SQLite — raw or
+hashed**: API keys live exclusively in the `--policy` JSON file and never
+enter the database at all. `audit_events`, `ranking_feedback` and
+`fact_retractions` record only the non-secret `installation` label of the
+acting key, so the database contains no credential material of any kind and a
+database backup never leaks authentication secrets.
 
 | Endpoint | Minimum authority | Oracle-freedom guarantee |
 | --- | --- | --- |
 | `POST /v1/search` | public (project visibility is credential-derived) | ineligible passages indistinguishable from absence |
-| `POST /v1/facts/search` | registered key | foreign unsupported facts indistinguishable from absence |
-| `POST /v1/facts/profile` | registered key | foreign entities enter only through visibly grounded references |
-| `POST /v1/explain` | registered key | uniform `not_found_or_ineligible`, zero metadata leak, `resolution` strictly absent |
-| `POST /v1/facts` | project member (write project must be credential-owned) | foreign projects rejected indistinguishably |
+| `POST /v1/facts/search` | public (credential-derived visibility, identical to `/v1/search` — unauthenticated callers see only `public` project data) | foreign unsupported facts indistinguishable from absence |
+| `POST /v1/facts/profile` | public (credential-derived visibility) | foreign entities enter only through visibly grounded references |
+| `POST /v1/explain` | public (credential-derived visibility) | uniform `not_found_or_ineligible`, zero metadata leak, `resolution` strictly absent |
+| `POST /v1/facts` | project member (owned project — the write project must be credential-owned) | foreign projects rejected indistinguishably |
 | `POST /v1/facts/edges` | **owner** of the edge project | unknown/cross-project endpoints are uniform 404 |
-| `POST /v1/feedback` (`kind: ranking`) | project member | ranking tie-break only — can never alter belief truth |
+| `POST /v1/feedback` (`kind: ranking`) | registered key (project member) — registration, not resolution, is the boundary because `resolve` always adds `public` | ranking tie-break only — can never alter belief truth |
 | `POST /v1/feedback` (`kind: belief`) | **owner** with grounded Tier-1 support | ungrounded confirm/dispute/correct rejected before mutation |
 | `POST /v1/facts/archive-stale` | **owner**, constrained to owned projects | owner key with zero owned projects never means "all" |
 | `POST /v1/revisions/:rev/revoke` | owner of the revision's project | reversible withdrawal, audit-logged |

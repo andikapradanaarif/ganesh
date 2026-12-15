@@ -14,10 +14,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-fn workspace_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
 struct Server {
     child: Child,
     rest: String,
@@ -110,8 +106,10 @@ fn boot() -> (Server, tempfile::TempDir, Value) {
     std::fs::write(&policy, json!({"keys":{
         "key-alpha":{"installation":"alpha-owner","projects":["alpha"],"owner":true}
     }}).to_string()).unwrap();
-    let server_bin = workspace_root().join("target/release/mem-server");
-    let mut child = Command::new(server_bin)
+    // Same-profile server binary: cargo guarantees it is built fresh for the
+    // test in whichever profile the test itself runs (debug in CI, release in
+    // the documented verification command) — no target-path guessing.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mem-server"))
         .args(["--db", db.to_str().unwrap(), "--bind", "127.0.0.1:0", "--policy", policy.to_str().unwrap()])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
