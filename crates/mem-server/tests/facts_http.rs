@@ -467,3 +467,87 @@ fn owner_flag_auth_and_secret_never_persisted() {
         "SELECT COUNT(*) FROM fact_retractions WHERE actor = 'alpha-owner'", [], |r| r.get(0)).unwrap();
     assert_eq!(retract_actor, 1, "installation label recorded as retraction actor");
 }
+
+/// HTTP surface contract for the structured explain resolution: transport
+/// fidelity across representative reason classes, the strict oracle boundary,
+/// include_metrics off/on, and MCP forwarding parity. The exhaustive
+/// reason-class matrix lives in mem-core's unit tests; this proves the wire.
+#[test]
+fn explain_resolution_http_surface_and_mcp_parity() {
+    let (server, _tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+
+    // Active fact over HTTP: resolution present with coherent dimensions,
+    // metrics absent by default.
+    let mut body = fact_body(&pid, &text, None);
+    body["idempotency_key"] = json!("http-res-active");
+    let (st, receipt) = post(&rest, "/v1/facts", "key-alpha", body);
+    assert_eq!(st, 200, "{receipt}");
+    let active_id = receipt["fact_id"].as_str().unwrap().to_string();
+    let (st, explanation) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": active_id, "as_of": "2026-01-15"}));
+    assert_eq!(st, 200, "{explanation}");
+    assert_eq!(explanation["belief_status"], json!("active"));
+    assert_eq!(explanation["resolution"]["reason"], json!("active"), "resolution rides the wire: {explanation}");
+    assert_eq!(explanation["resolution"]["temporal"], json!("in_window"));
+    assert_eq!(explanation["resolution"]["evidence"], json!("grounded"));
+    assert_eq!(explanation["resolution"]["completeness"], json!("complete"));
+    assert!(explanation.get("resolution_metrics").is_none() || explanation["resolution_metrics"].is_null(),
+        "metrics absent by default: {explanation}");
+
+    // include_metrics on: stage timings and deterministic counters attached.
+    let (st, metered) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": active_id, "as_of": "2026-01-15", "include_metrics": true}));
+    assert_eq!(st, 200, "{metered}");
+    let metrics = &metered["resolution_metrics"];
+    assert!(metrics.is_object(), "opt-in metrics present: {metered}");
+    for field in ["sql_load_ms", "truth_resolution_ms", "total_ms", "facts_loaded", "edge_scans", "slot_lookup_queries", "diagnostic_rows_loaded"] {
+        assert!(metrics.get(field).is_some(), "metrics field {field} present: {metrics}");
+    }
+    assert!(metrics["total_ms"].as_f64().unwrap() >= metrics["sql_load_ms"].as_f64().unwrap(), "total covers sql phase");
+
+    // Superseded: rewrite the same slot with a distinct key.
+    let mut v2 = fact_body(&pid, &text, None);
+    v2["idempotency_key"] = json!("http-res-active-v2");
+    v2["object_text"] = json!("Berlin");
+    v2["valid_from"] = json!("2026-01-10");
+    let (st, _) = post(&rest, "/v1/facts", "key-alpha", v2);
+    assert_eq!(st, 200);
+    let (st, explanation) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": active_id, "as_of": "2026-01-15"}));
+    assert_eq!(st, 200);
+    assert_eq!(explanation["belief_status"], json!("superseded"));
+    assert_eq!(explanation["resolution"]["reason"], json!("superseded"), "{explanation}");
+
+    // Retracted: owner belief feedback withdraws the successor.
+    let (st, search) = post(&rest, "/v1/facts/search", "key-alpha", json!({"query":"Alice lives_in", "as_of":"2026-01-15"}));
+    assert_eq!(st, 200);
+    let current = search["facts"][0]["fact_id"].as_str().unwrap().to_string();
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", json!({
+        "kind":"belief","project":"alpha","fact_id":current,"action":"retract","reason":"cleanup"}));
+    assert_eq!(st, 200);
+    let (st, explanation) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": current, "as_of": "2026-01-15"}));
+    assert_eq!(st, 200);
+    assert_eq!(explanation["resolution"]["reason"], json!("retracted"), "{explanation}");
+    assert_eq!(explanation["resolution"]["evidence"], json!("retracted"));
+
+    // Oracle boundary: foreign caller gets the uniform denial with strictly
+    // no resolution object — zero metadata leak over the wire.
+    let (st, denied) = post(&rest, "/v1/explain", "key-beta", json!({"fact_id": active_id, "include_metrics": true}));
+    assert_eq!(st, 200);
+    assert_eq!(denied["status"], json!("not_found_or_ineligible"));
+    assert!(denied.get("resolution").is_none() || denied["resolution"].is_null(), "resolution never leaks: {denied}");
+    assert!(denied.get("resolution_metrics").is_none() || denied["resolution_metrics"].is_null(), "metrics never leak: {denied}");
+
+    // MCP parity: include_metrics forwards through the bridge verbatim.
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&rest, "key-alpha");
+    let explained = mcp_call(&mut stdin, &mut lines, 1, "explain_fact", json!({"fact_id": current, "as_of": "2026-01-15", "include_metrics": true}));
+    let text = explained["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert_eq!(parsed["resolution"]["reason"], json!("retracted"), "mcp resolution parity: {text}");
+    assert!(parsed["resolution_metrics"].is_object(), "mcp metrics forwarding: {text}");
+    // Default compactness through MCP as well.
+    let explained = mcp_call(&mut stdin, &mut lines, 2, "explain_fact", json!({"fact_id": current, "as_of": "2026-01-15"}));
+    let text = explained["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert!(parsed.get("resolution_metrics").is_none() || parsed["resolution_metrics"].is_null(), "mcp compact default: {text}");
+    let _ = mcp.kill();
+}

@@ -64,7 +64,7 @@ fn entry(revision: &str, project: &str, occurred_at: &str) -> ManifestEntry {
 }
 
 fn sha256_span_prefix(bytes: &[u8]) -> String {
-    mem_core::citation::sha256_hex(bytes)[..16].to_string()
+    mem_core::facts::sha256_span_prefix(bytes)
 }
 
 /// Shared benchmark store: one SQLite file inside a temp directory, accessed
@@ -515,10 +515,11 @@ fn workload_explain_at_scale(sizes: &[usize], iters: usize, out: &mut Vec<Worklo
         }
     }
     // Connect a modest component so explain exercises the edge closure.
-    for w in ids[..40].windows(2) {
+    let edge_n = ids.len().min(40);
+    for w in ids[..edge_n].windows(2) {
         world.write_edge(&w[0], &w[1], "depends_on");
     }
-    let target = ids[20].clone();
+    let target = ids[edge_n / 2].clone();
 
     // Warm reads: repeated explains over a warm cache.
     let (totals, holds, _) = measure_explain(&world.store, &target, AS_OF, iters);
@@ -710,9 +711,15 @@ fn workload_restart_rebuild(sizes: &[usize], iters: usize, out: &mut Vec<Workloa
         drop(guard);
         serde_json::to_value(snapshot.rank(10).expect("rank")).unwrap_or(json!(null))
     };
-    // Restart: drop the store, reopen the same file, rebuild the index.
-    let db = world.db.clone();
-    drop(world);
+    // Restart: close the store handle completely, reopen the same file,
+    // rebuild the index. The temp directory stays alive in `_dir` — only the
+    // SQLite handle cycles, exactly the service restart path.
+    let World { _dir, db, store: store_arc } = world;
+    let store = Arc::try_unwrap(store_arc)
+        .unwrap_or_else(|_| panic!("restart workload must hold the only store reference"))
+        .into_inner()
+        .unwrap();
+    drop(store);
     let t0 = Instant::now();
     let store = Store::open(&db).expect("reopen");
     let reopen_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -720,8 +727,6 @@ fn workload_restart_rebuild(sizes: &[usize], iters: usize, out: &mut Vec<Workloa
     store.rebuild_index().expect("rebuild");
     let rebuild_ms = t1.elapsed().as_secs_f64() * 1000.0;
     // Parity: the post-rebuild read must match the pre-restart baseline.
-    let world = World::open();
-    let _ = &world;
     let shared = Arc::new(Mutex::new(store));
     let after = {
         let guard = shared.lock().unwrap();

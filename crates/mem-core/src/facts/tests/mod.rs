@@ -228,6 +228,7 @@ fn status_of(store: &Store, query: &str, object: &str, as_of: &str) -> Option<St
 
 
 mod assertions;
+mod explain_resolution;
 mod feedback_explain;
 mod graph;
 mod migration;

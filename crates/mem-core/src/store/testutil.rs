@@ -134,3 +134,50 @@ pub fn test_passage_containing(store: &Store, revision: &str, needle: &str) -> O
     stmt.query_row(params![revision, needle], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .ok()
 }
+
+/// Install a failing trigger simulating an interrupted/corrupted write at the
+/// storage layer — the operational recovery test's fault-injection hook.
+#[doc(hidden)]
+pub fn test_create_fail_trigger(store: &Store, name: &str, table: &str) {
+    store
+        .conn
+        .execute(
+            &format!("CREATE TRIGGER {name} BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'injected failure'); END"),
+            [],
+        )
+        .expect("fixture trigger creation must succeed");
+}
+
+/// Remove a fault-injection trigger.
+#[doc(hidden)]
+pub fn test_drop_trigger(store: &Store, name: &str) {
+    store
+        .conn
+        .execute(&format!("DROP TRIGGER IF EXISTS {name}"), [])
+        .expect("fixture trigger drop must succeed");
+}
+
+/// Count rows in one table — fixture state verification without raw SQL in
+/// integration tests. Restricted to the small fixed vocabulary of durable
+/// tables the recovery test audits.
+#[doc(hidden)]
+pub fn test_count_rows(store: &Store, table: &str) -> i64 {
+    assert!(
+        matches!(table, "facts" | "fact_assertions" | "fact_support_groups" | "fact_supports" | "fact_edges" | "audit_events" | "passages" | "revisions"),
+        "test_count_rows vocabulary guard: {table}"
+    );
+    store
+        .conn
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .expect("fixture row count must succeed")
+}
+
+/// Run a WAL checkpoint — the backup-preparation step of the recovery
+/// runbook, exercised exactly as operations performs it.
+#[doc(hidden)]
+pub fn test_wal_checkpoint_truncate(store: &Store) {
+    store
+        .conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("wal checkpoint must succeed");
+}
