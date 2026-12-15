@@ -561,6 +561,19 @@ pub(crate) struct TruthSqlSnapshot {
 }
 
 impl TruthSqlSnapshot {
+    /// The structurally empty snapshot: zero rows, zero queries — used when a
+    /// caller proves up front that no rows will ever be projected from it.
+    pub(crate) fn empty() -> Self {
+        TruthSqlSnapshot {
+            retractions: HashSet::new(),
+            preload: EvidencePreload::default(),
+            assertions: HashMap::new(),
+            support_groups: HashMap::new(),
+            citation_keys: HashSet::new(),
+            revision_tags: HashMap::new(),
+        }
+    }
+
     pub(crate) fn load(
         store: &Store,
         fact_ids: &[String],

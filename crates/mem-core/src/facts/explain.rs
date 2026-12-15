@@ -327,7 +327,14 @@ pub fn explain_snapshot(
             endpoint_facts.push(row?);
         }
     }
-    let endpoint_sql = super::truth::TruthSqlSnapshot::load(store, &endpoint_ids, &eligible)?;
+    // The endpoint snapshot is only worth its SQL when any diagnostic rows
+    // will actually be projected — for caller-owned hubs (the fast path) it
+    // is structurally empty and costs zero queries.
+    let endpoint_sql = if endpoint_ids.is_empty() {
+        super::truth::TruthSqlSnapshot::empty()
+    } else {
+        super::truth::TruthSqlSnapshot::load(store, &endpoint_ids, &eligible)?
+    };
 
     // Name superset: subject/object entities of the closure slice plus the
     // preloaded diagnostic endpoints — target selection and alert rendering
@@ -764,6 +771,7 @@ impl ExplainSnapshot {
 /// Decompose the already-computed belief state into the structured
 /// resolution diagnosis. Every input is a value the response pipeline
 /// already derived — this function performs no truth evaluation of its own.
+#[allow(clippy::too_many_arguments)]
 fn derive_resolution(
     belief_status: &str,
     fact: &FactRow,

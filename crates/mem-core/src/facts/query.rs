@@ -592,14 +592,9 @@ impl FactSearchSnapshot {
         .collect();
 
     let query = self.query.as_str();
-    let facts = facts;
-    let admissible = admissible;
     let entity_hit_ids = &self.entity_hit_ids;
     let secondary_entity_hit_ids = &self.secondary_entity_hit_ids;
     let scope = scope_owned.as_str();
-    let mut scores = scores;
-    let rows = rows;
-    let alert_pairs = alert_pairs;
 
     // Optional dense recall. Cosine contributes ranking evidence, never
     // visibility. The dense shortlist is likewise drawn only after the support

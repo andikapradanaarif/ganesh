@@ -45,6 +45,7 @@ fn support(passage_id: &str, text: &str, needle: &str) -> FactSupportInput {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spec(key: &str, subject: &str, predicate: &str, object: &str, cardinality: &str, semantics: &str, valid_from: &str, scope: &str, supports: Vec<FactSupportInput>, groups: Vec<Vec<FactSupportInput>>) -> FactWriteSpec {
     FactWriteSpec {
         idempotency_key: key.into(), project: "alpha".into(), scope: scope.into(),

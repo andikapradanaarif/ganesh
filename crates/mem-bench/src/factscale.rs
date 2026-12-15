@@ -20,8 +20,10 @@ pub(crate) fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let idx = ((sorted.len() as f64 - 1.0) * p / 100.0).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    // Canonical nearest-rank: the p-th percentile is the value at rank
+    // ceil(p/100 * n), one-based — p50 of 1..=100 is 50, never interpolated.
+    let rank = (p / 100.0 * sorted.len() as f64).ceil().max(1.0) as usize;
+    sorted[rank.min(sorted.len()) - 1]
 }
 
 fn summarize(mut latencies: Vec<f64>, mut lock_holds: Vec<f64>) -> (f64, f64, f64, f64, f64) {
@@ -127,6 +129,7 @@ impl World {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fact_spec(
     key: &str, subject: &str, predicate: &str, object: &str,
     cardinality: &str, semantics: &str, valid_from: &str,
@@ -211,6 +214,7 @@ fn ratio(prev: Option<f64>, p50: f64) -> Option<f64> {
     prev.map(|p| if p > 0.0 { p50 / p } else { 0.0 })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_out(out: &mut Vec<WorkloadOut>, name: &'static str, size: u64, totals: Vec<f64>, holds: Vec<f64>, world: &World, prev_p50: Option<f64>, note: String) -> Option<f64> {
     let (p50, p95, p99, lh50, lh95) = summarize(totals, holds);
     out.push(WorkloadOut {
@@ -366,7 +370,9 @@ fn workload_wide_hub(iters: usize, out: &mut Vec<WorkloadOut>) {
     let (totals, holds, last) = measure_explain(&world.store, &leaf, AS_OF, iters);
     let _cold_wall = cold_start.elapsed();
     let rows_loaded = last["resolution_metrics"]["diagnostic_rows_loaded"].as_u64().unwrap_or(u64::MAX);
-    let note = format!("caller-owned hub diagnostic fast-path: diagnostic_rows_loaded={rows_loaded} (expect 0)");
+    assert_eq!(rows_loaded, 0,
+        "caller-owned hub diagnostic fast-path: zero endpoint rows must load — the certification fails otherwise");
+    let note = format!("caller-owned hub diagnostic fast-path verified: diagnostic_rows_loaded={rows_loaded}");
     push_out(out, "wide_hub_300_explain_warm", 300, totals, holds, &world, None, note);
     // Cold measurement: reopen once more and measure a single first explain.
     drop(world);
@@ -466,7 +472,7 @@ fn workload_partial_withdrawal(iters: usize, out: &mut Vec<WorkloadOut>) {
     for i in 0..n {
         let revision = format!("rev-wd-{i}");
         let sentence = format!("Holder{i} owns ticket number {i}.");
-        world.import(&revision, &[sentence.clone()], "2025-01-01");
+        world.import(&revision, std::slice::from_ref(&sentence), "2025-01-01");
         let support = world.support(&revision, &sentence);
         let spec = fact_spec(
             &format!("wd-{i}"), &format!("Holder{i}"), "owns_ticket",
@@ -520,6 +526,23 @@ fn workload_explain_at_scale(sizes: &[usize], iters: usize, out: &mut Vec<Worklo
         world.write_edge(&w[0], &w[1], "depends_on");
     }
     let target = ids[edge_n / 2].clone();
+
+    // Cold read: the very first explain over a never-resolved cache pays the
+    // full graph materialization at 10K facts.
+    let req = facts::explain::ExplainRequest {
+        fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
+        as_of: Some(AS_OF.to_string()), scope: None, include_metrics: false,
+    };
+    let t0 = Instant::now();
+    let snapshot = {
+        let guard = world.store.lock().unwrap();
+        facts::explain::explain_snapshot(&guard, &["alpha".to_string()], &req).expect("cold explain snapshot")
+    };
+    let cold_hold = t0.elapsed().as_secs_f64() * 1000.0;
+    let _ = snapshot.finalize_response().expect("cold finalize");
+    let cold_total = t0.elapsed().as_secs_f64() * 1000.0;
+    push_out(out, "explain_10k_cold", max_size as u64, vec![cold_total], vec![cold_hold], &world, None,
+        "first read after construction; cold-cache truth resolution".to_string());
 
     // Warm reads: repeated explains over a warm cache.
     let (totals, holds, _) = measure_explain(&world.store, &target, AS_OF, iters);
