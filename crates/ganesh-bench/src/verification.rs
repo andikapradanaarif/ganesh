@@ -272,13 +272,17 @@ impl VerificationReport {
         if outcome.identity_matches {
             self.identity_matches += 1;
         }
+        // Transport-affected references derive from the per-adapter
+        // outcomes DIRECTLY, independent of the collapsed verdict: content
+        // precedence dominates the verdict, but a reference whose open hit
+        // a transport failure on either adapter was still affected by it.
+        if outcome.rest == AdapterOutcome::TransportError || outcome.mcp == AdapterOutcome::TransportError {
+            self.transport_affected_references += 1;
+        }
         match outcome.check() {
-            CitationCheck::Verified => {}
+            CitationCheck::Verified | CitationCheck::TransportError => {}
             CitationCheck::InvalidItem => {
                 self.invalid_items += 1;
-            }
-            CitationCheck::TransportError => {
-                self.transport_affected_references += 1;
             }
         }
     }
@@ -421,7 +425,7 @@ mod tests {
         r.record_outcome("tok", outcome);
         assert_eq!(r.invalid_items, 1);
         assert_eq!(r.citation_transport_errors, 1, "the MCP failure is still physical");
-        assert_eq!(r.transport_affected_references, 0, "the reference is a content failure, not transport-affected");
+        assert_eq!(r.transport_affected_references, 1, "the reference WAS transport-affected on MCP even though content failure dominates the verdict");
         assert_eq!(r.status(), VerificationStatus::Fail);
     }
 }

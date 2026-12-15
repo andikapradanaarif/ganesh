@@ -196,6 +196,15 @@ pub struct Store {
     /// measure actual scan counts instead of assuming the single-scan
     /// discipline. Test-only observability — never read on production paths.
     pub(crate) edge_scans: std::cell::Cell<usize>,
+    /// Real SQL execution counters for the closure slot machinery: per-fact
+    /// slot lookups, per-slot member-id queries, and slot-metadata index
+    /// builds. They count ACTUAL executions at the instrumented sites, so a
+    /// regression reintroducing per-node SQL in the closure is directly
+    /// observable instead of structurally invisible. Test-only
+    /// observability — never read on production paths.
+    pub(crate) slot_lookup_queries: std::cell::Cell<usize>,
+    pub(crate) slot_member_queries: std::cell::Cell<usize>,
+    pub(crate) slot_metadata_scans: std::cell::Cell<usize>,
     /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
     pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,
     /// Token-validated fact-edge graph cache (C4/E6): one shared immutable

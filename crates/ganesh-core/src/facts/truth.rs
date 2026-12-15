@@ -221,6 +221,9 @@ pub(crate) struct ResolutionCounters {
     /// slot index; the regression tests pin them at zero.
     pub slot_lookup_queries: usize,
     pub slot_member_queries: usize,
+    /// Slot-metadata index builds executed inside this read — 1 on a cold
+    /// connected read, 0 on warm reads and on edge-free isolated explains.
+    pub slot_metadata_scans: usize,
     /// Diagnostic edges explain examined for its endpoint report — the
     /// target's degree, never the global edge count.
     pub diagnostic_edges_examined: usize,
@@ -241,14 +244,34 @@ pub(crate) struct CachedEdgeGraph {
     /// fact id -> indices of every edge row incident to it (as source or
     /// target; self-loops index once).
     pub by_endpoint: HashMap<String, Vec<usize>>,
-    /// Logical slot of every edge-incident fact — the closure discovery
-    /// resolves slot-mate expansion in memory, never per-node SQL.
+    /// LAZY slot metadata: built on first demand through `slot_index()` —
+    /// never during cache construction. An isolated explain (edge-free
+    /// fast path) and full-table search never pay the join at all, so the
+    /// cold-cache cost of a connected read is exactly the reads that use
+    /// it. Invalidated with the rest of the cache on every mutation.
+    slot_index: std::sync::OnceLock<SlotMetadataIndex>,
+}
+
+/// The lazily-built slot metadata of every edge-incident logical slot:
+/// lightweight member identity, cardinality, scope and object key only —
+/// enough for slot-mate closure and potential-restoration edge discovery,
+/// never a row payload. Loaded in ONE query on first demand, indexed for
+/// O(1) member and same-value lookups.
+pub(crate) struct SlotMetadataIndex {
+    /// Logical slot of every edge-incident fact (and of every member of an
+    /// edge-incident slot) — closure discovery resolves slot-mate expansion
+    /// in memory, never per-node SQL.
     pub slot_by_fact: HashMap<String, FactSlot>,
-    /// Lightweight members of every edge-incident logical slot: identity,
-    /// cardinality, scope and object key only — enough for slot-mate
-    /// closure and potential-restoration edge discovery, never a row
-    /// payload. Loaded in ONE query at cache build.
+    /// Lightweight members of every edge-incident logical slot, sorted by
+    /// fact id.
     pub members_by_slot: HashMap<FactSlot, Vec<SlotMemberMeta>>,
+    /// O(1) lookup of one fact's slot plus its index inside
+    /// `members_by_slot[slot]` — no linear member scans.
+    pub member_by_fact: HashMap<String, (FactSlot, usize)>,
+    /// O(1) lookup of the singleton members of one logical slot carrying
+    /// one object value: `(slot, object_key) -> member indices` — the
+    /// potential-restoration candidate set, indexed instead of scanned.
+    pub single_by_slot_value: HashMap<(FactSlot, String), Vec<usize>>,
 }
 
 /// The lightweight slot-member shape cached with the edge graph: exactly
@@ -274,22 +297,43 @@ impl CachedEdgeGraph {
             token,
             rows,
             by_endpoint,
-            slot_by_fact: HashMap::new(),
-            members_by_slot: HashMap::new(),
+            slot_index: std::sync::OnceLock::new(),
         }
     }
 
-    /// Load the lightweight slot metadata of every edge-incident logical
-    /// slot in ONE single SQL query: the distinct endpoint slots of
-    /// `fact_edges` joined back to the facts table for member identity,
-    /// cardinality, scope and object key. Zero queries when the edge table
-    /// is empty; invalidated with the rest of the cache on every content
-    /// mutation. No per-node or per-slot query ever runs during cache
-    /// construction, no matter how large the graph grows.
-    fn load_slot_metadata(mut self, store: &Store) -> Result<Self, StoreError> {
-        if self.rows.is_empty() {
-            return Ok(self);
+    /// Peek at the already-built slot metadata index WITHOUT triggering
+    /// the build — read paths that can fall back to direct SQL (the
+    /// isolated-explain target lookup) consult the index only when it is
+    /// free, never paying the join they are meant to skip.
+    pub(crate) fn cached_slot_index(&self) -> Option<&SlotMetadataIndex> {
+        self.slot_index.get()
+    }
+
+    /// The lazily-built slot metadata index, built on first demand in ONE
+    /// single SQL query (the distinct endpoint slots of `fact_edges` joined
+    /// back to the facts table) plus O(1) member and same-value indexes.
+    /// Zero queries when the edge table is empty; concurrent racers build
+    /// deterministic-identical content, so a lost race is harmless.
+    pub(crate) fn slot_index(&self, store: &Store) -> Result<&SlotMetadataIndex, StoreError> {
+        if let Some(index) = self.slot_index.get() {
+            return Ok(index);
         }
+        let built = self.build_slot_metadata(store)?;
+        let _ = self.slot_index.set(built);
+        Ok(self.slot_index.get().expect("slot metadata initialized"))
+    }
+
+    fn build_slot_metadata(&self, store: &Store) -> Result<SlotMetadataIndex, StoreError> {
+        let mut index = SlotMetadataIndex {
+            slot_by_fact: HashMap::new(),
+            members_by_slot: HashMap::new(),
+            member_by_fact: HashMap::new(),
+            single_by_slot_value: HashMap::new(),
+        };
+        if self.rows.is_empty() {
+            return Ok(index);
+        }
+        store.slot_metadata_scans.set(store.slot_metadata_scans.get() + 1);
         let mut stmt = store.conn.prepare(
             "SELECT f.fact_id, f.project, f.subject_entity_id, f.predicate, f.slot_cardinality, f.scope, f.object_entity_id, f.object_text
              FROM facts f
@@ -314,19 +358,70 @@ impl CachedEdgeGraph {
         for row in rows {
             let (fact_id, project, subject, predicate, is_single, scope, object_key) = row?;
             let slot: FactSlot = (project, subject, predicate);
-            self.slot_by_fact.insert(fact_id.clone(), slot.clone());
-            self.members_by_slot.entry(slot).or_default().push(SlotMemberMeta {
+            index.slot_by_fact.insert(fact_id.clone(), slot.clone());
+            index.members_by_slot.entry(slot).or_default().push(SlotMemberMeta {
                 fact_id,
                 is_single,
                 scope,
                 object_key,
             });
         }
-        for members in self.members_by_slot.values_mut() {
+        // The O(1) indexes: member positions within each slot, and the
+        // same-value singleton candidate sets restoration discovery scans.
+        for members in index.members_by_slot.values_mut() {
             members.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
         }
-        Ok(self)
+        for (slot, members) in &index.members_by_slot {
+            for (position, member) in members.iter().enumerate() {
+                index.member_by_fact.insert(member.fact_id.clone(), (slot.clone(), position));
+                if member.is_single {
+                    index.single_by_slot_value
+                        .entry((slot.clone(), member.object_key.clone()))
+                        .or_default()
+                        .push(position);
+                }
+            }
+        }
+        Ok(index)
     }
+}
+
+/// Instrumented per-fact slot lookup: the exact slot coordinates of one
+/// fact, counted in `store.slot_lookup_queries` so resolution counters
+/// measure REAL SQL executions — a regression reintroducing per-node slot
+/// lookups is directly observable instead of structurally invisible.
+pub(crate) fn query_fact_slot(store: &Store, fact_id: &str) -> Result<Option<FactSlot>, StoreError> {
+    store.slot_lookup_queries.set(store.slot_lookup_queries.get() + 1);
+    let mut stmt = store
+        .conn
+        .prepare("SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1")?;
+    let rows = stmt.query_map([fact_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+    })?;
+    let mut result = None;
+    for row in rows {
+        result = Some(row?);
+    }
+    Ok(result)
+}
+
+/// Instrumented per-slot member-id lookup, counted in
+/// `store.slot_member_queries`. No production read path issues this query
+/// shape any more — slot membership is cached metadata — so the counter is
+/// a pure regression tripwire: anything reintroducing it is caught by the
+/// deterministic zero-count guards.
+#[cfg(test)]
+pub(crate) fn query_slot_member_ids(store: &Store, slot: &FactSlot) -> Result<Vec<String>, StoreError> {
+    store.slot_member_queries.set(store.slot_member_queries.get() + 1);
+    let mut stmt = store
+        .conn
+        .prepare("SELECT fact_id FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3")?;
+    let rows = stmt.query_map(slot.clone(), |row| row.get::<_, String>(0))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(row?);
+    }
+    Ok(ids)
 }
 
 /// A lightweight handle to the shared cached edge graph, loaded once per
@@ -381,7 +476,7 @@ impl EdgeSnapshot {
         }
         drop(cached);
         let rows = super::edges::load_fact_edges(store)?;
-        let graph = std::sync::Arc::new(CachedEdgeGraph::build(token, rows).load_slot_metadata(store)?);
+        let graph = std::sync::Arc::new(CachedEdgeGraph::build(token, rows));
         *store.edge_graph_cache.borrow_mut() = Some(std::sync::Arc::clone(&graph));
         Ok(Self { graph, scans_before })
     }
@@ -515,6 +610,9 @@ pub(crate) fn resolve_truth_with_closure(
     counters.initial_rows_materialized = closure.measurements.initial_rows_materialized;
     counters.component_nodes_discovered = closure.measurements.component_nodes_discovered;
     counters.component_slots_discovered = closure.measurements.component_slots_discovered;
+    counters.slot_lookup_queries = closure.measurements.slot_lookup_queries;
+    counters.slot_member_queries = closure.measurements.slot_member_queries;
+    counters.slot_metadata_scans = closure.measurements.slot_metadata_scans;
     counters.uncertainty_edge_visits = application.uncertainty_edge_visits;
     counters.component_edges_evaluated = snapshot.rows.len();
     counters.effective_premise_resolutions = application.effective_premise_resolutions;
@@ -1484,9 +1582,15 @@ pub(crate) type FactSlot = (String, String, String);
 /// only, never an input to resolution.
 #[derive(Default)]
 pub(crate) struct ClosureMeasurements {
+    /// Real SQL executions measured inside the closure itself: per-fact
+    /// slot lookups, per-slot member-id queries and slot-metadata index
+    /// builds, captured as store-counter deltas across the closure body.
     /// Exact `FactRow`s materialized from the initial target slots — 1 for
     /// a single-row isolated explain.
     pub initial_rows_materialized: usize,
+    pub slot_lookup_queries: usize,
+    pub slot_member_queries: usize,
+    pub slot_metadata_scans: usize,
     /// Nodes and slots the reachable-component discovery touched.
     pub component_nodes_discovered: usize,
     pub component_slots_discovered: usize,
@@ -1516,6 +1620,11 @@ pub(crate) fn expand_slots_with_edge_closure(
     let mut unloaded_neighbors: HashSet<String> = HashSet::new();
     let mut depth_rejected: HashSet<String> = HashSet::new();
     let graph = &edge_snapshot.graph;
+    let sql_before = (
+        store.slot_lookup_queries.get(),
+        store.slot_member_queries.get(),
+        store.slot_metadata_scans.get(),
+    );
     let revision_eligible = |edge: &super::edges::FactEdgeRow| {
         edge.revision.is_empty() || eligible.contains_key(&edge.revision)
     };
@@ -1545,7 +1654,15 @@ pub(crate) fn expand_slots_with_edge_closure(
     // target surface cannot depend on the graph at all. Zero edges scanned,
     // zero Tarjan work, zero unrelated-graph overhead: exactly the rows of
     // the initial slots, complete, with an empty component.
+    let sql_deltas = |store: &Store, before: (usize, usize, usize)| -> (usize, usize, usize) {
+        (
+            store.slot_lookup_queries.get().saturating_sub(before.0),
+            store.slot_member_queries.get().saturating_sub(before.1),
+            store.slot_metadata_scans.get().saturating_sub(before.2),
+        )
+    };
     if initial_rows.iter().all(|id| !graph.by_endpoint.contains_key(id)) {
+        let (sql_lookups, sql_members, sql_metadata) = sql_deltas(store, sql_before);
         return Ok(ClosureResult {
             facts: initial_facts,
             completeness: ResolutionCompleteness::Complete,
@@ -1553,10 +1670,18 @@ pub(crate) fn expand_slots_with_edge_closure(
             component_edges: Vec::new(),
             measurements: ClosureMeasurements {
                 initial_rows_materialized,
+                slot_lookup_queries: sql_lookups,
+                slot_member_queries: sql_members,
+                slot_metadata_scans: sql_metadata,
                 ..ClosureMeasurements::default()
             },
         });
     }
+
+    // The slot metadata index is demanded ONLY here — past the edge-free
+    // fast path, exactly when a connected read genuinely needs slot-mate
+    // expansion. Isolated explains and full-table reads never pay the join.
+    let slot_index = graph.slot_index(store)?;
 
     // Discover ONLY the connected truth-affecting component reachable from
     // the initial rows through the prebuilt endpoint index, as a fixpoint
@@ -1605,10 +1730,10 @@ pub(crate) fn expand_slots_with_edge_closure(
                     }
                 }
             }
-            if let Some(slot) = graph.slot_by_fact.get(node.as_str()) {
+            if let Some(slot) = slot_index.slot_by_fact.get(node.as_str()) {
                 if slots_done.insert(slot.clone()) {
                     component_slots_discovered += 1;
-                    if let Some(members) = graph.members_by_slot.get(slot) {
+                    if let Some(members) = slot_index.members_by_slot.get(slot) {
                         for member in members {
                             if component.insert(member.fact_id.clone()) {
                                 stack.push(member.fact_id.clone());
@@ -1653,29 +1778,36 @@ pub(crate) fn expand_slots_with_edge_closure(
                         // read — unscoped reads never cross claim lanes,
                         // scoped reads reach global and exactly-matching
                         // scoped mates.
-                        if let Some(slot) = graph.slot_by_fact.get(edge.to_fact_id.as_str()) {
-                            if let Some(members) = graph.members_by_slot.get(slot) {
-                                let to_meta = members.iter().find(|m| m.fact_id == edge.to_fact_id);
-                                if let Some(to_meta) = to_meta {
-                                    if to_meta.is_single {
-                                        for mate in members {
-                                            if mate.fact_id == edge.to_fact_id || !mate.is_single {
-                                                continue;
-                                            }
-                                            if mate.object_key != to_meta.object_key {
-                                                continue;
-                                            }
-                                            let scope_compatible = if scope.is_empty() {
-                                                mate.scope.eq_ignore_ascii_case(&to_meta.scope)
-                                            } else {
-                                                mate.scope.is_empty() || mate.scope.eq_ignore_ascii_case(scope)
-                                            };
-                                            if scope_compatible && component.contains(mate.fact_id.as_str()) {
-                                                adjacency
-                                                    .entry(edge.from_fact_id.as_str())
-                                                    .or_default()
-                                                    .push(mate.fact_id.as_str());
-                                            }
+                        // Potential-restoration candidate lookup in O(1)
+                        // per depends_on edge: the premise's member record
+                        // by direct index, and the same-value singleton
+                        // candidate set by (slot, object key) — never a
+                        // linear scan of the slot's member list, no matter
+                        // how long the slot's history grows.
+                        if let Some((slot, to_position)) = slot_index.member_by_fact.get(edge.to_fact_id.as_str()) {
+                            if let Some(members) = slot_index.members_by_slot.get(slot) {
+                                let to_meta = &members[*to_position];
+                                if to_meta.is_single {
+                                    let empty: Vec<usize> = Vec::new();
+                                    let candidates = slot_index
+                                        .single_by_slot_value
+                                        .get(&(slot.clone(), to_meta.object_key.clone()))
+                                        .unwrap_or(&empty);
+                                    for &mate_position in candidates {
+                                        let mate = &members[mate_position];
+                                        if mate.fact_id == edge.to_fact_id {
+                                            continue;
+                                        }
+                                        let scope_compatible = if scope.is_empty() {
+                                            mate.scope.eq_ignore_ascii_case(&to_meta.scope)
+                                        } else {
+                                            mate.scope.is_empty() || mate.scope.eq_ignore_ascii_case(scope)
+                                        };
+                                        if scope_compatible && component.contains(mate.fact_id.as_str()) {
+                                            adjacency
+                                                .entry(edge.from_fact_id.as_str())
+                                                .or_default()
+                                                .push(mate.fact_id.as_str());
                                         }
                                     }
                                 }
@@ -1955,6 +2087,7 @@ pub(crate) fn expand_slots_with_edge_closure(
         }
         component_edges.sort_unstable();
     }
+    let (sql_lookups, sql_members, sql_metadata) = sql_deltas(store, sql_before);
     Ok(ClosureResult {
         facts,
         completeness,
@@ -1964,6 +2097,9 @@ pub(crate) fn expand_slots_with_edge_closure(
             initial_rows_materialized,
             component_nodes_discovered,
             component_slots_discovered,
+            slot_lookup_queries: sql_lookups,
+            slot_member_queries: sql_members,
+            slot_metadata_scans: sql_metadata,
         },
     })
 }

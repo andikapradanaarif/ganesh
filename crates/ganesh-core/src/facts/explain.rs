@@ -113,16 +113,30 @@ pub(crate) fn explain_fact_counted(
     // explain can never disagree with profile truth). The target's own
     // logical slot is always loaded in full, which scoped-overlay dominance
     // requires.
+    // The durable edge table is loaded exactly once per explain read and
+    // shared by the closure, edge evaluation and the diagnostic report. It
+    // is loaded BEFORE the target lookup so a connected target's slot can
+    // be served from the already-built cached slot metadata with zero SQL.
+    let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
+    let sql_lookup_before = store.slot_lookup_queries.get();
     let mut initial_slots: std::collections::HashSet<FactSlot> = std::collections::HashSet::new();
     if let Some(fact_id) = req.fact_id.as_deref().filter(|id| !id.trim().is_empty()) {
-        let mut stmt = store.conn.prepare(
-            "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1"
-        )?;
-        let rows = stmt.query_map([fact_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        })?;
-        for row in rows {
-            initial_slots.insert(row?);
+        // Slot lookup order: the already-built cached metadata first (zero
+        // SQL on warm reads of edge-incident facts), direct instrumented
+        // SQL only when the index is cold or the fact is edge-free — the
+        // fallback never TRIGGERS the metadata build, so isolated explains
+        // keep their zero-metadata-scan cost profile.
+        let cached_slot = edge_snapshot
+            .graph
+            .cached_slot_index()
+            .and_then(|index| index.member_by_fact.get(fact_id))
+            .map(|(slot, _)| slot.clone());
+        let slot = match cached_slot {
+            Some(slot) => Some(slot),
+            None => super::truth::query_fact_slot(store, fact_id)?,
+        };
+        if let Some(slot) = slot {
+            initial_slots.insert(slot);
         }
     } else if let (Some(subject), Some(predicate)) = (req.subject.as_deref(), req.predicate.as_deref()) {
         let mut stmt = store.conn.prepare(
@@ -137,9 +151,6 @@ pub(crate) fn explain_fact_counted(
             initial_slots.insert(row?);
         }
     }
-    // The durable edge table is loaded exactly once per explain read and
-    // shared by the closure, edge evaluation and the diagnostic report.
-    let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
     let mut component_edges: Vec<usize> = Vec::new();
     let mut closure_artifacts = super::truth::ClosureArtifacts::complete();
     let mut facts = if initial_slots.is_empty() {
@@ -171,6 +182,9 @@ pub(crate) fn explain_fact_counted(
     );
     let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, &scope, &component_eligible, &closure_artifacts)?;
     let mut counters = truth.counters;
+    // The pre-closure target lookup runs outside the closure's own counter
+    // span — fold its real SQL executions into the read's counters.
+    counters.slot_lookup_queries += store.slot_lookup_queries.get().saturating_sub(sql_lookup_before);
     let completeness = truth.completeness;
     let readout = truth.readout;
     let alert_pairs = truth.alert_pairs;

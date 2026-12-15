@@ -1400,6 +1400,12 @@ fn same_value_uncertain_same_layer_twin_stays_insulated() {
     let as_of = "2026-02-15";
     assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "active",
         "healthy same-layer co-winner insulates the uncertain twin — exactly active");
+    // G1 parity: the healthy-carrier selection is not a targeted-read
+    // behavior — full-table resolution and scoped search agree exactly.
+    let (full, search, _explain, _p) =
+        g1_surfaces(&store, &d, as_of, "staging", "depends on paris", "F1CDep");
+    assert_eq!(full, "active", "full-table resolution selects the healthy carrier");
+    assert_eq!(search, "active", "scoped search agrees with full-table and explain");
 }
 
 /// F1 firing-condition controls over a conclusively stale fallback
@@ -1450,6 +1456,353 @@ fn uncertain_higher_layer_over_dead_fallback_firing_matrix() {
 }
 
 
+// ---------- G1 tied-restoration budget parity matrix ----------
+
+/// The four read surfaces of one fact in one scope, mapped into the shared
+/// effective-status vocabulary: full-table `resolve_truth` (the semantic
+/// oracle), scoped search, scoped explain, and scoped profile presence.
+/// Search mirrors the consumer visibility contract exactly: temporally
+/// superseded rows carry no current readout row at all, correction-
+/// superseded rows surface as superseded, conflicted rows surface as
+/// conflicted. Profiles contract to active plus inspectable degraded rows.
+fn g1_surfaces(
+    store: &Store, fact_id: &str, as_of: &str, scope: &str, query_text: &str, subject: &str,
+) -> (String, String, String, bool) {
+    // Full-table resolve_truth in the read scope.
+    let eligible = crate::store::eligible_revisions(store, &projects(), as_of, scope).unwrap();
+    let as_of_epoch = crate::facts::tests::unix_seconds_from_iso(as_of).unwrap();
+    let mut facts = crate::facts::query::load_all_facts(store).unwrap();
+    let snapshot = crate::facts::truth::EdgeSnapshot::load(store).unwrap();
+    let _truth = crate::facts::truth::resolve_truth(store, &mut facts, &eligible, as_of_epoch, scope, &snapshot).unwrap();
+    let full = facts.iter().find(|f| f.fact_id == fact_id).map(|f| f.status.clone()).unwrap_or_else(|| "<missing>".into());
+    // Scoped search.
+    let rows = crate::facts::query::search_facts(store, &projects(), query_text, as_of, scope, true, 50).unwrap();
+    let search = rows.facts.iter().find(|h| h.fact_id == fact_id)
+        .map(|h| h.status.clone()).unwrap_or_else(|| "<absent>".into());
+    // Scoped explain.
+    let explain = scoped_explain_status(store, fact_id, as_of, scope);
+    // Scoped profile presence.
+    let prof = crate::facts::profile::build_entity_profiles(store, &projects(), subject, as_of, scope, true, 80).unwrap();
+    let profiled = prof.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .any(|item| item.fact_id == fact_id);
+    (full, search, explain, profiled)
+}
+
+/// G1 fixture: the superseded premise chain in the global slot (Paris
+/// Jan1, London Jan2 — the Paris value returns ONLY through the tied
+/// same-layer scoped carriers Wa/Wb at Jan 3 in the case-variant lanes
+/// "staging"/"STAGING"), with dependent D on the original Paris premise.
+/// Knobs shape the two carriers' health independently.
+struct G1Knobs {
+    wa_chain_depth: usize,
+    wb_leaves: usize,
+    wb_chain_depth: usize,
+    wb_revoked: bool,
+    wa_revoked: bool,
+    direct_d_to_wb: bool,
+}
+
+fn g1_fixture(store: &mut Store, tag: &str, knobs: &G1Knobs) -> (String, String, String, String) {
+    imp(store, entry(&format!("{tag}-batch"), "a", "alpha", "2026-01-01"), "Batch G1 evidence.");
+    let (pid, ptext) = passage(store, &format!("{tag}-batch"));
+    let subj = format!("{tag}City");
+    let p1 = write_grounded(store, &format!("{tag}-p1"), &format!("{tag}-p1"), &subj, "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(store, &format!("{tag}-p2"), &format!("{tag}-p2"), &subj, "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    let wa = write_grounded_scoped(store, &format!("{tag}-wa"), &format!("{tag}-wa"), &subj, "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "staging");
+    let wb = write_grounded_scoped(store, &format!("{tag}-wb"), &format!("{tag}-wb"), &subj, "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "STAGING");
+    let d = batch_fact(store, &pid, &ptext, &format!("{tag}-d"), &format!("{tag}Dep"), "depends on paris");
+    edge(store, &d, &p1, "depends_on");
+    // Wa degradation: a depends_on chain of the requested condensed depth.
+    if knobs.wa_chain_depth > 0 {
+        let mut prev: Option<String> = None;
+        for i in 0..knobs.wa_chain_depth {
+            let name = format!("{tag}WaChain{i}");
+            let node = batch_fact(store, &pid, &ptext, &format!("{tag}-wac{i}"), &name, "wa chain node");
+            if let Some(p) = &prev {
+                edge(store, &node, p, "depends_on");
+            }
+            prev = Some(node);
+        }
+        edge(store, &wa, &prev.unwrap(), "depends_on");
+    }
+    // Wb degradation: breadth fan-out and/or depth chain.
+    if knobs.wb_leaves > 0 {
+        let hub = batch_fact(store, &pid, &ptext, &format!("{tag}-hub"), &format!("{tag}Hub"), "hub foundation");
+        edge(store, &wb, &hub, "depends_on");
+        for i in 0..knobs.wb_leaves {
+            let name = format!("{tag}Leaf{i}");
+            let leaf = batch_fact(store, &pid, &ptext, &format!("{tag}-x{i}"), &name, "leaf foundation");
+            edge(store, &hub, &leaf, "depends_on");
+        }
+    }
+    if knobs.wb_chain_depth > 0 {
+        let mut prev: Option<String> = None;
+        for i in 0..knobs.wb_chain_depth {
+            let name = format!("{tag}WbChain{i}");
+            let node = batch_fact(store, &pid, &ptext, &format!("{tag}-wbc{i}"), &name, "wb chain node");
+            if let Some(p) = &prev {
+                edge(store, &node, p, "depends_on");
+            }
+            prev = Some(node);
+        }
+        edge(store, &wb, &prev.unwrap(), "depends_on");
+    }
+    if knobs.direct_d_to_wb {
+        edge(store, &d, &wb, "depends_on");
+    }
+    if knobs.wb_revoked {
+        revoke(store, &format!("{tag}-wb"), "alpha").unwrap();
+    }
+    if knobs.wa_revoked {
+        revoke(store, &format!("{tag}-wa"), "alpha").unwrap();
+    }
+    (p1, wa, wb, d)
+}
+
+/// G1 Option A parity matrix: a tied restoration winner's healthy
+/// alternative establishes the restoration consistently across quality,
+/// depth AND reachability — the dependent never pays for a tied twin it
+/// does not rely on, on any read surface. Full-table `resolve_truth`,
+/// scoped search, scoped explain and scoped profiles must agree exactly.
+#[test]
+fn tied_restoration_winner_budget_parity_matrix() {
+    let as_of = "2026-02-15";
+    let assert_d_parity = |store: &Store, tag: &str, d: &str, expected: &str, label: &str| {
+        let (full, search, explain, profiled) =
+            g1_surfaces(store, d, as_of, "staging", "depends on paris", &format!("{tag}Dep"));
+        assert_eq!(&full, expected, "{label}: full-table D");
+        assert_eq!(&explain, expected, "{label}: explain D");
+        assert_eq!(&search, expected, "{label}: search D");
+        let expect_profiled = matches!(expected, "active" | "needs_recheck" | "stale_dependency");
+        assert_eq!(profiled, expect_profiled, "{label}: profile presence of D");
+    };
+
+    // Case 1: healthy tied winner Wa + small healthy alternative Wb.
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, _wa, _wb, d) = g1_fixture(&mut store, "g1c1", &G1Knobs {
+            wa_chain_depth: 0, wb_leaves: 0, wb_chain_depth: 0,
+            wb_revoked: false, wa_revoked: false, direct_d_to_wb: false,
+        });
+        assert_d_parity(&store, "g1c1", &d, "active", "case1 healthy+healthy");
+    }
+    // Case 2: healthy Wa + over-breadth Wb (260 leaves) — the canonical
+    // divergence: pre-Option-A full evaluation charged Wb's whole frontier
+    // to D; now depth, reachability and quality all follow selected Wa.
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, _wa, wb, d) = g1_fixture(&mut store, "g1c2", &G1Knobs {
+            wa_chain_depth: 0, wb_leaves: 260, wb_chain_depth: 0,
+            wb_revoked: false, wa_revoked: false, direct_d_to_wb: false,
+        });
+        assert_d_parity(&store, "g1c2", &d, "active", "case2 healthy+over-breadth");
+        // Wb itself is still over budget on every surface — Option A prunes
+        // the dependent's reliance, never the twin's own measurement.
+        let (full_wb, _s, explain_wb, _p) =
+            g1_surfaces(&store, &wb, as_of, "staging", "lives_in Paris", "g1c2City");
+        assert_eq!(full_wb, "needs_recheck", "case2: Wb itself over-breadth full-table");
+        assert_eq!(explain_wb, "needs_recheck", "case2: Wb itself over-breadth in explain");
+    }
+    // Case 3: healthy Wa + over-depth Wb (depth-9 chain).
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, _wa, _wb, d) = g1_fixture(&mut store, "g1c3", &G1Knobs {
+            wa_chain_depth: 0, wb_leaves: 0, wb_chain_depth: 9,
+            wb_revoked: false, wa_revoked: false, direct_d_to_wb: false,
+        });
+        assert_d_parity(&store, "g1c3", &d, "active", "case3 healthy+over-depth");
+    }
+    // Case 4: healthy Wa + revoked Wb.
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, _wa, _wb, d) = g1_fixture(&mut store, "g1c4", &G1Knobs {
+            wa_chain_depth: 0, wb_leaves: 0, wb_chain_depth: 0,
+            wb_revoked: true, wa_revoked: false, direct_d_to_wb: false,
+        });
+        assert_d_parity(&store, "g1c4", &d, "active", "case4 healthy+revoked");
+    }
+    // Case 5a: BOTH tied winners degraded — Wa over-depth, Wb over-breadth.
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, _wa, _wb, d) = g1_fixture(&mut store, "g1c5", &G1Knobs {
+            wa_chain_depth: 9, wb_leaves: 260, wb_chain_depth: 0,
+            wb_revoked: false, wa_revoked: false, direct_d_to_wb: false,
+        });
+        assert_d_parity(&store, "g1c5", &d, "needs_recheck", "case5a both budget-degraded");
+    }
+    // Case 5b: both tied winners degraded through revoked premises of
+    // their own — degraded but PRESENT, so they still win the slot tie and
+    // the restoration exists; it is simply carried by no reliable carrier.
+    // (Evidence-dead carriers themselves would not be winners at all —
+    // with no carrier the value never returns and the dependent is merely
+    // conclusively stale — so the degraded-carrier shape is the one that
+    // exercises the best-of-dead selection.)
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, wa, wb, d) = g1_fixture(&mut store, "g1c5b", &G1Knobs {
+            wa_chain_depth: 0, wb_leaves: 0, wb_chain_depth: 0,
+            wb_revoked: false, wa_revoked: false, direct_d_to_wb: false,
+        });
+        // Each carrier depends on a premise written inside a dedicated
+        // revoked revision — the carriers themselves stay evidence-alive
+        // but carry dead quality through their failed premises.
+        imp(&mut store, entry("g1c5b-rev", "a", "alpha", "2026-01-01"), "Batch wa revoked premise. Batch wb revoked premise.");
+        let (rpid, rptext) = passage(&store, "g1c5b-rev");
+        let qa2 = batch_fact(&mut store, &rpid, &rptext, "g1c5b-qa2", "G1c5bQa2", "wa revoked premise");
+        let qb2 = batch_fact(&mut store, &rpid, &rptext, "g1c5b-qb2", "G1c5bQb2", "wb revoked premise");
+        edge(&mut store, &wa, &qa2, "depends_on");
+        edge(&mut store, &wb, &qb2, "depends_on");
+        revoke(&store, "g1c5b-rev", "alpha").unwrap();
+        assert_d_parity(&store, "g1c5b", &d, "needs_recheck", "case5b both premise-dead");
+    }
+    // Case 6: over-breadth Wb is ALSO independently required directly —
+    // the conjunctive requirement is preserved, D is unverifiable.
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, _wa, _wb, d) = g1_fixture(&mut store, "g1c6", &G1Knobs {
+            wa_chain_depth: 0, wb_leaves: 260, wb_chain_depth: 0,
+            wb_revoked: false, wa_revoked: false, direct_d_to_wb: true,
+        });
+        assert_d_parity(&store, "g1c6", &d, "needs_recheck", "case6 direct conjunctive twin");
+    }
+    // Case 7: case-2 dependent corrects T — the correction lands exactly
+    // and identically on every surface.
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, _wa, _wb, d) = g1_fixture(&mut store, "g1c7", &G1Knobs {
+            wa_chain_depth: 0, wb_leaves: 260, wb_chain_depth: 0,
+            wb_revoked: false, wa_revoked: false, direct_d_to_wb: false,
+        });
+        let (pid, ptext) = passage(&store, "g1c7-batch");
+        let t = batch_fact(&mut store, &pid, &ptext, "g1c7-t", "G1c7Target", "contested target");
+        edge(&mut store, &d, &t, "corrects");
+        assert_d_parity(&store, "g1c7", &d, "active", "case7 corrector active");
+        let (full_t, _s, explain_t, profiled_t) =
+            g1_surfaces(&store, &t, as_of, "staging", "contested target", "G1c7Target");
+        assert_eq!(full_t, "superseded", "case7: T superseded full-table");
+        assert_eq!(explain_t, "superseded", "case7: T superseded in explain");
+        assert!(!profiled_t, "case7: superseded T never profiles");
+    }
+    // Case 8: case-2 dependent contradicts X — both conflicted, identically
+    // on every surface.
+    {
+        let (_d, mut store) = test_store();
+        let (_p1, _wa, _wb, d) = g1_fixture(&mut store, "g1c8", &G1Knobs {
+            wa_chain_depth: 0, wb_leaves: 260, wb_chain_depth: 0,
+            wb_revoked: false, wa_revoked: false, direct_d_to_wb: false,
+        });
+        let (pid, ptext) = passage(&store, "g1c8-batch");
+        let x = batch_fact(&mut store, &pid, &ptext, "g1c8-x", "G1c8X", "contradicted claim");
+        edge(&mut store, &d, &x, "contradicts");
+        let (full_d, _s, explain_d, profiled_d) =
+            g1_surfaces(&store, &d, as_of, "staging", "depends on paris", "G1c8Dep");
+        assert_eq!(full_d, "conflicted", "case8: D conflicted full-table");
+        assert_eq!(explain_d, "conflicted", "case8: D conflicted in explain");
+        assert!(!profiled_d, "case8: conflicted D never profiles");
+        let (full_x, _s2, explain_x, profiled_x) =
+            g1_surfaces(&store, &x, as_of, "staging", "contradicted claim", "G1c8X");
+        assert_eq!(full_x, "conflicted", "case8: X conflicted full-table");
+        assert_eq!(explain_x, "conflicted", "case8: X conflicted in explain");
+        assert!(!profiled_x, "case8: conflicted X never profiles");
+    }
+}
+
+/// G3 negative control: the instrumented helpers really count their SQL
+/// executions, and the lazy slot-metadata index builds exactly once per
+/// content generation for connected reads — never for isolated explains.
+#[test]
+fn slot_query_instrumentation_negative_control() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("sq-batch", "a", "alpha", "2026-01-01"), "Batch slot query notes.");
+    let (pid, ptext) = passage(&store, "sq-batch");
+    // One connected pair and one isolated fact.
+    let a = batch_fact(&mut store, &pid, &ptext, "sq-a", "SqA", "connected premise");
+    let b = batch_fact(&mut store, &pid, &ptext, "sq-b", "SqB", "connected dependent");
+    edge(&mut store, &b, &a, "depends_on");
+    let iso = batch_fact(&mut store, &pid, &ptext, "sq-iso", "SqIso", "isolated truth");
+
+    // 1. The instrumented helpers increment their store counters 0 -> 1.
+    assert_eq!(store.slot_lookup_queries.get(), 0);
+    let slot = crate::facts::truth::query_fact_slot(&store, &iso).unwrap();
+    assert!(slot.is_some(), "the isolated fact has a slot");
+    assert_eq!(store.slot_lookup_queries.get(), 1, "one real slot lookup counted");
+    assert_eq!(store.slot_member_queries.get(), 0);
+    let ids = crate::facts::truth::query_slot_member_ids(&store, &slot.unwrap()).unwrap();
+    assert!(ids.contains(&iso), "member lookup returns the fact");
+    assert_eq!(store.slot_member_queries.get(), 1, "one real member query counted");
+
+    // 2. Cold isolated explain: zero metadata scans — the lazy index never
+    // builds for an edge-free fast-path read.
+    let req = |id: &str| crate::facts::explain::ExplainRequest {
+        fact_id: Some(id.into()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    let before = store.slot_metadata_scans.get();
+    let (_r, counters, _c) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req(&iso)).unwrap();
+    assert_eq!(counters.slot_metadata_scans, 0, "cold isolated explain skips the metadata join");
+    assert_eq!(store.slot_metadata_scans.get(), before, "store-level metadata scans unchanged by isolated explain");
+
+    // 3. Cold connected explain: exactly one metadata build.
+    let (_r, counters, _c) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req(&b)).unwrap();
+    assert_eq!(counters.slot_metadata_scans, 1, "cold connected explain builds the index exactly once");
+    // 4. Warm connected explain: zero builds, zero per-node SQL.
+    let (_r, counters, _c) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req(&b)).unwrap();
+    assert_eq!(counters.slot_metadata_scans, 0, "warm connected explain reuses the built index");
+    assert_eq!(counters.slot_lookup_queries, 0, "warm connected explain serves the target slot from cache");
+    assert_eq!(counters.slot_member_queries, 0, "warm connected explain runs zero member queries");
+}
+
+/// G4 exactness: winner_candidates_examined counts precisely the
+/// comparisons performed — an inactive premise runs no direct-check scan
+/// at all (never the full winner-vector length the pre-G4 accounting
+/// charged up front), and a direct match stops at the match.
+#[test]
+fn winner_candidates_exact_short_circuit_counting() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("wc-batch", "a", "alpha", "2026-01-01"), "Batch winner candidate notes.");
+    let (pid, ptext) = passage(&store, "wc-batch");
+    // Inactive-premise arm: the Rome row is temporally superseded by the
+    // Milan row in its own slot, so the premise is inactive — the direct
+    // membership scan never runs. What remains is exactly one healthy-
+    // carrier scan comparison per resolution (the single Milan winner,
+    // examined once, value mismatch). The dependency fixpoint resolves the
+    // edge in two rounds, so the exact total is 2 — pre-G4 up-front
+    // charging would have produced 4 (direct 1 + scan 1 per round).
+    let dead = write_grounded(&mut store, "wc-dead", "wc-dead", "WcTown", "lives_in", "Rome",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "wc-live", "wc-live", "WcTown", "lives_in", "Milan",
+        "single", "2026-01-02", "2026-01-02");
+    let d = batch_fact(&mut store, &pid, &ptext, "wc-d", "WcDep", "depends on rome");
+    edge(&mut store, &d, &dead, "depends_on");
+    let req = |id: &str| crate::facts::explain::ExplainRequest {
+        fact_id: Some(id.into()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    let (_r, counters, _c) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req(&d)).unwrap();
+    assert_eq!(counters.effective_premise_resolutions, 2, "fixture calibration: exactly two resolution rounds");
+    assert_eq!(counters.winner_candidates_examined, 2,
+        "inactive premise: zero direct-scan comparisons, exactly one carrier-scan comparison per round");
+    // Direct-match arm: the dependent relies on the live winner itself.
+    // The scan matches at the first (only) candidate — exactly 1
+    // comparison in the single resolution round, never the pre-charged
+    // vector length plus a second scan the pre-G4 accounting recorded.
+    let live2 = write_grounded(&mut store, "wc-live2", "wc-live2", "WcVille", "lives_in", "Milan",
+        "single", "2026-01-02", "2026-01-02");
+    let d2 = batch_fact(&mut store, &pid, &ptext, "wc-d2", "WcDep2", "depends on milan winner");
+    edge(&mut store, &d2, &live2, "depends_on");
+    let (_r2, c2, _c2) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req(&d2)).unwrap();
+    assert_eq!(c2.effective_premise_resolutions, 1, "direct premise resolves in one round");
+    assert_eq!(c2.winner_candidates_examined, 1,
+        "direct match: exactly the comparisons up to and including the match");
+}
+
+
 // ---------- F3/F4/F6 deterministic counter and performance guards ----------
 
 /// F3+F4+F6 counter guard: an isolated explain inside a 4,000-unrelated-
@@ -1491,8 +1844,15 @@ fn isolated_explain_counter_guard_in_4000_edge_store() {
     assert_eq!(counters.component_edges_evaluated, 0, "isolated target: zero component edges");
     assert_eq!(counters.diagnostic_edges_examined, 0, "isolated target: zero diagnostic edges despite 4,000 unrelated");
     assert_eq!(counters.initial_rows_materialized, 1, "exactly the target row materializes initially");
-    assert_eq!(counters.slot_lookup_queries, 0, "slot-indexed discovery: zero per-node slot lookups");
+    // Honest per-read cost, not per-node cost: the isolated target can never
+    // be served from the edge-incident slot cache (it is incident to no
+    // edge), so exactly ONE indexed point lookup resolves its slot per read
+    // — the counter regression-guards the per-NODE closure queries, which
+    // would inflate this by the component size, not the single unavoidable
+    // target resolution.
+    assert_eq!(counters.slot_lookup_queries, 1, "exactly the one target slot lookup, zero per-node lookups");
     assert_eq!(counters.slot_member_queries, 0, "slot-indexed discovery: zero per-node member queries");
+    assert_eq!(counters.slot_metadata_scans, 0, "isolated explain never builds the slot metadata index");
 }
 
 /// F4 counter guard on wide and deep truncation shapes: per-node slot

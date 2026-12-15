@@ -420,24 +420,30 @@ impl<'c, 'a> SlotView<'c, 'a> {
             return if is_active(to) { PremiseResolution::Direct(to) } else { PremiseResolution::Unavailable };
         }
         let winners = self.active_slots.get(&self.ctx.slot_key(fact));
-        // Direct winner check: the membership scan examines the slot's
-        // winner candidates — counted whether or not the premise wins, so
-        // every resolution path pays its honest observability cost.
-        if let Some(w) = winners {
-            self.ctx.winner_candidates.set(self.ctx.winner_candidates.get() + w.len());
-        }
-        if is_active(to) && winners.is_some_and(|w| w.contains(&to)) {
+        // Direct winner check, counted EXACTLY: the membership scan
+        // short-circuits at the first match, so the honest cost is the
+        // comparisons actually performed — one per candidate examined up to
+        // and including the match, the full vector only on a miss. An
+        // inactive premise never runs the scan at all.
+        if is_active(to)
+            && winners.is_some_and(|w| {
+                w.iter().any(|candidate| {
+                    self.ctx.winner_candidates.set(self.ctx.winner_candidates.get() + 1);
+                    *candidate == to
+                })
+            })
+        {
             return PremiseResolution::Direct(to);
         }
         let premise_key = super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
-        if let Some(w) = winners {
-            // Healthy-carrier scan: the same-value filter examines every
-            // winner of the slot a second time.
-            self.ctx.winner_candidates.set(self.ctx.winner_candidates.get() + w.len());
-        }
         let mut same_value: Vec<&'a str> = winners
             .map(|w| {
-                w.iter().filter(|id| **id != to).filter_map(|id| {
+                // Healthy-carrier scan, counted exactly per candidate
+                // actually examined by the filter iteration.
+                w.iter().filter(|id| {
+                    self.ctx.winner_candidates.set(self.ctx.winner_candidates.get() + 1);
+                    **id != to
+                }).filter_map(|id| {
                     self.ctx.facts.get(id).and_then(|winner| {
                         (super::object_identity_key(winner.object_entity_id.as_deref(), &winner.object_text) == premise_key)
                             .then_some(winner.fact_id.as_str())
@@ -551,6 +557,13 @@ struct DepEval {
 ///   (never a shared global counter), so unrelated chains can never degrade
 ///   one another; degradation is per-node exact: a node is unverifiable iff
 ///   ITS OWN subgraph exceeds MAX_EDGE_DEPTH or MAX_EDGE_VISITED.
+/// - Tied multi-winner restorations follow OPTION A (documented at the
+///   selection pass below): the dependent relies on the single best usable
+///   carrier — quality, condensed depth AND reachability all charge only
+///   the selected supporting alternative, so a healthy carrier establishes
+///   the restoration identically in full evaluation, search, explain and
+///   profile, and an over-budget or degraded twin the dependent never
+///   needed cannot inflate any of the three on any read surface.
 fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet<String>) -> DepEval {
     let is_active = |id: &str| ctx.active_at(id) && !corrected.contains(id) && !ctx.uncertain.contains(id);
 
@@ -573,7 +586,12 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
     let mut restore_groups: HashMap<&str, Vec<Vec<&str>>> = HashMap::new();
     let mut restore_edges: HashSet<(&str, &str)> = HashSet::new();
     let mut stale_externals: HashSet<(&str, &str)> = HashSet::new();
-    let mut direct_edges: HashSet<(&str, &str)> = HashSet::new();
+    // Resolution then partition: every premise resolution is computed once
+    // up front, so the direct-edge set is COMPLETE before any restoration
+    // classification consumes it — a direct depends_on edge keeps its
+    // winner conjunctive regardless of the relative order the two edges
+    // happen to load in.
+    let mut resolved = Vec::new();
     for (from, edge_list) in &ctx.depends_on_by_from {
         if !is_active(from) {
             continue;
@@ -583,41 +601,49 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
             if to == *from {
                 continue;
             }
-            match slots.resolve_premise(edge, is_active) {
-                PremiseResolution::Direct(to) => {
-                    adj.entry(from).or_default().push(to);
-                    direct_edges.insert((*from, to));
-                }
-                PremiseResolution::Restored(winners) => {
-                    for winner in &winners {
-                        if *winner == *from {
-                            continue;
-                        }
-                        adj.entry(from).or_default().push(*winner);
-                        // A restoration edge must never mask an independent
-                        // DIRECT depends_on edge to the same winner: when the
-                        // dependent relies on the winner in its own right, the
-                        // winner's quality is worst-of conjunctive like any
-                        // other premise, not best-of across the tie group.
-                        if winners.len() > 1 && !direct_edges.contains(&(*from, *winner)) {
-                            restore_edges.insert((*from, *winner));
-                        }
+            resolved.push((*from, to, slots.resolve_premise(edge, is_active)));
+        }
+    }
+    let mut direct_edges: HashSet<(&str, &str)> = HashSet::new();
+    for &(from, _, ref resolution) in &resolved {
+        if let PremiseResolution::Direct(to) = resolution {
+            direct_edges.insert((from, *to));
+        }
+    }
+    for (from, to, resolution) in resolved {
+        match resolution {
+            PremiseResolution::Direct(to) => {
+                adj.entry(from).or_default().push(to);
+            }
+            PremiseResolution::Restored(winners) => {
+                for winner in &winners {
+                    if *winner == from {
+                        continue;
                     }
-                    if winners.len() > 1 {
-                        restore_groups.entry(from).or_default().push(winners);
+                    adj.entry(from).or_default().push(*winner);
+                    // A restoration edge must never mask an independent
+                    // DIRECT depends_on edge to the same winner: when the
+                    // dependent relies on the winner in its own right, the
+                    // winner's quality is worst-of conjunctive like any
+                    // other premise, not best-of across the tie group.
+                    if winners.len() > 1 && !direct_edges.contains(&(from, *winner)) {
+                        restore_edges.insert((from, *winner));
                     }
                 }
-                PremiseResolution::Superseded => {
-                    stale_externals.insert((*from, to));
-                    externals.entry(from).or_default().push(to);
+                if winners.len() > 1 {
+                    restore_groups.entry(from).or_default().push(winners);
                 }
-                PremiseResolution::Unavailable => {
-                    // A dependency still requires its premise when the premise
-                    // is outside the read's scope, missing or inactive. It
-                    // cannot be restored by a slot winner or counted as a
-                    // superseded premise — dead, never merely stale.
-                    externals.entry(from).or_default().push(to);
-                }
+            }
+            PremiseResolution::Superseded => {
+                stale_externals.insert((from, to));
+                externals.entry(from).or_default().push(to);
+            }
+            PremiseResolution::Unavailable => {
+                // A dependency still requires its premise when the premise
+                // is outside the read's scope, missing or inactive. It
+                // cannot be restored by a slot winner or counted as a
+                // superseded premise — dead, never merely stale.
+                externals.entry(from).or_default().push(to);
             }
         }
     }
@@ -682,10 +708,35 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
     // carrier, while ordinary premises remain worst-of conjunctive.
     let mut scc_quality: Vec<PremiseQuality> = vec![PremiseQuality::Active; sccs.len()];
     let mut scc_depth: Vec<usize> = vec![0; sccs.len()];
+    // OPTION A — unified alternative-carrier budget semantics. A tied
+    // restoration group is logically ONE premise supported by alternative
+    // carriers: the dependent relies on the best usable carrier, never on
+    // the union of all of them. Quality, depth AND reachability therefore
+    // all follow the single SELECTED supporting carrier per group — a
+    // healthy alternative establishes the restoration everywhere, and an
+    // over-budget or degraded twin the dependent never needed cannot
+    // inflate the dependent's depth, reachability or quality in any read.
+    // The selection is rank-ordered: conclusive quality first (an
+    // over-budget or conflicted carrier is Dead to its dependents), then
+    // budget pressure, then condensed cost, then a deterministic id
+    // tiebreak. A carrier the dependent ALSO requires through an
+    // independent direct depends_on edge is never disjunctive — it was
+    // kept out of restore_edges at partition time, so it stays conjunctive
+    // here automatically. One reverse-topological pass maintains finalized
+    // quality, depth, per-node reachability and the selected adjacency:
+    // Tarjan emits child SCCs before their parents, so every carrier's own
+    // budget state is final before any dependent scores it.
+    let mut selected_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut node_reachable: HashMap<&str, usize> = HashMap::new();
+    let mut status: HashMap<String, NodeStatus> = HashMap::new();
+    let mut stale_premises = HashSet::new();
+    let mut depth_exceeded = false;
+    let mut breadth_exceeded = false;
     for (idx, members) in sccs.iter().enumerate() {
         let mut worst = PremiseQuality::Active;
         let mut max_child_depth: Option<usize> = None;
         for member in members {
+            let mut selected: Vec<&str> = Vec::new();
             for target in externals.get(member).into_iter().flatten() {
                 // Restored premises never reach this table — they were
                 // routed through their winners — so a superseded external is
@@ -703,60 +754,90 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
             }
             for child in adj.get(member).into_iter().flatten() {
                 let child_scc = scc_of[child];
+                // Conjunctive edges — everything except multi-winner
+                // restoration links — stay in the selected adjacency exactly
+                // as before: intra-SCC ring edges, direct premises, and any
+                // carrier the dependent independently requires in its own
+                // right.
+                if !restore_edges.contains(&(*member, *child)) {
+                    selected.push(*child);
+                }
                 if child_scc == idx {
                     continue;
                 }
                 // Depending on conflicted — unsettled — truth is depending
                 // on a failed premise, regardless of the premise's own
-                // dependency health.
-                let child_quality = if conflicted.contains(*child) || scc_intra_conflicted[child_scc] {
+                // dependency health. Over-budget truth is likewise
+                // unverifiable for the dependent — though under Option A
+                // the conjunctive parent reaches the child's whole subgraph
+                // through its own walk and blows the same budget anyway.
+                let child_over_budget = scc_depth[child_scc] > MAX_EDGE_DEPTH
+                    || node_reachable.get(child).copied().unwrap_or(0) > MAX_EDGE_VISITED;
+                let child_quality = if conflicted.contains(*child) || scc_intra_conflicted[child_scc] || child_over_budget {
                     PremiseQuality::Dead
                 } else {
                     scc_quality[child_scc]
                 };
-                if !restore_edges.contains(&(*member, *child)) && child_quality > worst {
-                    worst = child_quality;
+                // Only conjunctive children charge quality and depth: a
+                // multi-winner restoration link costs exactly what its
+                // SELECTED carrier costs — scored below — never what its
+                // pruned twins would have.
+                if !restore_edges.contains(&(*member, *child)) {
+                    if child_quality > worst {
+                        worst = child_quality;
+                    }
+                    max_child_depth = Some(max_child_depth.map_or(scc_depth[child_scc], |d: usize| d.max(scc_depth[child_scc])));
                 }
-                max_child_depth = Some(max_child_depth.map_or(scc_depth[child_scc], |d: usize| d.max(scc_depth[child_scc])));
             }
             for group in restore_groups.get(member).into_iter().flatten() {
-                // Best (least-bad) finalized quality across the tied winners.
-                // A winner inside the dependent's own SCC is circular
-                // self-restoration: neutral, matching pure active cycles.
-                let mut group_best: Option<PremiseQuality> = None;
+                // Rank every tied carrier from its already-finalized state
+                // and select the single minimum: the carrier the dependent
+                // actually relies on. Intra-SCC circular self-restoration is
+                // neutral — zero external depth or reachability cost,
+                // matching pure active cycles.
+                let mut best: Option<(PremiseQuality, bool, bool, usize, usize, &str)> = None;
                 for winner in group {
-                    let winner_scc = scc_of[*winner];
-                    if winner_scc == idx {
-                        continue;
-                    }
-                    let q = if conflicted.contains(*winner) || scc_intra_conflicted[winner_scc] {
-                        PremiseQuality::Dead
+                    let key = if scc_of[*winner] == idx {
+                        (PremiseQuality::Active, false, false, 0usize, 0usize, *winner)
                     } else {
-                        scc_quality[winner_scc]
+                        let w_scc = scc_of[*winner];
+                        let w_reach = node_reachable.get(winner).copied().unwrap_or(0);
+                        let w_over_budget = scc_depth[w_scc] > MAX_EDGE_DEPTH || w_reach > MAX_EDGE_VISITED;
+                        let w_quality = if conflicted.contains(*winner) || scc_intra_conflicted[w_scc] || w_over_budget {
+                            PremiseQuality::Dead
+                        } else {
+                            scc_quality[w_scc]
+                        };
+                        let step_depth = scc_depth[w_scc] + 1;
+                        (w_quality, step_depth > MAX_EDGE_DEPTH, w_reach > MAX_EDGE_VISITED, step_depth, w_reach, *winner)
                     };
-                    group_best = Some(group_best.map_or(q, |best: PremiseQuality| best.min(q)));
+                    best = Some(best.map_or(key, |b| b.min(key)));
                 }
-                if let Some(q) = group_best {
-                    if q > worst {
-                        worst = q;
+                if let Some((w_quality, _, _, _, _, best_w)) = best {
+                    // Depth and reachability follow ONLY the selected
+                    // supporting alternative — never an unnecessary
+                    // over-budget twin.
+                    if !selected.contains(&best_w) {
+                        selected.push(best_w);
+                    }
+                    if w_quality > worst {
+                        worst = w_quality;
+                    }
+                    if scc_of[best_w] != idx {
+                        max_child_depth = Some(max_child_depth.map_or(scc_depth[scc_of[best_w]], |d: usize| d.max(scc_depth[scc_of[best_w]])));
                     }
                 }
             }
+            selected.sort_unstable();
+            selected.dedup();
+            selected_adj.insert(*member, selected);
         }
         scc_quality[idx] = worst;
         scc_depth[idx] = max_child_depth.map_or(0, |d| d + 1);
-    }
-
-    // Per-node final status: SCC base quality, degraded independently when
-    // the node's OWN dependency subgraph exceeds the depth or breadth
-    // budget. Depth/visited degradation never needs re-propagation: every
-    // parent of an over-budget node reaches a strictly larger subgraph and
-    // is over budget on its own.
-    let mut status: HashMap<String, NodeStatus> = HashMap::new();
-    let mut stale_premises = HashSet::new();
-    let mut depth_exceeded = false;
-    let mut breadth_exceeded = false;
-    for (idx, members) in sccs.iter().enumerate() {
+        // Per-node final status within the same reverse-topological pass:
+        // every descendant SCC's selected adjacency is already finalized,
+        // so the breadth walk charges exactly the carriers the dependent
+        // relies on — and never a pruned alternative.
         for member in members {
             let mut node_status = scc_quality[idx].as_status();
             if node_status != NodeStatus::NeedsRecheck {
@@ -771,12 +852,20 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
                 if intra_conflicted || scc_depth[idx] > MAX_EDGE_DEPTH {
                     node_status = NodeStatus::NeedsRecheck;
                 } else {
-                    let reachable = reachable_count(&adj, &externals, member);
+                    let reachable = reachable_count(&selected_adj, &externals, member);
                     if reachable > MAX_EDGE_VISITED {
                         breadth_exceeded = true;
                         node_status = NodeStatus::NeedsRecheck;
                     }
+                    node_reachable.insert(*member, reachable);
                 }
+            }
+            if !node_reachable.contains_key(member) {
+                // Over-budget or degraded nodes still record their measured
+                // reachability for any parent scoring them as carriers —
+                // the walk is exact, the status is what degrades.
+                let reachable = reachable_count(&selected_adj, &externals, member);
+                node_reachable.insert(*member, reachable);
             }
             status.insert((*member).to_string(), node_status);
         }
