@@ -206,6 +206,7 @@ fn explain_status(store: &Store, fact_id: &str, as_of: &str) -> String {
     explain::explain_fact(store, &projects(), &explain::ExplainRequest {
         fact_id: Some(fact_id.into()), subject: None, predicate: None,
         query: None, as_of: Some(as_of.into()), scope: None,
+            include_metrics: false,
     }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
 }
 

@@ -139,6 +139,7 @@ fn resolution_counters_prove_bounded_work_at_scale() {
         query: None,
         as_of: Some("2026-01-15".into()),
         scope: None,
+            include_metrics: false,
     };
     let (response, counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
     assert_eq!(response.status, "ok");
@@ -171,6 +172,7 @@ fn over_depth_chain_reports_depth_exceeded() {
         fact_id: Some(ids[0].clone()),
         subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
     let (_response, _counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
     assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::DepthExceeded,
@@ -200,6 +202,7 @@ fn wide_hub_reports_breadth_exceeded() {
         fact_id: Some(hub.clone()),
         subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
     let (_response, _counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
     assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::BreadthExceeded,
@@ -226,6 +229,7 @@ fn oscillating_correction_reports_non_convergent() {
         fact_id: Some(c.clone()),
         subject: None, predicate: None, query: None,
         as_of: Some("2026-02-01".into()), scope: None,
+            include_metrics: false,
     };
     let (response, _counters, completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
     assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::NonConvergent,
@@ -326,6 +330,7 @@ fn unrelated_graph_explain_is_component_bounded() {
     let req = || crate::facts::explain::ExplainRequest {
         fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
     let _cold = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
     let scans_before = store.edge_scans.get();
@@ -386,6 +391,7 @@ fn winner_candidate_work_is_measured() {
     let req = crate::facts::explain::ExplainRequest {
         fact_id: Some(d.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-02-01".into()), scope: Some("staging".into()),
+            include_metrics: false,
     };
     let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
     assert!(counters.component_edges_evaluated > 0, "component edges measured: {counters:?}");
@@ -399,6 +405,7 @@ fn winner_candidate_work_is_measured() {
     let req = crate::facts::explain::ExplainRequest {
         fact_id: Some(isolated), subject: None, predicate: None, query: None,
         as_of: Some("2026-02-01".into()), scope: Some("staging".into()),
+            include_metrics: false,
     };
     let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
     assert_eq!(counters.component_edges_evaluated, 0, "isolated explain evaluates zero edges: {counters:?}");
@@ -406,8 +413,10 @@ fn winner_candidate_work_is_measured() {
 
 
 /// Work-counter integrity (b): explain's diagnostic-only 1-hop endpoints are
-/// counted separately from truth rows — an un-closed related_to endpoint is
-/// loaded strictly after evaluation and lands in diagnostic_rows_loaded.
+/// loaded strictly outside the truth slice, and ONLY for valid foreign-project
+/// edges — the citation oracle decides shared visibility there. Caller-owned
+/// edges are reportable regardless of endpoint evidence, so their endpoints
+/// are never loaded: a caller-owned hub costs zero diagnostic rows.
 #[test]
 fn diagnostic_endpoint_rows_are_counted() {
     let (_d, mut store) = test_store();
@@ -426,10 +435,57 @@ fn diagnostic_endpoint_rows_are_counted() {
         fact_id: Some(a.clone()),
         subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
-    let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    let (response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    assert_eq!(counters.diagnostic_rows_loaded, 0,
+        "caller-owned edges never need the endpoint oracle — zero rows loaded: {counters:?}");
+    assert_eq!(response.edges.len(), 1,
+        "zero visibility change: the caller-owned edge is still reported: {:?}", response.edges);
+    assert!(counters.truth_rows_loaded <= 2, "endpoint never joined the truth slice: {counters:?}");
+}
+
+/// Foreign-edge oracle arm: a non-owner explaining through shared evidence
+/// DOES need the endpoint citation oracle for valid foreign edges, so exactly
+/// one diagnostic row loads — the fast-path restriction never starves the
+/// visibility decision it exists for.
+#[test]
+fn diagnostic_endpoint_rows_load_for_foreign_edges() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("fxe1", "a", "public", "2026-01-01"), "Company allows remote work.");
+    let (pid1, text1) = passage(&store, "fxe1");
+    let s1 = support(&pid1, &text1, "Company allows remote work");
+    let f1 = upsert_fact(&mut store, &spec_full("kfxe1", "Company", "policy_remote_work", "allows remote work",
+        "single", "2026-01-01", vec![s1])).unwrap().fact_id;
+    imp(&mut store, entry("fxe2", "a", "public", "2026-01-05"), "Company hire remote workers.");
+    let (pid2, text2) = passage(&store, "fxe2");
+    let s2 = support(&pid2, &text2, "Company hire remote workers");
+    let f2 = upsert_fact(&mut store, &spec_full("kfxe2", "Company", "hiring_recommendation", "hire remote workers",
+        "single", "2026-01-05", vec![s2])).unwrap().fact_id;
+    // related_to stays outside the truth closure: the endpoint can ONLY ever
+    // be a diagnostic row, isolating the counter behavior under test.
+    edge(&mut store, &f2, &f1, "related_to");
+
+    // Owner arm: the edge belongs to the caller's project — the oracle is
+    // never consulted, zero diagnostic rows.
+    let req = crate::facts::explain::ExplainRequest {
+        fact_id: Some(f2.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-20".into()), scope: None,
+            include_metrics: false,
+    };
+    let (owned, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req).unwrap();
+    assert_eq!(counters.diagnostic_rows_loaded, 0, "owner needs no endpoint oracle: {counters:?}");
+    assert_eq!(owned.edges.len(), 1, "owner still sees the edge: {:?}", owned.edges);
+
+    // Foreign arm: beta sees the facts through public evidence — the valid
+    // foreign edge's visibility decision needs the endpoint oracle, so the
+    // one un-closed endpoint row loads exactly once.
+    let beta = vec!["beta".to_string()];
+    let (shared, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &beta, &req).unwrap();
     assert_eq!(counters.diagnostic_rows_loaded, 1,
-        "the un-closed related_to endpoint is exactly one diagnostic row: {counters:?}");
+        "the valid foreign edge's endpoint is exactly one diagnostic row: {counters:?}");
+    assert_eq!(shared.edges.len(), 1,
+        "the oracle-fed visibility decision is unchanged — edge reported: {:?}", shared.edges);
     assert!(counters.truth_rows_loaded <= 2, "endpoint never joined the truth slice: {counters:?}");
 }
 
@@ -492,6 +548,7 @@ fn explain_scale_target(
     explain::explain_fact_counted(store, &projects(), &explain::ExplainRequest {
         fact_id: Some(target.into()), subject: None, predicate: None,
         query: None, as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     }).unwrap()
 }
 
@@ -680,6 +737,7 @@ fn explain_target_at(store: &Store, target: &str, as_of: &str) -> (explain::Expl
     let (response, _counters, completeness) = explain::explain_fact_counted(store, &projects(), &explain::ExplainRequest {
         fact_id: Some(target.into()), subject: None, predicate: None, query: None,
         as_of: Some(as_of.into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     (response, completeness)
 }
@@ -752,6 +810,7 @@ fn scoped_explain_status(store: &Store, fact_id: &str, as_of: &str, scope: &str)
     explain::explain_fact(store, &projects(), &explain::ExplainRequest {
         fact_id: Some(fact_id.into()), subject: None, predicate: None, query: None,
         as_of: Some(as_of.into()), scope: Some(scope.into()),
+            include_metrics: false,
     }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
 }
 
@@ -1742,6 +1801,7 @@ fn slot_query_instrumentation_negative_control() {
     let req = |id: &str| crate::facts::explain::ExplainRequest {
         fact_id: Some(id.into()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
     let before = store.slot_metadata_scans.get();
     let (_r, counters, _c) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req(&iso)).unwrap();
@@ -1783,6 +1843,7 @@ fn winner_candidates_exact_short_circuit_counting() {
     let req = |id: &str| crate::facts::explain::ExplainRequest {
         fact_id: Some(id.into()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
     let (_r, counters, _c) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req(&d)).unwrap();
     assert_eq!(counters.effective_premise_resolutions, 2, "fixture calibration: exactly two resolution rounds");
@@ -1832,6 +1893,7 @@ fn isolated_explain_counter_guard_in_4000_edge_store() {
     let req = || crate::facts::explain::ExplainRequest {
         fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
     // Cold read primes the cache; the warm read is the measured surface.
     let (_r, cold_counters, _c) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
@@ -1873,6 +1935,7 @@ fn truncated_closure_counter_guard_hub_and_chain() {
     let req = || crate::facts::explain::ExplainRequest {
         fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
     let _cold = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
     let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
@@ -1914,6 +1977,7 @@ fn truncated_closure_counter_guard_hub_and_chain() {
     let req2 = || crate::facts::explain::ExplainRequest {
         fact_id: Some(chain_head.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     };
     let _cold2 = crate::facts::explain::explain_fact_counted(&store2, &projects(), &req2()).unwrap();
     let (_r2, counters2, _c2) = crate::facts::explain::explain_fact_counted(&store2, &projects(), &req2()).unwrap();

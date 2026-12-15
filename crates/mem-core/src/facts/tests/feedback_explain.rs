@@ -137,6 +137,7 @@ fn explain_reports_truth_pipeline_state_and_denies_foreign_projects() {
     let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(paris_id.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-03-01".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(response.status, "ok");
     assert_eq!(response.belief_status.as_deref(), Some("superseded"), "{response:?}");
@@ -149,6 +150,7 @@ fn explain_reports_truth_pipeline_state_and_denies_foreign_projects() {
     let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(berlin_id), subject: None, predicate: None, query: None,
         as_of: Some("2026-03-01".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(response.belief_status.as_deref(), Some("active"));
 
@@ -156,6 +158,7 @@ fn explain_reports_truth_pipeline_state_and_denies_foreign_projects() {
     let by_name = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: None, subject: Some("Alice".into()), predicate: Some("lives_in".into()), query: None,
         as_of: Some("2026-03-01".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(by_name.status, "ok");
 
@@ -165,6 +168,7 @@ fn explain_reports_truth_pipeline_state_and_denies_foreign_projects() {
     let denied = explain::explain_fact(&store, &foreign, &explain::ExplainRequest {
         fact_id: Some(paris_id.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-03-01".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(denied.status, "not_found_or_ineligible");
     assert!(denied.belief_status.is_none() && denied.assertions.is_empty() && denied.edges.is_empty(),
@@ -173,6 +177,7 @@ fn explain_reports_truth_pipeline_state_and_denies_foreign_projects() {
     let missing = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some("fact-does-not-exist".into()), subject: None, predicate: None, query: None,
         as_of: Some("2026-03-01".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(missing.status, denied.status);
     assert_eq!(missing.belief_status, denied.belief_status);
@@ -318,6 +323,7 @@ fn explain_subject_lookup_never_shadowed_by_foreign_project() {
     let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: None, subject: Some("Alice".into()), predicate: Some("lives_in".into()), query: None,
         as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(response.status, "ok");
     assert_eq!(response.fact_id.as_deref(), Some(own.as_str()),
@@ -335,6 +341,7 @@ fn explain_subject_lookup_prefers_active_over_superseded() {
     let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: None, subject: Some("Alice".into()), predicate: Some("lives_in".into()), query: None,
         as_of: Some("2026-02-15".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(response.fact_id.as_deref(), Some(berlin.as_str()),
         "active row shadows superseded history: {response:?}");
@@ -360,6 +367,7 @@ fn explain_reports_scoped_overridden_for_dominated_base() {
     let unscoped = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(base_id.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-02-15".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(unscoped.belief_status.as_deref(), Some("active"), "{unscoped:?}");
 
@@ -368,6 +376,7 @@ fn explain_reports_scoped_overridden_for_dominated_base() {
     let scoped = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(base_id.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-02-15".into()), scope: Some("prod".into()),
+            include_metrics: false,
     }).unwrap();
     assert_eq!(scoped.belief_status.as_deref(), Some("scoped_overridden"), "{scoped:?}");
 }
@@ -399,6 +408,7 @@ fn explain_edge_reports_respect_caller_visibility() {
     let shared = explain::explain_fact(&store, &beta, &explain::ExplainRequest {
         fact_id: Some(f2.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-20".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(shared.status, "ok", "shared support makes the fact explainable: {shared:?}");
     assert_eq!(shared.edges.len(), 1, "valid edge with both endpoints visible: {:?}", shared.edges);
@@ -410,6 +420,7 @@ fn explain_edge_reports_respect_caller_visibility() {
     let hidden = explain::explain_fact(&store, &beta, &explain::ExplainRequest {
         fact_id: Some(f2.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-20".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert!(hidden.edges.is_empty(), "non-owner sees no edge once an endpoint loses shared evidence: {:?}", hidden.edges);
 
@@ -417,6 +428,7 @@ fn explain_edge_reports_respect_caller_visibility() {
     let owned = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(f2.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-20".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(owned.edges.len(), 1, "owner visibility unaffected: {:?}", owned.edges);
 }
@@ -430,11 +442,13 @@ fn explain_rejects_targetless_requests() {
     let result = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: None, subject: None, predicate: None, query: Some("where does alice live".into()),
         as_of: Some("2026-01-20".into()), scope: None,
+            include_metrics: false,
     });
     assert!(matches!(result, Err(StoreError::InvalidFact { .. })), "query-only is a 400: {result:?}");
     let partial = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: None, subject: Some("Alice".into()), predicate: None, query: None,
         as_of: Some("2026-01-20".into()), scope: None,
+            include_metrics: false,
     });
     assert!(matches!(partial, Err(StoreError::InvalidFact { .. })), "incomplete pair is a 400");
 }
@@ -534,6 +548,7 @@ fn explain_reports_out_of_scope_for_incompatible_scope() {
     let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(fact_id.clone()), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: Some("prod".into()),
+            include_metrics: false,
     }).unwrap();
     assert_eq!(response.belief_status.as_deref(), Some("out_of_scope"), "{response:?}");
 
@@ -541,6 +556,7 @@ fn explain_reports_out_of_scope_for_incompatible_scope() {
     let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(fact_id), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: Some("staging".into()),
+            include_metrics: false,
     }).unwrap();
     assert_eq!(response.belief_status.as_deref(), Some("active"), "{response:?}");
 }
@@ -634,6 +650,7 @@ fn scoped_ranking_feedback_applies_in_scope_only() {
     let bias_in = |store: &Store, scope: &str| explain::explain_fact(store, &projects(), &explain::ExplainRequest {
         fact_id: Some(fact_id.clone()), subject: None, predicate: None,
         query: None, as_of: Some("2026-02-01".into()), scope: Some(scope.into()),
+            include_metrics: false,
     }).unwrap().ranking_bias;
 
     assert_eq!(bias_in(&store, "prod"), Some(feedback::RANKING_BIAS_STEP), "scoped feedback applies in prod");
@@ -661,6 +678,7 @@ fn explain_alerts_resolve_subject_display_names() {
     let response = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(premise.clone()), subject: None, predicate: None,
         query: None, as_of: Some("2026-03-01".into()), scope: None,
+            include_metrics: false,
     }).unwrap();
     assert_eq!(response.stale_premise_alerts.len(), 1, "one alert for the superseded premise: {:?}", response.stale_premise_alerts);
     assert_eq!(response.stale_premise_alerts[0].subject, "Alice", "display name not ent- id");

@@ -540,12 +540,78 @@ pub(crate) struct EffectiveBelief {
     pub asserted_at: String,
 }
 
+/// Send-safe owned snapshot of every SQL input truth resolution needs,
+/// acquired in one batch under the store lock. Resolution proper
+/// (`resolve_truth_from_snapshot`) is then pure in-memory computation with
+/// zero `Store` access, so HTTP handlers can release `Mutex<Store>` before
+/// the expensive fixpoint work. The loader replicates the exact conditional
+/// structure of the historical inline loads — group/citation loads happen
+/// only when assertions exist — so SQL query counts are bit-identical.
+pub(crate) struct TruthSqlSnapshot {
+    pub retractions: HashSet<String>,
+    pub preload: EvidencePreload,
+    pub assertions: HashMap<String, Vec<AssertionRow>>,
+    pub support_groups: HashMap<String, Vec<GroupRow>>,
+    pub citation_keys: HashSet<(String, String)>,
+    /// fact_revision_tags rows exactly as belief resolution consumed them:
+    /// an entry exists for every fact with any tag row at all (even when
+    /// every contributing revision is hidden), with tags pushed only for
+    /// caller-eligible revisions.
+    pub revision_tags: HashMap<String, Vec<String>>,
+}
+
+impl TruthSqlSnapshot {
+    pub(crate) fn load(
+        store: &Store,
+        fact_ids: &[String],
+        eligible: &HashMap<String, crate::store::RevisionMeta>,
+    ) -> Result<Self, StoreError> {
+        let retractions = super::feedback::load_retractions(store)?;
+        let preload = EvidencePreload::load(store, fact_ids)?;
+        let assertions = assertions_by_fact(store, fact_ids)?;
+        let mut support_groups: HashMap<String, Vec<GroupRow>> = HashMap::new();
+        let mut citation_keys: HashSet<(String, String)> = HashSet::new();
+        if !assertions.is_empty() {
+            let all_assertion_ids: Vec<String> = assertions
+                .values()
+                .flatten()
+                .map(|a| a.assertion_id.clone())
+                .collect();
+            support_groups = support_groups_by_assertion(store, &all_assertion_ids)?;
+            let passage_ids: Vec<String> = support_groups
+                .values()
+                .flatten()
+                .map(|(_, passage, _, _)| passage.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            citation_keys = existing_citation_keys(store, &passage_ids)?;
+        }
+        let mut revision_tags = HashMap::<String, Vec<String>>::new();
+        for ids in fact_ids.chunks(500) {
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut stmt = store.conn.prepare(&format!(
+                "SELECT fact_id, revision, tag FROM fact_revision_tags WHERE fact_id IN ({marks})"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+            while let Some(row) = rows.next()? {
+                let visible = revision_tags.entry(row.get(0)?).or_default();
+                if eligible.contains_key(&row.get::<_, String>(1)?) {
+                    visible.push(row.get(2)?);
+                }
+            }
+        }
+        Ok(Self { retractions, preload, assertions, support_groups, citation_keys, revision_tags })
+    }
+}
+
 /// The one canonical truth-resolution entry point, internally enforcing the
 /// exact pipeline order `load_retractions` (inside projection) →
 /// `project_assertion_state` → `evaluate_and_apply_edges` →
 /// `resolve_visible_beliefs`. Input rows must cover COMPLETE logical slots
 /// as documented on `resolve_visible_beliefs`; rows are mutated in place to
 /// their effective state exactly as before this consolidation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_truth(
     store: &Store,
     facts: &mut [FactRow],
@@ -594,6 +660,31 @@ pub(crate) fn resolve_truth_with_closure(
     snapshot: &EligibleEdgeSnapshot<'_>,
     closure: &ClosureArtifacts,
 ) -> Result<ResolvedTruth, StoreError> {
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let sql_snapshot = TruthSqlSnapshot::load(store, &all_ids, eligible)?;
+    let scans_after_sql = store.edge_scans.get();
+    resolve_truth_from_snapshot_parts(&sql_snapshot, facts, eligible, as_of_epoch, scope, snapshot, closure, scans_after_sql)
+}
+
+/// Pure off-lock composition of the truth pipeline over a pre-acquired SQL
+/// snapshot: `project_assertion_state` → `evaluate_and_apply_edges` →
+/// `resolve_visible_beliefs` with zero `Store` access. Bit-identical to the
+/// synchronous `resolve_truth_with_closure` — the only difference is WHEN
+/// the store lock is held (snapshot load) versus released (resolution).
+/// `scans_after_sql` is the store's edge-scan counter captured at the end of
+/// the SQL phase; because no resolution step performs SQL, the value is
+/// exactly what the historical mid-resolution read observed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_truth_from_snapshot_parts(
+    sql_snapshot: &TruthSqlSnapshot,
+    facts: &mut [FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+    scope: &str,
+    snapshot: &EligibleEdgeSnapshot<'_>,
+    closure: &ClosureArtifacts,
+    scans_after_sql: usize,
+) -> Result<ResolvedTruth, StoreError> {
     let closure_completeness = closure.completeness;
     let unloaded_neighbors = &closure.unloaded_neighbors;
     let mut counters = ResolutionCounters {
@@ -601,9 +692,9 @@ pub(crate) fn resolve_truth_with_closure(
         truth_rows_loaded: facts.len(),
         ..ResolutionCounters::default()
     };
-    let readout = project_assertion_state_counted(store, facts, eligible, as_of_epoch, &mut counters)?;
+    let readout = projection_from_snapshot(sql_snapshot, facts, eligible, as_of_epoch, &mut counters);
     let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows, unloaded_neighbors)?;
-    counters.edge_scans = store.edge_scans.get().saturating_sub(snapshot.scans_before);
+    counters.edge_scans = scans_after_sql.saturating_sub(snapshot.scans_before);
     counters.edge_rows_loaded = snapshot.total_rows;
     counters.cached_edge_rows = snapshot.total_rows;
     counters.edge_rows_materialized = if counters.edge_scans > 0 { snapshot.total_rows } else { 0 };
@@ -619,7 +710,7 @@ pub(crate) fn resolve_truth_with_closure(
     counters.winner_candidates_examined = application.winner_candidates_examined;
     counters.correction_rounds = application.correction_rounds;
     counters.uncertainty_rounds = application.uncertainty_rounds;
-    let beliefs = resolve_visible_beliefs(store, facts, eligible, as_of_epoch, scope, &readout)?
+    let beliefs = resolve_visible_beliefs(sql_snapshot, facts, eligible, as_of_epoch, scope, &readout)?
         .into_iter()
         .map(|row| EffectiveBelief {
             fact_idx: row.fact_idx,
@@ -991,46 +1082,54 @@ pub(crate) struct FactAssertionProjection {
 /// rows are left untouched for the legacy fallback path. The caller passes
 /// the same `eligible` revision map it will use for belief resolution, so
 /// projection and resolution can never disagree about evidentiary force.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn project_assertion_state(
     store: &Store,
     facts: &mut [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
 ) -> Result<AssertionReadout, StoreError> {
-    project_assertion_state_counted(store, facts, eligible, as_of_epoch, &mut ResolutionCounters::default())
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let snap = TruthSqlSnapshot::load(store, &all_ids, eligible)?;
+    Ok(projection_from_snapshot(&snap, facts, eligible, as_of_epoch, &mut ResolutionCounters::default()))
 }
 
-fn project_assertion_state_counted(
-    store: &Store,
+/// Off-lock projection over a pre-acquired snapshot — explain's diagnostic
+/// endpoint oracle. Zero `Store` access; the readout is exactly what
+/// `project_assertion_state` would have produced over the same rows.
+pub(crate) fn project_assertion_state_from_snapshot(
+    snap: &TruthSqlSnapshot,
+    facts: &mut [FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+) -> AssertionReadout {
+    projection_from_snapshot(snap, facts, eligible, as_of_epoch, &mut ResolutionCounters::default())
+}
+
+/// Pure in-memory projection phase: every SQL input arrives inside the
+/// snapshot, so this runs with zero `Store` access — the off-lock half of
+/// the two-phase truth pipeline.
+fn projection_from_snapshot(
+    snap: &TruthSqlSnapshot,
     facts: &mut [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     counters: &mut ResolutionCounters,
-) -> Result<AssertionReadout, StoreError> {
-    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+) -> AssertionReadout {
     let mut readout = AssertionReadout {
-        retractions: super::feedback::load_retractions(store)?,
-        preload: EvidencePreload::load(store, &all_ids)?,
+        retractions: snap.retractions.clone(),
+        preload: EvidencePreload {
+            supports: snap.preload.supports.clone(),
+            citation_keys: snap.preload.citation_keys.clone(),
+        },
         ..AssertionReadout::default()
     };
-    let assertions_map = assertions_by_fact(store, &all_ids)?;
+    let assertions_map = &snap.assertions;
     if assertions_map.is_empty() {
-        return Ok(readout);
+        return readout;
     }
-    let all_assertion_ids: Vec<String> = assertions_map
-        .values()
-        .flatten()
-        .map(|a| a.assertion_id.clone())
-        .collect();
-    let group_rows = support_groups_by_assertion(store, &all_assertion_ids)?;
-    let passage_ids: Vec<String> = group_rows
-        .values()
-        .flatten()
-        .map(|(_, passage, _, _)| passage.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let citation_keys = existing_citation_keys(store, &passage_ids)?;
+    let group_rows = &snap.support_groups;
+    let citation_keys = &snap.citation_keys;
 
     // Per-fact eligible assertion lists with their complete-group backing.
     // Owner-retracted facts have no eligible assertions at all: the
@@ -1038,11 +1137,11 @@ fn project_assertion_state_counted(
     // its slot, sponsor a dependent or anchor an alert pair, and revoking
     // the retraction's shadow is what lets superseded history heal back.
     let mut eligible_map: HashMap<String, Vec<EligibleAssertion<'_>>> = HashMap::new();
-    for (fact_id, assertions) in &assertions_map {
+    for (fact_id, assertions) in assertions_map.iter() {
         if readout.retractions.contains(fact_id) {
             continue;
         }
-        let list = eligible_assertions(assertions, &group_rows, eligible, &citation_keys);
+        let list = eligible_assertions(assertions, group_rows, eligible, citation_keys);
         if !list.is_empty() {
             eligible_map.insert(fact_id.clone(), list);
         }
@@ -1185,7 +1284,7 @@ fn project_assertion_state_counted(
         .enumerate()
         .map(|(i, f)| (f.fact_id.as_str(), i))
         .collect();
-    for (fact_id, assertions) in &assertions_map {
+    for (fact_id, assertions) in assertions_map.iter() {
         let mut backing: Vec<(String, String)> = Vec::new();
         let mut backing_seen: HashSet<(String, String)> = HashSet::new();
         let mut tag_union: Vec<String> = Vec::new();
@@ -1249,7 +1348,7 @@ fn project_assertion_state_counted(
             fact.staleness_tier = LifecycleState::Hot.as_str().to_string();
         }
     }
-    Ok(readout)
+    readout
 }
 
 /// Per-fact projection results keyed by fact id. Presence in the map marks
@@ -1442,34 +1541,22 @@ pub(crate) fn evaluate_and_apply_edges(
 }
 
 pub(crate) fn resolve_visible_beliefs<'a>(
-    store: &Store,
+    snap: &TruthSqlSnapshot,
     facts: &'a [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     scope: &str,
     readout: &AssertionReadout,
 ) -> Result<Vec<BeliefRow<'a>>, StoreError> {
-    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
     // Legacy support structure rides on the shared per-read preload computed
-    // inside `project_assertion_state` — zero additional SQL roundtrips here.
+    // inside the snapshot — zero additional SQL roundtrips here.
     let support_rows = &readout.preload.supports;
     let citation_keys = &readout.preload.citation_keys;
     // A provenance row suppresses legacy fallback even if *all* of its
     // contributing revisions are hidden. Never project the durable tag union.
-    let mut tags = HashMap::<String, Vec<String>>::new();
-    for ids in all_ids.chunks(500) {
-        let marks = vec!["?"; ids.len()].join(",");
-        let mut stmt = store.conn.prepare(&format!(
-            "SELECT fact_id, revision, tag FROM fact_revision_tags WHERE fact_id IN ({marks})"
-        ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
-        while let Some(row) = rows.next()? {
-            let visible = tags.entry(row.get(0)?).or_default();
-            if eligible.contains_key(&row.get::<_, String>(1)?) {
-                visible.push(row.get(2)?);
-            }
-        }
-    }
+    // Loaded inside the snapshot under the store lock; cloned here so the
+    // consume-by-removal iteration below is unchanged.
+    let mut tags = snap.revision_tags.clone();
     let mut valid_rows: Vec<BeliefRow> = Vec::new();
     for (fact_idx, fact) in facts.iter().enumerate() {
         if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {

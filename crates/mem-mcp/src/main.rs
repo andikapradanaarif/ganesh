@@ -100,7 +100,8 @@ fn main() {
                                         "predicate": { "type": "string" },
                                         "query": { "type": "string" },
                                         "as_of": { "type": "string" },
-                                        "scope": { "type": "string" }
+                                        "scope": { "type": "string" },
+                                        "include_metrics": { "type": "boolean" }
                                     }
                                 }
                             },
@@ -331,6 +332,7 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
         "explain_fact" => {
             post_json(base, "/v1/explain", forward_body(args, &[
                 "fact_id", "subject", "predicate", "query", "as_of", "scope",
+                "include_metrics",
             ]))
         }
         "submit_feedback" => {

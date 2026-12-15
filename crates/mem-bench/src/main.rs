@@ -85,6 +85,7 @@ mod probe;
 mod profile;
 mod run;
 mod scale;
+mod factscale;
 
 
 fn main() {
@@ -96,6 +97,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "handoff" {
         std::process::exit(handoff::run_handoff());
+    }
+    if args.len() >= 2 && args[1] == "fact-scale" {
+        std::process::exit(factscale::cli(&args[2..]));
     }
     if args.len() >= 2 && args[1] == "lifecycle" {
         // mem-bench lifecycle --corpus fixtures/m2-lifecycle

@@ -122,3 +122,15 @@ pub fn test_single_fact_embedding(store: &Store) -> Option<Vec<u8>> {
         .query_row("SELECT embedding FROM facts", [], |r| r.get::<_, Option<Vec<u8>>>(0))
         .expect("fixture fact embedding read must succeed")
 }
+
+/// Locate the passage containing `needle` inside one revision — benchmark
+/// support construction without raw SQL in the harness.
+#[doc(hidden)]
+pub fn test_passage_containing(store: &Store, revision: &str, needle: &str) -> Option<(String, String)> {
+    let mut stmt = store
+        .conn
+        .prepare("SELECT id, text FROM passages WHERE revision = ?1 AND instr(text, ?2) > 0 ORDER BY seq LIMIT 1")
+        .expect("passage lookup prepare must succeed");
+    stmt.query_row(params![revision, needle], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()
+}

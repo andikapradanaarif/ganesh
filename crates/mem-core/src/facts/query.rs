@@ -6,7 +6,6 @@
 //! limits are performance devices only; a private or otherwise ineligible fact
 //! must never consume a recall slot that belongs to caller-visible evidence.
 
-use super::alerts::AlertPairCapture;
 use super::truth::temporally_visible;
 use super::*;
 use crate::store::{Store, StoreError};
@@ -173,14 +172,21 @@ pub struct FactSearchSnapshot {
     query: String,
     as_of: String,
     scope: String,
+    as_of_epoch: i64,
+    include_archived: bool,
+    caller_projects: Vec<String>,
     facts: Vec<FactRow>,
-    rows: Vec<OwnedVisibleRow>,
-    admissible: HashSet<String>,
-    scores: HashMap<String, f64>,
+    eligible: HashMap<String, crate::store::RevisionMeta>,
+    sql: super::truth::TruthSqlSnapshot,
+    edge_snapshot: super::truth::EdgeSnapshot,
+    scans_after_sql: usize,
+    query_terms: HashSet<String>,
+    query_tokens: Vec<String>,
     entity_hit_ids: HashSet<String>,
     secondary_entity_hit_ids: HashSet<String>,
+    fts_rows: Vec<(String, f64)>,
     names: HashMap<String, String>,
-    alert_pairs: Vec<AlertPairCapture>,
+    aliases: HashMap<String, Vec<String>>,
     fact_bias: HashMap<String, f64>,
 }
 
@@ -223,7 +229,7 @@ pub fn fact_search_snapshot(
     let as_of_epoch = unix_seconds_from_iso(as_of)
         .ok_or_else(|| invalid_fact(format!("as_of must be valid ISO chronology, got {as_of:?}")))?;
     let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
-    let mut facts = load_all_facts(store)?;
+    let facts = load_all_facts(store)?;
     let query_terms = content_terms(query);
     let query_tokens = phrase_tokens(query);
 
@@ -310,10 +316,102 @@ pub fn fact_search_snapshot(
     // entity profiles through `resolve_visible_beliefs` so both read paths
     // can never disagree about what is currently true.
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
-    let truth = super::truth::resolve_truth(store, &mut facts, &eligible, as_of_epoch, scope, &edge_snapshot)?;
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids, &eligible)?;
+    let scans_after_sql = store.edge_scans.get();
+
+    // Raw BM25 recall rows in their exact emitted order, captured unfiltered:
+    // the admissibility filter depends on post-resolution belief state, so it
+    // is applied inside `rank` — ordered iteration over the same rows yields
+    // the identical first-64-admissible scoring sequence.
+    let mut fts_rows: Vec<(String, f64)> = Vec::new();
+    if !query_terms.is_empty() {
+        let q = fts_query(&query_terms);
+        let mut stmt = store.conn.prepare(
+            "SELECT fact_id, bm25(facts_fts) AS score FROM facts_fts WHERE facts_fts MATCH ?1 ORDER BY score ASC, fact_id ASC",
+        )?;
+        let rows = stmt.query_map(params![q], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })?;
+        for row in rows {
+            fts_rows.push(row?);
+        }
+    }
+
+    // Superset entity-name and alias preload: every subject/object entity id
+    // referenced by the loaded fact rows. Resolution only ever narrows the id
+    // set the ranking half consults (admissible rows, alert subjects and
+    // withdrawn-enrichment rows are all subsets of the loaded facts), so the
+    // off-lock half observes exactly the same lookup results with zero SQL.
+    let mut ids_needed: Vec<String> = Vec::new();
+    for fact in &facts {
+        ids_needed.push(fact.subject_entity_id.clone());
+        ids_needed.extend(fact.object_entity_id.iter().cloned());
+    }
+    ids_needed.sort();
+    ids_needed.dedup();
+    let names = entity_names(store, &ids_needed)?;
+    let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+    for chunk in ids_needed.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE entity_id IN ({marks})");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, alias) = row?;
+            aliases.entry(id).or_default().push(alias);
+        }
+    }
+    let fact_bias = super::feedback::fact_biases(store, caller_projects, scope)?;
+    Ok(FactSearchSnapshot {
+        query: query.to_string(),
+        as_of: as_of.to_string(),
+        scope: scope.to_string(),
+        as_of_epoch,
+        include_archived,
+        caller_projects: caller_projects.to_vec(),
+        facts,
+        eligible,
+        sql,
+        edge_snapshot,
+        scans_after_sql,
+        query_terms: query_terms.iter().cloned().collect(),
+        query_tokens,
+        entity_hit_ids,
+        secondary_entity_hit_ids,
+        fts_rows,
+        names,
+        aliases,
+        fact_bias,
+    })
+}
+
+impl FactSearchSnapshot {
+    /// Neural ranking half: query embedding, cached projected visible-tag
+    /// dense embeddings and MiniLM reranking. Performs no store access, so it
+    /// is safe to run outside the store mutex (or off the async executor
+    /// entirely).
+    pub fn rank(mut self, top_k: usize) -> Result<FactSearchResponse, StoreError> {
+    // Off-lock truth resolution over the pre-acquired SQL snapshot — pure
+    // in-memory computation, bit-identical to the historical under-lock
+    // pipeline, followed by the same admissibility and lexical scoring the
+    // constructor used to perform under the lock.
+    let as_of_epoch = self.as_of_epoch;
+    let scope_owned = self.scope.clone();
+    let edge_view = self.edge_snapshot.eligible(&self.eligible);
+    let truth = super::truth::resolve_truth_from_snapshot_parts(
+        &self.sql, &mut self.facts, &self.eligible, as_of_epoch, &self.scope, &edge_view,
+        &super::truth::ClosureArtifacts::complete(), self.scans_after_sql,
+    )?;
     let assertion_readout = truth.readout;
     let alert_pairs = truth.alert_pairs;
     let belief_rows = truth.beliefs;
+    let include_archived = self.include_archived;
+    let query_terms: HashSet<String> = self.query_terms.iter().cloned().collect();
+    let facts_owned = std::mem::take(&mut self.facts);
+    let facts = &facts_owned;
 
     // Display admissibility is narrower than belief-state admissibility: it
     // applies staleness and, for caller-home projects only, the project-local
@@ -325,9 +423,9 @@ pub fn fact_search_snapshot(
     // (or alias) can hide legitimate cross-project memory. Foreign-project
     // entity matches remain ranking evidence through normal fact text recall,
     // never an authorization decision.
-    let constrain_to_mentioned_entities = !entity_hit_ids.is_empty();
-    let query_content_terms: HashSet<String> = query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_string).collect();
-    let mut admissible = HashSet::new();
+    let constrain_to_mentioned_entities = !self.entity_hit_ids.is_empty();
+    let query_content_terms: HashSet<String> = self.query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_string).collect();
+    let mut admissible_set = HashSet::new();
     for row in &belief_rows {
         let fact = &facts[row.fact_idx];
         if !temporally_visible(fact, as_of_epoch, include_archived) {
@@ -336,11 +434,11 @@ pub fn fact_search_snapshot(
         if matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency" | "retracted") && !include_archived {
             continue;
         }
-        let caller_home_fact = caller_projects.iter().any(|project| project == &fact.project);
-        let entity_matched = entity_hit_ids.contains(&fact.subject_entity_id)
-            || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
-            || secondary_entity_hit_ids.contains(&fact.subject_entity_id)
-            || fact.object_entity_id.as_ref().is_some_and(|id| secondary_entity_hit_ids.contains(id));
+        let caller_home_fact = self.caller_projects.iter().any(|project| project == &fact.project);
+        let entity_matched = self.entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| self.entity_hit_ids.contains(id))
+            || self.secondary_entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| self.secondary_entity_hit_ids.contains(id));
         // Entity identity remains a precision filter only when the fact text
         // itself has no lexical overlap with the query. The object-text rescue
         // keeps values such as "olive oil at Costco" discoverable even when no
@@ -351,20 +449,21 @@ pub fn fact_search_snapshot(
         if constrain_to_mentioned_entities && caller_home_fact && !entity_matched && !object_overlap {
             continue;
         }
-        admissible.insert(fact.fact_id.clone());
+        admissible_set.insert(fact.fact_id.clone());
     }
+    let admissible = &admissible_set;
 
     let mut scores: HashMap<String, f64> = HashMap::new();
-    for fact in &facts {
+    for fact in facts {
         if !admissible.contains(&fact.fact_id) {
             continue;
         }
-        if entity_hit_ids.contains(&fact.subject_entity_id)
-            || fact.object_entity_id.as_ref().is_some_and(|id| entity_hit_ids.contains(id))
+        if self.entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| self.entity_hit_ids.contains(id))
         {
             *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 100.0;
-        } else if secondary_entity_hit_ids.contains(&fact.subject_entity_id)
-            || fact.object_entity_id.as_ref().is_some_and(|id| secondary_entity_hit_ids.contains(id))
+        } else if self.secondary_entity_hit_ids.contains(&fact.subject_entity_id)
+            || fact.object_entity_id.as_ref().is_some_and(|id| self.secondary_entity_hit_ids.contains(id))
         {
             *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 50.0;
         }
@@ -372,7 +471,7 @@ pub fn fact_search_snapshot(
         // is intentionally an OR recall mechanism, so without this signal a
         // query naming one value can be crowded out by structurally identical
         // facts that merely share subject/predicate.
-        if phrase_contained(&query_tokens, &phrase_tokens(&fact.object_text)) {
+        if phrase_contained(&self.query_tokens, &phrase_tokens(&fact.object_text)) {
             *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 60.0;
         }
     }
@@ -407,35 +506,26 @@ pub fn fact_search_snapshot(
         }
     }
 
-    // BM25 recall over the derived fact index. There is deliberately no SQL
-    // LIMIT here: ineligible rows are discarded first, then the first 64
-    // admissible matches are scored. FTS failures are propagated fail-closed.
+    // BM25 recall over the pre-loaded ordered FTS rows: the admissibility
+    // filter is exactly the historical one — the first 64 admissible matches
+    // in emitted order score identically. A withdrawn object enrichment
+    // leaves the revoked entity name baked into the durable FTS row: that
+    // stale hit must never recall the fact, so withdrawn rows are excluded
+    // here and scored against projected content below instead.
     if !query_terms.is_empty() {
-        let q = fts_query(&query_terms);
-        let mut stmt = store.conn.prepare(
-            "SELECT fact_id, bm25(facts_fts) AS score FROM facts_fts WHERE facts_fts MATCH ?1 ORDER BY score ASC, fact_id ASC",
-        )?;
-        let rows = stmt.query_map(params![q], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-        })?;
         let mut rank = 0usize;
-        for row in rows {
-            let (fact_id, bm) = row?;
-            if !admissible.contains(&fact_id) {
+        for (fact_id, bm) in &self.fts_rows {
+            if !admissible.contains(fact_id) {
                 continue;
             }
-            // A withdrawn object enrichment leaves the revoked entity name
-            // baked into the durable FTS row: that stale hit must never
-            // recall the fact. Withdrawn rows are scored lexically against
-            // their caller-visible projected content below instead.
             if assertion_readout
                 .facts
-                .get(&fact_id)
+                .get(fact_id)
                 .is_some_and(|projection| projection.object_enrichment_withdrawn)
             {
                 continue;
             }
-            *scores.entry(fact_id).or_insert(0.0) +=
+            *scores.entry(fact_id.clone()).or_insert(0.0) +=
                 20.0 + (64.0 - rank as f64) / 64.0 - bm.min(0.0) * 0.001;
             rank += 1;
             if rank == 64 {
@@ -443,27 +533,6 @@ pub fn fact_search_snapshot(
             }
         }
     }
-
-    // Preload every entity name the ranking half can need: subject/object
-    // names of admissible rows feed the projected visible semantic texts, the
-    // MiniLM rerank strings and the final hit construction, all off-lock.
-    let mut ids_needed: Vec<String> = Vec::new();
-    for row in &belief_rows {
-        let fact = &facts[row.fact_idx];
-        if !admissible.contains(&fact.fact_id) {
-            continue;
-        }
-        ids_needed.push(fact.subject_entity_id.clone());
-        ids_needed.extend(fact.object_entity_id.iter().cloned());
-    }
-    // Alert-pair subjects need display names too: a superseded premise is
-    // typically NOT an admissible current fact, so without preloading here
-    // the alert surface would emit the raw internal entity id instead of
-    // the human subject name.
-    ids_needed.extend(alert_pairs.iter().map(|pair| pair.subject.clone()));
-    ids_needed.sort();
-    ids_needed.dedup();
-    let names = entity_names(store, &ids_needed)?;
 
     // Withdrawn-enrichment rows were excluded from stale facts_fts recall
     // above. Score them lexically against exactly their caller-visible
@@ -483,54 +552,32 @@ pub fn fact_search_snapshot(
                     .is_some_and(|projection| projection.object_enrichment_withdrawn)
             })
             .collect();
-        if !withdrawn.is_empty() {
-            let mut ent_ids: Vec<String> = Vec::new();
-            for fact in &withdrawn {
-                ent_ids.push(fact.subject_entity_id.clone());
-                ent_ids.extend(fact.object_entity_id.iter().cloned());
+        for fact in withdrawn {
+            let mut content: Vec<String> = vec![
+                self.names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
+                fact.predicate.replace('_', " "),
+                fact.object_text.clone(),
+                fact.scope.clone(),
+            ];
+            if let Some(id) = fact.object_entity_id.as_deref() {
+                content.push(self.names.get(id).cloned().unwrap_or_default());
             }
-            ent_ids.sort();
-            ent_ids.dedup();
-            let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
-            for chunk in ent_ids.chunks(500) {
-                let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                let sql = format!("SELECT entity_id, alias_norm FROM entity_aliases WHERE entity_id IN ({marks})");
-                let mut stmt = store.conn.prepare(&sql)?;
-                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?;
-                for row in rows {
-                    let (id, alias) = row?;
-                    aliases.entry(id).or_default().push(alias);
-                }
+            for id in std::iter::once(&fact.subject_entity_id).chain(fact.object_entity_id.iter()) {
+                content.extend(self.aliases.get(id).cloned().unwrap_or_default());
             }
-            for fact in withdrawn {
-                let mut content: Vec<String> = vec![
-                    names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
-                    fact.predicate.replace('_', " "),
-                    fact.object_text.clone(),
-                    fact.scope.clone(),
-                ];
-                if let Some(id) = fact.object_entity_id.as_deref() {
-                    content.push(names.get(id).cloned().unwrap_or_default());
-                }
-                for id in std::iter::once(&fact.subject_entity_id).chain(fact.object_entity_id.iter()) {
-                    content.extend(aliases.get(id).cloned().unwrap_or_default());
-                }
-                let stems: HashSet<String> = content
-                    .iter()
-                    .flat_map(|piece| phrase_tokens(piece))
-                    .map(|token| crate::search::stem_token(&token))
-                    .collect();
-                let matched = query_terms.iter().filter(|term| stems.contains(*term)).count();
-                if matched > 0 {
-                    *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 20.0 + matched as f64 * 2.0;
-                }
+            let stems: HashSet<String> = content
+                .iter()
+                .flat_map(|piece| phrase_tokens(piece))
+                .map(|token| crate::search::stem_token(&token))
+                .collect();
+            let matched = query_terms.iter().filter(|term| stems.contains(*term)).count();
+            if matched > 0 {
+                *scores.entry(fact.fact_id.clone()).or_insert(0.0) += 20.0 + matched as f64 * 2.0;
             }
         }
     }
 
-    let rows = belief_rows
+    let rows: Vec<OwnedVisibleRow> = belief_rows
         .iter()
         .map(|row| OwnedVisibleRow {
             fact_idx: row.fact_idx,
@@ -543,36 +590,16 @@ pub fn fact_search_snapshot(
                 .is_some_and(|projection| projection.object_enrichment_withdrawn),
         })
         .collect();
-    let fact_bias = super::feedback::fact_biases(store, caller_projects, scope)?;
-    Ok(FactSearchSnapshot {
-        query: query.to_string(),
-        as_of: as_of.to_string(),
-        scope: scope.to_string(),
-        facts,
-        rows,
-        admissible,
-        scores,
-        entity_hit_ids,
-        secondary_entity_hit_ids,
-        names,
-        alert_pairs,
-        fact_bias,
-    })
-}
 
-impl FactSearchSnapshot {
-    /// Neural ranking half: query embedding, cached projected visible-tag
-    /// dense embeddings and MiniLM reranking. Performs no store access, so it
-    /// is safe to run outside the store mutex (or off the async executor
-    /// entirely).
-    pub fn rank(mut self, top_k: usize) -> Result<FactSearchResponse, StoreError> {
     let query = self.query.as_str();
-    let facts = &self.facts;
-    let admissible = &self.admissible;
+    let facts = facts;
+    let admissible = admissible;
     let entity_hit_ids = &self.entity_hit_ids;
     let secondary_entity_hit_ids = &self.secondary_entity_hit_ids;
-    let scope = self.scope.as_str();
-    let mut scores = std::mem::take(&mut self.scores);
+    let scope = scope_owned.as_str();
+    let mut scores = scores;
+    let rows = rows;
+    let alert_pairs = alert_pairs;
 
     // Optional dense recall. Cosine contributes ranking evidence, never
     // visibility. The dense shortlist is likewise drawn only after the support
@@ -592,7 +619,7 @@ impl FactSearchSnapshot {
         // semantic text is embedded on the fly instead. Unavailable inference
         // simply contributes no dense evidence for those rows.
         let mut needs_visible_vector: Vec<(&FactRow, Vec<String>)> = Vec::new();
-        for row in &self.rows {
+        for row in &rows {
             let fact = &facts[row.fact_idx];
             if !admissible.contains(&fact.fact_id) || fact.staleness_tier != "hot" {
                 continue;
@@ -680,7 +707,7 @@ impl FactSearchSnapshot {
     // Evaluate every eligible mate, including archived and non-recalled
     // contradictions, before the display or neural shortlist is truncated.
     let mut slots = HashMap::<(&str, &str, &str), Slot>::new();
-    for row in &self.rows {
+    for row in &rows {
         let fact = &facts[row.fact_idx];
         let score = scores.get(&fact.fact_id);
         if let Some(score) = score {
@@ -804,7 +831,7 @@ impl FactSearchSnapshot {
     };
 
     let alerts = super::alerts::match_stale_premise_alerts(
-        &self.alert_pairs,
+        &alert_pairs,
         query,
         &self.entity_hit_ids,
         &self.secondary_entity_hit_ids,
