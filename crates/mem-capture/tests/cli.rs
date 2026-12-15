@@ -72,7 +72,7 @@ fn init_creates_private_files_never_clobbers_and_masks_keys() {
     let policy: Value = serde_json::from_str(&std::fs::read_to_string(&policy_path).unwrap()).unwrap();
     let keys: Vec<&String> = policy["keys"].as_object().unwrap().keys().collect();
     assert_eq!(keys.len(), 2, "owner + agent keys generated");
-    assert!(keys.iter().all(|k| k.starts_with("gns_") && k.len() > 40), "keys are long random bearers");
+    assert!(keys.iter().all(|k| k.starts_with("mem_") && k.len() > 40), "keys are long random bearers");
     assert_ne!(keys[0], keys[1], "owner and agent keys differ");
     let owner_count = keys.iter().filter(|k| policy["keys"][k.as_str()]["owner"].as_bool().unwrap_or(false)).count();
     assert_eq!(owner_count, 1, "exactly one owner key");
@@ -81,7 +81,7 @@ fn init_creates_private_files_never_clobbers_and_masks_keys() {
     for k in &keys {
         assert!(!out.contains(k.as_str()), "raw key must never reach stdout");
         let tail: String = k.chars().rev().take(4).collect::<String>().chars().rev().collect();
-        assert!(out.contains(&format!("gns_****{tail}")), "masked prefix shown: {out}");
+        assert!(out.contains(&format!("mem_****{tail}")), "masked prefix shown: {out}");
     }
 
     // Idempotency: re-run without --force keeps existing files.
