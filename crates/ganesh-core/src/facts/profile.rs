@@ -365,6 +365,7 @@ pub fn profile_snapshot(
     let closure_artifacts = super::truth::ClosureArtifacts {
         completeness: closure.completeness,
         unloaded_neighbors: closure.unloaded_neighbors,
+        measurements: closure.measurements,
     };
     let component_edges = closure.component_edges;
     let mut facts = closure.facts;

@@ -1707,11 +1707,18 @@ fn dependency_ring_one_above_depth_limit() {
 /// Full-table truth statuses exactly as search resolves them: the reference
 /// surface every closure-narrowed read must agree with.
 fn full_table_statuses(store: &Store, as_of: &str) -> std::collections::HashMap<String, String> {
-    let eligible = crate::store::eligible_revisions(store, &projects(), as_of, "").unwrap();
+    full_table_statuses_scoped(store, as_of, "")
+}
+
+/// F7 ground truth: per-row effective statuses resolved directly through
+/// full-table `resolve_truth` in the given read scope — the semantic
+/// oracle of complete evaluation, upstream of every consumer projection.
+fn full_table_statuses_scoped(store: &Store, as_of: &str, scope: &str) -> std::collections::HashMap<String, String> {
+    let eligible = crate::store::eligible_revisions(store, &projects(), as_of, scope).unwrap();
     let as_of_epoch = unix_seconds_from_iso(as_of).unwrap();
     let mut facts = crate::facts::query::load_all_facts(store).unwrap();
     let snapshot = crate::facts::truth::EdgeSnapshot::load(store).unwrap();
-    let _truth = crate::facts::truth::resolve_truth(store, &mut facts, &eligible, as_of_epoch, "", &snapshot).unwrap();
+    let _truth = crate::facts::truth::resolve_truth(store, &mut facts, &eligible, as_of_epoch, scope, &snapshot).unwrap();
     facts.iter().map(|f| (f.fact_id.clone(), f.status.clone())).collect()
 }
 
@@ -2456,7 +2463,10 @@ fn reference_eval_scoped(facts: &[GenFact], edges: &[(usize, usize, &str)], scop
             continue;
         }
         for j in 0..n {
-            if i != j && facts[j].single
+            // Evidence-dead rows never supersede: revocation erases the
+            // claim as if never grounded, so the earlier alive row stands —
+            // production read-time temporal projection agrees.
+            if i != j && facts[j].single && evidence_ok[j]
                 && facts[j].subject == facts[i].subject && facts[j].predicate == facts[i].predicate
                 && facts[j].scope == facts[i].scope
                 && facts[j].day > facts[i].day
@@ -2780,6 +2790,12 @@ fn gen_topologies() -> Vec<GenTopology> {
         ("g15", 1, 1, 1, false, true),
         // E2: corrected scoped override exposing the restoration layer.
         ("g16", 1, 5, 6, false, false),
+        // F7: unhealthy restoration carriers — revoked, stale, conflicted —
+        // and a restoration-created dependency cycle.
+        ("g17", 5, 0, 1, false, false),
+        ("g18", 1, 0, 7, false, false),
+        ("g19", 1, 0, 8, false, false),
+        ("g20", 1, 0, 9, false, false),
     ];
     for (name, timeline, overrid, composition, independent_revocation, reversed) in table {
         let city = format!("{name}City");
@@ -2794,7 +2810,7 @@ fn gen_topologies() -> Vec<GenTopology> {
         };
         // Timeline in the global city lane.
         let timeline_rows: &[(&str, u32)] = match timeline {
-            1 => &[("Paris", 1), ("Berlin", 2), ("Paris", 3)],
+            1 | 5 => &[("Paris", 1), ("Berlin", 2), ("Paris", 3)],
             2 => &[("Paris", 1), ("Berlin", 2)],
             3 => &[("Paris", 1)],
             _ => &[("Paris", 2), ("Berlin", 2)],
@@ -2803,10 +2819,15 @@ fn gen_topologies() -> Vec<GenTopology> {
             let idx = push(format!("{name}-city-{object}-{day}"), city.clone(), "lives_in", object, "", true, *day, false, &mut facts);
             chain_indices.push(idx);
         }
+        // Timeline 5: the restoring carrier's evidence is genuinely revoked
+        // — the unhealthiest carrier flavor, conclusively dead everywhere.
+        if *timeline == 5 {
+            facts[chain_indices[2]].revoked = true;
+        }
         let p1 = chain_indices[0];
         // The restoration carrier: the final same-value row of a restoring
         // timeline — truncating it exercises the winner-layer analysis.
-        let restoration_carrier = (*timeline == 1).then(|| chain_indices[2]);
+        let restoration_carrier = matches!(*timeline, 1 | 5).then(|| chain_indices[2]);
         // Scoped staging overrides in the same logical slot.
         let mut scoped_dominator: Option<usize> = None;
         match overrid {
@@ -2876,6 +2897,39 @@ fn gen_topologies() -> Vec<GenTopology> {
                     edges.push((oc, dominator, "corrects"));
                     component_indices.push(oc);
                     corrector_idx = Some(oc);
+                }
+            }
+            7 => {
+                // Stale restoration carrier: the carrier depends on a
+                // premise conclusively superseded in its own zoning lane —
+                // degraded exactly in complete evaluation, never uncertain.
+                let q1 = push(format!("{name}-sq1"), subject("StaleZoning"), "zoning", "industrial", "", true, 1, false, &mut facts);
+                push(format!("{name}-sq2"), subject("StaleZoning"), "zoning", "commercial", "", true, 2, false, &mut facts);
+                if let Some(carrier) = restoration_carrier {
+                    edges.push((carrier, q1, "depends_on"));
+                    component_indices.push(carrier);
+                }
+                component_indices.push(q1);
+            }
+            8 => {
+                // Conflicted restoration carrier: an effectively active peer
+                // contradicts the carrier — the degradation rides the
+                // restoration into the dependent.
+                let x = push(format!("{name}-cx"), subject("ContraPeer"), "chainrel", &format!("{name} cxval"), "", false, 1, false, &mut facts);
+                if let Some(carrier) = restoration_carrier {
+                    edges.push((x, carrier, "contradicts"));
+                }
+                component_indices.push(x);
+                contradiction_peer = Some(x);
+            }
+            9 => {
+                // Restoration-created cycle: the carrier depends back on
+                // the dependent, so the dependent's restoration edge and
+                // the carrier's own premise close a genuine dependency
+                // ring — eval_depends condenses it into a zero-cost SCC.
+                if let Some(carrier) = restoration_carrier {
+                    edges.push((carrier, d, "depends_on"));
+                    component_indices.push(carrier);
                 }
             }
             _ => {}
@@ -3091,14 +3145,32 @@ fn generated_small_graph_differential_equivalence() {
                 edge(&mut store2, &hub, &first.unwrap(), "depends_on");
             }
             for scope in ["", "prod", "staging"] {
+                // F7 semantic ground truth: direct full-table resolve_truth
+                // effective statuses of the ACTUAL expanded graph in this
+                // scope — the complete-evaluation oracle every consumer
+                // surface is compared against.
+                let ground_truth = full_table_statuses_scoped(&store2, as_of, scope);
                 for (i, fact) in topology.facts.iter().enumerate() {
                     // Complete evaluation of the ACTUAL expanded graph:
-                    // full-table search on the bombed store. A fact counts
+                    // full-table search on the bombed store, cross-checked
+                    // against the resolve_truth ground truth. A fact counts
                     // as activated only when complete evaluation surfaces it
                     // active — collapsed, suppressed, degraded and invisible
                     // rows are all non-activated.
                     let rows = search_facts(&store2, &projects(), &fact.object, as_of, scope, true, 50).unwrap();
-                    let complete_activated = rows.facts.iter().any(|h| h.fact_id == fact_ids2[i] && h.status == "active");
+                    let search_status = rows.facts.iter().find(|h| h.fact_id == fact_ids2[i]).map(|h| h.status.as_str());
+                    let truth_status = ground_truth.get(&fact_ids2[i]).map(String::as_str);
+                    // Search is a projection over the same resolution: a
+                    // row it surfaces must never carry a status DIRECTION
+                    // the ground truth contradicts — search can only ever
+                    // collapse truth-active rows, never invent activation.
+                    if truth_status != Some("active") {
+                        assert_ne!(search_status, Some("active"),
+                            "topology {} fact {} scope {scope:?}: search activates what resolve_truth calls {truth_status:?}",
+                            topology.name, i);
+                    }
+                    let complete_activated = rows.facts.iter().any(|h| h.fact_id == fact_ids2[i] && h.status == "active")
+                        || truth_status == Some("active");
                     if complete_activated {
                         continue;
                     }
@@ -3128,4 +3200,223 @@ fn generated_small_graph_differential_equivalence() {
         assert!(status_tally.keys().any(|k| k.starts_with(required)),
             "reference matrix never exercises {required}: {tally_dump:?}");
     }
+}
+
+// ---------- F2 regression suite: restoration-created cycle depth-boundary parity ----------
+
+/// Local counted-explain helper mirroring the scale-suite surface.
+fn counted_explain(store: &Store, fact_id: &str) -> (explain::ExplainResponse, crate::facts::truth::ResolutionCounters, crate::facts::truth::ResolutionCompleteness) {
+    explain::explain_fact_counted(store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(fact_id.into()), subject: None, predicate: None,
+        query: None, as_of: Some("2026-01-15".into()), scope: None,
+    }).unwrap()
+}
+
+fn graph_scoped_explain_status(store: &Store, fact_id: &str, as_of: &str, scope: &str) -> String {
+    explain::explain_fact(store, &projects(), &explain::ExplainRequest {
+        fact_id: Some(fact_id.into()), subject: None, predicate: None, query: None,
+        as_of: Some(as_of.into()), scope: Some(scope.into()),
+    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
+}
+
+
+/// F2 fixture: a depends chain of `hops` multi-cardinality nodes into ring
+/// head R, where R depends on the temporally superseded singleton premise
+/// P1 (Paris, Jan 1). The Paris value is currently carried by P3 — the
+/// alive unscoped tip of the same logical slot (P1 Paris Jan 1, P2 London
+/// Jan 2 superseding it, P3 Paris Jan 3 superseding in turn) — and P3
+/// depends back on R, closing a RESTORATION-created ring: eval_depends
+/// routes R's premise through the effective restoration edge R -> P3, so
+/// {R, P3} condense into one zero-cost SCC. The closure must measure the
+/// same condensed depth — never charging the stored R -> P1 edge as an
+/// extra hop once P1 materializes inside P3's slot. Returns (head, r, p1, p3).
+fn restoration_ring_fixture(store: &mut Store, prefix: &str, hops: usize) -> (String, String, String, String) {
+    imp(store, entry(&format!("{prefix}-ev"), "a", "alpha", "2026-01-01"), "Chain ring restoration evidence.");
+    let (pid, ptext) = passage(store, &format!("{prefix}-ev"));
+    // The singleton premise slot: P1 temporally superseded, P3 the alive
+    // same-value carrier — the restoration arrangement.
+    let p1 = write_grounded(store, &format!("{prefix}-p1"), &format!("{prefix}-p1"), &format!("{prefix}Prem"), "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(store, &format!("{prefix}-p2"), &format!("{prefix}-p2"), &format!("{prefix}Prem"), "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    let p3 = write_grounded(store, &format!("{prefix}-p3"), &format!("{prefix}-p3"), &format!("{prefix}Prem"), "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03");
+    // The chain: nodes 0..hops, head at index 0 — depends chain downward
+    // into ring head R at condensed depth exactly `hops`.
+    let mut ids = Vec::new();
+    for i in 0..hops {
+        let sp = support(&pid, &ptext, "Chain");
+        let f = spec_full(&format!("{prefix}-n{i}"), &format!("{prefix}subj{i}"), "needs",
+            &format!("stage{i}"), "multi", "2026-01-01", vec![sp]);
+        ids.push(upsert_fact(store, &f).unwrap().fact_id);
+    }
+    let sp = support(&pid, &ptext, "Chain");
+    let rf = spec_full(&format!("{prefix}-r"), &format!("{prefix}ringsubj"), "needs",
+        &format!("{prefix}ringstage"), "multi", "2026-01-01", vec![sp]);
+    let r = upsert_fact(store, &rf).unwrap().fact_id;
+    for w in ids.windows(2) {
+        edge(store, &w[0], &w[1], "depends_on");
+    }
+    edge(store, ids.last().unwrap(), &r, "depends_on");
+    // The restoration ring: R depends on superseded P1 (restored through
+    // P3), P3 depends back on R.
+    edge(store, &r, &p1, "depends_on");
+    edge(store, &p3, &r, "depends_on");
+    (ids[0].clone(), r, p1, p3)
+}
+
+/// F2 exactness: the restoration-created ring enters at condensed depth
+/// exactly MAX_EDGE_DEPTH. eval_depends condenses {R, P3} into a zero-cost
+/// SCC, so the closure must agree — active, Complete, and consistent
+/// across search, explain and profile. The pre-fix closure charged the
+/// stored R -> P1 edge one extra hop (8 + 1 = 9) and degraded the whole
+/// chain into needs_recheck.
+#[test]
+fn restoration_created_ring_exactly_at_depth_limit() {
+    for hops in [7usize, 8] {
+        let (_dir, mut store) = test_store();
+        let prefix = format!("rr{hops}");
+        let (head, _r, _p1, _p3) = restoration_ring_fixture(&mut store, &prefix, hops);
+        let (explain, search, profile) = ring_consumer_statuses(&store, &head, "stage0", &format!("{prefix}subj0"), "2026-01-15");
+        assert_eq!(explain, "active", "hops={hops}: explain active through the restoration ring");
+        assert_eq!(search, "active", "hops={hops}: search agrees active");
+        assert_eq!(profile, "active", "hops={hops}: profile agrees active");
+        // Closure completeness must stay Complete: the depth-9 rejection of
+        // the stored R -> P1 edge is absorbed once P1 materializes inside
+        // P3's slot at condensed depth 8.
+        let (_resp, _counters, completeness) = counted_explain(&store, &head);
+        assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::Complete,
+            "hops={hops}: no false DepthExceeded from the absorbed stored-edge rejection");
+    }
+}
+
+/// F2 boundary: one hop past the cap the ring never materializes — the
+/// chain degrades fail-closed and completeness reports DepthExceeded.
+#[test]
+fn restoration_created_ring_one_above_depth_limit() {
+    let (_dir, mut store) = test_store();
+    let (head, _r, _p1, _p3) = restoration_ring_fixture(&mut store, "rrx", 9);
+    let (explain, search, profile) = ring_consumer_statuses_archived(&store, &head, "stage0", "rrxsubj0", "2026-01-15", true);
+    assert_eq!(explain, "needs_recheck", "hops=9: explain fail-closed above the cap");
+    assert_eq!(search, "needs_recheck", "hops=9: search agrees fail-closed");
+    assert!(profile != "active", "hops=9: profile never presents the truncated chain as active");
+    let (_resp, _counters, completeness) = counted_explain(&store, &head);
+    assert_eq!(completeness, crate::facts::truth::ResolutionCompleteness::DepthExceeded,
+        "hops=9: honest DepthExceeded when the ring genuinely never materializes");
+}
+
+/// F2 corrected-carrier parity: when a correction breaks the restoration
+/// cycle — the carrier P3 is corrected out — the ring dissolves, the
+/// premise loses its only carrier, and the targeted read must recompute
+/// exactly the effective statuses full evaluation derives.
+#[test]
+fn corrected_restoration_carrier_breaks_cycle_and_matches_full_evaluation() {
+    let (_dir, mut store) = test_store();
+    let (head, r, p1, p3) = restoration_ring_fixture(&mut store, "rrc", 8);
+    let (pid, ptext) = passage(&store, "rrc-ev");
+    // Correct the restoration carrier: P3 is conclusively out, the Paris
+    // value loses every carrier, the restoration collapses.
+    let sp = support(&pid, &ptext, "Chain");
+    let cf = spec_full("rrc-corr", "RrcCorr", "chainrel", "correction of the carrier", "multi", "2026-01-01", vec![sp]);
+    let corrector = upsert_fact(&mut store, &cf).unwrap().fact_id;
+    edge(&mut store, &corrector, &p3, "corrects");
+    let as_of = "2026-01-15";
+    // Complete evaluation is the oracle — the targeted read must agree
+    // pointwise on every ring participant.
+    let ids = vec![head.clone(), r.clone(), p1.clone(), p3.clone()];
+    assert_targeted_matches_full(&store, &ids, as_of, "corrected-carrier ring");
+    // And the degraded outcome is genuinely degraded — never active.
+    let full = full_table_statuses(&store, as_of);
+    assert!(full.get(&head).is_some_and(|s| s != "active"),
+        "corrected carrier degrades the chain head: {:?}", full.get(&head));
+}
+
+/// F2 scope consistency: a restoration carrier written in the staging
+/// scope forms the ring in staging reads but is invisible in prod — the
+/// two scopes resolve consistently with their own complete evaluations,
+/// and the closure's potential-restoration edges never cross claim lanes
+/// in unscoped reads.
+#[test]
+fn scoped_restoration_ring_is_scope_consistent() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("rrs-ev", "a", "alpha", "2026-01-01"), "Chain scoped ring evidence.");
+    let (pid, ptext) = passage(&store, "rrs-ev");
+    // Premise slot: P1 superseded, NO unscoped Paris carrier — the value
+    // returns only through the staging-scoped P3.
+    let p1 = write_grounded(&mut store, "rrs-p1", "rrs-p1", "RrsPrem", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "rrs-p2", "rrs-p2", "RrsPrem", "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    let p3 = write_grounded_scoped(&mut store, "rrs-p3", "rrs-p3", "RrsPrem", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "staging");
+    let mut ids = Vec::new();
+    for i in 0..8usize {
+        let sp = support(&pid, &ptext, "Chain");
+        let f = spec_full(&format!("rrs-n{i}"), &format!("rrssubj{i}"), "needs",
+            &format!("stage{i}"), "multi", "2026-01-01", vec![sp]);
+        ids.push(upsert_fact(&mut store, &f).unwrap().fact_id);
+    }
+    let sp = support(&pid, &ptext, "Chain");
+    let rf = spec_full("rrs-r", "rrsringsubj", "needs", "rrsringstage", "multi", "2026-01-01", vec![sp]);
+    let r = upsert_fact(&mut store, &rf).unwrap().fact_id;
+    for w in ids.windows(2) {
+        edge(&mut store, &w[0], &w[1], "depends_on");
+    }
+    edge(&mut store, ids.last().unwrap(), &r, "depends_on");
+    edge(&mut store, &r, &p1, "depends_on");
+    edge(&mut store, &p3, &r, "depends_on");
+    let head = ids[0].clone();
+    let as_of = "2026-01-15";
+    // Staging read: the scoped carrier restores the premise, the ring
+    // condenses, depth exactly 8 — the chain head is active.
+    let staging_explain = graph_scoped_explain_status(&store, &head, as_of, "staging");
+    assert_eq!(staging_explain, "active",
+        "staging: scoped restoration carrier condenses the ring — active at depth 8");
+    // Unscoped/prod read: the scoped carrier never enters the restoration
+    // arrangement — no restoration edge can close the ring, so the closure
+    // genuinely depth-truncates at the stored premise edge and degrades
+    // conservatively. Complete unscoped evaluation has no such budget and
+    // resolves the conclusive staleness exactly. The safety invariant:
+    // the truncated read is never active and never LESS degraded than
+    // complete evaluation — conservative divergence toward needs_recheck
+    // is the documented closure behavior, never a resurrection.
+    let full_unscoped = full_table_statuses(&store, as_of);
+    let unscoped_explain = explain_status(&store, &head, as_of);
+    assert_eq!(full_unscoped.get(&head).map(|s| s.as_str()), Some("stale_dependency"),
+        "unscoped complete evaluation is conclusively stale");
+    assert_ne!(unscoped_explain, "active",
+        "unscoped: no cross-scope restoration — never active");
+    assert!(matches!(unscoped_explain.as_str(), "stale_dependency" | "needs_recheck"),
+        "unscoped: never less degraded than complete evaluation: {unscoped_explain}");
+}
+
+
+/// F2 revoked external premise: the restoration ring forms exactly, but
+/// the ring head additionally depends on an external premise whose
+/// evidence is revoked — conclusively dead truth in every read. The chain
+/// degrades consistently with complete evaluation and is never active,
+/// and the closure's depth accounting stays exact: truncating nothing,
+/// completeness reports Complete because every materialized row genuinely
+/// arrived.
+#[test]
+fn restoration_ring_with_revoked_external_premise() {
+    let (_dir, mut store) = test_store();
+    let (head, r, _p1, _p3) = restoration_ring_fixture(&mut store, "rrv", 8);
+    // The external premise carries its OWN revision evidence so revoking
+    // it leaves the rest of the fixture alive.
+    let x = write_grounded(&mut store, "rrv-xrev", "rrv-x", "RrvExt", "chainrel", "external foundation",
+        "multi", "2026-01-01", "2026-01-01");
+    edge(&mut store, &r, &x, "depends_on");
+    revoke(&store, "rrv-xrev", "alpha").unwrap();
+    let as_of = "2026-01-15";
+    // Complete evaluation is the oracle — the dead external premise
+    // degrades the ring head and with it the whole chain, never active.
+    let full = full_table_statuses(&store, as_of);
+    assert!(full.get(&head).is_some_and(|s| s != "active"),
+        "revoked external premise degrades the chain head: {:?}", full.get(&head));
+    assert!(full.get(&r).is_some_and(|s| s != "active"),
+        "the ring head itself degrades: {:?}", full.get(&r));
+    // The targeted read agrees pointwise — never active, never less
+    // degraded than complete evaluation.
+    assert_targeted_matches_full(&store, &[head.clone(), r.clone()], as_of, "revoked-external ring");
 }

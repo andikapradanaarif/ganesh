@@ -420,11 +420,19 @@ impl<'c, 'a> SlotView<'c, 'a> {
             return if is_active(to) { PremiseResolution::Direct(to) } else { PremiseResolution::Unavailable };
         }
         let winners = self.active_slots.get(&self.ctx.slot_key(fact));
+        // Direct winner check: the membership scan examines the slot's
+        // winner candidates — counted whether or not the premise wins, so
+        // every resolution path pays its honest observability cost.
+        if let Some(w) = winners {
+            self.ctx.winner_candidates.set(self.ctx.winner_candidates.get() + w.len());
+        }
         if is_active(to) && winners.is_some_and(|w| w.contains(&to)) {
             return PremiseResolution::Direct(to);
         }
         let premise_key = super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
         if let Some(w) = winners {
+            // Healthy-carrier scan: the same-value filter examines every
+            // winner of the slot a second time.
             self.ctx.winner_candidates.set(self.ctx.winner_candidates.get() + w.len());
         }
         let mut same_value: Vec<&'a str> = winners
@@ -1291,11 +1299,19 @@ pub(crate) fn evaluate_edges(
                 let Some(to_fact) = ctx.facts.get(edge.to_fact_id.as_str()) else { continue };
                 let to_key = super::object_identity_key(to_fact.object_entity_id.as_deref(), &to_fact.object_text);
                 let current_positive = win_layer.is_some_and(|k| {
-                    layers[k].iter().any(|fact| {
+                    // Winning-layer scan: count every crowned-layer member
+                    // actually examined as a potential healthy same-value
+                    // carrier (any() short-circuits, so count inside the
+                    // predicate) alongside the uncertain-row checks below.
+                    let mut scanned = 0usize;
+                    let positive = layers[k].iter().any(|fact| {
+                        scanned += 1;
                         !ctx.uncertain.contains(fact.fact_id.as_str())
                             && super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text) == to_key
                             && is_healthy_carrier(&fact.fact_id)
-                    })
+                    });
+                    ctx.winner_candidates.set(ctx.winner_candidates.get() + scanned);
+                    positive
                 });
                 let mut fire = false;
                 for (layer_idx, layer) in layers.iter().enumerate() {
@@ -1313,7 +1329,19 @@ pub(crate) fn evaluate_edges(
                         ctx.winner_candidates.set(ctx.winner_candidates.get() + 1);
                         let same_value =
                             super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text) == to_key;
-                        if same_value != current_positive {
+                        // Only same-layer co-winners are insulated by a
+                        // healthy same-value survivor in the winning layer:
+                        // the restoration there is a best-of tie, so one
+                        // conclusive carrier truly settles it. A strictly
+                        // HIGHER layer row is never insulated — when it
+                        // resolves degraded-but-not-corrected (stale,
+                        // recheck, conflicted) it does not drop out of the
+                        // arrangement, it DISPLACES the fallback layer and
+                        // drags its degraded quality into the restoration,
+                        // so the dependent's truth genuinely hinges on the
+                        // uncertain row even when the values agree.
+                        let higher_layer = win_layer.is_some_and(|k| layer_idx < k);
+                        if (higher_layer && current_positive) || same_value != current_positive {
                             fire = true;
                             break;
                         }
@@ -1380,12 +1408,18 @@ pub(crate) fn evaluate_edges(
 /// Borrowing edge-validity filter: the edge table snapshot is immutable
 /// during evaluation, so neither evaluation nor diagnostics ever needs to
 /// clone the row vector — validity is a predicate over borrowed rows.
+/// Revision-eligibility of one edge: an edge carrying no revision is always
+/// eligible; otherwise its revision must survive the caller-visible set.
+pub(crate) fn edge_revision_eligible(edge: &FactEdgeRow, eligible: &HashMap<String, crate::store::RevisionMeta>) -> bool {
+    edge.revision.is_empty() || eligible.contains_key(&edge.revision)
+}
+
 pub(crate) fn valid_edge_refs<'a>(
     edges: &'a [FactEdgeRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
 ) -> Vec<&'a FactEdgeRow> {
     edges
         .iter()
-        .filter(|edge| edge.revision.is_empty() || eligible.contains_key(&edge.revision))
+        .filter(|edge| edge_revision_eligible(edge, eligible))
         .collect()
 }

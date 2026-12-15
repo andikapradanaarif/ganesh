@@ -140,7 +140,6 @@ pub(crate) fn explain_fact_counted(
     // The durable edge table is loaded exactly once per explain read and
     // shared by the closure, edge evaluation and the diagnostic report.
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
-    let eligible_edges = edge_snapshot.eligible(&eligible);
     let mut component_edges: Vec<usize> = Vec::new();
     let mut closure_artifacts = super::truth::ClosureArtifacts::complete();
     let mut facts = if initial_slots.is_empty() {
@@ -151,6 +150,7 @@ pub(crate) fn explain_fact_counted(
         closure_artifacts = super::truth::ClosureArtifacts {
             completeness: closure.completeness,
             unloaded_neighbors: closure.unloaded_neighbors,
+            measurements: closure.measurements,
         };
         closure.facts
     };
@@ -369,8 +369,11 @@ pub(crate) fn explain_fact_counted(
     // closure slice are loaded and projected into a SEPARATE throwaway
     // slice purely as a citation oracle, so the diagnostic report can never
     // feed back into the target's truth.
+    // Diagnostic edges come straight from the endpoint index in O(deg) and
+    // are validated one at a time — no global edge-table filtering, no
+    // edge-id HashSet the size of the graph.
     let target_edges: Vec<_> = edge_snapshot.incident(&fact.fact_id).collect();
-    let valid_edge_ids: std::collections::HashSet<&str> = eligible_edges.rows.iter().map(|e| e.edge_id.as_str()).collect();
+    counters.diagnostic_edges_examined = target_edges.len();
     let truth_ids: std::collections::HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
     let mut endpoint_ids: Vec<String> = Vec::new();
     {
@@ -411,7 +414,7 @@ pub(crate) fn explain_fact_counted(
     };
     let mut edge_reports = Vec::new();
     for edge in target_edges {
-        let valid = valid_edge_ids.contains(edge.edge_id.as_str());
+        let valid = super::edges::edge_revision_eligible(edge, &eligible);
         let caller_edge = caller_projects.iter().any(|p| p == &edge.project);
         let shared_visible = valid
             && !endpoint_citations(&edge.from_fact_id).is_empty()

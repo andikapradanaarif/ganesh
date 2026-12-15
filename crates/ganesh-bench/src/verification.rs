@@ -172,6 +172,13 @@ pub(crate) struct VerificationReport {
     /// adapter failure never lands here — attribution is exact, so a flaky
     /// read adapter can never masquerade as broken citation evidence.
     pub citation_transport_errors: usize,
+    /// References whose verification was transport-affected, counting each
+    /// logical reference — including cache-reused ones. Physical adapter
+    /// failures stay in `citation_transport_errors`; this count reflects
+    /// how much of the emitted evidence surface they touched, so a single
+    /// physical failure on a thrice-referenced token reads as exactly one
+    /// physical error affecting three references.
+    pub transport_affected_references: usize,
     /// Search/explain read-adapter transport/decode failures, recorded
     /// through `record_adapter_transport_error` — never citation opens.
     pub adapter_transport_errors: usize,
@@ -271,15 +278,24 @@ impl VerificationReport {
                 self.invalid_items += 1;
             }
             CitationCheck::TransportError => {
-                self.citation_transport_errors += 1;
+                self.transport_affected_references += 1;
             }
         }
     }
 
     /// Record one freshly opened reference: physical adapter attempts plus
-    /// the independently accounted per-adapter outcomes.
+    /// the independently accounted per-adapter outcomes. Physical transport
+    /// errors are counted HERE and only here — once per failing adapter per
+    /// physical open — so a reused cache hit can never multiply them, and
+    /// simultaneous REST+MCP failures remain distinguishable as two.
     pub(crate) fn record_outcome(&mut self, token: &str, outcome: CitationPairOutcome) {
         self.adapter_open_attempts += 2;
+        if outcome.rest == AdapterOutcome::TransportError {
+            self.citation_transport_errors += 1;
+        }
+        if outcome.mcp == AdapterOutcome::TransportError {
+            self.citation_transport_errors += 1;
+        }
         self.record_reference(token, outcome);
     }
 
@@ -306,7 +322,7 @@ impl VerificationReport {
     pub(crate) fn status(&self) -> VerificationStatus {
         if self.invalid_items > 0 {
             VerificationStatus::Fail
-        } else if self.total_transport_errors() > 0 {
+        } else if self.total_transport_errors() > 0 || self.transport_affected_references > 0 {
             VerificationStatus::Incomplete
         } else {
             VerificationStatus::Pass
@@ -369,5 +385,43 @@ mod tests {
         r.record_missing_citations();
         assert_eq!(r.status(), VerificationStatus::Fail);
         assert_eq!(r.invalid_items, 1);
+    }
+
+    #[test]
+    fn one_physical_failure_reused_counts_once_physically_thrice_in_references() {
+        // One physical MCP transport failure on a token referenced three
+        // times: exactly ONE physical citation transport error, three
+        // transport-affected references, two physical open attempts.
+        let mut r = VerificationReport::default();
+        let outcome = CitationPairOutcome { rest: AdapterOutcome::Valid, mcp: AdapterOutcome::TransportError, identity_matches: false };
+        r.record_outcome("tok", outcome);
+        r.record_reference_reused("tok", outcome);
+        r.record_reference_reused("tok", outcome);
+        assert_eq!(r.adapter_open_attempts, 2);
+        assert_eq!(r.citation_transport_errors, 1, "exactly the one physical MCP failure");
+        assert_eq!(r.transport_affected_references, 3, "every logical reference was affected");
+        assert_eq!(r.citation_references, 3);
+        assert_eq!(r.status(), VerificationStatus::Incomplete);
+    }
+
+    #[test]
+    fn simultaneous_rest_and_mcp_failure_is_distinguishable_as_two() {
+        let mut r = VerificationReport::default();
+        let outcome = CitationPairOutcome { rest: AdapterOutcome::TransportError, mcp: AdapterOutcome::TransportError, identity_matches: false };
+        r.record_outcome("tok", outcome);
+        assert_eq!(r.citation_transport_errors, 2, "both adapters physically failed");
+        assert_eq!(r.transport_affected_references, 1);
+        assert_eq!(r.status(), VerificationStatus::Incomplete);
+    }
+
+    #[test]
+    fn content_failure_dominates_simultaneous_transport_error() {
+        let mut r = VerificationReport::default();
+        let outcome = CitationPairOutcome { rest: AdapterOutcome::InvalidContent, mcp: AdapterOutcome::TransportError, identity_matches: false };
+        r.record_outcome("tok", outcome);
+        assert_eq!(r.invalid_items, 1);
+        assert_eq!(r.citation_transport_errors, 1, "the MCP failure is still physical");
+        assert_eq!(r.transport_affected_references, 0, "the reference is a content failure, not transport-affected");
+        assert_eq!(r.status(), VerificationStatus::Fail);
     }
 }

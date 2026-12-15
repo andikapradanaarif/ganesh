@@ -8,7 +8,6 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::store::{Store, StoreError};
-use rusqlite::OptionalExtension;
 
 use super::alerts::AlertPairCapture;
 use super::*;
@@ -206,6 +205,25 @@ pub(crate) struct ResolutionCounters {
     /// Diagnostic-only rows loaded strictly after evaluation — explain's
     /// 1-hop endpoints. Never part of the truth slice.
     pub diagnostic_rows_loaded: usize,
+    /// Total rows in the cached edge graph — the size of the global graph
+    /// the read DIDN'T have to scan on a warm hit.
+    pub cached_edge_rows: usize,
+    /// Rows physically materialized into the cache on THIS read — the full
+    /// graph size on a cold read, exactly 0 on a warm cache hit.
+    pub edge_rows_materialized: usize,
+    /// Exact `FactRow`s materialized from the initial target slots.
+    pub initial_rows_materialized: usize,
+    /// Nodes and slots the reachable-component discovery touched.
+    pub component_nodes_discovered: usize,
+    pub component_slots_discovered: usize,
+    /// Per-node slot-resolution and member SQL queries issued inside the
+    /// closure — structurally zero since discovery runs against the cached
+    /// slot index; the regression tests pin them at zero.
+    pub slot_lookup_queries: usize,
+    pub slot_member_queries: usize,
+    /// Diagnostic edges explain examined for its endpoint report — the
+    /// target's degree, never the global edge count.
+    pub diagnostic_edges_examined: usize,
 }
 
 /// The cached immutable fact-edge graph: the durable edge table plus a
@@ -223,6 +241,24 @@ pub(crate) struct CachedEdgeGraph {
     /// fact id -> indices of every edge row incident to it (as source or
     /// target; self-loops index once).
     pub by_endpoint: HashMap<String, Vec<usize>>,
+    /// Logical slot of every edge-incident fact — the closure discovery
+    /// resolves slot-mate expansion in memory, never per-node SQL.
+    pub slot_by_fact: HashMap<String, FactSlot>,
+    /// Lightweight members of every edge-incident logical slot: identity,
+    /// cardinality, scope and object key only — enough for slot-mate
+    /// closure and potential-restoration edge discovery, never a row
+    /// payload. Loaded in ONE query at cache build.
+    pub members_by_slot: HashMap<FactSlot, Vec<SlotMemberMeta>>,
+}
+
+/// The lightweight slot-member shape cached with the edge graph: exactly
+/// the fields closure discovery and restoration-edge expansion consult.
+#[derive(Clone)]
+pub(crate) struct SlotMemberMeta {
+    pub fact_id: String,
+    pub is_single: bool,
+    pub scope: String,
+    pub object_key: String,
 }
 
 impl CachedEdgeGraph {
@@ -234,7 +270,62 @@ impl CachedEdgeGraph {
                 by_endpoint.entry(edge.to_fact_id.clone()).or_default().push(idx);
             }
         }
-        Self { token, rows, by_endpoint }
+        Self {
+            token,
+            rows,
+            by_endpoint,
+            slot_by_fact: HashMap::new(),
+            members_by_slot: HashMap::new(),
+        }
+    }
+
+    /// Load the lightweight slot metadata of every edge-incident logical
+    /// slot in ONE single SQL query: the distinct endpoint slots of
+    /// `fact_edges` joined back to the facts table for member identity,
+    /// cardinality, scope and object key. Zero queries when the edge table
+    /// is empty; invalidated with the rest of the cache on every content
+    /// mutation. No per-node or per-slot query ever runs during cache
+    /// construction, no matter how large the graph grows.
+    fn load_slot_metadata(mut self, store: &Store) -> Result<Self, StoreError> {
+        if self.rows.is_empty() {
+            return Ok(self);
+        }
+        let mut stmt = store.conn.prepare(
+            "SELECT f.fact_id, f.project, f.subject_entity_id, f.predicate, f.slot_cardinality, f.scope, f.object_entity_id, f.object_text
+             FROM facts f
+             JOIN (SELECT DISTINCT ff.project, ff.subject_entity_id, ff.predicate
+                   FROM facts ff
+                   WHERE ff.fact_id IN (SELECT from_fact_id FROM fact_edges
+                                        UNION SELECT to_fact_id FROM fact_edges)) s
+               ON f.project = s.project AND f.subject_entity_id = s.subject_entity_id AND f.predicate = s.predicate")?;
+        let rows = stmt.query_map([], |row| {
+            let entity_id: Option<String> = row.get(6)?;
+            let object_text: String = row.get(7)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)? == "single",
+                row.get::<_, String>(5).unwrap_or_default(),
+                super::object_identity_key(entity_id.as_deref(), &object_text),
+            ))
+        })?;
+        for row in rows {
+            let (fact_id, project, subject, predicate, is_single, scope, object_key) = row?;
+            let slot: FactSlot = (project, subject, predicate);
+            self.slot_by_fact.insert(fact_id.clone(), slot.clone());
+            self.members_by_slot.entry(slot).or_default().push(SlotMemberMeta {
+                fact_id,
+                is_single,
+                scope,
+                object_key,
+            });
+        }
+        for members in self.members_by_slot.values_mut() {
+            members.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
+        }
+        Ok(self)
     }
 }
 
@@ -290,7 +381,7 @@ impl EdgeSnapshot {
         }
         drop(cached);
         let rows = super::edges::load_fact_edges(store)?;
-        let graph = std::sync::Arc::new(CachedEdgeGraph::build(token, rows));
+        let graph = std::sync::Arc::new(CachedEdgeGraph::build(token, rows).load_slot_metadata(store)?);
         *store.edge_graph_cache.borrow_mut() = Some(std::sync::Arc::clone(&graph));
         Ok(Self { graph, scans_before })
     }
@@ -379,13 +470,19 @@ pub(crate) fn resolve_truth(
 pub(crate) struct ClosureArtifacts {
     pub completeness: ResolutionCompleteness,
     pub unloaded_neighbors: HashSet<String>,
+    /// Measured closure work for the observability counters.
+    pub measurements: ClosureMeasurements,
 }
 
 impl ClosureArtifacts {
     /// Full-table resolution sees the whole graph by construction: nothing
     /// is truncated and nothing is missing.
     pub(crate) fn complete() -> Self {
-        Self { completeness: ResolutionCompleteness::Complete, unloaded_neighbors: HashSet::new() }
+        Self {
+            completeness: ResolutionCompleteness::Complete,
+            unloaded_neighbors: HashSet::new(),
+            measurements: ClosureMeasurements::default(),
+        }
     }
 }
 
@@ -413,6 +510,11 @@ pub(crate) fn resolve_truth_with_closure(
     let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows, unloaded_neighbors)?;
     counters.edge_scans = store.edge_scans.get().saturating_sub(snapshot.scans_before);
     counters.edge_rows_loaded = snapshot.total_rows;
+    counters.cached_edge_rows = snapshot.total_rows;
+    counters.edge_rows_materialized = if counters.edge_scans > 0 { snapshot.total_rows } else { 0 };
+    counters.initial_rows_materialized = closure.measurements.initial_rows_materialized;
+    counters.component_nodes_discovered = closure.measurements.component_nodes_discovered;
+    counters.component_slots_discovered = closure.measurements.component_slots_discovered;
     counters.uncertainty_edge_visits = application.uncertainty_edge_visits;
     counters.component_edges_evaluated = snapshot.rows.len();
     counters.effective_premise_resolutions = application.effective_premise_resolutions;
@@ -1377,16 +1479,30 @@ pub(crate) type FactSlot = (String, String, String);
 /// because a resolution budget fired. Evaluation must never treat missing
 /// graph information as absence: an unloaded correction or contradiction
 /// neighbor makes its loaded peers unverifiable rather than happily active.
+/// Measured closure work, threaded into `ResolutionCounters` for the
+/// deterministic scale and observability regression tests — measurement
+/// only, never an input to resolution.
+#[derive(Default)]
+pub(crate) struct ClosureMeasurements {
+    /// Exact `FactRow`s materialized from the initial target slots — 1 for
+    /// a single-row isolated explain.
+    pub initial_rows_materialized: usize,
+    /// Nodes and slots the reachable-component discovery touched.
+    pub component_nodes_discovered: usize,
+    pub component_slots_discovered: usize,
+}
+
 pub(crate) struct ClosureResult {
     pub facts: Vec<FactRow>,
     pub completeness: ResolutionCompleteness,
     pub unloaded_neighbors: HashSet<String>,
     /// Revision-eligible edge indices (into the shared cached graph)
-    /// incident to the reachable component — including out-of-scope
-    /// `depends_on` edges of loaded facts so evaluation still classifies
-    /// out-of-scope premises as unavailable. Empty for edge-free isolated
-    /// targets and full-table reads never use it.
+    /// incident to the LOADED rows — including out-of-scope `depends_on`
+    /// edges of loaded facts so evaluation still classifies out-of-scope
+    /// premises as unavailable. Empty for edge-free isolated targets and
+    /// full-table reads never use it.
     pub component_edges: Vec<usize>,
+    pub measurements: ClosureMeasurements,
 }
 
 pub(crate) fn expand_slots_with_edge_closure(
@@ -1398,51 +1514,47 @@ pub(crate) fn expand_slots_with_edge_closure(
 ) -> Result<ClosureResult, StoreError> {
     let mut completeness = ResolutionCompleteness::Complete;
     let mut unloaded_neighbors: HashSet<String> = HashSet::new();
+    let mut depth_rejected: HashSet<String> = HashSet::new();
     let graph = &edge_snapshot.graph;
     let revision_eligible = |edge: &super::edges::FactEdgeRow| {
         edge.revision.is_empty() || eligible.contains_key(&edge.revision)
     };
 
-    // Load the initial target slots FIRST: the reachable-component
-    // discovery below seeds from the actual initial rows, and an edge-free
-    // target short-circuits before any graph work at all.
+    // Load the initial target slots FIRST and EXACTLY ONCE: the
+    // reachable-component discovery seeds from these rows, the edge-free
+    // fast path returns them directly, and round 1 of the expansion below
+    // reuses the same materialization — never a second scan.
     let slot_sql = format!("SELECT {FACT_COLUMNS} FROM facts
         WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3");
     let mut slot_stmt = store.conn.prepare(&slot_sql)?;
-    let mut initial_rows: Vec<String> = Vec::new();
+    let mut initial_facts: Vec<FactRow> = Vec::new();
     {
         let mut initial_list: Vec<FactSlot> = initial_slots.iter().cloned().collect();
         initial_list.sort_unstable();
         for slot in &initial_list {
             for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
-                initial_rows.push(row?.fact_id.clone());
+                initial_facts.push(row?);
             }
         }
-        initial_rows.sort_unstable();
-        initial_rows.dedup();
+        initial_facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
+        initial_facts.dedup_by(|a, b| a.fact_id == b.fact_id);
     }
+    let initial_rows: Vec<String> = initial_facts.iter().map(|fact| fact.fact_id.clone()).collect();
+    let initial_rows_materialized = initial_facts.len();
     // Fast path: no initial row is incident to ANY edge — the truth of the
     // target surface cannot depend on the graph at all. Zero edges scanned,
     // zero Tarjan work, zero unrelated-graph overhead: exactly the rows of
     // the initial slots, complete, with an empty component.
     if initial_rows.iter().all(|id| !graph.by_endpoint.contains_key(id)) {
-        let mut facts_out: Vec<FactRow> = Vec::new();
-        {
-            let mut initial_list: Vec<FactSlot> = initial_slots.iter().cloned().collect();
-            initial_list.sort_unstable();
-            for slot in &initial_list {
-                for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
-                    facts_out.push(row?);
-                }
-            }
-        }
-        facts_out.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
-        facts_out.dedup_by(|a, b| a.fact_id == b.fact_id);
         return Ok(ClosureResult {
-            facts: facts_out,
+            facts: initial_facts,
             completeness: ResolutionCompleteness::Complete,
             unloaded_neighbors: HashSet::new(),
             component_edges: Vec::new(),
+            measurements: ClosureMeasurements {
+                initial_rows_materialized,
+                ..ClosureMeasurements::default()
+            },
         });
     }
 
@@ -1460,13 +1572,16 @@ pub(crate) fn expand_slots_with_edge_closure(
     // never condensed; depth and breadth caps still govern row loading in
     // the expansion below, not this id-only reachability pass.
     let mut component: HashSet<String> = initial_rows.iter().cloned().collect();
+    let mut component_slots_discovered = 0usize;
     {
         let mut stack: Vec<String> = initial_rows.clone();
         let mut slots_done: HashSet<FactSlot> = HashSet::new();
-        let mut slot_of_stmt = store.conn.prepare_cached(
-            "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1")?;
-        let mut mates_stmt = store.conn.prepare_cached(
-            "SELECT fact_id FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3")?;
+        // Slot resolution and member expansion run entirely against the
+        // cached slot metadata — zero per-node SQL no matter how large the
+        // connected component grows. Initial rows need no lookup at all
+        // (their slots are the fully loaded initial slots), and edge-
+        // discovered nodes are edge-incident by construction, so their
+        // slots are always in the index.
         while let Some(node) = stack.pop() {
             for &idx in graph.by_endpoint.get(node.as_str()).into_iter().flatten() {
                 let edge = &graph.rows[idx];
@@ -1490,28 +1605,35 @@ pub(crate) fn expand_slots_with_edge_closure(
                     }
                 }
             }
-            let slot: Option<FactSlot> = slot_of_stmt
-                .query_row([&node], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-                })
-                .optional()?;
-            if let Some(slot) = slot {
+            if let Some(slot) = graph.slot_by_fact.get(node.as_str()) {
                 if slots_done.insert(slot.clone()) {
-                    let mates: Vec<String> = mates_stmt
-                        .query_map(slot.clone(), |row| row.get::<_, String>(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    for mate in mates {
-                        if component.insert(mate.clone()) {
-                            stack.push(mate);
+                    component_slots_discovered += 1;
+                    if let Some(members) = graph.members_by_slot.get(slot) {
+                        for member in members {
+                            if component.insert(member.fact_id.clone()) {
+                                stack.push(member.fact_id.clone());
+                            }
                         }
                     }
                 }
             }
         }
     }
+    let component_nodes_discovered = component.len();
     // The component-restricted truth-affecting adjacency, exactly mirroring
     // the shape eval_depends uses — depends_on dependent-to-premise,
     // corrects/contradicts symmetric — but only among reachable nodes.
+    // depends_on edges additionally emit directed POTENTIAL-RESTORATION
+    // links to same-value single slot-mates of the premise: eval_depends
+    // routes restored premises through those carriers, condensing genuine
+    // restoration rings into zero-cost SCCs, so a closure that measured
+    // depth over stored edges alone would over-reject by one hop and
+    // degrade ring members full evaluation proves active. The links are
+    // strictly directed dependent-to-carrier, so they never condense
+    // acyclic historical chains — an SCC forms only when the carrier truly
+    // depends back — and eval_depends still recomputes the exact effective
+    // depth over active non-corrected rows, so an over-condensed closure
+    // can never activate what full evaluation degrades.
     let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
     for node in &component {
         for &idx in graph.by_endpoint.get(node.as_str()).into_iter().flatten() {
@@ -1526,6 +1648,39 @@ pub(crate) fn expand_slots_with_edge_closure(
                             .entry(edge.from_fact_id.as_str())
                             .or_default()
                             .push(edge.to_fact_id.as_str());
+                        // Potential-restoration links: same-value single
+                        // mates of the premise, scope-compatible with this
+                        // read — unscoped reads never cross claim lanes,
+                        // scoped reads reach global and exactly-matching
+                        // scoped mates.
+                        if let Some(slot) = graph.slot_by_fact.get(edge.to_fact_id.as_str()) {
+                            if let Some(members) = graph.members_by_slot.get(slot) {
+                                let to_meta = members.iter().find(|m| m.fact_id == edge.to_fact_id);
+                                if let Some(to_meta) = to_meta {
+                                    if to_meta.is_single {
+                                        for mate in members {
+                                            if mate.fact_id == edge.to_fact_id || !mate.is_single {
+                                                continue;
+                                            }
+                                            if mate.object_key != to_meta.object_key {
+                                                continue;
+                                            }
+                                            let scope_compatible = if scope.is_empty() {
+                                                mate.scope.eq_ignore_ascii_case(&to_meta.scope)
+                                            } else {
+                                                mate.scope.is_empty() || mate.scope.eq_ignore_ascii_case(scope)
+                                            };
+                                            if scope_compatible && component.contains(mate.fact_id.as_str()) {
+                                                adjacency
+                                                    .entry(edge.from_fact_id.as_str())
+                                                    .or_default()
+                                                    .push(mate.fact_id.as_str());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 "corrects" | "contradicts" => {
@@ -1641,19 +1796,36 @@ pub(crate) fn expand_slots_with_edge_closure(
             }
             loaded_slots.insert(slot.clone());
             let depth = slot_depth.get(&slot).copied().unwrap_or(0);
-            for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
-                let row = row?;
-                slot_facts.entry(slot.clone()).or_default().push(row.fact_id.clone());
-                if loaded.insert(row.fact_id.clone()) {
-                    depth_of
-                        .entry(row.fact_id.clone())
-                        .and_modify(|d| *d = (*d).min(depth))
-                        .or_insert(depth);
-                    round_new.push(row.fact_id.clone());
-                    if !initial_round {
-                        expansion_loaded += 1;
+            // Round 1 reuses the initial materialization exactly — the
+            // target slots are never scanned twice in one closure.
+            if initial_round {
+                for row in initial_facts.iter().filter(|fact| {
+                    (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str())
+                        == (slot.0.as_str(), slot.1.as_str(), slot.2.as_str())
+                }) {
+                    slot_facts.entry(slot.clone()).or_default().push(row.fact_id.clone());
+                    if loaded.insert(row.fact_id.clone()) {
+                        depth_of
+                            .entry(row.fact_id.clone())
+                            .and_modify(|d| *d = (*d).min(depth))
+                            .or_insert(depth);
+                        round_new.push(row.fact_id.clone());
+                        facts.push(row.clone());
                     }
-                    facts.push(row);
+                }
+            } else {
+                for row in slot_stmt.query_map(slot.clone(), fact_from_row)? {
+                    let row = row?;
+                    slot_facts.entry(slot.clone()).or_default().push(row.fact_id.clone());
+                    if loaded.insert(row.fact_id.clone()) {
+                        depth_of
+                            .entry(row.fact_id.clone())
+                            .and_modify(|d| *d = (*d).min(depth))
+                            .or_insert(depth);
+                        round_new.push(row.fact_id.clone());
+                        expansion_loaded += 1;
+                        facts.push(row);
+                    }
                 }
             }
         }
@@ -1678,9 +1850,13 @@ pub(crate) fn expand_slots_with_edge_closure(
             for neighbor in adjacency.get(fact_id.as_str()).into_iter().flatten() {
                 let next_depth = depth + condensed_step(fact_id, neighbor);
                 if next_depth > super::edges::MAX_EDGE_DEPTH {
-                    if completeness == ResolutionCompleteness::Complete {
-                        completeness = ResolutionCompleteness::DepthExceeded;
-                    }
+                    // Deferred depth rejection: a neighbor rejected at this
+                    // hop may still load through another path — slot-mate
+                    // expansion of a zero-cost ring mate is the load-bearing
+                    // case — so completeness is only downgraded at the very
+                    // end, and only when the rejected neighbor genuinely
+                    // never materialized.
+                    depth_rejected.insert((*neighbor).to_string());
                     unloaded_neighbors.insert((*neighbor).to_string());
                     continue;
                 }
@@ -1751,17 +1927,26 @@ pub(crate) fn expand_slots_with_edge_closure(
     for fact_id in loaded.iter() {
         unloaded_neighbors.remove(fact_id);
     }
+    // Deferred depth accounting: completeness degrades only when some
+    // depth-rejected neighbor never materialized through any other path.
+    if completeness == ResolutionCompleteness::Complete
+        && depth_rejected.iter().any(|id| !loaded.contains(id))
+    {
+        completeness = ResolutionCompleteness::DepthExceeded;
+    }
     facts.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
     facts.dedup_by(|a, b| a.fact_id == b.fact_id);
-    // Every revision-eligible edge incident to the reachable component —
-    // unfiltered by scope applicability: out-of-scope `depends_on` edges of
-    // loaded facts must reach evaluation so their premises classify as
-    // unavailable rather than absent, while edges between two unloaded
-    // component nodes are simply inert extra rows evaluation ignores.
+    // Every revision-eligible edge incident to the LOADED rows — unfiltered
+    // by scope applicability: out-of-scope `depends_on` edges of loaded
+    // facts must reach evaluation so their premises classify as unavailable
+    // rather than absent. Edges between two unloaded component nodes are
+    // strictly inert to evaluation, so they never enter the slice — the
+    // edge count a targeted read pays for is bounded by what it actually
+    // materialized, not by the size of the reachable component.
     let mut component_edges: Vec<usize> = Vec::new();
     {
         let mut seen = HashSet::new();
-        for node in &component {
+        for node in &loaded {
             for &idx in graph.by_endpoint.get(node.as_str()).into_iter().flatten() {
                 if revision_eligible(&graph.rows[idx]) && seen.insert(idx) {
                     component_edges.push(idx);
@@ -1770,7 +1955,17 @@ pub(crate) fn expand_slots_with_edge_closure(
         }
         component_edges.sort_unstable();
     }
-    Ok(ClosureResult { facts, completeness, unloaded_neighbors, component_edges })
+    Ok(ClosureResult {
+        facts,
+        completeness,
+        unloaded_neighbors,
+        component_edges,
+        measurements: ClosureMeasurements {
+            initial_rows_materialized,
+            component_nodes_discovered,
+            component_slots_discovered,
+        },
+    })
 }
 
 pub(crate) fn logical_slot(fact: &FactRow) -> (String, String, String) {

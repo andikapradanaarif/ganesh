@@ -604,6 +604,7 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
             "invalid_items": score.verification.invalid_items,
             "transport_errors": score.verification.total_transport_errors(),
             "citation_transport_errors": score.verification.citation_transport_errors,
+            "transport_affected_references": score.verification.transport_affected_references,
             "adapter_transport_errors": score.verification.adapter_transport_errors,
             "adapter_open_attempts": score.verification.adapter_open_attempts,
             "status": format!("{:?}", score.verification.status()).to_uppercase(),

@@ -553,9 +553,19 @@ fn uncertainty_propagation_visits_each_edge_once() {
     assert_eq!(response.belief_status.as_deref(), Some("needs_recheck"));
     assert_eq!(completeness, ResolutionCompleteness::BreadthExceeded);
     assert_eq!(counters.edge_scans, 1);
-    // Each symmetric edge contributes two adjacency entries, both reachable
-    // from the truncation seed. This also rules out a counter stuck at zero.
-    assert_eq!(counters.uncertainty_edge_visits, 2 * edge_count);
+    // F4 linear-in-loaded-work invariant: uncertainty propagation is
+    // bounded by the edges incident to the MATERIALIZED slice, never the
+    // global graph. The breadth cap admits 257 rows of the 1,101-row chain,
+    // so exactly 257 chain edges are incident to loaded rows — each
+    // contributes two symmetric adjacency entries, both reachable from the
+    // truncation seed, and the deep unloaded chain (whose uncertainty
+    // affects nothing inside the evaluation) is never cascaded through.
+    // This is the honest form of the pre-F4 `2 * edge_count` bound: the
+    // drain stays exactly linear in the edges actually fed to evaluation,
+    // and the exact nonzero count rules out a counter stuck at zero.
+    assert_eq!(counters.component_edges_evaluated, 257, "loaded-slice edges, not the global {edge_count}: {counters:?}");
+    assert_eq!(counters.uncertainty_edge_visits, 2 * counters.component_edges_evaluated);
+    assert!(counters.uncertainty_edge_visits < 2 * edge_count, "bounded strictly below the global graph");
 }
 
 #[test]
@@ -1182,4 +1192,377 @@ fn multi_premise_stale_plus_healthy_and_uncertain_multi_winner_preserves_stale_a
         "full-table staging search agrees: dependent is stale");
     assert_eq!(hit_t.map(|h| h.status.as_str()), Some("active"),
         "full-table staging search agrees: target is active");
+}
+
+
+// ---------- F1 regression suite: higher-layer same-value uncertain dominator ----------
+
+/// F1 fixture: a dependent relying on a temporally superseded global Paris
+/// premise. In staging reads the Paris value lives in two dominance layers
+/// at equal valid time (Jan 3): the healthy unscoped global row (lower
+/// layer) and the scope-exact staging row (strictly higher layer through
+/// the scope-specificity tiebreaker). The staging row is truncation-
+/// uncertain in closure-narrowed reads through its dependency hub fanning
+/// out to `leaves` leaf premises, while complete evaluation resolves it
+/// exactly with the flavor's degradation:
+///   - "stale":      the staging row also depends on a superseded premise
+///   - "revoked":    the staging row also depends on evidence-revoked truth
+///   - "conflicted": a hub-dependent active peer contradicts the staging row
+///
+/// Returns (dependent, premise, staging row).
+fn f1_fixture(store: &mut Store, prefix: &str, flavor: &str, leaves: usize) -> (String, String, String) {
+    imp(store, entry(&format!("{prefix}-batch"), "a", "alpha", "2026-01-01"), "Batch F1 evidence.");
+    let (pid, ptext) = passage(store, &format!("{prefix}-batch"));
+    let subj = format!("{prefix}City");
+    // Global lane: Paris Jan 1 (the premise, temporally superseded by the
+    // Jan 3 global row), London Jan 2 keeping the timeline honest, Paris
+    // Jan 3 — the healthy lower-layer same-value carrier.
+    // No London intermediate: the Jan 3 global Paris row alone temporally
+    // supersedes p1 in the unscoped lane, so the pre-leaf closure is exactly
+    // 6 rows (p1, p3, hi + 2 zoning + hub) and the breadth boundary lands
+    // exactly at the spec'd 250-fits / 251-truncates split.
+    let p1 = write_grounded(store, &format!("{prefix}-p1"), &format!("{prefix}-p1"), &subj, "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(store, &format!("{prefix}-p3"), &format!("{prefix}-p3"), &subj, "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03");
+    // Strictly higher layer in staging reads: scope-exact staging Paris at
+    // the same valid time — the scope-specificity tiebreaker crowns it
+    // over the global row whenever it is not conclusively out.
+    let hi = write_grounded_scoped(store, &format!("{prefix}-hi"), &format!("{prefix}-hi"), &subj, "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "staging");
+    // The dependent relies on the superseded global premise.
+    let d = batch_fact(store, &pid, &ptext, &format!("{prefix}-d"), &format!("{prefix}Dep"), "depends on paris");
+    edge(store, &d, &p1, "depends_on");
+    // Truncation source: the staging row depends on a hub fanning out to
+    // `leaves` leaf premises — wide enough in rows to overflow the closure
+    // breadth budget, small enough in depends-reachable nodes for complete
+    // evaluation to stay exact.
+    // One healthy filler premise padding the pre-leaf closure to exactly 6
+    // rows, so the breadth boundary lands exactly at the spec'd split:
+    // 250 leaves fit (6 + 250 = 256), 251 truncate wholesale.
+    let filler = batch_fact(store, &pid, &ptext, &format!("{prefix}-fill"), &format!("{prefix}Fill"), "filler foundation");
+    edge(store, &hi, &filler, "depends_on");
+    let hub = batch_fact(store, &pid, &ptext, &format!("{prefix}-hub"), &format!("{prefix}Hub"), "hub foundation");
+    edge(store, &hi, &hub, "depends_on");
+    for i in 0..leaves {
+        let name = format!("{prefix}Leaf{i}");
+        let leaf = batch_fact(store, &pid, &ptext, &format!("{prefix}-x{i}"), &name, "leaf foundation");
+        edge(store, &hub, &leaf, "depends_on");
+    }
+    match flavor {
+        "stale" => {
+            // The staging row depends on a premise conclusively superseded
+            // in every read: zoning industrial Jan 1 overridden by zoning
+            // commercial Jan 2 in the same unscoped lane.
+            let sp = write_grounded(store, &format!("{prefix}-sp"), &format!("{prefix}-sp"), &subj, "zoning", "industrial",
+                "single", "2026-01-01", "2026-01-01");
+            write_grounded(store, &format!("{prefix}-sp2"), &format!("{prefix}-sp2"), &subj, "zoning", "commercial",
+                "single", "2026-01-02", "2026-01-02");
+            edge(store, &hi, &sp, "depends_on");
+        }
+        "revoked" => {
+            // The staging row depends on truth whose evidence revision is
+            // revoked — conclusively dead in every read.
+            let q = write_grounded(store, &format!("{prefix}-q"), &format!("{prefix}-q"), &subj, "zoning", "industrial",
+                "single", "2026-01-01", "2026-01-01");
+            edge(store, &hi, &q, "depends_on");
+            revoke(store, &format!("{prefix}-q"), "alpha").unwrap();
+        }
+        "conflicted" => {
+            // A peer contradicts the staging row. The peer depends on the
+            // same hub, so the contradiction itself is truncation-sensitive:
+            // closure-narrowed reads cannot confirm it (the peer is
+            // uncertain), complete evaluation proves it exactly.
+            let c = batch_fact(store, &pid, &ptext, &format!("{prefix}-c"), &format!("{prefix}Contra"), "contradicting claim");
+            edge(store, &c, &hi, "contradicts");
+            edge(store, &c, &hub, "depends_on");
+        }
+        other => panic!("unknown flavor {other}"),
+    }
+    (d, p1, hi)
+}
+
+/// F1 core matrix: a truncation-uncertain same-value row in a STRICTLY
+/// HIGHER dominance layer must never leave the dependent active — in
+/// complete evaluation it displaces the healthy lower-layer fallback and
+/// drags its degraded quality into the restoration, so the truncated read
+/// is genuinely unverifiable: fail-closed `needs_recheck` on every
+/// targeted surface, while the prod read never sees the scoped row at all
+/// and stays exactly active.
+#[test]
+fn same_value_uncertain_higher_layer_does_not_resurrect_dependent() {
+    for flavor in ["stale", "revoked", "conflicted"] {
+        let (_dir, mut store) = test_store();
+        let prefix = format!("f1{}", &flavor[..3]);
+        let (d, _p1, _hi) = f1_fixture(&mut store, &prefix, flavor, 260);
+        let as_of = "2026-02-15";
+
+        // Complete evaluation in staging: the higher row is degraded but
+        // never corrected, so it stays in the arrangement, displaces the
+        // healthy global fallback and degrades the dependent — NEVER active.
+        let rows = search_facts(&store, &projects(), &format!("{prefix}Dep"), as_of, "staging", true, 50).unwrap();
+        let hit = rows.facts.iter().find(|h| h.fact_id == d);
+        assert!(hit.is_none_or(|h| h.status != "active"),
+            "{flavor}: complete staging evaluation never shows the dependent active: {:?}",
+            hit.map(|h| h.status.as_str()));
+
+        // Truncated targeted explain: fail-closed unverifiable, NEVER the
+        // pre-fix resurrection to active.
+        assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "needs_recheck",
+            "{flavor}: truncated staging explain fails closed, never active");
+
+        // Default (unscoped) profile of the dependent's subject: the
+        // truncated truth never surfaces as inspectable profile content.
+        let prof = profile::build_entity_profiles(&store, &projects(), &format!("{prefix}Dep"), as_of, "staging", false, 80).unwrap();
+        assert_eq!(prof.status, "insufficient_context",
+            "{flavor}: truncated staging profile never reports ok");
+        let item = prof.entity_profiles.iter().flat_map(|e| &e.categories).flat_map(|c| &c.items)
+            .find(|i| i.fact_id == d);
+        assert!(item.is_none(), "{flavor}: dependent never surfaces as profile truth");
+
+        // Prod control: the scoped higher layer is invisible in prod reads,
+        // so the healthy global restoration stands conclusively — exactly
+        // active on every surface.
+        assert_eq!(scoped_explain_status(&store, &d, as_of, "prod"), "active",
+            "{flavor}: prod explain is exactly active");
+        let prod_rows = search_facts(&store, &projects(), &format!("{prefix}Dep"), as_of, "prod", true, 50).unwrap();
+        let prod_hit = prod_rows.facts.iter().find(|h| h.fact_id == d);
+        assert_eq!(prod_hit.map(|h| h.status.as_str()), Some("active"),
+            "{flavor}: prod search reports the dependent active");
+    }
+}
+
+/// F1 breadth boundary: the exact leaf count governs whether the closure
+/// truncates at all. Below the boundary the targeted read is EXACT — the
+/// dependent degrades to the same status complete evaluation computes —
+/// while at and above the boundary the read must fail closed into
+/// needs_recheck, never active.
+#[test]
+fn same_value_higher_layer_breadth_boundary_exactness() {
+    // Probe-pinned boundary for this fixture shape: 250 leaves fits the
+    // closure breadth budget, 251 overflows it.
+    for (leaves, expect_exact) in [(250usize, true), (251, false)] {
+        let (_dir, mut store) = test_store();
+        let prefix = format!("f1b{leaves}");
+        let (d, _p1, _hi) = f1_fixture(&mut store, &prefix, "stale", leaves);
+        let as_of = "2026-02-15";
+        // Complete evaluation is the exactness oracle: degraded, never active.
+        let rows = search_facts(&store, &projects(), &format!("{prefix}Dep"), as_of, "staging", true, 50).unwrap();
+        let hit = rows.facts.iter().find(|h| h.fact_id == d);
+        let complete_status = hit.map(|h| h.status.as_str());
+        assert!(complete_status.is_some_and(|s| s != "active"),
+            "leaves={leaves}: complete evaluation degraded: {complete_status:?}");
+        let targeted = scoped_explain_status(&store, &d, as_of, "staging");
+        if expect_exact {
+            assert_eq!(targeted, complete_status.unwrap(),
+                "leaves={leaves}: untruncated closure is exact, matching complete evaluation");
+        } else {
+            assert_eq!(targeted, "needs_recheck",
+                "leaves={leaves}: truncated closure fails closed, never active");
+        }
+    }
+}
+
+/// F1 positive control: an uncertain same-value row TIED in the winning
+/// layer alongside a healthy surviving co-winner is genuinely insulated —
+/// best-of restoration tie — the dependent stays exactly active. Same
+/// shape as the higher-layer fixture but the uncertain row is UNSCOPED,
+/// sharing the winning layer with the healthy carrier.
+#[test]
+fn same_value_uncertain_same_layer_twin_stays_insulated() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, entry("f1c-batch", "a", "alpha", "2026-01-01"), "Batch F1 control evidence.");
+    let (pid, ptext) = passage(&store, "f1c-batch");
+    let p1 = write_grounded(&mut store, "f1c-p1", "f1c-p1", "F1CCity", "lives_in", "Paris",
+        "single", "2026-01-01", "2026-01-01");
+    write_grounded(&mut store, "f1c-p2", "f1c-p2", "F1CCity", "lives_in", "London",
+        "single", "2026-01-02", "2026-01-02");
+    // Two tied same-layer carriers of the Paris value at Jan 3: one healthy
+    // dependency-free, one truncated-uncertain through the hub. Both ride
+    // in case-variant scope lanes ("staging" / "STAGING"), so write-time
+    // temporal supersession never orders them (claim lanes are
+    // case-sensitive) while the staging read treats both as scope-exact
+    // (read-time scope matching is case-insensitive) — equal valid time,
+    // equal authority, equal scope specificity: the SAME dominance layer.
+    write_grounded_scoped(&mut store, "f1c-wa", "f1c-wa", "F1CCity", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "staging");
+    let wb = write_grounded_scoped(&mut store, "f1c-wb", "f1c-wb", "F1CCity", "lives_in", "Paris",
+        "single", "2026-01-03", "2026-01-03", "STAGING");
+    let d = batch_fact(&mut store, &pid, &ptext, "f1c-d", "F1CDep", "depends on paris");
+    edge(&mut store, &d, &p1, "depends_on");
+    let hub = batch_fact(&mut store, &pid, &ptext, "f1c-hub", "F1CHub", "hub foundation");
+    edge(&mut store, &wb, &hub, "depends_on");
+    for i in 0..260 {
+        let name = format!("F1CLeaf{i}");
+        let leaf = batch_fact(&mut store, &pid, &ptext, &format!("f1c-x{i}"), &name, "leaf foundation");
+        edge(&mut store, &hub, &leaf, "depends_on");
+    }
+    let as_of = "2026-02-15";
+    assert_eq!(scoped_explain_status(&store, &d, as_of, "staging"), "active",
+        "healthy same-layer co-winner insulates the uncertain twin — exactly active");
+}
+
+/// F1 firing-condition controls over a conclusively stale fallback
+/// (current_positive == false): a different-value uncertain higher row can
+/// never flip the already-negative restoration, so the dependent keeps its
+/// conclusive stale_dependency; a same-value uncertain higher row is the
+/// ONLY possible carrier, so the dependent is genuinely unverifiable.
+#[test]
+fn uncertain_higher_layer_over_dead_fallback_firing_matrix() {
+    for flavor in ["different", "same"] {
+        let (_dir, mut store) = test_store();
+        imp(&mut store, entry("f1m-batch", "a", "alpha", "2026-01-01"), "Batch F1 matrix evidence.");
+        let (pid, ptext) = passage(&store, "f1m-batch");
+        let subj = format!("F1M{flavor}City");
+        // The premise value is carried by NO healthy row: global Paris
+        // Jan 1 is temporally superseded by global London Jan 2 — the live
+        // global tip DIFFERS from the premise, so the restoration is
+        // conclusively negative regardless of the uncertain layer.
+        let p1 = write_grounded(&mut store, "f1m-p1", &format!("f1m-p1-{flavor}"), &subj, "lives_in", "Paris",
+            "single", "2026-01-01", "2026-01-01");
+        write_grounded(&mut store, "f1m-p2", &format!("f1m-p2-{flavor}"), &subj, "lives_in", "London",
+            "single", "2026-01-02", "2026-01-02");
+        // Strictly higher layer in staging reads: scope-exact staging row
+        // at Jan 3 — value Paris for "same", Berlin for "different" —
+        // truncation-uncertain through the hub.
+        let higher_value = if flavor == "same" { "Paris" } else { "Berlin" };
+        let hi = write_grounded_scoped(&mut store, "f1m-hi", &format!("f1m-hi-{flavor}"), &subj, "lives_in", higher_value,
+            "single", "2026-01-03", "2026-01-03", "staging");
+        let d = batch_fact(&mut store, &pid, &ptext, &format!("f1m-d-{flavor}"), &format!("F1M{flavor}Dep"), "depends on paris");
+        edge(&mut store, &d, &p1, "depends_on");
+        let hub = batch_fact(&mut store, &pid, &ptext, &format!("f1m-hub-{flavor}"), &format!("F1M{flavor}Hub"), "hub foundation");
+        edge(&mut store, &hi, &hub, "depends_on");
+        for i in 0..260 {
+            let name = format!("F1M{flavor}Leaf{i}");
+            let leaf = batch_fact(&mut store, &pid, &ptext, &format!("f1m-{flavor}-x{i}"), &name, "leaf foundation");
+            edge(&mut store, &hub, &leaf, "depends_on");
+        }
+        let as_of = "2026-02-15";
+        let targeted = scoped_explain_status(&store, &d, as_of, "staging");
+        if flavor == "different" {
+            assert_eq!(targeted, "stale_dependency",
+                "different-value uncertain over dead fallback: conclusive staleness survives");
+        } else {
+            assert_eq!(targeted, "needs_recheck",
+                "same-value uncertain as the only possible carrier: genuinely unverifiable");
+        }
+    }
+}
+
+
+// ---------- F3/F4/F6 deterministic counter and performance guards ----------
+
+/// F3+F4+F6 counter guard: an isolated explain inside a 4,000-unrelated-
+/// edge store must perform strictly component-bounded work — warm cache hit
+/// (zero scans, zero rows materialized), zero component edges, zero
+/// diagnostic edges, exactly one initial row, and structurally zero
+/// per-node slot queries.
+#[test]
+fn isolated_explain_counter_guard_in_4000_edge_store() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cg-batch", "a", "alpha", "2026-01-01"), "Batch counter guard notes.");
+    let (pid, ptext) = passage(&store, "cg-batch");
+    // 4,000 unrelated edges in one long correction chain: the global graph
+    // the isolated read must never scan, index, or diagnose against.
+    let mut prev: Option<String> = None;
+    for i in 0..4_001 {
+        let name = format!("CgNoise{i}");
+        let node = batch_fact(&mut store, &pid, &ptext, &format!("cg-n{i}"), &name, "noise claim");
+        if let Some(p) = &prev {
+            edge(&mut store, &node, p, "corrects");
+        }
+        prev = Some(node);
+    }
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM fact_edges"), 4000);
+    let target = batch_fact(&mut store, &pid, &ptext, "cg-t", "CgTarget", "isolated truth");
+
+    let req = || crate::facts::explain::ExplainRequest {
+        fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    // Cold read primes the cache; the warm read is the measured surface.
+    let (_r, cold_counters, _c) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
+    assert!(cold_counters.edge_rows_materialized > 0, "cold read materializes the graph");
+    assert_eq!(cold_counters.cached_edge_rows, 4000, "the cached graph holds the whole table");
+    let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
+    assert_eq!(counters.edge_scans, 0, "warm explain: zero edge scans, cache hit");
+    assert_eq!(counters.edge_rows_materialized, 0, "warm explain: zero rows materialized");
+    assert_eq!(counters.cached_edge_rows, 4000, "warm explain still sees the cached graph size");
+    assert_eq!(counters.component_edges_evaluated, 0, "isolated target: zero component edges");
+    assert_eq!(counters.diagnostic_edges_examined, 0, "isolated target: zero diagnostic edges despite 4,000 unrelated");
+    assert_eq!(counters.initial_rows_materialized, 1, "exactly the target row materializes initially");
+    assert_eq!(counters.slot_lookup_queries, 0, "slot-indexed discovery: zero per-node slot lookups");
+    assert_eq!(counters.slot_member_queries, 0, "slot-indexed discovery: zero per-node member queries");
+}
+
+/// F4 counter guard on wide and deep truncation shapes: per-node slot
+/// queries are structurally zero and the evaluated edge slice is bounded by
+/// the materialized rows' incident edges — never the global edge count.
+#[test]
+fn truncated_closure_counter_guard_hub_and_chain() {
+    // Shape 1: 300-wide correction hub truncating against the breadth cap.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("wh-batch", "a", "alpha", "2026-01-01"), "Batch wide hub notes.");
+    let (pid, ptext) = passage(&store, "wh-batch");
+    let target = batch_fact(&mut store, &pid, &ptext, "wh-t", "WhTarget", "contested target");
+    for i in 0..300 {
+        let name = format!("WhCorr{i}");
+        let corrector = batch_fact(&mut store, &pid, &ptext, &format!("wh-c{i}"), &name, "replacement claim");
+        edge(&mut store, &corrector, &target, "corrects");
+    }
+    let req = || crate::facts::explain::ExplainRequest {
+        fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    let _cold = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
+    let (_response, counters, _completeness) = crate::facts::explain::explain_fact_counted(&store, &projects(), &req()).unwrap();
+    assert_eq!(counters.slot_lookup_queries, 0, "hub: zero per-node slot lookups");
+    assert_eq!(counters.slot_member_queries, 0, "hub: zero per-node member queries");
+    assert_eq!(counters.edge_scans, 0, "hub: warm cache hit");
+    // The evaluated slice is bounded by what the closure materialized —
+    // the breadth cap keeps it far below any unbounded scan, and every
+    // evaluated edge is incident to a loaded row.
+    // Wholesale breadth rejection: the 300-wide single frontier never
+    // materializes (rows == 1 — only the target), and the evaluated slice
+    // is exactly the 300 correction edges incident to that one loaded row —
+    // the fail-closed correction surface evaluation genuinely needs, never
+    // amplified by per-node expansion or unrelated graph structure.
+    assert_eq!(counters.truth_rows_loaded, 1, "hub: wholesale breadth rejection materializes only the target");
+    assert_eq!(counters.component_edges_evaluated, 300,
+        "hub: evaluated slice exactly the loaded row's incident edges: {counters:?}");
+
+    // Shape 2: 4,000-node connected correction chain — the closure
+    // truncates long before the far end, so the evaluated slice never
+    // approaches 4,000.
+    let (_d2, mut store2) = test_store();
+    imp(&mut store2, entry("cc-batch", "a", "alpha", "2026-01-01"), "Batch correction chain notes.");
+    let (pid2, ptext2) = passage(&store2, "cc-batch");
+    let mut prev: Option<String> = None;
+    let mut chain_head = String::new();
+    for i in 0..4_001 {
+        let name = format!("CcNode{i}");
+        let node = batch_fact(&mut store2, &pid2, &ptext2, &format!("cc-n{i}"), &name, "chain claim");
+        if i == 0 {
+            chain_head = node.clone();
+        }
+        if let Some(p) = &prev {
+            edge(&mut store2, &node, p, "corrects");
+        }
+        prev = Some(node);
+    }
+    assert_eq!(count(&store2, "SELECT COUNT(*) FROM fact_edges"), 4000);
+    let req2 = || crate::facts::explain::ExplainRequest {
+        fact_id: Some(chain_head.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-01-15".into()), scope: None,
+    };
+    let _cold2 = crate::facts::explain::explain_fact_counted(&store2, &projects(), &req2()).unwrap();
+    let (_r2, counters2, _c2) = crate::facts::explain::explain_fact_counted(&store2, &projects(), &req2()).unwrap();
+    assert_eq!(counters2.slot_lookup_queries, 0, "chain: zero per-node slot lookups");
+    assert_eq!(counters2.slot_member_queries, 0, "chain: zero per-node member queries");
+    // The truncated chain materializes 257 rows at the breadth cap, and
+    // the evaluated slice is exactly their 257 incident chain edges —
+    // linear in the materialized slice, never the global 4,000.
+    assert_eq!(counters2.truth_rows_loaded, 257, "chain: breadth-capped materialization");
+    assert_eq!(counters2.component_edges_evaluated, 257,
+        "chain: evaluated slice bounded by the materialized rows' incidence, not the global 4,000: {counters2:?}");
 }
