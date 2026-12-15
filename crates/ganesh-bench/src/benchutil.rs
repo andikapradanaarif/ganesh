@@ -745,6 +745,105 @@ pub(crate) fn bridge_fact_citations(cache: &mut CitationCache<'_>, response: &Va
     (out, checked, ok)
 }
 
+
+/// Everything the consolidated mode-2 retrieval bundle produces for one
+/// question, shared verbatim by locomo and longmemeval. Timing fields are the
+/// pure endpoint latencies (benchmark-side citation auditing excluded by
+/// construction); `cites_*` are the audit counts the caller folds into its
+/// own totals.
+pub(crate) struct ConsolidatedRetrieval {
+    pub resp: Value,
+    pub resp_valid: bool,
+    pub facts_resp: Option<Value>,
+    pub facts_valid: bool,
+    pub profile_resp: Option<Value>,
+    pub compacted: Option<Compaction>,
+    pub profile_valid: bool,
+    pub profile_gated_in: bool,
+    pub bundle_ms: f64,
+    pub passage_ms: f64,
+    pub fact_ms: Option<f64>,
+    pub profile_ms: Option<f64>,
+    pub cites_checked: usize,
+    pub cites_ok: usize,
+}
+
+/// The consolidated-arm retrieval pipeline, one source of truth for both
+/// multi-session benchmarks: soft passage search, optional strict facts
+/// search, intent-gated entity-profile fetch, exactly-once compaction against
+/// the same facts array the reader sees, and fact-citation bridging into the
+/// soft response. Behavior is bit-for-bit the previously duplicated inline
+/// blocks; every verification flows through the caller's citation cache.
+pub(crate) fn consolidated_retrieval(
+    rest: &str,
+    cache: &mut CitationCache<'_>,
+    consolidate_profile_facts: bool,
+    question: &str,
+    top_k: usize,
+    as_of: Option<&str>,
+    compaction: &mut ProfileCompactionTotals,
+) -> ConsolidatedRetrieval {
+    let mut cites_checked = 0;
+    let mut cites_ok = 0;
+    let mut bundle_ms = 0.0f64;
+    let t = std::time::Instant::now();
+    let resp = search_soft(rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), as_of, true);
+    let passage_ms = t.elapsed().as_secs_f64() * 1000.0;
+    bundle_ms += passage_ms;
+    let resp_verif = verify_citations(cache, &resp);
+    cites_checked += resp_verif.references_checked;
+    cites_ok += resp_verif.references_verified;
+    let resp_status = resp["status"].as_str().unwrap_or("error");
+    let resp_valid = retrieval_valid(resp_status, &resp_verif);
+    let mut fact_verif = EvidenceVerification::default();
+    let facts_resp = if consolidate_profile_facts {
+        let tf = std::time::Instant::now();
+        let fr = facts_search(rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), as_of);
+        let ms = tf.elapsed().as_secs_f64() * 1000.0;
+        bundle_ms += ms;
+        fact_verif = verify_fact_citations(cache, &fr);
+        cites_checked += fact_verif.references_checked;
+        cites_ok += fact_verif.references_verified;
+        Some((fr, ms))
+    } else { None };
+    let fact_ms = facts_resp.as_ref().map(|(_, ms)| *ms);
+    let facts_resp = facts_resp.map(|(fr, _)| fr);
+    let facts_valid = facts_resp.as_ref().map(|fr| retrieval_valid(fr["status"].as_str().unwrap_or("error"), &fact_verif)).unwrap_or(true);
+    // Profile attachment is intent-gated: aggregate questions (list/count,
+    // comparison, preference, current state) gain a cross-session supplement,
+    // while narrow single/temporal lookups skip the endpoint entirely so
+    // profiles cannot dilute one concrete passage detail.
+    let profile_gated_in = consolidate_profile_facts && ganesh_core::search::plan::should_attach_entity_profile(question);
+    let mut profile_ms = None;
+    let (profile_resp, profile_valid) = if profile_gated_in {
+        let tp = std::time::Instant::now();
+        let pr = facts_profile(rest, "owner-key", question, as_of, 80);
+        let ms = tp.elapsed().as_secs_f64() * 1000.0;
+        profile_ms = Some(ms);
+        bundle_ms += ms;
+        let pv = verify_profile_citations(cache, &pr);
+        cites_checked += pv.references_checked;
+        cites_ok += pv.references_verified;
+        let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pv.is_valid();
+        (Some(pr), valid)
+    } else { (None, true) };
+    // Compaction runs exactly ONCE per question against the same facts array
+    // the reader sees; the compacted vector is reused verbatim for
+    // instrumentation and both reader payloads.
+    let compacted = profile_resp.as_ref().map(|pr| compact_entity_profiles(pr, PROFILE_COMPACTION_BUDGET, facts_resp.as_ref()));
+    if let (Some(pr), Some(c)) = (profile_resp.as_ref(), compacted.as_ref()) {
+        compaction.record_compacted(cache, pr, c);
+    }
+    let (resp, bc, bo) = bridge_fact_citations(cache, &resp, facts_resp.as_ref());
+    cites_checked += bc;
+    cites_ok += bo;
+    ConsolidatedRetrieval {
+        resp, resp_valid, facts_resp, facts_valid, profile_resp, compacted,
+        profile_valid, profile_gated_in, bundle_ms, passage_ms, fact_ms, profile_ms,
+        cites_checked, cites_ok,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

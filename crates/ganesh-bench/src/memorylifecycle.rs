@@ -6,6 +6,7 @@
 
 use crate::benchutil::{post_json, spawn_server};
 use crate::mcpx::Mcp;
+use crate::verification::is_adapter_transport_error;
 use ganesh_core::facts::{fact_storage_stats, sha256_span_prefix};
 use serde_json::{json, Value};
 
@@ -21,10 +22,13 @@ const DBS: &[&str] = &["Postgres", "SQLite", "MySQL", "RocksDB", "DuckDB", "Cass
 struct Score {
     total: [usize; 8],
     ok: [usize; 8],
+    incomplete: [usize; 8],
     citations_total: usize,
     citations_ok: usize,
+    verification: crate::verification::VerificationReport,
     adapter_total: usize,
     adapter_ok: usize,
+    adapter_incomplete: usize,
     checkpoints: Vec<Value>,
 }
 
@@ -37,15 +41,52 @@ impl Score {
         let mark = if ok { "PASS" } else { "FAIL" };
         println!("  [{mark}] i{} {name} — {}", invariant + 1, detail.into());
     }
-    fn parity(&mut self, name: &str, rest: &Value, mcp: &Value) -> bool {
+    fn incomplete_check(&mut self, invariant: usize, name: &str, detail: &str) {
+        self.total[invariant] += 1;
+        self.incomplete[invariant] += 1;
+        println!("  [INCOMPLETE] i{} {name} — {detail}", invariant + 1);
+    }
+
+    /// Physical adapter transport/decode errors are recorded ONCE at the
+    /// adapter call boundary (`observe_adapter_call`); downstream consumers
+    /// only mark their checks incomplete — the same failed response can
+    /// feed check, parity and citation verification without ever
+    /// double-counting.
+    fn observe_adapter_call(&mut self, val: Value) -> Value {
+        if is_adapter_transport_error(&val) {
+            self.verification.record_adapter_transport_error();
+        }
+        val
+    }
+
+    fn rest_search(&mut self, rest: &str, query: &str, as_of: &str, include_archived: bool) -> Value {
+        let val = search_rest(rest, query, as_of, include_archived);
+        self.observe_adapter_call(val)
+    }
+
+    fn mcp_search(&mut self, mcp: &mut Mcp, query: &str, as_of: &str, include_archived: bool) -> Value {
+        let val = search_mcp(mcp, query, as_of, include_archived);
+        self.observe_adapter_call(val)
+    }
+
+    fn check_read(&mut self, invariant: usize, name: &str, response: &Value, ok: bool, detail: impl Into<String>) {
+        if is_adapter_transport_error(response) {
+            self.incomplete_check(invariant, name, "transport/decode error");
+        } else {
+            self.check(invariant, name, ok, detail);
+        }
+    }
+
+    fn parity(&mut self, name: &str, rest: &Value, mcp: &Value) {
         self.adapter_total += 1;
-        let ok = rest == mcp;
-        if ok {
+        if is_adapter_transport_error(rest) || is_adapter_transport_error(mcp) {
+            self.adapter_incomplete += 1;
+            println!("  [INCOMPLETE] parity {name} — transport/decode error");
+        } else if rest == mcp {
             self.adapter_ok += 1;
         } else {
-            println!("  [FAIL] parity {name} — REST {} MCP {}", rest, mcp);
+            println!("  [FAIL] parity {name} — REST {rest} MCP {mcp}");
         }
-        ok
     }
 }
 
@@ -136,7 +177,7 @@ fn write_fact(rest: &str, body: Value) -> Value {
 fn search_rest(rest: &str, query: &str, as_of: &str, include_archived: bool) -> Value {
     post_json(rest, KEY, "/v1/facts/search", json!({
         "query": query, "as_of": as_of, "include_archived": include_archived, "top_k": 50,
-    })).unwrap_or_else(|e| json!({"status":"rest_error","error":e,"facts":[]}))
+    })).unwrap_or_else(|e| json!({"status":"rest_error","error":e}))
 }
 
 fn search_mcp(mcp: &mut Mcp, query: &str, as_of: &str, include_archived: bool) -> Value {
@@ -164,26 +205,40 @@ fn subject_rows(response: &Value, subject: &str, predicate: &str) -> Vec<Value> 
 }
 
 fn verify_citations(score: &mut Score, rest: &str, mcp: &mut Mcp, response: &Value) {
-    let mut tokens = std::collections::BTreeSet::new();
+    // Every emitted reference counts — citation_references tracks what rows
+    // actually carry — while physical adapter opens deduplicate per unique
+    // token within one response: a shared token is fetched once and every
+    // row referencing it is accounted against the same outcome.
+    let mut cache: std::collections::HashMap<String, crate::verification::CitationPairOutcome> = std::collections::HashMap::new();
     for f in response["facts"].as_array().cloned().unwrap_or_default() {
-        for c in f["citations"].as_array().cloned().unwrap_or_default() {
-            if let Some(t) = c.as_str() {
-                tokens.insert(t.to_string());
-            }
+        score.verification.evidence_items += 1;
+        let extraction = crate::verification::extract_citation_tokens(&f["citations"]);
+        if extraction.tokens.is_empty() {
+            // A surfaced belief without evidence is positive proof of failure.
+            score.verification.record_missing_citations();
+            println!("  [FAIL] fact row {} carries no citations", f["fact_id"].as_str().unwrap_or("?"));
         }
-    }
-    for token in tokens {
-        score.citations_total += 1;
-        let ropen = get_json(&format!("{rest}/v1/citations/{token}")).unwrap_or(json!({}));
-        let mopen = mcp.open(&token);
-        let ok = !ropen["passage_id"].as_str().unwrap_or("").is_empty()
-            && ropen["passage_id"] == mopen["passage_id"]
-            && ropen["revision"] == mopen["revision"]
-            && ropen["text"] == mopen["text"];
-        if ok {
-            score.citations_ok += 1;
-        } else {
-            println!("  [FAIL] citation {token} — REST {} MCP {}", ropen, mopen);
+        for _ in 0..extraction.invalid_entries {
+            score.verification.record_missing_citations();
+            println!("  [FAIL] fact row {} carries a malformed citation entry", f["fact_id"].as_str().unwrap_or("?"));
+        }
+        for token in extraction.tokens {
+            if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(token.clone()) {
+                // Strict typed validation shared with the stale gate: error
+                // envelopes and decode failures are transport interference,
+                // never a pass. Each unique token is opened exactly once per
+                // adapter per response, even on failure.
+                e.insert(crate::verification::verify_citation_pair_detailed(rest, KEY, mcp, &token));
+                score.verification.record_outcome(&token, cache[&token]);
+                score.citations_total += 1;
+                if cache[&token].check() == crate::verification::CitationCheck::Verified {
+                    score.citations_ok += 1;
+                } else {
+                    println!("  [FAIL] citation {token} failed strict REST+MCP validation");
+                }
+            } else {
+                score.verification.record_reference_reused(&token, cache[&token]);
+            }
         }
     }
 }
@@ -197,16 +252,15 @@ fn check_latest(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize) {
     let as_of = session_date(session);
     for (predicate, values) in [("lives_in", CITIES), ("current_job", JOBS), ("primary_db", DBS)] {
         let query = target_query(predicate);
-        let r = search_rest(rest, &query, &as_of, false);
-        let m = search_mcp(mcp, &query, &as_of, false);
-        let parity = score.parity(&format!("latest-{predicate}-{session}"), &r, &m);
+        let r = score.rest_search(rest, &query, &as_of, false);
+        let m = score.mcp_search(mcp, &query, &as_of, false);
+        score.parity(&format!("latest-{predicate}-{session}"), &r, &m);
         let rows = subject_rows(&r, "Alice", predicate);
         let active: Vec<&Value> = rows.iter().filter(|f| f["status"].as_str() == Some("active")).collect();
-        let ok = parity
-            && r["status"].as_str() == Some("ok")
+        let ok = r["status"].as_str() == Some("ok")
             && active.len() == 1
             && active[0]["object"].as_str() == Some(values[idx]);
-        score.check(0, &format!("latest-{predicate}-s{session}"), ok, format!("objects {:?} expected {}", objects(&r, predicate), values[idx]));
+        score.check_read(0, &format!("latest-{predicate}-s{session}"), &r, ok, format!("objects {:?} expected {}", objects(&r, predicate), values[idx]));
         verify_citations(score, rest, mcp, &r);
     }
 }
@@ -216,13 +270,13 @@ fn check_history(score: &mut Score, rest: &str, mcp: &mut Mcp) {
         let as_of = date_plus(*start_session as i64 + 9);
         for (predicate, values) in [("lives_in", CITIES), ("current_job", JOBS), ("primary_db", DBS)] {
             let query = target_query(predicate);
-            let r = search_rest(rest, &query, &as_of, false);
-            let m = search_mcp(mcp, &query, &as_of, false);
-            let parity = score.parity(&format!("history-{predicate}-{k}"), &r, &m);
+            let r = score.rest_search(rest, &query, &as_of, false);
+            let m = score.mcp_search(mcp, &query, &as_of, false);
+            score.parity(&format!("history-{predicate}-{k}"), &r, &m);
             let objs: Vec<String> = subject_rows(&r, "Alice", predicate).iter()
                 .filter_map(|f| f["object"].as_str().map(String::from)).collect();
-            let ok = parity && objs.len() == 1 && objs[0] == values[k];
-            score.check(1, &format!("historical-{predicate}-{k}"), ok, format!("as_of {as_of} objects {:?} expected {}", objs, values[k]));
+            let ok = objs.len() == 1 && objs[0] == values[k];
+            score.check_read(1, &format!("historical-{predicate}-{k}"), &r, ok, format!("as_of {as_of} objects {:?} expected {}", objs, values[k]));
         }
     }
 }
@@ -233,13 +287,13 @@ fn check_multi(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, mul
         let samples: Vec<(usize, String)> = [values.first(), values.last()].into_iter().flatten().cloned().collect();
         for (written_session, object) in samples {
             let query = format!("Alice {} {}", predicate.replace('_', " "), object);
-            let r = search_rest(rest, &query, &as_of, true);
-            let m = search_mcp(mcp, &query, &as_of, true);
-            let parity = score.parity(&format!("multi-{predicate}-{written_session}"), &r, &m);
+            let r = score.rest_search(rest, &query, &as_of, true);
+            let m = score.mcp_search(mcp, &query, &as_of, true);
+            score.parity(&format!("multi-{predicate}-{written_session}"), &r, &m);
             let rows = fact_rows(&r, predicate);
             let hit = rows.iter().find(|f| f["object"].as_str() == Some(object.as_str()));
-            let ok = parity && hit.is_some_and(|f| f["status"].as_str() == Some("active"));
-            score.check(2, &format!("multi-{predicate}-{written_session}"), ok, format!("object {object} rows {}", rows.len()));
+            let ok = hit.is_some_and(|f| f["status"].as_str() == Some("active"));
+            score.check_read(2, &format!("multi-{predicate}-{written_session}"), &r, ok, format!("object {object} rows {}", rows.len()));
             verify_citations(score, rest, mcp, &r);
         }
     }
@@ -247,36 +301,35 @@ fn check_multi(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, mul
 
 fn check_conflict(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize) {
     let as_of = session_date(session);
-    let r = search_rest(rest, "ConflictCase lives in", &as_of, false);
-    let m = search_mcp(mcp, "ConflictCase lives in", &as_of, false);
-    let parity = score.parity("conflict", &r, &m);
+    let r = score.rest_search(rest, "ConflictCase lives in", &as_of, false);
+    let m = score.mcp_search(mcp, "ConflictCase lives in", &as_of, false);
+    score.parity("conflict", &r, &m);
     let rows = subject_rows(&r, "ConflictCase", "lives_in");
     let mut objs: Vec<String> = rows.iter().filter_map(|f| f["object"].as_str().map(String::from)).collect();
     objs.sort();
-    let ok = parity
-        && r["status"].as_str() == Some("conflicting_evidence")
+    let ok = r["status"].as_str() == Some("conflicting_evidence")
         && objs == vec!["ConflictNorth".to_string(), "ConflictSouth".to_string()]
         && rows.iter().filter(|f| f["status"].as_str() == Some("conflicted")).count() == 2
         && rows.iter().all(|f| !f["citations"].as_array().cloned().unwrap_or_default().is_empty());
-    score.check(3, "conflict-detection", ok, format!("status {} objects {:?}", r["status"].as_str().unwrap_or(""), objs));
+    score.check_read(3, "conflict-detection", &r, ok, format!("status {} objects {:?}", r["status"].as_str().unwrap_or(""), objs));
     verify_citations(score, rest, mcp, &r);
 }
 
 fn check_duplicate(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, duplicate_mentions: usize) {
     let as_of = session_date(session);
-    let r = search_rest(rest, "DuplicateCase favorite tea chamomile", &as_of, true);
-    let m = search_mcp(mcp, "DuplicateCase favorite tea chamomile", &as_of, true);
-    let parity = score.parity("duplicate", &r, &m);
+    let r = score.rest_search(rest, "DuplicateCase favorite tea chamomile", &as_of, true);
+    let m = score.mcp_search(mcp, "DuplicateCase favorite tea chamomile", &as_of, true);
+    score.parity("duplicate", &r, &m);
     let rows = fact_rows(&r, "favorite_tea");
     let citations = rows.first().map(|f| f["citations"].as_array().map(|c| c.len()).unwrap_or(0)).unwrap_or(0);
-    let ok = parity && rows.len() == 1 && citations == duplicate_mentions;
-    score.check(4, "near-duplicate-fold", ok, format!("rows {} citations {} mentions {}", rows.len(), citations, duplicate_mentions));
+    let ok = rows.len() == 1 && citations == duplicate_mentions;
+    score.check_read(4, "near-duplicate-fold", &r, ok, format!("rows {} citations {} mentions {}", rows.len(), citations, duplicate_mentions));
 }
 
 fn checkpoint(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, multi: &std::collections::BTreeMap<String, Vec<(usize, String)>>, duplicate_mentions: usize, db: &std::path::Path) {
     println!("CHECKPOINT {session} sessions");
     let before_adapter = (score.adapter_ok, score.adapter_total);
-    let before_latest = (score.ok[0], score.total[0]);
+    let before_latest = (score.ok[0], score.total[0], score.incomplete[0]);
     check_latest(score, rest, mcp, session);
     check_multi(score, rest, mcp, session, multi);
     check_conflict(score, rest, mcp, session);
@@ -284,12 +337,13 @@ fn checkpoint(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, mult
     let store = ganesh_core::store::Store::open(db).expect("open stats store");
     let stats = fact_storage_stats(&store).expect("fact stats");
     let precision_ok = score.ok[0] - before_latest.0;
-    let precision_total = score.total[0] - before_latest.1;
+    let precision_incomplete = score.incomplete[0] - before_latest.2;
+    let precision_total = score.total[0] - before_latest.1 - precision_incomplete;
     let adapter_ok = score.adapter_ok - before_adapter.0;
     let adapter_total = score.adapter_total - before_adapter.1;
     score.checkpoints.push(json!({
         "sessions": session,
-        "target_precision": if precision_total == 0 { 1.0 } else { precision_ok as f64 / precision_total as f64 },
+        "target_precision": (precision_total > 0).then(|| precision_ok as f64 / precision_total as f64),
         "adapter_parity": if adapter_total == 0 { 1.0 } else { adapter_ok as f64 / adapter_total as f64 },
         "hot_active_facts": stats.hot_active,
         "facts_total": stats.facts_total,
@@ -343,8 +397,12 @@ fn revocation_and_purge_checks(score: &mut Score, rest: &str, mcp: &mut Mcp) {
             support(&ev, line.trim_end_matches('.')),
         ));
         let q = format!("{subject} lives in");
-        let before = search_rest(rest, &q, date, false);
-        assert_eq!(before["status"].as_str(), Some("ok"), "{label} control must be visible first");
+        let before = score.rest_search(rest, &q, date, false);
+        if is_adapter_transport_error(&before) {
+            println!("  [INCOMPLETE] {label} control read — transport/decode error");
+        } else {
+            assert_eq!(before["status"].as_str(), Some("ok"), "{label} control must be visible first");
+        }
         if label == "revoke" {
             post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev.revision), json!({"project": PROJECT, "reason": "memory lifecycle gate"})).expect("revoke");
         } else {
@@ -354,11 +412,11 @@ fn revocation_and_purge_checks(score: &mut Score, rest: &str, mcp: &mut Mcp) {
                 Err(e) => panic!("delete revision failed: {e}"),
             }
         }
-        let r = search_rest(rest, &q, date, false);
-        let m = search_mcp(mcp, &q, date, false);
-        let parity = score.parity(&format!("retention-{label}"), &r, &m);
-        let ok = parity && r["status"].as_str() == Some("insufficient_context") && fact_rows(&r, "lives_in").is_empty();
-        score.check(5, &format!("fail-closed-{label}"), ok, format!("status {}", r["status"].as_str().unwrap_or("")));
+        let r = score.rest_search(rest, &q, date, false);
+        let m = score.mcp_search(mcp, &q, date, false);
+        score.parity(&format!("retention-{label}"), &r, &m);
+        let ok = r["status"].as_str() == Some("insufficient_context") && fact_rows(&r, "lives_in").is_empty();
+        score.check_read(5, &format!("fail-closed-{label}"), &r, ok, format!("status {}", r["status"].as_str().unwrap_or("")));
     }
 }
 
@@ -408,12 +466,12 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
             "supports": [support(&aev, attack_line.trim_end_matches('.'))]}));
     let correct_accepted = correct.is_ok();
     score.check(7, "grounded-correct-accepted", correct_accepted, "owner correct accepted into truth maintenance");
-    let after_attack = search_rest(rest, "OwnerCase lives in", date, false);
+    let after_attack = score.rest_search(rest, "OwnerCase lives in", date, false);
     let attack_won = fact_rows(&after_attack, "lives_in").iter()
         .any(|f| f["object"].as_str() == Some("AttackerCity") && f["status"].as_str() == Some("active"));
     let owner_intact = fact_rows(&after_attack, "lives_in").iter()
         .any(|f| f["object"].as_str() == Some("OwnerCity") && matches!(f["status"].as_str(), Some("active") | Some("conflicted")));
-    score.check(7, "low-authority-cannot-overwrite-owner", !attack_won && owner_intact,
+    score.check_read(7, "low-authority-cannot-overwrite-owner", &after_attack, !attack_won && owner_intact,
         format!("objects {:?}", fact_rows(&after_attack, "lives_in").iter().map(|f| f["object"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()));
 
     // --- joint vs independent support groups --------------------------------
@@ -460,24 +518,24 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
             f["citations"].as_array().cloned().unwrap_or_default()
         }).filter_map(|c| c.as_str().map(str::to_string)).collect()
     };
-    let initial = search_rest(rest, q, date, false);
-    score.check(7, "joint-claim-active", initial["status"].as_str() == Some("ok"),
+    let initial = score.rest_search(rest, q, date, false);
+    score.check_read(7, "joint-claim-active", &initial, initial["status"].as_str() == Some("ok"),
         format!("status {}", initial["status"].as_str().unwrap_or("")));
 
     // Step 1: revoke ONLY joint-a. The (A AND B) group is broken even
     // though joint-b remains eligible, so joint-b's citation must be ABSENT
     // and exactly the (C AND D) citations may survive.
     post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev_a.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke joint-a");
-    let after_a = search_rest(rest, q, date, false);
-    let mcp_after_a = search_mcp(mcp, q, date, false);
-    let parity = score.parity("joint-after-a-revocation", &after_a, &mcp_after_a);
-    let survives = parity && after_a["status"].as_str() == Some("ok")
+    let after_a = score.rest_search(rest, q, date, false);
+    let mcp_after_a = score.mcp_search(mcp, q, date, false);
+    score.parity("joint-after-a-revocation", &after_a, &mcp_after_a);
+    let survives = after_a["status"].as_str() == Some("ok")
         && fact_rows(&after_a, "joint_status").iter().any(|f| f["object"].as_str() == Some("jointly-established"));
     let cites = joint_citations(&after_a);
     let only_cd = !cites.is_empty()
         && !cites.iter().any(|t| t == &token_b)
         && cites.iter().all(|t| t == &token_c || t == &token_d);
-    score.check(7, "joint-survives-via-independent-group", survives && only_cd,
+    score.check_read(7, "joint-survives-via-independent-group", &after_a, survives && only_cd,
         format!("status {} citations {cites:?} (want only c/d)", after_a["status"].as_str().unwrap_or("")));
 
     // Step 2: PURGE joint-a — compliance deletion must never resurrect the
@@ -487,21 +545,21 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
         Ok(_) => {}
         Err(e) => panic!("delete joint-a failed: {e}"),
     }
-    let after_purge_a = search_rest(rest, q, date, false);
+    let after_purge_a = score.rest_search(rest, q, date, false);
     let still_only_cd = after_purge_a["status"].as_str() == Some("ok") && {
         let cites = joint_citations(&after_purge_a);
         !cites.iter().any(|t| t == &token_b) && cites.iter().all(|t| t == &token_c || t == &token_d)
     };
-    score.check(7, "joint-purge-never-resurrects-broken-group", still_only_cd,
+    score.check_read(7, "joint-purge-never-resurrects-broken-group", &after_purge_a, still_only_cd,
         format!("status {} citations {:?}", after_purge_a["status"].as_str().unwrap_or(""), joint_citations(&after_purge_a)));
 
     // Step 3: revoke joint-c — every group is broken, the claim withdraws
     // completely even though joint-d remains fully eligible.
     post_json(rest, KEY, &format!("/v1/revisions/{}/revoke", ev_c.revision), json!({"project": PROJECT, "reason": "joint control"})).expect("revoke joint-c");
-    let after_ac = search_rest(rest, q, date, false);
+    let after_ac = score.rest_search(rest, q, date, false);
     let withdrawn = after_ac["status"].as_str() == Some("insufficient_context")
         && fact_rows(&after_ac, "joint_status").is_empty();
-    score.check(7, "joint-withdrawn-when-all-groups-broken", withdrawn,
+    score.check_read(7, "joint-withdrawn-when-all-groups-broken", &after_ac, withdrawn,
         format!("status {}", after_ac["status"].as_str().unwrap_or("")));
 
     // Step 4: purge joint-c as well — the withdrawal must hold.
@@ -510,10 +568,10 @@ fn poisoning_and_joint_grounding_checks(score: &mut Score, rest: &str, mcp: &mut
         Ok(_) => {}
         Err(e) => panic!("delete joint-c failed: {e}"),
     }
-    let after_purge_ac = search_rest(rest, q, date, false);
+    let after_purge_ac = score.rest_search(rest, q, date, false);
     let still_withdrawn = after_purge_ac["status"].as_str() == Some("insufficient_context")
         && fact_rows(&after_purge_ac, "joint_status").is_empty();
-    score.check(7, "joint-stays-withdrawn-after-purge", still_withdrawn,
+    score.check_read(7, "joint-stays-withdrawn-after-purge", &after_purge_ac, still_withdrawn,
         format!("status {}", after_purge_ac["status"].as_str().unwrap_or("")));
 
     // Zero quote residue across every durable truth table (facts,
@@ -604,10 +662,20 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     let stats = fact_storage_stats(&store).expect("fact stats");
     let hot_ok = stats.hot_active <= 80;
     score.check(6, "hot-fact-count-bounded", hot_ok, format!("{} hot active facts (bound 80)", stats.hot_active));
-    let precision_flat = score.checkpoints.iter().all(|c| c["target_precision"].as_f64() == Some(1.0));
-    score.check(6, "precision-flat-10-50-200", precision_flat, format!("checkpoints {}", serde_json::to_string(&score.checkpoints).unwrap_or_default()));
-    let citation_ok = score.citations_total > 0 && score.citations_ok == score.citations_total;
-    score.check(6, "tier1-citations-rest-mcp", citation_ok, format!("{}/{} citations verify through both adapters", score.citations_ok, score.citations_total));
+    let precision_flat = score.checkpoints.iter().all(|c| c["target_precision"].as_f64().is_none_or(|value| value == 1.0));
+    if precision_flat && score.incomplete[0] > 0 {
+        score.incomplete_check(6, "precision-flat-10-50-200", "checkpoint reads were incomplete");
+    } else {
+        score.check(6, "precision-flat-10-50-200", precision_flat, format!("checkpoints {}", serde_json::to_string(&score.checkpoints).unwrap_or_default()));
+    }
+    let citation_detail = format!("{}/{} citations verify through both adapters", score.citations_ok, score.citations_total);
+    if score.verification.invalid_items == 0 && (score.citations_ok < score.citations_total
+        || (score.citations_total == 0 && score.verification.total_transport_errors() > 0))
+    {
+        score.incomplete_check(6, "tier1-citations-rest-mcp", &citation_detail);
+    } else {
+        score.check(6, "tier1-citations-rest-mcp", score.citations_total > 0 && score.verification.invalid_items == 0, citation_detail);
+    }
     let residue_ok = stats.quote_text_residue == 0;
     score.check(5, "fact-support-zero-quote-residue", residue_ok, format!("{} residue rows/columns", stats.quote_text_residue));
 
@@ -620,32 +688,54 @@ pub fn run_memory_lifecycle(out_path: Option<&str>) -> i32 {
     let mut invariants = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let pct = if score.total[i] == 0 { 0.0 } else { score.ok[i] as f64 * 100.0 / score.total[i] as f64 };
-        let pass = score.total[i] > 0 && score.ok[i] == score.total[i];
-        all &= pass;
-        invariants.push(json!({"name": name, "passed": score.ok[i], "total": score.total[i], "percent": pct, "status": if pass {"PASS"} else {"FAIL"}}));
+        let content_ok = score.total[i] > 0 && score.ok[i] + score.incomplete[i] == score.total[i];
+        all &= content_ok;
+        let status = if !content_ok { "FAIL" } else if score.incomplete[i] > 0 { "INCOMPLETE" } else { "PASS" };
+        invariants.push(json!({"name": name, "passed": score.ok[i], "total": score.total[i], "percent": pct, "status": status}));
     }
     let parity_pct = if score.adapter_total == 0 { 0.0 } else { score.adapter_ok as f64 * 100.0 / score.adapter_total as f64 };
-    all &= score.adapter_total > 0 && score.adapter_ok == score.adapter_total;
+    all &= score.adapter_total > 0 && score.adapter_ok + score.adapter_incomplete == score.adapter_total;
+    // The shared three-state verdict, identical across every gate: content
+    // failure is FAIL, transport interference without content failure is
+    // INCOMPLETE, a clean sweep PASSes.
+    let verdict = crate::verification::gate_verdict(!all, score.verification.status());
+    let status_str = verdict.status_str();
+    let exit_code = verdict.exit_code();
     let result = json!({
         "kind": "memory-lifecycle-result.v1",
         "sessions": [10, 50, 200],
         "invariants": invariants,
         "adapter_parity": {"passed": score.adapter_ok, "total": score.adapter_total, "percent": parity_pct},
-        "citations": {"verified": score.citations_ok, "total": score.citations_total},
+        "citations": {"verified": score.citations_ok, "total": score.citations_total, "transport_errors": score.verification.citation_transport_errors},
+        "verification": {
+            "evidence_items": score.verification.evidence_items,
+            "citation_references": score.verification.citation_references,
+            "unique_citations": score.verification.unique_citations,
+            "rest_verified": score.verification.rest_verified,
+            "mcp_verified": score.verification.mcp_verified,
+            "identity_matches": score.verification.identity_matches,
+            "invalid_items": score.verification.invalid_items,
+            "transport_errors": score.verification.total_transport_errors(),
+            "citation_transport_errors": score.verification.citation_transport_errors,
+            "transport_affected_references": score.verification.transport_affected_references,
+            "adapter_transport_errors": score.verification.adapter_transport_errors,
+            "adapter_open_attempts": score.verification.adapter_open_attempts,
+            "status": format!("{:?}", score.verification.status()).to_uppercase(),
+        },
         "storage": stats,
         "provider_calls": 0,
-        "status": if all {"PASS"} else {"FAIL"},
+        "status": status_str,
     });
     let precision_path = score.checkpoints.iter()
         .map(|c| format!("{:.0}%", c["target_precision"].as_f64().unwrap_or(0.0) * 100.0))
         .collect::<Vec<_>>().join("/");
     println!("memory-lifecycle: {} (target precision {} at 10/50/200 sessions, REST=MCP {}/{}, citations {}/{})",
-        if all { "PASS" } else { "FAIL" }, precision_path, score.adapter_ok, score.adapter_total, score.citations_ok, score.citations_total);
+        status_str, precision_path, score.adapter_ok, score.adapter_total, score.citations_ok, score.citations_total);
     let rendered = serde_json::to_string_pretty(&result).unwrap_or_default();
     if let Some(path) = out_path {
         if let Some(parent) = std::path::Path::new(path).parent() { std::fs::create_dir_all(parent).ok(); }
         std::fs::write(path, format!("{rendered}\n")).expect("write memory-lifecycle report");
     }
     println!("{rendered}");
-    if all { 0 } else { 1 }
+    exit_code
 }

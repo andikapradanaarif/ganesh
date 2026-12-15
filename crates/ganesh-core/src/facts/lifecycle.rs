@@ -121,7 +121,11 @@ pub fn archive_stale_facts_in_projects(
         ],
     )?;
     tx.commit()?;
-    store.note_content_mutation();
+    // A zero-archive scan changes no durable fact state — the audit row is
+    // not read-path-visible — so the mutation generation stays put.
+    if archived > 0 {
+        store.note_content_mutation();
+    }
     Ok(ArchiveReport {
         status: "ok".to_string(),
         as_of: policy.as_of.clone(),

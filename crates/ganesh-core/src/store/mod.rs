@@ -105,6 +105,16 @@ pub enum StoreError {
     /// temporal or cardinality invariants. These are deterministic client
     /// validation failures, never silent no-ops.
     InvalidFact { detail: String },
+    /// A fact/entity endpoint or feedback target does not exist in the
+    /// caller's project — or is indistinguishable from absent. Classified
+    /// at construction so HTTP adaptation never inspects message strings.
+    /// The display form is byte-identical to `InvalidFact`: the wire body
+    /// and any log line are unchanged by the classification.
+    FactNotFoundOrIneligible { detail: String },
+    /// An idempotency-key replay carries a different payload than the
+    /// recorded write — a client-visible conflict, typed distinctly from
+    /// malformed input so adapters can classify it without string matching.
+    FactIdempotencyConflict { detail: String },
     Utf8(std::str::Utf8Error),
 }
 
@@ -132,6 +142,8 @@ impl fmt::Display for StoreError {
             StoreError::InvalidTier2Meta { detail } => write!(f, "invalid tier2 metadata: {detail}"),
             StoreError::EmbeddingInferenceFailed { detail } => write!(f, "embedding inference failed: {detail}"),
             StoreError::InvalidFact { detail } => write!(f, "invalid fact: {detail}"),
+            StoreError::FactNotFoundOrIneligible { detail } => write!(f, "invalid fact: {detail}"),
+            StoreError::FactIdempotencyConflict { detail } => write!(f, "invalid fact: {detail}"),
             StoreError::Utf8(e) => write!(f, "utf8: {e}"),
         }
     }
@@ -179,8 +191,27 @@ pub struct Store {
     /// same-connection half of cache validity; `PRAGMA data_version` covers
     /// mutations committed through OTHER connections.
     pub(crate) mutation_gen: std::cell::Cell<u64>,
+    /// Diagnostic scan counter for the fact-edge table: every
+    /// `load_fact_edges` call increments it, so resolution work counters
+    /// measure actual scan counts instead of assuming the single-scan
+    /// discipline. Test-only observability — never read on production paths.
+    pub(crate) edge_scans: std::cell::Cell<usize>,
+    /// Real SQL execution counters for the closure slot machinery: per-fact
+    /// slot lookups, per-slot member-id queries, and slot-metadata index
+    /// builds. They count ACTUAL executions at the instrumented sites, so a
+    /// regression reintroducing per-node SQL in the closure is directly
+    /// observable instead of structurally invisible. Test-only
+    /// observability — never read on production paths.
+    pub(crate) slot_lookup_queries: std::cell::Cell<usize>,
+    pub(crate) slot_member_queries: std::cell::Cell<usize>,
+    pub(crate) slot_metadata_scans: std::cell::Cell<usize>,
     /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
     pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,
+    /// Token-validated fact-edge graph cache (C4/E6): one shared immutable
+    /// edge-table snapshot with a prebuilt endpoint index, reused across
+    /// consecutive reads until any content mutation. Structural index only —
+    /// no schema, no DDL.
+    pub(crate) edge_graph_cache: std::cell::RefCell<Option<std::sync::Arc<crate::facts::truth::CachedEdgeGraph>>>,
     pub(crate) eligibility_cache: std::cell::RefCell<Vec<EligibilityCacheEntry>>,
     pub(crate) passage_count_cache: std::cell::RefCell<PassageCountCache>,
 }
@@ -193,6 +224,7 @@ impl Store {
     pub(crate) fn note_content_mutation(&self) {
         self.mutation_gen.set(self.mutation_gen.get() + 1);
         self.dense_cache.borrow_mut().take();
+        self.edge_graph_cache.borrow_mut().take();
         self.eligibility_cache.borrow_mut().clear();
         self.passage_count_cache.borrow_mut().take();
     }
@@ -262,6 +294,15 @@ impl Store {
             )
             .map(|n| n > 0)
             .unwrap_or(true)
+    }
+
+    /// Cache-validity token for the shared edge graph: the same
+    /// mutation-generation + `PRAGMA data_version` pair backing every other
+    /// derived read cache — same-connection writes advance the generation,
+    /// cross-connection commits advance the data version, so a matching
+    /// token always means fresh.
+    pub(crate) fn cache_token(&self) -> (u64, i64) {
+        self.storage_version_token()
     }
 
     pub fn storage_version_token(&self) -> (u64, i64) {

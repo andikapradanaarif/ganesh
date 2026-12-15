@@ -746,70 +746,32 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
                 // Retrieval-bundle latency is the sum of the three endpoint
                 // calls only; benchmark-side citation auditing is excluded by
                 // construction because each component is timed separately.
-                let mut bundle_ms = 0.0f64;
-                let t = Instant::now();
-                let resp = benchutil::search_soft(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date), true);
-                let passage_ms = t.elapsed().as_secs_f64() * 1000.0;
-                conv_lat.push(passage_ms);
-                bundle_ms += passage_ms;
-                let resp_verif = benchutil::verify_citations(&mut question_caches[qi], &resp);
-                cites_checked += resp_verif.references_checked;
-                cites_ok += resp_verif.references_verified;
+                let retr = benchutil::consolidated_retrieval(
+                    &server.rest, &mut question_caches[qi], m2.consolidate_profile == "facts", question, top_k, Some(&max_date), &mut profile_compaction,
+                );
+                let bundle_ms = retr.bundle_ms;
+                conv_lat.push(retr.passage_ms);
+                if let Some(ms) = retr.fact_ms { conv_fact_lat.push(ms); }
+                if let Some(ms) = retr.profile_ms { conv_profile_lat.push(ms); }
+                conv_bundle_lat.push(bundle_ms);
+                cites_checked += retr.cites_checked;
+                cites_ok += retr.cites_ok;
+                let resp = retr.resp;
+                let resp_valid = retr.resp_valid;
+                let facts_resp = retr.facts_resp;
+                let facts_valid = retr.facts_valid;
+                let profile_resp = retr.profile_resp;
+                let compacted_profiles = retr.compacted;
+                let profile_valid = retr.profile_valid;
+                if m2.consolidate_profile == "facts" {
+                    if retr.profile_gated_in { profiles_gated_in += 1; } else { profiles_gated_out += 1; }
+                }
                 let label = cat_label(&qa["category"]);
                 let adversarial = label == "cat5";
                 let gold = gold_answer(&qa["answer"]);
-                let resp_status = resp["status"].as_str().unwrap_or("error");
-                let resp_valid = benchutil::retrieval_valid(resp_status, &resp_verif);
-                let mut fact_verif = benchutil::EvidenceVerification::default();
-                let facts_resp = if m2.consolidate_profile == "facts" {
-                    let tf = Instant::now();
-                    let fr = benchutil::facts_search(&server.rest, "owner-key", question, ganesh_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date));
-                    let fact_ms = tf.elapsed().as_secs_f64() * 1000.0;
-                    conv_fact_lat.push(fact_ms);
-                    bundle_ms += fact_ms;
-                    fact_verif = benchutil::verify_fact_citations(&mut question_caches[qi], &fr);
-                    cites_checked += fact_verif.references_checked;
-                    cites_ok += fact_verif.references_verified;
-                    Some(fr)
-                } else { None };
-                let facts_valid = facts_resp.as_ref().map(|fr| benchutil::retrieval_valid(fr["status"].as_str().unwrap_or("error"), &fact_verif)).unwrap_or(true);
-                // Profile attachment is intent-gated: aggregate questions
-                // (list/count, comparison, preference, current state) gain a
-                // cross-session supplement, while narrow single/temporal
-                // lookups skip the endpoint entirely so profiles cannot
-                // dilute one concrete passage detail.
-                let profile_gated_in = m2.consolidate_profile == "facts" && ganesh_core::search::plan::should_attach_entity_profile(question);
-                if m2.consolidate_profile == "facts" {
-                    if profile_gated_in { profiles_gated_in += 1; } else { profiles_gated_out += 1; }
-                }
-                let (profile_resp, profile_valid) = if profile_gated_in {
-                    let tp = Instant::now();
-                    let pr = benchutil::facts_profile(&server.rest, "owner-key", question, Some(&max_date), 80);
-                    let profile_ms = tp.elapsed().as_secs_f64() * 1000.0;
-                    conv_profile_lat.push(profile_ms);
-                    bundle_ms += profile_ms;
-                    let pv = benchutil::verify_profile_citations(&mut question_caches[qi], &pr);
-                    cites_checked += pv.references_checked;
-                    cites_ok += pv.references_verified;
-                    let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pv.is_valid();
-                    (Some(pr), valid)
-                } else { (None, true) };
-                conv_bundle_lat.push(bundle_ms);
-                // Compaction runs exactly ONCE per question against the same
-                // facts array the reader sees; the compacted vector is reused
-                // verbatim for instrumentation and both reader payloads.
-                let compacted_profiles = profile_resp.as_ref().map(|pr| {
-                    benchutil::compact_entity_profiles(pr, benchutil::PROFILE_COMPACTION_BUDGET, facts_resp.as_ref())
-                });
-                if let (Some(pr), Some(compacted)) = (profile_resp.as_ref(), compacted_profiles.as_ref()) {
-                    profile_compaction.record_compacted(&mut question_caches[qi], pr, compacted);
-                }
                 let profile_attachment = compacted_profiles.as_ref().zip(profile_resp.as_ref())
                     .filter(|(result, _)| !result.profiles.is_empty())
                     .map(|(result, pr)| (result.profiles.as_slice(), &pr["status"]));
-                let (resp, bc, bo) = benchutil::bridge_fact_citations(&mut question_caches[qi], &resp, facts_resp.as_ref());
-                cites_checked += bc;
-                cites_ok += bo;
                 let (out, facts_only) = mode2::evaluate_consolidated_arms(
                     m2.consolidate_profile == "facts", profile_valid, profile_attachment.is_some(), &mut acct,
                     |with_profile, acct| {

@@ -9,12 +9,8 @@
 
 use crate::store::{Store, StoreError};
 
-use super::edges::{load_fact_edges, valid_edges};
-use super::feedback::{bias_for, load_retractions};
-use super::query::{
-    evaluate_and_apply_edges, expand_slots_with_edge_closure, project_assertion_state, valid_time_contains,
-    FactSlot,
-};
+use super::feedback::bias_for;
+use super::truth::{expand_slots_with_edge_closure, project_assertion_state, valid_time_contains, FactSlot};
 use super::{fact_from_row, unix_seconds_from_iso, FactRow, FACT_COLUMNS};
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -76,6 +72,18 @@ pub fn explain_fact(
     caller_projects: &[String],
     req: &ExplainRequest,
 ) -> Result<ExplainResponse, StoreError> {
+    explain_fact_counted(store, caller_projects, req).map(|(response, _, _)| response)
+}
+
+/// `explain_fact` with the resolution counters of its truth pipeline
+/// attached — the regression oracle proving targeted explain never scans
+/// the whole fact table. Counters are observability only: the response is
+/// byte-identical either way.
+pub(crate) fn explain_fact_counted(
+    store: &Store,
+    caller_projects: &[String],
+    req: &ExplainRequest,
+) -> Result<(ExplainResponse, super::truth::ResolutionCounters, super::truth::ResolutionCompleteness), StoreError> {
     let as_of = req.as_of.clone().unwrap_or_else(crate::types::now_iso);
     if !crate::types::valid_calendar_date(&as_of) {
         return Err(super::invalid_fact(format!("as_of must be YYYY-MM-DD, got {as_of:?}")));
@@ -105,16 +113,30 @@ pub fn explain_fact(
     // explain can never disagree with profile truth). The target's own
     // logical slot is always loaded in full, which scoped-overlay dominance
     // requires.
+    // The durable edge table is loaded exactly once per explain read and
+    // shared by the closure, edge evaluation and the diagnostic report. It
+    // is loaded BEFORE the target lookup so a connected target's slot can
+    // be served from the already-built cached slot metadata with zero SQL.
+    let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
+    let sql_lookup_before = store.slot_lookup_queries.get();
     let mut initial_slots: std::collections::HashSet<FactSlot> = std::collections::HashSet::new();
     if let Some(fact_id) = req.fact_id.as_deref().filter(|id| !id.trim().is_empty()) {
-        let mut stmt = store.conn.prepare(
-            "SELECT project, subject_entity_id, predicate FROM facts WHERE fact_id = ?1"
-        )?;
-        let rows = stmt.query_map([fact_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        })?;
-        for row in rows {
-            initial_slots.insert(row?);
+        // Slot lookup order: the already-built cached metadata first (zero
+        // SQL on warm reads of edge-incident facts), direct instrumented
+        // SQL only when the index is cold or the fact is edge-free — the
+        // fallback never TRIGGERS the metadata build, so isolated explains
+        // keep their zero-metadata-scan cost profile.
+        let cached_slot = edge_snapshot
+            .graph
+            .cached_slot_index()
+            .and_then(|index| index.member_by_fact.get(fact_id))
+            .map(|(slot, _)| slot.clone());
+        let slot = match cached_slot {
+            Some(slot) => Some(slot),
+            None => super::truth::query_fact_slot(store, fact_id)?,
+        };
+        if let Some(slot) = slot {
+            initial_slots.insert(slot);
         }
     } else if let (Some(subject), Some(predicate)) = (req.subject.as_deref(), req.predicate.as_deref()) {
         let mut stmt = store.conn.prepare(
@@ -129,29 +151,51 @@ pub fn explain_fact(
             initial_slots.insert(row?);
         }
     }
-    // The durable edge table is loaded exactly once per explain read and
-    // shared by the closure, edge evaluation and the diagnostic report.
-    let all_edges = load_fact_edges(store)?;
+    let mut component_edges: Vec<usize> = Vec::new();
+    let mut closure_artifacts = super::truth::ClosureArtifacts::complete();
     let mut facts = if initial_slots.is_empty() {
         Vec::new()
     } else {
-        expand_slots_with_edge_closure(store, initial_slots, &all_edges)?
+        let closure = expand_slots_with_edge_closure(store, initial_slots, &edge_snapshot, &eligible, &scope)?;
+        component_edges = closure.component_edges;
+        closure_artifacts = super::truth::ClosureArtifacts {
+            completeness: closure.completeness,
+            unloaded_neighbors: closure.unloaded_neighbors,
+            measurements: closure.measurements,
+        };
+        closure.facts
     };
 
     // Truth is computed over EXACTLY the shared closure slice — the same
     // rows profiles evaluate — so explain can never disagree with profile or
     // search truth. Diagnostic-only 1-hop endpoints are loaded strictly
     // AFTER evaluation below and never join this slice.
-    let readout = project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    let _pairs = evaluate_and_apply_edges(&mut facts, &eligible, as_of_epoch, &readout, &scope, &all_edges)?;
-    let retractions = load_retractions(store)?;
+    // Truth evaluation sees ONLY the edges incident to the read's reachable
+    // component — unrelated components of the global graph never enter
+    // resolution. The component slice already includes out-of-scope
+    // depends_on edges of loaded facts, so premise classification is
+    // identical to full-table evaluation.
+    let component_eligible = super::truth::EligibleEdgeSnapshot::from_component(
+        &edge_snapshot.graph,
+        &component_edges,
+        edge_snapshot.scans_before(),
+    );
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, &scope, &component_eligible, &closure_artifacts)?;
+    let mut counters = truth.counters;
+    // The pre-closure target lookup runs outside the closure's own counter
+    // span — fold its real SQL executions into the read's counters.
+    counters.slot_lookup_queries += store.slot_lookup_queries.get().saturating_sub(sql_lookup_before);
+    let completeness = truth.completeness;
+    let readout = truth.readout;
+    let alert_pairs = truth.alert_pairs;
+    let retractions = readout.retractions.clone();
 
     // Caller visibility oracle shared by both lookup modes: a fact is
     // explainable only when the caller could in principle see it — it
     // belongs to a caller project or carries caller-eligible evidence.
     let caller_visible = |fact: &FactRow| {
         caller_projects.iter().any(|p| p == &fact.project)
-            || !super::query::fact_evidence_citations(fact, &readout, &eligible).is_empty()
+            || !super::truth::fact_evidence_citations(fact, &readout, &eligible).is_empty()
     };
     // Scoped reads never select a differently scoped row as the explanation
     // target, matching the belief-resolution visibility rule exactly.
@@ -194,15 +238,15 @@ pub fn explain_fact(
         None
     };
     let Some(fact) = target else {
-        return Ok(not_found(&as_of));
+        return Ok((not_found(&as_of), counters, completeness));
     };
 
     // Oracle boundary: anything the caller cannot see is indistinguishable
     // from nonexistence, with zero metadata leak.
     let owned = caller_projects.iter().any(|p| p == &fact.project);
-    let visible_citations = super::query::fact_evidence_citations(fact, &readout, &eligible);
+    let visible_citations = super::truth::fact_evidence_citations(fact, &readout, &eligible);
     if !owned && visible_citations.is_empty() {
-        return Ok(not_found(&as_of));
+        return Ok((not_found(&as_of), counters, completeness));
     }
 
     // Scoped-overlay dominance: exact parity with search and profiles — the
@@ -212,8 +256,7 @@ pub fn explain_fact(
     // suppressed by a scoped correction overlaying its logical slot.
     let mut dominated = false;
     if !scope.is_empty() && scope_compatible(fact) {
-        let resolved = super::query::resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, &scope, &readout)?;
-        dominated = !resolved.iter().any(|row| row.fact.fact_id == fact.fact_id);
+        dominated = !truth.beliefs.iter().any(|row| facts[row.fact_idx].fact_id == fact.fact_id);
     }
 
     // Scope parity: a fact invisible in this scoped read can never explain
@@ -252,12 +295,12 @@ pub fn explain_fact(
     // Support-group satisfaction breakdown: per assertion, per group, counts
     // of satisfied vs missing spans. Counts only — no text, and citation
     // tokens only for spans the caller may actually resolve.
-    let assertion_rows = super::query::assertions_by_fact(store, std::slice::from_ref(&fact.fact_id))?;
+    let assertion_rows = super::truth::assertions_by_fact(store, std::slice::from_ref(&fact.fact_id))?;
     let assertion_ids: Vec<String> = assertion_rows
         .get(&fact.fact_id)
         .map(|rows| rows.iter().map(|a| a.assertion_id.clone()).collect())
         .unwrap_or_default();
-    let group_rows = super::query::support_groups_by_assertion(store, &assertion_ids)?;
+    let group_rows = super::truth::support_groups_by_assertion(store, &assertion_ids)?;
     let citation_keys = super::query::existing_citation_keys(
         store,
         &group_rows.values().flatten().map(|(_, passage, _, _)| passage.clone()).collect::<Vec<_>>(),
@@ -322,7 +365,7 @@ pub fn explain_fact(
                     // Assertion time is evidence time — the latest occurred_at
                     // among the surviving complete-group backing — never the
                     // assertion row's creation metadata.
-                    "asserted_at": super::query::assertion_time_for_supports(&complete_pairs, &eligible, &assertion.valid_from),
+                    "asserted_at": super::truth::assertion_time_for_supports(&complete_pairs, &eligible, &assertion.valid_from),
                     "authority": assertion.authority,
                     "tags": assertion.tags,
                     "citations": assertion_citations,
@@ -340,12 +383,16 @@ pub fn explain_fact(
     // closure slice are loaded and projected into a SEPARATE throwaway
     // slice purely as a citation oracle, so the diagnostic report can never
     // feed back into the target's truth.
-    let edges = valid_edges(all_edges.clone(), &eligible);
+    // Diagnostic edges come straight from the endpoint index in O(deg) and
+    // are validated one at a time — no global edge-table filtering, no
+    // edge-id HashSet the size of the graph.
+    let target_edges: Vec<_> = edge_snapshot.incident(&fact.fact_id).collect();
+    counters.diagnostic_edges_examined = target_edges.len();
     let truth_ids: std::collections::HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
     let mut endpoint_ids: Vec<String> = Vec::new();
     {
         let mut seen = std::collections::HashSet::new();
-        for edge in all_edges.iter().filter(|e| truth_ids.contains(e.from_fact_id.as_str()) || truth_ids.contains(e.to_fact_id.as_str())) {
+        for edge in &target_edges {
             for endpoint in [&edge.from_fact_id, &edge.to_fact_id] {
                 if !truth_ids.contains(endpoint.as_str()) && seen.insert(endpoint.clone()) {
                     endpoint_ids.push(endpoint.clone());
@@ -364,6 +411,7 @@ pub fn explain_fact(
             endpoint_facts.push(row?);
         }
     }
+    counters.diagnostic_rows_loaded = endpoint_facts.len();
     let endpoint_readout = if endpoint_facts.is_empty() {
         None
     } else {
@@ -371,16 +419,16 @@ pub fn explain_fact(
     };
     let endpoint_citations = |fact_id: &str| -> Vec<String> {
         if let Some(f) = facts.iter().find(|f| f.fact_id == fact_id) {
-            return super::query::fact_evidence_citations(f, &readout, &eligible);
+            return super::truth::fact_evidence_citations(f, &readout, &eligible);
         }
         match (endpoint_facts.iter().find(|f| f.fact_id == fact_id), endpoint_readout.as_ref()) {
-            (Some(f), Some(ro)) => super::query::fact_evidence_citations(f, ro, &eligible),
+            (Some(f), Some(ro)) => super::truth::fact_evidence_citations(f, ro, &eligible),
             _ => Vec::new(),
         }
     };
     let mut edge_reports = Vec::new();
-    for edge in all_edges.iter().filter(|e| e.from_fact_id == fact.fact_id || e.to_fact_id == fact.fact_id) {
-        let valid = edges.iter().any(|v| v.edge_id == edge.edge_id);
+    for edge in target_edges {
+        let valid = super::edges::edge_revision_eligible(edge, &eligible);
         let caller_edge = caller_projects.iter().any(|p| p == &edge.project);
         let shared_visible = valid
             && !endpoint_citations(&edge.from_fact_id).is_empty()
@@ -402,13 +450,13 @@ pub fn explain_fact(
     // pair whenever this fact is the outdated premise).
     // Alert subjects resolve to human display names exactly as in search —
     // a raw entity id is never a caller-facing subject label.
-    let alert_subject_ids: Vec<String> = _pairs
+    let alert_subject_ids: Vec<String> = alert_pairs
         .iter()
         .filter(|pair| pair.superseded_fact_id == fact.fact_id)
         .map(|pair| pair.subject.clone())
         .collect();
     let alert_names = super::query::entity_names(store, &alert_subject_ids)?;
-    let alerts: Vec<super::StalePremiseAlert> = _pairs
+    let alerts: Vec<super::StalePremiseAlert> = alert_pairs
         .iter()
         .filter(|pair| pair.superseded_fact_id == fact.fact_id)
         .map(|pair| super::StalePremiseAlert {
@@ -430,7 +478,7 @@ pub fn explain_fact(
     let bias_value = bias_for(store, &fact.project, "fact", &fact.fact_id, &scope)?;
     let bias = (bias_value != 0.0).then_some(bias_value);
 
-    Ok(ExplainResponse {
+    Ok((ExplainResponse {
         status: "ok".to_string(),
         as_of,
         fact_id: Some(fact.fact_id.clone()),
@@ -440,5 +488,5 @@ pub fn explain_fact(
         edges: edge_reports,
         stale_premise_alerts: alerts,
         ranking_bias: bias,
-    })
+    }, counters, completeness))
 }

@@ -17,7 +17,7 @@ use crate::types::now_rfc3339;
 use super::edges::{edge_id_for, upsert_fact_edge_tx, FactEdgeSpec};
 use super::ground::validate_supports;
 use super::write::upsert_fact_tx;
-use super::invalid_fact;
+use super::{invalid_fact, invalid_fact_notfound};
 use super::{FactSupportInput, FactWriteSpec};
 
 pub const RANKING_BIAS_STEP: f64 = 1.5;
@@ -202,7 +202,7 @@ pub fn submit_ranking_feedback(
             params![target_id, project], |r| r.get::<_, bool>(0))?,
     };
     if !exists {
-        return Err(invalid_fact(format!("{target_kind} {target_id} does not exist in project {project:?}")));
+        return Err(invalid_fact_notfound(format!("{target_kind} {target_id} does not exist in project {project:?}")));
     }
     let tx = store.conn.transaction()?;
     tx.execute(
@@ -331,10 +331,10 @@ pub fn submit_belief_feedback(
     actor: &str,
 ) -> Result<FeedbackReceipt, StoreError> {
     let Some(target_brief) = fact_row_brief(store, fact_id)? else {
-        return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
+        return Err(invalid_fact_notfound(format!("fact {fact_id} does not exist in project {project:?}")));
     };
     if target_brief.project != project {
-        return Err(invalid_fact(format!("fact {fact_id} does not exist in project {project:?}")));
+        return Err(invalid_fact_notfound(format!("fact {fact_id} does not exist in project {project:?}")));
     }
     match action {
         "confirm" | "correct" | "dispute" => {
@@ -403,13 +403,14 @@ pub fn submit_belief_feedback(
                 } else {
                     super::write::WriteTarget::Upsert
                 };
-                let (receipt, _) = upsert_fact_tx(&tx, &spec, &validated, write_target)?;
+                let (receipt, effects) = upsert_fact_tx(&tx, &spec, &validated, write_target)?;
                 // confirm folds into the SAME fact (same object); correct and
                 // dispute are competing assertions in the slot. correct/dispute
                 // additionally record the explicit edge lineage.
                 let mut edge_id = None;
+                let mut edge_changed = false;
                 if matches!(action, "correct" | "dispute") && receipt.fact_id != fact_id {
-                    let edge_type = if action == "correct" { "corrects" } else { "contradicts" };
+                    let edge_type = if action == "correct" { super::truth::EdgeKind::Corrects.as_str() } else { super::truth::EdgeKind::Contradicts.as_str() };
                     let edge = upsert_fact_edge_tx(&tx, &FactEdgeSpec {
                         project: project.to_string(),
                         from_fact_id: receipt.fact_id.clone(),
@@ -417,18 +418,24 @@ pub fn submit_belief_feedback(
                         edge_type: edge_type.to_string(),
                         revision: String::new(),
                     })?;
+                    edge_changed = edge.status == "inserted";
                     edge_id = Some(edge.edge_id);
                 }
                 tx.execute(
                     "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, 'feedback', '', ?2)",
                     params![now_rfc3339(), format!("belief {action} on {fact_id} in {project} by {actor}: {reason}")],
                 )?;
-                Ok::<_, StoreError>((receipt, edge_id))
+                Ok::<_, StoreError>((receipt, edge_id, effects, edge_changed))
             })();
             match receipt {
-                Ok((receipt, edge_id)) => {
+                Ok((receipt, edge_id, effects, edge_changed)) => {
                     tx.commit()?;
-                    store.note_content_mutation();
+                    // Exact replays — a no-op fact write with no new edge —
+                    // change no read-visible state: the mutation generation
+                    // only advances when retrieval-affecting content moved.
+                    if effects.retrieval_changed || edge_changed {
+                        store.note_content_mutation();
+                    }
                     Ok(FeedbackReceipt {
                         status: receipt.status,
                         kind: "belief".to_string(),

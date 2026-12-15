@@ -15,7 +15,11 @@ pub(crate) mod ground;
 pub mod lifecycle;
 pub mod profile;
 pub mod query;
+pub mod alerts;
+pub mod truth;
 pub(crate) mod timeline;
+pub mod cache;
+pub mod index;
 pub mod write;
 #[cfg(test)]
 mod tests;
@@ -36,6 +40,18 @@ pub fn sha256_span_prefix(bytes: &[u8]) -> String {
 
 pub(crate) fn invalid_fact(detail: impl Into<String>) -> StoreError {
     StoreError::InvalidFact { detail: detail.into() }
+}
+
+/// Not-found-or-ineligible fact error: oracle-free absence, typed at
+/// construction so HTTP adaptation never inspects message strings.
+pub(crate) fn invalid_fact_notfound(detail: impl Into<String>) -> StoreError {
+    StoreError::FactNotFoundOrIneligible { detail: detail.into() }
+}
+
+/// Idempotency-conflict fact error: a replayed key carrying a different
+/// payload than the recorded write.
+pub(crate) fn invalid_fact_conflict(detail: impl Into<String>) -> StoreError {
+    StoreError::FactIdempotencyConflict { detail: detail.into() }
 }
 
 /// Normalize entity names and aliases for project-local lookup. The stored
@@ -72,9 +88,9 @@ pub(crate) fn object_identity_key(object_entity_id: Option<&str>, object_text: &
 /// Extraction assigns "episode" explicitly for episodic event predicates.
 pub(crate) fn default_fact_semantics(slot_cardinality: &str) -> &'static str {
     if slot_cardinality == "single" {
-        "state"
+        truth::FactSemantics::State.as_str()
     } else {
-        "membership"
+        truth::FactSemantics::Membership.as_str()
     }
 }
 

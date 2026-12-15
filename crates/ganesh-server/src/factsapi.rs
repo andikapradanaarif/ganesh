@@ -10,9 +10,17 @@ use std::sync::Arc;
 
 use crate::AppState;
 
+/// The single HTTP mapping for every core fact error. Classification is
+/// typed at construction in ganesh-core — never string inspection — and the
+/// statuses and bodies are byte-identical to the pre-typing behavior:
+/// not-found-or-ineligible is an oracle-free 404, malformed input and
+/// idempotency conflicts are 400, anything infrastructural is a 500.
 fn fact_error(e: StoreError) -> (StatusCode, Json<Value>) {
     match e {
-        StoreError::InvalidFact { detail } => (StatusCode::BAD_REQUEST, Json(json!({"error": detail}))),
+        StoreError::FactNotFoundOrIneligible { detail } => (StatusCode::NOT_FOUND, Json(json!({"error": detail}))),
+        StoreError::InvalidFact { detail } | StoreError::FactIdempotencyConflict { detail } => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": detail})))
+        }
         other => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {other}")}))),
     }
 }
@@ -36,7 +44,11 @@ pub async fn write_fact_handler(
     }
     let mut guard = crate::lock_store(&state)?;
     let receipt = facts::upsert_fact(&mut guard, &spec).map_err(fact_error)?;
-    state.qcache.clear();
+    // Exact replays change no retrieval-visible state: the query cache
+    // survives them, mirroring the core mutation-generation gate.
+    if receipt.status != "already_present" {
+        state.qcache.clear();
+    }
     Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
 }
 
@@ -169,7 +181,9 @@ pub async fn archive_stale_handler(
     let policy = facts::StalenessPolicy { as_of: req.as_of, stale_after_days: req.stale_after_days };
     let guard = crate::lock_store(&state)?;
     let report = facts::archive_stale_facts_in_projects(&guard, &policy, &projects).map_err(fact_error)?;
-    state.qcache.clear();
+    if report.archived > 0 {
+        state.qcache.clear();
+    }
     Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"status":"ok"}))))
 }
 
@@ -196,20 +210,11 @@ pub async fn write_fact_edge_handler(
         }))));
     }
     let mut guard = crate::lock_store(&state)?;
-    match facts::edges::upsert_fact_edge(&mut guard, &spec) {
-        Ok(receipt) => {
-            state.qcache.clear();
-            Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
-        }
-        Err(StoreError::InvalidFact { detail }) => {
-            if detail.contains("does not exist in project") {
-                Err((StatusCode::NOT_FOUND, Json(json!({"error": detail}))))
-            } else {
-                Err((StatusCode::BAD_REQUEST, Json(json!({"error": detail}))))
-            }
-        }
-        Err(other) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {other}")})))),
+    let receipt = facts::edges::upsert_fact_edge(&mut guard, &spec).map_err(fact_error)?;
+    if receipt.status != "already_present" {
+        state.qcache.clear();
     }
+    Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
 }
 
 /// POST /v1/feedback: split feedback API. `kind: "ranking"` is accepted from
@@ -248,20 +253,10 @@ pub async fn feedback_handler(
                 }))));
             }
             let mut guard = crate::lock_store(&state)?;
-            match facts::feedback::submit_ranking_feedback(&mut guard, project, target_kind, target_id, signal, scope, &actor) {
-                Ok(receipt) => {
-                    state.qcache.clear();
-                    Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
-                }
-                Err(StoreError::InvalidFact { detail }) => {
-                    if detail.contains("does not exist in project") {
-                        Err((StatusCode::NOT_FOUND, Json(json!({"error": detail}))))
-                    } else {
-                        Err((StatusCode::BAD_REQUEST, Json(json!({"error": detail}))))
-                    }
-                }
-                Err(other) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {other}")})))),
-            }
+            let receipt = facts::feedback::submit_ranking_feedback(&mut guard, project, target_kind, target_id, signal, scope, &actor)
+                .map_err(fact_error)?;
+            state.qcache.clear();
+            Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
         }
         facts::feedback::FeedbackRequest::Belief { project, fact_id, action, object_text, valid_from, supports, support_groups, reason } => {
             // Owner-only truth maintenance: `authorize` rejects unregistered
@@ -275,23 +270,14 @@ pub async fn feedback_handler(
                 }))));
             }
             let mut guard = crate::lock_store(&state)?;
-            match facts::feedback::submit_belief_feedback(
+            let receipt = facts::feedback::submit_belief_feedback(
                 &mut guard, project, fact_id, action, object_text.as_deref(), valid_from.as_deref(),
                 supports.clone(), support_groups.clone(), reason, &auth.actor,
-            ) {
-                Ok(receipt) => {
-                    state.qcache.clear();
-                    Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
-                }
-                Err(StoreError::InvalidFact { detail }) => {
-                    if detail.contains("does not exist in project") {
-                        Err((StatusCode::NOT_FOUND, Json(json!({"error": detail}))))
-                    } else {
-                        Err((StatusCode::BAD_REQUEST, Json(json!({"error": detail}))))
-                    }
-                }
-                Err(other) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store error: {other}")})))),
+            ).map_err(fact_error)?;
+            if receipt.status != "already_present" {
+                state.qcache.clear();
             }
+            Ok(Json(serde_json::to_value(receipt).unwrap_or_else(|_| json!({"status":"ok"}))))
         }
     }
 }

@@ -7,10 +7,8 @@
 //! scopes before dominance, so a scoped correction can never be invisible to
 //! the profile while suppressing the same base belief in search.
 
-use super::query::{
-    assertion_time_for_supports, entity_names, phrase_tokens, resolve_visible_beliefs,
-    temporally_visible,
-};
+use super::query::{entity_names, phrase_tokens};
+use super::truth::{assertion_time_for_supports, temporally_visible};
 use super::{object_identity_key, unix_seconds_from_iso, FactRow};
 use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
@@ -121,7 +119,14 @@ fn category_for(fact: &FactRow) -> &'static str {
 /// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: &[super::edges::FactEdgeRow]) -> Result<Vec<FactRow>, StoreError> {
+fn load_slots(
+    store: &Store,
+    ids: &HashSet<String>,
+    foreign: &[&String],
+    edge_snapshot: &super::truth::EdgeSnapshot,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    scope: &str,
+) -> Result<super::truth::ClosureResult, StoreError> {
     let mut slots = HashSet::<Slot>::new();
     let mut collect = |sql: String, args: &[&String]| -> Result<(), StoreError> {
         let mut stmt = store.conn.prepare(&sql)?;
@@ -145,7 +150,7 @@ fn load_slots(store: &Store, ids: &HashSet<String>, foreign: &[&String], edges: 
     // Truth-affecting edge closure, shared with explain: depends_on outgoing,
     // corrects/contradicts bidirectional, never informational related_to.
     // Depth and breadth are bounded fail-closed.
-    super::query::expand_slots_with_edge_closure(store, slots, edges)
+    super::truth::expand_slots_with_edge_closure(store, slots, edge_snapshot, eligible, scope)
 }
 
 #[derive(Clone)]
@@ -355,15 +360,29 @@ pub fn profile_snapshot(
     let mut linked = linked_entities(&primary, &entities);
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
-    let all_edges = super::edges::load_fact_edges(store)?;
-    let mut facts = load_slots(store, &ids, &foreign, &all_edges)?;
-    let assertion_readout = super::query::project_assertion_state(store, &mut facts, &eligible, as_of_epoch)?;
-    super::query::evaluate_and_apply_edges(&mut facts, &eligible, as_of_epoch, &assertion_readout, scope, &all_edges)?;
-    let resolved = resolve_visible_beliefs(store, &facts, &eligible, as_of_epoch, scope, &assertion_readout)?;
+    let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
+    let closure = load_slots(store, &ids, &foreign, &edge_snapshot, &eligible, scope)?;
+    let closure_artifacts = super::truth::ClosureArtifacts {
+        completeness: closure.completeness,
+        unloaded_neighbors: closure.unloaded_neighbors,
+        measurements: closure.measurements,
+    };
+    let component_edges = closure.component_edges;
+    let mut facts = closure.facts;
+    // Component-narrowed resolution, identical to explain: only edges
+    // incident to the reachable component enter truth evaluation.
+    let component_eligible = super::truth::EligibleEdgeSnapshot::from_component(
+        &edge_snapshot.graph,
+        &component_edges,
+        edge_snapshot.scans_before(),
+    );
+    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &component_eligible, &closure_artifacts)?;
+    let assertion_readout = truth.readout;
+    let resolved = truth.beliefs;
     let mut visible = HashMap::new();
     let mut referenced = HashSet::new();
     for row in resolved {
-        let fact = row.fact;
+        let fact = &facts[row.fact_idx];
         let dependency_inspectable = include_archived && matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency");
         if !(fact.status == "active" || dependency_inspectable || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
             || !temporally_visible(fact, as_of_epoch, include_archived) { continue; }
@@ -419,7 +438,7 @@ pub fn profile_snapshot(
         let row = &mut rows[index];
         let subject = names.get(&row.0.subject_entity_id).cloned().unwrap_or_default();
         let object_entity = row.0.object_entity_id.as_deref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
-        row.3 = Some(super::write::canonical_fact_semantic_text(
+        row.3 = Some(super::index::canonical_fact_semantic_text(
             &subject, &row.0.predicate, &row.0.object_text, &object_entity, &tags,
         ));
     }
@@ -445,7 +464,7 @@ fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> Enti
     if qvec.is_some() {
         let texts: Vec<(&str, &str)> = rows.iter().filter_map(|r| r.3.as_deref().map(|t| (r.0.fact_id.as_str(), t))).collect();
         let batch: Vec<String> = texts.iter().map(|(_, t)| t.to_string()).collect();
-        if let Some(vectors) = super::write::cached_projected_fact_embeddings(&batch) {
+        if let Some(vectors) = super::cache::cached_projected_fact_embeddings(&batch) {
             if vectors.len() == texts.len() {
                 for ((fact_id, _), vector) in texts.iter().zip(vectors) {
                     visible_vectors.insert(fact_id.to_string(), vector);

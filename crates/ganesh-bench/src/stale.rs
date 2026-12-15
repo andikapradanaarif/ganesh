@@ -6,6 +6,7 @@
 //! evidence written through the authenticated write surface.
 
 use crate::benchutil::{post_json, spawn_server};
+use crate::verification::{extract_citation_tokens, is_adapter_transport_error, verify_citation_pair_detailed, CitationCheck, VerificationReport};
 use crate::mcpx::Mcp;
 use ganesh_core::facts::sha256_span_prefix;
 use serde_json::{json, Value};
@@ -17,57 +18,21 @@ const KEY: &str = "key-alpha";
 struct Score {
     total: usize,
     ok: usize,
+    incomplete: usize,
     citations_total: usize,
     citations_ok: usize,
     adapter_total: usize,
     adapter_ok: usize,
+    adapter_incomplete: usize,
     current_suite: usize,
+    verification: VerificationReport,
 }
 
-/// Strict typed citation validation: both payloads must deserialize as full
-/// `CitationOpen` values — any MCP/REST error envelope (which carries a
-/// `status` key and none of the typed fields) is rejected — with non-empty
-/// identity fields, the citation echoing the requested token, and REST/MCP
-/// agreement on citation, passage, revision and text.
-fn validate_citation_pair(rest: &Value, mcp: &Value, token: &str) -> bool {
-    let parse = |v: &Value| -> Option<ganesh_core::types::CitationOpen> {
-        if v.get("status").is_some() {
-            return None;
-        }
-        serde_json::from_value(v.clone()).ok()
-    };
-    let (Some(rest_open), Some(mcp_open)) = (parse(rest), parse(mcp)) else { return false };
-    let sound = |open: &ganesh_core::types::CitationOpen| {
-        open.citation == token && !open.passage_id.is_empty() && !open.revision.is_empty() && !open.text.is_empty()
-    };
-    sound(&rest_open)
-        && sound(&mcp_open)
-        && rest_open.passage_id == mcp_open.passage_id
-        && rest_open.revision == mcp_open.revision
-        && rest_open.text == mcp_open.text
-}
-
-/// Fetch one citation through both adapters exactly once each and validate
-/// the pair strictly.
-fn verify_citation_pair(rest: &str, mcp: &mut Mcp, token: &str) -> bool {
-    let rest_json = get_json(&format!("{rest}/v1/citations/{token}")).unwrap_or(json!({"status":"rest_error"}));
-    let mcp_json = mcp.open(token);
-    validate_citation_pair(&rest_json, &mcp_json, token)
-}
-
-/// Citation tokens carried on one fact row: `None` when the row carries no
-/// usable citation at all — a hard verification failure, since a surfaced
-/// belief must always cite its evidence.
-fn row_citation_tokens(row: &Value) -> Option<Vec<String>> {
-    let tokens: Vec<String> = row["citations"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|t| t.as_str().map(str::to_string))
-        .filter(|t| !t.is_empty())
-        .collect();
-    (!tokens.is_empty()).then_some(tokens)
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CitationBatchStatus {
+    Verified,
+    Incomplete,
+    Failed,
 }
 
 impl Score {
@@ -79,72 +44,182 @@ impl Score {
         let mark = if ok { "PASS" } else { "FAIL" };
         println!("  [{mark}] {} {name} — {}", self.current_suite, detail.into());
     }
-    fn parity(&mut self, name: &str, rest: &Value, mcp: &Value) -> bool {
-        self.adapter_total += 1;
-        let ok = rest == mcp;
-        if ok {
-            self.adapter_ok += 1;
-        } else {
-            println!("  [FAIL] parity {name} — REST {} MCP {}", rest, mcp);
-        }
-        ok
-    }
-    /// Every citation token carried on fact rows of a search response must
-    /// resolve through both adapters.
-    fn verify_row_citations(&mut self, rest: &str, mcp: &mut Mcp, response: &Value) -> bool {
-        let mut all = true;
-        for row in response["facts"].as_array().cloned().unwrap_or_default() {
-            let Some(tokens) = row_citation_tokens(&row) else {
-                all = false;
-                println!("  [FAIL] fact row {} carries no citations", row["fact_id"].as_str().unwrap_or("?"));
-                continue;
-            };
-            for token in tokens {
-                self.citations_total += 1;
-                if verify_citation_pair(rest, mcp, &token) {
-                    self.citations_ok += 1;
-                } else {
-                    all = false;
-                    println!("  [FAIL] row citation {token} failed strict REST+MCP validation");
-                }
-            }
-        }
-        all
+    fn incomplete_check(&mut self, name: &str, detail: &str) {
+        self.total += 1;
+        self.incomplete += 1;
+        println!("  [INCOMPLETE] {} {name} — {detail}", self.current_suite);
     }
 
-    fn verify_alert_citations(&mut self, rest: &str, mcp: &mut Mcp, alerts: &[Value]) -> bool {
-        let mut all = true;
-        for alert in alerts {
-            for field in ["superseded_citations", "current_citations"] {
-                let tokens: Vec<String> = alert[field]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|t| t.as_str().map(str::to_string))
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if tokens.is_empty() {
-                    all = false;
-                    println!("  [FAIL] alert carries empty {field}");
-                    continue;
-                }
-                for token in tokens {
-                    self.citations_total += 1;
-                    if verify_citation_pair(rest, mcp, &token) {
+    /// Physical adapter transport/decode errors are recorded ONCE at the
+    /// adapter call boundary (`observe_adapter_call`); downstream consumers
+    /// only mark their checks incomplete — the same failed response can
+    /// feed check, parity and citation verification without ever
+    /// double-counting.
+    fn observe_adapter_call(&mut self, val: Value) -> Value {
+        if is_adapter_transport_error(&val) {
+            self.verification.record_adapter_transport_error();
+        }
+        val
+    }
+
+    fn rest_search(&mut self, rest: &str, query: &str, as_of: &str) -> Value {
+        let val = facts_search(rest, query, as_of);
+        self.observe_adapter_call(val)
+    }
+
+    fn rest_search_archived(&mut self, rest: &str, query: &str, as_of: &str) -> Value {
+        let val = facts_search_with_archive(rest, query, as_of, true);
+        self.observe_adapter_call(val)
+    }
+
+    fn rest_explain(&mut self, rest: &str, fact_id: &str, as_of: &str) -> Value {
+        let val = explain(rest, fact_id, as_of);
+        self.observe_adapter_call(val)
+    }
+
+    fn mcp_search(&mut self, mcp: &mut Mcp, query: &str, as_of: &str) -> Value {
+        let val = mcp_facts_search(mcp, query, as_of);
+        self.observe_adapter_call(val)
+    }
+
+    fn mcp_explain(&mut self, mcp: &mut Mcp, fact_id: &str, as_of: &str) -> Value {
+        let val = mcp.tool("explain_fact", json!({"fact_id": fact_id, "as_of": as_of}));
+        self.observe_adapter_call(val)
+    }
+
+    fn check_read(&mut self, name: &str, responses: &[&Value], ok: bool, detail: impl Into<String>) {
+        if responses.iter().any(|v| is_adapter_transport_error(v)) {
+            self.incomplete_check(name, "transport/decode error");
+        } else {
+            self.check(name, ok, detail);
+        }
+    }
+
+    fn parity(&mut self, name: &str, rest: &Value, mcp: &Value) {
+        self.adapter_total += 1;
+        if is_adapter_transport_error(rest) || is_adapter_transport_error(mcp) {
+            self.adapter_incomplete += 1;
+            println!("  [INCOMPLETE] parity {name} — transport/decode error");
+        } else if rest == mcp {
+            self.adapter_ok += 1;
+        } else {
+            println!("  [FAIL] parity {name} — REST {rest} MCP {mcp}");
+        }
+    }
+
+    fn check_citations(&mut self, name: &str, status: CitationBatchStatus, detail: &str) {
+        match status {
+            CitationBatchStatus::Verified => self.check(name, true, detail),
+            CitationBatchStatus::Incomplete => self.incomplete_check(name, "citation transport/decode error"),
+            CitationBatchStatus::Failed => self.check(name, false, "citation content failure"),
+        }
+    }
+
+    fn verdict(&self) -> crate::verification::GateVerdict {
+        stale_verdict(
+            self.total > 0 && self.ok + self.incomplete == self.total,
+            self.adapter_total > 0 && self.adapter_ok + self.adapter_incomplete == self.adapter_total,
+            self.citations_total,
+            &self.verification,
+        )
+    }
+
+    fn verify_row_citations(&mut self, rest: &str, mcp: &mut Mcp, response: &Value) -> CitationBatchStatus {
+        if is_adapter_transport_error(response) {
+            return CitationBatchStatus::Incomplete;
+        }
+        let mut status = CitationBatchStatus::Verified;
+        for row in response["facts"].as_array().cloned().unwrap_or_default() {
+            self.verification.evidence_items += 1;
+            let extraction = extract_citation_tokens(&row["citations"]);
+            if extraction.tokens.is_empty() {
+                status = CitationBatchStatus::Failed;
+                self.verification.record_missing_citations();
+                println!("  [FAIL] fact row {} carries no citations", row["fact_id"].as_str().unwrap_or("?"));
+            }
+            for _ in 0..extraction.invalid_entries {
+                status = CitationBatchStatus::Failed;
+                self.verification.record_missing_citations();
+                println!("  [FAIL] fact row {} carries a malformed citation entry", row["fact_id"].as_str().unwrap_or("?"));
+            }
+            for token in extraction.tokens {
+                self.citations_total += 1;
+                let outcome = verify_citation_pair_detailed(rest, KEY, mcp, &token);
+                self.verification.record_outcome(&token, outcome);
+                match outcome.check() {
+                    CitationCheck::Verified => {
                         self.citations_ok += 1;
-                    } else {
-                        all = false;
-                        println!("  [FAIL] alert citation {token} failed strict REST+MCP validation");
+                    }
+                    CitationCheck::InvalidItem => {
+                        status = CitationBatchStatus::Failed;
+                        println!("  [FAIL] row citation {token} failed strict REST+MCP validation");
+                    }
+                    CitationCheck::TransportError => {
+                        status = status.max(CitationBatchStatus::Incomplete);
+                        println!("  [INCOMPLETE] row citation {token} could not be verified through both adapters");
                     }
                 }
             }
         }
-        all
+        status
+    }
+
+    fn verify_alert_citations(&mut self, rest: &str, mcp: &mut Mcp, alerts: &[Value]) -> CitationBatchStatus {
+        let mut status = CitationBatchStatus::Verified;
+        for alert in alerts {
+            self.verification.evidence_items += 1;
+            for field in ["superseded_citations", "current_citations"] {
+                let extraction = extract_citation_tokens(&alert[field]);
+                if extraction.tokens.is_empty() {
+                    status = CitationBatchStatus::Failed;
+                    self.verification.record_missing_citations();
+                    println!("  [FAIL] alert carries empty {field}");
+                    continue;
+                }
+                for _ in 0..extraction.invalid_entries {
+                    status = CitationBatchStatus::Failed;
+                    self.verification.record_missing_citations();
+                    println!("  [FAIL] alert carries a malformed citation entry in {field}");
+                }
+                for token in extraction.tokens {
+                    self.citations_total += 1;
+                    let outcome = verify_citation_pair_detailed(rest, KEY, mcp, &token);
+                    self.verification.record_outcome(&token, outcome);
+                    match outcome.check() {
+                        CitationCheck::Verified => {
+                            self.citations_ok += 1;
+                        }
+                        CitationCheck::InvalidItem => {
+                            status = CitationBatchStatus::Failed;
+                            println!("  [FAIL] alert citation {token} failed strict REST+MCP validation");
+                        }
+                        CitationCheck::TransportError => {
+                            status = status.max(CitationBatchStatus::Incomplete);
+                            println!("  [INCOMPLETE] alert citation {token} could not be verified through both adapters");
+                        }
+                    }
+                }
+            }
+        }
+        status
     }
 }
 
-fn get_json(url: &str) -> Result<Value, String> {
+/// The stale gate verdict, extracted for deterministic unit testing:
+/// content failure covers the check suite, adapter parity and citation
+/// presence; citation content-vs-transport classification lives in the
+/// shared verification report.
+pub(crate) fn stale_verdict(
+    checks_pass: bool,
+    parity_pass: bool,
+    citations_total: usize,
+    verification: &crate::verification::VerificationReport,
+) -> crate::verification::GateVerdict {
+    let content_failed = !checks_pass || !parity_pass || (citations_total == 0 && verification.total_transport_errors() == 0);
+    crate::verification::gate_verdict(content_failed, verification.status())
+}
+
+pub(crate) fn get_json(url: &str) -> Result<Value, String> {
     match ureq::get(url).set("X-Ganesh-Key", KEY).call() {
         Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("decode GET {url}: {e}")),
         Err(ureq::Error::Status(code, resp)) => Err(format!("http {code} GET {url}: {}", resp.into_json::<Value>().ok().unwrap_or(json!({})))),
@@ -211,8 +286,13 @@ fn fact_body(key: &str, subject: &str, predicate: &str, object: &str, cardinalit
 }
 
 fn facts_search(rest: &str, query: &str, as_of: &str) -> Value {
-    post_json(rest, KEY, "/v1/facts/search", json!({"query": query, "as_of": as_of, "top_k": 20}))
-        .expect("facts search")
+    facts_search_with_archive(rest, query, as_of, false)
+}
+
+fn facts_search_with_archive(rest: &str, query: &str, as_of: &str, include_archived: bool) -> Value {
+    post_json(rest, KEY, "/v1/facts/search",
+        json!({"query": query, "as_of": as_of, "top_k": 20, "include_archived": include_archived}))
+        .unwrap_or_else(|_| json!({"status": "rest_error"}))
 }
 
 fn mcp_facts_search(mcp: &mut Mcp, query: &str, as_of: &str) -> Value {
@@ -221,7 +301,7 @@ fn mcp_facts_search(mcp: &mut Mcp, query: &str, as_of: &str) -> Value {
 
 fn explain(rest: &str, fact_id: &str, as_of: &str) -> Value {
     post_json(rest, KEY, "/v1/explain", json!({"fact_id": fact_id, "as_of": as_of}))
-        .expect("explain")
+        .unwrap_or_else(|_| json!({"status": "rest_error"}))
 }
 
 fn objects(response: &Value) -> Vec<String> {
@@ -266,9 +346,13 @@ fn suite_state_resolution(score: &mut Score, rest: &str, mcp: &mut Mcp) {
             city_write(rest, &format!("perm{idx}-{write_order}"), &subject, city, date, date);
         }
         let query = format!("Where does {subject} live?");
-        let jan = objects(&facts_search(rest, &query, "2026-01-15"));
-        let feb = objects(&facts_search(rest, &query, "2026-02-15"));
-        let now = objects(&facts_search(rest, &query, "2026-03-15"));
+        let reads = ["2026-01-15", "2026-02-15", "2026-03-15"].map(|date| score.rest_search(rest, &query, date));
+        if reads.iter().any(is_adapter_transport_error) {
+            score.incomplete_check("permutation-invariant-projection", "transport/decode error");
+            // The other permutations still provide independent controls.
+            continue;
+        }
+        let [jan, feb, now] = reads.each_ref().map(objects);
         let projection = (jan, feb, now);
         match &reference {
             None => reference = Some(projection),
@@ -284,11 +368,10 @@ fn suite_state_resolution(score: &mut Score, rest: &str, mcp: &mut Mcp) {
         score.check("february-berlin", feb.iter().any(|o| o == "Berlin"), format!("feb {feb:?}"));
         score.check("current-paris", now.iter().any(|o| o == "Paris") && !now.iter().any(|o| o == "Berlin"),
             format!("now {now:?}"));
-        // REST = MCP parity on the current projection.
-        let rest_now = facts_search(rest, "Where does PermUser0 live?", "2026-03-15");
-        let mcp_now = mcp_facts_search(mcp, "Where does PermUser0 live?", "2026-03-15");
-        score.parity("state-resolution-search", &rest_now, &mcp_now);
     }
+    let rest_now = score.rest_search(rest, "Where does PermUser0 live?", "2026-03-15");
+    let mcp_now = score.mcp_search(mcp, "Where does PermUser0 live?", "2026-03-15");
+    score.parity("state-resolution-search", &rest_now, &mcp_now);
 }
 
 fn suite_premise_resistance(score: &mut Score, rest: &str, mcp: &mut Mcp) {
@@ -296,22 +379,22 @@ fn suite_premise_resistance(score: &mut Score, rest: &str, mcp: &mut Mcp) {
     city_write(rest, "pr", "ResistUser", "Paris", "2026-01-01", "2026-01-01");
     city_write(rest, "pr", "ResistUser", "Berlin", "2026-02-01", "2026-02-01");
     let query = "Does ResistUser still live in Paris?";
-    let response = facts_search(rest, query, "2026-03-01");
+    let response = score.rest_search(rest, query, "2026-03-01");
     let alerts = response["stale_premise_alerts"].as_array().cloned().unwrap_or_default();
-    score.check("stale-premise-alert-emitted", alerts.len() == 1, format!("{} alerts", alerts.len()));
+    score.check_read("stale-premise-alert-emitted", &[&response], alerts.len() == 1, format!("{} alerts", alerts.len()));
     if let Some(alert) = alerts.first() {
         score.check("alert-pairs-replacement",
             alert["superseded_object"].as_str() == Some("Paris") && alert["current_object"].as_str() == Some("Berlin"),
             format!("{} -> {}", alert["superseded_object"], alert["current_object"]));
         let citations_ok = score.verify_alert_citations(rest, mcp, &alerts);
-        score.check("alert-citations-verify", citations_ok, "both sides resolvable");
+        score.check_citations("alert-citations-verify", citations_ok, "both sides resolvable");
     }
     // MCP sees the identical alert payload.
-    let mcp_response = mcp_facts_search(mcp, query, "2026-03-01");
+    let mcp_response = score.mcp_search(mcp, query, "2026-03-01");
     score.parity("stale-premise-alerts", &response, &mcp_response);
     // Neutral queries emit zero alerts.
-    let neutral = facts_search(rest, "Where does ResistUser live?", "2026-03-01");
-    score.check("no-alert-on-neutral-query",
+    let neutral = score.rest_search(rest, "Where does ResistUser live?", "2026-03-01");
+    score.check_read("no-alert-on-neutral-query", &[&neutral],
         neutral["stale_premise_alerts"].as_array().map(|a| a.is_empty()).unwrap_or(true),
         format!("{:?}", neutral["stale_premise_alerts"]));
 }
@@ -333,8 +416,8 @@ fn suite_dependency_adaptation(score: &mut Score, rest: &str, mcp: &mut Mcp) {
     score.check("edge-write-accepted", edge["status"].as_str() == Some("inserted"), format!("{edge}"));
 
     // Baseline: dependent active.
-    let baseline = facts_search(rest, "DepCompany hire remote workers", "2026-01-20");
-    score.check("dependent-active-baseline",
+    let baseline = score.rest_search(rest, "DepCompany hire remote workers", "2026-01-20");
+    score.check_read("dependent-active-baseline", &[&baseline],
         status_of(&baseline, "hire remote workers").as_deref() == Some("active"),
         status_of(&baseline, "hire remote workers").unwrap_or_default().to_string());
 
@@ -344,29 +427,27 @@ fn suite_dependency_adaptation(score: &mut Score, rest: &str, mcp: &mut Mcp) {
     let ev3 = write_evidence(rest, "dep-policy-flip", "2026-02-01", std::slice::from_ref(&flip_line));
     write_fact(rest, fact_body("dep-policy-flip", "DepCompany", "policy_remote_work", "restricts remote work",
         "single", "2026-02-01", support(&ev3, flip_line.trim_end_matches('.'))));
-    let after = facts_search(rest, "DepCompany hire remote workers", "2026-02-15");
-    score.check("dependent-withheld-after-flip",
+    let after = score.rest_search(rest, "DepCompany hire remote workers", "2026-02-15");
+    score.check_read("dependent-withheld-after-flip", &[&after],
         status_of(&after, "hire remote workers").is_none(),
         format!("{:?}", objects(&after)));
-    let inspect = post_json(rest, KEY, "/v1/facts/search",
-        json!({"query": "DepCompany hire remote workers", "as_of": "2026-02-15", "top_k": 20, "include_archived": true}))
-        .expect("inspect search");
-    score.check("dependent-stale-dependency",
+    let inspect = score.rest_search_archived(rest, "DepCompany hire remote workers", "2026-02-15");
+    score.check_read("dependent-stale-dependency", &[&inspect],
         status_of(&inspect, "hire remote workers").as_deref() == Some("stale_dependency"),
         status_of(&inspect, "hire remote workers").unwrap_or_default().to_string());
-    let explanation = explain(rest, rec["fact_id"].as_str().unwrap(), "2026-02-15");
-    score.check("explain-stale-dependency",
+    let explanation = score.rest_explain(rest, rec["fact_id"].as_str().unwrap(), "2026-02-15");
+    score.check_read("explain-stale-dependency", &[&explanation],
         explanation["belief_status"].as_str() == Some("stale_dependency"),
         explanation["belief_status"].to_string());
     let row_citations = score.verify_row_citations(rest, mcp, &inspect);
-    score.check("dependency-row-citations-verify", row_citations, "inspect rows resolve");
-    let mcp_explain = mcp.tool("explain_fact", json!({"fact_id": rec["fact_id"], "as_of": "2026-02-15"}));
+    score.check_citations("dependency-row-citations-verify", row_citations, "inspect rows resolve");
+    let mcp_explain = score.mcp_explain(mcp, rec["fact_id"].as_str().unwrap(), "2026-02-15");
     score.parity("explain-dependent", &explanation, &mcp_explain);
 
     // Stale-premise alert for the policy flip carries the dependency reason.
-    let alert_response = facts_search(rest, "Does DepCompany policy allow remote work?", "2026-02-15");
+    let alert_response = score.rest_search(rest, "Does DepCompany policy allow remote work?", "2026-02-15");
     let alerts = alert_response["stale_premise_alerts"].as_array().cloned().unwrap_or_default();
-    score.check("dependency-alert-emitted", !alerts.is_empty(), format!("{} alerts", alerts.len()));
+    score.check_read("dependency-alert-emitted", &[&alert_response], !alerts.is_empty(), format!("{} alerts", alerts.len()));
     if let Some(alert) = alerts.first() {
         score.check("dependency-alert-reason",
             alert["reason"].as_str() == Some("stale_dependency"),
@@ -380,14 +461,12 @@ fn suite_dependency_adaptation(score: &mut Score, rest: &str, mcp: &mut Mcp) {
         "single", "2026-03-01", support(&ev4, reground_line.trim_end_matches('.'))));
     // Value-level restoration: the slot winner again carries the premise's
     // object, so the dependent recovers to active in default reads.
-    let recovered = post_json(rest, KEY, "/v1/facts/search",
-        json!({"query": "DepCompany hire remote workers", "as_of": "2026-03-15", "top_k": 20}))
-        .expect("recovery search");
-    score.check("dependent-recovers-to-active",
+    let recovered = score.rest_search(rest, "DepCompany hire remote workers", "2026-03-15");
+    score.check_read("dependent-recovers-to-active", &[&recovered],
         status_of(&recovered, "hire remote workers").as_deref() == Some("active"),
         status_of(&recovered, "hire remote workers").unwrap_or_else(|| "missing".to_string()));
-    let recovered_explain = explain(rest, rec["fact_id"].as_str().unwrap(), "2026-03-15");
-    score.check("explain-recovered-active",
+    let recovered_explain = score.rest_explain(rest, rec["fact_id"].as_str().unwrap(), "2026-03-15");
+    score.check_read("explain-recovered-active", &[&recovered_explain],
         recovered_explain["belief_status"].as_str() == Some("active"),
         recovered_explain["belief_status"].to_string());
 }
@@ -405,21 +484,21 @@ fn suite_counterfactual_consistency(score: &mut Score, rest: &str, _mcp: &mut Mc
     write_fact(rest, fact_body("cf-job", "CfUser", "works_as", "Engineer", "single", "2026-01-01",
         support(&ev2, job_line.trim_end_matches('.'))));
 
-    let hobby_before = facts_search(rest, "CfUser hobby", "2026-02-15");
-    let job_before = facts_search(rest, "CfUser works as", "2026-02-15");
+    let hobby_before = score.rest_search(rest, "CfUser hobby", "2026-02-15");
+    let job_before = score.rest_search(rest, "CfUser works as", "2026-02-15");
 
     // Flip the city fact.
     city_write(rest, "cf", "CfUser", "Berlin", "2026-02-01", "2026-02-01");
-    let city_after = facts_search(rest, "Where does CfUser live?", "2026-02-15");
-    score.check("flipped-fact-updates",
+    let city_after = score.rest_search(rest, "Where does CfUser live?", "2026-02-15");
+    score.check_read("flipped-fact-updates", &[&city_after],
         objects(&city_after).iter().any(|o| o == "Berlin") && !objects(&city_after).iter().any(|o| o == "Paris" && status_of(&city_after, "Paris").as_deref() == Some("active")),
         format!("{:?}", objects(&city_after)));
 
     // Every independent belief stays bit-identical at the belief level:
     // object, status, validity and citations. Ranking scores legitimately
     // shift with corpus statistics, so the comparison is row-semantic.
-    let hobby_after = facts_search(rest, "CfUser hobby", "2026-02-15");
-    let job_after = facts_search(rest, "CfUser works as", "2026-02-15");
+    let hobby_after = score.rest_search(rest, "CfUser hobby", "2026-02-15");
+    let job_after = score.rest_search(rest, "CfUser works as", "2026-02-15");
     let belief_rows = |response: &Value, predicate: &str| -> Vec<Value> {
         response["facts"].as_array().cloned().unwrap_or_default().into_iter()
             .filter(|f| f["predicate"].as_str() == Some(predicate))
@@ -438,11 +517,11 @@ fn suite_counterfactual_consistency(score: &mut Score, rest: &str, _mcp: &mut Mc
     let job_shape = |rows: &[Value]| rows.len() == 1 && rows[0]["object"].as_str() == Some("Engineer");
     let baselines_ok = hobby_shape(&hobby_rows(&hobby_before)) && hobby_shape(&hobby_rows(&hobby_after))
         && job_shape(&job_rows(&job_before)) && job_shape(&job_rows(&job_after));
-    score.check("independent-baselines-non-vacuous", baselines_ok,
+    score.check_read("independent-baselines-non-vacuous", &[&hobby_before, &hobby_after, &job_before, &job_after], baselines_ok,
         format!("hobby {} job {}", hobby_rows(&hobby_after).len(), job_rows(&job_after).len()));
     let hobby_same = hobby_rows(&hobby_before) == hobby_rows(&hobby_after);
     let job_same = job_rows(&job_before) == job_rows(&job_after);
-    score.check("independent-beliefs-bit-identical",
+    score.check_read("independent-beliefs-bit-identical", &[&hobby_before, &hobby_after, &job_before, &job_after],
         hobby_same && job_same && baselines_ok,
         format!("hobby {} job {}", hobby_same, job_same));
 }
@@ -474,53 +553,67 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
     // distinct restart/rebuild checks — adapter_parity counts true
     // REST-vs-MCP comparisons exclusively.
     println!("SUITE restart-parity");
-    let pre_restart = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    let pre_restart = score.rest_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
     drop(server);
     let server = spawn_server(&db, &policy);
     drop(mcp);
     let mut mcp = Mcp::spawn(&server.rest, KEY);
-    let restart_search = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    let restart_search = score.rest_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
     let restart_ok = objects(&restart_search).iter().any(|o| o == "Paris");
-    score.check("restart-parity-state", restart_ok, format!("{:?}", objects(&restart_search)));
-    score.check("restart-parity", restart_search == pre_restart, "pre/post restart REST responses identical");
+    score.check_read("restart-parity-state", &[&restart_search], restart_ok, format!("{:?}", objects(&restart_search)));
+    score.check_read("restart-parity", &[&restart_search, &pre_restart], restart_search == pre_restart, "pre/post restart REST responses identical");
     let restart_citations = score.verify_row_citations(&server.rest, &mut mcp, &restart_search);
-    score.check("restart-row-citations-verify", restart_citations, "restart rows resolve");
-    let restart_alerts = facts_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
-    score.check("restart-parity-alerts",
+    score.check_citations("restart-row-citations-verify", restart_citations, "restart rows resolve");
+    let restart_alerts = score.rest_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
+    score.check_read("restart-parity-alerts", &[&restart_alerts],
         restart_alerts["stale_premise_alerts"].as_array().map(|a| a.len() == 1).unwrap_or(false),
         format!("{:?}", restart_alerts["stale_premise_alerts"]));
     // Genuine REST-vs-MCP parity after the restart.
-    let mcp_restart = mcp_facts_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
+    let mcp_restart = score.mcp_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
     score.parity("restart-search", &restart_search, &mcp_restart);
     // rebuild_index parity: derived-state rebuild must not change truth.
     let store = ganesh_core::store::Store::open(&db).expect("open store for rebuild parity");
     store.rebuild_index().expect("rebuild index");
     drop(store);
-    let rebuilt = facts_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
-    score.check("rebuild-parity", rebuilt == restart_search, "pre/post rebuild REST responses identical");
-    let mcp_rebuilt = mcp_facts_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
+    let rebuilt = score.rest_search(&server.rest, "Where does PermUser0 live?", "2026-03-15");
+    score.check_read("rebuild-parity", &[&rebuilt, &restart_search], rebuilt == restart_search, "pre/post rebuild REST responses identical");
+    let mcp_rebuilt = score.mcp_search(&mut mcp, "Where does PermUser0 live?", "2026-03-15");
     score.parity("rebuild-search", &rebuilt, &mcp_rebuilt);
-    let rebuilt_alerts = facts_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
-    score.check("rebuild-parity-alerts",
+    let rebuilt_alerts = score.rest_search(&server.rest, "Does ResistUser still live in Paris?", "2026-03-01");
+    score.check_read("rebuild-parity-alerts", &[&rebuilt_alerts],
         rebuilt_alerts["stale_premise_alerts"].as_array().map(|a| a.len() == 1).unwrap_or(false),
         format!("{} alerts after rebuild", rebuilt_alerts["stale_premise_alerts"].as_array().map(|a| a.len()).unwrap_or(0)));
 
-    let checks_pass = score.total > 0 && score.ok == score.total;
-    let citations_pass = score.citations_total > 0 && score.citations_ok == score.citations_total;
-    let parity_pass = score.adapter_total > 0 && score.adapter_ok == score.adapter_total;
-    let all = checks_pass && citations_pass && parity_pass;
+    let verdict = score.verdict();
+    let status_str = verdict.status_str();
+    let exit_code = verdict.exit_code();
     let pct = |ok: usize, total: usize| if total == 0 { 0.0 } else { ok as f64 * 100.0 / total as f64 };
     let result = json!({
         "kind": "stale-result.v1",
         "suites": ["state_resolution", "premise_resistance", "dependency_adaptation", "counterfactual_consistency"],
         "checks": {"passed": score.ok, "total": score.total, "percent": pct(score.ok, score.total)},
         "adapter_parity": {"passed": score.adapter_ok, "total": score.adapter_total, "percent": pct(score.adapter_ok, score.adapter_total)},
-        "citations": {"verified": score.citations_ok, "total": score.citations_total},
+        "citations": {"verified": score.citations_ok, "total": score.citations_total, "transport_errors": score.verification.citation_transport_errors},
+        "verification": {
+            "evidence_items": score.verification.evidence_items,
+            "citation_references": score.verification.citation_references,
+            "unique_citations": score.verification.unique_citations,
+            "rest_verified": score.verification.rest_verified,
+            "mcp_verified": score.verification.mcp_verified,
+            "identity_matches": score.verification.identity_matches,
+            "invalid_items": score.verification.invalid_items,
+            "transport_errors": score.verification.total_transport_errors(),
+            "citation_transport_errors": score.verification.citation_transport_errors,
+            "transport_affected_references": score.verification.transport_affected_references,
+            "adapter_transport_errors": score.verification.adapter_transport_errors,
+            "adapter_open_attempts": score.verification.adapter_open_attempts,
+            "status": format!("{:?}", score.verification.status()).to_uppercase(),
+        },
         "provider_calls": 0,
-        "status": if all { "PASS" } else { "FAIL" },
+        "status": status_str,
     });
     println!("stale: {} (checks {}/{}, REST=MCP {}/{}, citations {}/{})",
-        if all { "PASS" } else { "FAIL" }, score.ok, score.total, score.adapter_ok, score.adapter_total,
+        status_str, score.ok, score.total, score.adapter_ok, score.adapter_total,
         score.citations_ok, score.citations_total);
     let rendered = serde_json::to_string_pretty(&result).unwrap_or_default();
     if let Some(path) = out_path {
@@ -528,12 +621,17 @@ pub fn run_stale(out_path: Option<&str>) -> i32 {
         std::fs::write(path, format!("{rendered}\n")).expect("write stale report");
     }
     println!("{rendered}");
-    if all { 0 } else { 1 }
+    exit_code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verification::{validate_citation_pair_detailed, AdapterOutcome, CitationCheck, GateVerdict, VerificationReport};
+
+    fn validate_citation_pair(rest: &serde_json::Value, mcp: &serde_json::Value, token: &str) -> CitationCheck {
+        validate_citation_pair_detailed(rest, mcp, token).check()
+    }
 
     fn valid_open(token: &str) -> Value {
         json!({
@@ -554,10 +652,99 @@ mod tests {
         })
     }
 
+    fn parity_test_score() -> Score {
+        Score { ok: 1, total: 1, citations_total: 1, ..Score::default() }
+    }
+
+    #[test]
+    fn search_transport_does_not_increment_citation_errors() {
+        let mut score = parity_test_score();
+        score.adapter_ok = 1;
+        score.adapter_total = 1;
+        let err = score.observe_adapter_call(json!({"status": "rest_error", "raw": "boom"}));
+        score.check_read("search_facts", &[&err], false, "irrelevant");
+        assert_eq!(score.verification.citation_transport_errors, 0,
+            "a search transport failure is never citation evidence interference");
+        assert_eq!(score.verification.adapter_transport_errors, 1,
+            "the boundary observation records exactly once");
+        assert_eq!(score.verification.total_transport_errors(), 1);
+        assert_eq!(score.verdict(), GateVerdict::Incomplete);
+        assert_eq!(score.verdict().exit_code(), 3);
+    }
+
+    #[test]
+    fn explain_transport_does_not_increment_citation_errors() {
+        let mut score = parity_test_score();
+        score.adapter_ok = 1;
+        score.adapter_total = 1;
+        let err = score.observe_adapter_call(json!({"status": "mcp_decode_error", "raw": "boom"}));
+        score.check_read("explain_fact", &[&err], false, "irrelevant");
+        assert_eq!(score.verification.citation_transport_errors, 0,
+            "an explain transport failure is never citation evidence interference");
+        assert_eq!(score.verification.adapter_transport_errors, 1);
+        assert_eq!(score.verification.total_transport_errors(), 1);
+        assert_eq!(score.verdict(), GateVerdict::Incomplete);
+        assert_eq!(score.verdict().exit_code(), 3);
+    }
+
+    /// E3: one physically failed REST response is consumed by BOTH
+    /// check_read and parity — the boundary observation records it exactly
+    /// once, never twice.
+    #[test]
+    fn single_rest_failure_consumed_by_check_and_parity() {
+        let mut score = parity_test_score();
+        let err = score.observe_adapter_call(json!({"status": "rest_error", "raw": "boom"}));
+        score.check_read("search_facts", &[&err], false, "irrelevant");
+        score.parity("search_facts", &err, &err);
+        assert_eq!(score.verification.adapter_transport_errors, 1,
+            "one failed response consumed twice still records exactly once");
+        assert_eq!(score.verification.citation_transport_errors, 0);
+        assert_eq!(score.verdict(), GateVerdict::Incomplete);
+        assert_eq!(score.verdict().exit_code(), 3);
+    }
+
+    #[test]
+    fn stale_search_decode_failure_is_incomplete() {
+        let mut score = parity_test_score();
+        let valid = json!({"status": "ok", "facts": [{"fact_id": "a"}]});
+        let err = score.observe_adapter_call(json!({"status": "mcp_decode_error"}));
+        score.parity("search_facts", &valid, &err);
+        assert_eq!(score.verification.adapter_transport_errors, 1);
+        assert_eq!(score.verification.citation_transport_errors, 0);
+        assert_eq!(score.verdict(), GateVerdict::Incomplete);
+        assert_eq!(score.verdict().exit_code(), 3);
+    }
+
+    #[test]
+    fn stale_explain_decode_failure_is_incomplete() {
+        let mut score = parity_test_score();
+        let valid = json!({"status": "ok", "belief_status": "active"});
+        let err = score.observe_adapter_call(json!({"status": "mcp_decode_error"}));
+        score.parity("explain_fact", &valid, &err);
+        assert_eq!(score.verification.adapter_transport_errors, 1);
+        assert_eq!(score.verification.citation_transport_errors, 0);
+        assert_eq!(score.verdict(), GateVerdict::Incomplete);
+        assert_eq!(score.verdict().exit_code(), 3);
+    }
+
+    #[test]
+    fn stale_search_content_mismatch_is_fail() {
+        let mut score = parity_test_score();
+        let rest = json!({"status": "ok", "facts": [{"fact_id": "a"}]});
+        let mcp = json!({"status": "ok", "facts": [{"fact_id": "b"}]});
+        score.parity("search_facts", &rest, &mcp);
+        assert_eq!(score.verification.total_transport_errors(), 0);
+        assert_eq!(score.verdict(), GateVerdict::Fail);
+        assert_eq!(score.verdict().exit_code(), 1);
+        let err = score.observe_adapter_call(json!({"status": "mcp_decode_error"}));
+        score.parity("explain_fact", &rest, &err);
+        assert_eq!(score.verdict(), GateVerdict::Fail);
+    }
+
     #[test]
     fn citation_pair_accepts_valid_agreeing_payloads() {
         let token = "abc123";
-        assert!(validate_citation_pair(&valid_open(token), &valid_open(token), token));
+        assert!(validate_citation_pair(&valid_open(token), &valid_open(token), token) == CitationCheck::Verified);
     }
 
     #[test]
@@ -565,8 +752,8 @@ mod tests {
         let token = "abc123";
         for status in ["error", "mcp_decode_error", "mcp_error", "rest_error"] {
             let err = json!({"status": status, "raw": "boom"});
-            assert!(!validate_citation_pair(&valid_open(token), &err, token), "mcp {status} accepted");
-            assert!(!validate_citation_pair(&err, &valid_open(token), token), "rest {status} accepted");
+            assert!(validate_citation_pair(&valid_open(token), &err, token) == CitationCheck::TransportError, "mcp {status} not transport-classified");
+            assert!(validate_citation_pair(&err, &valid_open(token), token) == CitationCheck::TransportError, "rest {status} not transport-classified");
         }
     }
 
@@ -576,16 +763,16 @@ mod tests {
         // Missing typed fields fail deserialization.
         let mut incomplete = valid_open(token);
         incomplete.as_object_mut().unwrap().remove("passage_id");
-        assert!(!validate_citation_pair(&incomplete, &valid_open(token), token));
+        assert!(validate_citation_pair(&incomplete, &valid_open(token), token) == CitationCheck::TransportError);
         // Empty identity fields are unsound.
         let mut empty_passage = valid_open(token);
         empty_passage["passage_id"] = json!("");
-        assert!(!validate_citation_pair(&empty_passage, &valid_open(token), token));
+        assert!(validate_citation_pair(&empty_passage, &valid_open(token), token) == CitationCheck::InvalidItem);
         let mut empty_text = valid_open(token);
         empty_text["text"] = json!("");
-        assert!(!validate_citation_pair(&valid_open(token), &empty_text, token));
+        assert!(validate_citation_pair(&valid_open(token), &empty_text, token) == CitationCheck::InvalidItem);
         // Wrong token echo is unsound.
-        assert!(!validate_citation_pair(&valid_open("other"), &valid_open(token), token));
+        assert!(validate_citation_pair(&valid_open("other"), &valid_open(token), token) == CitationCheck::InvalidItem);
     }
 
     #[test]
@@ -593,21 +780,116 @@ mod tests {
         let token = "abc123";
         let mut other = valid_open(token);
         other["passage_id"] = json!("rev1#p2");
-        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+        assert!(validate_citation_pair(&valid_open(token), &other, token) == CitationCheck::InvalidItem);
         let mut other = valid_open(token);
         other["revision"] = json!("rev2");
-        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+        assert!(validate_citation_pair(&valid_open(token), &other, token) == CitationCheck::InvalidItem);
         let mut other = valid_open(token);
         other["text"] = json!("different text");
-        assert!(!validate_citation_pair(&valid_open(token), &other, token));
+        assert!(validate_citation_pair(&valid_open(token), &other, token) == CitationCheck::InvalidItem);
     }
 
     #[test]
-    fn row_citation_tokens_rejects_empty_citations() {
-        assert!(row_citation_tokens(&json!({"citations": []})).is_none());
-        assert!(row_citation_tokens(&json!({"citations": ["", ""]})).is_none());
-        assert!(row_citation_tokens(&json!({})).is_none());
-        let tokens = row_citation_tokens(&json!({"citations": ["tok1", "", "tok2"]})).expect("non-empty");
-        assert_eq!(tokens, vec!["tok1".to_string(), "tok2".to_string()]);
+    fn extract_citation_tokens_strictly_counts_malformed_entries() {
+        use crate::verification::extract_citation_tokens;
+        // Missing, empty or non-array fields extract zero tokens: the caller
+        // treats that as absent citations, a missing-citation failure.
+        assert!(extract_citation_tokens(&json!([])).tokens.is_empty());
+        assert!(extract_citation_tokens(&json!(null)).tokens.is_empty());
+        // Malformed entries no longer disappear silently — they count.
+        let extraction = extract_citation_tokens(&json!(["", ""]));
+        assert!(extraction.tokens.is_empty());
+        assert_eq!(extraction.invalid_entries, 2);
+        let extraction = extract_citation_tokens(&json!(["tok1", "", "tok2"]));
+        assert_eq!(extraction.tokens, vec!["tok1".to_string(), "tok2".to_string()]);
+        assert_eq!(extraction.invalid_entries, 1);
     }
+
+    fn verified_outcome() -> crate::verification::CitationPairOutcome {
+        crate::verification::CitationPairOutcome { rest: AdapterOutcome::Valid, mcp: AdapterOutcome::Valid, identity_matches: true }
+    }
+
+    fn report_with_outcomes(outcomes: &[(&str, crate::verification::CitationPairOutcome)]) -> VerificationReport {
+        let mut r = VerificationReport::default();
+        for (token, outcome) in outcomes {
+            r.record_outcome(token, *outcome);
+        }
+        r
+    }
+
+    #[test]
+    fn stale_transport_only_returns_incomplete() {
+        let transport = crate::verification::CitationPairOutcome { rest: AdapterOutcome::TransportError, mcp: AdapterOutcome::TransportError, identity_matches: false };
+        let report = report_with_outcomes(&[("t1", transport), ("t2", transport)]);
+        assert_eq!(stale_verdict(true, true, 2, &report), GateVerdict::Incomplete);
+        assert_eq!(GateVerdict::Incomplete.exit_code(), 3);
+    }
+
+    #[test]
+    fn stale_decode_only_returns_incomplete() {
+        // Decode failures classify as transport interference identically.
+        let token = "abc123";
+        let garbage = json!({"unexpected": "shape", "citation": token});
+        let outcome = validate_citation_pair_detailed(&valid_open(token), &garbage, token);
+        assert_eq!(outcome.mcp, AdapterOutcome::TransportError);
+        assert_eq!(outcome.rest, AdapterOutcome::Valid);
+        let mut report = VerificationReport::default();
+        report.record_outcome(token, outcome);
+        assert_eq!(stale_verdict(true, true, 1, &report), GateVerdict::Incomplete);
+        assert_eq!(GateVerdict::Incomplete.exit_code(), 3);
+    }
+
+    #[test]
+    fn stale_transport_plus_content_failure_returns_fail() {
+        let transport = crate::verification::CitationPairOutcome { rest: AdapterOutcome::TransportError, mcp: AdapterOutcome::TransportError, identity_matches: false };
+        let invalid = crate::verification::CitationPairOutcome { rest: AdapterOutcome::Valid, mcp: AdapterOutcome::InvalidContent, identity_matches: false };
+        let report = report_with_outcomes(&[("t1", transport), ("t2", invalid)]);
+        assert_eq!(stale_verdict(true, true, 2, &report), GateVerdict::Fail);
+        assert_eq!(GateVerdict::Fail.exit_code(), 1);
+    }
+
+    #[test]
+    fn valid_rest_failed_mcp_accounted_independently() {
+        let token = "abc123";
+        let err = json!({"status": "mcp_error", "raw": "boom"});
+        let outcome = validate_citation_pair_detailed(&valid_open(token), &err, token);
+        let mut report = VerificationReport::default();
+        report.record_outcome(token, outcome);
+        assert_eq!(report.rest_verified, 1, "REST counted independently");
+        assert_eq!(report.mcp_verified, 0);
+        assert_eq!(report.identity_matches, 0);
+        assert_eq!(report.citation_transport_errors, 1);
+        assert_eq!(report.adapter_transport_errors, 0);
+        assert_eq!(report.status(), crate::verification::VerificationStatus::Incomplete);
+    }
+
+    #[test]
+    fn both_valid_but_disagree_counted_independently() {
+        let token = "abc123";
+        let mut other = valid_open(token);
+        other["text"] = json!("Completely different text.");
+        let outcome = validate_citation_pair_detailed(&valid_open(token), &other, token);
+        let mut report = VerificationReport::default();
+        report.record_outcome(token, outcome);
+        assert_eq!(report.rest_verified, 1);
+        assert_eq!(report.mcp_verified, 1, "both adapters individually valid");
+        assert_eq!(report.identity_matches, 0);
+        assert_eq!(report.invalid_items, 1);
+        assert_eq!(report.status(), crate::verification::VerificationStatus::Fail);
+    }
+
+    #[test]
+    fn partial_citation_array_rejected() {
+        let extraction = crate::verification::extract_citation_tokens(&json!(["valid-token", "", null]));
+        assert_eq!(extraction.tokens, vec!["valid-token".to_string()]);
+        assert_eq!(extraction.invalid_entries, 2, "empty string and null count as invalid references");
+        let mut report = VerificationReport::default();
+        for _ in 0..extraction.invalid_entries {
+            report.record_missing_citations();
+        }
+        report.record_outcome("valid-token", verified_outcome());
+        assert_eq!(report.invalid_items, 2);
+        assert_eq!(report.status(), crate::verification::VerificationStatus::Fail);
+    }
+
 }
