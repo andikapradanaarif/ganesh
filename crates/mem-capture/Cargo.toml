@@ -1,0 +1,12 @@
+[package]
+name = "mem-capture"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mem-brand = { path = "../mem-brand" }
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "2.10", features = ["json"] }

@@ -1,0 +1,711 @@
+//! Local cross-encoder passage reranker — INT8 ONNX Runtime edition.
+//!
+//! Frozen configuration:
+//! - Model: cross-encoder/ms-marco-MiniLM-L-12-v2, dynamic INT8 ONNX
+//!   (sha256 logged per report).
+//! - Runtime: ONNX Runtime CPU execution provider via `ort`, zero network at
+//!   runtime, no provider calls.
+//! - Input pair: [CLS] question [SEP] passage [SEP]. Question truncated to 64
+//!   whitespace tokens; passage to 384; total sequence capped at 512.
+//! - Batched inference: the whole candidate pool is scored in as few forward
+//!   passes as possible (padding to the batch maximum length).
+//! - Selection policy is unchanged: greedy slots in cross-encoder order with
+//!   token-Jaccard >= 0.7 diversity skip; hybrid coverage final slot.
+
+use ort::session::{builder::GraphOptimizationLevel, Session};
+use ort::value::Tensor;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokenizers::Tokenizer;
+
+pub struct LocalReranker {
+    session: Mutex<Session>,
+    tokenizer: Tokenizer,
+    /// Whether the ONNX graph takes token_type_ids (MiniLM yes; Jina/RoBERTa/
+    /// DeBERTa no) — input tuples are built accordingly.
+    has_types: bool,
+    /// Positional embedding ceiling from config.json (512 MiniLM, 8192 jina).
+    max_positions: usize,
+    /// Artifact identity of the directory THIS instance loaded from (PR #229
+    /// review): hashing the process-default directory instead certifies the
+    /// wrong weights for cascade stages loaded via load_reranker_from.
+    artifact_hash: String,
+}
+
+static PARALLEL_MODEL: OnceLock<Option<ParallelLocalReranker>> = OnceLock::new();
+
+pub(crate) fn wide_precise_rerank_n() -> usize {
+    mem_brand::env_var("WIDE_PRECISE_RERANK_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12)
+        .max(1)
+}
+
+/// Exact-model wide-retrieval reranker. It uses the same MiniLM weights and
+/// scoring function but distributes independent batches across a few
+/// single-threaded model sessions. This backend is reachable only through
+/// `score_batch_wide`; frozen top_k = 3 retrieval continues to use the
+/// one-session `score_batch` path unchanged.
+struct ParallelLocalReranker {
+    workers: Vec<Arc<LocalReranker>>,
+}
+
+fn cost_balanced_assignments(lengths: &[usize], score_n: usize, worker_count: usize) -> Vec<Vec<usize>> {
+    let worker_count = worker_count.min(score_n).max(1);
+    let mut order: Vec<usize> = (0..score_n).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(lengths[i]));
+    let mut batches: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
+    let mut max_lens = vec![0usize; worker_count];
+    for i in order {
+        let len = lengths[i];
+        let mut best = 0usize;
+        let mut best_cost = usize::MAX;
+        for w in 0..worker_count {
+            let new_len = batches[w].len() + 1;
+            let new_max = max_lens[w].max(len);
+            let cost = new_len.saturating_mul(new_max).saturating_mul(new_max);
+            if cost < best_cost {
+                best_cost = cost;
+                best = w;
+            }
+        }
+        max_lens[best] = max_lens[best].max(len);
+        batches[best].push(i);
+    }
+    batches.retain(|batch| !batch.is_empty());
+    batches
+}
+
+impl ParallelLocalReranker {
+    /// Exact parallel scoring with no wide-cascade floor. Fact strings are
+    /// short and capped by the caller, so every row receives a real MiniLM
+    /// score; unlike passage retrieval there is no large unrescored tail
+    /// whose deterministic backfill order must be preserved.
+    fn score_batch_exact(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+        if passages.is_empty() {
+            return Some(Vec::new());
+        }
+        if passages.len() <= 8 || self.workers.len() == 1 {
+            return crate::models::Reranker::score_batch(self.workers.first()?.as_ref(), question, passages);
+        }
+        let worker_count = self.workers.len().min(passages.len()).max(1);
+        let lengths: Vec<usize> = passages
+            .iter()
+            .map(|p| p.split_whitespace().count().min(384) + 32)
+            .collect();
+        let assignments = cost_balanced_assignments(&lengths, passages.len(), worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (wi, chunk) in assignments.into_iter().enumerate() {
+                let worker = Arc::clone(&self.workers[wi % worker_count]);
+                handles.push((chunk.clone(), scope.spawn(move || {
+                    let texts: Vec<String> = chunk.iter().map(|&i| passages[i].clone()).collect();
+                    crate::models::Reranker::score_batch(worker.as_ref(), question, &texts)
+                })));
+            }
+            let mut out = vec![f32::MIN; passages.len()];
+            for (chunk, handle) in handles {
+                let scores = handle.join().ok().flatten()?;
+                if scores.len() != chunk.len() {
+                    return None;
+                }
+                for (orig, score) in chunk.into_iter().zip(scores) {
+                    out[orig] = score;
+                }
+            }
+            Some(out)
+        })
+    }
+}
+
+fn load_parallel() -> Option<ParallelLocalReranker> {
+    let n: usize = mem_brand::env_var("RERANK_WIDE_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+        .clamp(1, 8);
+    if n == 1 {
+        return None;
+    }
+    let dir = model_dir();
+    let mut workers = Vec::new();
+    let logical_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(DEFAULT_THREADS);
+    let worker_threads = (logical_threads / n).clamp(1, 2);
+    for _ in 0..n {
+        workers.push(Arc::new(load_from_dir_with_threads(&dir, worker_threads)?));
+    }
+    Some(ParallelLocalReranker { workers })
+}
+
+impl crate::models::Reranker for ParallelLocalReranker {
+    fn score_batch(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+        if passages.len() <= 8 || self.workers.len() == 1 {
+            return self.workers.first()?.score_batch(question, passages);
+        }
+        // Wide retrieval already has a deterministic lexical/dense RRF first
+        // stage. Profiling showed precise MiniLM rescoring dominates wall time
+        // linearly with pool width, so the wide path acts as a cascade: the
+        // first-stage ordering admits a bounded precise set and the same
+        // MiniLM model rescored those candidates exactly. Unrescored rows stay
+        // in deterministic fusion order strictly below every precise score;
+        // selection can still backfill breadth without synthetic rows ever
+        // outranking model-scored evidence.
+        let precise_n = wide_precise_rerank_n();
+        let score_n = passages.len().min(precise_n);
+        let worker_count = self.workers.len().min(score_n).max(1);
+        let first = self.workers.first()?;
+        let chunk_size = score_n.div_ceil(worker_count);
+        let lengths = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for start in (0..score_n).step_by(chunk_size) {
+                let end = (start + chunk_size).min(score_n);
+                let tokenizer = &first.tokenizer;
+                let max_positions = first.max_positions;
+                handles.push(scope.spawn(move || {
+                    (start..end)
+                        .map(|i| (i, encode_pair(tokenizer, max_positions, question, &passages[i]).0.len()))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut lengths = vec![0usize; score_n];
+            for handle in handles {
+                for (i, len) in handle.join().ok()? {
+                    lengths[i] = len;
+                }
+            }
+            Some(lengths)
+        })?;
+        let assignments = cost_balanced_assignments(&lengths, score_n, worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (wi, chunk) in assignments.into_iter().enumerate() {
+                let worker = Arc::clone(&self.workers[wi % worker_count]);
+                handles.push((chunk.clone(), scope.spawn(move || {
+                    let texts: Vec<String> = chunk.iter().map(|&i| passages[i].clone()).collect();
+                    worker.score_batch(question, &texts)
+                })));
+            }
+            let mut out = vec![f32::MIN; passages.len()];
+            let mut min_scored = f32::INFINITY;
+            for (chunk, handle) in handles {
+                let scores = handle.join().ok().flatten()?;
+                if scores.len() != chunk.len() {
+                    return None;
+                }
+                for (orig, score) in chunk.into_iter().zip(scores) {
+                    min_scored = min_scored.min(score);
+                    out[orig] = score;
+                }
+            }
+            if score_n < passages.len() {
+                let temporal_boost: f32 = mem_brand::env_var("TEMPORAL_BOOST")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1.5);
+                let floor = min_scored - 1.0 - temporal_boost.max(0.0);
+                for (offset, val) in out.iter_mut().skip(score_n).enumerate() {
+                    *val = floor - (offset + 1) as f32 * 1e-4;
+                }
+            }
+            Some(out)
+        })
+    }
+
+    fn identity(&self) -> String {
+        format!(
+            "parallel-wide({}, workers={})",
+            self.workers.first().map(|w| w.identity()).unwrap_or_default(),
+            self.workers.len()
+        )
+    }
+}
+
+static MODEL: OnceLock<Option<LocalReranker>> = OnceLock::new();
+
+/// The reranker batches the whole candidate pool in one padded forward
+/// pass; larger batches favor more intra-op threads. Overridable for
+/// calibration.
+const DEFAULT_THREADS: usize = 6;
+
+fn model_dir() -> String {
+    mem_brand::env_var("RERANKER_MODEL_DIR")
+        .unwrap_or_else(|_| "fixtures/reranker-model".to_string())
+}
+
+/// The default model directory resolution, exposed for cascade assembly
+/// (issue #228): the precise stage is exactly the model the single-reranker
+/// path would load.
+pub fn default_model_dir() -> String {
+    model_dir()
+}
+
+/// Load a reranker backend from an explicit directory. Outside the OnceLock
+/// singleton: cascade stages are independent instances, so opting into the
+/// cascade never disturbs the certified default path's lazily-initialized
+/// model.
+pub fn load_reranker_from(dir: &str) -> Option<LocalReranker> {
+    load_from_dir(dir)
+}
+
+fn load() -> Option<LocalReranker> {
+    load_from_dir(&model_dir())
+}
+
+fn load_from_dir(dir: &str) -> Option<LocalReranker> {
+    load_from_dir_with_threads(
+        dir,
+        mem_brand::env_var("ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS),
+    )
+}
+
+fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker> {
+    let dir = dir.to_string();
+    let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
+    let weights = format!("{dir}/model-int8.onnx");
+    if !std::path::Path::new(&weights).exists() {
+        return None;
+    }
+    let session = Session::builder().ok()?
+        .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
+        .with_intra_threads(threads).ok()?
+        .commit_from_file(weights).ok()?;
+    let has_types = session.inputs.iter().any(|i| i.name == "token_type_ids");
+    // Model positional capacity: ms-marco MiniLM families cap at 512 while
+    // long-context rerankers (jina-turbo, 8192) accept far longer sequences.
+    // The sequence cap honors the model ceiling so raising the passage-token
+    // budget cannot silently push positions beyond the embedding table.
+    let max_positions: usize = std::fs::read_to_string(format!("{dir}/config.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .and_then(|v| v["max_position_embeddings"].as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(512);
+    let artifact_hash = sha256_prefix(&format!("{dir}/model-int8.onnx"));
+    Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash })
+}
+
+fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    let q_trunc: String = question.split_whitespace().take(64).collect::<Vec<_>>().join(" ");
+    // Passage truncation is env-parameterized: longer-context rerankers
+    // (jina-reranker-v1-turbo-en handles 1024+ tokens) can ingest whole
+    // passages instead of clipping at 384 words.
+    let p_take: usize = mem_brand::env_var("RERANK_PASSAGE_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(384);
+    let p_trunc: String = passage.split_whitespace().take(p_take).collect::<Vec<_>>().join(" ");
+    let encoding = match tok.encode((q_trunc.as_str(), p_trunc.as_str()), true) {
+        Ok(e) => e,
+        Err(_) => return (vec![], vec![], vec![]),
+    };
+    let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+    let mut types: Vec<i64> = encoding.get_type_ids().iter().map(|&x| x as i64).collect();
+    let mut mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
+    // Sequence cap: the word-budgeted passage plus query and special tokens
+    // must actually reach the model — a hardcoded 512 silently nullified any
+    // raised passage budget for long-context rerankers. Cap at the larger of
+    // 512 and the passage budget plus overhead, never beyond the model's own
+    // positional embedding table.
+    let seq_cap = (p_take + 96).max(512).min(max_positions);
+    crate::embed::truncate_keep_terminator(&mut ids, &mut types, &mut mask, seq_cap);
+    (ids, types, mask)
+}
+
+
+/// Highest-overlap trailing 300-word window for a long passage, or None when
+/// no later window carries query evidence. Window 0 is always scored
+/// separately; this helper chooses at most one additional window.
+fn best_late_window(question: &str, passage: &str) -> Option<String> {
+    let words: Vec<&str> = passage.split_whitespace().collect();
+    if words.len() <= 300 {
+        return None;
+    }
+    // Overlap is measured in the same stemmed content-term space as
+    // retrieval. Raw lexical matching would let stopwords such as "the"
+    // trigger a second neural batch for almost every long passage and would
+    // miss ordinary morphological variants.
+    let query_terms: std::collections::BTreeSet<String> = crate::search::tokenize::stemmed_tokens(question).into_iter().collect();
+    if query_terms.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    let mut start = 150usize;
+    while start < words.len() {
+        let end = (start + 300).min(words.len());
+        let window_terms: std::collections::BTreeSet<String> = words[start..end]
+            .iter()
+            .flat_map(|w| crate::search::tokenize::stemmed_tokens(w))
+            .collect();
+        let overlap = window_terms.intersection(&query_terms).count();
+        if overlap > 0 && best.map(|(_, score)| overlap > score).unwrap_or(true) {
+            best = Some((start, overlap));
+        }
+        start += 150;
+    }
+    best.map(|(start, _)| {
+        let end = (start + 300).min(words.len());
+        words[start..end].join(" ")
+    })
+}
+
+fn merge_late_window_scores(
+    backend: &dyn crate::models::Reranker,
+    question: &str,
+    passages: &[String],
+) -> Option<Vec<f32>> {
+    merge_late_window_scores_cap(backend, question, passages, None)
+}
+
+fn merge_late_window_scores_cap(
+    backend: &dyn crate::models::Reranker,
+    question: &str,
+    passages: &[String],
+    late_window_cap: Option<usize>,
+) -> Option<Vec<f32>> {
+    crate::profiling::record_rerank_batch(passages.len());
+    // First score the exact original batch. Short passages therefore retain
+    // bit-identical batch composition, padding and backend behavior; long
+    // passages retain the frozen front-truncated baseline score as window 0.
+    let base_timer = crate::profiling::timer(crate::profiling::Stage::RerankBase);
+    let mut out = backend.score_batch(question, passages)?;
+    drop(base_timer);
+    let late_timer = crate::profiling::timer(crate::profiling::Stage::RerankLateWindow);
+    let mut late_passages = Vec::new();
+    let mut late_positions = Vec::new();
+    for (idx, passage) in passages.iter().enumerate() {
+        if late_window_cap.is_some_and(|cap| idx >= cap) {
+            continue;
+        }
+        if passage.split_whitespace().count() > 300 {
+            crate::profiling::record_rerank_long_passage();
+        }
+        if let Some(window) = best_late_window(question, passage) {
+            crate::profiling::record_rerank_late_window();
+            late_positions.push(idx);
+            late_passages.push(window);
+        }
+    }
+    if let Some(cap) = late_window_cap {
+        let mut base_order: Vec<usize> = (0..out.len()).collect();
+        base_order.sort_by(|&a, &b| out[b].total_cmp(&out[a]).then(a.cmp(&b)));
+        let allowed: std::collections::HashSet<usize> = base_order.into_iter().take(cap).collect();
+        let mut kept_positions = Vec::new();
+        let mut kept_passages = Vec::new();
+        for (pos, window) in late_positions.into_iter().zip(late_passages) {
+            if allowed.contains(&pos) {
+                kept_positions.push(pos);
+                kept_passages.push(window);
+            }
+        }
+        late_positions = kept_positions;
+        late_passages = kept_passages;
+    }
+    if late_passages.is_empty() {
+        return Some(out);
+    }
+    // Long-passage windows are a trailing micro-batch, never mixed into the
+    // original short-passage batch where padding composition could perturb
+    // frozen INT8 scores.
+    let late = backend.score_batch(question, &late_passages)?;
+    for (pos, score) in late_positions.into_iter().zip(late) {
+        if score > out[pos] {
+            out[pos] = score;
+        }
+    }
+    drop(late_timer);
+    Some(out)
+}
+
+/// Score a batch of (question, passage) pairs sharing one question in a
+/// single padded forward pass. None when the model is unavailable.
+pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    if let Some(backend) = crate::models::reranker_override() {
+        return merge_late_window_scores(backend.as_ref(), question, passages);
+    }
+    merge_late_window_scores(MODEL.get_or_init(load).as_ref()?, question, passages)
+}
+
+/// Initialize the wide backend outside a measured query path. Server startup
+/// uses this when requested so per-question benchmark latency measures
+/// retrieval, not lazy construction of the worker sessions.
+pub fn prewarm_wide() {
+    if crate::models::reranker_override().is_none() {
+        let _ = PARALLEL_MODEL.get_or_init(load_parallel);
+    }
+}
+
+/// Wide-retrieval scoring entry point. It is intentionally separate from
+/// `score_batch` so the frozen top_k = 3 path cannot accidentally acquire
+/// parallel scheduling or any future wide-pool latency heuristic.
+pub fn score_batch_wide(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    if let Some(backend) = crate::models::reranker_override() {
+        return merge_late_window_scores(backend.as_ref(), question, passages);
+    }
+    if passages.len() > 8 {
+        if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
+            return merge_late_window_scores_cap(backend, question, passages, Some(wide_precise_rerank_n()));
+        }
+    }
+    score_batch(question, passages)
+}
+
+/// Exact fact-reranking entry point. Fact strings are already short, so this
+/// path performs no front-window/late-window rescue and no wide precision
+/// truncation: every supplied row (the caller caps the shortlist at 20) gets
+/// a genuine cross-encoder score. When the parallel workers are available it
+/// reuses their prewarmed sessions; the frozen passage `score_batch` path is
+/// untouched.
+pub fn score_batch_facts(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    if let Some(backend) = crate::models::reranker_override() {
+        return backend.score_batch(question, passages);
+    }
+    if passages.len() <= 10 {
+        return crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages);
+    }
+    if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
+        if let Some(scores) = backend.score_batch_exact(question, passages) {
+            return Some(scores);
+        }
+    }
+    crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages)
+}
+
+impl crate::models::Reranker for LocalReranker {
+    fn score_batch(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    let enc = self;
+    if passages.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = passages
+        .iter()
+        .map(|p| encode_pair(&enc.tokenizer, enc.max_positions, question, p))
+        .collect();
+    if items.iter().any(|(ids, _, _)| ids.is_empty()) {
+        return None;
+    }
+    // Length-sorted batching: score in ascending-length order so padding waste
+    // stays minimal, then restore the caller's original ordering. Attention
+    // masks make padded positions exact no-ops, so scores are unchanged.
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| items[i].0.len());
+    let mut sorted: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = Vec::with_capacity(items.len());
+    for &i in &order {
+        sorted.push(std::mem::take(&mut items[i]));
+    }
+    let mut items = sorted;
+    // Chunked batching: cross-encoder scoring is per-passage independent, so
+    // chunks of at most 8 produce identical scores while capping transient
+    // activation memory (batch x seq x hidden dominates peak RSS).
+    const CHUNK: usize = 8;
+    if items.len() > CHUNK {
+        let mut out = vec![0f32; items.len()];
+        let mut start = 0;
+        while start < items.len() {
+            let end = (start + CHUNK).min(items.len());
+            let chunk_items: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = items[start..end].iter().map(|(a, b, c)| (a.clone(), b.clone(), c.clone())).collect();
+            let maxlen = chunk_items.iter().map(|(ids, _, _)| ids.len()).max().unwrap_or(1);
+            let mut ids_flat: Vec<i64> = Vec::new();
+            let mut types_flat: Vec<i64> = Vec::new();
+            let mut mask_flat: Vec<i64> = Vec::new();
+            for (ids, types, mask) in chunk_items.into_iter() {
+                let pad = maxlen - ids.len();
+                ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+                types_flat.extend(types.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+                mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+            }
+            let shape = vec![end - start, maxlen];
+            let ids_t = Tensor::from_array((shape.clone(), ids_flat)).ok()?;
+            let types_t = Tensor::from_array((shape.clone(), types_flat)).ok()?;
+            let mask_t = Tensor::from_array((shape, mask_flat)).ok()?;
+            let mut session = enc.session.lock().ok()?;
+            let outputs = if enc.has_types {
+                session.run(ort::inputs![ids_t, mask_t, types_t]).ok()?
+            } else {
+                session.run(ort::inputs![ids_t, mask_t]).ok()?
+            };
+            let (_shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+            for pos in 0..(end - start) {
+                out[start + pos] = data.get(pos).cloned().unwrap_or(0.0);
+            }
+            start = end;
+        }
+        let mut final_out = vec![0f32; items.len()];
+        for (pos, &orig) in order.iter().enumerate() {
+            final_out[orig] = out[pos];
+        }
+        return Some(final_out);
+    }
+    let batch = items.len();
+    let maxlen = items.iter().map(|(ids, _, _)| ids.len()).max().unwrap_or(1);
+    let mut ids_flat: Vec<i64> = Vec::with_capacity(batch * maxlen);
+    let mut types_flat: Vec<i64> = Vec::with_capacity(batch * maxlen);
+    let mut mask_flat: Vec<i64> = Vec::with_capacity(batch * maxlen);
+    for (ids, types, mask) in items.drain(..) {
+        let pad = maxlen - ids.len();
+        ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+        types_flat.extend(types.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+        mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+    }
+    let shape = vec![batch, maxlen];
+    let ids_t = Tensor::from_array((shape.clone(), ids_flat)).ok()?;
+    let types_t = Tensor::from_array((shape.clone(), types_flat)).ok()?;
+    let mask_t = Tensor::from_array((shape, mask_flat)).ok()?;
+    // Honor the model's input signature in the non-chunked path exactly as
+    // the chunked path does: RoBERTa/jina-style encoders have no
+    // token_type_ids input and fail inference if one is passed.
+    let mut session = enc.session.lock().ok()?;
+    let outputs = if enc.has_types {
+        session.run(ort::inputs![ids_t, mask_t, types_t]).ok()?
+    } else {
+        session.run(ort::inputs![ids_t, mask_t]).ok()?
+    };
+    let (_shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+    let mut out = vec![0f32; batch];
+    for (pos, &orig) in order.iter().enumerate() {
+        out[orig] = data.get(pos).cloned().unwrap_or(0.0);
+    }
+    Some(out)
+    }
+    fn identity(&self) -> String {
+        self.artifact_hash.clone()
+    }
+
+}
+
+pub fn available() -> bool {
+    if crate::models::reranker_override().is_some() {
+        return true;
+    }
+    MODEL.get_or_init(load).is_some()
+}
+
+/// Status line for report certification, reusing the OnceLock.
+pub fn status_summary() -> String {
+    if let Some(backend) = crate::models::reranker_override() {
+        return format!("reranker: active (override backend, identity {})", backend.identity());
+    }
+    let dir = model_dir();
+    let weights = format!("{dir}/model-int8.onnx");
+    if std::path::Path::new(&weights).exists() && available() {
+        let digest = sha256_prefix(&weights);
+        format!("reranker: active (model {dir}/model-int8.onnx int8-onnx, sha256 {digest})")
+    } else {
+        "reranker: absent".to_string()
+    }
+}
+
+fn sha256_prefix(path: &str) -> String {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return "unknown".to_string(),
+    };
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return "unknown".to_string();
+    }
+    crate::citation::sha256_hex(&buf).chars().take(12).collect()
+}
+
+/// Fail-loud guard: refuse to run silently degraded when the operator
+/// explicitly requires the neural reranker.
+pub fn enforce_requirement(caller: &str) {
+    if mem_brand::env_var("REQUIRE_RERANKER").ok().as_deref() == Some("1") && !available() {
+        eprintln!(
+            "FATAL: MEM_REQUIRE_RERANKER=1 but the reranker model failed to load from `{}` ({caller}). Refusing silent skip.",
+            model_dir()
+        );
+        std::process::exit(2);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Reranker as _;
+
+    /// PR #229 review regression: identity() must certify the artifact THIS
+    /// instance loaded from — hashing the process-default directory instead
+    /// certifies the wrong weights for cascade stages loaded via
+    /// load_reranker_from. Skips on no-model CI where the artifacts are absent.
+    #[test]
+    fn identity_reflects_loaded_artifact_not_process_default() {
+        let default_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/reranker-model");
+        let alt_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/qa-verifier-model");
+        if !std::path::Path::new(&format!("{default_dir}/model-int8.onnx")).exists()
+            || !std::path::Path::new(&format!("{alt_dir}/model-int8.onnx")).exists()
+        {
+            return;
+        }
+        let a = load_reranker_from(default_dir).expect("default artifact loads");
+        let b = load_reranker_from(alt_dir).expect("alternate artifact loads");
+        assert_ne!(
+            a.identity(),
+            b.identity(),
+            "two different valid artifacts must certify different identities"
+        );
+        assert_eq!(
+            a.identity(),
+            sha256_prefix(&format!("{default_dir}/model-int8.onnx")),
+            "default-loaded instance certifies the default artifact"
+        );
+        assert_eq!(
+            b.identity(),
+            sha256_prefix(&format!("{alt_dir}/model-int8.onnx")),
+            "explicitly-loaded instance must certify ITS artifact, not the process default"
+        );
+    }
+    struct FrontOnlyReranker;
+    impl crate::models::Reranker for FrontOnlyReranker {
+        fn score_batch(&self, _question: &str, passages: &[String]) -> Option<Vec<f32>> {
+            Some(passages.iter().map(|p| {
+                if p.split_whitespace().count() <= 310 && p.contains("needle answer") { 10.0 } else { 0.0 }
+            }).collect())
+        }
+        fn identity(&self) -> String { "front-only-test".into() }
+    }
+
+    #[test]
+    fn long_passage_late_window_supplements_front_score() {
+        let filler = "filler ".repeat(520);
+        let long = format!("{} needle answer appears here", filler);
+        assert!(long.split_whitespace().count() > 500);
+        let backend = FrontOnlyReranker;
+        let base = backend.score_batch("needle answer", std::slice::from_ref(&long)).unwrap()[0];
+        assert_eq!(base, 0.0, "control: the front-only window must miss the answer");
+        let merged = merge_late_window_scores(&backend, "needle answer", &[long]).unwrap();
+        assert_eq!(merged[0], 10.0, "late overlapping window must promote the long passage");
+    }
+
+    #[test]
+    fn short_passages_do_not_invoke_late_window_path() {
+        let backend = FrontOnlyReranker;
+        let passages = vec!["short needle answer".to_string()];
+        assert_eq!(merge_late_window_scores(&backend, "needle", &passages).unwrap(), vec![10.0]);
+    }
+
+    #[test]
+    fn cost_balanced_partition_separates_long_stragglers_and_preserves_positions() {
+        let mut passages = vec![
+            "long-a ".repeat(390),
+            "long-b ".repeat(380),
+        ];
+        passages.extend((0..10).map(|i| format!("short{i}")));
+        let lengths: Vec<usize> = passages.iter().map(|p| p.split_whitespace().count().min(384) + 32).collect();
+        let batches = cost_balanced_assignments(&lengths, passages.len(), 6);
+        let worker_of = |target: usize| batches
+            .iter()
+            .position(|batch| batch.contains(&target))
+            .expect("long row assigned");
+        assert_ne!(worker_of(0), worker_of(1), "the two longest rows must not share a straggler worker");
+        let mut positions: Vec<usize> = batches
+            .iter()
+            .flat_map(|batch| batch.iter().copied())
+            .collect();
+        positions.sort_unstable();
+        assert_eq!(positions.len(), passages.len());
+        assert_eq!(positions, (0..passages.len()).collect::<Vec<_>>(), "every original output position is preserved exactly once");
+    }
+
+}

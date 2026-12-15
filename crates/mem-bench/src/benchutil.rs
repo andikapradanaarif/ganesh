@@ -1,0 +1,1206 @@
+//! Small process and HTTP utilities shared by the benchmark runners. Kept
+//! dependency-free and deliberately boring: sibling-binary resolution, a
+//! readiness-checked server child, REST helpers, citation verification and
+//! RSS measurement. No benchmark scoring or retrieval logic lives here.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+pub(crate) fn sibling_binary(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let first = exe.parent().unwrap().join(name);
+    // Unit-test executables can live under target/<profile>/build/<pkg>/out
+    // rather than beside the workspace binaries. Walk ancestors until the
+    // profile directory (or the normal binary directory) is found. This is
+    // still sibling-binary execution — never cargo and never PATH lookup.
+    // Never walk arbitrary ancestors up to `/`: a stale binary outside the
+    // Cargo target tree must not silently replace the binary built with this
+    // bench executable. Inside target/<profile>/build/... the legitimate
+    // sibling is target/<profile>/<name>; stop at the target boundary.
+    let in_cargo_target = exe.components().any(|c| c.as_os_str() == "target");
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        if !in_cargo_target || dir.file_name().is_some_and(|n| n == "target") {
+            break;
+        }
+    }
+    first
+}
+
+pub(crate) fn run_command_json(cmdline: &str, payload: &Value) -> Result<String, String> {
+    let mut parts = cmdline.split_whitespace();
+    let program = parts.next().ok_or_else(|| "empty command".to_string())?;
+    let mut child = Command::new(program)
+        .args(parts)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn {program}: {e}"))?;
+
+    // Write stdin and drain both output pipes concurrently. Writing all input
+    // before draining output can deadlock once either pipe buffer fills.
+    let input = payload.to_string();
+    let mut stdin = child.stdin.take().ok_or("missing stdin pipe")?;
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut stdout_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let r = stdout_pipe.read_to_end(&mut v).map(|_| v);
+        let _ = out_tx.send(r);
+    });
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let r = stderr_pipe.read_to_end(&mut v).map(|_| v);
+        let _ = err_tx.send(r);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("wait {program}: {e}"))? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("command timed out after 30s and was killed".to_string());
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = out_rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain stdout: {e}"))?.map_err(|e| format!("read stdout: {e}"))?;
+    let stderr = err_rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain stderr: {e}"))?.map_err(|e| format!("read stderr: {e}"))?;
+    if !status.success() {
+        let detail: String = String::from_utf8_lossy(&stderr).chars().take(300).collect();
+        return Err(format!("command exited with {}: {}", status, detail.trim()));
+    }
+    Ok(String::from_utf8_lossy(&stdout).to_string())
+}
+
+
+pub(crate) struct Server {
+    pub(crate) child: Child,
+    pub(crate) rest: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(crate) fn spawn_server(db: &std::path::Path, policy: &std::path::Path) -> Server {
+    let mut cmd = Command::new(sibling_binary(mem_brand::SERVER_BIN));
+    // The server resolves fixture model directories relative to its cwd.
+    // Cargo unit tests run with crate-local cwds, while the documented bench
+    // contract is workspace-root-relative; make spawned servers follow the
+    // workspace-root contract whenever this checkout is available.
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent());
+    if let Some(root) = workspace.filter(|p| p.join("Cargo.toml").exists()) {
+        cmd.current_dir(root);
+    }
+    let mut child = cmd
+        .arg("--db").arg(db)
+        .arg("--bind").arg("127.0.0.1:0")
+        .arg("--policy").arg(policy)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn server");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("server readiness line");
+    let addr = line.trim().strip_prefix("listening ").expect("listening line").to_string();
+    // Keep draining stdout for the server's lifetime: dropping the pipe can
+    // turn a later server log write into EPIPE/SIGPIPE mid-benchmark.
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        loop {
+            sink.clear();
+            match stdout.read_line(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    Server { child, rest: format!("http://{addr}") }
+}
+
+pub(crate) fn rss_kb(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .or_else(|_| -> Result<String, std::io::Error> {
+            let out = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output()?;
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        })
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+                .or_else(|| s.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) static HTTP: LazyLock<ureq::Agent> = LazyLock::new(ureq::Agent::new);
+
+/// Consolidated-store cache identity shared by every benchmark harness. The
+/// write-semantics version is bumped whenever durable fact writes change
+/// meaning so stale consolidated caches can never masquerade as fresh
+/// end-to-end runs; v7 covers revoke-safe tag indexing, conflict-resolution
+/// reconfirmation boundaries, mixed-semantics duplicate boundaries and
+/// legacy tag-provenance backfill.
+pub(crate) const FACTS_EXTRACTOR_PROMPT_VERSION: &str = "v3";
+pub(crate) const CONSOLIDATED_CACHE_WRITE_VERSION: &str = "m36b-write-v7";
+
+/// Retrieval-response validity shared by both harnesses: the response status
+/// must be a legitimate retrieval outcome AND every citation it surfaced must
+/// have been verified through the real citation endpoint. A failed citation
+/// open is never a valid reader input — it propagates into instrumentation
+/// error accounting instead of silently passing as evidence.
+/// Citation-integrity verdict for one retrieval response. `evidence_items`
+/// counts reader-visible evidence rows (passages, facts, profile items,
+/// brief entries); `references_*` count individual citation token opens;
+/// `invalid_items` counts integrity failures: missing/empty/malformed
+/// citation arrays, empty tokens, failed opens and identity mismatches.
+/// A response is valid only when nothing was invalid AND every reference
+/// resolved — an empty-but-legitimate abstention (0 items, 0 references) is
+/// valid, while any broken or missing citation is not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EvidenceVerification {
+    pub evidence_items: usize,
+    pub references_checked: usize,
+    pub references_verified: usize,
+    pub invalid_items: usize,
+}
+
+impl EvidenceVerification {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.invalid_items == 0 && self.references_checked == self.references_verified
+    }
+}
+
+pub(crate) fn retrieval_valid(status: &str, verif: &EvidenceVerification) -> bool {
+    matches!(status, "ok" | "insufficient_context" | "conflicting_evidence") && verif.is_valid()
+}
+
+/// Only the connection pool spans questions. Bind response reuse to one
+/// read phase, server and credential, including failures for that phase.
+pub(crate) struct CitationCache<'a> {
+    rest: &'a str,
+    key: &'a str,
+    opened: std::collections::HashMap<String, Option<Value>>,
+    unique: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> CitationCache<'a> {
+    pub fn new(rest: &'a str, key: &'a str, unique: &'a std::cell::Cell<usize>) -> Self {
+        Self { rest, key, unique, opened: Default::default() }
+    }
+
+    fn open(&mut self, token: &str) -> Option<&Value> {
+        self.opened.entry(token.to_string()).or_insert_with(|| {
+            self.unique.set(self.unique.get() + 1);
+            HTTP.get(&format!("{}/v1/citations/{token}", self.rest)).set(mem_brand::AUTH_HEADER, self.key)
+                .call().ok()?.into_json().ok()
+        }).as_ref()
+    }
+}
+
+pub(crate) fn post_json(rest: &str, key: &str, path: &str, body: Value) -> Result<Value, String> {
+    match HTTP.post(&format!("{rest}{path}")).set(mem_brand::AUTH_HEADER, key).send_json(body) {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("decode {path}: {e}")),
+        Err(ureq::Error::Status(code, resp)) => {
+            let v = resp.into_json::<Value>().unwrap_or(json!({}));
+            Err(format!("http {code} {path}: {}", v["error"].as_str().unwrap_or("")))
+        }
+        Err(e) => Err(format!("transport {path}: {e}")),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn search(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>) -> Value {
+    search_soft(rest, key, question, top_k, as_of, false)
+}
+
+pub(crate) fn search_soft(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>, include_abstained: bool) -> Value {
+    let mut body = json!({"query": question, "key": key, "top_k": top_k, "include_abstained_passages": include_abstained});
+    if let Some(a) = as_of.filter(|s| !s.is_empty()) {
+        body["as_of"] = json!(a);
+    }
+    post_json(rest, key, "/v1/search", body).unwrap_or(json!({"status": "error"}))
+}
+
+/// Benchmark INCOMPLETE convention: instrumentation failure means the run may
+/// look cleaner than it really was, so it can never exit as a measured success.
+pub(crate) fn instrumented_exit_code(instrument_errors: usize) -> i32 {
+    if instrument_errors > 0 { 3 } else { 0 }
+}
+
+pub(crate) fn brief(rest: &str, key: &str, project: &str, as_of: Option<&str>) -> Result<Value, String> {
+    let mut body = json!({"project": project});
+    if let Some(a) = as_of.filter(|s| !s.is_empty()) {
+        body["as_of"] = json!(a);
+    }
+    post_json(rest, key, "/v1/brief", body)
+}
+
+/// Open every citation surfaced in a compact brief (checkpoints and lessons)
+/// through REST. Count every reference but open each token once. Unlike search hits
+/// there is no passage identity in the brief entry to compare against, so a
+/// permission-checked successful open is the integrity signal here.
+pub(crate) fn verify_brief_citations(cache: &mut CitationCache<'_>, brief: &Value) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
+    for section in ["checkpoints", "lessons"] {
+        for row in brief[section].as_array().cloned().unwrap_or_default() {
+            v.evidence_items += 1;
+            match row["citation"].as_str().filter(|t| !t.is_empty()) {
+                None => v.invalid_items += 1,
+                Some(tok) => {
+                    v.references_checked += 1;
+                    if cache.open(tok).is_some() {
+                        v.references_verified += 1;
+                    } else {
+                        v.invalid_items += 1;
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Open every citation in a search response through REST and require the
+/// opened passage identity to match the returned passage identity. HTTP 200
+/// alone is not integrity: a token resolving to a different revision is still
+/// a failure. Returns (checked, ok).
+pub(crate) fn facts_search(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>) -> Value {
+    let mut body = json!({"query": question, "top_k": top_k});
+    if let Some(a) = as_of.filter(|s| !s.is_empty()) {
+        body["as_of"] = json!(a);
+    }
+    post_json(rest, key, "/v1/facts/search", body).unwrap_or(json!({"status": "error", "facts": []}))
+}
+
+pub(crate) fn facts_profile(rest: &str, key: &str, question: &str, as_of: Option<&str>, max_facts_per_entity: usize) -> Value {
+    let mut body = json!({"query": question, "max_facts_per_entity": max_facts_per_entity});
+    if let Some(a) = as_of.filter(|s| !s.is_empty()) {
+        body["as_of"] = json!(a);
+    }
+    post_json(rest, key, "/v1/facts/profile", body).unwrap_or(json!({"status": "error", "entity_profiles": []}))
+}
+
+/// Verify the citation array of one fact or profile item: it must be a
+/// non-empty array of non-empty string tokens that all resolve through the
+/// shared cache. Any missing, empty or malformed array — or any failed or
+/// unverifiable open — invalidates the item.
+fn verify_item_citations(cache: &mut CitationCache<'_>, item: &Value, v: &mut EvidenceVerification) {
+    v.evidence_items += 1;
+    let Some(tokens) = item["citations"].as_array().filter(|a| !a.is_empty()) else {
+        v.invalid_items += 1;
+        return;
+    };
+    for token in tokens {
+        match token.as_str().filter(|t| !t.is_empty()) {
+            None => v.invalid_items += 1,
+            Some(tok) => {
+                v.references_checked += 1;
+                if cache.open(tok).is_some() {
+                    v.references_verified += 1;
+                } else {
+                    v.invalid_items += 1;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn verify_profile_citations(cache: &mut CitationCache<'_>, response: &Value) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
+    for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default() {
+        for category in profile["categories"].as_array().cloned().unwrap_or_default() {
+            for item in category["items"].as_array().cloned().unwrap_or_default() {
+                verify_item_citations(cache, &item, &mut v);
+            }
+        }
+    }
+    v
+}
+
+
+/// Reader-visible entity profile compaction budget, shared by payload
+/// construction and post-compaction instrumentation so both measure the
+/// exact same bytes. 2400 keeps profiles a cross-session supplement instead
+/// of letting them dominate the reader context window and dilute passages.
+pub(crate) const PROFILE_COMPACTION_BUDGET: usize = 2400;
+
+/// Count items in an endpoint (uncompacted) entity-profiles response.
+pub(crate) fn endpoint_profile_items(response: &Value) -> usize {
+    response["entity_profiles"].as_array().cloned().unwrap_or_default()
+        .iter()
+        .flat_map(|p| p["categories"].as_array().cloned().unwrap_or_default())
+        .map(|c| c["items"].as_array().map(|i| i.len()).unwrap_or(0))
+        .sum()
+}
+
+/// Count items in a compacted profile vector (the exact reader-visible shape).
+pub(crate) fn compacted_profile_items(compacted: &[Value]) -> usize {
+    compacted
+        .iter()
+        .flat_map(|p| p["categories"].as_array().cloned().unwrap_or_default())
+        .map(|c| c["items"].as_array().map(|i| i.len()).unwrap_or(0))
+        .sum()
+}
+
+/// Verify citations of the compacted reader-visible profile items. This is
+/// deliberately separate from endpoint verification: a citation that survives
+/// compaction must resolve through the real citation endpoint exactly like a
+/// passage citation.
+pub(crate) fn verify_compacted_profile_citations(cache: &mut CitationCache<'_>, compacted: &[Value]) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
+    for profile in compacted {
+        for category in profile["categories"].as_array().cloned().unwrap_or_default() {
+            for item in category["items"].as_array().cloned().unwrap_or_default() {
+                verify_item_citations(cache, &item, &mut v);
+            }
+        }
+    }
+    v
+}
+
+/// Accumulator for post-compaction profile instrumentation across one benchmark run.
+#[derive(Debug, Default)]
+pub(crate) struct ProfileCompactionTotals {
+    pub nonempty_queries: u64,
+    pub emptied_by_facts_dedup: u64,
+    pub dropped_by_compaction: u64,
+    pub items_total: u64,
+    pub bytes: Vec<f64>,
+    pub citations_checked: u64,
+    pub citations_ok: u64,
+}
+
+impl ProfileCompactionTotals {
+    /// Measure one query from the exact compacted vector embedded in the
+    /// reader payload. The callsite compacts ONCE per question and reuses the
+    /// output for both instrumentation and the payload, so the bytes measured
+    /// here are byte-identical to what the reader saw by construction.
+    pub(crate) fn record_compacted(&mut self, cache: &mut CitationCache<'_>, endpoint_response: &Value, result: &Compaction) {
+        let compacted = &result.profiles;
+        let endpoint_items = endpoint_profile_items(endpoint_response);
+        if endpoint_items == 0 {
+            return;
+        }
+        let compacted_items = compacted_profile_items(compacted);
+        if result.emptied_by_dedup {
+            self.emptied_by_facts_dedup += 1;
+        } else if compacted_items == 0 {
+            self.dropped_by_compaction += 1;
+        } else {
+            self.nonempty_queries += 1;
+        }
+        self.items_total += compacted_items as u64;
+        self.bytes.push(serde_json::to_string(compacted).map(|s| s.len()).unwrap_or(0) as f64);
+        let verif = verify_compacted_profile_citations(cache, compacted);
+        self.citations_checked += verif.references_checked as u64;
+        self.citations_ok += verif.references_verified as u64;
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        let mut bytes = self.bytes.clone();
+        bytes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = bytes.iter().sum::<f64>() / bytes.len().max(1) as f64;
+        let p50 = bytes.get(bytes.len() / 2).copied().unwrap_or(0.0);
+        let max = bytes.last().copied().unwrap_or(0.0);
+        json!({
+            "profiles_nonempty_queries": self.nonempty_queries,
+            "profiles_emptied_by_facts_dedup": self.emptied_by_facts_dedup,
+            "profiles_dropped_by_compaction": self.dropped_by_compaction,
+            "compacted_profile_items_total": self.items_total,
+            "compacted_profile_bytes_mean": mean,
+            "compacted_profile_bytes_p50": p50,
+            "compacted_profile_bytes_max": max,
+            "post_compaction_profile_citations_checked": self.citations_checked,
+            "post_compaction_profile_citations_ok": self.citations_ok,
+        })
+    }
+}
+
+pub(crate) fn artifact_provenance() -> Value {
+    let git = |args: &[&str]| {
+        Command::new("git").args(args).output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    };
+    let digest = |name: &str| {
+        let path = sibling_binary(name);
+        std::fs::read(&path).map(|bytes| mem_core::citation::sha256_hex(&bytes)).unwrap_or_default()
+    };
+    json!({
+        "git_head": git(&["rev-parse", "HEAD"]),
+        "git_dirty": !git(&["status", "--porcelain"]).is_empty(),
+        "bench_binary_sha256": std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).map(|b| mem_core::citation::sha256_hex(&b)).unwrap_or_default(),
+        "server_binary_sha256": digest(mem_brand::SERVER_BIN),
+        "mcp_binary_sha256": digest(mem_brand::MCP_BIN),
+        "capture_binary_sha256": digest(mem_brand::CAPTURE_BIN),
+    })
+}
+
+pub(crate) struct Compaction {
+    pub profiles: Vec<Value>,
+    pub emptied_by_dedup: bool,
+}
+
+fn same_fact(a: &Value, b: &Value) -> bool {
+    let field = |v: &Value, key: &str| norm_text(v[key].as_str().unwrap_or_default());
+    let id = |v: &Value| v["fact_id"].as_str().is_some_and(|s| !s.is_empty());
+    if id(a) && id(b) { return a["fact_id"] == b["fact_id"]; }
+    let object = |v: &Value| match v["object_entity_id"].as_str().filter(|s| !s.is_empty()) {
+        Some(id) => (true, id.to_owned()),
+        None => (false, field(v, "object")),
+    };
+    a["valid_from"] == b["valid_from"] && field(a, "subject") == field(b, "subject")
+        && field(a, "predicate") == field(b, "predicate") && object(a) == object(b)
+}
+
+/// Compact profiles for the reader without inventing or copying evidence. The
+/// endpoint order is already query-prioritized; this greedy deterministic
+/// projection keeps whole structured entries within an approximate character
+/// budget and preserves citation tokens for auditability. Items duplicating a
+/// fact already present in the reader's facts array are dropped so the
+/// profile carries strictly net-new cross-session evidence.
+pub(crate) fn compact_entity_profiles(response: &Value, budget: usize, facts_response: Option<&Value>) -> Compaction {
+    #[derive(Clone)]
+    struct Candidate {
+        entity: String,
+        entity_id: String,
+        category: String,
+        relevance_rank: usize,
+        sequence: usize,
+        value: Value,
+    }
+
+    let facts = facts_response.and_then(|fr| fr["facts"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    let mut deduped = false;
+    let mut candidates = Vec::new();
+    let mut sequence = 0usize;
+    for profile in response["entity_profiles"].as_array().cloned().unwrap_or_default().into_iter() {
+        let entity = profile["entity"].as_str().unwrap_or("").to_string();
+        // Project-local identity is the grouping key: two projects may carry
+        // different entities with identical display names, and merging them
+        // would silently cross-attribute memories. Legacy responses without
+        // entity_id fall back to the display name.
+        let entity_id = profile["entity_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&entity).to_string();
+        for category in profile["categories"].as_array().cloned().unwrap_or_default().into_iter() {
+            let cat = category["name"].as_str().unwrap_or("").to_string();
+            for item in category["items"].as_array().cloned().unwrap_or_default() {
+                if facts.iter().any(|fact| same_fact(fact, &item)) {
+                    deduped = true;
+                    continue;
+                }
+                // relevance_rank stays internal to selection ordering; it is
+                // benchmark scaffolding, not evidence, and is never shown to
+                // the reader.
+                let compact = json!({
+                    "subject": item["subject"].as_str().unwrap_or(""),
+                    "predicate": item["predicate"].as_str().unwrap_or(""),
+                    "object": item["object"].as_str().unwrap_or(""),
+                    "valid_from": item["valid_from"].as_str().unwrap_or(""),
+                    "asserted_at": item["asserted_at"].as_str().unwrap_or(""),
+                    "tags": item["tags"].as_array().cloned().unwrap_or_default(),
+                    "citations": item["citations"].as_array().cloned().unwrap_or_default(),
+                });
+                candidates.push(Candidate {
+                    entity: entity.clone(),
+                    entity_id: entity_id.clone(),
+                    category: cat.clone(),
+                    relevance_rank: item["relevance_rank"].as_u64().filter(|&r| r > 0).unwrap_or(usize::MAX as u64) as usize,
+                    sequence,
+                    value: compact,
+                });
+                sequence += 1;
+            }
+        }
+    }
+    // Select globally by query relevance, not chronology. The endpoint already
+    // assigns rank before category regrouping; rank zero/absent is legacy data
+    // and falls behind explicitly ranked current responses.
+    candidates.sort_by(|a, b| {
+        a.relevance_rank.cmp(&b.relevance_rank)
+            .then(a.sequence.cmp(&b.sequence))
+    });
+
+    fn render(selected: &[Candidate]) -> Vec<Value> {
+        // Display-name collision detection: distinct project-local entity ids
+        // sharing one display name get an id-disambiguated label so the reader
+        // never merges two different people or places.
+        let mut name_counts = std::collections::HashMap::<String, std::collections::HashSet<String>>::new();
+        for item in selected {
+            name_counts.entry(item.entity.clone()).or_default().insert(item.entity_id.clone());
+        }
+        let display_for = |entity: &str, entity_id: &str| -> String {
+            if name_counts.get(entity).is_some_and(|ids| ids.len() > 1) {
+                format!("{entity} [{entity_id}]")
+            } else {
+                entity.to_string()
+            }
+        };
+        let mut out = Vec::<Value>::new();
+        let mut entity_positions = std::collections::HashMap::<String, usize>::new();
+        for item in selected {
+            let entity_pos = match entity_positions.get(&item.entity_id) {
+                Some(pos) => *pos,
+                None => {
+                    out.push(json!({"entity": display_for(&item.entity, &item.entity_id), "entity_id": item.entity_id, "categories": []}));
+                    entity_positions.insert(item.entity_id.clone(), out.len() - 1);
+                    out.len() - 1
+                }
+            };
+            let categories = out[entity_pos]["categories"].as_array_mut().expect("categories array");
+            let cat_pos = categories.iter().position(|c| c["name"].as_str().unwrap_or("") == item.category);
+            let cat_pos = match cat_pos {
+                Some(pos) => pos,
+                None => {
+                    categories.push(json!({"name": item.category, "items": []}));
+                    categories.len() - 1
+                }
+            };
+            categories[cat_pos]["items"].as_array_mut().expect("items array").push(item.value.clone());
+        }
+        // Presentation remains chronological inside each category; selection was
+        // already global-rank based, so reordering whole immutable items cannot
+        // truncate citations or alter the selection contract.
+        for profile in &mut out {
+            if let Some(categories) = profile["categories"].as_array_mut() {
+                categories.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+                for category in categories {
+                    if let Some(items) = category["items"].as_array_mut() {
+                        items.sort_by(|a, b| a["valid_from"].as_str().unwrap_or("").cmp(b["valid_from"].as_str().unwrap_or("")));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    let emptied_by_dedup = deduped && candidates.is_empty();
+    let mut selected: Vec<Candidate> = Vec::new();
+    let mut current_len = serde_json::to_string(&render(&selected)).map(|s| s.len()).unwrap_or(0);
+    for candidate in candidates {
+        // Fast skip: envelope overhead only ever ADDS bytes, so when the item
+        // alone cannot fit in the remaining budget it can never be selected —
+        // no need to re-render the whole trial vector.
+        let item_len = serde_json::to_string(&candidate.value).map(|s| s.len()).unwrap_or(usize::MAX);
+        if current_len + item_len > budget {
+            continue;
+        }
+        let mut trial = selected.clone();
+        trial.push(candidate);
+        // Whole-item transactional fitting: if this item's complete JSON plus
+        // its entity/category envelopes crosses the hard byte bound, it is not
+        // selected at all. Lower-rank items are still tried afterward, and an
+        // already selected item is never evicted by a later envelope surprise.
+        let trial_len = serde_json::to_string(&render(&trial)).map(|s| s.len()).unwrap_or(usize::MAX);
+        if trial_len <= budget {
+            selected = trial;
+            current_len = trial_len;
+        }
+    }
+    Compaction { profiles: render(&selected), emptied_by_dedup }
+}
+
+pub(crate) fn verify_fact_citations(cache: &mut CitationCache<'_>, response: &Value) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
+    for f in response["facts"].as_array().cloned().unwrap_or_default() {
+        verify_item_citations(cache, &f, &mut v);
+    }
+    v
+}
+
+pub(crate) fn verify_citations(cache: &mut CitationCache<'_>, response: &Value) -> EvidenceVerification {
+    let mut v = EvidenceVerification::default();
+    for p in response["passages"].as_array().cloned().unwrap_or_default() {
+        v.evidence_items += 1;
+        let token = p["citation"].as_str().unwrap_or("");
+        if token.is_empty() {
+            v.invalid_items += 1;
+            continue;
+        }
+        v.references_checked += 1;
+        match cache.open(token) {
+            Some(opened)
+                if opened["passage_id"].as_str() == p["passage_id"].as_str()
+                    && opened["revision"].as_str() == p["revision"].as_str() =>
+            {
+                v.references_verified += 1;
+            }
+            // A token resolving to a DIFFERENT passage identity is an
+            // integrity failure, not just a miss.
+            _ => v.invalid_items += 1,
+        }
+    }
+    v
+}
+
+/// Mode-1's historical spot check: first returned citation, HTTP success only.
+/// Kept separate so the existing zero-provider reports remain bit-identical.
+pub(crate) fn verify_first_citation_mode1(rest: &str, key: &str, response: &Value) -> (usize, usize) {
+    let Some(tok) = response["passages"].as_array().and_then(|a| a.first()).and_then(|p| p["citation"].as_str()) else {
+        return (0, 0);
+    };
+    let ok = HTTP.get(&format!("{rest}/v1/citations/{tok}")).set(mem_brand::AUTH_HEADER, key).call().is_ok() as usize;
+    (1, ok)
+}
+
+/// Resolve one citation token through REST: true iff the immutable ledger
+/// serves it for this credential.
+/// Whitespace/case normalization used by deterministic offline scorers.
+pub(crate) fn norm_text(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+
+pub(crate) fn validate_header_name(name: &str, flag: &str) -> Result<(), String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("{flag} must be an ASCII header token using only [A-Za-z0-9-]"));
+    }
+    let lower = name.to_ascii_lowercase();
+    let auth_or_reserved = lower.contains("authorization")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower == "auth"
+        || lower.starts_with("x-auth")
+        || matches!(lower.as_str(), "cookie" | "set-cookie" | "content-type" | "user-agent" | "host" | "content-length");
+    if auth_or_reserved {
+        return Err(format!("{flag} must not override authentication or reserved HTTP headers"));
+    }
+    Ok(())
+}
+
+pub(crate) fn session_component(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() { "x".to_string() } else { trimmed.to_string() }
+}
+
+/// Mode-2B grounding bridge: append cited supporting passages for active facts
+/// when those exact citation tokens are not already present in the retrieved
+/// passage set. Uses the authenticated citation-open endpoint, so ACLs and
+/// token verification remain server-enforced. Best-effort and bounded.
+pub(crate) fn bridge_fact_citations(cache: &mut CitationCache<'_>, response: &Value, facts_response: Option<&Value>) -> (Value, usize, usize) {
+    let Some(fr) = facts_response else { return (response.clone(), 0, 0) };
+    let mut out = response.clone();
+    let mut passages = out["passages"].as_array().cloned().unwrap_or_default();
+    let mut have: std::collections::BTreeSet<String> = passages.iter().filter_map(|p| p["citation"].as_str().map(str::to_string)).collect();
+    let mut added = 0usize;
+    let mut checked = 0usize;
+    let mut ok = 0usize;
+    for fact in fr["facts"].as_array().cloned().unwrap_or_default() {
+        if !matches!(fact["status"].as_str().unwrap_or(""), "active" | "conflicted") { continue; }
+        for tok in fact["citations"].as_array().cloned().unwrap_or_default().iter().filter_map(Value::as_str) {
+            if added >= 6 || tok.is_empty() || have.contains(tok) { continue; }
+            checked += 1;
+            let Some(v) = cache.open(tok) else { continue };
+            ok += 1;
+            let rank = passages.len() as u64 + 1;
+            passages.push(json!({
+                "rank": rank,
+                "passage_id": v["passage_id"].as_str().unwrap_or(""),
+                "revision": v["revision"].as_str().unwrap_or(""),
+                "section": v["section"].as_str().unwrap_or(""),
+                "occurred_at": v["occurred_at"].as_str().unwrap_or(""),
+                "citation": tok,
+                "text": v["text"].as_str().unwrap_or(""),
+                "grounded_by_fact": fact["fact_id"].as_str().unwrap_or(""),
+            }));
+            have.insert(tok.to_string());
+            added += 1;
+        }
+    }
+    out["passages"] = json!(passages);
+    (out, checked, ok)
+}
+
+
+/// Everything the consolidated mode-2 retrieval bundle produces for one
+/// question, shared verbatim by locomo and longmemeval. Timing fields are the
+/// pure endpoint latencies (benchmark-side citation auditing excluded by
+/// construction); `cites_*` are the audit counts the caller folds into its
+/// own totals.
+pub(crate) struct ConsolidatedRetrieval {
+    pub resp: Value,
+    pub resp_valid: bool,
+    pub facts_resp: Option<Value>,
+    pub facts_valid: bool,
+    pub profile_resp: Option<Value>,
+    pub compacted: Option<Compaction>,
+    pub profile_valid: bool,
+    pub profile_gated_in: bool,
+    pub bundle_ms: f64,
+    pub passage_ms: f64,
+    pub fact_ms: Option<f64>,
+    pub profile_ms: Option<f64>,
+    pub cites_checked: usize,
+    pub cites_ok: usize,
+}
+
+/// The consolidated-arm retrieval pipeline, one source of truth for both
+/// multi-session benchmarks: soft passage search, optional strict facts
+/// search, intent-gated entity-profile fetch, exactly-once compaction against
+/// the same facts array the reader sees, and fact-citation bridging into the
+/// soft response. Behavior is bit-for-bit the previously duplicated inline
+/// blocks; every verification flows through the caller's citation cache.
+pub(crate) fn consolidated_retrieval(
+    rest: &str,
+    cache: &mut CitationCache<'_>,
+    consolidate_profile_facts: bool,
+    question: &str,
+    top_k: usize,
+    as_of: Option<&str>,
+    compaction: &mut ProfileCompactionTotals,
+) -> ConsolidatedRetrieval {
+    let mut cites_checked = 0;
+    let mut cites_ok = 0;
+    let mut bundle_ms = 0.0f64;
+    let t = std::time::Instant::now();
+    let resp = search_soft(rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), as_of, true);
+    let passage_ms = t.elapsed().as_secs_f64() * 1000.0;
+    bundle_ms += passage_ms;
+    let resp_verif = verify_citations(cache, &resp);
+    cites_checked += resp_verif.references_checked;
+    cites_ok += resp_verif.references_verified;
+    let resp_status = resp["status"].as_str().unwrap_or("error");
+    let resp_valid = retrieval_valid(resp_status, &resp_verif);
+    let mut fact_verif = EvidenceVerification::default();
+    let facts_resp = if consolidate_profile_facts {
+        let tf = std::time::Instant::now();
+        let fr = facts_search(rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), as_of);
+        let ms = tf.elapsed().as_secs_f64() * 1000.0;
+        bundle_ms += ms;
+        fact_verif = verify_fact_citations(cache, &fr);
+        cites_checked += fact_verif.references_checked;
+        cites_ok += fact_verif.references_verified;
+        Some((fr, ms))
+    } else { None };
+    let fact_ms = facts_resp.as_ref().map(|(_, ms)| *ms);
+    let facts_resp = facts_resp.map(|(fr, _)| fr);
+    let facts_valid = facts_resp.as_ref().map(|fr| retrieval_valid(fr["status"].as_str().unwrap_or("error"), &fact_verif)).unwrap_or(true);
+    // Profile attachment is intent-gated: aggregate questions (list/count,
+    // comparison, preference, current state) gain a cross-session supplement,
+    // while narrow single/temporal lookups skip the endpoint entirely so
+    // profiles cannot dilute one concrete passage detail.
+    let profile_gated_in = consolidate_profile_facts && mem_core::search::plan::should_attach_entity_profile(question);
+    let mut profile_ms = None;
+    let (profile_resp, profile_valid) = if profile_gated_in {
+        let tp = std::time::Instant::now();
+        let pr = facts_profile(rest, "owner-key", question, as_of, 80);
+        let ms = tp.elapsed().as_secs_f64() * 1000.0;
+        profile_ms = Some(ms);
+        bundle_ms += ms;
+        let pv = verify_profile_citations(cache, &pr);
+        cites_checked += pv.references_checked;
+        cites_ok += pv.references_verified;
+        let valid = matches!(pr["status"].as_str().unwrap_or("error"), "ok"|"insufficient_context") && pv.is_valid();
+        (Some(pr), valid)
+    } else { (None, true) };
+    // Compaction runs exactly ONCE per question against the same facts array
+    // the reader sees; the compacted vector is reused verbatim for
+    // instrumentation and both reader payloads.
+    let compacted = profile_resp.as_ref().map(|pr| compact_entity_profiles(pr, PROFILE_COMPACTION_BUDGET, facts_resp.as_ref()));
+    if let (Some(pr), Some(c)) = (profile_resp.as_ref(), compacted.as_ref()) {
+        compaction.record_compacted(cache, pr, c);
+    }
+    let (resp, bc, bo) = bridge_fact_citations(cache, &resp, facts_resp.as_ref());
+    cites_checked += bc;
+    cites_ok += bo;
+    ConsolidatedRetrieval {
+        resp, resp_valid, facts_resp, facts_valid, profile_resp, compacted,
+        profile_valid, profile_gated_in, bundle_ms, passage_ms, fact_ms, profile_ms,
+        cites_checked, cites_ok,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "offline diagnostic: set MEM_PROBE_DB, MEM_PROBE_PROJECT, MEM_PROBE_QUERY and MEM_PROBE_DATE"]
+    fn replay_cached_profile() {
+        let db = mem_brand::env_var("PROBE_DB").unwrap();
+        let project = mem_brand::env_var("PROBE_PROJECT").unwrap();
+        let query = mem_brand::env_var("PROBE_QUERY").unwrap();
+        let date = mem_brand::env_var("PROBE_DATE").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("probe.db");
+        std::fs::copy(db, &copy).unwrap();
+        if mem_brand::env_var("PROBE_REBUILD").as_deref() == Ok("1") {
+            // Cached stores may predate the current FTS indexing semantics;
+            // rebuild derived state so the probe measures the index layout a
+            // fresh consolidation would produce. Durable rows and embeddings
+            // are untouched.
+            let store = mem_core::store::Store::open(&copy).unwrap();
+            store.rebuild_index().unwrap();
+            drop(store);
+        }
+        let policy = tmp.path().join("policy.json");
+        std::fs::write(&policy, json!({"keys":{"owner-key":{
+            "installation":"bench-owner", "projects":[project], "owner":true
+        }}}).to_string()).unwrap();
+        let server = spawn_server(&copy, &policy);
+        let top_k = mem_core::search::plan::planned_top_k(&query, 14);
+        let gated = mem_core::search::plan::should_attach_entity_profile(&query);
+        let facts = facts_search(&server.rest, "owner-key", &query, top_k, Some(&date));
+        let profile = facts_profile(&server.rest, "owner-key", &query, Some(&date), 80);
+        let result = compact_entity_profiles(&profile, PROFILE_COMPACTION_BUDGET, Some(&facts));
+        let unique = std::cell::Cell::new(0);
+        let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
+        for verif in [
+            verify_fact_citations(&mut cache, &facts),
+            verify_profile_citations(&mut cache, &profile),
+            verify_compacted_profile_citations(&mut cache, &result.profiles),
+        ] {
+            assert!(verif.is_valid(), "citation integrity failure: {verif:?}");
+        }
+        println!("probe: {}", json!({"gated":gated, "top_k":top_k, "facts":facts["facts"],
+            "raw":profile["entity_profiles"], "compacted":result.profiles}));
+    }
+
+    /// A dead-endpoint cache: every open attempt fails, but malformed
+    /// evidence is invalid before any open is even attempted.
+    fn dead_cache<'a>(unique: &'a std::cell::Cell<usize>) -> CitationCache<'a> {
+        CitationCache::new("http://127.0.0.1:9", "owner-key", unique)
+    }
+
+    #[test]
+    fn legitimate_empty_abstention_is_valid_and_malformed_arrays_are_not() {
+        let unique = std::cell::Cell::new(0);
+        let mut cache = dead_cache(&unique);
+
+        // Legitimate abstention: zero items, zero references — valid.
+        let empty = verify_fact_citations(&mut cache, &json!({"status":"insufficient_context","facts":[]}));
+        assert_eq!(empty, EvidenceVerification::default());
+        assert!(retrieval_valid("insufficient_context", &empty));
+
+        // Fact with an empty citations array: invalid before any open.
+        let empty_array = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f1","citations":[]}] }));
+        assert_eq!(empty_array.evidence_items, 1);
+        assert!(empty_array.invalid_items >= 1, "empty citations array must invalidate: {empty_array:?}");
+        assert!(!empty_array.is_valid());
+
+        // Missing citations field entirely: invalid.
+        let missing = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f1"}]}));
+        assert!(missing.invalid_items >= 1 && !missing.is_valid());
+
+        // Array containing an empty string token: invalid.
+        let empty_token = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f1","citations":[""]}] }));
+        assert!(empty_token.invalid_items >= 1 && !empty_token.is_valid());
+
+        // Profile items follow the same rule.
+        let profile = verify_profile_citations(&mut cache, &json!({"entity_profiles":[{"categories":[{"items":[{"citations":[]}]}]}]}));
+        assert!(profile.invalid_items >= 1 && !profile.is_valid());
+
+        // A brief entry with a missing or empty citation is invalid.
+        let brief_missing = verify_brief_citations(&mut cache, &json!({"checkpoints":[{"text":"x"}], "lessons":[]}));
+        assert!(brief_missing.invalid_items >= 1 && !brief_missing.is_valid());
+        let brief_empty = verify_brief_citations(&mut cache, &json!({"checkpoints":[{"text":"x","citation":""}], "lessons":[]}));
+        assert!(brief_empty.invalid_items >= 1 && !brief_empty.is_valid());
+        // A brief entry whose citation does not resolve is invalid.
+        let brief_broken = verify_brief_citations(&mut cache, &json!({"checkpoints":[{"text":"x","citation":"deadbeef"}], "lessons":[]}));
+        assert_eq!(brief_broken.references_checked, 1);
+        assert_eq!(brief_broken.references_verified, 0);
+        assert!(!brief_broken.is_valid());
+
+        // A passage whose token does not resolve is invalid; an empty token
+        // is invalid before resolution.
+        let passage_broken = verify_citations(&mut cache, &json!({"passages":[{"passage_id":"r#p1","revision":"r","citation":"deadbeef"}]}));
+        assert!(!passage_broken.is_valid());
+        let passage_empty = verify_citations(&mut cache, &json!({"passages":[{"passage_id":"r#p1","revision":"r","citation":""}]}));
+        assert!(passage_empty.invalid_items >= 1 && !passage_empty.is_valid());
+    }
+
+    #[test]
+    fn passage_identity_mismatch_is_invalid_and_matching_tokens_are_valid() {
+        // Real server with one imported revision: citation tokens resolve
+        // truthfully, so identity comparison is exercised end to end.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cite.db");
+        {
+            let mut store = mem_core::store::Store::open(&db).unwrap();
+            let text = "Alice likes mint tea every morning.";
+            let entry: mem_core::types::ManifestEntry = serde_json::from_value(json!({
+                "article_id": "a", "title": "a", "revision": "r1", "bytes": text.len(),
+                "sha256": mem_core::citation::sha256_hex(text.as_bytes()),
+                "file": "a.txt", "project": "alpha", "occurred_at": "2026-01-01"
+            })).unwrap();
+            store.import_snapshot(&entry, text.as_bytes()).unwrap();
+        }
+        let policy = dir.path().join("policy.json");
+        std::fs::write(&policy, json!({"keys":{"owner-key":{"installation":"bench","projects":["alpha"],"owner":true}}}).to_string()).unwrap();
+        let server = spawn_server(&db, &policy);
+        let resp = post_json(&server.rest, "owner-key", "/v1/search", json!({"query":"mint tea","as_of":"2026-02-01","top_k":3})).unwrap();
+        let passage = resp["passages"].as_array().and_then(|a| a.first()).cloned().expect("a passage");
+        let token = passage["citation"].as_str().unwrap().to_string();
+        let unique = std::cell::Cell::new(0);
+        let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
+
+        // Matching identity: valid.
+        let good = verify_citations(&mut cache, &json!({"passages":[passage]}));
+        assert!(good.is_valid(), "matching citation must verify: {good:?}");
+        assert_eq!(good.references_checked, 1);
+        assert_eq!(good.references_verified, 1);
+
+        // Same token, wrong passage identity: invalid even though the open succeeds.
+        let mut wrong = passage.clone();
+        wrong["passage_id"] = json!("other#p9");
+        let bad = verify_citations(&mut cache, &json!({"passages":[wrong]}));
+        assert!(!bad.is_valid(), "identity mismatch must invalidate: {bad:?}");
+        assert!(bad.invalid_items >= 1);
+
+        // Fact/profile/brief entries carrying the real token verify cleanly.
+        let fact = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f","citations":[token]}]}));
+        assert!(fact.is_valid(), "resolvable fact citation must verify: {fact:?}");
+    }
+
+    #[test]
+    fn compact_entity_profiles_drops_overbudget_items_without_truncating_text() {
+        let long_subject = format!("{}-subject", "s".repeat(120));
+        let long_object = format!("{}-object", "o".repeat(500));
+        let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"work","items":[
+            {"subject":long_subject,"predicate":"uses_tool","object":long_object,"valid_from":"2026-01-01","tags":[],"citations":["abc"]},
+            {"subject":"Alice","predicate":"lives_in","object":"Paris","valid_from":"2026-01-01","tags":[],"citations":["def"]}
+        ]}]}]});
+        let compact = compact_entity_profiles(&response, 400, None).profiles;
+        let mut retained = Vec::new();
+        for profile in compact {
+            for category in profile["categories"].as_array().unwrap() {
+                for item in category["items"].as_array().unwrap() {
+                    retained.push(item.clone());
+                }
+            }
+        }
+        assert!(!retained.is_empty());
+        assert!(retained.iter().all(|i| !i["subject"].as_str().unwrap().ends_with('…') && !i["object"].as_str().unwrap().ends_with('…')));
+        assert!(!retained.iter().any(|i| i["object"].as_str().unwrap() == long_object), "over-budget whole item must be dropped, not truncated");
+        assert!(retained.iter().any(|i| i["object"] == "Paris"), "the intact fitting item remains complete");
+    }
+
+    #[test]
+    fn compact_entity_profiles_never_drops_profile_when_one_item_fits() {
+        let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"work","items":[
+            {"subject":"Alice","predicate":"uses_tool","object":"camera","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
+        ]}]}]});
+        let full = compact_entity_profiles(&response, 10000, None).profiles;
+        let exact_len = serde_json::to_string(&full).unwrap().len();
+        let compact = compact_entity_profiles(&response, exact_len, None).profiles;
+        assert!(!compact.is_empty());
+        assert!(serde_json::to_string(&compact).unwrap().len() <= exact_len);
+    }
+
+    #[test]
+    fn compact_entity_profiles_selects_query_relevant_items_before_chronology() {
+        let mut items = Vec::new();
+        for i in 0..55 {
+            let (obj, rank) = if i == 50 { ("books".to_string(), 1) } else { (format!("swimming {i}"), i + 2) };
+            items.push(json!({"subject":"Alice","predicate":"did_activity","object":obj,"valid_from":format!("2026-01-{:02}", (i%28)+1),"relevance_rank":rank,"tags":[],"citations":["abc"]}));
+        }
+        let response = json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"activities","items":items}]}]});
+        let compact = compact_entity_profiles(&response, 1200, None).profiles;
+        let retained = compact.iter().flat_map(|p| p["categories"].as_array().unwrap().iter()).flat_map(|c| c["items"].as_array().unwrap().iter()).collect::<Vec<_>>();
+        assert!(retained.iter().any(|i| i["object"] == "books"), "rank-1 book item retained before earlier swimming chronology");
+    }
+
+    #[test]
+    fn compaction_preserves_project_local_entity_identity() {
+        // Two distinct project-local entities sharing one display name must
+        // never merge in the reader payload: grouping is by entity_id, and
+        // the display label is disambiguated so the reader cannot confuse
+        // the two Alices.
+        let response = json!({"entity_profiles":[
+            {"entity":"Alice","entity_id":"ent-alpha-alice","categories":[{"name":"work","items":[
+                {"subject":"Alice","predicate":"works_at","object":"Acme","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
+            ]}]},
+            {"entity":"Alice","entity_id":"ent-beta-alice","categories":[{"name":"work","items":[
+                {"subject":"Alice","predicate":"works_at","object":"Globex","valid_from":"2026-01-01","relevance_rank":2,"tags":[],"citations":["def"]}
+            ]}]}
+        ]});
+        let compact = compact_entity_profiles(&response, 10000, None).profiles;
+        assert_eq!(compact.len(), 2, "distinct entity_ids never merge into one profile");
+        let ids: std::collections::HashSet<&str> = compact.iter().map(|p| p["entity_id"].as_str().unwrap()).collect();
+        assert!(ids.contains("ent-alpha-alice") && ids.contains("ent-beta-alice"));
+        let labels: Vec<&str> = compact.iter().map(|p| p["entity"].as_str().unwrap()).collect();
+        assert!(labels.iter().all(|l| l.contains('[') && l.contains("ent-")), "same-name entities are disambiguated, got {labels:?}");
+        // A single entity keeps its clean display name.
+        let one = json!({"entity_profiles":[
+            {"entity":"Alice","entity_id":"ent-alpha-alice","categories":[{"name":"work","items":[
+                {"subject":"Alice","predicate":"works_at","object":"Acme","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
+            ]}]}
+        ]});
+        let compact_one = compact_entity_profiles(&one, 10000, None).profiles;
+        assert_eq!(compact_one[0]["entity"].as_str().unwrap(), "Alice");
+        assert_eq!(compact_one[0]["entity_id"].as_str().unwrap(), "ent-alpha-alice");
+    }
+
+    #[test]
+    fn compaction_omits_relevance_rank_from_reader_output() {
+        let response = json!({"entity_profiles":[{"entity":"Alice","entity_id":"ent-a","categories":[{"name":"work","items":[
+            {"subject":"Alice","predicate":"uses_tool","object":"camera","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]}
+        ]}]}]});
+        let compact = compact_entity_profiles(&response, 10000, None).profiles;
+        let serialized = serde_json::to_string(&compact).unwrap();
+        assert!(!serialized.contains("relevance_rank"), "relevance_rank is selection scaffolding, never reader-visible: {serialized}");
+    }
+
+    #[test]
+    fn retrieval_valid_requires_verified_citations_not_just_status() {
+        let valid = |items: usize, checked: usize, verified: usize, invalid: usize| EvidenceVerification {
+            evidence_items: items, references_checked: checked, references_verified: verified, invalid_items: invalid,
+        };
+        assert!(retrieval_valid("ok", &valid(3, 3, 3, 0)));
+        assert!(retrieval_valid("insufficient_context", &EvidenceVerification::default()), "legitimate empty abstention is valid");
+        assert!(retrieval_valid("conflicting_evidence", &valid(2, 2, 2, 0)));
+        assert!(!retrieval_valid("ok", &valid(3, 3, 2, 0)), "one failed citation open invalidates the response");
+        assert!(!retrieval_valid("ok", &valid(1, 1, 0, 0)));
+        assert!(!retrieval_valid("ok", &valid(1, 0, 0, 1)), "a missing/empty citation array is invalid even with zero references");
+        assert!(!retrieval_valid("error", &EvidenceVerification::default()));
+        assert!(!retrieval_valid("conflicting_evidence", &valid(2, 2, 1, 0)));
+    }
+
+    #[test]
+    fn compaction_keeps_separate_occurrences_and_distinct_ids() {
+        let jan = json!({"subject":"Alice","predicate":"visited","object":"Paris","valid_from":"2026-01-10"});
+        let mut march = jan.clone();
+        march["valid_from"] = json!("2026-03-15");
+        let make = |items: Value| json!({"entity_profiles":[{"entity":"Alice","categories":[{"name":"travel","items":items}]}]});
+        let facts = json!({"facts":[march]});
+        let result = compact_entity_profiles(&make(json!([jan, march])), 2400, Some(&facts));
+        let items = &result.profiles[0]["categories"][0]["items"];
+        assert_eq!(items.as_array().unwrap().len(), 1);
+        assert_eq!(items[0]["valid_from"], "2026-01-10");
+        let one = make(json!([march]));
+        assert!(compact_entity_profiles(&one, 2400, Some(&facts)).emptied_by_dedup);
+        assert!(!compact_entity_profiles(&one, 1, None).emptied_by_dedup);
+        let mut other = march.clone();
+        other["fact_id"] = json!("other");
+        march["fact_id"] = json!("original");
+        let result = compact_entity_profiles(&make(json!([march, other])), 2400, Some(&json!({"facts":[march]})));
+        assert_eq!(compacted_profile_items(&result.profiles), 1);
+        assert!(!json!(result.profiles).to_string().contains("fact_id"));
+    }
+
+    #[test]
+    fn compaction_drops_items_duplicated_in_reader_facts() {
+        // The facts array already carries Alice/likes/tea; the profile copy of
+        // the same normalized triple is pure dilution and must be dropped,
+        // while the net-new coffee item survives.
+        let response = json!({"entity_profiles":[{"entity":"Alice","entity_id":"ent-a","categories":[{"name":"preferences","items":[
+            {"subject":"Alice","predicate":"likes","object":"Tea","valid_from":"2026-01-01","relevance_rank":1,"tags":[],"citations":["abc"]},
+            {"subject":"Alice","predicate":"likes","object":"coffee","valid_from":"2026-01-02","relevance_rank":2,"tags":[],"citations":["def"]}
+        ]}]}]});
+        let facts = json!({"facts":[
+            {"subject":"alice","predicate":"Likes","object":"tea","valid_from":"2026-01-01"}
+        ]});
+        let compact = compact_entity_profiles(&response, 10000, Some(&facts)).profiles;
+        let objects: Vec<&str> = compact.iter()
+            .flat_map(|p| p["categories"].as_array().unwrap().iter())
+            .flat_map(|c| c["items"].as_array().unwrap().iter())
+            .filter_map(|i| i["object"].as_str())
+            .collect();
+        assert_eq!(objects, vec!["coffee"], "normalized duplicate is dropped, net-new item survives: {objects:?}");
+    }
+
+    #[test]
+    fn norm_text_collapses_case_and_whitespace() {
+        assert_eq!(norm_text("  Hello\n\tWORLD  "), "hello world");
+    }
+
+    fn one_shot_http(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut data = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 { break; }
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data);
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let len = text[..pos].lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()))
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + len { break; }
+                }
+            }
+            let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("write response");
+            stream.flush().expect("flush response");
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn valid_empty_brief_is_ok_not_error() {
+        let (rest, handle) = one_shot_http(200, r#"{"project":"p","checkpoints":[],"lessons":[]}"#);
+        let brief = brief(&rest, "k", "p", None).expect("valid empty brief must be Ok");
+        assert_eq!(brief["project"], "p");
+        assert!(brief["checkpoints"].as_array().expect("checkpoints").is_empty());
+        assert!(brief["lessons"].as_array().expect("lessons").is_empty());
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn http_error_brief_is_error_not_empty_brief() {
+        let (rest, handle) = one_shot_http(500, r#"{"error":"boom"}"#);
+        let err = brief(&rest, "k", "p", None).expect_err("HTTP 500 must surface");
+        assert!(err.contains("http 500"), "{err}");
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn transport_error_brief_is_error_not_empty_brief() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let err = brief(&format!("http://{addr}"), "k", "p", None).expect_err("closed port must surface");
+        assert!(err.contains("transport"), "{err}");
+    }
+
+    #[test]
+    fn instrument_errors_force_incomplete_exit_three() {
+        assert_eq!(instrumented_exit_code(0), 0);
+        assert_eq!(instrumented_exit_code(1), 3);
+    }
+
+}

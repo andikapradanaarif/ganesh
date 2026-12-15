@@ -1,0 +1,740 @@
+use crate::accept::{self, AcceptanceTrace};
+use crate::store::permitted;
+use crate::types::SearchResponse;
+use super::*;
+
+
+pub use super::select_date::*;
+
+fn skip_qa_verifier(cfg: &RetrievalConfig) -> bool {
+    // Opt-in soft wide reads still ship their selected passages whether QA
+    // abstains or not, so verifier latency cannot change the response body.
+    // Skipping it also leaves qa_margin absent/zero, caps confidence at
+    // "uncertain", and disables the semantic coverage override. Strict and
+    // top_k <= 3 reads keep the verifier exactly.
+    cfg.include_abstained_passages && cfg.top_k > 3
+}
+
+pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str) -> (SearchResponse, SearchDebug) {
+    let mut debug = SearchDebug {
+        union_coverage: 0.0,
+        top_coverage: 0.0,
+        idf_union_coverage: 0.0,
+        idf_top_coverage: 0.0,
+        idf2_union_coverage: 0.0,
+        terms: vec![],
+        unmatched_terms: vec![],
+        candidates: vec![],
+        selected: vec![],
+        trace: AcceptanceTrace::default(),
+        rerank_scores: vec![],
+        intent: view.plan.intent,
+        intent_weights: view.plan.intent_weights,
+    };
+    let empty = |status: &str| SearchResponse {
+        status: status.to_string(),
+        query: query.to_string(),
+        passages: vec![],
+        confidence: "insufficient_context".to_string(),
+        top_margin: None,
+        effective_time: crate::types::now_iso(),
+        qa_margin: None,
+        idf_union_coverage: None,
+            qa_passages: None,
+            abstention_reasons: vec![],
+    };
+
+    let terms = query_terms(query);
+    debug.terms = terms.clone();
+    if terms.is_empty() {
+        return (empty("insufficient_context"), debug);
+    }
+    if !permitted(caller, "public") {
+        return (empty("insufficient_context"), debug);
+    }
+
+    let rows: Vec<Candidate> = view
+        .candidates
+        .iter()
+        .map(|c| Candidate { passage_id: c.passage_id.clone(), score: c.score })
+        .collect();
+    debug.candidates = rows.iter().map(|c| (c.passage_id.clone(), c.score)).collect();
+
+    // Coverage analysis over distinct stemmed terms. The public response is
+    // still top-k, but selection starts from a deeper candidate pool so a
+    // passage covering a different facet of a compound question can be chosen
+    // instead of a near-duplicate of the first hit.
+    let mut candidate_texts: Vec<(String, Vec<String>, String)> = Vec::new();
+    for cand in &view.candidates {
+        candidate_texts.push((
+            cand.passage_id.clone(),
+            cand.index_text.split_whitespace().map(String::from).collect(),
+            cand.article_id.clone(),
+        ));
+    }
+
+    // Source titles define the subject vocabulary known to the service. If the
+    // query mentions exactly one subject, selection is restricted to passages
+    // from that subject when any are present. Queries naming zero or multiple
+    // subjects remain unrestricted, preserving legitimate comparisons.
+    let mut mentioned_subjects = std::collections::BTreeSet::new();
+    for (article_id, title) in &view.sources {
+        let subject_terms = title_subject_terms(title);
+        if terms.iter().any(|t| subject_terms.contains(t)) {
+            mentioned_subjects.insert(article_id.clone());
+        }
+    }
+    let restricted_article = if mentioned_subjects.len() == 1 {
+        mentioned_subjects.iter().next().cloned()
+    } else {
+        None
+    };
+    let eligible: Vec<usize> = match &restricted_article {
+        Some(article) if candidate_texts.iter().any(|(_, _, a)| a == article) => {
+            (0..candidate_texts.len()).filter(|idx| candidate_texts[*idx].2 == *article).collect()
+        }
+        _ => (0..candidate_texts.len()).collect(),
+    };
+
+    let term_present = |term: &str, tokens: &[String]| tokens.iter().any(|h| h == term);
+
+    // Document-frequency weights for query terms, computed once per query.
+    let mut term_weights: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    {
+        for t in &terms {
+            let d = view.df.get(t).copied().unwrap_or(0) as f64;
+            term_weights.insert(t.clone(), ((view.npass as f64 + 1.0) / (d + 0.5)).ln() + 1.0);
+        }
+    }
+    let weight_of = |t: &str| term_weights.get(t).copied().unwrap_or(1.0);
+
+    // Graded date-aware selection. Ineligible queries execute the exact #178
+    // path untouched. When activated, the best positive-scoring candidate is
+    // promoted — strictly higher score wins, ties keep the better bm25 rank —
+    // taking slot 1 when the bm25 first pick carries no signal itself, slot 2
+    // otherwise. All selected passages update covered before the marginal
+    // walk, protecting compound questions. No positive score: pure fallback.
+    let mut promoted: Option<usize> = None;
+    let precision = date_activation(query);
+    let mut date_scores: Vec<f64> = vec![0.0; candidate_texts.len()];
+    if let Some(prec) = precision {
+        let mut subject_vocab: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut all_title_tokens: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (article_id, title) in &view.sources {
+            for tok in title.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+                if !tok.is_empty() {
+                    all_title_tokens.insert(tok.to_string());
+                }
+            }
+            if mentioned_subjects.contains(article_id) {
+                for t in title_subject_terms(title) {
+                    subject_vocab.insert(t);
+                }
+            }
+        }
+        let event_terms: Vec<String> = terms
+            .iter()
+            .filter(|t| !subject_vocab.contains(*t))
+            .cloned()
+            .collect();
+        // Subject tokens for binding: distinctive idf comes from weight_of at
+        // scoring time; here we collect query tokens that appear in titles.
+        let subject_tokens: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty() && all_title_tokens.contains(*w))
+            .map(|w| w.to_string())
+            .collect();
+        for (idx, _) in rows.iter().enumerate() {
+            date_scores[idx] = passage_date_score(&view.candidates[idx].text, prec, &event_terms, &subject_tokens, &|t| weight_of(t));
+        }
+        // Strictly-higher wins; iteration order is eligible (bm25 rank order),
+        // so equal scores keep the better-ranked candidate.
+        let mut best: Option<(usize, f64)> = None;
+        for &i in &eligible {
+            let sc = date_scores[i];
+            if sc > 0.0 && best.map(|(_, b)| sc > b).unwrap_or(true) {
+                best = Some((i, sc));
+            }
+        }
+        promoted = best.map(|(i, _)| i);
+    }
+
+    // Cross-encoder reranking v2 (predeclared, frozen before sem-xfer-v2
+    // outcomes). Changes over 0386a9e4 are exactly the two reviewed fixes:
+    //  1. The pair passed to the cross-encoder is "{title} — {section}\n{text}"
+    //     (empty parts omitted), so the model sees the same heading/document
+    //     context available to passages_fts and acceptance. Batch dates that
+    //     live only in section headings become visible to the scorer.
+    //  2. Selection policy (frozen after true rebuilt-0386a9e4 exposed-suite
+    //     diagnostics, before any sem-xfer-v2 run): slots in cross-encoder
+    //     order with token-Jaccard >= 0.7 diversity skip; the final slot picks
+    //     the highest cross-encoder-scored remaining candidate that adds at
+    //     least one uncovered query term when such a candidate exists,
+    //     otherwise the next cross-encoder candidate (hybrid coverage slot).
+    // Pool, eligibility, acceptance, and the three-passage limit are
+    // unchanged. Ties keep better bm25 rank via stable sort over eligible order.
+    let mut rerank_order: Option<Vec<usize>> = None;
+    if crate::rerank::available() {
+        let mut scored: Vec<(usize, f32)> = Vec::new();
+        let mut contexts: Vec<(usize, String)> = Vec::new();
+        for &i in &eligible {
+            let section = view.candidates[i].section.clone();
+            let text = view.candidates[i].text.clone();
+            let title = view.candidates[i].title.clone();
+            let ctx = rendered_context_text(
+                &view.candidates[i].occurred_at,
+                &view.candidates[i].source_type,
+                &view.candidates[i].author,
+                &title,
+                &section,
+                &text,
+            );
+            contexts.push((i, ctx));
+        }
+        // Batched INT8 ONNX inference: the whole eligible pool in one padded
+        // forward pass (length-sorted internally to minimize padding waste).
+        let mut scores: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+        let passages: Vec<String> = contexts.iter().map(|(_, c)| c.clone()).collect();
+        // Deterministic temporal boost (workstream 2B): when the query carries
+        // an explicit date/month/year/range, eligible passages whose
+        // occurred_at falls inside the window receive a bounded additive
+        // rerank bonus. Undated passages are untouched (neutral), hard as_of
+        // eligibility is unaffected (it already ran in fetch), and queries
+        // without a temporal parse — every undated doc corpus — are inert.
+        let temporal_window = crate::temporal::parse_temporal_query_as_of(query, as_of);
+        let temporal_boost: f32 = mem_brand::env_var("TEMPORAL_BOOST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.5);
+        // Current-state soft recency (wide conversational reads only): a
+        // bounded sub-point tie-breaker lets a newer short state update edge
+        // out an older verbose state when the cross-encoder is nearly tied,
+        // without ever becoming a hard visibility or date-filtering rule.
+        // Explicit temporal-window queries are excluded because their window
+        // boost is the intended chronology signal. Undated rows stay neutral.
+        let current_weight = view.plan.intent_weights.current_state;
+        let recency_active = cfg.top_k > 3
+            && temporal_window.is_none()
+            && current_weight > 0.0
+            && (view.plan.intent == crate::search::plan::QueryIntent::CurrentState || current_weight >= 0.45);
+        let mut recency_bonus: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+        if recency_active {
+            let mut min_epoch = i64::MAX;
+            let mut max_epoch = i64::MIN;
+            let mut epochs: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
+            for &(i, _) in &contexts {
+                if let Some(epoch) = crate::facts::unix_seconds_from_iso(&view.candidates[i].occurred_at) {
+                    epochs.insert(i, epoch);
+                    min_epoch = min_epoch.min(epoch);
+                    max_epoch = max_epoch.max(epoch);
+                }
+            }
+            if max_epoch > min_epoch {
+                let width = (max_epoch - min_epoch) as f32;
+                let amplitude = 0.6 * current_weight.clamp(0.0, 1.0);
+                for (i, epoch) in epochs {
+                    recency_bonus.insert(i, amplitude * ((epoch - min_epoch) as f32 / width));
+                }
+            }
+        }
+        let rerank_scores = if cfg.top_k > 3 {
+            crate::rerank::score_batch_wide(query, &passages)
+        } else {
+            crate::rerank::score_batch(query, &passages)
+        };
+        if let Some(sc) = rerank_scores {
+            for ((i, _), s) in contexts.iter().zip(sc.iter()) {
+                let mut v = *s;
+                if let Some(w) = temporal_window.as_ref().filter(|w| cfg.top_k > 3 || w.kind != "relative_months") {
+                    let occ = view
+                        .candidates
+                        .iter()
+                        .find(|c| c.passage_id == rows[*i].passage_id)
+                        .map(|c| c.occurred_at.clone())
+                        .unwrap_or_default();
+                    if !occ.is_empty() && temporal_in_window(&occ, w) {
+                        v += temporal_boost;
+                    }
+                }
+                v += recency_bonus.get(i).copied().unwrap_or(0.0);
+                scores.insert(*i, v);
+            }
+        }
+        for (i, _) in &contexts {
+            scored.push((*i, scores.get(i).cloned().unwrap_or(f32::MIN)));
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (i, s) in &scored {
+            debug.rerank_scores.push((rows[*i].passage_id.clone(), *s));
+        }
+        rerank_order = Some(scored.into_iter().map(|(i, _)| i).collect());
+    }
+
+    let multipart = if cfg.top_k >= 2 { crate::search::multipart::detect(query) } else { None };
+
+    // Complementary selection: keep the best BM25 candidate, then add the
+    // candidate with the largest weighted marginal coverage of query terms not
+    // already covered. When no candidate adds a term, fill by original rank.
+    // Extraction as a closure is not cosmetics: authority-loser resolution
+    // must rerun selection over the loser-free pool BEFORE acceptance, so the
+    // winner is substituted and acceptance evaluates the final passage set
+    // rather than one built partly from retired evidence.
+    let do_selection = |eligible: &[usize], rerank_order: &Option<Vec<usize>>| -> Vec<usize> {
+    let want = cfg.top_k.min(eligible.len());
+    let mut selected: Vec<usize> = Vec::new();
+    if let Some(order) = rerank_order {
+        // Slots 1..want-1: greedy cross-encoder order with Jaccard >= 0.7
+        // diversity skip. Final slot: highest-scored remaining candidate that
+        // adds at least one uncovered query term if any exist (hybrid
+        // coverage slot, predeclared); otherwise next cross-encoder candidate.
+        let mut covered = std::collections::BTreeSet::new();
+        // Per-revision diversity cap (conversational/multi-hop mode only —
+        // top_k = 3 factual gates stay bit-identical): overlapping windows
+        // mean one session can fill every slot with near-duplicate chunks,
+        // starving cross-session evidence. Pass 1 admits at most max_per_rev
+        // passages per revision; over-cap candidates are skipped here and
+        // naturally backfilled by the final fill pass below in rerank order.
+        let diversity_mode = cfg.top_k > 3;
+        let max_per_rev: usize = crate::search::plan::planned_max_per_rev(query, cfg.top_k);
+        let mut rev_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        // Structural multi-part questions reserve the best available evidence
+        // for each clause before ordinary greedy filling. This is query-shape
+        // driven (never top_k flipping): a clause-A crowd-out cannot make the
+        // clause-B answer invisible merely because it reranks below several
+        // near-duplicates of clause A.
+        if let Some(mp) = &multipart {
+            for clause_terms in &mp.clauses {
+                if selected.len() >= want {
+                    break;
+                }
+                // Choose the strongest clause match, not merely the first
+                // passage sharing any incidental framing term. Ties retain
+                // exact cross-encoder order.
+                let mut best: Option<(usize, usize)> = None;
+                for &idx in order.iter() {
+                    if selected.contains(&idx) {
+                        continue;
+                    }
+                    let hits = clause_terms.iter().filter(|t| term_present(t, &candidate_texts[idx].1)).count();
+                    if hits == 0 {
+                        continue;
+                    }
+                    let dup = selected
+                        .iter()
+                        .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
+                    if dup {
+                        continue;
+                    }
+                    if diversity_mode && rev_counts.get(&view.candidates[idx].revision).copied().unwrap_or(0) >= max_per_rev {
+                        continue;
+                    }
+                    if best.map(|(_, best_hits)| hits > best_hits).unwrap_or(true) {
+                        best = Some((idx, hits));
+                    }
+                }
+                if let Some((idx, _)) = best {
+                    if diversity_mode {
+                        *rev_counts.entry(view.candidates[idx].revision.clone()).or_insert(0) += 1;
+                    }
+                    for t in &terms {
+                        if term_present(t, &candidate_texts[idx].1) {
+                            covered.insert(t.clone());
+                        }
+                    }
+                    selected.push(idx);
+                }
+            }
+        }
+        for &idx in order.iter() {
+            if selected.len() >= want.saturating_sub(1) || selected.len() >= want {
+                break;
+            }
+            let dup = selected
+                .iter()
+                .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
+            if !dup && !selected.contains(&idx) {
+                if diversity_mode && !rev_cap_admits(&mut rev_counts, &view.candidates[idx].revision, max_per_rev) {
+                    continue;
+                }
+                for t in &terms {
+                    if term_present(t, &candidate_texts[idx].1) {
+                        covered.insert(t.clone());
+                    }
+                }
+                selected.push(idx);
+            }
+        }
+        if selected.len() < want {
+            let mut pick: Option<usize> = None;
+            for &idx in order.iter() {
+                if selected.contains(&idx) {
+                    continue;
+                }
+                let adds = terms.iter().any(|t| !covered.contains(t) && term_present(t, &candidate_texts[idx].1));
+                if adds {
+                    pick = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = pick {
+                selected.push(idx);
+            }
+            for &idx in order.iter() {
+                if selected.len() >= want {
+                    break;
+                }
+                if !selected.contains(&idx) {
+                    selected.push(idx);
+                }
+            }
+        }
+        // No re-sorting: the cross-encoder IS the ranking. The selected
+        // indices refer to the fused candidate array, so a numeric sort here
+        // would silently restore BM25/fused order and discard the rerank
+        // order the greedy pass just applied — top-passage designation,
+        // top-coverage acceptance inputs, hit ranks and citation order all
+        // follow the cross-encoder, as documented.
+    } else if want > 0 {
+        match promoted {
+            Some(idx) if date_scores[eligible[0]] <= 0.0 && idx != eligible[0] => {
+                selected.push(idx);
+                if selected.len() < want {
+                    selected.push(eligible[0]);
+                }
+            }
+            Some(idx) if idx != eligible[0] => {
+                selected.push(eligible[0]);
+                if selected.len() < want && !selected.contains(&idx) {
+                    selected.push(idx);
+                }
+            }
+            _ => {
+                selected.push(eligible[0]);
+            }
+        }
+        let mut covered = std::collections::BTreeSet::new();
+        for &sel_idx in &selected {
+            for t in &terms {
+                if term_present(t, &candidate_texts[sel_idx].1) {
+                    covered.insert(t.clone());
+                }
+            }
+        }
+        while selected.len() < want {
+            let mut best: Option<(usize, f64)> = None;
+            for &idx in eligible.iter().skip(1) {
+                if selected.contains(&idx) {
+                    continue;
+                }
+                let marginal: f64 = terms.iter()
+                    .filter(|t| !covered.contains(*t) && term_present(t, &candidate_texts[idx].1))
+                    .map(|t| weight_of(t))
+                    .sum();
+                if marginal > 0.0 && best.map(|(_, b)| marginal > b).unwrap_or(true) {
+                    best = Some((idx, marginal));
+                }
+            }
+            let next = match best {
+                Some((idx, _)) => idx,
+                None => *eligible.iter().find(|idx| !selected.contains(idx)).unwrap(),
+            };
+            for t in &terms {
+                if term_present(t, &candidate_texts[next].1) {
+                    covered.insert(t.clone());
+                }
+            }
+            selected.push(next);
+        }
+        // Fallback order is the original BM25/fused rank order — intended
+        // here because no cross-encoder opinion exists to preserve.
+        selected.sort_unstable();
+    }
+    selected
+    };
+    let mut selected: Vec<usize> = do_selection(&eligible, &rerank_order);
+
+    // Authority-loser resolution BEFORE acceptance, iterated to a FIXED
+    // POINT. Each pass seeds claim keys from the current selection, retires
+    // newly-seen lower-authority losers from the pool, and reselects — but
+    // reselection can admit passages whose claim keys no prior selection
+    // seeded, and those claims carry losers of their own. A single pass
+    // therefore still let acceptance evaluate evidence the final pass would
+    // retire. The loop terminates because every continuing iteration retires
+    // at least one NEW revision from a finite pool; at fixpoint no selected
+    // claim introduces unresolved losers, so acceptance below evaluates
+    // exactly the passage set the answer ships and no post-acceptance loser
+    // removal ever happens. Rerank scores are positional over the candidate
+    // array, so filtering the order vectors costs no second cross-encoder
+    // pass however many iterations run.
+    let mut authority_losers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        let ids: Vec<String> = selected.iter().map(|idx| candidate_texts[*idx].0.clone()).collect();
+        let (_conflicted, losers) = conflicting_revisions(&ids, &view.candidates);
+        let new_losers: Vec<String> = losers.iter().filter(|l| !authority_losers.contains(*l)).cloned().collect();
+        if new_losers.is_empty() {
+            break;
+        }
+        for l in new_losers {
+            authority_losers.insert(l);
+        }
+        let keeps = |idx: usize| !authority_losers.contains(&view.candidates[idx].revision);
+        let filtered_eligible: Vec<usize> = eligible.iter().cloned().filter(|&i| keeps(i)).collect();
+        let filtered_order: Option<Vec<usize>> = rerank_order
+            .as_ref()
+            .map(|o| o.iter().cloned().filter(|&i| keeps(i)).collect());
+        if filtered_eligible.is_empty() {
+            selected = Vec::new();
+            break;
+        }
+        selected = do_selection(&filtered_eligible, &filtered_order);
+    }
+
+    let passage_texts: Vec<(String, Vec<String>)> = selected.iter()
+        .map(|idx| (candidate_texts[*idx].0.clone(), candidate_texts[*idx].1.clone()))
+        .collect();
+
+    let framing = framing_stems();
+    let total = terms.len() as f64;
+    let mut union_matched = std::collections::BTreeSet::new();
+    for (_, tokens) in &passage_texts {
+        for t in &terms {
+            if term_present(t, tokens) {
+                union_matched.insert(t.clone());
+            }
+        }
+    }
+    // Framing words never appear in decisive evidence; typed verification
+    // carries their sufficiency. They count as covered for coverage math only.
+    for t in &terms {
+        if framing.contains(t.as_str()) {
+            union_matched.insert(t.clone());
+        }
+    }
+    let union_coverage = union_matched.len() as f64 / total;
+    let top_coverage = passage_texts
+        .first()
+        .map(|(_, tokens)| terms.iter().filter(|t| term_present(t, tokens) || framing.contains(t.as_str())).count() as f64 / total)
+        .unwrap_or(0.0);
+    debug.unmatched_terms.retain(|t| !framing.contains(t.as_str()));
+    debug.union_coverage = union_coverage;
+    debug.top_coverage = top_coverage;
+
+    // IDF-weighted coverage: rare query terms weigh more; terms absent from the
+    // corpus entirely weigh the most and can never be covered. Missing-evidence
+    // questions hinge on critical detail terms the corpus does not contain, so
+    // their weighted coverage stays low.
+    {
+        let weight = |t: &str| -> f64 { weight_of(t) };
+        let total_w: f64 = terms.iter().map(|t| weight(t)).sum();
+        if total_w > 0.0 {
+            let mut union_w = 0.0;
+            let mut unmatched = Vec::new();
+            for t in &terms {
+                let hit_any = passage_texts.iter().any(|(_, tokens)| term_present(t, tokens));
+                if hit_any || framing.contains(t.as_str()) {
+                    union_w += weight(t);
+                } else {
+                    unmatched.push(t.clone());
+                }
+            }
+            unmatched.retain(|t| !framing.contains(t.as_str()));
+            debug.unmatched_terms = unmatched;
+            debug.idf_union_coverage = union_w / total_w;
+            // Squared-weight variant: emphasizes rare critical terms further.
+            let total_w2: f64 = terms.iter().map(|t| weight(t).powi(2)).sum();
+            if total_w2 > 0.0 {
+                let union_w2: f64 = terms.iter()
+                    .filter(|t| passage_texts.iter().any(|(_, tokens)| term_present(t, tokens)))
+                    .map(|t| weight(t).powi(2)).sum();
+                debug.idf2_union_coverage = union_w2 / total_w2;
+            }
+            if let Some((_, tokens0)) = passage_texts.first() {
+                let top_w: f64 = terms.iter().filter(|t| term_present(t, tokens0)).map(|t| weight(t)).sum();
+                debug.idf_top_coverage = top_w / total_w;
+            }
+        }
+    }
+
+    // Acceptance decision (issue #163): extracted into accept::decide so every
+    // rule records the sentence span it relied on. Verbatim text of the
+    // selected passages is loaded here for sentence-level evidence analysis;
+    // ranking and selection above are unaffected.
+    let mut verbatim_by_id: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
+    for (pid, _) in &passage_texts {
+        let row: (String, String) = view
+            .candidates
+            .iter()
+            .find(|c| &c.passage_id == pid)
+            .map(|c| (c.text.clone(), c.section.clone()))
+            .unwrap_or_default();
+        verbatim_by_id.insert(pid.clone(), row);
+    }
+    let selected_full: Vec<(String, String, String, Vec<String>)> = passage_texts.iter()
+        .map(|(pid, tokens)| {
+            let (text, section) = verbatim_by_id.get(pid).cloned().unwrap_or_default();
+            (pid.clone(), text, section, tokens.clone())
+        })
+        .collect();
+    debug.selected = passage_texts.iter().map(|(pid, _)| pid.clone()).collect();
+
+    // M2 phase 2: assemble guard-scanning pool context — passages that entered
+    // the fused pool but were not selected. Disqualifying epistemic evidence
+    // (rejection/exemption/indecision) anywhere in this pool blocks waiver.
+    let mut pool_context: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    {
+        let selected_ids: std::collections::BTreeSet<String> =
+            passage_texts.iter().map(|(pid, _)| pid.clone()).collect();
+        for c in view.candidates.iter().take(16) {
+            if selected_ids.contains(&c.passage_id) || pool_context.len() >= 12 {
+                continue;
+            }
+            // Candidates carry their verbatim text directly — resolving through
+            // verbatim_by_id would yield empty strings for unselected passages
+            // and blind the epistemic guards.
+            if c.text.is_empty() {
+                continue;
+            }
+            let toks = crate::search::stemmed_tokens(&c.text);
+            pool_context.push((c.passage_id.clone(), c.text.clone(), c.section.clone(), toks));
+        }
+    }
+
+    // Query terms that name a source subject are not measured properties.
+    let mut subject_query_terms = std::collections::BTreeSet::new();
+    for (_, title) in &view.sources {
+        for t in title_subject_terms(title) {
+            if terms.contains(&t) {
+                subject_query_terms.insert(t);
+            }
+        }
+    }
+
+    let quantity = quantity_question(query);
+    let quantity_unit_missing = quantity && terms.iter().any(|t| exact_number_unit(t))
+        && terms.iter().filter(|t| exact_number_unit(t)).any(|t| !passage_texts.iter().any(|(_, tokens)| term_present(t, tokens)));
+    let any_numeric = passage_texts.iter().any(|(_, tokens)| tokens.iter().any(|t| numeric_token(t)));
+    // Cue-aware coverage (experiment B): state/transition questions often use
+    // cue vocabulary the evidence expresses with different words ("verified"
+    // vs "deployed ... passed"). A question cue term counts as covered when a
+    // class-compatible cue appears in the selected passages.
+    if cfg.transition_check || cfg.proposition_check {
+        if let Some(required) = accept::cue_class_of(&terms) {
+            let all_tokens: Vec<String> = passage_texts.iter().flat_map(|(_, t)| t.clone()).collect();
+            let mut adjusted = debug.unmatched_terms.clone();
+            adjusted.retain(|t| {
+                let is_cue = accept::VERIFY_CUES.contains(&t.as_str())
+                    || accept::PROPOSE_CUES.contains(&t.as_str())
+                    || accept::ATTEMPT_CUES.contains(&t.as_str())
+                    || accept::TRANSITION_CUES.contains(&t.as_str());
+                if !is_cue {
+                    return true;
+                }
+                let class_of_stem = |stem: &str| -> Option<&'static str> {
+                    if accept::VERIFY_CUES.contains(&stem) { Some("verify") }
+                    else if accept::PROPOSE_CUES.contains(&stem) { Some("propose") }
+                    else if accept::ATTEMPT_CUES.contains(&stem) { Some("attempt") }
+                    else if accept::TRANSITION_CUES.contains(&stem) { Some("transition") }
+                    else { None }
+                };
+                let compat = accept::VERIFY_CUES.iter().chain(accept::PROPOSE_CUES.iter()).chain(accept::ATTEMPT_CUES.iter()).chain(accept::TRANSITION_CUES.iter())
+                    .any(|cue| all_tokens.iter().any(|tok| tok == cue) && class_of_stem(cue).map(|c| accept::class_satisfies(required, c)).unwrap_or(false));
+                !compat
+            });
+            if adjusted.len() < debug.unmatched_terms.len() {
+                let total_w: f64 = terms.iter().map(|t| weight_of(t)).sum();
+                if total_w > 0.0 {
+                    let union_w: f64 = terms.iter()
+                        .filter(|t| !adjusted.contains(*t) && passage_texts.iter().any(|(_, tokens)| term_present(t, tokens)) || !adjusted.contains(*t) && accept::VERIFY_CUES.iter().chain(accept::PROPOSE_CUES.iter()).chain(accept::ATTEMPT_CUES.iter()).chain(accept::TRANSITION_CUES.iter()).any(|c| c == t))
+                        .map(|t| weight_of(t))
+                        .sum();
+                    debug.idf_union_coverage = union_w / total_w;
+                    debug.unmatched_terms = adjusted;
+                }
+            }
+        }
+    }
+
+    let input = accept::DecideInput {
+        query,
+        terms: &terms,
+        subject_terms: &subject_query_terms,
+        passages: &selected_full,
+        idf_union_coverage: debug.idf_union_coverage,
+        union_coverage,
+        top_coverage,
+        min_idf_union_coverage: cfg.min_idf_union_coverage,
+        min_union_coverage: cfg.min_union_coverage,
+        min_top_coverage: cfg.min_top_coverage,
+        quantity_question: quantity,
+        quantity_unit_missing,
+        any_numeric_token: any_numeric,
+        quantity_binding: cfg.quantity_binding,
+        dense_support: passage_texts.iter().any(|(pid, _)| {
+            view.candidates.iter().any(|c| c.passage_id == *pid && c.dense_rank.is_some())
+        }),
+        transition_check: cfg.transition_check || cfg.proposition_check,
+        proposition_check: cfg.proposition_check,
+        context_chain: cfg.context_chain,
+        action_check: cfg.action_check,
+        skip_qa_verifier: skip_qa_verifier(cfg),
+        pool_context: &pool_context,
+    };
+    let trace = accept::decide(&input);
+    let abstain = trace.decision != "ok";
+    debug.trace = trace;
+    let hits = super::select_hits::build_hits(view, &passage_texts, cfg.top_k);
+
+    // Conflict status only — losers were resolved to a fixed point BEFORE
+    // acceptance, so there is no post-acceptance retirement pass at all:
+    // nothing the answer ships can be removed after acceptance evaluated it.
+    let (conflicted, _loser_revs) = conflicting_revisions(
+        &hits.iter().map(|h| h.passage_id.clone()).collect::<Vec<_>>(),
+        &view.candidates,
+    );
+
+    // Structural invariant: ok can never ship an empty passage list. Loser
+    // retirement before acceptance already reselects and re-evaluates, but if
+    // every survivor is nevertheless retired — or the pool itself was nothing
+    // but losers — the honest answer is insufficient context, not a vacuous
+    // ok. This guard is deliberately unreachable in the common path; it is
+    // the load-bearing wall for exactly the envelope the review reproduced.
+    if hits.is_empty() {
+        return (empty("insufficient_context"), debug);
+    }
+
+    if abstain {
+        if !cfg.include_abstained_passages {
+            return (empty("insufficient_context"), debug);
+        }
+        return (SearchResponse {
+            status: "insufficient_context".to_string(),
+            query: query.to_string(),
+            passages: hits,
+            confidence: "insufficient_context".to_string(),
+            top_margin: None,
+            effective_time: crate::types::now_iso(),
+            qa_margin: None,
+            idf_union_coverage: None,
+            qa_passages: None,
+            abstention_reasons: debug.trace.reasons.clone(),
+        }, debug);
+    }
+
+    (super::select_finish::finish_response(query, hits, conflicted, &debug), debug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qa_verifier_elision_is_limited_to_soft_wide_reads() {
+        let mut cfg = RetrievalConfig { top_k: 10, ..RetrievalConfig::default() };
+        assert!(!skip_qa_verifier(&cfg), "strict wide reads keep QA verification");
+        cfg.include_abstained_passages = true;
+        assert!(skip_qa_verifier(&cfg), "soft wide reads skip it for latency");
+        cfg.top_k = 3;
+        assert!(!skip_qa_verifier(&cfg), "frozen top_k=3 reads always keep it");
+    }
+}
