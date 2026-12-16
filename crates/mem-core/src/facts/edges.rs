@@ -40,6 +40,42 @@ pub(crate) const MAX_EDGE_DEPTH: usize = 8;
 /// Maximum number of distinct nodes one evaluation may visit.
 pub(crate) const MAX_EDGE_VISITED: usize = 256;
 
+/// The exact per-fact reason a fact degraded to `needs_recheck`. Aggregate
+/// read completeness is a property of the whole read; this is a property of
+/// ONE fact — an unrelated over-budget chain sharing a logical slot can
+/// never rewrite another fact's cause. Precedence when several causes hit
+/// the same fact: NonConvergent > BreadthExceeded > DepthExceeded > Premise.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub(crate) enum RecheckCause {
+    /// Lowest precedence: a premise is genuinely unavailable, dead,
+    /// conflicted, or unrestorable — truth-shaped failure, not truncation.
+    Premise,
+    /// The fact's own dependency subgraph exceeded the depth budget, or the
+    /// truncation unloading one of its premises was depth-driven.
+    DepthExceeded,
+    /// Breadth analog of the above.
+    BreadthExceeded,
+    /// The bounded correction/contradiction fixpoint halted on oscillation
+    /// involving this fact (or its active corrector).
+    NonConvergent,
+}
+
+impl RecheckCause {
+    /// Precedence merge: keep the higher-priority cause.
+    pub(crate) fn merge(self, other: RecheckCause) -> RecheckCause {
+        self.max(other)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RecheckCause::Premise => "needs_recheck_premise",
+            RecheckCause::DepthExceeded => "needs_recheck_depth",
+            RecheckCause::BreadthExceeded => "needs_recheck_breadth",
+            RecheckCause::NonConvergent => "needs_recheck_non_convergent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FactEdgeSpec {
     pub project: String,
@@ -234,6 +270,11 @@ pub(crate) struct EdgeEvaluation {
     pub winner_candidates_examined: usize,
     pub correction_rounds: usize,
     pub uncertainty_rounds: usize,
+    /// Exact per-fact degradation causes for every fact resolution drove
+    /// to `needs_recheck` — never a read-wide aggregate. Facts absent here
+    /// either are not needs_recheck or degraded for premise-shaped reasons
+    /// (the default downstream).
+    pub recheck_causes: HashMap<String, RecheckCause>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -334,14 +375,42 @@ impl<'a> EvalCtx<'a> {
 fn drain_uncertainty<'a>(
     queue: &mut VecDeque<&'a str>,
     uncertain: &mut HashSet<&'a str>,
+    causes: &mut HashMap<String, RecheckCause>,
     affected_by: &HashMap<&'a str, Vec<&'a str>>,
     visits: &mut usize,
 ) {
+    // Cause propagation follows exactly the edges uncertainty itself
+    // travels — nodes untouched by the propagation never inherit anything.
+    // When several uncertain predecessors reach the SAME node their causes
+    // precedence-merge (conjunctive dependence: every uncertain premise
+    // genuinely contributes to the node's uncertainty). The merge is a
+    // least-fixpoint over the four-level cause lattice: an upgrade requeues
+    // the node so downstream nodes inherit the stronger cause, and
+    // termination is guaranteed because each node's cause can strictly rise
+    // at most three times.
     while let Some(id) = queue.pop_front() {
+        let seed_cause = causes.get(id).copied().unwrap_or(RecheckCause::Premise);
         for &affected in affected_by.get(id).into_iter().flatten() {
             *visits += 1;
             if uncertain.insert(affected) {
+                causes.insert(affected.to_string(), seed_cause);
                 queue.push_back(affected);
+            } else {
+                let upgraded = match causes.get(affected).copied() {
+                    Some(existing) => {
+                        let merged = existing.merge(seed_cause);
+                        if merged != existing {
+                            causes.insert(affected.to_string(), merged);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                };
+                if upgraded {
+                    queue.push_back(affected);
+                }
             }
         }
     }
@@ -532,6 +601,10 @@ pub(crate) fn tarjan_scc<'a>(nodes: &[&'a str], adj: &HashMap<&'a str, Vec<&'a s
 struct DepEval {
     /// Per-fact depends_on status for active non-corrected nodes only.
     status: HashMap<String, NodeStatus>,
+    /// Exact degradation cause per needs_recheck node — budget exhaustion
+    /// on the node's OWN subgraph (or the budget-driven failure of the
+    /// specific carrier it relies on), never a read-wide aggregate.
+    causes: HashMap<String, RecheckCause>,
     stale_premises: HashSet<String>,
     /// True when any node's dependency subgraph exceeded the depth budget —
     /// resolution observability only, never an input to truth.
@@ -708,6 +781,11 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
     // instead of worst-of — the restored value is as reliable as its best
     // carrier, while ordinary premises remain worst-of conjunctive.
     let mut scc_quality: Vec<PremiseQuality> = vec![PremiseQuality::Active; sccs.len()];
+    // Parallel per-SCC cause channel: the exact reason the SCC's worst
+    // quality contributor degraded — carried alongside the quality merge so
+    // a dependent inheriting a failure inherits its precise cause (budget
+    // exhaustion versus premise-shaped failure) rather than guessing.
+    let mut scc_cause: Vec<Option<RecheckCause>> = vec![None; sccs.len()];
     let mut scc_depth: Vec<usize> = vec![0; sccs.len()];
     // OPTION A — unified alternative-carrier budget semantics. A tied
     // restoration group is logically ONE premise supported by alternative
@@ -730,11 +808,27 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
     let mut selected_adj: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut node_reachable: HashMap<&str, usize> = HashMap::new();
     let mut status: HashMap<String, NodeStatus> = HashMap::new();
+    let mut causes: HashMap<String, RecheckCause> = HashMap::new();
     let mut stale_premises = HashSet::new();
     let mut depth_exceeded = false;
     let mut breadth_exceeded = false;
+    // Quality-merge helper: when the incoming quality is strictly worse it
+    // replaces cause outright; on ties the causes precedence-merge, so a
+    // node failing for several reasons reports the higher-priority one.
+    fn merge_quality(worst: &mut PremiseQuality, cause: &mut Option<RecheckCause>, quality: PremiseQuality, incoming: Option<RecheckCause>) {
+        if quality > *worst {
+            *worst = quality;
+            *cause = incoming;
+        } else if quality == *worst {
+            *cause = match (*cause, incoming) {
+                (Some(a), Some(b)) => Some(a.merge(b)),
+                (a, b) => a.or(b),
+            };
+        }
+    }
     for (idx, members) in sccs.iter().enumerate() {
         let mut worst = PremiseQuality::Active;
+        let mut worst_cause: Option<RecheckCause> = None;
         let mut max_child_depth: Option<usize> = None;
         for member in members {
             let mut selected: Vec<&str> = Vec::new();
@@ -749,9 +843,10 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
                 } else {
                     PremiseQuality::Dead
                 };
-                if quality > worst {
-                    worst = quality;
-                }
+                // A dead external is premise-shaped failure: missing,
+                // inactive, retracted or outside the read's scope.
+                let cause = (quality == PremiseQuality::Dead).then_some(RecheckCause::Premise);
+                merge_quality(&mut worst, &mut worst_cause, quality, cause);
             }
             for child in adj.get(member).into_iter().flatten() {
                 let child_scc = scc_of[child];
@@ -779,14 +874,33 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
                 } else {
                     scc_quality[child_scc]
                 };
+                // The dependent inherits the precise failure cause of the
+                // carrier it relies on: budget exhaustion stays budget-shaped
+                // (depth OR breadth — precedence merge when both), conflicted
+                // premises are premise-shaped, and a child degraded for its
+                // own reasons passes its exact cause upward.
+                let child_cause = if conflicted.contains(*child) || scc_intra_conflicted[child_scc] {
+                    Some(RecheckCause::Premise)
+                } else if child_over_budget {
+                    let depth_over = scc_depth[child_scc] > MAX_EDGE_DEPTH;
+                    let breadth_over = node_reachable.get(child).copied().unwrap_or(0) > MAX_EDGE_VISITED;
+                    match (depth_over, breadth_over) {
+                        (true, true) => Some(RecheckCause::DepthExceeded.merge(RecheckCause::BreadthExceeded)),
+                        (true, false) => Some(RecheckCause::DepthExceeded),
+                        (false, true) => Some(RecheckCause::BreadthExceeded),
+                        (false, false) => None,
+                    }
+                } else if child_quality == PremiseQuality::Dead {
+                    scc_cause[child_scc]
+                } else {
+                    None
+                };
                 // Only conjunctive children charge quality and depth: a
                 // multi-winner restoration link costs exactly what its
                 // SELECTED carrier costs — scored below — never what its
                 // pruned twins would have.
                 if !restore_edges.contains(&(*member, *child)) {
-                    if child_quality > worst {
-                        worst = child_quality;
-                    }
+                    merge_quality(&mut worst, &mut worst_cause, child_quality, child_cause);
                     max_child_depth = Some(max_child_depth.map_or(scc_depth[child_scc], |d: usize| d.max(scc_depth[child_scc])));
                 }
             }
@@ -821,9 +935,24 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
                     if !selected.contains(&best_w) {
                         selected.push(best_w);
                     }
-                    if w_quality > worst {
-                        worst = w_quality;
-                    }
+                    let w_cause = if w_quality == PremiseQuality::Dead {
+                        let w_scc = scc_of[best_w];
+                        if conflicted.contains(best_w) || scc_intra_conflicted[w_scc] {
+                            Some(RecheckCause::Premise)
+                        } else {
+                            let depth_over = scc_depth[w_scc] > MAX_EDGE_DEPTH;
+                            let breadth_over = node_reachable.get(best_w).copied().unwrap_or(0) > MAX_EDGE_VISITED;
+                            match (depth_over, breadth_over) {
+                                (true, true) => Some(RecheckCause::DepthExceeded.merge(RecheckCause::BreadthExceeded)),
+                                (true, false) => Some(RecheckCause::DepthExceeded),
+                                (false, true) => Some(RecheckCause::BreadthExceeded),
+                                (false, false) => scc_cause[w_scc],
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    merge_quality(&mut worst, &mut worst_cause, w_quality, w_cause);
                     if scc_of[best_w] != idx {
                         max_child_depth = Some(max_child_depth.map_or(scc_depth[scc_of[best_w]], |d: usize| d.max(scc_depth[scc_of[best_w]])));
                     }
@@ -834,6 +963,7 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
             selected_adj.insert(*member, selected);
         }
         scc_quality[idx] = worst;
+        scc_cause[idx] = worst_cause;
         scc_depth[idx] = max_child_depth.map_or(0, |d| d + 1);
         // Per-node final status within the same reverse-topological pass:
         // every descendant SCC's selected adjacency is already finalized,
@@ -841,32 +971,52 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
         // relies on — and never a pruned alternative.
         for member in members {
             let mut node_status = scc_quality[idx].as_status();
-            if node_status != NodeStatus::NeedsRecheck {
-                // Circular dependence on a conflicted member unsettles every
-                // OTHER member of the SCC; the conflicted members themselves
-                // keep their conflicted status (they are the unsettled
-                // truth, not victims of it).
-                let intra_conflicted = scc_intra_conflicted[idx] && !conflicted.contains(*member);
-                if scc_depth[idx] > MAX_EDGE_DEPTH {
-                    depth_exceeded = true;
-                }
-                if intra_conflicted || scc_depth[idx] > MAX_EDGE_DEPTH {
-                    node_status = NodeStatus::NeedsRecheck;
-                } else {
-                    let reachable = reachable_count(&selected_adj, &externals, member);
-                    if reachable > MAX_EDGE_VISITED {
-                        breadth_exceeded = true;
-                        node_status = NodeStatus::NeedsRecheck;
-                    }
-                    node_reachable.insert(*member, reachable);
-                }
+            // The node's exact degradation cause assembles from independent
+            // evidence channels, precedence-merged: inherited premise
+            // failure, conflicted-premise circularity, and the node's OWN
+            // depth/breadth budget exhaustion. A node whose own subgraph is
+            // inside both budgets never carries a budget cause — no matter
+            // what the aggregate read completeness says elsewhere.
+            let mut node_cause: Option<RecheckCause> = if scc_quality[idx] == PremiseQuality::Dead {
+                Some(scc_cause[idx].unwrap_or(RecheckCause::Premise))
+            } else {
+                None
+            };
+            // Every degradation channel is measured independently and the
+            // causes precedence-merge: a node both premise-degraded AND over
+            // the depth budget reports the depth cause, never the weaker
+            // premise-shaped one. Reachability is measured unconditionally —
+            // parents need the exact count when scoring this node as a
+            // carrier — so the breadth channel costs nothing extra.
+            // Circular dependence on a conflicted member unsettles every
+            // OTHER member of the SCC; the conflicted members themselves
+            // keep their conflicted status (they are the unsettled truth,
+            // not victims of it).
+            let intra_conflicted = scc_intra_conflicted[idx] && !conflicted.contains(*member);
+            let depth_over = scc_depth[idx] > MAX_EDGE_DEPTH;
+            let reachable = reachable_count(&selected_adj, &externals, member);
+            node_reachable.insert(*member, reachable);
+            let breadth_over = reachable > MAX_EDGE_VISITED;
+            if depth_over {
+                depth_exceeded = true;
             }
-            if !node_reachable.contains_key(member) {
-                // Over-budget or degraded nodes still record their measured
-                // reachability for any parent scoring them as carriers —
-                // the walk is exact, the status is what degrades.
-                let reachable = reachable_count(&selected_adj, &externals, member);
-                node_reachable.insert(*member, reachable);
+            if breadth_over {
+                breadth_exceeded = true;
+            }
+            if node_status != NodeStatus::NeedsRecheck && (intra_conflicted || depth_over || breadth_over) {
+                node_status = NodeStatus::NeedsRecheck;
+            }
+            if intra_conflicted {
+                node_cause = Some(node_cause.map_or(RecheckCause::Premise, |c| c.merge(RecheckCause::Premise)));
+            }
+            if depth_over {
+                node_cause = Some(node_cause.map_or(RecheckCause::DepthExceeded, |c| c.merge(RecheckCause::DepthExceeded)));
+            }
+            if breadth_over {
+                node_cause = Some(node_cause.map_or(RecheckCause::BreadthExceeded, |c| c.merge(RecheckCause::BreadthExceeded)));
+            }
+            if node_status == NodeStatus::NeedsRecheck {
+                causes.insert((*member).to_string(), node_cause.unwrap_or(RecheckCause::Premise));
             }
             status.insert((*member).to_string(), node_status);
         }
@@ -886,7 +1036,7 @@ fn eval_depends(ctx: &EvalCtx, corrected: &HashSet<String>, conflicted: &HashSet
             }
         }
     }
-    DepEval { status, stale_premises, depth_exceeded, breadth_exceeded }
+    DepEval { status, causes, stale_premises, depth_exceeded, breadth_exceeded }
 }
 
 /// Distinct nodes reachable from `root` through depends_on edges, computed
@@ -1012,6 +1162,7 @@ pub(crate) fn evaluate_edges(
     as_of_epoch: i64,
     scope: &str,
     unloaded_neighbors: &HashSet<String>,
+    unloaded_causes: &HashMap<String, RecheckCause>,
 ) -> EdgeEvaluation {
     let mut ctx = EvalCtx {
         depends_on_by_from: HashMap::new(),
@@ -1025,6 +1176,16 @@ pub(crate) fn evaluate_edges(
         premise_resolutions: std::cell::Cell::new(0),
         winner_candidates: std::cell::Cell::new(0),
     };
+    // Uncertainty provenance seeded from the closure's exact per-neighbor
+    // rejection causes: a depth-truncated premise degrades its dependents
+    // for depth reasons, a breadth-truncated one for breadth reasons, and a
+    // neighbor absent for truth-shaped reasons defaults to Premise. The map
+    // travels with the uncertainty set through every drain below.
+    let mut uncertain_causes: HashMap<String, RecheckCause> = HashMap::new();
+    for neighbor in unloaded_neighbors {
+        let cause = unloaded_causes.get(neighbor).copied().unwrap_or(RecheckCause::Premise);
+        uncertain_causes.insert(neighbor.clone(), cause);
+    }
     // Follow uncertainty from missing premises to their dependents, from
     // unverifiable correctors to their targets, and across contradictions in
     // both directions. A conclusively inactive fact's historical premises
@@ -1115,7 +1276,7 @@ pub(crate) fn evaluate_edges(
     // strictly linear in the adjacency size.
     let mut queue: VecDeque<&str> = ctx.uncertain.iter().copied().collect();
     let mut uncertainty_edge_visits = 0;
-    drain_uncertainty(&mut queue, &mut ctx.uncertain, &affected_by, &mut uncertainty_edge_visits);
+    drain_uncertainty(&mut queue, &mut ctx.uncertain, &mut uncertain_causes, &affected_by, &mut uncertainty_edge_visits);
 
     // Pre-index corrects edges by target once — the oscillation halt and
     // the per-round graph construction otherwise rescan the full edge list
@@ -1163,13 +1324,13 @@ pub(crate) fn evaluate_edges(
     // pass either terminates or adds at least one node to the monotone
     // uncertainty set, so the loop is bounded by the node count; the BFS
     // re-drains the same queue and never revisits an edge.
-    let (final_status, stale_premises, final_contradicted, corrected) = loop {
+    let (final_status, final_causes, stale_premises, final_contradicted, corrected) = loop {
         let mut corrected: HashSet<String> = HashSet::new();
         let mut contradicted: HashSet<String> = HashSet::new();
         let mut history: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
         let mut rounds = 0usize;
         let max_rounds = MAX_EDGE_DEPTH + 2;
-        let (round_status, round_stale, round_contra, non_convergent) = loop {
+        let (round_status, round_causes, round_stale, round_contra, non_convergent) = loop {
         rounds += 1;
         let mut conflicted_input = temporal_conflicted.clone();
         conflicted_input.extend(contradicted.iter().cloned());
@@ -1269,7 +1430,7 @@ pub(crate) fn evaluate_edges(
         let round_contradicted = compute_contradicted(&ctx, &effectively_active);
 
         if next == corrected && round_contradicted == contradicted {
-            break (dep.status, dep.stale_premises, round_contradicted, false);
+            break (dep.status, dep.causes, dep.stale_premises, round_contradicted, false);
         }
         if rounds >= max_rounds
             || history.iter().any(|(prior_corrected, prior_contradicted)| {
@@ -1293,8 +1454,16 @@ pub(crate) fn evaluate_edges(
                 }
             }
             let mut halted = dep.status;
+            let mut halted_causes = dep.causes;
             for id in &oscillating {
                 halted.insert(id.clone(), NodeStatus::NeedsRecheck);
+                // Oscillation outranks every other degradation cause on the
+                // SAME fact — the truth of the fact is not merely truncated,
+                // it is unfixpointable.
+                halted_causes
+                    .entry(id.clone())
+                    .and_modify(|cause| *cause = cause.merge(RecheckCause::NonConvergent))
+                    .or_insert(RecheckCause::NonConvergent);
             }
             // Oscillating nodes are unverifiable, never corrected: they must
             // NOT be collapsed out of the row surface — a needs_recheck
@@ -1303,7 +1472,7 @@ pub(crate) fn evaluate_edges(
             for id in &oscillating {
                 corrected.remove(id);
             }
-            break (halted, dep.stale_premises, round_contradicted, true);
+            break (halted, halted_causes, dep.stale_premises, round_contradicted, true);
         }
         history.push((corrected.clone(), contradicted.clone()));
         corrected = next;
@@ -1330,7 +1499,7 @@ pub(crate) fn evaluate_edges(
         // which is what preserves an honest `stale_dependency` instead of
         // blanketing multi-premise dependents into `needs_recheck`.
         if ctx.uncertain.is_empty() {
-            break (round_status, round_stale, round_contra, corrected);
+            break (round_status, round_causes, round_stale, round_contra, corrected);
         }
         uncertainty_rounds += 1;
         let is_healthy_carrier = |w: &str| -> bool {
@@ -1354,6 +1523,11 @@ pub(crate) fn evaluate_edges(
             uncertain_slots.sort_unstable();
         }
         let mut seeds: Vec<&str> = Vec::new();
+        // Provenance channel: dependent -> the precedence-merged cause of
+        // the uncertain rows whose resolution the dependent genuinely
+        // hinges on. Only rows that actually fire the seed contribute —
+        // unrelated uncertain rows in the slot never do.
+        let mut seed_cause_map: HashMap<&str, RecheckCause> = HashMap::new();
         for slot_key in uncertain_slots {
             let (Some(dependents), Some(candidates)) =
                 (singleton_dependents_by_slot.get(&slot_key), slot_candidates.get(&slot_key))
@@ -1404,6 +1578,7 @@ pub(crate) fn evaluate_edges(
                     positive
                 });
                 let mut fire = false;
+                let mut fire_cause: Option<RecheckCause> = None;
                 for (layer_idx, layer) in layers.iter().enumerate() {
                     let relevant = match win_layer {
                         Some(k) => layer_idx <= k,
@@ -1433,6 +1608,14 @@ pub(crate) fn evaluate_edges(
                         let higher_layer = win_layer.is_some_and(|k| layer_idx < k);
                         if (higher_layer && current_positive) || same_value != current_positive {
                             fire = true;
+                            let row_cause = uncertain_causes
+                                .get(fact.fact_id.as_str())
+                                .copied()
+                                .unwrap_or(RecheckCause::Premise);
+                            fire_cause = Some(match fire_cause {
+                                Some(existing) => existing.merge(row_cause),
+                                None => row_cause,
+                            });
                             break;
                         }
                     }
@@ -1442,6 +1625,7 @@ pub(crate) fn evaluate_edges(
                 }
                 if fire {
                     seeds.push(from);
+                    seed_cause_map.insert(from, fire_cause.unwrap_or(RecheckCause::Premise));
                 }
             }
         }
@@ -1454,28 +1638,45 @@ pub(crate) fn evaluate_edges(
         let mut seeded = false;
         for from in seeds {
             if ctx.uncertain.insert(from) {
+                // The seed carries the merged cause of every uncertain row
+                // its truth hinged on. Nodes already uncertain keep their
+                // original provenance — the first edge that reached them is
+                // their exact cause.
+                let cause = seed_cause_map.get(from).copied().unwrap_or(RecheckCause::Premise);
+                uncertain_causes.insert(from.to_string(), cause);
                 queue.push_back(from);
                 seeded = true;
             }
         }
         if !seeded {
-            break (round_status, round_stale, round_contra, corrected);
+            break (round_status, round_causes, round_stale, round_contra, corrected);
         }
-        drain_uncertainty(&mut queue, &mut ctx.uncertain, &affected_by, &mut uncertainty_edge_visits);
+        drain_uncertainty(&mut queue, &mut ctx.uncertain, &mut uncertain_causes, &affected_by, &mut uncertainty_edge_visits);
     };
 
     let mut status_overrides = HashMap::new();
+    let mut recheck_causes: HashMap<String, RecheckCause> = HashMap::new();
     // Fail-closed override: every LOADED uncertain fact is unverifiable,
     // never active — regardless of what the ordinary rounds computed for it.
     for fact in facts {
         if ctx.uncertain.contains(fact.fact_id.as_str()) && ctx.active_at(&fact.fact_id) {
             status_overrides.insert(fact.fact_id.clone(), "needs_recheck".to_string());
+            let cause = uncertain_causes.get(&fact.fact_id).copied().unwrap_or(RecheckCause::Premise);
+            recheck_causes.insert(fact.fact_id.clone(), cause);
         }
     }
     for (fact_id, status) in final_status {
         if status != NodeStatus::Active {
-            status_overrides.insert(fact_id, status.as_str().to_string());
+            status_overrides.insert(fact_id.clone(), status.as_str().to_string());
         }
+    }
+    // Merge the fixpoint's own degradation causes with the uncertainty
+    // provenance: precedence decides when both channels hit the same fact.
+    for (fact_id, cause) in final_causes {
+        recheck_causes
+            .entry(fact_id)
+            .and_modify(|existing| *existing = existing.merge(cause))
+            .or_insert(cause);
     }
 
     EdgeEvaluation {
@@ -1491,6 +1692,7 @@ pub(crate) fn evaluate_edges(
         winner_candidates_examined: ctx.winner_candidates.get(),
         correction_rounds,
         uncertainty_rounds,
+        recheck_causes,
     }
 }
 

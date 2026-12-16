@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 mem-brand = { path = "../mem-brand" }
-mem-core = { path = "../mem-core", features = ["testutil"] }
+mem-core = { path = "../mem-core", features = ["bench-support"] }
 serde.workspace = true
 serde_json.workspace = true
 ureq = { version = "2.10", features = ["json"] }

@@ -254,6 +254,65 @@ fn resolution_needs_recheck_depth_and_premise() {
 }
 
 #[test]
+fn resolution_recheck_cause_is_per_fact_never_aggregate() {
+    // The core A3 invariant: an unrelated over-depth chain sharing the
+    // logical slot degrades the read's AGGREGATE completeness but must never
+    // rewrite the premise-shaped fact's own reason. Slot-mates are not
+    // cause-mates.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("xc1", "a", "alpha", "2026-01-01"), "Cross contamination notes.");
+    let (pid, ptext) = passage(&store, "xc1");
+    let sp = support(&pid, &ptext, "Cross");
+
+    // D: a fact whose premise will be retracted — premise-shaped failure.
+    let premise = upsert_fact(&mut store, &spec_full("xc-premise", "PremiseSub", "exists", "foundation", "multi", "2026-01-01", vec![sp.clone()])).unwrap().fact_id;
+    let dependent = upsert_fact(&mut store, &spec_full("xc-dependent", "SharedSub", "holds", "dependent-value", "multi", "2026-01-01", vec![sp.clone()])).unwrap().fact_id;
+    edge(&mut store, &dependent, &premise, "depends_on");
+
+    // E: an UNRELATED slot-mate (same subject+predicate, multi cardinality)
+    // depending on a 12-node chain that blows the depth budget.
+    let slot_mate = upsert_fact(&mut store, &spec_full("xc-mate", "SharedSub", "holds", "mate-value", "multi", "2026-01-01", vec![sp.clone()])).unwrap().fact_id;
+    let mut chain_ids = Vec::new();
+    for i in 0..12 {
+        let f = spec_full(&format!("xc-chain-{i}"), &format!("ChainNode{i}"), "needs", &format!("stage{i}"), "multi", "2026-01-01", vec![sp.clone()]);
+        chain_ids.push(upsert_fact(&mut store, &f).unwrap().fact_id);
+    }
+    for w in chain_ids.windows(2) {
+        edge(&mut store, &w[0], &w[1], "depends_on");
+    }
+    edge(&mut store, &slot_mate, &chain_ids[0], "depends_on");
+
+    // Retract D's premise AFTER construction: D degrades premise-shaped.
+    feedback::submit_belief_feedback(
+        &mut store, "alpha", &premise, "retract", None, None, vec![], vec![], "mistake", "tester").unwrap();
+
+    let response = explain_full(&store, &dependent, "2026-02-01");
+    let resolution = response.resolution.clone().unwrap();
+    if response.belief_status.as_deref() == Some("needs_recheck") {
+        // The aggregate read completeness honestly reports the chain's depth
+        // exhaustion — but D's own reason is its OWN premise failure.
+        assert_eq!(resolution.completeness, "depth_exceeded", "aggregate must stay honest: {resolution:?}");
+        assert_eq!(
+            resolution.reason, "needs_recheck_premise",
+            "an unrelated over-depth slot-mate must never rewrite D's reason: {resolution:?}"
+        );
+    } else {
+        // stale_dependency is the other honest premise-shaped degradation —
+        // the invariant is the same: never a depth-shaped reason for D.
+        assert_eq!(response.belief_status.as_deref(), Some("stale_dependency"), "{:?}", response.belief_status);
+        assert_eq!(resolution.reason, "stale_dependency", "{resolution:?}");
+    }
+
+    // Control: the slot-mate itself IS depth-shaped — the per-fact
+    // attribution cuts both ways.
+    let mate_response = explain_full(&store, &slot_mate, "2026-02-01");
+    if mate_response.belief_status.as_deref() == Some("needs_recheck") {
+        let mate_resolution = mate_response.resolution.unwrap();
+        assert_eq!(mate_resolution.reason, "needs_recheck_depth", "the chain-dependent mate is genuinely depth-shaped: {mate_resolution:?}");
+    }
+}
+
+#[test]
 fn resolution_needs_recheck_breadth_and_non_convergent() {
     // Breadth: one hub depending on 300 premises trips the visited budget.
     let (_d, mut store) = test_store();

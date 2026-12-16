@@ -94,11 +94,32 @@ aspirational.
 
 ### 4.1 Backup
 
-1. Quiesce writers (or accept a consistent-at-checkpoint snapshot).
+Two strictly distinct, SQLite-safe procedures. Never externally copy the
+files of an open active WAL database — neither the `.db` nor the `-wal` is
+a consistent snapshot while connections hold them.
+
+**Offline file-copy backup** — automated end-to-end in
+`crates/mem-core/tests/operational_recovery.rs`:
+
+1. Stop all writers and background maintenance, and let in-flight
+   transactions complete.
 2. `PRAGMA wal_checkpoint(TRUNCATE);` — folds the WAL into the main database
-   file so the single `.db` file is the complete durable state.
-3. Copy the single SQLite file to backup storage. No sidecar files are
-   needed after the truncate checkpoint.
+   file; verify the `-wal` sidecar is 0 bytes afterwards.
+3. Close ALL database connections.
+4. Copy the single `.db` file to backup storage while the connections remain
+   closed. No sidecar files are needed after the truncate checkpoint.
+5. Verify the backup by opening a fresh restore of it before resuming
+   service.
+
+**Online backup** — live service without downtime (documented for operators;
+NOT exercised by the offline recovery integration test):
+
+1. Use SQLite's Online Backup API (`sqlite3_backup_*`) or
+   `VACUUM INTO '<backup-path>'` — both produce a transactionally consistent
+   copy of a live database without closing connections or stopping writers.
+2. Never substitute external `cp`/`rsync` of an open active WAL database for
+   either mechanism: the copy can interleave with a concurrent commit and
+   capture a torn state.
 
 ### 4.2 Restore + reindex
 

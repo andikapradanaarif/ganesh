@@ -5,6 +5,11 @@
 //! drives the same two-phase snapshot/finalize discipline the HTTP handlers
 //! use, so lock-hold time is measured exactly where the server releases
 //! `Mutex<Store>`.
+//!
+//! Correctness is enforced, not implied: every workload family contributes
+//! oracle checks to a `CorrectnessTracker`, the report carries a structured
+//! verdict, and the process exit code is 0 PASS / 1 FAIL / 2 usage /
+//! 3 INCOMPLETE — a silent green run is impossible by construction.
 
 use mem_core::facts::{self, FactSupportInput, FactWriteSpec};
 use mem_core::facts::edges::FactEdgeSpec;
@@ -112,9 +117,17 @@ impl World {
         }
     }
 
-    fn write(&self, spec: &FactWriteSpec) -> String {
+    /// Write one fact and classify the receipt: committed fresh content
+    /// versus an idempotent replay of an already-present key.
+    fn write_classified(&self, spec: &FactWriteSpec) -> (String, bool) {
         let mut guard = self.store.lock().unwrap();
-        facts::upsert_fact(&mut guard, spec).expect("fact write").fact_id
+        let receipt = facts::upsert_fact(&mut guard, spec).expect("fact write");
+        let replayed = receipt.status == "already_present";
+        (receipt.fact_id, replayed)
+    }
+
+    fn write(&self, spec: &FactWriteSpec) -> String {
+        self.write_classified(spec).0
     }
 
     fn write_edge(&self, from: &str, to: &str, edge_type: &str) {
@@ -146,6 +159,131 @@ fn fact_spec(
     }
 }
 
+/// Unified read-timing boundary (A10): one consistent measurement shape for
+/// cold, warm and concurrent reads. `total_ms` spans lock acquisition through
+/// the end of off-lock finalization — post-hoc JSON serialization is never
+/// inside any latency number, and cold/warm comparisons use identical
+/// `include_metrics` settings by construction of the callers.
+#[derive(Debug, Clone, Copy)]
+struct ReadTiming {
+    lock_wait_ms: f64,
+    lock_hold_ms: f64,
+    finalize_ms: f64,
+    total_ms: f64,
+}
+
+/// One metered search read exactly as the server performs it: SQL inputs
+/// under the mutex guard, truth resolution and ranking off it.
+fn timed_search(store: &Arc<Mutex<Store>>, query: &str, as_of: &str) -> (ReadTiming, facts::FactSearchResponse) {
+    let t0 = Instant::now();
+    let t_wait = Instant::now();
+    let guard = store.lock().unwrap();
+    let wait = t_wait.elapsed().as_secs_f64() * 1000.0;
+    let t_hold = Instant::now();
+    let snapshot = facts::fact_search_snapshot(&guard, &["alpha".to_string()], query, as_of, "", false).expect("snapshot");
+    drop(guard);
+    let hold = t_hold.elapsed().as_secs_f64() * 1000.0;
+    let t_fin = Instant::now();
+    let response = snapshot.rank(10).expect("rank");
+    let finalize = t_fin.elapsed().as_secs_f64() * 1000.0;
+    let total = t0.elapsed().as_secs_f64() * 1000.0;
+    (ReadTiming { lock_wait_ms: wait, lock_hold_ms: hold, finalize_ms: finalize, total_ms: total }, response)
+}
+
+/// One metered explain read under the identical boundary. `include_metrics`
+/// is an explicit parameter so cold and warm comparisons ALWAYS agree on it.
+fn timed_explain(store: &Arc<Mutex<Store>>, fact_id: &str, as_of: &str, include_metrics: bool) -> (ReadTiming, facts::explain::ExplainResponse) {
+    let req = facts::explain::ExplainRequest {
+        fact_id: Some(fact_id.to_string()),
+        subject: None, predicate: None, query: None,
+        as_of: Some(as_of.to_string()), scope: None,
+        include_metrics,
+    };
+    let t0 = Instant::now();
+    let t_wait = Instant::now();
+    let guard = store.lock().unwrap();
+    let wait = t_wait.elapsed().as_secs_f64() * 1000.0;
+    let t_hold = Instant::now();
+    let snapshot = facts::explain::explain_snapshot(&guard, &["alpha".to_string()], &req).expect("explain snapshot");
+    drop(guard);
+    let hold = t_hold.elapsed().as_secs_f64() * 1000.0;
+    let t_fin = Instant::now();
+    let response = snapshot.finalize_response().expect("explain finalize");
+    let finalize = t_fin.elapsed().as_secs_f64() * 1000.0;
+    let total = t0.elapsed().as_secs_f64() * 1000.0;
+    (ReadTiming { lock_wait_ms: wait, lock_hold_ms: hold, finalize_ms: finalize, total_ms: total }, response)
+}
+
+/// Measured iteration series: totals/holds per measured iteration plus the
+/// last response for correctness inspection. The first iteration of each
+/// series is the warm-up and is discarded from the statistics — but its
+/// response is still available to oracles when it is the ONLY iteration.
+struct Series<T> {
+    totals: Vec<f64>,
+    holds: Vec<f64>,
+    finalizes: Vec<f64>,
+    last: T,
+}
+
+fn measure_search(store: &Arc<Mutex<Store>>, query: &str, as_of: &str, iters: usize) -> Series<facts::FactSearchResponse> {
+    let mut totals = Vec::with_capacity(iters);
+    let mut holds = Vec::with_capacity(iters);
+    let mut finalizes = Vec::with_capacity(iters);
+    let mut last = None;
+    for i in 0..iters + 1 {
+        let (t, response) = timed_search(store, query, as_of);
+        if i > 0 {
+            totals.push(t.total_ms);
+            holds.push(t.lock_hold_ms);
+            finalizes.push(t.finalize_ms);
+        }
+        last = Some(response);
+    }
+    Series { totals, holds, finalizes, last: last.expect("at least one iteration") }
+}
+
+fn measure_explain(store: &Arc<Mutex<Store>>, fact_id: &str, as_of: &str, iters: usize) -> Series<facts::explain::ExplainResponse> {
+    let mut totals = Vec::with_capacity(iters);
+    let mut holds = Vec::with_capacity(iters);
+    let mut finalizes = Vec::with_capacity(iters);
+    let mut last = None;
+    for i in 0..iters + 1 {
+        let (t, response) = timed_explain(store, fact_id, as_of, true);
+        if i > 0 {
+            totals.push(t.total_ms);
+            holds.push(t.lock_hold_ms);
+            finalizes.push(t.finalize_ms);
+        }
+        last = Some(response);
+    }
+    Series { totals, holds, finalizes, last: last.expect("at least one iteration") }
+}
+
+/// Enforced correctness oracle surface (A9): every workload family registers
+/// checks against REAL outcomes; any failure makes the run FAIL with exit 1.
+struct CorrectnessTracker {
+    total: usize,
+    passed: usize,
+    failures: Vec<String>,
+}
+
+impl CorrectnessTracker {
+    fn new() -> Self {
+        CorrectnessTracker { total: 0, passed: 0, failures: Vec::new() }
+    }
+
+    /// Register one oracle check. `label` names the workload family and
+    /// expectation; `detail` carries the observed values for the report.
+    fn check(&mut self, label: &str, ok: bool, detail: impl Into<String>) {
+        self.total += 1;
+        if ok {
+            self.passed += 1;
+        } else {
+            self.failures.push(format!("{label}: {}", detail.into()));
+        }
+    }
+}
+
 struct WorkloadOut {
     name: &'static str,
     size: u64,
@@ -154,60 +292,17 @@ struct WorkloadOut {
     p99_ms: f64,
     lock_hold_p50_ms: f64,
     lock_hold_p95_ms: f64,
+    finalize_p50_ms: f64,
     db_bytes: u64,
     rss_kb: u64,
     doubling_ratio: Option<f64>,
+    /// Number of measured (post-warmup) samples behind the percentiles —
+    /// zero makes the run INCOMPLETE, never silently green.
+    measured_samples: usize,
     note: String,
-}
-
-/// Measure read iterations exactly as the server performs them: SQL inputs
-/// under the mutex guard, truth resolution and ranking off it. The first
-/// iteration of each measurement series is the warm-up and is discarded.
-fn measure_search(store: &Arc<Mutex<Store>>, query: &str, as_of: &str, iters: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut totals = Vec::with_capacity(iters);
-    let mut holds = Vec::with_capacity(iters);
-    for i in 0..iters + 1 {
-        let t0 = Instant::now();
-        let snapshot = {
-            let guard = store.lock().unwrap();
-            facts::fact_search_snapshot(&guard, &["alpha".to_string()], query, as_of, "", false).expect("snapshot")
-        };
-        let hold = t0.elapsed().as_secs_f64() * 1000.0;
-        let response = snapshot.rank(10).expect("rank");
-        let _ = response.status;
-        if i > 0 {
-            totals.push(t0.elapsed().as_secs_f64() * 1000.0);
-            holds.push(hold);
-        }
-    }
-    (totals, holds)
-}
-
-fn measure_explain(store: &Arc<Mutex<Store>>, fact_id: &str, as_of: &str, iters: usize) -> (Vec<f64>, Vec<f64>, Value) {
-    let mut totals = Vec::with_capacity(iters);
-    let mut holds = Vec::with_capacity(iters);
-    let mut last = json!(null);
-    for i in 0..iters + 1 {
-        let req = facts::explain::ExplainRequest {
-            fact_id: Some(fact_id.to_string()),
-            subject: None, predicate: None, query: None,
-            as_of: Some(as_of.to_string()), scope: None,
-            include_metrics: true,
-        };
-        let t0 = Instant::now();
-        let snapshot = {
-            let guard = store.lock().unwrap();
-            facts::explain::explain_snapshot(&guard, &["alpha".to_string()], &req).expect("explain snapshot")
-        };
-        let hold = t0.elapsed().as_secs_f64() * 1000.0;
-        let response = snapshot.finalize_response().expect("explain finalize");
-        if i > 0 {
-            last = serde_json::to_value(&response).unwrap_or(json!(null));
-            totals.push(t0.elapsed().as_secs_f64() * 1000.0);
-            holds.push(hold);
-        }
-    }
-    (totals, holds, last)
+    /// Structured per-workload extras: mixed-ratio write/read counts,
+    /// concurrency integrity counters, the restart parity object.
+    extra: Option<Value>,
 }
 
 fn ratio(prev: Option<f64>, p50: f64) -> Option<f64> {
@@ -215,13 +310,21 @@ fn ratio(prev: Option<f64>, p50: f64) -> Option<f64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_out(out: &mut Vec<WorkloadOut>, name: &'static str, size: u64, totals: Vec<f64>, holds: Vec<f64>, world: &World, prev_p50: Option<f64>, note: String) -> Option<f64> {
-    let (p50, p95, p99, lh50, lh95) = summarize(totals, holds);
+fn push_out<T>(out: &mut Vec<WorkloadOut>, name: &'static str, size: u64, series: Series<T>, world: &World, prev_p50: Option<f64>, note: String) -> Option<f64> {
+    let measured = series.totals.len();
+    let finalize_p50 = percentile(&{
+        let mut f = series.finalizes.clone();
+        f.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        f
+    }, 50.0);
+    let (p50, p95, p99, lh50, lh95) = summarize(series.totals, series.holds);
     out.push(WorkloadOut {
         name, size, p50_ms: p50, p95_ms: p95, p99_ms: p99,
         lock_hold_p50_ms: lh50, lock_hold_p95_ms: lh95,
+        finalize_p50_ms: finalize_p50,
         db_bytes: db_bytes(&world.db), rss_kb: rss_kb(),
-        doubling_ratio: ratio(prev_p50, p50), note,
+        doubling_ratio: ratio(prev_p50, p50), measured_samples: measured, note,
+        extra: None,
     });
     Some(p50)
 }
@@ -230,7 +333,7 @@ const AS_OF: &str = "2026-06-01";
 
 /// Family 1: independent singleton slots at incremental sizes — full
 /// fact_search_snapshot + truth resolution + ranking per read.
-fn workload_independent_singletons(sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>) {
+fn workload_independent_singletons(sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     let world = World::open();
     let max_size = *sizes.iter().max().unwrap();
     let sentences: Vec<String> = (0..max_size)
@@ -251,14 +354,21 @@ fn workload_independent_singletons(sizes: &[usize], iters: usize, out: &mut Vec<
             world.write(&spec);
             built += 1;
         }
-        let (totals, holds) = measure_search(&world.store, "beverage", AS_OF, iters);
-        prev = push_out(out, "independent_singletons_search", size as u64, totals, holds, &world, prev, String::new());
+        let series = measure_search(&world.store, "beverage", AS_OF, iters);
+        // Oracle: the grounded singletons must actually surface — a
+        // regression returning empty results cannot hide behind timing rows.
+        tracker.check(
+            "independent_singletons_search grounded result present",
+            series.last.status == "ok" && !series.last.facts.is_empty(),
+            format!("size={size} status={} facts={}", series.last.status, series.last.facts.len()),
+        );
+        prev = push_out(out, "independent_singletons_search", size as u64, series, &world, prev, String::new());
     }
 }
 
 /// Families 2 and 3: multi-cardinality memberships and dated episodes
 /// accumulating on shared slots — resolution must stay linear in rows.
-fn workload_multi_rows(kind: &'static str, semantics: &str, sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>) {
+fn workload_multi_rows(kind: &'static str, semantics: &str, sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     let world = World::open();
     let max_size = *sizes.iter().max().unwrap();
     let predicate = if semantics == "membership" { "attends_club" } else { "ate_at" };
@@ -284,15 +394,20 @@ fn workload_multi_rows(kind: &'static str, semantics: &str, sizes: &[usize], ite
             world.write(&spec);
             built += 1;
         }
-        let (totals, holds) = measure_search(&world.store, predicate, AS_OF, iters);
+        let series = measure_search(&world.store, predicate, AS_OF, iters);
+        tracker.check(
+            "multi-row search grounded result present",
+            series.last.status == "ok" && !series.last.facts.is_empty(),
+            format!("{kind} size={size} status={} facts={}", series.last.status, series.last.facts.len()),
+        );
         let name: &'static str = if semantics == "membership" { "memberships_multi_search" } else { "episodes_dated_search" };
-        prev = push_out(out, name, size as u64, totals, holds, &world, prev, String::new());
+        prev = push_out(out, name, size as u64, series, &world, prev, String::new());
     }
 }
 
 /// Family 4: deep single-fact assertion history — assertion projection
 /// scaling measured through targeted explain of the one accumulated fact.
-fn workload_deep_assertions(sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>) {
+fn workload_deep_assertions(sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     let world = World::open();
     let max_size = *sizes.iter().max().unwrap();
     let sentences: Vec<String> = (0..max_size.max(1))
@@ -316,8 +431,16 @@ fn workload_deep_assertions(sizes: &[usize], iters: usize, out: &mut Vec<Workloa
             fact_id = world.write(&spec);
             built += 1;
         }
-        let (totals, holds, _) = measure_explain(&world.store, &fact_id, AS_OF, iters);
-        prev = push_out(out, "deep_assertion_explain", size as u64, totals, holds, &world, prev,
+        let series = measure_explain(&world.store, &fact_id, AS_OF, iters);
+        // Oracle: the accumulated assertion history must actually be on the
+        // explain surface — assertions and support groups both populated.
+        tracker.check(
+            "deep_assertion_explain assertion history present",
+            series.last.status == "ok" && !series.last.assertions.is_empty() && !series.last.support_groups.is_empty(),
+            format!("size={size} status={} assertions={} support_groups={}",
+                series.last.status, series.last.assertions.len(), series.last.support_groups.len()),
+        );
+        prev = push_out(out, "deep_assertion_explain", size as u64, series, &world, prev,
             "assertion projection over accumulated single-fact history".to_string());
     }
 }
@@ -342,81 +465,116 @@ fn write_graph_facts(world: &World, revision: &str, n: usize, key_prefix: &str) 
     ids
 }
 
-/// Family 5: wide 1-to-many dependency hub — 300 leaves depending on one
-/// root, targeted explain cold and warm. The caller-owned diagnostic
-/// fast-path is verified through the metrics surface: diagnostic_rows_loaded
-/// must be exactly 0.
-fn workload_wide_hub(iters: usize, out: &mut Vec<WorkloadOut>) {
+/// Build the 1-root + 300-leaf hub world: deterministic content, so repeated
+/// construction yields identical ids for cold-cache measurement worlds.
+fn build_hub_world() -> (World, String, String) {
     let world = World::open();
     let ids = write_graph_facts(&world, "rev-hub", 301, "hub");
     let root = ids[0].clone();
     for leaf in &ids[1..] {
         world.write_edge(leaf, &root, "depends_on");
     }
-    // Cold: fresh process-wide edge cache state is approximated by a reopen,
-    // which invalidates the in-memory cached graph generation.
-    drop(world);
-    let world = World::open();
-    // Rebuild the same content in the fresh world — deterministic ids come
-    // from identical write order and content.
-    let ids = write_graph_facts(&world, "rev-hub", 301, "hub");
-    let root = ids[0].clone();
-    for leaf in &ids[1..] {
-        world.write_edge(leaf, &root, "depends_on");
-    }
-    let leaf = ids[150].clone();
-    // Cold explain: first read materializes the edge cache.
-    let cold_start = Instant::now();
-    let (totals, holds, last) = measure_explain(&world.store, &leaf, AS_OF, iters);
-    let _cold_wall = cold_start.elapsed();
-    let rows_loaded = last["resolution_metrics"]["diagnostic_rows_loaded"].as_u64().unwrap_or(u64::MAX);
-    assert_eq!(rows_loaded, 0,
-        "caller-owned hub diagnostic fast-path: zero endpoint rows must load — the certification fails otherwise");
-    let note = format!("caller-owned hub diagnostic fast-path verified: diagnostic_rows_loaded={rows_loaded}");
-    push_out(out, "wide_hub_300_explain_warm", 300, totals, holds, &world, None, note);
-    // Cold measurement: reopen once more and measure a single first explain.
-    drop(world);
-    let world = World::open();
-    let ids = write_graph_facts(&world, "rev-hub", 301, "hub");
-    let root = ids[0].clone();
-    for leaf in &ids[1..] {
-        world.write_edge(leaf, &root, "depends_on");
-    }
-    let leaf = ids[150].clone();
-    let req = facts::explain::ExplainRequest {
-        fact_id: Some(leaf), subject: None, predicate: None, query: None,
-        as_of: Some(AS_OF.to_string()), scope: None, include_metrics: true,
-    };
-    let t0 = Instant::now();
-    let snapshot = {
-        let guard = world.store.lock().unwrap();
-        facts::explain::explain_snapshot(&guard, &["alpha".to_string()], &req).expect("explain snapshot")
-    };
-    let hold = t0.elapsed().as_secs_f64() * 1000.0;
-    let response = snapshot.finalize_response().expect("finalize");
-    let total = t0.elapsed().as_secs_f64() * 1000.0;
-    let rows_loaded = response.resolution_metrics.as_ref().map(|m| m.diagnostic_rows_loaded).unwrap_or(usize::MAX);
-    push_out(out, "wide_hub_300_explain_cold", 300, vec![total], vec![hold], &world, None,
-        format!("single cold read after reopen; diagnostic_rows_loaded={rows_loaded}"));
+    (world, root, ids[150].clone())
 }
 
-/// Family 6: deep dependency chains at exact boundary depths 7, 8, 9.
-fn workload_deep_chains(iters: usize, out: &mut Vec<WorkloadOut>) {
+/// Family 5: wide 1-to-many dependency hub — BOTH the root (300 incident
+/// edges) and one leaf (1 incident edge), cold and warm. The caller-owned
+/// diagnostic fast-path is verified as hard correctness oracles through the
+/// metrics surface on every measured response.
+fn workload_wide_hub(iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
+    // Warm measurements: one construction serves both endpoints.
+    let (world, root, leaf) = build_hub_world();
+
+    let root_series = measure_explain(&world.store, &root, AS_OF, iters);
+    let metrics = root_series.last.resolution_metrics.as_ref();
+    let (edges_examined, rows_loaded) = metrics
+        .map(|m| (m.diagnostic_edges_examined, m.diagnostic_rows_loaded))
+        .unwrap_or((usize::MAX, usize::MAX));
+    tracker.check(
+        "wide_hub root diagnostic edges examined",
+        edges_examined == 300,
+        format!("diagnostic_edges_examined={edges_examined} expected=300"),
+    );
+    tracker.check(
+        "wide_hub root fast-path rows loaded",
+        rows_loaded == 0,
+        format!("diagnostic_rows_loaded={rows_loaded} expected=0"),
+    );
+    tracker.check(
+        "wide_hub root incident edge surface",
+        root_series.last.edges.len() == 300,
+        format!("response.edges.len()={} expected=300", root_series.last.edges.len()),
+    );
+    push_out(out, "wide_hub_300_root_explain_warm", 300, root_series, &world, None,
+        format!("root explain; diagnostic_edges_examined={edges_examined} diagnostic_rows_loaded={rows_loaded}"));
+
+    let leaf_series = measure_explain(&world.store, &leaf, AS_OF, iters);
+    let leaf_rows_loaded = leaf_series.last.resolution_metrics.as_ref().map(|m| m.diagnostic_rows_loaded).unwrap_or(usize::MAX);
+    tracker.check(
+        "wide_hub leaf fast-path rows loaded",
+        leaf_rows_loaded == 0,
+        format!("diagnostic_rows_loaded={leaf_rows_loaded} expected=0"),
+    );
+    push_out(out, "wide_hub_300_leaf_explain_warm", 300, leaf_series, &world, None,
+        format!("leaf explain (1 incident edge); diagnostic_rows_loaded={leaf_rows_loaded}"));
+    drop(world);
+
+    // Cold measurements: freshly constructed worlds — the very first explain
+    // pays full graph materialization. One single-sample row per endpoint.
+    for (endpoint, row_name) in [("root", "wide_hub_300_root_explain_cold"), ("leaf", "wide_hub_300_leaf_explain_cold")] {
+        let (world, root, leaf) = build_hub_world();
+        let target = if endpoint == "root" { &root } else { &leaf };
+        let (t, response) = timed_explain(&world.store, target, AS_OF, true);
+        let rows_loaded = response.resolution_metrics.as_ref().map(|m| m.diagnostic_rows_loaded).unwrap_or(usize::MAX);
+        let edges_examined = response.resolution_metrics.as_ref().map(|m| m.diagnostic_edges_examined).unwrap_or(usize::MAX);
+        if endpoint == "root" {
+            tracker.check(
+                "wide_hub root cold fast-path",
+                rows_loaded == 0 && edges_examined == 300 && response.edges.len() == 300,
+                format!("rows_loaded={rows_loaded} edges_examined={edges_examined} edges={}", response.edges.len()),
+            );
+        }
+        out.push(WorkloadOut {
+            name: row_name, size: 300,
+            p50_ms: t.total_ms, p95_ms: t.total_ms, p99_ms: t.total_ms,
+            lock_hold_p50_ms: t.lock_hold_ms, lock_hold_p95_ms: t.lock_hold_ms,
+            finalize_p50_ms: t.finalize_ms,
+            db_bytes: db_bytes(&world.db), rss_kb: rss_kb(),
+            doubling_ratio: None, measured_samples: 1,
+            note: format!("single cold {endpoint} read after fresh construction; diagnostic_rows_loaded={rows_loaded}"),
+            extra: None,
+        });
+    }
+}
+
+/// Family 6: deep dependency chains at exact boundary depths 7, 8, 9 — the
+/// depth budget (MAX_EDGE_DEPTH = 8) must degrade the over-depth chain to
+/// needs_recheck with the per-fact needs_recheck_depth reason, while in-depth
+/// chains stay active.
+fn workload_deep_chains(iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     for depth in [7usize, 8, 9] {
         let world = World::open();
         let ids = write_graph_facts(&world, &format!("rev-chain-{depth}"), depth + 1, &format!("chain{depth}"));
         for i in 0..depth {
             world.write_edge(&ids[i], &ids[i + 1], "depends_on");
         }
-        let (totals, holds, _) = measure_explain(&world.store, &ids[0], AS_OF, iters);
-        push_out(out, "deep_chain_explain", depth as u64, totals, holds, &world, None,
-            format!("depends_on chain depth {depth}"));
+        let series = measure_explain(&world.store, &ids[0], AS_OF, iters);
+        let reason = series.last.resolution.as_ref().map(|r| r.reason.clone()).unwrap_or_else(|| "<none>".to_string());
+        let belief = series.last.belief_status.clone().unwrap_or_else(|| "<none>".to_string());
+        let (expect_belief, expect_reason) = if depth <= 8 { ("active", "active") } else { ("needs_recheck", "needs_recheck_depth") };
+        tracker.check(
+            "deep_chain depth boundary status",
+            belief == expect_belief && reason == expect_reason,
+            format!("depth={depth} belief_status={belief} reason={reason} expected={expect_belief}/{expect_reason}"),
+        );
+        push_out(out, "deep_chain_explain", depth as u64, series, &world, None,
+            format!("depends_on chain depth {depth}; belief={belief} reason={reason}"));
     }
 }
 
 /// Family 7: dense overlapping diamonds — multi-path DAG deduplication and
 /// SCC stability under repeated corrective overlays.
-fn workload_diamonds(iters: usize, out: &mut Vec<WorkloadOut>) {
+fn workload_diamonds(iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     let world = World::open();
     let width = 8usize;
     let layers = 4usize;
@@ -442,29 +600,45 @@ fn workload_diamonds(iters: usize, out: &mut Vec<WorkloadOut>) {
     for w in 0..width {
         world.write_edge(&ids[1 + (layers - 1) * width + w], &sink, "depends_on");
     }
-    let (totals, holds, _) = measure_explain(&world.store, &root, AS_OF, iters);
-    push_out(out, "dense_diamonds_explain", n as u64, totals, holds, &world, None,
+    let series = measure_explain(&world.store, &root, AS_OF, iters);
+    tracker.check(
+        "dense_diamonds resolution completes",
+        series.last.status == "ok" && series.last.belief_status.is_some(),
+        format!("status={} belief={:?}", series.last.status, series.last.belief_status),
+    );
+    push_out(out, "dense_diamonds_explain", n as u64, series, &world, None,
         format!("{width}x{layers} overlapping diamonds"));
 }
 
 /// Family 8: cyclic components — closed corrects rings of sizes 2, 8, 12, 50.
-fn workload_cycles(iters: usize, out: &mut Vec<WorkloadOut>) {
+/// Mutual-correction rings must surface as conflicted with the edge-origin
+/// conflict reason, never as a hang or a silently active ring.
+fn workload_cycles(iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     for ring in [2usize, 8, 12, 50] {
         let world = World::open();
         let ids = write_graph_facts(&world, &format!("rev-ring-{ring}"), ring, &format!("ring{ring}"));
         for i in 0..ring {
             world.write_edge(&ids[i], &ids[(i + 1) % ring], "corrects");
         }
-        let (totals, holds, _) = measure_explain(&world.store, &ids[0], AS_OF, iters);
-        push_out(out, "cyclic_component_explain", ring as u64, totals, holds, &world, None,
-            format!("closed corrects ring size {ring}"));
+        let series = measure_explain(&world.store, &ids[0], AS_OF, iters);
+        let reason = series.last.resolution.as_ref().map(|r| r.reason.clone()).unwrap_or_else(|| "<none>".to_string());
+        let belief = series.last.belief_status.clone().unwrap_or_else(|| "<none>".to_string());
+        tracker.check(
+            "cyclic_component corrects ring conflicts",
+            belief == "conflicted" && reason == "conflicted_edge",
+            format!("ring={ring} belief_status={belief} reason={reason} expected=conflicted/conflicted_edge"),
+        );
+        push_out(out, "cyclic_component_explain", ring as u64, series, &world, None,
+            format!("closed corrects ring size {ring}; belief={belief}"));
     }
 }
 
 /// Family 9: partial revision withdrawal — revoke the grounding of a share
-/// of facts, then measure warm repeat projected-vector/readout stability:
-/// repeat explains must produce byte-identical resolution output.
-fn workload_partial_withdrawal(iters: usize, out: &mut Vec<WorkloadOut>) {
+/// of facts, then verify BOTH an unaffected control fact (stays active) AND
+/// a revoked target (unsupported_or_revoked, never active), plus warm repeat
+/// projected-vector/readout stability: repeat explains must produce
+/// byte-identical resolution output.
+fn workload_partial_withdrawal(iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     let world = World::open();
     let n = 200usize;
     // Each fact grounded in its OWN revision so withdrawal is selective.
@@ -489,18 +663,47 @@ fn workload_partial_withdrawal(iters: usize, out: &mut Vec<WorkloadOut>) {
             }
         }
     }
-    let target = ids[n - 1].clone();
-    let (totals, holds, first) = measure_explain(&world.store, &target, AS_OF, iters);
+    // Control: an unaffected fact (index 1 is not a multiple of 3).
+    let control = ids[1].clone();
+    // Revoked target: index 0 IS a multiple of 3 — its only grounding is gone.
+    let revoked = ids[0].clone();
+    let series = measure_explain(&world.store, &control, AS_OF, iters);
+    let control_resolution = series.last.resolution.as_ref();
+    let control_evidence = control_resolution.map(|r| r.evidence.as_str()).unwrap_or("<none>");
+    let control_belief = series.last.belief_status.as_deref().unwrap_or("<none>");
+    tracker.check(
+        "partial_withdrawal control stays active",
+        control_belief == "active" && control_evidence == "grounded",
+        format!("control belief={control_belief} evidence={control_evidence} expected=active/grounded"),
+    );
+    let (_, revoked_response) = timed_explain(&world.store, &revoked, AS_OF, true);
+    let revoked_evidence = revoked_response.resolution.as_ref().map(|r| r.evidence.as_str()).unwrap_or("<none>");
+    let revoked_belief = revoked_response.belief_status.as_deref().unwrap_or("<none>");
+    tracker.check(
+        "partial_withdrawal revoked target unsupported",
+        revoked_belief != "active" && revoked_evidence == "unsupported_or_revoked",
+        format!("revoked belief={revoked_belief} evidence={revoked_evidence} expected=non-active/unsupported_or_revoked"),
+    );
     // Stability oracle: two further explains must serialize identically.
-    let (_, _, second) = measure_explain(&world.store, &target, AS_OF, 1);
+    let first = serde_json::to_value(&series.last).unwrap_or(json!(null));
+    let second_series = measure_explain(&world.store, &control, AS_OF, 1);
+    let second = serde_json::to_value(&second_series.last).unwrap_or(json!(null));
     let stable = first["resolution"] == second["resolution"] && first["belief_status"] == second["belief_status"];
-    push_out(out, "partial_withdrawal_explain", n as u64, totals, holds, &world, None,
+    tracker.check(
+        "partial_withdrawal warm repeat stable",
+        stable,
+        format!("repeat resolution/belief stability={stable}"),
+    );
+    push_out(out, "partial_withdrawal_explain", n as u64, series, &world, None,
         format!("1/3 revisions revoked; warm repeat stable={stable}"));
 }
 
-/// Family 10: targeted explain at 10K facts — cold vs warm, plus honest mixed
+/// Family 10: targeted explain at scale — cold vs warm, plus honest mixed
 /// read/write ratios measuring cold-cache rebuild cost under write pressure.
-fn workload_explain_at_scale(sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>) {
+/// Mixed ratios execute REAL complete workload cycles: every measured read in
+/// the write-bearing ratios is preceded by a fresh committed mutation, with
+/// workload-prefixed idempotency keys never reused across ratios.
+fn workload_explain_at_scale(sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     let world = World::open();
     let max_size = *sizes.iter().max().unwrap();
     let sentences: Vec<String> = (0..max_size)
@@ -516,9 +719,6 @@ fn workload_explain_at_scale(sizes: &[usize], iters: usize, out: &mut Vec<Worklo
             &format!("toolchain number {i}"), "single", "", "2025-01-02", vec![support],
         );
         ids.push(world.write(&spec));
-        if i >= 999 && ids.len() % 1000 != 0 {
-            // ids is fully populated below anyway; no incremental measurement here.
-        }
     }
     // Connect a modest component so explain exercises the edge closure.
     let edge_n = ids.len().min(40);
@@ -528,74 +728,161 @@ fn workload_explain_at_scale(sizes: &[usize], iters: usize, out: &mut Vec<Worklo
     let target = ids[edge_n / 2].clone();
 
     // Cold read: the very first explain over a never-resolved cache pays the
-    // full graph materialization at 10K facts.
-    let req = facts::explain::ExplainRequest {
-        fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
-        as_of: Some(AS_OF.to_string()), scope: None, include_metrics: false,
-    };
-    let t0 = Instant::now();
-    let snapshot = {
-        let guard = world.store.lock().unwrap();
-        facts::explain::explain_snapshot(&guard, &["alpha".to_string()], &req).expect("cold explain snapshot")
-    };
-    let cold_hold = t0.elapsed().as_secs_f64() * 1000.0;
-    let _ = snapshot.finalize_response().expect("cold finalize");
-    let cold_total = t0.elapsed().as_secs_f64() * 1000.0;
-    push_out(out, "explain_10k_cold", max_size as u64, vec![cold_total], vec![cold_hold], &world, None,
-        "first read after construction; cold-cache truth resolution".to_string());
+    // full graph materialization at scale. Cold and warm rows both use
+    // include_metrics=true — the unified boundary makes them comparable.
+    let (cold_t, _) = timed_explain(&world.store, &target, AS_OF, true);
+    out.push(WorkloadOut {
+        name: "explain_scale_cold", size: max_size as u64,
+        p50_ms: cold_t.total_ms, p95_ms: cold_t.total_ms, p99_ms: cold_t.total_ms,
+        lock_hold_p50_ms: cold_t.lock_hold_ms, lock_hold_p95_ms: cold_t.lock_hold_ms,
+        finalize_p50_ms: cold_t.finalize_ms,
+        db_bytes: db_bytes(&world.db), rss_kb: rss_kb(),
+        doubling_ratio: None, measured_samples: 1,
+        note: "first read after construction; cold-cache truth resolution".to_string(),
+        extra: None,
+    });
 
     // Warm reads: repeated explains over a warm cache.
-    let (totals, holds, _) = measure_explain(&world.store, &target, AS_OF, iters);
-    push_out(out, "explain_10k_warm", max_size as u64, totals, holds, &world, None, String::new());
+    let warm = measure_explain(&world.store, &target, AS_OF, iters);
+    tracker.check(
+        "explain_at_scale warm read resolves",
+        warm.last.status == "ok",
+        format!("status={}", warm.last.status),
+    );
+    push_out(out, "explain_scale_warm", max_size as u64, warm, &world, None, String::new());
 
-    // Mixed ratios: reads interleaved with writes. Each write invalidates the
-    // content generation, so the next read pays its cold-cache rebuild —
-    // the honest cost the ratio series exposes.
-    for (reads_per_write, label) in [(usize::MAX, "100:0"), (10, "10:1"), (1, "1:1")] {
-        let mut totals = Vec::with_capacity(iters);
-        let mut holds = Vec::with_capacity(iters);
-        let mut write_count = 0usize;
-        for i in 0..iters + 1 {
-            if reads_per_write != usize::MAX && i % (reads_per_write + 1) == reads_per_write {
-                // Interleaved write: fresh singleton fact with real grounding.
-                let support = world.support("rev-scale10k", &format!("Agent{write_count} uses toolchain number {write_count}"));
-                let spec = fact_spec(
-                    &format!("mixw-{write_count}"), &format!("Writer{write_count}"), "uses_toolchain",
-                    &format!("mixed toolchain {write_count}"), "single", "", "2025-01-02", vec![support],
-                );
-                world.write(&spec);
-                write_count += 1;
-                continue;
+    // Mixed ratios over COMPLETE workload cycles. Every write uses a fresh
+    // workload-prefixed idempotency key unique across ratios and cycles, so a
+    // replayed write is structurally impossible — and counted if it happens.
+    for (reads_per_write, label) in [(usize::MAX, "100:0"), (10usize, "10:1"), (1usize, "1:1")] {
+        let write_cycles = match reads_per_write {
+            usize::MAX => 0,
+            10 => iters.div_ceil(10).max(1),
+            _ => iters,
+        };
+        let planned_reads = match reads_per_write {
+            usize::MAX => iters,
+            10 => write_cycles * 10,
+            _ => iters,
+        };
+        let planned_writes = write_cycles;
+        let mut totals = Vec::new();
+        let mut holds = Vec::new();
+        let mut finalizes = Vec::new();
+        let mut attempted_reads = 0usize;
+        let mut measured_reads = 0usize;
+        let mut attempted_writes = 0usize;
+        let mut committed_writes = 0usize;
+        let mut replayed_writes = 0usize;
+        let mut write_errors = 0usize;
+        let mut cold_reads = 0usize;
+        let mut warm_reads = 0usize;
+        let mut write_since_read = false;
+        // Measured-read step — cold/warm classification is exact: a read is
+        // cold iff a committed mutation invalidated the cache since the
+        // previous read in this ratio series. Implemented as a macro-shaped
+        // block rather than a closure so the borrow checker sees each state
+        // access independently.
+        macro_rules! measured_read {
+            () => {{
+                attempted_reads += 1;
+                let (t, response) = timed_explain(&world.store, &target, AS_OF, true);
+                if response.status == "ok" {
+                    measured_reads += 1;
+                    totals.push(t.total_ms);
+                    holds.push(t.lock_hold_ms);
+                    finalizes.push(t.finalize_ms);
+                    if write_since_read {
+                        cold_reads += 1;
+                    } else {
+                        warm_reads += 1;
+                    }
+                    write_since_read = false;
+                }
+            }};
+        }
+        if reads_per_write == usize::MAX {
+            // 100:0 — pure read-only series, zero writes by construction.
+            for _ in 0..iters {
+                measured_read!();
             }
-            let req = facts::explain::ExplainRequest {
-                fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
-                as_of: Some(AS_OF.to_string()), scope: None, include_metrics: false,
-            };
-            let t0 = Instant::now();
-            let snapshot = {
-                let guard = world.store.lock().unwrap();
-                facts::explain::explain_snapshot(&guard, &["alpha".to_string()], &req).expect("explain snapshot")
-            };
-            let hold = t0.elapsed().as_secs_f64() * 1000.0;
-            let _ = snapshot.finalize_response().expect("finalize");
-            if i > 0 {
-                totals.push(t0.elapsed().as_secs_f64() * 1000.0);
-                holds.push(hold);
+        } else {
+            for cycle in 0..write_cycles {
+                // One fresh committed write with a workload-unique key.
+                attempted_writes += 1;
+                let key = format!("mixw-{label}-{cycle}");
+                let support = world.support("rev-scale10k", &format!("Agent{cycle} uses toolchain number {cycle}"));
+                let spec = fact_spec(
+                    &key, &format!("Mixwriter{label}-{cycle}"), "uses_toolchain",
+                    &format!("mixed toolchain {label} {cycle}"), "single", "", "2025-01-02", vec![support],
+                );
+                {
+                    let mut guard = world.store.lock().unwrap();
+                    match facts::upsert_fact(&mut guard, &spec) {
+                        Ok(receipt) if receipt.status == "already_present" => {
+                            replayed_writes += 1;
+                        }
+                        Ok(_) => {
+                            committed_writes += 1;
+                            write_since_read = true;
+                        }
+                        Err(_) => {
+                            write_errors += 1;
+                        }
+                    }
+                }
+                for _ in 0..reads_per_write {
+                    measured_read!();
+                }
             }
         }
+        let counts = json!({
+            "ratio": label,
+            "attempted_reads": attempted_reads,
+            "measured_reads": measured_reads,
+            "attempted_writes": attempted_writes,
+            "committed_writes": committed_writes,
+            "replayed_writes": replayed_writes,
+            "write_errors": write_errors,
+            "cold_reads": cold_reads,
+            "warm_reads": warm_reads,
+        });
+        tracker.check(
+            "mixed ratio writes commit exactly once",
+            committed_writes == planned_writes && replayed_writes == 0 && write_errors == 0,
+            format!("ratio={label} committed={committed_writes}/{planned_writes} replayed={replayed_writes} errors={write_errors}"),
+        );
+        tracker.check(
+            "mixed ratio measured reads present",
+            measured_reads > 0 && measured_reads == planned_reads,
+            format!("ratio={label} measured_reads={measured_reads}/{planned_reads}"),
+        );
         let name: &'static str = match label {
-            "100:0" => "explain_10k_ratio_100_0",
-            "10:1" => "explain_10k_ratio_10_1",
-            _ => "explain_10k_ratio_1_1",
+            "100:0" => "explain_scale_ratio_100_0",
+            "10:1" => "explain_scale_ratio_10_1",
+            _ => "explain_scale_ratio_1_1",
         };
-        push_out(out, name, max_size as u64, totals, holds, &world, None,
-            format!("reads:writes = {label}; writes force cold-cache rebuilds"));
+        let measured = totals.len();
+        let mut fin_sorted = finalizes.clone();
+        fin_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let fin50 = percentile(&fin_sorted, 50.0);
+        let (p50, p95, p99, lh50, lh95) = summarize(totals, holds);
+        out.push(WorkloadOut {
+            name, size: max_size as u64, p50_ms: p50, p95_ms: p95, p99_ms: p99,
+            lock_hold_p50_ms: lh50, lock_hold_p95_ms: lh95,
+            finalize_p50_ms: fin50,
+            db_bytes: db_bytes(&world.db), rss_kb: rss_kb(),
+            doubling_ratio: None, measured_samples: measured,
+            note: format!("reads:writes = {label}; committed_writes={committed_writes} cold_reads={cold_reads} warm_reads={warm_reads}"),
+            extra: Some(counts),
+        });
     }
 }
 
 /// Family 11: concurrent reads and writes over the shared `Arc<Mutex<Store>>`
-/// — reader lock-wait and lock-hold prove off-lock resolution cuts the hold.
-fn workload_concurrency(iters: usize, out: &mut Vec<WorkloadOut>) {
+/// — write integrity is counted exactly (never discarded), the writer join is
+/// asserted, and per-request lock hold must be strictly below total.
+fn workload_concurrency(iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     let world = World::open();
     let n = 500usize;
     let sentences: Vec<String> = (0..n)
@@ -618,6 +905,8 @@ fn workload_concurrency(iters: usize, out: &mut Vec<WorkloadOut>) {
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let write_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let committed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let write_errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // The writer's grounding span: any real byte-span support — support
     // validation binds passage/span integrity, not object-text agreement.
     let writer_support = world.support("rev-conc", "Worker0 prefers schedule number 0");
@@ -626,6 +915,8 @@ fn workload_concurrency(iters: usize, out: &mut Vec<WorkloadOut>) {
         let store = world.store.clone();
         let stop = stop.clone();
         let counter = write_counter.clone();
+        let committed = committed.clone();
+        let write_errors = write_errors.clone();
         std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -635,14 +926,27 @@ fn workload_concurrency(iters: usize, out: &mut Vec<WorkloadOut>) {
                     &format!("written schedule {i}"), "single", "", "2025-01-03",
                     vec![writer_support.clone()],
                 );
-                let _ = facts::upsert_fact(&mut guard, &spec);
+                // Write integrity is explicit: every upsert result is
+                // classified — never discarded into a silent `let _`.
+                match facts::upsert_fact(&mut guard, &spec) {
+                    Ok(receipt) if receipt.status == "already_present" => {
+                        write_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(_) => {
+                        committed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        write_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 drop(guard);
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         })
     };
 
-    // Reader threads: measure lock-wait and lock-hold per read.
+    // Reader threads: measure lock-wait and lock-hold per read under the
+    // unified timing boundary.
     let mut reader_handles = Vec::new();
     for _ in 0..3 {
         let store = world.store.clone();
@@ -651,62 +955,79 @@ fn workload_concurrency(iters: usize, out: &mut Vec<WorkloadOut>) {
             let mut waits = Vec::new();
             let mut holds = Vec::new();
             let mut totals = Vec::new();
+            let mut finalizes = Vec::new();
             for _ in 0..iters {
-                let req = facts::explain::ExplainRequest {
-                    fact_id: Some(target.clone()), subject: None, predicate: None, query: None,
-                    as_of: Some(AS_OF.to_string()), scope: None, include_metrics: false,
-                };
-                let t0 = Instant::now();
-                let t_wait = Instant::now();
-                let snapshot = {
-                    let guard = store.lock().unwrap();
-                    let wait = t_wait.elapsed().as_secs_f64() * 1000.0;
-                    waits.push(wait);
-                    facts::explain::explain_snapshot(&guard, &["alpha".to_string()], &req).expect("explain snapshot")
-                };
-                let hold = t_wait.elapsed().as_secs_f64() * 1000.0 - waits.last().unwrap();
-                holds.push(hold);
-                let _ = snapshot.finalize_response().expect("finalize");
-                totals.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let (t, _response) = timed_explain(&store, &target, AS_OF, true);
+                waits.push(t.lock_wait_ms);
+                holds.push(t.lock_hold_ms);
+                totals.push(t.total_ms);
+                finalizes.push(t.finalize_ms);
             }
-            (waits, holds, totals)
+            (waits, holds, totals, finalizes)
         }));
     }
     let mut all_waits = Vec::new();
     let mut all_holds = Vec::new();
     let mut all_totals = Vec::new();
+    let mut all_finalizes = Vec::new();
     for handle in reader_handles {
-        let (mut waits, mut holds, mut totals) = handle.join().expect("reader");
+        let (mut waits, mut holds, mut totals, mut finalizes) = handle.join().expect("reader");
         all_waits.append(&mut waits);
         all_holds.append(&mut holds);
         all_totals.append(&mut totals);
+        all_finalizes.append(&mut finalizes);
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = writer.join();
+    let writer_joined = writer.join().is_ok();
+    let committed_writes = committed.load(std::sync::atomic::Ordering::Relaxed);
+    let write_error_count = write_errors.load(std::sync::atomic::Ordering::Relaxed);
+    // Per-request invariant: EVERY read's lock hold is strictly below its own
+    // total — resolution genuinely happens off-lock, per request, not merely
+    // in aggregate percentile comparison.
+    let paired = all_holds.len() == all_totals.len();
+    let all_hold_below_total = paired && all_holds.iter().zip(&all_totals).all(|(h, t)| h < t);
+    tracker.check(
+        "concurrency writer integrity",
+        writer_joined && committed_writes > 0 && write_error_count == 0,
+        format!("join_ok={writer_joined} committed_writes={committed_writes} write_errors={write_error_count}"),
+    );
+    tracker.check(
+        "concurrency per-request hold below total",
+        all_hold_below_total && !all_holds.is_empty(),
+        format!("all_hold_below_total={all_hold_below_total} samples={}", all_holds.len()),
+    );
     all_waits.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let wait50 = percentile(&all_waits, 50.0);
     let wait95 = percentile(&all_waits, 95.0);
-    let lock_hold_p50;
-    let lock_hold_p95;
-    {
-        let (p50, p95, p99, lh50, lh95) = summarize(all_totals, all_holds);
-        out.push(WorkloadOut {
-            name: "concurrent_reads_writes", size: n as u64,
-            p50_ms: p50, p95_ms: p95, p99_ms: p99,
-            lock_hold_p50_ms: lh50, lock_hold_p95_ms: lh95,
-            db_bytes: db_bytes(&world.db), rss_kb: rss_kb(),
-            doubling_ratio: None,
-            note: format!("3 readers + 1 writer; reader lock_wait_p50_ms={wait50:.3} lock_wait_p95_ms={wait95:.3}; lock hold strictly below total: {}", lh95 < p99),
-        });
-        lock_hold_p50 = lh50;
-        lock_hold_p95 = lh95;
-    }
-    let _ = (lock_hold_p50, lock_hold_p95);
+    let measured = all_totals.len();
+    let mut fin_sorted = all_finalizes.clone();
+    fin_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let fin50 = percentile(&fin_sorted, 50.0);
+    let (p50, p95, p99, lh50, lh95) = summarize(all_totals, all_holds);
+    out.push(WorkloadOut {
+        name: "concurrent_reads_writes", size: n as u64,
+        p50_ms: p50, p95_ms: p95, p99_ms: p99,
+        lock_hold_p50_ms: lh50, lock_hold_p95_ms: lh95,
+        finalize_p50_ms: fin50,
+        db_bytes: db_bytes(&world.db), rss_kb: rss_kb(),
+        doubling_ratio: None, measured_samples: measured,
+        note: format!("3 readers + 1 writer; reader lock_wait_p50_ms={wait50:.3} lock_wait_p95_ms={wait95:.3}; committed_writes={committed_writes} all_hold_below_total={all_hold_below_total}"),
+        extra: Some(json!({
+            "committed_writes": committed_writes,
+            "write_errors": write_error_count,
+            "writer_joined": writer_joined,
+            "all_hold_below_total": all_hold_below_total,
+            "lock_wait_p50_ms": (wait50 * 1000.0).round() / 1000.0,
+            "lock_wait_p95_ms": (wait95 * 1000.0).round() / 1000.0,
+        })),
+    });
 }
 
 /// Family 12: restart and rebuild_index derived-index recovery overhead —
-/// close, reopen, rebuild, verify parity and timing at scale.
-fn workload_restart_rebuild(sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>) {
+/// close, reopen, rebuild, then verify COMPLETE deterministic response
+/// equality against the pre-restart baseline. A parity mismatch is a
+/// correctness failure, never a silent green row.
+fn workload_restart_rebuild(sizes: &[usize], iters: usize, out: &mut Vec<WorkloadOut>, tracker: &mut CorrectnessTracker) {
     let _ = iters;
     let world = World::open();
     let max_size = *sizes.iter().max().unwrap();
@@ -714,7 +1035,6 @@ fn workload_restart_rebuild(sizes: &[usize], iters: usize, out: &mut Vec<Workloa
         .map(|i| format!("Restarter{i} prefers beverage number {i}."))
         .collect();
     world.import("rev-restart", &sentences, "2025-01-01");
-    let mut ids = Vec::with_capacity(max_size);
     for i in 0..max_size {
         let sentence = format!("Restarter{i} prefers beverage number {i}");
         let support = world.support("rev-restart", &sentence);
@@ -722,12 +1042,9 @@ fn workload_restart_rebuild(sizes: &[usize], iters: usize, out: &mut Vec<Workloa
             &format!("rst-{i}"), &format!("Restarter{i}"), "prefers_beverage",
             &format!("beverage number {i}"), "single", "", "2025-01-02", vec![support],
         );
-        ids.push(world.write(&spec));
+        world.write(&spec);
     }
-    let _ = ids;
     // Baseline read before restart.
-    let (base_totals, _) = measure_search(&world.store, "beverage", AS_OF, 1);
-    let _ = base_totals;
     let baseline = {
         let guard = world.store.lock().unwrap();
         let snapshot = facts::fact_search_snapshot(&guard, &["alpha".to_string()], "beverage", AS_OF, "", false).expect("snapshot");
@@ -749,7 +1066,9 @@ fn workload_restart_rebuild(sizes: &[usize], iters: usize, out: &mut Vec<Workloa
     let t1 = Instant::now();
     store.rebuild_index().expect("rebuild");
     let rebuild_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    // Parity: the post-rebuild read must match the pre-restart baseline.
+    // Parity: the post-rebuild read must equal the pre-restart baseline
+    // EXACTLY — complete deterministic response equality, decomposed into
+    // explicit sub-checks so a mismatch localizes immediately.
     let shared = Arc::new(Mutex::new(store));
     let after = {
         let guard = shared.lock().unwrap();
@@ -757,24 +1076,51 @@ fn workload_restart_rebuild(sizes: &[usize], iters: usize, out: &mut Vec<Workloa
         drop(guard);
         serde_json::to_value(snapshot.rank(10).expect("rank")).unwrap_or(json!(null))
     };
-    let parity = baseline["status"] == after["status"]
-        && baseline["facts"].as_array().map(|f| f.len()) == after["facts"].as_array().map(|f| f.len());
+    let facts_equal = baseline["facts"] == after["facts"];
+    let citations_of = |v: &Value| -> Vec<Value> {
+        v["facts"].as_array().map(|rows| rows.iter().map(|f| f["citations"].clone()).collect()).unwrap_or_default()
+    };
+    let citations_equal = citations_of(&baseline) == citations_of(&after);
+    let ordering_of = |v: &Value| -> Vec<String> {
+        v["facts"].as_array().map(|rows| rows.iter().filter_map(|f| f["fact_id"].as_str().map(String::from)).collect()).unwrap_or_default()
+    };
+    let ordering_equal = ordering_of(&baseline) == ordering_of(&after);
+    let alerts_equal = baseline["stale_premise_alerts"] == after["stale_premise_alerts"];
+    let parity = baseline == after;
+    tracker.check(
+        "restart full deterministic response equality",
+        parity && facts_equal && citations_equal && ordering_equal && alerts_equal,
+        format!("parity={parity} facts_equal={facts_equal} citations_equal={citations_equal} ordering_equal={ordering_equal} alerts_equal={alerts_equal}"),
+    );
     // Surface reopen+rebuild as a workload row: one iteration, no lock split
     // (recovery is an offline administrative operation).
     let total = reopen_ms + rebuild_ms;
-    let pseudo_world_db_size = db_bytes(&db);
+    let db_size = db_bytes(&db);
     out.push(WorkloadOut {
         name: "restart_rebuild_index", size: max_size as u64,
         p50_ms: total, p95_ms: total, p99_ms: total,
         lock_hold_p50_ms: 0.0, lock_hold_p95_ms: 0.0,
-        db_bytes: pseudo_world_db_size, rss_kb: rss_kb(),
-        doubling_ratio: None,
+        finalize_p50_ms: 0.0,
+        db_bytes: db_size, rss_kb: rss_kb(),
+        doubling_ratio: None, measured_samples: 1,
         note: format!("reopen_ms={reopen_ms:.2} rebuild_ms={rebuild_ms:.2} read_parity={parity}"),
+        extra: Some(json!({
+            "restart": {
+                "reopen_ms": (reopen_ms * 1000.0).round() / 1000.0,
+                "rebuild_ms": (rebuild_ms * 1000.0).round() / 1000.0,
+                "parity": parity,
+                "facts_equal": facts_equal,
+                "citations_equal": citations_equal,
+                "ordering_equal": ordering_equal,
+                "alerts_equal": alerts_equal,
+            }
+        })),
     });
 }
 
-/// Run every workload family and return the stable report object.
-pub fn run_factscale(sizes: &[usize], iters: usize) -> Value {
+/// Run every workload family and return the stable report object plus the
+/// correctness outcome that decides the process exit code.
+pub fn run_factscale(sizes: &[usize], iters: usize) -> (Value, i32) {
     // Neural inference is disabled for deterministic graph/SQL measurement:
     // redirect the model directories before any model loads so every write
     // and read exercises pure SQLite/truth-maintenance cost. The report
@@ -803,24 +1149,25 @@ pub fn run_factscale(sizes: &[usize], iters: usize) -> Value {
         "fact-scale must run with neural inference genuinely disabled"
     );
 
+    let mut tracker = CorrectnessTracker::new();
     let mut workloads: Vec<WorkloadOut> = Vec::new();
-    workload_independent_singletons(sizes, iters, &mut workloads);
-    workload_multi_rows("memberships", "membership", sizes, iters, &mut workloads);
-    workload_multi_rows("episodes", "episode", sizes, iters, &mut workloads);
-    workload_deep_assertions(&[sizes.iter().copied().max().unwrap_or(1000).min(1000)], iters, &mut workloads);
-    workload_wide_hub(iters, &mut workloads);
-    workload_deep_chains(iters, &mut workloads);
-    workload_diamonds(iters, &mut workloads);
-    workload_cycles(iters, &mut workloads);
-    workload_partial_withdrawal(iters, &mut workloads);
-    workload_explain_at_scale(sizes, iters, &mut workloads);
-    workload_concurrency(iters, &mut workloads);
-    workload_restart_rebuild(sizes, iters, &mut workloads);
+    workload_independent_singletons(sizes, iters, &mut workloads, &mut tracker);
+    workload_multi_rows("memberships", "membership", sizes, iters, &mut workloads, &mut tracker);
+    workload_multi_rows("episodes", "episode", sizes, iters, &mut workloads, &mut tracker);
+    workload_deep_assertions(&[sizes.iter().copied().max().unwrap_or(1000).min(1000)], iters, &mut workloads, &mut tracker);
+    workload_wide_hub(iters, &mut workloads, &mut tracker);
+    workload_deep_chains(iters, &mut workloads, &mut tracker);
+    workload_diamonds(iters, &mut workloads, &mut tracker);
+    workload_cycles(iters, &mut workloads, &mut tracker);
+    workload_partial_withdrawal(iters, &mut workloads, &mut tracker);
+    workload_explain_at_scale(sizes, iters, &mut workloads, &mut tracker);
+    workload_concurrency(iters, &mut workloads, &mut tracker);
+    workload_restart_rebuild(sizes, iters, &mut workloads, &mut tracker);
 
     let rows: Vec<Value> = workloads
         .iter()
         .map(|w| {
-            json!({
+            let mut row = json!({
                 "workload": w.name,
                 "size": w.size,
                 "p50_ms": (w.p50_ms * 1000.0).round() / 1000.0,
@@ -828,23 +1175,54 @@ pub fn run_factscale(sizes: &[usize], iters: usize) -> Value {
                 "p99_ms": (w.p99_ms * 1000.0).round() / 1000.0,
                 "lock_hold_p50_ms": (w.lock_hold_p50_ms * 1000.0).round() / 1000.0,
                 "lock_hold_p95_ms": (w.lock_hold_p95_ms * 1000.0).round() / 1000.0,
+                "finalize_p50_ms": (w.finalize_p50_ms * 1000.0).round() / 1000.0,
                 "db_bytes": w.db_bytes,
                 "rss_kb": w.rss_kb,
                 "doubling_ratio": w.doubling_ratio.map(|r| (r * 1000.0).round() / 1000.0),
+                "measured_samples": w.measured_samples,
                 "note": w.note,
-            })
+            });
+            if let Some(extra) = &w.extra {
+                for (key, value) in extra.as_object().into_iter().flatten() {
+                    row[key] = value.clone();
+                }
+            }
+            row
         })
         .collect();
 
-    json!({
+    // Verdict composition: correctness failure dominates; incomplete means
+    // any workload row failed to produce measured samples at all — the
+    // benchmark never silently certifies empty measurement.
+    let zero_sample_rows: Vec<&str> = workloads
+        .iter()
+        .filter(|w| w.measured_samples == 0)
+        .map(|w| w.name)
+        .collect();
+    let (verdict, exit_code) = if !tracker.failures.is_empty() {
+        ("FAIL", 1)
+    } else if !zero_sample_rows.is_empty() {
+        ("INCOMPLETE", 3)
+    } else {
+        ("PASS", 0)
+    };
+
+    let report = json!({
         "kind": "fact-scale-result.v1",
         "provider_calls": 0,
         "neural_inference": "disabled",
+        "verdict": verdict,
+        "correctness": {
+            "checks_total": tracker.total,
+            "checks_passed": tracker.passed,
+            "failures": tracker.failures,
+        },
         "sizes": sizes,
         "iters": iters,
         "warmup_per_workload": 1,
         "workloads": rows,
-    })
+    });
+    (report, exit_code)
 }
 
 /// Human summary table printed alongside the machine object.
@@ -866,6 +1244,37 @@ fn print_summary(report: &Value) {
         );
     }
     println!();
+    println!(
+        "verdict: {} (correctness {}/{})",
+        report["verdict"].as_str().unwrap_or("?"),
+        report["correctness"]["checks_passed"].as_u64().unwrap_or(0),
+        report["correctness"]["checks_total"].as_u64().unwrap_or(0),
+    );
+    for failure in report["correctness"]["failures"].as_array().cloned().unwrap_or_default() {
+        println!("  FAIL: {}", failure.as_str().unwrap_or(""));
+    }
+    println!();
+}
+
+/// Strict CLI validation (A8): parsed arguments are validated BEFORE any
+/// store is constructed, so invalid input exits 2 with a clear message and
+/// never panics with exit 101.
+fn validate_factscale_args(sizes: &[usize], iters: usize) -> Result<(), String> {
+    if sizes.is_empty() {
+        return Err("--sizes must be non-empty".to_string());
+    }
+    for (i, &size) in sizes.iter().enumerate() {
+        if size < 1 {
+            return Err(format!("--sizes entry at position {} must be >= 1, got {size}", i + 1));
+        }
+        if i > 0 && size <= sizes[i - 1] {
+            return Err(format!("--sizes must be strictly increasing: sizes[{}]={} is not below sizes[{}]={}", i - 1, sizes[i - 1], i, size));
+        }
+    }
+    if iters < 1 {
+        return Err(format!("--iters must be >= 1, got {iters}"));
+    }
+    Ok(())
 }
 
 /// CLI entry: `mem-bench fact-scale [--out <path>] [--sizes <csv>] [--iters <n>]`.
@@ -896,7 +1305,11 @@ pub fn cli(args: &[String]) -> i32 {
             other => { eprintln!("unknown argument: {other}"); return 2; }
         }
     }
-    let report = run_factscale(&sizes, iters);
+    if let Err(message) = validate_factscale_args(&sizes, iters) {
+        eprintln!("invalid fact-scale arguments: {message}");
+        return 2;
+    }
+    let (report, exit_code) = run_factscale(&sizes, iters);
     print_summary(&report);
     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     if let Some(path) = out_path {
@@ -905,7 +1318,7 @@ pub fn cli(args: &[String]) -> i32 {
             return 1;
         }
     }
-    0
+    exit_code
 }
 
 #[cfg(test)]
@@ -937,5 +1350,49 @@ mod tests {
         assert_eq!(cli(&["--iters".to_string()]), 2);
         assert_eq!(cli(&["--sizes".to_string(), "abc".to_string()]), 2);
         assert_eq!(cli(&["--sizes".to_string(), "".to_string()]), 2);
+    }
+
+    #[test]
+    fn cli_validation_rejects_zero_size() {
+        // `--sizes 0`: a zero-sized workload is no measurement at all.
+        assert!(validate_factscale_args(&[0], 7).is_err());
+        assert!(validate_factscale_args(&[500, 0, 1000], 7).is_err());
+    }
+
+    #[test]
+    fn cli_validation_rejects_zero_iters() {
+        // `--iters 0`: zero measured iterations would silently certify
+        // nothing — invalid input, exit 2, never a benchmark run.
+        assert!(validate_factscale_args(&[500], 0).is_err());
+    }
+
+    #[test]
+    fn cli_validation_rejects_decreasing_sizes() {
+        // `--sizes 1000,500`: doubling ratios require strict increase.
+        assert!(validate_factscale_args(&[1000, 500], 7).is_err());
+    }
+
+    #[test]
+    fn cli_validation_rejects_equal_sizes() {
+        // `--sizes 500,500`: equal neighbours are not strictly increasing.
+        assert!(validate_factscale_args(&[500, 500], 7).is_err());
+    }
+
+    #[test]
+    fn cli_validation_accepts_minimal_valid_input() {
+        // `--iters 1` is the minimum valid measurement series.
+        assert!(validate_factscale_args(&[500], 1).is_ok());
+        assert!(validate_factscale_args(&[1], 1).is_ok());
+        assert!(validate_factscale_args(&[500, 1000, 10000], 7).is_ok());
+    }
+
+    #[test]
+    fn cli_invalid_input_exits_2_never_panics() {
+        // End-to-end through the CLI surface: invalid combinations exit 2
+        // BEFORE any store construction — no panic, no exit 101.
+        assert_eq!(cli(&["--sizes".to_string(), "0".to_string()]), 2);
+        assert_eq!(cli(&["--iters".to_string(), "0".to_string()]), 2);
+        assert_eq!(cli(&["--sizes".to_string(), "1000,500".to_string()]), 2);
+        assert_eq!(cli(&["--sizes".to_string(), "500,500".to_string()]), 2);
     }
 }

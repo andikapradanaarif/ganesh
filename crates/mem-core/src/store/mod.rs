@@ -12,6 +12,8 @@ mod import;
 mod eligibility;
 mod delete;
 mod owner_queries;
+#[cfg(feature = "bench-support")]
+pub mod benchsupport;
 #[cfg(feature = "testutil")]
 pub mod testutil;
 #[cfg(test)]
@@ -45,6 +47,8 @@ pub use owner_queries::{
     revision_supersedes_raw, revision_timeline, revoke,
     revoke_with_actor, supports_for, tier2_meta_row, usage_event_rows, withdraw_revision, OwnerRevisionRow,
 };
+#[cfg(feature = "bench-support")]
+pub use benchsupport::*;
 #[cfg(feature = "testutil")]
 pub use testutil::*;
 

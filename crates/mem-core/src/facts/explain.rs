@@ -277,6 +277,7 @@ pub fn explain_snapshot(
         closure_artifacts = super::truth::ClosureArtifacts {
             completeness: closure.completeness,
             unloaded_neighbors: closure.unloaded_neighbors,
+            unloaded_causes: closure.unloaded_causes,
             measurements: closure.measurements,
         };
         closure.facts
@@ -457,6 +458,8 @@ impl ExplainSnapshot {
     let temporal_conflicted_facts = truth.temporal_conflicted_facts;
     let corrected_facts = truth.corrected_facts;
     let edge_contradicted_facts = truth.edge_contradicted_facts;
+    let recheck_causes = truth.recheck_causes;
+    let singleton_superseded_at = truth.singleton_superseded_at;
     let retractions = readout.retractions.clone();
     let facts = &self.facts;
     let eligible = &self.eligible;
@@ -746,10 +749,17 @@ impl ExplainSnapshot {
     let actually_temporal_conflicted = temporal_conflicted_facts.contains(&fact.fact_id);
     let actually_corrected = corrected_facts.contains(&fact.fact_id);
     let actually_edge_conflicted = edge_contradicted_facts.contains(&fact.fact_id);
+    // The needs_recheck refinement reads the fact's OWN degradation cause —
+    // never the read-wide aggregate completeness: an unrelated over-budget
+    // chain sharing the logical slot cannot rewrite this fact's reason.
+    let recheck_cause = recheck_causes.get(&fact.fact_id).copied();
+    let oracles = ResolutionOracles {
+        actually_temporal_conflicted, actually_corrected, actually_edge_conflicted, completeness,
+        singleton_superseded_at: &singleton_superseded_at, recheck_cause,
+    };
     let resolution = derive_resolution(
         belief_status, fact, as_of_epoch, &retractions, &visible_citations,
-        actually_temporal_conflicted, actually_corrected, actually_edge_conflicted, completeness,
-        facts,
+        &oracles,
     );
     let include_metrics = self.include_metrics || mem_brand::env_var("DEBUG_RESPONSE").is_ok_and(|v| v == "1");
     let resolution_metrics = include_metrics.then(|| ExplainMetrics {
@@ -791,18 +801,95 @@ impl ExplainSnapshot {
 /// resolution diagnosis. Every input is a value the response pipeline
 /// already derived — this function performs no truth evaluation of its own.
 #[allow(clippy::too_many_arguments)]
+/// Typed temporal diagnosis — internal only; `.as_str()` is the exact wire
+/// vocabulary, preserving every existing JSON string byte-for-byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemporalResolution {
+    InWindow,
+    Superseded,
+    NotYetValid,
+    Expired,
+    Conflicted,
+}
+
+impl TemporalResolution {
+    fn as_str(self) -> &'static str {
+        match self {
+            TemporalResolution::InWindow => "in_window",
+            TemporalResolution::Superseded => "superseded",
+            TemporalResolution::NotYetValid => "not_yet_valid",
+            TemporalResolution::Expired => "expired",
+            TemporalResolution::Conflicted => "conflicted",
+        }
+    }
+}
+
+/// Typed evidence diagnosis — same internal/wire split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvidenceResolution {
+    Grounded,
+    UnsupportedOrRevoked,
+    Retracted,
+}
+
+impl EvidenceResolution {
+    fn as_str(self) -> &'static str {
+        match self {
+            EvidenceResolution::Grounded => "grounded",
+            EvidenceResolution::UnsupportedOrRevoked => "unsupported_or_revoked",
+            EvidenceResolution::Retracted => "retracted",
+        }
+    }
+}
+
+/// Typed dependency diagnosis — same internal/wire split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DependencyResolution {
+    Satisfied,
+    StaleDependency,
+    NeedsRecheck,
+    Corrected,
+    Conflicted,
+}
+
+impl DependencyResolution {
+    fn as_str(self) -> &'static str {
+        match self {
+            DependencyResolution::Satisfied => "satisfied",
+            DependencyResolution::StaleDependency => "stale_dependency",
+            DependencyResolution::NeedsRecheck => "needs_recheck",
+            DependencyResolution::Corrected => "corrected",
+            DependencyResolution::Conflicted => "conflicted",
+        }
+    }
+}
+
+/// The authoritative resolution oracles `derive_resolution` consults —
+/// bundled because they are always produced together by the one truth
+/// resolution and consumed together by the one derivation.
+struct ResolutionOracles<'a> {
+    actually_temporal_conflicted: bool,
+    actually_corrected: bool,
+    actually_edge_conflicted: bool,
+    completeness: super::truth::ResolutionCompleteness,
+    singleton_superseded_at: &'a std::collections::HashMap<String, i64>,
+    recheck_cause: Option<super::edges::RecheckCause>,
+}
+
 fn derive_resolution(
     belief_status: &str,
     fact: &FactRow,
     as_of_epoch: i64,
     retractions: &std::collections::HashSet<String>,
     visible_citations: &[String],
-    actually_temporal_conflicted: bool,
-    actually_corrected: bool,
-    actually_edge_conflicted: bool,
-    completeness: super::truth::ResolutionCompleteness,
-    facts: &[FactRow],
+    oracles: &ResolutionOracles<'_>,
 ) -> ExplainResolution {
+    let actually_temporal_conflicted = oracles.actually_temporal_conflicted;
+    let actually_corrected = oracles.actually_corrected;
+    let actually_edge_conflicted = oracles.actually_edge_conflicted;
+    let completeness = oracles.completeness;
+    let singleton_superseded_at = oracles.singleton_superseded_at;
+    let recheck_cause = oracles.recheck_cause;
     // Temporal dimension over the row's effective interval at as_of:
     // conflict inside the window first (the caller's current-truth
     // question), then the window position itself. A closed window reads as
@@ -813,54 +900,58 @@ fn derive_resolution(
         // Only projection-origin conflicts count as temporal conflict: an
         // edge-contradicted non-overlapping fact is temporally in-window and
         // carries its conflict in the dependency dimension instead.
-        "conflicted"
+        TemporalResolution::Conflicted
     } else if as_of_epoch < fact.valid_from_epoch {
-        "not_yet_valid"
+        TemporalResolution::NotYetValid
     } else if let Some(until) = fact.valid_until_epoch {
         if as_of_epoch >= until {
-            let succeeded = facts.iter().any(|other| {
-                other.fact_id != fact.fact_id
-                    && other.project == fact.project
-                    && other.subject_entity_id == fact.subject_entity_id
-                    && other.predicate == fact.predicate
-                    && other.valid_from_epoch >= until
-            });
-            if succeeded { "superseded" } else { "expired" }
+            // Exact closure provenance only: supersession means an eligible
+            // non-retracted same-claim-lane singleton successor opened at a
+            // recorded epoch the read has reached. No scan over closure rows
+            // — a differently-scoped or out-of-window row can never flip a
+            // historical diagnosis.
+            if singleton_superseded_at
+                .get(&fact.fact_id)
+                .is_some_and(|&succ_epoch| as_of_epoch >= succ_epoch)
+            {
+                TemporalResolution::Superseded
+            } else {
+                TemporalResolution::Expired
+            }
         } else {
-            "in_window"
+            TemporalResolution::InWindow
         }
     } else {
-        "in_window"
+        TemporalResolution::InWindow
     };
     let evidence = if retractions.contains(&fact.fact_id) {
-        "retracted"
+        EvidenceResolution::Retracted
     } else if visible_citations.is_empty() {
-        "unsupported_or_revoked"
+        EvidenceResolution::UnsupportedOrRevoked
     } else {
-        "grounded"
+        EvidenceResolution::Grounded
     };
     let dependency = if fact.status == "stale_dependency" {
-        "stale_dependency"
+        DependencyResolution::StaleDependency
     } else if fact.status == "needs_recheck" {
-        "needs_recheck"
+        DependencyResolution::NeedsRecheck
     } else if actually_edge_conflicted {
-        "conflicted"
+        DependencyResolution::Conflicted
     } else if actually_corrected {
-        "corrected"
+        DependencyResolution::Corrected
     } else {
         // An active fact with a retracted/revoked/out-of-scope incoming
         // corrects edge has NO effective dependency annotation: resolution
         // already proved the edge inert by excluding it from the corrected
         // set.
-        "satisfied"
+        DependencyResolution::Satisfied
     };
     let reason = match belief_status {
-        "needs_recheck" => match completeness {
-            super::truth::ResolutionCompleteness::DepthExceeded => "needs_recheck_depth",
-            super::truth::ResolutionCompleteness::BreadthExceeded => "needs_recheck_breadth",
-            super::truth::ResolutionCompleteness::NonConvergent => "needs_recheck_non_convergent",
-            super::truth::ResolutionCompleteness::Complete => "needs_recheck_premise",
-        },
+        // Per-fact provenance only: the aggregate read completeness still
+        // surfaces honestly in `resolution.completeness`, but this fact's
+        // reason reflects its own degradation — premise-shaped failure when
+        // resolution recorded no budget or oscillation cause for it.
+        "needs_recheck" => recheck_cause.unwrap_or(super::edges::RecheckCause::Premise).as_str(),
         "conflicted" => {
             if actually_edge_conflicted { "conflicted_edge" } else { "conflicted_temporal" }
         }
@@ -876,9 +967,9 @@ fn derive_resolution(
         super::truth::ResolutionCompleteness::NonConvergent => "non_convergent",
     };
     ExplainResolution {
-        temporal: temporal.to_string(),
-        evidence: evidence.to_string(),
-        dependency: dependency.to_string(),
+        temporal: temporal.as_str().to_string(),
+        evidence: evidence.as_str().to_string(),
+        dependency: dependency.as_str().to_string(),
         reason: reason.to_string(),
         completeness: completeness_str.to_string(),
     }
