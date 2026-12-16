@@ -331,10 +331,27 @@ pub fn build_entity_profiles(
 pub struct ProfileSnapshot {
     query: String,
     as_of: String,
-    entities: Vec<EntityRow>,
-    linked: HashMap<String, Vec<String>>,
+    as_of_epoch: i64,
+    scope: String,
+    include_archived: bool,
+    caller_projects: Vec<String>,
+    facts: Vec<FactRow>,
+    eligible: HashMap<String, crate::store::RevisionMeta>,
+    sql: super::truth::TruthSqlSnapshot,
+    edge_snapshot: super::truth::EdgeSnapshot,
+    component_edges: Vec<usize>,
+    closure_artifacts: super::truth::ClosureArtifacts,
+    scans_after_sql: usize,
+    query_tokens: Vec<String>,
+    caller_entities: Vec<EntityRow>,
+    caller_aliases: Vec<(String, String)>,
+    /// Superset foreign rows keyed by entity id: every foreign entity
+    /// referenced by any closure fact (visible or not). The off-lock half
+    /// filters these to EXACTLY the visible-referenced set the historical
+    /// two-stage load produced — content identical, zero SQL.
+    foreign_entities: HashMap<String, EntityRow>,
+    foreign_aliases: Vec<(String, String)>,
     names: HashMap<String, String>,
-    rows: Vec<DedupedProfileFact>,
 }
 
 /// Capture all store-dependent visibility decisions under one read lock.
@@ -354,10 +371,10 @@ pub fn profile_snapshot(
 
     let foreign: Vec<_> = eligible.iter().filter(|(_, meta)| !caller_projects.contains(&meta.project))
         .map(|(id, _)| id).collect();
-    let mut entities = load_entities(store, caller_projects, &[])?;
+    let entities = load_entities(store, caller_projects, &[])?;
     let aliases = load_aliases(store, caller_projects, &[])?;
-    let mut primary = match_query_entities(&query_tokens, &entities, &aliases);
-    let mut linked = linked_entities(&primary, &entities);
+    let primary = match_query_entities(&query_tokens, &entities, &aliases);
+    let linked = linked_entities(&primary, &entities);
     let mut ids = primary.clone();
     ids.extend(linked.values().flatten().cloned());
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
@@ -365,95 +382,173 @@ pub fn profile_snapshot(
     let closure_artifacts = super::truth::ClosureArtifacts {
         completeness: closure.completeness,
         unloaded_neighbors: closure.unloaded_neighbors,
+        unloaded_causes: closure.unloaded_causes,
         measurements: closure.measurements,
     };
     let component_edges = closure.component_edges;
-    let mut facts = closure.facts;
-    // Component-narrowed resolution, identical to explain: only edges
-    // incident to the reachable component enter truth evaluation.
-    let component_eligible = super::truth::EligibleEdgeSnapshot::from_component(
-        &edge_snapshot.graph,
-        &component_edges,
-        edge_snapshot.scans_before(),
-    );
-    let truth = super::truth::resolve_truth_with_closure(store, &mut facts, &eligible, as_of_epoch, scope, &component_eligible, &closure_artifacts)?;
-    let assertion_readout = truth.readout;
-    let resolved = truth.beliefs;
-    let mut visible = HashMap::new();
-    let mut referenced = HashSet::new();
-    for row in resolved {
-        let fact = &facts[row.fact_idx];
-        let dependency_inspectable = include_archived && matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency");
-        if !(fact.status == "active" || dependency_inspectable || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
-            || !temporally_visible(fact, as_of_epoch, include_archived) { continue; }
+    let facts = closure.facts;
+    // All SQL inputs captured here under the caller's lock: the truth
+    // snapshot, the foreign entity/alias superset and the entity-name
+    // superset. Resolution and every downstream visibility decision run
+    // off-lock inside `rank` over exactly this captured state.
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids, &eligible)?;
+    let scans_after_sql = store.edge_scans.get();
+
+    // Foreign entity superset keyed by id: every foreign-project entity
+    // referenced by any closure fact. The off-lock rematch filters this to
+    // exactly the visible-referenced ids the historical second-stage load
+    // produced, so the entity pool content is bit-identical.
+    let mut foreign_ref_ids: Vec<String> = Vec::new();
+    for fact in &facts {
         if !caller_projects.contains(&fact.project) {
-            referenced.insert(fact.subject_entity_id.clone());
-            referenced.extend(fact.object_entity_id.iter().cloned());
-        }
-        visible.insert(fact.fact_id.clone(), (row.tags, row.citations, row.asserted_at));
-    }
-    // Foreign names may affect matching only after full belief resolution.
-    if !referenced.is_empty() {
-        let extra: Vec<_> = referenced.into_iter().collect();
-        entities.extend(load_entities(store, &[], &extra)?);
-        let mut aliases = aliases;
-        aliases.extend(load_aliases(store, &[], &extra)?);
-        primary = match_query_entities(&query_tokens, &entities, &aliases);
-        linked = linked_entities(&primary, &entities);
-        ids.clone_from(&primary);
-        ids.extend(linked.values().flatten().cloned());
-    }
-    for child in linked.values().flatten() { primary.remove(child); }
-    entities.retain(|e| primary.contains(&e.id));
-    let mut rows: Vec<DedupedProfileFact> = Vec::new();
-    let mut withdrawn: Vec<(usize, Vec<String>)> = Vec::new();
-    for mut fact in facts {
-        if !ids.contains(&fact.subject_entity_id) && !fact.object_entity_id.as_ref().is_some_and(|id| ids.contains(id)) { continue; }
-        if let Some((tags, citations, asserted)) = visible.remove(&fact.fact_id) {
-            // A withdrawn tag OR withdrawn object enrichment must not keep
-            // pulling this fact through the stored union embedding — the
-            // durable vector baked in the revoked entity name or tag. Rows
-            // whose visible projection differs carry their caller-visible
-            // semantic text so ranking embeds exactly what the caller may
-            // see — rows whose projection is the full union reuse the
-            // stored vector for free.
-            let enrichment_withdrawn = assertion_readout
-                .facts
-                .get(&fact.fact_id)
-                .is_some_and(|projection| projection.object_enrichment_withdrawn);
-            if tags != fact.tags || enrichment_withdrawn {
-                withdrawn.push((rows.len(), tags.clone()));
-            }
-            fact.tags = tags;
-            rows.push((fact, citations, asserted, None));
+            foreign_ref_ids.push(fact.subject_entity_id.clone());
+            foreign_ref_ids.extend(fact.object_entity_id.iter().cloned());
         }
     }
-    let mut names_needed: Vec<String> = rows.iter().map(|r| r.0.subject_entity_id.clone()).collect();
-    names_needed.extend(rows.iter().filter_map(|r| r.0.object_entity_id.clone()));
+    foreign_ref_ids.sort();
+    foreign_ref_ids.dedup();
+    let foreign_entity_rows = load_entities(store, &[], &foreign_ref_ids)?;
+    let foreign_aliases_rows = load_aliases(store, &[], &foreign_ref_ids)?;
+    let foreign_entities: HashMap<String, EntityRow> = foreign_entity_rows.into_iter().map(|e| (e.id.clone(), e)).collect();
+
+    // Name superset: every subject/object entity referenced by any closure
+    // fact — the row filter downstream only ever narrows this set.
+    let mut names_needed: Vec<String> = Vec::new();
+    for fact in &facts {
+        names_needed.push(fact.subject_entity_id.clone());
+        names_needed.extend(fact.object_entity_id.iter().cloned());
+    }
+    names_needed.sort();
+    names_needed.dedup();
     let names = entity_names(store, &names_needed)?;
-    // Resolve the visible semantic texts now that names are loaded. This is
-    // string construction only; the neural embedding itself happens off-lock
-    // during ranking.
-    for (index, tags) in withdrawn {
-        let row = &mut rows[index];
-        let subject = names.get(&row.0.subject_entity_id).cloned().unwrap_or_default();
-        let object_entity = row.0.object_entity_id.as_deref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
-        row.3 = Some(super::index::canonical_fact_semantic_text(
-            &subject, &row.0.predicate, &row.0.object_text, &object_entity, &tags,
-        ));
-    }
-    Ok(ProfileSnapshot { query: query.into(), as_of: as_of.into(), entities, linked, names, rows })
+
+    Ok(ProfileSnapshot {
+        query: query.into(),
+        as_of: as_of.into(),
+        as_of_epoch,
+        scope: scope.into(),
+        include_archived,
+        caller_projects: caller_projects.to_vec(),
+        facts,
+        eligible,
+        sql,
+        edge_snapshot,
+        component_edges,
+        closure_artifacts,
+        scans_after_sql,
+        query_tokens,
+        caller_entities: entities,
+        caller_aliases: aliases,
+        foreign_entities,
+        foreign_aliases: foreign_aliases_rows,
+        names,
+    })
 }
 
 impl ProfileSnapshot {
-    pub fn rank(self, max_facts_per_entity: usize) -> EntityProfileResponse {
-        rank_profiles(self, max_facts_per_entity)
+    pub fn rank(mut self, max_facts_per_entity: usize) -> EntityProfileResponse {
+        // Off-lock truth resolution over the pre-acquired SQL snapshot, then
+        // the exact visibility/matching/assembly sequence the constructor
+        // historically ran under the lock.
+        let component_eligible = super::truth::EligibleEdgeSnapshot::from_component(
+            &self.edge_snapshot.graph,
+            &self.component_edges,
+            self.edge_snapshot.scans_before(),
+        );
+        let truth = match super::truth::resolve_truth_from_snapshot_parts(
+            &self.sql, &mut self.facts, &self.eligible, self.as_of_epoch, &self.scope,
+            &component_eligible, &self.closure_artifacts, self.scans_after_sql,
+        ) {
+            Ok(truth) => truth,
+            Err(_) => return insufficient(&self.query, &self.as_of),
+        };
+        let assertion_readout = truth.readout;
+        let resolved = truth.beliefs;
+        let as_of_epoch = self.as_of_epoch;
+        let include_archived = self.include_archived;
+        let facts = std::mem::take(&mut self.facts);
+        let mut visible = HashMap::new();
+        let mut referenced = HashSet::new();
+        for row in resolved {
+            let fact = &facts[row.fact_idx];
+            let dependency_inspectable = include_archived && matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency");
+            if !(fact.status == "active" || dependency_inspectable || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u)))
+                || !temporally_visible(fact, as_of_epoch, include_archived) { continue; }
+            if !self.caller_projects.contains(&fact.project) {
+                referenced.insert(fact.subject_entity_id.clone());
+                referenced.extend(fact.object_entity_id.iter().cloned());
+            }
+            visible.insert(fact.fact_id.clone(), (row.tags, row.citations, row.asserted_at));
+        }
+        // Replay the exact two-stage entity matching: the initial caller-only
+        // match, then — only when visible foreign references exist — the
+        // extension with EXACTLY the visible-referenced foreign rows, drawn
+        // from the keyed superset preload (content-identical to the
+        // historical second-stage SQL load).
+        let mut entities = self.caller_entities.clone();
+        let mut aliases = self.caller_aliases.clone();
+        let mut primary = match_query_entities(&self.query_tokens, &entities, &aliases);
+        let mut linked = linked_entities(&primary, &entities);
+        let mut ids = primary.clone();
+        ids.extend(linked.values().flatten().cloned());
+        if !referenced.is_empty() {
+            let extra: Vec<EntityRow> = referenced.iter().filter_map(|id| self.foreign_entities.get(id).cloned()).collect();
+            let extra_aliases: Vec<(String, String)> = self
+                .foreign_aliases
+                .iter()
+                .filter(|(id, _)| referenced.contains(id))
+                .cloned()
+                .collect();
+            entities.extend(extra);
+            aliases.extend(extra_aliases);
+            primary = match_query_entities(&self.query_tokens, &entities, &aliases);
+            linked = linked_entities(&primary, &entities);
+            ids.clone_from(&primary);
+            ids.extend(linked.values().flatten().cloned());
+        }
+        for child in linked.values().flatten() { primary.remove(child); }
+        entities.retain(|e| primary.contains(&e.id));
+        let mut rows: Vec<DedupedProfileFact> = Vec::new();
+        let mut withdrawn: Vec<(usize, Vec<String>)> = Vec::new();
+        for mut fact in facts {
+            if !ids.contains(&fact.subject_entity_id) && !fact.object_entity_id.as_ref().is_some_and(|id| ids.contains(id)) { continue; }
+            if let Some((tags, citations, asserted)) = visible.remove(&fact.fact_id) {
+                // A withdrawn tag OR withdrawn object enrichment must not keep
+                // pulling this fact through the stored union embedding — the
+                // durable vector baked in the revoked entity name or tag. Rows
+                // whose visible projection differs carry their caller-visible
+                // semantic text so ranking embeds exactly what the caller may
+                // see — rows whose projection is the full union reuse the
+                // stored vector for free.
+                let enrichment_withdrawn = assertion_readout
+                    .facts
+                    .get(&fact.fact_id)
+                    .is_some_and(|projection| projection.object_enrichment_withdrawn);
+                if tags != fact.tags || enrichment_withdrawn {
+                    withdrawn.push((rows.len(), tags.clone()));
+                }
+                fact.tags = tags;
+                rows.push((fact, citations, asserted, None));
+            }
+        }
+        // Resolve the visible semantic texts against the preloaded names.
+        // This is string construction only; the neural embedding itself
+        // happens during ranking below.
+        for (index, tags) in withdrawn {
+            let row = &mut rows[index];
+            let subject = self.names.get(&row.0.subject_entity_id).cloned().unwrap_or_default();
+            let object_entity = row.0.object_entity_id.as_deref().and_then(|id| self.names.get(id)).cloned().unwrap_or_default();
+            row.3 = Some(super::index::canonical_fact_semantic_text(
+                &subject, &row.0.predicate, &row.0.object_text, &object_entity, &tags,
+            ));
+        }
+        rank_profiles_assembled(&self.query, &self.as_of, entities, linked, self.names.clone(), rows, max_facts_per_entity)
     }
 }
 
-fn rank_profiles(snapshot: ProfileSnapshot, max_facts_per_entity: usize) -> EntityProfileResponse {
-    let ProfileSnapshot { query, as_of, entities, linked, names, rows } = snapshot;
-    let (query, as_of) = (query.as_str(), as_of.as_str());
+fn rank_profiles_assembled(query: &str, as_of: &str, entities: Vec<EntityRow>, linked: HashMap<String, Vec<String>>, names: HashMap<String, String>, rows: Vec<DedupedProfileFact>, max_facts_per_entity: usize) -> EntityProfileResponse {
+    let (entities, linked, names, rows) = (entities, linked, names, rows);
     if rows.is_empty() || entities.is_empty() { return insufficient(query, as_of); }
     let qwords = norm_words(query);
     let qvec = crate::embed::embed_query(query);

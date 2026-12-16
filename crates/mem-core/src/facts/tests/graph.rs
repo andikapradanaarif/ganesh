@@ -1889,6 +1889,7 @@ fn assert_scoped_consumers(store: &Store, id: &str, subject: &str, scope: &str, 
     let request = explain::ExplainRequest {
         fact_id: Some(id.into()), subject: None, predicate: None,
         query: None, as_of: Some(as_of.into()), scope: Some(scope.into()),
+            include_metrics: false,
     };
     let response = explain::explain_fact(store, &projects(), &request).unwrap();
     assert_eq!(response.belief_status.as_deref(), Some(expected), "explain scope {scope:?}");
@@ -1927,6 +1928,7 @@ fn staging_corrector_cannot_suppress_production() {
     assert_eq!(explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
         fact_id: Some(target), subject: None, predicate: None, query: None,
         as_of: Some("2026-01-15".into()), scope: Some("staging".into()),
+            include_metrics: false,
     }).unwrap().belief_status.as_deref(), Some("needs_recheck"));
 }
 
@@ -2114,7 +2116,8 @@ fn restoration_uncertainty_propagates_through_corrections() {
         let (response, _c, completeness) = explain::explain_fact_counted(&store, &projects(), &explain::ExplainRequest {
             fact_id: Some(id.into()), subject: None, predicate: None, query: None,
             as_of: Some(as_of.into()), scope: None,
-        }).unwrap();
+                include_metrics: false,
+    }).unwrap();
         (response.belief_status.unwrap_or_else(|| "<none>".into()), completeness)
     };
 
@@ -2206,7 +2209,8 @@ fn multi_winner_restoration_preserves_healthy_winner_and_degrades_when_none_surv
             explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
                 fact_id: Some(id.into()), subject: None, predicate: None, query: None,
                 as_of: Some(as_of.into()), scope: Some(scope.into()),
-            }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
+                    include_metrics: false,
+    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
         };
         if variant == "a" {
             // The conclusively healthy winner preserves the restoration:
@@ -2319,7 +2323,8 @@ fn combined_reference_graph_equivalence() {
             let status = explain::explain_fact(&store, &projects(), &explain::ExplainRequest {
                 fact_id: Some((*fact).clone()), subject: None, predicate: None, query: None,
                 as_of: Some(as_of.into()), scope: Some((*scope).into()),
-            }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+                    include_metrics: false,
+    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
             assert_eq!(&status, expected, "explain fact {fact} scope {scope:?}");
             // Full-table search agrees: superseded rows are collapsed out of
             // the row surface, everything else carries exactly the reference
@@ -2388,7 +2393,8 @@ fn combined_reference_graph_equivalence() {
         let status = explain::explain_fact(&store2, &projects(), &explain::ExplainRequest {
             fact_id: Some(t2.clone()), subject: None, predicate: None, query: None,
             as_of: Some(as_of.into()), scope: Some(scope.into()),
-        }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+                include_metrics: false,
+    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
         assert_ne!(status, "active", "truncated read in scope {scope:?} never activates the target: {status}");
     }
 }
@@ -3044,7 +3050,8 @@ fn assert_topology_surfaces(store: &Store, topology: &GenTopology, fact_ids: &[S
         let explain = explain::explain_fact(store, &projects(), &explain::ExplainRequest {
             fact_id: Some(fact_ids[i].clone()), subject: None, predicate: None, query: None,
             as_of: Some(as_of.into()), scope: Some(scope.into()),
-        }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+                include_metrics: false,
+    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
         assert_eq!(explain, expected[i],
             "topology {} fact {} ({}) explain diverges in scope {scope:?}",
             topology.name, i, fact.object);
@@ -3177,7 +3184,8 @@ fn generated_small_graph_differential_equivalence() {
                     let explain = explain::explain_fact(&store2, &projects(), &explain::ExplainRequest {
                         fact_id: Some(fact_ids2[i].clone()), subject: None, predicate: None, query: None,
                         as_of: Some(as_of.into()), scope: Some(scope.into()),
-                    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
+                            include_metrics: false,
+    }).unwrap().belief_status.unwrap_or_else(|| "<none>".into());
                     assert_ne!(explain, "active",
                         "topology {} site {:?} truncated explain in scope {scope:?} never activates non-activated fact {} ({})",
                         topology.name, site, i, fact.object);
@@ -3209,6 +3217,7 @@ fn counted_explain(store: &Store, fact_id: &str) -> (explain::ExplainResponse, c
     explain::explain_fact_counted(store, &projects(), &explain::ExplainRequest {
         fact_id: Some(fact_id.into()), subject: None, predicate: None,
         query: None, as_of: Some("2026-01-15".into()), scope: None,
+            include_metrics: false,
     }).unwrap()
 }
 
@@ -3216,6 +3225,7 @@ fn graph_scoped_explain_status(store: &Store, fact_id: &str, as_of: &str, scope:
     explain::explain_fact(store, &projects(), &explain::ExplainRequest {
         fact_id: Some(fact_id.into()), subject: None, predicate: None, query: None,
         as_of: Some(as_of.into()), scope: Some(scope.into()),
+            include_metrics: false,
     }).unwrap().belief_status.unwrap_or_else(|| "<none>".into())
 }
 

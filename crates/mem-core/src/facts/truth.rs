@@ -202,9 +202,14 @@ pub(crate) struct ResolutionCounters {
     pub correction_rounds: usize,
     /// Total outer dominance-layer uncertainty passes.
     pub uncertainty_rounds: usize,
-    /// Diagnostic-only rows loaded strictly after evaluation — explain's
-    /// 1-hop endpoints. Never part of the truth slice.
-    pub diagnostic_rows_loaded: usize,
+    /// Diagnostic-only rows materialized from SQLite strictly after
+    /// evaluation — explain's endpoint oracle preload. Never part of the
+    /// truth slice. `preloaded` counts every row the preload SQL
+    /// materialized; `consumed` counts how many of them landed inside the
+    /// final target's 1-hop neighborhood (the rest belonged to edges of
+    /// non-selected lookup candidates).
+    pub diagnostic_rows_preloaded: usize,
+    pub diagnostic_rows_consumed: usize,
     /// Total rows in the cached edge graph — the size of the global graph
     /// the read DIDN'T have to scan on a warm hit.
     pub cached_edge_rows: usize,
@@ -227,6 +232,13 @@ pub(crate) struct ResolutionCounters {
     /// Diagnostic edges explain examined for its endpoint report — the
     /// target's degree, never the global edge count.
     pub diagnostic_edges_examined: usize,
+    /// Singleton timeline recomputation work — the linear-complexity
+    /// regression pin. Intervals and winner entries are built exactly once
+    /// per slot; participation lookups count index probes (one per member
+    /// row), never winner-list scans.
+    pub timeline_intervals_built: usize,
+    pub timeline_winner_entries: usize,
+    pub timeline_participation_lookups: usize,
 }
 
 /// The cached immutable fact-edge graph: the durable edge table plus a
@@ -517,6 +529,27 @@ pub(crate) struct ResolvedTruth {
     pub beliefs: Vec<EffectiveBelief>,
     pub readout: AssertionReadout,
     pub alert_pairs: Vec<AlertPairCapture>,
+    /// Facts whose status was `conflicted` immediately after temporal
+    /// assertion projection — BEFORE edge evaluation. Membership here is the
+    /// authoritative proof that the conflict is temporal in origin; edge-only
+    /// conflicts never appear in this set.
+    pub temporal_conflicted_facts: HashSet<String>,
+    /// The exact `corrected` set produced by edge evaluation — facts with an
+    /// effectively-active incoming correction. Dead premises, retracted or
+    /// out-of-scope corrections never enter this set.
+    pub corrected_facts: HashSet<String>,
+    /// The exact `contradicted` set produced by edge evaluation — endpoints
+    /// of effective `contradicts` edges AND members of effective
+    /// mutual-correction cycles.
+    pub edge_contradicted_facts: HashSet<String>,
+    /// Exact per-fact `needs_recheck` degradation causes — truncated-depth,
+    /// truncated-breadth, non-convergent or premise-shaped — so diagnostics
+    /// never derive one fact's reason from another fact's budget exhaustion.
+    pub recheck_causes: HashMap<String, super::edges::RecheckCause>,
+    /// Singleton-successor closure provenance captured during projection —
+    /// before any edge correction collapses windows — keyed by fact_id with
+    /// the exact epoch the successor opened.
+    pub singleton_superseded_at: HashMap<String, i64>,
     /// Resolution observability: consumed by the deterministic scale and
     /// work-counter regression tests. Production read paths derive the same
     /// truth regardless of what these fields report — they are measurement,
@@ -540,12 +573,91 @@ pub(crate) struct EffectiveBelief {
     pub asserted_at: String,
 }
 
+/// Send-safe owned snapshot of every SQL input truth resolution needs,
+/// acquired in one batch under the store lock. Resolution proper
+/// (`resolve_truth_from_snapshot`) is then pure in-memory computation with
+/// zero `Store` access, so HTTP handlers can release `Mutex<Store>` before
+/// the expensive fixpoint work. The loader replicates the exact conditional
+/// structure of the historical inline loads — group/citation loads happen
+/// only when assertions exist — so SQL query counts are bit-identical.
+pub(crate) struct TruthSqlSnapshot {
+    pub retractions: HashSet<String>,
+    pub preload: EvidencePreload,
+    pub assertions: HashMap<String, Vec<AssertionRow>>,
+    pub support_groups: HashMap<String, Vec<GroupRow>>,
+    pub citation_keys: HashSet<(String, String)>,
+    /// fact_revision_tags rows exactly as belief resolution consumed them:
+    /// an entry exists for every fact with any tag row at all (even when
+    /// every contributing revision is hidden), with tags pushed only for
+    /// caller-eligible revisions.
+    pub revision_tags: HashMap<String, Vec<String>>,
+}
+
+impl TruthSqlSnapshot {
+    /// The structurally empty snapshot: zero rows, zero queries — used when a
+    /// caller proves up front that no rows will ever be projected from it.
+    pub(crate) fn empty() -> Self {
+        TruthSqlSnapshot {
+            retractions: HashSet::new(),
+            preload: EvidencePreload::default(),
+            assertions: HashMap::new(),
+            support_groups: HashMap::new(),
+            citation_keys: HashSet::new(),
+            revision_tags: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn load(
+        store: &Store,
+        fact_ids: &[String],
+        eligible: &HashMap<String, crate::store::RevisionMeta>,
+    ) -> Result<Self, StoreError> {
+        let retractions = super::feedback::load_retractions(store)?;
+        let preload = EvidencePreload::load(store, fact_ids)?;
+        let assertions = assertions_by_fact(store, fact_ids)?;
+        let mut support_groups: HashMap<String, Vec<GroupRow>> = HashMap::new();
+        let mut citation_keys: HashSet<(String, String)> = HashSet::new();
+        if !assertions.is_empty() {
+            let all_assertion_ids: Vec<String> = assertions
+                .values()
+                .flatten()
+                .map(|a| a.assertion_id.clone())
+                .collect();
+            support_groups = support_groups_by_assertion(store, &all_assertion_ids)?;
+            let passage_ids: Vec<String> = support_groups
+                .values()
+                .flatten()
+                .map(|(_, passage, _, _)| passage.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            citation_keys = existing_citation_keys(store, &passage_ids)?;
+        }
+        let mut revision_tags = HashMap::<String, Vec<String>>::new();
+        for ids in fact_ids.chunks(500) {
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut stmt = store.conn.prepare(&format!(
+                "SELECT fact_id, revision, tag FROM fact_revision_tags WHERE fact_id IN ({marks})"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+            while let Some(row) = rows.next()? {
+                let visible = revision_tags.entry(row.get(0)?).or_default();
+                if eligible.contains_key(&row.get::<_, String>(1)?) {
+                    visible.push(row.get(2)?);
+                }
+            }
+        }
+        Ok(Self { retractions, preload, assertions, support_groups, citation_keys, revision_tags })
+    }
+}
+
 /// The one canonical truth-resolution entry point, internally enforcing the
 /// exact pipeline order `load_retractions` (inside projection) →
 /// `project_assertion_state` → `evaluate_and_apply_edges` →
 /// `resolve_visible_beliefs`. Input rows must cover COMPLETE logical slots
 /// as documented on `resolve_visible_beliefs`; rows are mutated in place to
 /// their effective state exactly as before this consolidation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_truth(
     store: &Store,
     facts: &mut [FactRow],
@@ -565,6 +677,10 @@ pub(crate) fn resolve_truth(
 pub(crate) struct ClosureArtifacts {
     pub completeness: ResolutionCompleteness,
     pub unloaded_neighbors: HashSet<String>,
+    /// Exact rejection cause per unloaded neighbor — depth-truncated versus
+    /// breadth-truncated — so per-fact degradation provenance survives the
+    /// off-lock boundary without re-derivation.
+    pub unloaded_causes: HashMap<String, super::edges::RecheckCause>,
     /// Measured closure work for the observability counters.
     pub measurements: ClosureMeasurements,
 }
@@ -576,6 +692,7 @@ impl ClosureArtifacts {
         Self {
             completeness: ResolutionCompleteness::Complete,
             unloaded_neighbors: HashSet::new(),
+            unloaded_causes: HashMap::new(),
             measurements: ClosureMeasurements::default(),
         }
     }
@@ -594,6 +711,31 @@ pub(crate) fn resolve_truth_with_closure(
     snapshot: &EligibleEdgeSnapshot<'_>,
     closure: &ClosureArtifacts,
 ) -> Result<ResolvedTruth, StoreError> {
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let sql_snapshot = TruthSqlSnapshot::load(store, &all_ids, eligible)?;
+    let scans_after_sql = store.edge_scans.get();
+    resolve_truth_from_snapshot_parts(&sql_snapshot, facts, eligible, as_of_epoch, scope, snapshot, closure, scans_after_sql)
+}
+
+/// Pure off-lock composition of the truth pipeline over a pre-acquired SQL
+/// snapshot: `project_assertion_state` → `evaluate_and_apply_edges` →
+/// `resolve_visible_beliefs` with zero `Store` access. Bit-identical to the
+/// synchronous `resolve_truth_with_closure` — the only difference is WHEN
+/// the store lock is held (snapshot load) versus released (resolution).
+/// `scans_after_sql` is the store's edge-scan counter captured at the end of
+/// the SQL phase; because no resolution step performs SQL, the value is
+/// exactly what the historical mid-resolution read observed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_truth_from_snapshot_parts(
+    sql_snapshot: &TruthSqlSnapshot,
+    facts: &mut [FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+    scope: &str,
+    snapshot: &EligibleEdgeSnapshot<'_>,
+    closure: &ClosureArtifacts,
+    scans_after_sql: usize,
+) -> Result<ResolvedTruth, StoreError> {
     let closure_completeness = closure.completeness;
     let unloaded_neighbors = &closure.unloaded_neighbors;
     let mut counters = ResolutionCounters {
@@ -601,9 +743,21 @@ pub(crate) fn resolve_truth_with_closure(
         truth_rows_loaded: facts.len(),
         ..ResolutionCounters::default()
     };
-    let readout = project_assertion_state_counted(store, facts, eligible, as_of_epoch, &mut counters)?;
-    let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows, unloaded_neighbors)?;
-    counters.edge_scans = store.edge_scans.get().saturating_sub(snapshot.scans_before);
+    let mut readout = projection_from_snapshot(sql_snapshot, facts, eligible, as_of_epoch, &mut counters);
+    // Snapshot the temporal-conflict set BEFORE edge evaluation mutates
+    // statuses: only projection can mark a fact conflicted for temporal
+    // reasons, so this set is the exact boundary between temporal and
+    // edge-derived conflicts downstream diagnostics rely on.
+    let temporal_conflicted_facts: HashSet<String> = facts.iter()
+        .filter(|fact| fact.status == BeliefStatus::Conflicted.as_str())
+        .map(|fact| fact.fact_id.clone())
+        .collect();
+    let uncertainty = ClosureUncertainty {
+        unloaded_neighbors,
+        unloaded_causes: &closure.unloaded_causes,
+    };
+    let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows, &uncertainty)?;
+    counters.edge_scans = scans_after_sql.saturating_sub(snapshot.scans_before);
     counters.edge_rows_loaded = snapshot.total_rows;
     counters.cached_edge_rows = snapshot.total_rows;
     counters.edge_rows_materialized = if counters.edge_scans > 0 { snapshot.total_rows } else { 0 };
@@ -619,7 +773,7 @@ pub(crate) fn resolve_truth_with_closure(
     counters.winner_candidates_examined = application.winner_candidates_examined;
     counters.correction_rounds = application.correction_rounds;
     counters.uncertainty_rounds = application.uncertainty_rounds;
-    let beliefs = resolve_visible_beliefs(store, facts, eligible, as_of_epoch, scope, &readout)?
+    let beliefs = resolve_visible_beliefs(sql_snapshot, facts, eligible, as_of_epoch, scope, &readout)?
         .into_iter()
         .map(|row| EffectiveBelief {
             fact_idx: row.fact_idx,
@@ -628,10 +782,19 @@ pub(crate) fn resolve_truth_with_closure(
             asserted_at: row.asserted_at,
         })
         .collect();
+    // Move the successor-closure provenance OUT of the readout rather than
+    // cloning it: resolution is its single consumer hand-off point, and the
+    // readout never reads it again.
+    let singleton_superseded_at = std::mem::take(&mut readout.singleton_superseded_at);
     Ok(ResolvedTruth {
         beliefs,
         readout,
         alert_pairs: application.pairs,
+        temporal_conflicted_facts,
+        corrected_facts: application.corrected,
+        edge_contradicted_facts: application.contradicted,
+        recheck_causes: application.recheck_causes,
+        singleton_superseded_at,
         completeness: closure_completeness
             .merge(if application.non_convergent {
                 ResolutionCompleteness::NonConvergent
@@ -807,6 +970,18 @@ fn eligible_assertions<'a>(
     out
 }
 
+/// Deterministic work counters for one singleton-slot timeline
+/// recomputation — the linear-complexity regression pin. `intervals_built`
+/// and `winner_entries` measure the timeline construction exactly once per
+/// slot; `participation_lookups` counts index probes (one per member row),
+/// never interval scans.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SingletonTimelineWork {
+    pub intervals_built: usize,
+    pub winner_entries: usize,
+    pub participation_lookups: usize,
+}
+
 /// Recompute the valid-time singleton timeline over eligible assertions in
 /// one claim slot and rewrite the participating fact rows IN PLACE with the
 /// derived effective state. Insertion order is irrelevant by construction:
@@ -820,7 +995,8 @@ pub(crate) fn recompute_singleton_slot(
     eligible_map: &HashMap<String, Vec<EligibleAssertion<'_>>>,
     legacy_ok: &HashMap<String, bool>,
     as_of_epoch: i64,
-) {
+    superseded_at: &mut HashMap<String, i64>,
+) -> SingletonTimelineWork {
     // (epoch, authority, object_key, fact_id, valid_from display string)
     let mut entries: Vec<(i64, i64, String, String, String)> = Vec::new();
     for &member in members {
@@ -860,7 +1036,7 @@ pub(crate) fn recompute_singleton_slot(
     entries.sort();
     entries.dedup();
     if entries.is_empty() {
-        return;
+        return SingletonTimelineWork::default();
     }
     // Group by epoch: winning object identities are the max-authority
     // assertions at that instant, deduplicated by object identity.
@@ -924,40 +1100,101 @@ pub(crate) fn recompute_singleton_slot(
             keys.len() > 1
         })
         .collect();
+    // ONE linear participation index over the whole timeline —
+    // O(sum(winners.len())) to build, then every per-row question below is a
+    // hash probe plus binary search over the row's own participation list.
+    // The winner scan this replaces was quadratic on long singleton
+    // histories (every row scanning every interval).
+    let mut member_participations: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut winner_entries = 0usize;
+    for (i, iv) in intervals.iter().enumerate() {
+        for (obj_key, fid) in &iv.winners {
+            winner_entries += 1;
+            member_participations
+                .entry((fid.as_str(), obj_key.as_str()))
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut participation_lookups = 0usize;
     for &member in members {
         let fact = &mut facts[member];
         let object_key = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
-        let participates = |i: usize| {
-            intervals[i].winners.iter().any(|(o, fid)| o == &object_key && fid == &fact.fact_id)
-        };
+        // The row's own sorted-ascending participation list — empty when the
+        // row never wins any interval (permanently outranked).
+        let parts: &[usize] = member_participations
+            .get(&(fact.fact_id.as_str(), object_key.as_str()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        participation_lookups += 1;
         let collapse = |fact: &mut FactRow| {
             fact.valid_until = Some(fact.valid_from.clone());
             fact.valid_until_epoch = Some(fact.valid_from_epoch);
             fact.status = "superseded".to_string();
         };
+        // Provenance scan shared by both collapse paths: the row's LAST
+        // participation at or before as_of — never a future reign — because
+        // the temporal question is which successor closed the window the
+        // read falls after. Participations opening after as_of cannot close
+        // anything the read observes. `parts` is ascending and interval
+        // epochs ascend with their index, so the cutoff is one binary
+        // partition over the row's own participations.
+        let cut = parts.partition_point(|&i| intervals[i].epoch <= as_of_epoch);
+        let last_part_before_as_of = (cut > 0).then(|| parts[cut - 1]);
         let Some(center) = containing else {
+            if let Some(last_part) = last_part_before_as_of {
+                if let Some(succ_epoch) = intervals[last_part].until_epoch {
+                    superseded_at.insert(fact.fact_id.clone(), succ_epoch);
+                }
+            }
             collapse(fact);
             continue;
         };
-        if !participates(center) {
+        let Ok(center_pos) = parts.binary_search(&center) else {
+            // The row's participation ended before the containing interval:
+            // the end of its LAST participating interval is exactly the
+            // epoch at which the successor claim opened in this lane.
+            if let Some(last_part) = last_part_before_as_of {
+                if let Some(succ_epoch) = intervals[last_part].until_epoch {
+                    superseded_at.insert(fact.fact_id.clone(), succ_epoch);
+                }
+            }
             collapse(fact);
             continue;
-        }
+        };
         // Extend the chain backward and forward through consecutive
         // participations; conflicted intervals are hard boundaries in both
-        // directions (the conflicted interval itself is included).
-        let mut first = center;
-        while first > 0 && participates(first - 1) && !conflicted[first] && !conflicted[first - 1] {
-            first -= 1;
+        // directions (the conflicted interval itself is included). The walk
+        // never scans winner lists: the next chain candidate is the adjacent
+        // interval exactly when it is the adjacent entry in `parts`.
+        let mut first_pos = center_pos;
+        while first_pos > 0
+            && parts[first_pos - 1] == parts[first_pos] - 1
+            && !conflicted[parts[first_pos]]
+            && !conflicted[parts[first_pos] - 1]
+        {
+            first_pos -= 1;
         }
-        let mut last = center;
-        while last + 1 < intervals.len() && participates(last + 1) && !conflicted[last] && !conflicted[last + 1] {
-            last += 1;
+        let mut last_pos = center_pos;
+        while last_pos + 1 < parts.len()
+            && parts[last_pos + 1] == parts[last_pos] + 1
+            && !conflicted[parts[last_pos]]
+            && !conflicted[parts[last_pos] + 1]
+        {
+            last_pos += 1;
         }
+        let first = parts[first_pos];
+        let last = parts[last_pos];
         fact.valid_from = intervals[first].valid_from.clone();
         fact.valid_from_epoch = intervals[first].epoch;
         fact.valid_until = intervals[last].until_valid_from.clone();
         fact.valid_until_epoch = intervals[last].until_epoch;
+        // The chain-end boundary is a successor opening in this exact claim
+        // lane by construction: epochs only exist because an eligible
+        // non-retracted singleton assertion opened there.
+        if let Some(succ_epoch) = intervals[last].until_epoch {
+            superseded_at.insert(fact.fact_id.clone(), succ_epoch);
+        }
         fact.status = if conflicted[center] {
             "conflicted".to_string()
         } else if intervals[last].until_epoch.is_some() {
@@ -965,6 +1202,11 @@ pub(crate) fn recompute_singleton_slot(
         } else {
             "active".to_string()
         };
+    }
+    SingletonTimelineWork {
+        intervals_built: intervals.len(),
+        winner_entries,
+        participation_lookups,
     }
 }
 
@@ -991,46 +1233,54 @@ pub(crate) struct FactAssertionProjection {
 /// rows are left untouched for the legacy fallback path. The caller passes
 /// the same `eligible` revision map it will use for belief resolution, so
 /// projection and resolution can never disagree about evidentiary force.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn project_assertion_state(
     store: &Store,
     facts: &mut [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
 ) -> Result<AssertionReadout, StoreError> {
-    project_assertion_state_counted(store, facts, eligible, as_of_epoch, &mut ResolutionCounters::default())
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let snap = TruthSqlSnapshot::load(store, &all_ids, eligible)?;
+    Ok(projection_from_snapshot(&snap, facts, eligible, as_of_epoch, &mut ResolutionCounters::default()))
 }
 
-fn project_assertion_state_counted(
-    store: &Store,
+/// Off-lock projection over a pre-acquired snapshot — explain's diagnostic
+/// endpoint oracle. Zero `Store` access; the readout is exactly what
+/// `project_assertion_state` would have produced over the same rows.
+pub(crate) fn project_assertion_state_from_snapshot(
+    snap: &TruthSqlSnapshot,
+    facts: &mut [FactRow],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    as_of_epoch: i64,
+) -> AssertionReadout {
+    projection_from_snapshot(snap, facts, eligible, as_of_epoch, &mut ResolutionCounters::default())
+}
+
+/// Pure in-memory projection phase: every SQL input arrives inside the
+/// snapshot, so this runs with zero `Store` access — the off-lock half of
+/// the two-phase truth pipeline.
+fn projection_from_snapshot(
+    snap: &TruthSqlSnapshot,
     facts: &mut [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     counters: &mut ResolutionCounters,
-) -> Result<AssertionReadout, StoreError> {
-    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+) -> AssertionReadout {
     let mut readout = AssertionReadout {
-        retractions: super::feedback::load_retractions(store)?,
-        preload: EvidencePreload::load(store, &all_ids)?,
+        retractions: snap.retractions.clone(),
+        preload: EvidencePreload {
+            supports: snap.preload.supports.clone(),
+            citation_keys: snap.preload.citation_keys.clone(),
+        },
         ..AssertionReadout::default()
     };
-    let assertions_map = assertions_by_fact(store, &all_ids)?;
+    let assertions_map = &snap.assertions;
     if assertions_map.is_empty() {
-        return Ok(readout);
+        return readout;
     }
-    let all_assertion_ids: Vec<String> = assertions_map
-        .values()
-        .flatten()
-        .map(|a| a.assertion_id.clone())
-        .collect();
-    let group_rows = support_groups_by_assertion(store, &all_assertion_ids)?;
-    let passage_ids: Vec<String> = group_rows
-        .values()
-        .flatten()
-        .map(|(_, passage, _, _)| passage.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let citation_keys = existing_citation_keys(store, &passage_ids)?;
+    let group_rows = &snap.support_groups;
+    let citation_keys = &snap.citation_keys;
 
     // Per-fact eligible assertion lists with their complete-group backing.
     // Owner-retracted facts have no eligible assertions at all: the
@@ -1038,11 +1288,11 @@ fn project_assertion_state_counted(
     // its slot, sponsor a dependent or anchor an alert pair, and revoking
     // the retraction's shadow is what lets superseded history heal back.
     let mut eligible_map: HashMap<String, Vec<EligibleAssertion<'_>>> = HashMap::new();
-    for (fact_id, assertions) in &assertions_map {
+    for (fact_id, assertions) in assertions_map.iter() {
         if readout.retractions.contains(fact_id) {
             continue;
         }
-        let list = eligible_assertions(assertions, &group_rows, eligible, &citation_keys);
+        let list = eligible_assertions(assertions, group_rows, eligible, citation_keys);
         if !list.is_empty() {
             eligible_map.insert(fact_id.clone(), list);
         }
@@ -1131,7 +1381,10 @@ fn project_assertion_state_counted(
         for &member in &members {
             slot_participants.insert(facts[member].fact_id.clone());
         }
-        recompute_singleton_slot(facts, &members, &eligible_map, &legacy_ok, as_of_epoch);
+        let work = recompute_singleton_slot(facts, &members, &eligible_map, &legacy_ok, as_of_epoch, &mut readout.singleton_superseded_at);
+        counters.timeline_intervals_built += work.intervals_built;
+        counters.timeline_winner_entries += work.winner_entries;
+        counters.timeline_participation_lookups += work.participation_lookups;
     }
     for fact in facts.iter_mut() {
         if !assertions_map.contains_key(&fact.fact_id) {
@@ -1185,7 +1438,7 @@ fn project_assertion_state_counted(
         .enumerate()
         .map(|(i, f)| (f.fact_id.as_str(), i))
         .collect();
-    for (fact_id, assertions) in &assertions_map {
+    for (fact_id, assertions) in assertions_map.iter() {
         let mut backing: Vec<(String, String)> = Vec::new();
         let mut backing_seen: HashSet<(String, String)> = HashSet::new();
         let mut tag_union: Vec<String> = Vec::new();
@@ -1249,13 +1502,20 @@ fn project_assertion_state_counted(
             fact.staleness_tier = LifecycleState::Hot.as_str().to_string();
         }
     }
-    Ok(readout)
+    readout
 }
 
 /// Per-fact projection results keyed by fact id. Presence in the map marks
 /// the fact as assertion-governed; absence means the legacy fallback applies.
 #[derive(Default)]
 pub(crate) struct AssertionReadout {
+    /// Exact singleton-successor closure provenance: fact_id -> the epoch at
+    /// which a later eligible non-retracted same-claim-lane singleton
+    /// successor opened and closed this row's clean participation window.
+    /// Captured during projection — BEFORE edge correction collapses
+    /// `valid_until_epoch` — so a historical read's temporal diagnosis never
+    /// depends on what other rows happen to be materialized in the closure.
+    pub singleton_superseded_at: HashMap<String, i64>,
     pub facts: HashMap<String, FactAssertionProjection>,
     /// Owner retracted fact ids, loaded BEFORE projection so withdrawn
     /// beliefs never participate as winners, premises or alert endpoints.
@@ -1383,6 +1643,23 @@ pub(crate) struct EdgeApplication {
     pub winner_candidates_examined: usize,
     pub correction_rounds: usize,
     pub uncertainty_rounds: usize,
+    /// Exact corrected/contradicted endpoint sets from edge evaluation —
+    /// the authoritative oracle diagnostics must consult rather than raw
+    /// incident edges.
+    pub corrected: HashSet<String>,
+    pub contradicted: HashSet<String>,
+    /// Exact per-fact degradation causes — the authoritative provenance
+    /// diagnostics must consult instead of read-wide aggregate completeness.
+    pub recheck_causes: HashMap<String, super::edges::RecheckCause>,
+}
+
+/// The closure's residual uncertainty surface passed into edge evaluation:
+/// which neighbors failed to materialize, and the exact per-neighbor
+/// truncation cause. Bundled because the two are always produced together
+/// by the closure expansion and consumed together here.
+pub(crate) struct ClosureUncertainty<'a> {
+    pub unloaded_neighbors: &'a HashSet<String>,
+    pub unloaded_causes: &'a HashMap<String, super::edges::RecheckCause>,
 }
 
 pub(crate) fn evaluate_and_apply_edges(
@@ -1392,7 +1669,7 @@ pub(crate) fn evaluate_and_apply_edges(
     readout: &AssertionReadout,
     scope: &str,
     edges: &[&super::edges::FactEdgeRow],
-    unloaded_neighbors: &HashSet<String>,
+    uncertainty: &ClosureUncertainty<'_>,
 ) -> Result<EdgeApplication, StoreError> {
     // Retractions were already applied upstream: `project_assertion_state`
     // excluded retracted facts from eligible assertions and legacy evidence,
@@ -1400,7 +1677,7 @@ pub(crate) fn evaluate_and_apply_edges(
     // here already sees a retracted premise as dead, a retracted correction
     // as inert and a retracted contradiction side as withdrawn.
     let evidence_ok = evidence_ok_map(facts, readout, eligible);
-    let evaluation = super::edges::evaluate_edges(edges, facts, &evidence_ok, as_of_epoch, scope, unloaded_neighbors);
+    let evaluation = super::edges::evaluate_edges(edges, facts, &evidence_ok, as_of_epoch, scope, uncertainty.unloaded_neighbors, uncertainty.unloaded_causes);
     let retractions = &readout.retractions;
 
     // Effect application order: owner retraction withdrawal, correction
@@ -1428,6 +1705,8 @@ pub(crate) fn evaluate_and_apply_edges(
     }
 
     let pairs = super::alerts::collect_alert_pairs(facts, &evidence_ok, &evaluation, readout, eligible, scope, as_of_epoch);
+    let corrected = evaluation.corrected.clone();
+    let contradicted = evaluation.contradicted.clone();
     Ok(EdgeApplication {
         pairs,
         non_convergent: evaluation.non_convergent,
@@ -1438,38 +1717,29 @@ pub(crate) fn evaluate_and_apply_edges(
         winner_candidates_examined: evaluation.winner_candidates_examined,
         correction_rounds: evaluation.correction_rounds,
         uncertainty_rounds: evaluation.uncertainty_rounds,
+        corrected,
+        contradicted,
+        recheck_causes: evaluation.recheck_causes,
     })
 }
 
 pub(crate) fn resolve_visible_beliefs<'a>(
-    store: &Store,
+    snap: &TruthSqlSnapshot,
     facts: &'a [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     scope: &str,
     readout: &AssertionReadout,
 ) -> Result<Vec<BeliefRow<'a>>, StoreError> {
-    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
     // Legacy support structure rides on the shared per-read preload computed
-    // inside `project_assertion_state` — zero additional SQL roundtrips here.
+    // inside the snapshot — zero additional SQL roundtrips here.
     let support_rows = &readout.preload.supports;
     let citation_keys = &readout.preload.citation_keys;
     // A provenance row suppresses legacy fallback even if *all* of its
     // contributing revisions are hidden. Never project the durable tag union.
-    let mut tags = HashMap::<String, Vec<String>>::new();
-    for ids in all_ids.chunks(500) {
-        let marks = vec!["?"; ids.len()].join(",");
-        let mut stmt = store.conn.prepare(&format!(
-            "SELECT fact_id, revision, tag FROM fact_revision_tags WHERE fact_id IN ({marks})"
-        ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
-        while let Some(row) = rows.next()? {
-            let visible = tags.entry(row.get(0)?).or_default();
-            if eligible.contains_key(&row.get::<_, String>(1)?) {
-                visible.push(row.get(2)?);
-            }
-        }
-    }
+    // Loaded inside the snapshot under the store lock; cloned here so the
+    // consume-by-removal iteration below is unchanged.
+    let mut tags = snap.revision_tags.clone();
     let mut valid_rows: Vec<BeliefRow> = Vec::new();
     for (fact_idx, fact) in facts.iter().enumerate() {
         if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
@@ -1600,6 +1870,10 @@ pub(crate) struct ClosureResult {
     pub facts: Vec<FactRow>,
     pub completeness: ResolutionCompleteness,
     pub unloaded_neighbors: HashSet<String>,
+    /// Exact truncation cause per unloaded neighbor, recorded at the moment
+    /// of rejection — depth-driven and breadth-driven unloadings degrade
+    /// their dependents for different reasons.
+    pub unloaded_causes: HashMap<String, super::edges::RecheckCause>,
     /// Revision-eligible edge indices (into the shared cached graph)
     /// incident to the LOADED rows — including out-of-scope `depends_on`
     /// edges of loaded facts so evaluation still classifies out-of-scope
@@ -1618,6 +1892,7 @@ pub(crate) fn expand_slots_with_edge_closure(
 ) -> Result<ClosureResult, StoreError> {
     let mut completeness = ResolutionCompleteness::Complete;
     let mut unloaded_neighbors: HashSet<String> = HashSet::new();
+    let mut unloaded_causes: HashMap<String, super::edges::RecheckCause> = HashMap::new();
     let mut depth_rejected: HashSet<String> = HashSet::new();
     let graph = &edge_snapshot.graph;
     let sql_before = (
@@ -1667,6 +1942,7 @@ pub(crate) fn expand_slots_with_edge_closure(
             facts: initial_facts,
             completeness: ResolutionCompleteness::Complete,
             unloaded_neighbors: HashSet::new(),
+            unloaded_causes: HashMap::new(),
             component_edges: Vec::new(),
             measurements: ClosureMeasurements {
                 initial_rows_materialized,
@@ -1906,7 +2182,12 @@ pub(crate) fn expand_slots_with_edge_closure(
         if !initial_round && expansion_loaded + batch.len() > breadth_cap {
             completeness = ResolutionCompleteness::BreadthExceeded;
             for slot in batch.drain(..) {
-                unloaded_neighbors.extend(slot_sources.remove(&slot).into_iter().flatten());
+                for neighbor in slot_sources.remove(&slot).into_iter().flatten() {
+                    unloaded_causes.entry(neighbor.clone())
+                        .and_modify(|cause| *cause = cause.merge(super::edges::RecheckCause::BreadthExceeded))
+                        .or_insert(super::edges::RecheckCause::BreadthExceeded);
+                    unloaded_neighbors.insert(neighbor);
+                }
             }
         } else {
             batch.sort_unstable();
@@ -1922,7 +2203,12 @@ pub(crate) fn expand_slots_with_edge_closure(
                 )?.query_row(rusqlite::params![slot.0, slot.1, slot.2], |row| row.get(0))?;
                 if expansion_loaded + count > breadth_cap {
                     completeness = ResolutionCompleteness::BreadthExceeded;
-                    unloaded_neighbors.extend(slot_sources.remove(&slot).into_iter().flatten());
+                    for neighbor in slot_sources.remove(&slot).into_iter().flatten() {
+                        unloaded_causes.entry(neighbor.clone())
+                            .and_modify(|cause| *cause = cause.merge(super::edges::RecheckCause::BreadthExceeded))
+                            .or_insert(super::edges::RecheckCause::BreadthExceeded);
+                        unloaded_neighbors.insert(neighbor);
+                    }
                     continue;
                 }
             }
@@ -1989,6 +2275,9 @@ pub(crate) fn expand_slots_with_edge_closure(
                     // end, and only when the rejected neighbor genuinely
                     // never materialized.
                     depth_rejected.insert((*neighbor).to_string());
+                    unloaded_causes.entry((*neighbor).to_string())
+                        .and_modify(|cause| *cause = cause.merge(super::edges::RecheckCause::DepthExceeded))
+                        .or_insert(super::edges::RecheckCause::DepthExceeded);
                     unloaded_neighbors.insert((*neighbor).to_string());
                     continue;
                 }
@@ -2058,6 +2347,7 @@ pub(crate) fn expand_slots_with_edge_closure(
     // seed the fail-closed surface.
     for fact_id in loaded.iter() {
         unloaded_neighbors.remove(fact_id);
+        unloaded_causes.remove(fact_id);
     }
     // Deferred depth accounting: completeness degrades only when some
     // depth-rejected neighbor never materialized through any other path.
@@ -2092,6 +2382,7 @@ pub(crate) fn expand_slots_with_edge_closure(
         facts,
         completeness,
         unloaded_neighbors,
+        unloaded_causes,
         component_edges,
         measurements: ClosureMeasurements {
             initial_rows_materialized,

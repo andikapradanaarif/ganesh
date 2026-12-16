@@ -296,6 +296,10 @@ pub struct ExplainHttpRequest {
     pub as_of: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
+    /// Opt-in dev/bench stage timings and resolution counters — forwarded
+    /// verbatim into the core request; default false keeps responses compact.
+    #[serde(default)]
+    pub include_metrics: bool,
     #[serde(default)]
     pub key: Option<String>,
 }
@@ -318,13 +322,18 @@ pub async fn explain_handler(
         query: req.query.clone(),
         as_of: req.as_of.clone(),
         scope: req.scope.clone(),
+        include_metrics: req.include_metrics,
     };
-    // Consistent with search and profile: the store lock and the full
-    // deterministic pipeline run inside the blocking worker, never on the
-    // async executor.
+    // Same two-phase discipline as search and profile: the snapshot captures
+    // every SQL input under the store lock, the guard drops immediately, and
+    // truth resolution plus response construction run off-lock inside the
+    // blocking worker.
     tokio::task::spawn_blocking(move || {
-        let guard = crate::lock_store(&state)?;
-        let response = facts::explain::explain_fact(&guard, &projects, &core_req).map_err(fact_error)?;
+        let snapshot = {
+            let guard = crate::lock_store(&state)?;
+            facts::explain::explain_snapshot(&guard, &projects, &core_req).map_err(fact_error)?
+        };
+        let response = snapshot.finalize_response().map_err(fact_error)?;
         Ok::<_, (StatusCode, Json<Value>)>(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({"status":"error"}))))
     }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "explain worker failed"}))))?
 }

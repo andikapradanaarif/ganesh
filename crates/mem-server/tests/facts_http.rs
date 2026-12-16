@@ -467,3 +467,206 @@ fn owner_flag_auth_and_secret_never_persisted() {
         "SELECT COUNT(*) FROM fact_retractions WHERE actor = 'alpha-owner'", [], |r| r.get(0)).unwrap();
     assert_eq!(retract_actor, 1, "installation label recorded as retraction actor");
 }
+
+/// HTTP surface contract for the structured explain resolution: transport
+/// fidelity across representative reason classes, the strict oracle boundary,
+/// include_metrics off/on, and MCP forwarding parity. The exhaustive
+/// reason-class matrix lives in mem-core's unit tests; this proves the wire.
+#[test]
+fn explain_resolution_http_surface_and_mcp_parity() {
+    let (server, _tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+
+    // Active fact over HTTP: resolution present with coherent dimensions,
+    // metrics absent by default.
+    let mut body = fact_body(&pid, &text, None);
+    body["idempotency_key"] = json!("http-res-active");
+    let (st, receipt) = post(&rest, "/v1/facts", "key-alpha", body);
+    assert_eq!(st, 200, "{receipt}");
+    let active_id = receipt["fact_id"].as_str().unwrap().to_string();
+    let (st, explanation) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": active_id, "as_of": "2026-01-15"}));
+    assert_eq!(st, 200, "{explanation}");
+    assert_eq!(explanation["belief_status"], json!("active"));
+    assert_eq!(explanation["resolution"]["reason"], json!("active"), "resolution rides the wire: {explanation}");
+    assert_eq!(explanation["resolution"]["temporal"], json!("in_window"));
+    assert_eq!(explanation["resolution"]["evidence"], json!("grounded"));
+    assert_eq!(explanation["resolution"]["completeness"], json!("complete"));
+    assert!(explanation.get("resolution_metrics").is_none() || explanation["resolution_metrics"].is_null(),
+        "metrics absent by default: {explanation}");
+
+    // include_metrics on: stage timings and deterministic counters attached.
+    let (st, metered) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": active_id, "as_of": "2026-01-15", "include_metrics": true}));
+    assert_eq!(st, 200, "{metered}");
+    let metrics = &metered["resolution_metrics"];
+    assert!(metrics.is_object(), "opt-in metrics present: {metered}");
+    for field in ["sql_load_ms", "truth_resolution_ms", "total_ms", "facts_loaded", "slot_members_processed", "component_edges_evaluated", "diagnostic_edges_examined", "diagnostic_rows_preloaded", "diagnostic_rows_consumed", "uncertainty_edge_visits", "correction_rounds", "uncertainty_rounds"] {
+        assert!(metrics.get(field).is_some(), "metrics field {field} present: {metrics}");
+    }
+    assert!(metrics["total_ms"].as_f64().unwrap() >= metrics["sql_load_ms"].as_f64().unwrap(), "total covers sql phase");
+
+    // Superseded: rewrite the same slot with a distinct key.
+    let mut v2 = fact_body(&pid, &text, None);
+    v2["idempotency_key"] = json!("http-res-active-v2");
+    v2["object_text"] = json!("Berlin");
+    v2["valid_from"] = json!("2026-01-10");
+    let (st, _) = post(&rest, "/v1/facts", "key-alpha", v2);
+    assert_eq!(st, 200);
+    let (st, explanation) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": active_id, "as_of": "2026-01-15"}));
+    assert_eq!(st, 200);
+    assert_eq!(explanation["belief_status"], json!("superseded"));
+    assert_eq!(explanation["resolution"]["reason"], json!("superseded"), "{explanation}");
+
+    // Retracted: owner belief feedback withdraws the successor.
+    let (st, search) = post(&rest, "/v1/facts/search", "key-alpha", json!({"query":"Alice lives_in", "as_of":"2026-01-15"}));
+    assert_eq!(st, 200);
+    let current = search["facts"][0]["fact_id"].as_str().unwrap().to_string();
+    let (st, _) = post(&rest, "/v1/feedback", "key-alpha", json!({
+        "kind":"belief","project":"alpha","fact_id":current,"action":"retract","reason":"cleanup"}));
+    assert_eq!(st, 200);
+    let (st, explanation) = post(&rest, "/v1/explain", "key-alpha", json!({"fact_id": current, "as_of": "2026-01-15"}));
+    assert_eq!(st, 200);
+    assert_eq!(explanation["resolution"]["reason"], json!("retracted"), "{explanation}");
+    assert_eq!(explanation["resolution"]["evidence"], json!("retracted"));
+
+    // Oracle boundary: foreign caller gets the uniform denial with strictly
+    // no resolution object — zero metadata leak over the wire.
+    let (st, denied) = post(&rest, "/v1/explain", "key-beta", json!({"fact_id": active_id, "include_metrics": true}));
+    assert_eq!(st, 200);
+    assert_eq!(denied["status"], json!("not_found_or_ineligible"));
+    assert!(denied.get("resolution").is_none() || denied["resolution"].is_null(), "resolution never leaks: {denied}");
+    assert!(denied.get("resolution_metrics").is_none() || denied["resolution_metrics"].is_null(), "metrics never leak: {denied}");
+
+    // MCP parity: include_metrics forwards through the bridge verbatim.
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&rest, "key-alpha");
+    let explained = mcp_call(&mut stdin, &mut lines, 1, "explain_fact", json!({"fact_id": current, "as_of": "2026-01-15", "include_metrics": true}));
+    let text = explained["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert_eq!(parsed["resolution"]["reason"], json!("retracted"), "mcp resolution parity: {text}");
+    assert!(parsed["resolution_metrics"].is_object(), "mcp metrics forwarding: {text}");
+    // Default compactness through MCP as well.
+    let explained = mcp_call(&mut stdin, &mut lines, 2, "explain_fact", json!({"fact_id": current, "as_of": "2026-01-15"}));
+    let text = explained["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let parsed: Value = serde_json::from_str(text).unwrap_or(json!({}));
+    assert!(parsed.get("resolution_metrics").is_none() || parsed["resolution_metrics"].is_null(), "mcp compact default: {text}");
+    let _ = mcp.kill();
+}
+
+/// B5: caller-facing `ExplainMetrics` carries strictly caller-scoped
+/// per-read counters — never store-global state. Unrelated write traffic in
+/// another project (which advances the mutation generation, invalidates
+/// caches, and grows the global edge table) must not alter ANY non-timing
+/// counter of the alpha explain, and the retired store-global fields must
+/// be absent from the wire entirely.
+#[test]
+fn explain_metrics_project_isolation() {
+    // Custom boot: beta gets an owner key and a pre-imported grounding
+    // revision so the noise workload can run entirely over HTTP.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("facts.db");
+    let alpha_text = "Alice lives in Paris.\nAlice uses Postgres as primary database.";
+    let beta_text = "BetaNoise0 carries noise value 0.".to_string();
+    let mut store = Store::open(&db).unwrap();
+    let mut e = entry("fact-ev-r1", "alpha");
+    e.sha256 = sha256_hex(alpha_text.as_bytes());
+    e.bytes = alpha_text.len() as u64;
+    store.import_snapshot(&e, alpha_text.as_bytes()).unwrap();
+    let mut be = entry("beta-noise-r1", "beta");
+    be.sha256 = sha256_hex(beta_text.as_bytes());
+    be.bytes = beta_text.len() as u64;
+    store.import_snapshot(&be, beta_text.as_bytes()).unwrap();
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = dir.path().join("policy.json");
+    std::fs::write(&policy, json!({"keys":{
+        "key-alpha":{"installation":"alpha-owner","projects":["alpha"],"owner":true},
+        "key-beta-owner":{"installation":"beta-owner","projects":["beta"],"owner":true}
+    }}).to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mem-server"))
+        .arg("--db").arg(&db).arg("--bind").arg("127.0.0.1:0").arg("--policy").arg(&policy)
+        .current_dir(workspace_root()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let addr = line.trim().strip_prefix("listening ").unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        loop {
+            sink.clear();
+            match stdout.read_line(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    let server = Server { child, rest: format!("http://{addr}") };
+    let rest = server.rest.clone();
+
+    // Alpha target: one grounded fact.
+    let (st, detail) = get(&rest, "/v1/revisions/fact-ev-r1", "key-alpha");
+    assert_eq!(st, 200, "{detail}");
+    let p = detail["passages"].as_array().unwrap().first().unwrap();
+    let (pid, text) = (p["passage_id"].as_str().unwrap().to_string(), p["text"].as_str().unwrap().to_string());
+    let mut alpha_fact = fact_body(&pid, &text, None);
+    alpha_fact["idempotency_key"] = json!("iso-alpha-target");
+    let (st, receipt) = post(&rest, "/v1/facts", "key-alpha", alpha_fact);
+    assert_eq!(st, 200, "{receipt}");
+    let alpha_id = receipt["fact_id"].as_str().unwrap().to_string();
+
+    let explain = |rest: &str| -> Value {
+        let (st, body) = post(rest, "/v1/explain", "key-alpha",
+            json!({"fact_id": alpha_id, "as_of": "2026-01-15", "include_metrics": true}));
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["status"].as_str(), Some("ok"), "{body}");
+        body["resolution_metrics"].clone()
+    };
+
+    let before = explain(&rest);
+    assert!(before.is_object(), "metrics present: {before}");
+    // The retired store-global fields never appear on the caller surface.
+    for retired in ["edge_scans", "cached_edge_rows", "edge_rows_materialized", "slot_lookup_queries", "slot_metadata_scans"] {
+        assert!(before.get(retired).is_none(), "store-global field {retired} must not leak to callers: {before}");
+    }
+
+    // Beta noise: 200 grounded facts plus 200 edges in the unrelated beta
+    // project — mutation generations advance, caches invalidate, the global
+    // edge table grows.
+    let (st, bdetail) = get(&rest, "/v1/revisions/beta-noise-r1", "key-beta-owner");
+    assert_eq!(st, 200, "{bdetail}");
+    let bp = bdetail["passages"].as_array().unwrap().first().unwrap();
+    let (bpid, btext) = (bp["passage_id"].as_str().unwrap().to_string(), bp["text"].as_str().unwrap().to_string());
+    let mut beta_ids = Vec::new();
+    for i in 0..200 {
+        let body = json!({
+            "idempotency_key": format!("beta-noise-{i}"), "project": "beta",
+            "subject": format!("BetaNoise{i}"), "predicate": "carries_noise",
+            "object_text": format!("noise value {i}"), "slot_cardinality": "single",
+            "valid_from": "2026-01-01",
+            "supports": [support(&bpid, &btext, "BetaNoise0 carries noise value 0", None)]
+        });
+        let (st, receipt) = post(&rest, "/v1/facts", "key-beta-owner", body);
+        assert_eq!(st, 200, "beta noise write {i}: {receipt}");
+        beta_ids.push(receipt["fact_id"].as_str().unwrap().to_string());
+    }
+    for i in 0..200 {
+        let from = &beta_ids[i];
+        let to = &beta_ids[(i + 1) % 200];
+        let (st, receipt) = post(&rest, "/v1/facts/edges", "key-beta-owner", json!({
+            "project": "beta", "from_fact_id": from, "to_fact_id": to, "edge_type": "depends_on"
+        }));
+        assert_eq!(st, 200, "beta noise edge {i}: {receipt}");
+    }
+
+    // Repeat the alpha explain: every non-timing counter is bit-identical —
+    // beta's traffic cannot leak into alpha's caller-scoped measurement.
+    let after = explain(&rest);
+    for field in ["facts_loaded", "slot_members_processed", "component_edges_evaluated",
+                  "diagnostic_edges_examined", "diagnostic_rows_preloaded", "diagnostic_rows_consumed",
+                  "uncertainty_edge_visits", "correction_rounds", "uncertainty_rounds"] {
+        assert_eq!(before.get(field), after.get(field),
+            "caller-scoped counter {field} invariant across unrelated cross-project traffic: before={before} after={after}");
+    }
+    for retired in ["edge_scans", "cached_edge_rows", "edge_rows_materialized", "slot_lookup_queries", "slot_metadata_scans"] {
+        assert!(after.get(retired).is_none(), "store-global field {retired} absent after noise: {after}");
+    }
+}

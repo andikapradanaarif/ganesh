@@ -85,15 +85,24 @@ mod probe;
 mod profile;
 mod run;
 mod scale;
+mod factscale;
 
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // fact-scale MUST dispatch before any requirement enforcement or cascade
+    // installation: those paths populate the model OnceLocks, and fact-scale
+    // certifies pure SQL/graph scaling with neural inference genuinely
+    // disabled. Redirecting the env vars afterwards would be too late — the
+    // models would already be loaded.
+    if args.len() >= 2 && args[1] == "fact-scale" {
+        std::process::exit(factscale::cli(&args[2..]));
+    }
     mem_core::rerank::enforce_requirement("mem-bench");
     mem_core::embed::enforce_requirement("mem-bench");
     mem_core::qa_verify::enforce_requirement("mem-bench");
     // Opt-in cascade reranker (issue #228), same contract as the server.
     mem_core::cascade::install_from_env();
-    let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "handoff" {
         std::process::exit(handoff::run_handoff());
     }

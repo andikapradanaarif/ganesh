@@ -6,10 +6,10 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Corruption-injection helpers for integration tests in downstream
-# crates. Never enabled in production builds: downstream crates turn it on
-# through dev-dependencies only.
-testutil = []
+# Read-only fixture inspection helpers for mem-bench (never mutates/corrupts state).
+bench-support = []
+# Corruption-injection helpers for integration tests only (dev-dependencies).
+testutil = ["bench-support"]
 
 [dependencies]
 mem-brand = { path = "../mem-brand" }
