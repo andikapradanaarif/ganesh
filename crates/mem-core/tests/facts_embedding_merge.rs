@@ -738,6 +738,37 @@ fn multiword_object_enrichment_withdrawal_never_leaks_through_bm25() {
     e1.revision = "mwnd-r1".into();
     e1.sha256 = mem_core::citation::sha256_hex(text1.as_bytes());
     e1.bytes = text1.len() as u64;
+    if mem_brand::env_var("REQUIRE_EMBEDDER").ok().as_deref() == Some("1") {
+        // Require-mode contract: a revision whose embedding inference fails
+        // must roll back instead of committing dense-invisible — the exact
+        // inverse of the soft-degradation contract this test exercises in
+        // the default configuration. Pin the require-mode behavior
+        // explicitly so both contracts stay covered in their own mode.
+        let err = store.import_snapshot(&e1, text1.as_bytes()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                mem_core::store::StoreError::SchemaMismatch { detail }
+                    if detail.contains("MEM_REQUIRE_EMBEDDER=1") && detail.contains("mwnd-r1")
+            ),
+            "unexpected require-mode error: {err:?}"
+        );
+        assert_eq!(mem_core::store::test_count_rows(&store, "revisions"), 0, "rolled-back import commits zero revisions");
+        assert_eq!(mem_core::store::test_count_rows(&store, "passages"), 0, "rolled-back import commits zero passages");
+        assert_eq!(mem_core::store::test_count_rows(&store, "embeddings"), 0, "rolled-back import commits zero embeddings");
+        // Retry recovery: installing a healthy embedder must let the identical
+        // write commit cleanly — the rollback leaves no partial state behind.
+        mem_core::models::install_embedder(Arc::new(RecordingEmbedder {
+            available: AtomicBool::new(true),
+            texts: Mutex::new(vec![]),
+        }));
+        let outcome = store.import_snapshot(&e1, text1.as_bytes());
+        assert!(
+            matches!(outcome, Ok(mem_core::store::ImportOutcome::Imported { passages }) if passages > 0),
+            "retry after rollback must import cleanly: {outcome:?}"
+        );
+        return;
+    }
     store.import_snapshot(&e1, text1.as_bytes()).unwrap();
     let text2 = "Alice lives in Paris near Zebra Place.";
     let mut e2 = entry("mwnd-r2");

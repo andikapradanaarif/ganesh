@@ -64,7 +64,7 @@ pub fn test_passage_containing(store: &Store, revision: &str, needle: &str) -> O
 #[doc(hidden)]
 pub fn test_count_rows(store: &Store, table: &str) -> i64 {
     assert!(
-        matches!(table, "facts" | "fact_assertions" | "fact_support_groups" | "fact_supports" | "fact_edges" | "audit_events" | "passages" | "revisions"),
+        matches!(table, "facts" | "fact_assertions" | "fact_support_groups" | "fact_supports" | "fact_edges" | "audit_events" | "passages" | "revisions" | "embeddings"),
         "test_count_rows vocabulary guard: {table}"
     );
     store
