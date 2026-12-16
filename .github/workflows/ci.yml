@@ -40,5 +40,13 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # The require-mode branch of the embedder-degradation test pins the
+      # MEM_REQUIRE_EMBEDDER=1 hard-rollback contract. It uses mock embedders
+      # only, so it needs no ONNX weights and passes on a fresh clone.
+      - name: Require-mode embedding rollback
+        env:
+          MEM_REQUIRE_EMBEDDER: "1"
+        run: cargo test -p mem-core --test facts_embedding_merge -- --exact multiword_object_enrichment_withdrawal_never_leaks_through_bm25
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

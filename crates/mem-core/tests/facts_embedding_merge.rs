@@ -745,14 +745,27 @@ fn multiword_object_enrichment_withdrawal_never_leaks_through_bm25() {
         // the default configuration. Pin the require-mode behavior
         // explicitly so both contracts stay covered in their own mode.
         let err = store.import_snapshot(&e1, text1.as_bytes()).unwrap_err();
-        let detail = format!("{err:?}");
         assert!(
-            detail.contains("MEM_REQUIRE_EMBEDDER=1"),
-            "require-mode import must fail with the typed rollback error, got: {detail}"
+            matches!(
+                &err,
+                mem_core::store::StoreError::SchemaMismatch { detail }
+                    if detail.contains("MEM_REQUIRE_EMBEDDER=1") && detail.contains("mwnd-r1")
+            ),
+            "unexpected require-mode error: {err:?}"
         );
+        assert_eq!(mem_core::store::test_count_rows(&store, "revisions"), 0, "rolled-back import commits zero revisions");
+        assert_eq!(mem_core::store::test_count_rows(&store, "passages"), 0, "rolled-back import commits zero passages");
+        assert_eq!(mem_core::store::test_count_rows(&store, "embeddings"), 0, "rolled-back import commits zero embeddings");
+        // Retry recovery: installing a healthy embedder must let the identical
+        // write commit cleanly — the rollback leaves no partial state behind.
+        mem_core::models::install_embedder(Arc::new(RecordingEmbedder {
+            available: AtomicBool::new(true),
+            texts: Mutex::new(vec![]),
+        }));
+        let outcome = store.import_snapshot(&e1, text1.as_bytes());
         assert!(
-            mem_core::store::revision_passages(&store, "mwnd-r1").is_empty(),
-            "rolled-back import commits zero passages"
+            matches!(outcome, Ok(mem_core::store::ImportOutcome::Imported { passages }) if passages > 0),
+            "retry after rollback must import cleanly: {outcome:?}"
         );
         return;
     }
