@@ -139,15 +139,10 @@ fn resolution_out_of_scope_and_scoped_overridden() {
     let base = write_grounded(&mut store2, "ro2", "kro2", "Bob", "lives_in", "Rome", "single", "2026-01-01", "2026-01-01");
     let _overlay = write_grounded_scoped(&mut store2, "ro3", "kro3", "Bob", "lives_in", "Milan", "single", "2026-02-01", "2026-02-01", "eu");
     let response = explain_scoped(&store2, &base, "2026-02-15", "eu");
-    if response.belief_status.as_deref() == Some("scoped_overridden") {
-        let resolution = response.resolution.unwrap();
-        assert_eq!(resolution.reason, "scoped_overridden");
-    } else {
-        // The overlay may supersede outright in this configuration — either
-        // way the reason must reflect the computed status exactly.
-        let resolution = response.resolution.unwrap();
-        assert_eq!(resolution.reason, response.belief_status.as_deref().unwrap_or(""), "reason mirrors computed status: {resolution:?}");
-    }
+    assert_eq!(response.belief_status.as_deref(), Some("scoped_overridden"),
+        "the unscoped base is dominated by the scoped overlay inside its scope: {:?}", response.belief_status);
+    let resolution = response.resolution.unwrap();
+    assert_eq!(resolution.reason, "scoped_overridden");
 }
 
 #[test]
@@ -176,16 +171,14 @@ fn resolution_conflicted_temporal_vs_edge() {
     let fa = upsert_fact(&mut store, &spec("kct1", "Paris", "single", "2026-01-01", vec![support(&pid1, &text1, "Alice lives in Paris")])).unwrap().fact_id;
     let _fb = upsert_fact(&mut store, &spec("kct2", "Berlin", "single", "2026-01-01", vec![support(&pid2, &text2, "Alice lives in Berlin")])).unwrap().fact_id;
     let response = explain_full(&store, &fa, "2026-02-01");
-    if response.belief_status.as_deref() == Some("conflicted") {
-        let resolution = response.resolution.unwrap();
-        assert_eq!(resolution.reason, "conflicted_temporal", "no contradicts edge incident: {resolution:?}");
-        assert_eq!(resolution.temporal, "conflicted");
-        // The dependency dimension reports EDGE-derived state only: a purely
-        // temporal conflict carries no dependency annotation.
-        assert_eq!(resolution.dependency, "satisfied");
-    } else {
-        panic!("equal-authority singleton conflict must be conflicted, got {:?}", response.belief_status);
-    }
+    assert_eq!(response.belief_status.as_deref(), Some("conflicted"),
+        "equal-authority singleton conflict must be conflicted");
+    let resolution = response.resolution.unwrap();
+    assert_eq!(resolution.reason, "conflicted_temporal", "no contradicts edge incident: {resolution:?}");
+    assert_eq!(resolution.temporal, "conflicted");
+    // The dependency dimension reports EDGE-derived state only: a purely
+    // temporal conflict carries no dependency annotation.
+    assert_eq!(resolution.dependency, "satisfied");
 
     // Edge conflict: a valid contradicts edge between independent rows.
     let (_d2, mut store2) = test_store();
@@ -196,12 +189,10 @@ fn resolution_conflicted_temporal_vs_edge() {
     let y = upsert_fact(&mut store2, &spec_full("kce2", "SubB", "endorses", "beta-value", "multi", "2026-01-01", vec![sp])).unwrap().fact_id;
     edge(&mut store2, &x, &y, "contradicts");
     let response = explain_full(&store2, &x, "2026-02-01");
-    if response.belief_status.as_deref() == Some("conflicted") {
-        let resolution = response.resolution.unwrap();
-        assert_eq!(resolution.reason, "conflicted_edge", "valid contradicts edge incident: {resolution:?}");
-    } else {
-        panic!("contradicts edge must conflict the endpoints, got {:?}", response.belief_status);
-    }
+    assert_eq!(response.belief_status.as_deref(), Some("conflicted"),
+        "contradicts edge must conflict the endpoints");
+    let resolution = response.resolution.unwrap();
+    assert_eq!(resolution.reason, "conflicted_edge", "valid contradicts edge incident: {resolution:?}");
 }
 
 #[test]
@@ -239,22 +230,15 @@ fn resolution_needs_recheck_depth_and_premise() {
     feedback::submit_belief_feedback(
         &mut store2, "alpha", &premise, "retract", None, None, vec![], vec![], "mistake", "tester").unwrap();
     let response = explain_full(&store2, &dependent, "2026-02-01");
-    let status = response.belief_status.clone();
+    assert_eq!(response.belief_status.as_deref(), Some("needs_recheck"),
+        "a retracted premise degrades the dependent to needs_recheck: {:?}", response.belief_status);
     let resolution = response.resolution.unwrap();
-    if status.as_deref() == Some("needs_recheck") {
-        assert_eq!(resolution.reason, "needs_recheck_premise", "{resolution:?}");
-        assert_eq!(resolution.completeness, "complete", "no budget exhaustion: {resolution:?}");
-    } else {
-        // stale_dependency is the other honest degradation — the dependency
-        // dimension must then carry the same verdict.
-        assert_eq!(status.as_deref(), Some("stale_dependency"), "{status:?}");
-        assert_eq!(resolution.reason, "stale_dependency");
-        assert_eq!(resolution.dependency, "stale_dependency");
-    }
+    assert_eq!(resolution.reason, "needs_recheck_premise", "{resolution:?}");
+    assert_eq!(resolution.completeness, "complete", "no budget exhaustion: {resolution:?}");
 }
 
 #[test]
-fn resolution_recheck_cause_is_per_fact_never_aggregate() {
+fn resolution_slot_mate_depth_cannot_change_premise_reason() {
     // The core A3 invariant: an unrelated over-depth chain sharing the
     // logical slot degrades the read's AGGREGATE completeness but must never
     // rewrite the premise-shaped fact's own reason. Slot-mates are not
@@ -287,29 +271,24 @@ fn resolution_recheck_cause_is_per_fact_never_aggregate() {
         &mut store, "alpha", &premise, "retract", None, None, vec![], vec![], "mistake", "tester").unwrap();
 
     let response = explain_full(&store, &dependent, "2026-02-01");
+    assert_eq!(response.belief_status.as_deref(), Some("needs_recheck"),
+        "the premise-shaped dependent degrades to needs_recheck: {:?}", response.belief_status);
     let resolution = response.resolution.clone().unwrap();
-    if response.belief_status.as_deref() == Some("needs_recheck") {
-        // The aggregate read completeness honestly reports the chain's depth
-        // exhaustion — but D's own reason is its OWN premise failure.
-        assert_eq!(resolution.completeness, "depth_exceeded", "aggregate must stay honest: {resolution:?}");
-        assert_eq!(
-            resolution.reason, "needs_recheck_premise",
-            "an unrelated over-depth slot-mate must never rewrite D's reason: {resolution:?}"
-        );
-    } else {
-        // stale_dependency is the other honest premise-shaped degradation —
-        // the invariant is the same: never a depth-shaped reason for D.
-        assert_eq!(response.belief_status.as_deref(), Some("stale_dependency"), "{:?}", response.belief_status);
-        assert_eq!(resolution.reason, "stale_dependency", "{resolution:?}");
-    }
+    // The aggregate read completeness honestly reports the chain's depth
+    // exhaustion — but D's own reason is its OWN premise failure.
+    assert_eq!(resolution.completeness, "depth_exceeded", "aggregate must stay honest: {resolution:?}");
+    assert_eq!(
+        resolution.reason, "needs_recheck_premise",
+        "an unrelated over-depth slot-mate must never rewrite D's reason: {resolution:?}"
+    );
 
     // Control: the slot-mate itself IS depth-shaped — the per-fact
     // attribution cuts both ways.
     let mate_response = explain_full(&store, &slot_mate, "2026-02-01");
-    if mate_response.belief_status.as_deref() == Some("needs_recheck") {
-        let mate_resolution = mate_response.resolution.unwrap();
-        assert_eq!(mate_resolution.reason, "needs_recheck_depth", "the chain-dependent mate is genuinely depth-shaped: {mate_resolution:?}");
-    }
+    assert_eq!(mate_response.belief_status.as_deref(), Some("needs_recheck"),
+        "the chain-dependent mate degrades to needs_recheck: {:?}", mate_response.belief_status);
+    let mate_resolution = mate_response.resolution.unwrap();
+    assert_eq!(mate_resolution.reason, "needs_recheck_depth", "the chain-dependent mate is genuinely depth-shaped: {mate_resolution:?}");
 }
 
 #[test]
@@ -342,9 +321,9 @@ fn resolution_needs_recheck_breadth_and_non_convergent() {
     let response = explain_full(&store2, &c, "2026-02-01");
     let resolution = response.resolution.unwrap();
     assert_eq!(resolution.completeness, "non_convergent", "{resolution:?}");
-    if response.belief_status.as_deref() == Some("needs_recheck") {
-        assert_eq!(resolution.reason, "needs_recheck_non_convergent", "{resolution:?}");
-    }
+    assert_eq!(response.belief_status.as_deref(), Some("needs_recheck"),
+        "the oscillating corrector degrades to needs_recheck: {:?}", response.belief_status);
+    assert_eq!(resolution.reason, "needs_recheck_non_convergent", "{resolution:?}");
 }
 
 #[test]
@@ -458,4 +437,56 @@ fn resolution_pure_contradicts_edge_reports_in_window_temporal() {
     assert_eq!(resolution.temporal, "in_window", "no temporal overlap — the conflict is not temporal: {resolution:?}");
     assert_eq!(resolution.dependency, "conflicted", "{resolution:?}");
     assert_eq!(resolution.reason, "conflicted_edge", "{resolution:?}");
+}
+
+#[test]
+fn future_foreign_scope_successor_cannot_change_temporal_reason() {
+    // The A4 invariant made permanent: a future differently-scoped fact must
+    // never alter a historical read's temporal diagnosis. The edge-collapsed
+    // target reads `expired` in the prod scope both before and after the
+    // staging-scoped successor lands — the pre-A4 closure-row scan would
+    // have flipped it to `superseded` because the foreign row is physically
+    // present in the closure slice with a later valid_from.
+    let (_d, mut store) = test_store();
+    let x = write_grounded(&mut store, "fs1", "kfs1", "Bob", "lives_in", "Rome", "single", "2026-01-01", "2026-01-01");
+    let y = write_grounded(&mut store, "fs2", "kfs2", "Bob", "works_at", "Globex", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &y, &x, "corrects");
+
+    // Baseline prod-scoped read: the edge suppression collapses the window,
+    // no same-lane successor exists in this scope — temporal expired.
+    let before = explain_scoped(&store, &x, "2026-03-01", "prod");
+    assert_eq!(before.belief_status.as_deref(), Some("superseded"), "{:?}", before.belief_status);
+    let before_resolution = before.resolution.unwrap();
+    assert_eq!(before_resolution.temporal, "expired", "baseline: edge collapse without successor reads expired: {before_resolution:?}");
+    assert_eq!(before_resolution.reason, "corrected_by_edge", "{before_resolution:?}");
+
+    // Add the foreign-scope future successor: same logical slot, staging
+    // scope, later valid_from — exactly the row the retired scan keyed on.
+    let _z = write_grounded_scoped(&mut store, "fs3", "kfs3", "Bob", "lives_in", "Lyon", "single", "2026-02-01", "2026-02-01", "staging");
+
+    // Prod-scoped repeat: the staging row is ineligible in this scope — it
+    // never participates in the lane, so the diagnosis is byte-identical.
+    let after = explain_scoped(&store, &x, "2026-03-01", "prod");
+    assert_eq!(after.belief_status.as_deref(), Some("superseded"), "{:?}", after.belief_status);
+    let after_resolution = after.resolution.unwrap();
+    assert_eq!(after_resolution.temporal, "expired",
+        "a future foreign-scope successor must never flip the historical diagnosis: before={before_resolution:?} after={after_resolution:?}");
+    assert_eq!(after_resolution.reason, "corrected_by_edge", "{after_resolution:?}");
+    assert_eq!(after_resolution.dependency, before_resolution.dependency, "dependency dimension stable across the foreign write");
+
+    // Control: a successor in the fact's OWN claim lane (unscoped, like x)
+    // DOES close the lane — the diagnosis flips to superseded exactly as it
+    // should. Provenance responds to legitimate lane successors; it is
+    // genuinely scope-selective, not hardwired to expired. (Singleton
+    // projection timelines are scope-partitioned by design: scoped beliefs
+    // are overlays of the logical claim, never rewriters of the base lane.)
+    let (_d2, mut store2) = test_store();
+    let x2 = write_grounded(&mut store2, "fs4", "kfs4", "Bob", "lives_in", "Rome", "single", "2026-01-01", "2026-01-01");
+    let y2 = write_grounded(&mut store2, "fs5", "kfs5", "Bob", "works_at", "Globex", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store2, &y2, &x2, "corrects");
+    let _w = write_grounded(&mut store2, "fs6", "kfs6", "Bob", "lives_in", "Milan", "single", "2026-02-01", "2026-02-01");
+    let control = explain_scoped(&store2, &x2, "2026-03-01", "prod");
+    let control_resolution = control.resolution.unwrap();
+    assert_eq!(control_resolution.temporal, "superseded",
+        "the same-lane unscoped successor legitimately closes the lane: {control_resolution:?}");
 }

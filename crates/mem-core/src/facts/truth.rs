@@ -202,9 +202,14 @@ pub(crate) struct ResolutionCounters {
     pub correction_rounds: usize,
     /// Total outer dominance-layer uncertainty passes.
     pub uncertainty_rounds: usize,
-    /// Diagnostic-only rows loaded strictly after evaluation — explain's
-    /// 1-hop endpoints. Never part of the truth slice.
-    pub diagnostic_rows_loaded: usize,
+    /// Diagnostic-only rows materialized from SQLite strictly after
+    /// evaluation — explain's endpoint oracle preload. Never part of the
+    /// truth slice. `preloaded` counts every row the preload SQL
+    /// materialized; `consumed` counts how many of them landed inside the
+    /// final target's 1-hop neighborhood (the rest belonged to edges of
+    /// non-selected lookup candidates).
+    pub diagnostic_rows_preloaded: usize,
+    pub diagnostic_rows_consumed: usize,
     /// Total rows in the cached edge graph — the size of the global graph
     /// the read DIDN'T have to scan on a warm hit.
     pub cached_edge_rows: usize,
@@ -227,6 +232,13 @@ pub(crate) struct ResolutionCounters {
     /// Diagnostic edges explain examined for its endpoint report — the
     /// target's degree, never the global edge count.
     pub diagnostic_edges_examined: usize,
+    /// Singleton timeline recomputation work — the linear-complexity
+    /// regression pin. Intervals and winner entries are built exactly once
+    /// per slot; participation lookups count index probes (one per member
+    /// row), never winner-list scans.
+    pub timeline_intervals_built: usize,
+    pub timeline_winner_entries: usize,
+    pub timeline_participation_lookups: usize,
 }
 
 /// The cached immutable fact-edge graph: the durable edge table plus a
@@ -731,7 +743,7 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         truth_rows_loaded: facts.len(),
         ..ResolutionCounters::default()
     };
-    let readout = projection_from_snapshot(sql_snapshot, facts, eligible, as_of_epoch, &mut counters);
+    let mut readout = projection_from_snapshot(sql_snapshot, facts, eligible, as_of_epoch, &mut counters);
     // Snapshot the temporal-conflict set BEFORE edge evaluation mutates
     // statuses: only projection can mark a fact conflicted for temporal
     // reasons, so this set is the exact boundary between temporal and
@@ -770,7 +782,10 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
             asserted_at: row.asserted_at,
         })
         .collect();
-    let singleton_superseded_at = readout.singleton_superseded_at.clone();
+    // Move the successor-closure provenance OUT of the readout rather than
+    // cloning it: resolution is its single consumer hand-off point, and the
+    // readout never reads it again.
+    let singleton_superseded_at = std::mem::take(&mut readout.singleton_superseded_at);
     Ok(ResolvedTruth {
         beliefs,
         readout,
@@ -955,6 +970,18 @@ fn eligible_assertions<'a>(
     out
 }
 
+/// Deterministic work counters for one singleton-slot timeline
+/// recomputation — the linear-complexity regression pin. `intervals_built`
+/// and `winner_entries` measure the timeline construction exactly once per
+/// slot; `participation_lookups` counts index probes (one per member row),
+/// never interval scans.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SingletonTimelineWork {
+    pub intervals_built: usize,
+    pub winner_entries: usize,
+    pub participation_lookups: usize,
+}
+
 /// Recompute the valid-time singleton timeline over eligible assertions in
 /// one claim slot and rewrite the participating fact rows IN PLACE with the
 /// derived effective state. Insertion order is irrelevant by construction:
@@ -969,7 +996,7 @@ pub(crate) fn recompute_singleton_slot(
     legacy_ok: &HashMap<String, bool>,
     as_of_epoch: i64,
     superseded_at: &mut HashMap<String, i64>,
-) {
+) -> SingletonTimelineWork {
     // (epoch, authority, object_key, fact_id, valid_from display string)
     let mut entries: Vec<(i64, i64, String, String, String)> = Vec::new();
     for &member in members {
@@ -1009,7 +1036,7 @@ pub(crate) fn recompute_singleton_slot(
     entries.sort();
     entries.dedup();
     if entries.is_empty() {
-        return;
+        return SingletonTimelineWork::default();
     }
     // Group by epoch: winning object identities are the max-authority
     // assertions at that instant, deduplicated by object identity.
@@ -1073,12 +1100,33 @@ pub(crate) fn recompute_singleton_slot(
             keys.len() > 1
         })
         .collect();
+    // ONE linear participation index over the whole timeline —
+    // O(sum(winners.len())) to build, then every per-row question below is a
+    // hash probe plus binary search over the row's own participation list.
+    // The winner scan this replaces was quadratic on long singleton
+    // histories (every row scanning every interval).
+    let mut member_participations: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut winner_entries = 0usize;
+    for (i, iv) in intervals.iter().enumerate() {
+        for (obj_key, fid) in &iv.winners {
+            winner_entries += 1;
+            member_participations
+                .entry((fid.as_str(), obj_key.as_str()))
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut participation_lookups = 0usize;
     for &member in members {
         let fact = &mut facts[member];
         let object_key = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
-        let participates = |i: usize| {
-            intervals[i].winners.iter().any(|(o, fid)| o == &object_key && fid == &fact.fact_id)
-        };
+        // The row's own sorted-ascending participation list — empty when the
+        // row never wins any interval (permanently outranked).
+        let parts: &[usize] = member_participations
+            .get(&(fact.fact_id.as_str(), object_key.as_str()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        participation_lookups += 1;
         let collapse = |fact: &mut FactRow| {
             fact.valid_until = Some(fact.valid_from.clone());
             fact.valid_until_epoch = Some(fact.valid_from_epoch);
@@ -1088,8 +1136,11 @@ pub(crate) fn recompute_singleton_slot(
         // participation at or before as_of — never a future reign — because
         // the temporal question is which successor closed the window the
         // read falls after. Participations opening after as_of cannot close
-        // anything the read observes.
-        let last_part_before_as_of = (0..intervals.len()).rev().find(|&i| participates(i) && intervals[i].epoch <= as_of_epoch);
+        // anything the read observes. `parts` is ascending and interval
+        // epochs ascend with their index, so the cutoff is one binary
+        // partition over the row's own participations.
+        let cut = parts.partition_point(|&i| intervals[i].epoch <= as_of_epoch);
+        let last_part_before_as_of = (cut > 0).then(|| parts[cut - 1]);
         let Some(center) = containing else {
             if let Some(last_part) = last_part_before_as_of {
                 if let Some(succ_epoch) = intervals[last_part].until_epoch {
@@ -1099,7 +1150,7 @@ pub(crate) fn recompute_singleton_slot(
             collapse(fact);
             continue;
         };
-        if !participates(center) {
+        let Ok(center_pos) = parts.binary_search(&center) else {
             // The row's participation ended before the containing interval:
             // the end of its LAST participating interval is exactly the
             // epoch at which the successor claim opened in this lane.
@@ -1110,18 +1161,30 @@ pub(crate) fn recompute_singleton_slot(
             }
             collapse(fact);
             continue;
-        }
+        };
         // Extend the chain backward and forward through consecutive
         // participations; conflicted intervals are hard boundaries in both
-        // directions (the conflicted interval itself is included).
-        let mut first = center;
-        while first > 0 && participates(first - 1) && !conflicted[first] && !conflicted[first - 1] {
-            first -= 1;
+        // directions (the conflicted interval itself is included). The walk
+        // never scans winner lists: the next chain candidate is the adjacent
+        // interval exactly when it is the adjacent entry in `parts`.
+        let mut first_pos = center_pos;
+        while first_pos > 0
+            && parts[first_pos - 1] == parts[first_pos] - 1
+            && !conflicted[parts[first_pos]]
+            && !conflicted[parts[first_pos] - 1]
+        {
+            first_pos -= 1;
         }
-        let mut last = center;
-        while last + 1 < intervals.len() && participates(last + 1) && !conflicted[last] && !conflicted[last + 1] {
-            last += 1;
+        let mut last_pos = center_pos;
+        while last_pos + 1 < parts.len()
+            && parts[last_pos + 1] == parts[last_pos] + 1
+            && !conflicted[parts[last_pos]]
+            && !conflicted[parts[last_pos] + 1]
+        {
+            last_pos += 1;
         }
+        let first = parts[first_pos];
+        let last = parts[last_pos];
         fact.valid_from = intervals[first].valid_from.clone();
         fact.valid_from_epoch = intervals[first].epoch;
         fact.valid_until = intervals[last].until_valid_from.clone();
@@ -1139,6 +1202,11 @@ pub(crate) fn recompute_singleton_slot(
         } else {
             "active".to_string()
         };
+    }
+    SingletonTimelineWork {
+        intervals_built: intervals.len(),
+        winner_entries,
+        participation_lookups,
     }
 }
 
@@ -1313,7 +1381,10 @@ fn projection_from_snapshot(
         for &member in &members {
             slot_participants.insert(facts[member].fact_id.clone());
         }
-        recompute_singleton_slot(facts, &members, &eligible_map, &legacy_ok, as_of_epoch, &mut readout.singleton_superseded_at);
+        let work = recompute_singleton_slot(facts, &members, &eligible_map, &legacy_ok, as_of_epoch, &mut readout.singleton_superseded_at);
+        counters.timeline_intervals_built += work.intervals_built;
+        counters.timeline_winner_entries += work.winner_entries;
+        counters.timeline_participation_lookups += work.participation_lookups;
     }
     for fact in facts.iter_mut() {
         if !assertions_map.contains_key(&fact.fact_id) {

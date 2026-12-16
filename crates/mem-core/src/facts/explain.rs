@@ -89,7 +89,11 @@ pub struct ExplainResolution {
 
 /// Opt-in development/benchmark observability for one explain read. Stage
 /// timings are wall-clock milliseconds of this process; the counters are the
-/// exact deterministic `ResolutionCounters` of the read's truth pipeline.
+/// exact deterministic per-read work of THIS read's truth pipeline. Every
+/// field is strictly caller-scoped — store-global cumulative counters (edge
+/// scans, cache sizes, slot-metadata builds) never appear here, so one
+/// tenant's explain response cannot carry information about another
+/// tenant's traffic.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExplainMetrics {
     pub sql_load_ms: f64,
@@ -97,17 +101,13 @@ pub struct ExplainMetrics {
     pub total_ms: f64,
     pub facts_loaded: usize,
     pub slot_members_processed: usize,
-    pub edge_scans: usize,
-    pub cached_edge_rows: usize,
-    pub edge_rows_materialized: usize,
     pub component_edges_evaluated: usize,
     pub diagnostic_edges_examined: usize,
-    pub diagnostic_rows_loaded: usize,
+    pub diagnostic_rows_preloaded: usize,
+    pub diagnostic_rows_consumed: usize,
     pub uncertainty_edge_visits: usize,
     pub correction_rounds: usize,
     pub uncertainty_rounds: usize,
-    pub slot_lookup_queries: usize,
-    pub slot_metadata_scans: usize,
 }
 
 fn not_found(as_of: &str) -> ExplainResponse {
@@ -666,11 +666,15 @@ impl ExplainSnapshot {
         }
         target_endpoint_ids.sort_unstable();
     }
-    // Diagnostic rows the oracle actually consumed for THIS target: the
-    // preloaded endpoint rows inside the target's 1-hop neighborhood.
+    // Diagnostic row accounting split: `preloaded` counts every endpoint
+    // row the SQL preload materialized (across ALL lookup candidates),
+    // `consumed` counts only those inside the final target's 1-hop
+    // neighborhood — a multi-candidate subject+predicate lookup can preload
+    // rows for edges of candidates the target selection never picks.
+    counters.diagnostic_rows_preloaded = self.endpoint_facts.len();
     let target_endpoint_set: std::collections::HashSet<&str> =
         target_endpoint_ids.iter().map(String::as_str).collect();
-    counters.diagnostic_rows_loaded = self
+    counters.diagnostic_rows_consumed = self
         .endpoint_facts
         .iter()
         .filter(|f| target_endpoint_set.contains(f.fact_id.as_str()))
@@ -684,11 +688,17 @@ impl ExplainSnapshot {
         ))
     };
     let endpoint_facts = &endpoint_facts;
+    // O(1) endpoint lookup: the citation oracle answers one query per edge
+    // endpoint, so linear scans would cost O(deg x rows) on wide hubs.
+    let facts_by_id: std::collections::HashMap<&str, &FactRow> =
+        facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
+    let endpoint_by_id: std::collections::HashMap<&str, &FactRow> =
+        endpoint_facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
     let endpoint_citations = |fact_id: &str| -> Vec<String> {
-        if let Some(f) = facts.iter().find(|f| f.fact_id == fact_id) {
+        if let Some(f) = facts_by_id.get(fact_id) {
             return super::truth::fact_evidence_citations(f, &readout, eligible);
         }
-        match (endpoint_facts.iter().find(|f| f.fact_id == fact_id), endpoint_readout.as_ref()) {
+        match (endpoint_by_id.get(fact_id), endpoint_readout.as_ref()) {
             (Some(f), Some(ro)) => super::truth::fact_evidence_citations(f, ro, eligible),
             _ => Vec::new(),
         }
@@ -697,10 +707,14 @@ impl ExplainSnapshot {
     for edge in target_edges {
         let valid = super::edges::edge_revision_eligible(edge, eligible);
         let caller_edge = caller_projects.iter().any(|p| p == &edge.project);
-        let shared_visible = valid
-            && !endpoint_citations(&edge.from_fact_id).is_empty()
-            && !endpoint_citations(&edge.to_fact_id).is_empty();
-        if !caller_edge && !shared_visible {
+        // Caller-owned edges are reportable regardless of endpoint
+        // evidence — the oracle is never consulted for them, which keeps
+        // wide caller-owned hubs at zero endpoint-citation evaluations.
+        let reportable = caller_edge
+            || (valid
+                && !endpoint_citations(&edge.from_fact_id).is_empty()
+                && !endpoint_citations(&edge.to_fact_id).is_empty());
+        if !reportable {
             continue;
         }
         edge_reports.push(serde_json::json!({
@@ -768,17 +782,13 @@ impl ExplainSnapshot {
         total_ms: self.started.elapsed().as_secs_f64() * 1000.0,
         facts_loaded: counters.facts_loaded,
         slot_members_processed: counters.slot_members_processed,
-        edge_scans: counters.edge_scans,
-        cached_edge_rows: counters.cached_edge_rows,
-        edge_rows_materialized: counters.edge_rows_materialized,
         component_edges_evaluated: counters.component_edges_evaluated,
         diagnostic_edges_examined: counters.diagnostic_edges_examined,
-        diagnostic_rows_loaded: counters.diagnostic_rows_loaded,
+        diagnostic_rows_preloaded: counters.diagnostic_rows_preloaded,
+        diagnostic_rows_consumed: counters.diagnostic_rows_consumed,
         uncertainty_edge_visits: counters.uncertainty_edge_visits,
         correction_rounds: counters.correction_rounds,
         uncertainty_rounds: counters.uncertainty_rounds,
-        slot_lookup_queries: counters.slot_lookup_queries,
-        slot_metadata_scans: counters.slot_metadata_scans,
     });
 
     Ok((ExplainResponse {
