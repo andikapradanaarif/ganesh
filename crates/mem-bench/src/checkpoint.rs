@@ -37,6 +37,18 @@ pub(crate) fn fingerprint(kind: &str, top_k: usize, runtime: &mode2::Mode2Runtim
     }
     material.extend_from_slice(serde_json::to_string(&rt).unwrap_or_default().as_bytes());
     material.push(0);
+    // F6: command transports are indirections — the same `--reader-cmd
+    // "python3 /tmp/reader.py"` string produces different scoring behavior
+    // after the script is edited in place, so the command string alone
+    // cannot key provenance. Hash the exact bytes of every file the command
+    // line references: a stale checkpoint must never survive a script edit.
+    for cmd in command_transports(runtime) {
+        material.extend_from_slice(b"cmd\0");
+        for (position, token) in cmd.split_whitespace().enumerate() {
+            hash_command_token(&mut material, token, position == 0);
+        }
+        material.push(0xff);
+    }
     material.extend_from_slice(data_sha256.as_bytes());
     material.push(0);
     // Every MEM_* retrieval/env knob, sorted for determinism.
@@ -71,6 +83,80 @@ pub(crate) fn fingerprint(kind: &str, top_k: usize, runtime: &mode2::Mode2Runtim
     mem_core::citation::sha256_hex(&material)
 }
 
+/// Every command line backing a Command transport of the runtime config
+/// (reader, judge, consolidator), in deterministic order.
+fn command_transports(runtime: &mode2::Mode2Runtime) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(mode2::Transport::Command(cmd)) = &runtime.reader {
+        out.push(cmd.clone());
+    }
+    if let Some(mode2::JudgeTransport::Command(cmd)) = &runtime.judge {
+        out.push(cmd.clone());
+    }
+    if let Some(mode2::Transport::Command(cmd)) = &runtime.consolidator {
+        out.push(cmd.clone());
+    }
+    out
+}
+
+/// Resolve a bare executable name (no path separators) through PATH the way
+/// execvp would. Returns the first existing regular file.
+fn resolve_on_path(exe: &str) -> Option<std::path::PathBuf> {
+    if exe.contains('/') || exe.contains('\\') {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Feed one command-line token into the fingerprint material. Any token
+/// resolving to an existing file contributes its exact path plus the SHA-256
+/// and byte length of its contents; a bare first-position executable name
+/// (python3, bash, node) resolves through PATH and contributes the resolved
+/// binary the same way — an in-place script edit or interpreter upgrade then
+/// always yields a disjoint checkpoint namespace. Non-file tokens (flags,
+/// inline arguments) contribute nothing beyond the command string already
+/// covered by the runtime JSON.
+fn hash_command_token(material: &mut Vec<u8>, token: &str, is_first: bool) {
+    let direct = std::path::Path::new(token);
+    // PATH resolution applies to the first token only — the executable
+    // position, exactly how execvp interprets the command. Argument tokens
+    // are never PATH-resolved: a bare argument that happens to share a name
+    // with a PATH executable is data, not logic.
+    let resolved: Option<std::path::PathBuf> = if direct.is_file() {
+        Some(direct.to_path_buf())
+    } else if is_first {
+        resolve_on_path(token)
+    } else {
+        None
+    };
+    let Some(path) = resolved else { return };
+    // Only tokens that plausibly carry logic are hashed: skip tokens that do
+    // not exist as files entirely (covered above) — but once a file is
+    // implicated, its contents are ALWAYS material, never just its name.
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            material.extend_from_slice(path.to_string_lossy().as_bytes());
+            material.push(0);
+            material.extend_from_slice(bytes.len().to_le_bytes().as_slice());
+            material.extend_from_slice(mem_core::citation::sha256_hex(&bytes).as_bytes());
+            material.push(0);
+        }
+        Err(e) => {
+            // Unreadable script files are still provenance-relevant: include
+            // the error so permission flips change the fingerprint too.
+            material.extend_from_slice(format!("{}:unreadable:{e}", path.display()).as_bytes());
+            material.push(0);
+        }
+    }
+}
+
 /// Directory holding the per-unit checkpoint files for one fingerprinted run
 /// configuration.
 pub(crate) fn checkpoint_dir(cache_dir: &str, kind: &str, fingerprint: &str) -> std::path::PathBuf {
@@ -83,7 +169,33 @@ fn sanitize_unit_id(unit_id: &str) -> String {
 }
 
 pub(crate) fn unit_path(dir: &std::path::Path, unit_id: &str) -> std::path::PathBuf {
-    dir.join(format!("{}.json", sanitize_unit_id(unit_id)))
+    // Human-readable prefix plus an 8-hex digest suffix of the RAW id:
+    // sanitization maps punctuation to underscores, so distinct ids like
+    // "q/1" and "q:1" would otherwise collide on one checkpoint file and
+    // silently share scored work. The digest suffix keeps the mapping
+    // injective while the file name stays greppable.
+    dir.join(format!("{}-{}.json", sanitize_unit_id(unit_id), &mem_core::citation::sha256_hex(unit_id.as_bytes())[..8]))
+}
+
+/// Reject unit identity sets that can never checkpoint safely: empty or
+/// whitespace-only ids (which sanitize to indistinguishable paths and are
+/// always data bugs), and duplicate raw ids (which collide on one checkpoint
+/// file, silently inflating resumed scores — the second unit's scored work
+/// would be credited to the first's checkpoint). Returns the exact offending
+/// id and positions for operator diagnosis. Called before ANY checkpoint
+/// read or write; a violation is a hard exit-2 configuration error, never a
+/// skipped unit.
+pub(crate) fn validate_unit_ids(kind: &str, ids: &[&str]) -> Result<(), String> {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (idx, id) in ids.iter().enumerate() {
+        if id.trim().is_empty() {
+            return Err(format!("{kind} unit at position {idx} has an empty or whitespace-only identifier — every unit needs a distinct non-empty id before --resume-qa can be used safely"));
+        }
+        if let Some(first) = seen.insert(id, idx) {
+            return Err(format!("{kind} unit id {id:?} is duplicated at positions {first} and {idx} — duplicate ids would collide on one checkpoint file and silently inflate resumed scores; fix the dataset or selection"));
+        }
+    }
+    Ok(())
 }
 
 /// serde_json's float parser is not correctly rounded for every input: a

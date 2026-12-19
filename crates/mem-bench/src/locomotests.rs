@@ -35,6 +35,70 @@
     }
 
     #[test]
+    fn locomo_duplicate_and_empty_sample_ids_are_rejected_exit2() {
+        // F7: duplicate sample ids would collapse distinct conversations onto
+        // one checkpoint file and silently inflate resumed scores; empty ids
+        // sanitize to indistinguishable paths. Both are hard exit-2 data
+        // bugs before any work happens.
+        let conv = |id: &str| json!({
+            "sample_id": id,
+            "conversation": {
+                "speaker_a":"Alice","speaker_b":"Bob",
+                "session_1_date_time":"1:56 pm on 8 May, 2023",
+                "session_1":[{"speaker":"Alice","text":"I bought a red bicycle on May 8.","dia_id":"D1"}]
+            },
+            "qa":[{"question":"What color bicycle did Alice buy?","category":1,"evidence":["D1"],"answer":"red"}]
+        });
+        for (ids, label) in [(vec!["dup", "dup"], "duplicate"), (vec!["ok-conv", ""], "empty")] {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture: Vec<Value> = ids.iter().map(|id| conv(id)).collect();
+            let data = dir.path().join("loco-dup.json");
+            std::fs::write(&data, serde_json::to_string(&json!(fixture)).unwrap()).unwrap();
+            let cache = dir.path().join("cache");
+            let runtime = Mode2Runtime { resume_qa: true, ..Default::default() };
+            let out = dir.path().join("out.json");
+            assert_eq!(
+                run_locomo(data.to_str().unwrap(), 10, 2, out.to_str().unwrap(), cache.to_str().unwrap(), &runtime),
+                2,
+                "{label} sample ids must exit 2 before any checkpoint work"
+            );
+        }
+    }
+
+    #[test]
+    fn locomo_missing_sample_id_is_rejected_exit2() {
+        // F7 polish: a row with a missing/null/non-string sample_id must not
+        // silently validate as a synthetic id — it is an empty identity and
+        // a hard exit-2 data bug before any checkpoint work.
+        let conv = json!({
+            "conversation": {
+                "speaker_a":"Alice","speaker_b":"Bob",
+                "session_1_date_time":"1:56 pm on 8 May, 2023",
+                "session_1":[{"speaker":"Alice","text":"I bought a red bicycle on May 8.","dia_id":"D1"}]
+            },
+            "qa":[{"question":"What color bicycle did Alice buy?","category":1,"evidence":["D1"],"answer":"red"}]
+        });
+        assert!(conv.get("sample_id").is_none(), "fixture deliberately omits sample_id");
+        for (c, label) in [(conv.clone(), "missing"), ({
+            let mut c = conv.clone(); c["sample_id"] = json!(null); c
+        }, "null"), ({
+            let mut c = conv.clone(); c["sample_id"] = json!(42); c
+        }, "non-string")] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("loco-noid.json");
+            std::fs::write(&data, serde_json::to_string(&json!([c])).unwrap()).unwrap();
+            let cache = dir.path().join("cache");
+            let runtime = Mode2Runtime { resume_qa: true, ..Default::default() };
+            let out = dir.path().join("out.json");
+            assert_eq!(
+                run_locomo(data.to_str().unwrap(), 10, 1, out.to_str().unwrap(), cache.to_str().unwrap(), &runtime),
+                2,
+                "{label} sample id must exit 2 before any checkpoint work"
+            );
+        }
+    }
+
+    #[test]
     fn blip_caption_is_preserved_verbatim_in_turn_text() {
         let turn = json!({"text":"Look at this.", "blip_caption":"a red kite over the beach"});
         let body = turn_text_with_blip(&turn);
@@ -424,7 +488,7 @@ print(json.dumps(out))
 
         // Partial resume: delete one unit checkpoint, confirm exactly that
         // unit is recomputed and the aggregate still matches the baseline.
-        let victim = fp_dirs[0].join("conv-b.json");
+        let victim = crate::checkpoint::unit_path(&fp_dirs[0], "conv-b");
         assert!(victim.exists(), "unit file named by conversation id");
         std::fs::remove_file(&victim).unwrap();
         std::fs::write(&log, "").unwrap();
@@ -503,7 +567,8 @@ else: print(json.dumps({'answer':'red bicycle','abstained':False}))
         let fp_dirs: Vec<_> = std::fs::read_dir(&ckdir).unwrap().map(|e| e.unwrap().path()).collect();
         assert_eq!(fp_dirs.len(), 1);
         let units: Vec<String> = std::fs::read_dir(&fp_dirs[0]).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-        assert_eq!(units, vec!["conv-a.json".to_string()], "only the clean conversation is checkpointed: {units:?}");
+        let expected_a = crate::checkpoint::unit_path(std::path::Path::new(""), "conv-a").file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(units, vec![expected_a], "only the clean conversation is checkpointed: {units:?}");
 
         // Resume: conv-a replays, conv-b recomputes (and fails again — the
         // reader is still flaky — but the retry must be observable).

@@ -1300,19 +1300,22 @@ fn projection_from_snapshot(
     // membership is indexed ONCE in O(N) — per-slot recomputation then
     // touches exactly the rows of that slot instead of rescanning every
     // fact for every slot.
-    let mut slot_set: HashSet<String> = HashSet::new();
+    // Slot membership keys on the structured column tuple — never the
+    // claim_slot string, whose historical pipe-joined encoding collapsed
+    // '|'-bearing predicates/scopes into false singleton collisions.
+    let mut slot_set: std::collections::HashSet<super::ClaimSlotKey> = std::collections::HashSet::new();
     for fact in facts.iter() {
         if fact.slot_cardinality == "single" && assertions_map.contains_key(&fact.fact_id) {
-            slot_set.insert(fact.claim_slot.clone());
+            slot_set.insert(super::ClaimSlotKey::from_fact(fact));
         }
     }
-    let mut singleton_slots: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut singleton_slots: HashMap<super::ClaimSlotKey, Vec<usize>> = HashMap::new();
     for (idx, fact) in facts.iter().enumerate() {
-        if fact.slot_cardinality == "single" && slot_set.contains(&fact.claim_slot) {
-            singleton_slots.entry(fact.claim_slot.clone()).or_default().push(idx);
+        if fact.slot_cardinality == "single" && slot_set.contains(&super::ClaimSlotKey::from_fact(fact)) {
+            singleton_slots.entry(super::ClaimSlotKey::from_fact(fact)).or_default().push(idx);
         }
     }
-    let mut slot_order: Vec<String> = singleton_slots.keys().cloned().collect();
+    let mut slot_order: Vec<super::ClaimSlotKey> = singleton_slots.keys().cloned().collect();
     slot_order.sort_unstable();
     // Every fact participating in a recomputed singleton slot is governed
     // by the slot timeline: the recomputation can reopen intervals that

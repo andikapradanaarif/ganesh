@@ -1306,6 +1306,27 @@ fn soft_abstention_delivers_wide_top_k_while_qa_stays_capped() {
 }
 
 #[test]
+fn query_cache_miss_is_counted_exactly_once_per_uncached_query() {
+    // F11 regression: the handler probes the cache twice per query
+    // (optimistic pre-lock, then the double-checked post-lock recheck).
+    // When both lookups counted misses, one uncached query registered
+    // misses=2 — inflating the miss rate exactly 2x and making the cache
+    // telemetry useless for capacity and latency analysis.
+    let (server, _db) = boot("qcache-missonce");
+    let rest = server.rest.clone();
+    let body = json!({"query": "zebra quasar lantern", "as_of": "2026-01-02"});
+    let (h0, m0) = cache_stats(&rest);
+    let (s1, _r1) = post_key(&rest, "/v1/search", "key-alpha", body.clone());
+    assert_eq!(s1, 200);
+    let (h1, m1) = cache_stats(&rest);
+    assert_eq!((h1 - h0, m1 - m0), (0, 1), "one uncached search must register EXACTLY one miss, zero hits (hits {h0}->{h1}, misses {m0}->{m1})");
+    let (s2, _r2) = post_key(&rest, "/v1/search", "key-alpha", body);
+    assert_eq!(s2, 200);
+    let (h2, m2) = cache_stats(&rest);
+    assert_eq!((h2 - h0, m2 - m0), (1, 1), "the identical repeat registers one hit and no further miss (hits {h0}->{h2}, misses {m0}->{m2})");
+}
+
+#[test]
 fn query_cache_hit_is_byte_identical_and_counted() {
     let (server, _db) = boot("qcache-hit");
     let rest = server.rest.clone();

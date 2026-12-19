@@ -82,9 +82,11 @@ pub(crate) fn collect_alert_pairs(
                     .filter(|row| {
                         row.fact_id != fact.fact_id
                             // Unscoped reads pair strictly within the durable
-                            // claim_slot: cross-scope pairings would leak one
+                            // claim slot: cross-scope pairings would leak one
                             // scope's truth maintenance into another's alerts.
-                            && (!scope.is_empty() || row.claim_slot == fact.claim_slot)
+                            // Equality is column-wise — the stored claim_slot
+                            // string is not an injective encoding.
+                            && (!scope.is_empty() || super::ClaimSlotKey::borrowed(row) == super::ClaimSlotKey::borrowed(fact))
                     })
                     .collect()
             })

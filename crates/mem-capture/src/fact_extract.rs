@@ -78,7 +78,32 @@ struct ExtractedFact {
     fact: Value,
 }
 
-type ProcessorResult = Result<(String,u64,u64,u64), String>;
+/// Typed processor failure carrying the exact provider usage accumulated
+/// before the failure. Cost transparency is unconditional: a session whose
+/// extraction retries all fail still consumed real provider calls and tokens,
+/// and discarding them would make failure-heavy consolidation batches look
+/// cheaper than they were — the exact mis-accounting F10 documented.
+#[derive(Debug)]
+struct ProcessorError {
+    message: String,
+    calls: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+impl ProcessorError {
+    fn zero(message: String) -> Self {
+        ProcessorError { message, calls: 0, prompt_tokens: 0, completion_tokens: 0 }
+    }
+}
+
+impl std::fmt::Display for ProcessorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+type ProcessorResult = Result<(String,u64,u64,u64), ProcessorError>;
 
 #[derive(Default)]
 struct Totals {
@@ -222,36 +247,38 @@ fn retry_delay_ms(resp: Option<&ureq::Response>, attempt: usize) -> u64 {
     [1000, 3000, 6000][attempt.min(2)]
 }
 
-fn command_processor(cmd: &str, session: &SessionInput) -> Result<(String,u64,u64,u64), String> {
+fn command_processor(cmd: &str, session: &SessionInput) -> ProcessorResult {
     let mut parts = cmd.split_whitespace();
-    let program = parts.next().ok_or("empty --processor-cmd")?;
+    let program = parts.next().ok_or_else(|| ProcessorError::zero("empty --processor-cmd".to_string()))?;
     let mut child = std::process::Command::new(program).args(parts)
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit()).spawn().map_err(|e| format!("spawn {program}: {e}"))?;
+        .stderr(std::process::Stdio::inherit()).spawn().map_err(|e| ProcessorError::zero(format!("spawn {program}: {e}")))?;
     let payload = json!({"task":"extract fact tuples for one session","session_id":session.session_id,"occurred_at":session.occurred_at,"passages":session.passages.iter().map(|(passage_id,text)|json!({"passage_id":passage_id,"text":text})).collect::<Vec<_>>()});
-    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+    let mut stdin = child.stdin.take().ok_or_else(|| ProcessorError { message: "missing stdin".to_string(), calls: 1, prompt_tokens: 0, completion_tokens: 0 })?;
     let input = payload.to_string();
     std::thread::spawn(move || { let _ = stdin.write_all(input.as_bytes()); });
-    let mut stdout_pipe = child.stdout.take().ok_or("missing stdout")?;
+    let mut stdout_pipe = child.stdout.take().ok_or_else(|| ProcessorError { message: "missing stdout".to_string(), calls: 1, prompt_tokens: 0, completion_tokens: 0 })?;
     let (tx,rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || { let mut v=Vec::new(); let r=stdout_pipe.read_to_end(&mut v).map(|_|v); let _=tx.send(r); });
     let secs = mem_brand::env_var("FACT_EXTRACT_TIMEOUT_SECS").ok().and_then(|v|v.parse().ok()).unwrap_or(DEFAULT_FACT_EXTRACT_TIMEOUT_SECS);
     let deadline = std::time::Instant::now()+Duration::from_secs(secs);
     let status = loop {
-        match child.try_wait().map_err(|e| format!("wait processor: {e}"))? {
+        match child.try_wait().map_err(|e| ProcessorError { message: format!("wait processor: {e}"), calls: 1, prompt_tokens: 0, completion_tokens: 0 })? {
             Some(s)=>break s,
-            None if std::time::Instant::now()>=deadline=>{let _=child.kill();let _=child.wait();return Err(format!("processor timed out after {secs}s"))},
+            None if std::time::Instant::now()>=deadline=>{let _=child.kill();let _=child.wait();return Err(ProcessorError { message: format!("processor timed out after {secs}s"), calls: 1, prompt_tokens: 0, completion_tokens: 0 })},
             None=>std::thread::sleep(Duration::from_millis(10)),
         }
     };
-    let bytes = rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("drain stdout: {e}"))?.map_err(|e| format!("read stdout: {e}"))?;
-    if !status.success() { return Err(format!("processor exited with {status}")); }
+    let bytes = rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|e| ProcessorError { message: format!("drain stdout: {e}"), calls: 1, prompt_tokens: 0, completion_tokens: 0 })?
+        .map_err(|e| ProcessorError { message: format!("read stdout: {e}"), calls: 1, prompt_tokens: 0, completion_tokens: 0 })?;
+    if !status.success() { return Err(ProcessorError { message: format!("processor exited with {status}"), calls: 1, prompt_tokens: 0, completion_tokens: 0 }); }
     Ok((String::from_utf8_lossy(&bytes).to_string(),1,0,0))
 }
 
-fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInput) -> Result<(String,u64,u64,u64), String> {
+fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInput) -> ProcessorResult {
     let model = parsed.get("model").unwrap().to_string();
-    let key = parsed.get("api-key-env").map(|name| std::env::var(name).map_err(|_| format!("env var {name} is not set"))).transpose()?;
+    let key = parsed.get("api-key-env").map(|name| std::env::var(name).map_err(|_| format!("env var {name} is not set"))).transpose().map_err(ProcessorError::zero)?;
     let make_body = |with_format: bool, with_effort: bool, temperature: f64| {
         let mut b = json!({"model":model,"messages":[
             {"role":"system","content":"You extract only verbatim-grounded durable facts. Return strict JSON."},
@@ -368,7 +395,7 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
                     last = "endpoint rejected response_format; retrying without it".into();
                     continue;
                 }
-                return Err(format!("openai-compat HTTP 400 after optional-parameter fallback: {}", v["error"].as_str().unwrap_or("bad request")));
+                return Err(ProcessorError { message: format!("openai-compat HTTP 400 after optional-parameter fallback: {}", v["error"].as_str().unwrap_or("bad request")), calls, prompt_tokens, completion_tokens });
             }
             Err(ureq::Error::Status(code, resp)) if matches!(code,429|500|502|503|504) => {
                 let delay = retry_delay_ms(Some(&resp), attempt);
@@ -387,14 +414,14 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
                     std::thread::sleep(delay.min(remaining));
                     continue;
                 }
-                return Err(last);
+                return Err(ProcessorError { message: last, calls, prompt_tokens, completion_tokens });
             }
         }
     }
-    Err(last)
+    Err(ProcessorError { message: last, calls, prompt_tokens, completion_tokens })
 }
 
-fn invoke_processor(parsed: &crate::args::Args, session: &SessionInput) -> Result<(String,u64,u64,u64), String> {
+fn invoke_processor(parsed: &crate::args::Args, session: &SessionInput) -> ProcessorResult {
     if let Some(cmd) = parsed.get("processor-cmd") {
         command_processor(cmd, session)
     } else {
@@ -725,23 +752,35 @@ pub(crate) fn run_facts_profile(parsed: &crate::args::Args, project: &str) -> i3
         concurrency,
         delay_ms,
         |idx| invoke_processor(parsed, &sessions[idx]),
-        || Err("extraction worker panicked".into()),
+        || Err(ProcessorError::zero("extraction worker panicked".into())),
     );
     let mut all_facts = Vec::new();
     for (idx, result) in raw_results {
         if idx == usize::MAX { totals.sessions_failed += 1; session_errors.push(json!({"session_id":"unknown","error":"extraction worker panicked"})); continue; }
         let session = &sessions[idx];
-        match result.and_then(|(raw,calls,pt,ct)| {
-            totals.provider_calls += calls;
-            totals.prompt_tokens += pt;
-            totals.completion_tokens += ct;
-            let extractor = extractor_id(parsed);
-            parse_and_ground(project, session, &raw, &mut totals, &extractor)
-        }) {
-            Ok(facts) => all_facts.extend(facts),
-            Err(e) => {
+        // Usage accounting is unconditional: provider calls and tokens count
+        // toward totals whether the extraction succeeded, failed grounding,
+        // or exhausted every retry — a failed batch still cost real money.
+        match result {
+            Ok((raw, calls, pt, ct)) => {
+                totals.provider_calls += calls;
+                totals.prompt_tokens += pt;
+                totals.completion_tokens += ct;
+                let extractor = extractor_id(parsed);
+                match parse_and_ground(project, session, &raw, &mut totals, &extractor) {
+                    Ok(facts) => all_facts.extend(facts),
+                    Err(e) => {
+                        totals.sessions_failed += 1;
+                        session_errors.push(json!({"session_id": session.session_id.as_str(), "error": e}));
+                    }
+                }
+            }
+            Err(perr) => {
+                totals.provider_calls += perr.calls;
+                totals.prompt_tokens += perr.prompt_tokens;
+                totals.completion_tokens += perr.completion_tokens;
                 totals.sessions_failed += 1;
-                session_errors.push(json!({"session_id": session.session_id.as_str(), "error": e}));
+                session_errors.push(json!({"session_id": session.session_id.as_str(), "error": perr.message}));
             }
         }
     }
@@ -1299,7 +1338,7 @@ srv.serve_forever()
         let (url, _port, mut child, log_path) = spawn_scenario_server(r#"[{"kind":"truncated"},{"kind":"malformed"},{"kind":"wrongshape"},{"kind":"malformed"}]"#);
         let args = scenario_args();
         let err = openai_processor(&args, &url, &scenario_session()).unwrap_err();
-        assert!(err.contains("malformed extraction JSON"), "error must name the content fault, got: {err}");
+        assert!(err.message.contains("malformed extraction JSON"), "error must name the content fault, got: {err}");
         assert_eq!(logged_temperatures(&log_path).len(), 4, "all four attempts exhausted");
         // Temperature escape progression: 0 deterministic, then 0.2, then 0.4.
         assert_eq!(logged_temperatures(&log_path), vec![0.0, 0.2, 0.4, 0.4]);

@@ -1005,6 +1005,18 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         }
     );
 
+    // F7: unit identities key the per-question checkpoint files — empty or
+    // duplicate question ids would collapse distinct questions onto one
+    // checkpoint and silently inflate resumed scores. Reject them before ANY
+    // work: never proceed, never write or reuse checkpoints.
+    {
+        let unit_ids: Vec<&str> = selection.iter().map(|&i| data[i]["question_id"].as_str().unwrap_or("")).collect();
+        if let Err(e) = crate::checkpoint::validate_unit_ids("longmemeval", &unit_ids) {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    }
+
     let tmp = tempfile::tempdir().expect("tmpdir");
     let mode2_active = m2.reader.is_some() || m2.consolidator.is_some();
     let mut acct = mode2::ProviderAccounting::default();
@@ -1617,8 +1629,8 @@ print(json.dumps(out))
         assert_eq!(a, b, "full-resume report replays bit-exactly");
 
         // Partial resume: delete q3_abs + q4 checkpoints; those two recompute.
-        for u in ["q3_abs.json", "q4.json"] {
-            std::fs::remove_file(fp_dirs[0].join(u)).unwrap();
+        for u in ["q3_abs", "q4"] {
+            std::fs::remove_file(crate::checkpoint::unit_path(&fp_dirs[0], u)).unwrap();
         }
         std::fs::write(&log, "").unwrap();
         let out_part = dir.path().join("partial.json");
@@ -1643,6 +1655,162 @@ print(json.dumps(out))
         assert_eq!(run_longmemeval(data.to_str().unwrap(), 5, 0, out_alt.to_str().unwrap(), &cache_s, &mk()), 0);
         let alt_r: Value = serde_json::from_str(&std::fs::read_to_string(&out_alt).unwrap()).unwrap();
         assert_eq!(alt_r["mode2"]["qa_checkpoint_hits"], json!(0), "top_k change invalidates all checkpoints");
+    }
+
+    #[test]
+    fn longmemeval_checkpoint_fingerprint_tracks_command_script_bytes() {
+        // F6 exact repro: the checkpoint fingerprint must cover the CONTENTS
+        // of command-transport scripts, not just the command string. Editing
+        // reader.py in place must invalidate every checkpoint even though
+        // the --reader-cmd string is byte-identical.
+        let dir = tempfile::tempdir().unwrap();
+        // Single-question fixture scoring 1/1 when the reader answers right.
+        let fixture = json!([{
+            "question_id": "q-f6",
+            "question_type": "single-session-user",
+            "question": "What drink does the user like?",
+            "answer": "mint tea",
+            "question_date": "2023/05/08 (Mon) 10:00",
+            "haystack_session_ids": ["s-f6"],
+            "haystack_dates": ["2023-05-08"],
+            "answer_session_ids": ["s-f6"],
+            "haystack_sessions": [[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+        }]);
+        let data = dir.path().join("lme-f6.json");
+        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+        let reader_body = |answer: &str| format!(r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+print(json.dumps({{'answer':'{answer}','abstained':False}}))
+"#);
+        let reader = lme_exe(dir.path(), "f6_reader.py", &reader_body("mint tea"));
+        let proc = lme_facts_proc(dir.path());
+        let cache = dir.path().join("cache");
+        let cache_s = cache.to_string_lossy().to_string();
+        let mk = || Mode2Runtime {
+            reader: Some(Transport::Command(reader.clone())),
+            judge: Some(JudgeTransport::Exact),
+            consolidator: Some(Transport::Command(proc.clone())),
+            consolidate_profile: "facts".into(),
+            strict_control: true,
+            full_context_control: true,
+            resume_qa: true,
+            ..Default::default()
+        };
+        let out1 = dir.path().join("f6-run1.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out1.to_str().unwrap(), &cache_s, &mk()), 0);
+        let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+        let arm = &r1["mode2"]["arms"]["verbatim-only"]["overall"];
+        assert_eq!((arm["correct"].as_u64().unwrap(), arm["total"].as_u64().unwrap()), (1, 1), "first run scores 1/1: {arm}");
+        assert_eq!(r1["mode2"]["qa_checkpoint_hits"], json!(0), "first run populates checkpoints");
+
+        // Edit reader.py IN PLACE — identical command string, different bytes.
+        std::fs::write(dir.path().join("f6_reader.py"), reader_body("coffee")).unwrap();
+        let out2 = dir.path().join("f6-run2.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out2.to_str().unwrap(), &cache_s, &mk()), 0);
+        let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
+        assert_eq!(r2["mode2"]["qa_checkpoint_hits"], json!(0), "edited script must invalidate every checkpoint — zero resume hits");
+        let arm2 = &r2["mode2"]["arms"]["verbatim-only"]["overall"];
+        assert_eq!((arm2["correct"].as_u64().unwrap(), arm2["total"].as_u64().unwrap()), (0, 1), "recomputed run scores 0/1 with the edited reader: {arm2}");
+    }
+
+    #[test]
+    fn longmemeval_duplicate_question_ids_are_rejected_exit2() {
+        // F7: two distinct questions sharing one question_id would collide on
+        // the same checkpoint file — the second's scored work credited to the
+        // first's checkpoint. Hard exit 2 before any work, never inflate.
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |drink: &str| json!({
+            "question_id": "q-dup",
+            "question_type": "single-session-user",
+            "question": "What drink does the user like?",
+            "answer": drink,
+            "question_date": "2023/05/08 (Mon) 10:00",
+            "haystack_session_ids": ["s-dup"],
+            "haystack_dates": ["2023-05-08"],
+            "answer_session_ids": ["s-dup"],
+            "haystack_sessions": [[{"role":"user","content":format!("I like {drink} every morning.")},{"role":"assistant","content":"Noted."}]]
+        });
+        let data = dir.path().join("lme-dup.json");
+        std::fs::write(&data, serde_json::to_string(&json!([mk("mint tea"), mk("ginger tea")])).unwrap()).unwrap();
+        let reader = lme_exe(dir.path(), "dup_reader.py", "#!/usr/bin/env python3
+import sys,json
+json.load(sys.stdin)
+print(json.dumps({'answer':'x','abstained':False}))
+");
+        let cache = dir.path().join("cache");
+        let rt = Mode2Runtime {
+            reader: Some(Transport::Command(reader)),
+            judge: Some(JudgeTransport::Exact),
+            resume_qa: true,
+            ..Default::default()
+        };
+        let out = dir.path().join("dup-out.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out.to_str().unwrap(), cache.to_str().unwrap(), &rt), 2, "duplicate question ids must exit 2");
+    }
+
+    #[test]
+    fn longmemeval_missing_question_id_is_rejected_exit2() {
+        // F7 polish: a row with a missing/null/non-string question_id must
+        // not silently validate as a synthetic id — it is an empty identity
+        // and a hard exit-2 data bug before any checkpoint work.
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = json!({
+            "question_type": "single-session-user",
+            "question": "What drink does the user like?",
+            "answer": "mint tea",
+            "question_date": "2023/05/08 (Mon) 10:00",
+            "haystack_session_ids": ["s-noid"],
+            "haystack_dates": ["2023-05-08"],
+            "answer_session_ids": ["s-noid"],
+            "haystack_sessions": [[{"role":"user","content":"I like mint tea."},{"role":"assistant","content":"Noted."}]]
+        });
+        assert!(q.get("question_id").is_none(), "fixture deliberately omits question_id");
+        let data = dir.path().join("lme-noid.json");
+        std::fs::write(&data, serde_json::to_string(&json!([q])).unwrap()).unwrap();
+        let reader = lme_exe(dir.path(), "noid_reader.py", "#!/usr/bin/env python3
+import sys,json
+json.load(sys.stdin)
+print(json.dumps({'answer':'x','abstained':False}))
+");
+        let cache = dir.path().join("cache");
+        let rt = Mode2Runtime {
+            reader: Some(Transport::Command(reader)),
+            judge: Some(JudgeTransport::Exact),
+            resume_qa: true,
+            ..Default::default()
+        };
+        let out = dir.path().join("noid-out.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out.to_str().unwrap(), cache.to_str().unwrap(), &rt), 2, "missing question_id must exit 2");
+        // Null and non-string ids are the same empty-identity data bug.
+        for bad in [json!(null), json!(42)] {
+            q["question_id"] = bad;
+            std::fs::write(&data, serde_json::to_string(&json!([q.clone()])).unwrap()).unwrap();
+            assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out.to_str().unwrap(), cache.to_str().unwrap(), &rt), 2, "null/non-string question_id must exit 2");
+        }
+    }
+
+    #[test]
+    fn checkpoint_unit_paths_never_collide_on_punctuation() {
+        // F7 path hardening: sanitization maps punctuation to underscores,
+        // so without the digest suffix "q/1" and "q:1" would share one file.
+        let dir = std::path::Path::new("/tmp");
+        let a = crate::checkpoint::unit_path(dir, "q/1");
+        let b = crate::checkpoint::unit_path(dir, "q:1");
+        assert_ne!(a, b, "punctuation-distinct ids must map to disjoint checkpoint files");
+        let same = crate::checkpoint::unit_path(dir, "q/1");
+        assert_eq!(a, same, "mapping is deterministic");
+    }
+
+    #[test]
+    fn validate_unit_ids_rejects_empty_and_duplicate() {
+        assert!(crate::checkpoint::validate_unit_ids("t", &["a", "b", "c"]).is_ok());
+        let err = crate::checkpoint::validate_unit_ids("t", &["a", "", "c"]).unwrap_err();
+        assert!(err.contains("empty"), "empty id named: {err}");
+        let err = crate::checkpoint::validate_unit_ids("t", &["a", "  ", "c"]).unwrap_err();
+        assert!(err.contains("empty"), "whitespace-only id named: {err}");
+        let err = crate::checkpoint::validate_unit_ids("t", &["a", "b", "a"]).unwrap_err();
+        assert!(err.contains("duplicated") && err.contains("\"a\""), "duplicate named with positions: {err}");
     }
 
     #[test]
@@ -1690,7 +1858,8 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
         assert_eq!(fp_dirs.len(), 1);
         let mut units: Vec<String> = std::fs::read_dir(&fp_dirs[0]).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         units.sort();
-        assert_eq!(units, vec!["q1.json".to_string(), "q3_abs.json".to_string(), "q4.json".to_string()], "only clean questions are checkpointed: {units:?}");
+        let expected: Vec<String> = ["q1", "q3_abs", "q4"].iter().map(|q| crate::checkpoint::unit_path(std::path::Path::new(""), q).file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(units, expected, "only clean questions are checkpointed: {units:?}");
 
         // Resume: the three clean questions replay, q2 recomputes (and fails
         // again — the reader is still flaky — but the retry must be visible).

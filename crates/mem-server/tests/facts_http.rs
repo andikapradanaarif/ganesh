@@ -670,3 +670,65 @@ fn explain_metrics_project_isolation() {
         assert!(after.get(retired).is_none(), "store-global field {retired} absent after noise: {after}");
     }
 }
+
+#[test]
+fn pipe_in_predicate_or_scope_never_collides_claim_slots_over_rest() {
+    // F2 REST-level regression: the two colliding claims — ("city",
+    // "travel|prod") versus ("city|travel", "prod") — must live as
+    // independent singletons through the HTTP surface: distinct fact ids,
+    // distinct claim_slot encodings, both active in search and profile.
+    let (server, _tmp) = boot();
+    let rest = server.rest.clone();
+    let (pid, text) = passage(&rest);
+
+    let mut fa = fact_body(&pid, &text, None);
+    fa["idempotency_key"] = json!("pipe-fa");
+    fa["predicate"] = json!("city");
+    fa["scope"] = json!("travel|prod");
+    fa["object_text"] = json!("Paris");
+    let (st, ra) = post(&rest, "/v1/facts", "key-alpha", fa);
+    assert_eq!(st, 200, "{ra}");
+    assert_eq!(ra["status"].as_str(), Some("inserted"));
+    let id_a = ra["fact_id"].as_str().unwrap().to_string();
+
+    let mut fb = fact_body(&pid, &text, None);
+    fb["idempotency_key"] = json!("pipe-fb");
+    fb["predicate"] = json!("city|travel");
+    fb["scope"] = json!("prod");
+    fb["object_text"] = json!("Berlin");
+    fb["valid_from"] = json!("2026-01-02");
+    let (st, rb) = post(&rest, "/v1/facts", "key-alpha", fb);
+    assert_eq!(st, 200, "{rb}");
+    assert_eq!(rb["status"].as_str(), Some("inserted"), "second write must be an independent insertion, never a merge or supersession: {rb}");
+    let id_b = rb["fact_id"].as_str().unwrap().to_string();
+
+    assert_ne!(id_a, id_b, "distinct claims must carry distinct fact ids");
+    assert_ne!(ra["claim_slot"].as_str().unwrap(), rb["claim_slot"].as_str().unwrap(), "distinct claims must carry distinct claim_slot encodings");
+
+    // Both remain active through REST search.
+    let search = json!({"query":"Alice city","as_of":"2026-02-01"});
+    let (st, out) = post(&rest, "/v1/facts/search", "key-alpha", search);
+    assert_eq!(st, 200, "{out}");
+    let objects: Vec<&str> = out["facts"].as_array().map(|fs| fs.iter().filter_map(|f| f["object"].as_str()).collect()).unwrap_or_default();
+    assert!(objects.contains(&"Paris"), "first fact active in search: {objects:?}");
+    assert!(objects.contains(&"Berlin"), "second fact active in search: {objects:?}");
+
+    // Both remain present through REST profile.
+    let profile_q = json!({"query":"Alice city","as_of":"2026-02-01"});
+    let (st, prof) = post(&rest, "/v1/facts/profile", "key-alpha", profile_q);
+    assert_eq!(st, 200, "{prof}");
+    let prof_json = serde_json::to_string(&prof).unwrap();
+    assert!(prof_json.contains("Paris"), "first fact in profile: {prof_json}");
+    assert!(prof_json.contains("Berlin"), "second fact in profile: {prof_json}");
+
+    // Equal-value write into the SECOND slot never merges into the first fact.
+    let mut fc = fact_body(&pid, &text, None);
+    fc["idempotency_key"] = json!("pipe-fc");
+    fc["predicate"] = json!("city|travel");
+    fc["scope"] = json!("prod");
+    fc["object_text"] = json!("Paris");
+    fc["valid_from"] = json!("2026-01-03");
+    let (st, rc) = post(&rest, "/v1/facts", "key-alpha", fc);
+    assert_eq!(st, 200, "{rc}");
+    assert_ne!(rc["fact_id"].as_str().unwrap(), id_a, "equal-object write in a DIFFERENT claim slot must never merge into the first fact id: {rc}");
+}

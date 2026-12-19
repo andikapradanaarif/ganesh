@@ -439,7 +439,10 @@ async fn search_handler(
         // active model identities. Delivery telemetry is outside this
         // boundary (the handler records it identically for hits and misses).
         let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, req.include_abstained_passages, &state2.model_identities);
-        if let Some(cached) = state2.qcache.get(&cache_key) {
+        // Optimistic probe only: a miss here is not final (the post-lock
+        // recheck below still runs) and must not increment misses — the
+        // recheck is the single authoritative counting point per query.
+        if let Some(cached) = state2.qcache.get_if_present(&cache_key) {
             return Ok(cached);
         }
         // Embed OUTSIDE the store lock: ONNX inference is the expensive part

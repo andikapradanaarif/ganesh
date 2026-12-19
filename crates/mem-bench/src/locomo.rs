@@ -1029,6 +1029,17 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
 pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &str, cache_dir: &str, m2: &Mode2Runtime) -> i32 {
     let raw = std::fs::read_to_string(data_path).expect("read locomo data");
     let convs: Vec<Value> = serde_json::from_str(&raw).expect("parse locomo");
+    // F7: unit identities key the per-conversation checkpoint files — empty
+    // or duplicate sample ids would collapse distinct conversations onto one
+    // checkpoint and silently inflate resumed scores. Reject them before ANY
+    // work: never proceed, never write or reuse checkpoints.
+    {
+        let unit_ids: Vec<&str> = convs.iter().take(max_convs).map(|conv| conv["sample_id"].as_str().unwrap_or("")).collect();
+        if let Err(e) = crate::checkpoint::validate_unit_ids("locomo", &unit_ids) {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    }
     let win_words_env: usize = mem_brand::env_var("LOCO_WIN_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let tmp = tempfile::tempdir().expect("tmpdir");
     let snap_dir = tmp.path().join("snapshots");
