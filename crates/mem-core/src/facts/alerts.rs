@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::store::RevisionMeta;
 
 use super::truth::{dominance_key, fact_evidence_citations, logical_slot, valid_time_contains, AssertionReadout};
 use super::FactRow;
@@ -41,7 +40,6 @@ pub(crate) fn collect_alert_pairs(
     evidence_ok: &HashMap<String, bool>,
     evaluation: &super::edges::EdgeEvaluation,
     readout: &AssertionReadout,
-    eligible: &HashMap<String, RevisionMeta>,
     scope: &str,
     as_of_epoch: i64,
 ) -> Vec<AlertPairCapture> {
@@ -113,8 +111,8 @@ pub(crate) fn collect_alert_pairs(
         {
             continue;
         }
-        let superseded_citations = fact_evidence_citations(fact, readout, eligible);
-        let current_citations = fact_evidence_citations(winner, readout, eligible);
+        let superseded_citations = fact_evidence_citations(fact, readout);
+        let current_citations = fact_evidence_citations(winner, readout);
         if superseded_citations.is_empty() || current_citations.is_empty() {
             continue;
         }

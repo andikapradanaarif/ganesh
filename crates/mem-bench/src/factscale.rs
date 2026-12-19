@@ -1377,16 +1377,13 @@ pub fn run_factscale(sizes: &[usize], iters: usize) -> (Value, i32) {
     // SAFETY-RELEVANT NOTE: this process never serves real traffic — env
     // redirection is benchmark-local and documented in the report.
     for suffix in ["EMBEDDER_MODEL_DIR", "RERANKER_MODEL_DIR", "QA_VERIFIER_MODEL_DIR"] {
-        // mem-brand resolution prefers the MEM_ spelling, so redirecting the
-        // primary name is sufficient even when a legacy spelling is present.
         std::env::set_var(format!("MEM_{suffix}"), "/nonexistent/factscale-no-models");
     }
-    // Strip every requirement guard in both spellings: a inherited
-    // MEM_REQUIRE_*=1 must never force a model load inside a benchmark that
-    // certifies pure SQL/truth-maintenance scaling.
+    // Strip every requirement guard: an inherited MEM_REQUIRE_*=1 must never
+    // force a model load inside a benchmark that certifies pure
+    // SQL/truth-maintenance scaling.
     for suffix in ["REQUIRE_EMBEDDER", "REQUIRE_RERANKER", "REQUIRE_QA_VERIFIER"] {
         std::env::remove_var(format!("MEM_{suffix}"));
-        std::env::remove_var(format!("GANESH_{suffix}"));
     }
     // Hard certification gate: the lazy model OnceLocks must resolve to
     // unavailable. Because main dispatches fact-scale before any requirement

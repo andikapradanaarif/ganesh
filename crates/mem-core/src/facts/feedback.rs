@@ -14,7 +14,7 @@ use rusqlite::params;
 use crate::store::{Store, StoreError};
 use crate::types::now_rfc3339;
 
-use super::edges::{edge_id_for, upsert_fact_edge_tx, FactEdgeSpec};
+use super::edges::{upsert_fact_edge_tx, FactEdgeSpec};
 use super::ground::validate_supports;
 use super::write::upsert_fact_tx;
 use super::{invalid_fact, invalid_fact_notfound};
@@ -305,14 +305,6 @@ fn feedback_write_spec(
     })
 }
 
-/// True when the fact currently carries an active retraction record.
-#[allow(dead_code)]
-pub(crate) fn retraction_active(store: &Store, fact_id: &str) -> Result<bool, StoreError> {
-    Ok(store.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM fact_retractions WHERE fact_id = ?1)", [fact_id], |r| r.get::<_, bool>(0),
-    )?)
-}
-
 /// Restoration path shared with ordinary writes: any accepted grounded write
 /// that merges into a retracted fact lifts the retraction, because fresh
 /// eligible evidence is exactly the reversal the audit record anticipates.
@@ -487,10 +479,4 @@ pub(crate) fn load_retractions(store: &Store) -> Result<std::collections::HashSe
     let mut stmt = store.conn.prepare("SELECT fact_id FROM fact_retractions")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<Result<std::collections::HashSet<_>, _>>()?)
-}
-
-/// Deterministic edge id exposed for feedback receipts referencing lineage.
-#[allow(dead_code)]
-pub(crate) fn correction_edge_id(project: &str, from: &str, to: &str) -> String {
-    edge_id_for(project, from, to, "corrects")
 }

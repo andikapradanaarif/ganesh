@@ -22,8 +22,7 @@ The policy maps bearer keys to installations and projects:
 }
 ```
 
-Keys are secrets. They travel only in the `X-Api-Key` header (the legacy
-`X-Ganesh-Key` header is still accepted as a fallback) or
+Keys are secrets. They travel only in the `X-Api-Key` header or
 `Authorization: Bearer`), never in URLs, and the service
 never persists them — audit and authorship record the non-secret installation
 label.

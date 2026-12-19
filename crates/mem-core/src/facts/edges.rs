@@ -104,9 +104,7 @@ pub struct FactEdgeReceipt {
 pub(crate) struct FactEdgeRow {
     from_scope: String,
     to_scope: String,
-    #[allow(dead_code)]
     pub edge_id: String,
-    #[allow(dead_code)]
     pub project: String,
     pub from_fact_id: String,
     pub to_fact_id: String,
@@ -1138,8 +1136,8 @@ fn compute_contradicted(
 
 /// Evaluate every edge over the post-projection fact rows. `evidence_ok`
 /// carries, per fact, whether any caller-eligible non-revoked evidence backs
-/// it at this as_of (assertion backing or legacy visible citations); it is
-/// computed by the caller because it needs citation-ledger access.
+/// it at this as_of; it is computed by the caller because it needs
+/// citation-ledger access.
 ///
 /// Edge composition is deterministic and stratified:
 ///

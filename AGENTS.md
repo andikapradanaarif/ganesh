@@ -161,9 +161,8 @@ comparability.
 ## Configuration
 
 Retrieval is tuned with environment variables, read in
-`RetrievalConfig::default()` and the model modules. Every `MEM_*` variable
-also accepts its legacy pre-rename `GANESH_*` spelling as a fallback when the
-`MEM_*` form is unset. Treat the defaults as the
+`RetrievalConfig::default()` and the model modules. Only the canonical
+`MEM_*` spellings are honored. Treat the defaults as the
 current frozen configuration; the M1 experiment flags exist so evaluation
 reports can reproduce a pinned arm by unsetting them.
 

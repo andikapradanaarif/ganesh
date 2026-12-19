@@ -173,67 +173,6 @@ impl Store {
              );",
         )?;
 
-        // SQLite cannot drop a column-level UNIQUE constraint in place. Facts
-        // are new in M3.5-B, but stores created by an early revision of this
-        // branch may already carry the global-idempotency shape; rebuild that
-        // table once into project-scoped uniqueness while preserving every
-        // durable row. Dependent fact_supports rows reference the table by
-        // name, so the standard rename/copy/rename migration retains them.
-        let facts_ddl: Option<String> = conn
-            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'facts'", [], |r| r.get(0))
-            .ok();
-        if facts_ddl.as_deref().is_some_and(|sql| sql.contains("idempotency_key TEXT NOT NULL UNIQUE")) {
-            let foreign_keys_were_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 0;
-            conn.execute_batch("PRAGMA foreign_keys=OFF")?;
-            let migration = conn.execute_batch(
-                "BEGIN IMMEDIATE;
-                 DROP TABLE IF EXISTS facts_new;
-                 CREATE TABLE facts_new (
-                   fact_id TEXT PRIMARY KEY,
-                   idempotency_key TEXT NOT NULL,
-                   project TEXT NOT NULL,
-                   scope TEXT NOT NULL DEFAULT '',
-                   subject_entity_id TEXT NOT NULL REFERENCES entities(entity_id),
-                   predicate TEXT NOT NULL,
-                   object_text TEXT NOT NULL,
-                   object_entity_id TEXT REFERENCES entities(entity_id),
-                   slot_cardinality TEXT NOT NULL DEFAULT 'multi',
-                   claim_slot TEXT NOT NULL,
-                   valid_from TEXT NOT NULL,
-                   valid_from_epoch INTEGER NOT NULL,
-                   valid_until TEXT,
-                   valid_until_epoch INTEGER,
-                   last_confirmed_at TEXT NOT NULL,
-                   authority INTEGER NOT NULL DEFAULT 0,
-                   status TEXT NOT NULL DEFAULT 'active',
-                   supersedes_fact_id TEXT REFERENCES facts(fact_id),
-                   staleness_tier TEXT NOT NULL DEFAULT 'hot',
-                   extractor_id TEXT NOT NULL DEFAULT 'manual',
-                   created_at TEXT NOT NULL,
-                   embedding BLOB,
-               tags TEXT NOT NULL DEFAULT '',
-                   UNIQUE(project, idempotency_key)
-                 );
-                 INSERT INTO facts_new (
-                   fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text,
-                   object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch,
-                   valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id,
-                   staleness_tier, extractor_id, created_at, embedding
-                 ) SELECT fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text,
-                   object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch,
-                   valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id,
-                   staleness_tier, extractor_id, created_at, embedding FROM facts;
-                 DROP TABLE facts;
-                 ALTER TABLE facts_new RENAME TO facts;
-                 COMMIT;",
-            );
-            if let Err(err) = migration {
-                let _ = conn.execute_batch("ROLLBACK");
-                conn.execute_batch(if foreign_keys_were_on { "PRAGMA foreign_keys=ON" } else { "PRAGMA foreign_keys=OFF" })?;
-                return Err(err.into());
-            }
-            conn.execute_batch(if foreign_keys_were_on { "PRAGMA foreign_keys=ON" } else { "PRAGMA foreign_keys=OFF" })?;
-        }
         // Derived retrieval state and hot-path indexes are created up front so
         // incremental write-time indexing (issue #228) always has its target
         // tables ready — the write transaction cannot fail halfway through
@@ -338,8 +277,10 @@ impl Store {
                PRIMARY KEY (fact_id, project)
              );",
         )?;
-        // Schema-version guard: a pre-M2 revisions table lacks the lifecycle
-        // columns and would otherwise silently degrade every read.
+        // Schema-version guard: v1 stores carry every lifecycle/fact column
+        // from creation. A database missing any of them predates the v1
+        // schema and is rejected fail-closed — pre-launch dev stores are
+        // never silently reshaped; rebuild from snapshots instead.
         let cols: Vec<String> = {
             let mut cstmt = conn.prepare("PRAGMA table_info(revisions)")?;
             cstmt
@@ -347,22 +288,13 @@ impl Store {
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default()
         };
-        if !cols.is_empty() && !cols.iter().any(|c| c == "claim_key") {
-            return Err(StoreError::SchemaMismatch {
-                detail: "revisions table predates the M2 lifecycle schema; rebuild the store from snapshots".to_string(),
-            });
+        for required in ["claim_key", "revision_url"] {
+            if !cols.is_empty() && !cols.iter().any(|c| c == required) {
+                return Err(StoreError::SchemaMismatch {
+                    detail: format!("revisions table predates the v1 schema (missing {required}); rebuild the store from snapshots"),
+                });
+            }
         }
-        // Additive M3.5-B migration: revision-specific citation URLs are
-        // mutable manifest metadata carried per revision, unlike the source
-        // row's first-write fallback. Existing databases gain the column in
-        // place; fresh databases already have it in the CREATE TABLE above.
-        if !cols.is_empty() && !cols.iter().any(|c| c == "revision_url") {
-            conn.execute("ALTER TABLE revisions ADD COLUMN revision_url TEXT NOT NULL DEFAULT ''", [])?;
-        }
-        // Additive M3.6-B migration: durable facts carry a small normalized
-        // semantic concept vocabulary used by derived FTS/embeddings. Existing
-        // databases gain an empty-tag column in place; canonical rows are never
-        // rewritten by the migration itself.
         let fcols: Vec<String> = {
             let mut fstmt = conn.prepare("PRAGMA table_info(facts)")?;
             fstmt
@@ -370,20 +302,23 @@ impl Store {
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default()
         };
-        if !fcols.is_empty() && !fcols.iter().any(|c| c == "tags") {
-            conn.execute("ALTER TABLE facts ADD COLUMN tags TEXT NOT NULL DEFAULT ''", [])?;
+        for required in ["tags", "fact_semantics"] {
+            if !fcols.is_empty() && !fcols.iter().any(|c| c == required) {
+                return Err(StoreError::SchemaMismatch {
+                    detail: format!("facts table predates the v1 schema (missing {required}); rebuild the store from snapshots"),
+                });
+            }
         }
-        // Additive M3.6-B episodic/membership migration: rows written before
-        // fact_semantics existed carry ''. Readers normalize '' to the
-        // cardinality-derived default (state for single, membership for
-        // multi), preserving the pre-existing write contract exactly.
-        if !fcols.is_empty() && !fcols.iter().any(|c| c == "fact_semantics") {
-            conn.execute("ALTER TABLE facts ADD COLUMN fact_semantics TEXT NOT NULL DEFAULT ''", [])?;
+        // The v1 facts table scopes idempotency per project; the pre-v1
+        // global-UNIQUE shape is rejected rather than rebuilt in place.
+        let facts_ddl: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'facts'", [], |r| r.get(0))
+            .ok();
+        if facts_ddl.as_deref().is_some_and(|sql| sql.contains("idempotency_key TEXT NOT NULL UNIQUE")) {
+            return Err(StoreError::SchemaMismatch {
+                detail: "facts table predates the v1 project-scoped idempotency schema; rebuild the store from snapshots".to_string(),
+            });
         }
-        // Additive M3.6-C hardening migration: conjunctive support groups
-        // record their write-time cardinality so a compliance purge (or any
-        // partial row loss) can never leave a shrunken group looking
-        // complete — completeness requires ALL originally written spans.
         {
             let mut gstmt = conn.prepare("PRAGMA table_info(fact_support_groups)")?;
             let gcols: Vec<String> = gstmt
@@ -391,27 +326,11 @@ impl Store {
                 .filter_map(|c| c.ok())
                 .collect();
             if !gcols.is_empty() && !gcols.iter().any(|c| c == "group_size") {
-                conn.execute("ALTER TABLE fact_support_groups ADD COLUMN group_size INTEGER NOT NULL DEFAULT 1", [])?;
-                // Backfill exact write-time cardinalities: unmolested stores
-                // still carry every row of each group, so the true size is
-                // the row count per group. (M3.6-C predates any release, so
-                // this migration exists for development stores only.)
-                conn.execute(
-                    "UPDATE fact_support_groups SET group_size = (SELECT COUNT(*) FROM fact_support_groups g2 WHERE g2.group_id = fact_support_groups.group_id)",
-                    [],
-                )?;
+                return Err(StoreError::SchemaMismatch {
+                    detail: "fact_support_groups table predates the v1 schema (missing group_size); rebuild the store from snapshots".to_string(),
+                });
             }
         }
-        // Normalize legacy CSV audiences into the join table on every open.
-        // INSERT OR IGNORE makes the backfill idempotent; the CSV column
-        // remains only the write-input compatibility representation.
-        backfill_revision_audiences(&conn)?;
-        repair_pre_m36b_multi_timelines(&conn)?;
-        upgrade_fact_fts_format(&conn)?;
-        // Tombstone-identity migration: pre-hardening tombstones carry no
-        // digest/byte-length, so reimport exactness is unverifiable for them
-        // and those ids stay burned (fail-closed). All later deletions record
-        // identity and permit exact late-arrival reimport only.
         let tcols: Vec<String> = {
             let mut tstmt = conn.prepare("PRAGMA table_info(revision_tombstones)")?;
             tstmt
@@ -419,15 +338,14 @@ impl Store {
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default()
         };
-        // Each column independently: a crash or failure between the two ALTERs
-        // must not leave the second permanently skipped because the first
-        // already exists.
-        if !tcols.is_empty() && !tcols.iter().any(|c| c == "digest") {
-            conn.execute("ALTER TABLE revision_tombstones ADD COLUMN digest TEXT NOT NULL DEFAULT ''", [])?;
+        for required in ["digest", "bytes"] {
+            if !tcols.is_empty() && !tcols.iter().any(|c| c == required) {
+                return Err(StoreError::SchemaMismatch {
+                    detail: format!("revision_tombstones table predates the v1 schema (missing {required}); rebuild the store from snapshots"),
+                });
+            }
         }
-        if !tcols.is_empty() && !tcols.iter().any(|c| c == "bytes") {
-            conn.execute("ALTER TABLE revision_tombstones ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0", [])?;
-        }
+        upgrade_fact_fts_format(&conn)?;
         Ok(Store {
             conn,
             mutation_gen: std::cell::Cell::new(0),
@@ -480,7 +398,8 @@ impl Store {
             "embeddings", "passages", "citations", "revision_tombstones", "idempotency_events",
             "tier2_meta", "usage_events", "revision_audiences", "entities", "entity_aliases",
             "facts", "fact_idempotency_keys", "fact_supports", "passages_fts", "facts_fts",
-            "passage_entities",
+            "passage_entities", "fact_assertions", "fact_support_groups", "fact_edges",
+            "fact_retractions", "ranking_feedback",
         ] {
             let exists: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -520,112 +439,12 @@ pub(crate) fn sync_revision_audiences_tx(
 }
 
 
-/// Idempotent repair for the pre-PR-#246 cardinality bug that applied
-/// singleton belief-revision transitions to episodic multi rows. Corrupted
-/// multi rows are restored as active open episodes. Rows that were already
-/// active and carry an explicit closed valid_until interval are legitimate
-/// episodic history and are deliberately preserved. Cross-cardinality
-/// duplicate folds from those databases cannot be split retroactively without
-/// re-extraction; this migration repairs timeline state only.
-fn repair_pre_m36b_multi_timelines(conn: &Connection) -> Result<(), StoreError> {
-    let done: Option<String> = conn.query_row(
-        "SELECT value FROM kv_meta WHERE key = 'multi_timeline_repaired_v1'",
-        [],
-        |row| row.get(0),
-    ).ok();
-    if done.as_deref() == Some("1") {
-        return Ok(());
-    }
-    // The migration is atomic: any failure partway through rolls back every
-    // row repair and audit write, so a crash cannot leave a half-repaired
-    // timeline with the completion marker unset (which would re-corrupt on
-    // the next open) or set (which would never heal).
-    conn.execute_batch("SAVEPOINT repair_multi_timelines")?;
-    let result = repair_pre_m36b_multi_timelines_inner(conn);
-    match result {
-        Ok(()) => {
-            conn.execute_batch("RELEASE repair_multi_timelines")?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK TO repair_multi_timelines");
-            let _ = conn.execute_batch("RELEASE repair_multi_timelines");
-            Err(e)
-        }
-    }
-}
-
-fn repair_pre_m36b_multi_timelines_inner(conn: &Connection) -> Result<(), StoreError> {
-    let affected_slots: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT claim_slot FROM facts WHERE slot_cardinality = 'multi'
-             AND (status IN ('conflicted','superseded') OR supersedes_fact_id IS NOT NULL)"
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    let changed = conn.execute(
-        "UPDATE facts SET status = 'active', supersedes_fact_id = NULL,
-            valid_until = NULL, valid_until_epoch = NULL, staleness_tier = 'hot'
-         WHERE slot_cardinality = 'multi'
-           AND (status IN ('conflicted','superseded') OR supersedes_fact_id IS NOT NULL)",
-        [],
-    )?;
-    if changed > 0 {
-        conn.execute(
-            "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![crate::types::now_iso(), "fact-timeline-repaired", "facts:multi", format!("repaired {changed} pre-M3.6-B corrupted multi rows")],
-        )?;
-    }
-    // Recompute singleton siblings in contaminated slots. A single call is
-    // sufficient because apply_belief_revision_tx reloads the complete slot.
-    for slot in affected_slots {
-        let single_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single'",
-            rusqlite::params![slot],
-            |row| row.get(0),
-        )?;
-        if single_count == 1 {
-            // apply_belief_revision_tx returns early for a lone single row
-            // (rows.len() <= 1), so a singleton contaminated by the old
-            // cross-cardinality bug would never heal through recomputation.
-            // A lone row has no competitors: active/open is the only correct
-            // state for it.
-            let healed = conn.execute(
-                "UPDATE facts SET status = 'active', valid_until = NULL, valid_until_epoch = NULL,
-                    supersedes_fact_id = NULL, staleness_tier = 'hot'
-                 WHERE claim_slot = ?1 AND slot_cardinality = 'single'
-                   AND (status IN ('conflicted','superseded') OR supersedes_fact_id IS NOT NULL)",
-                rusqlite::params![slot],
-            )?;
-            if healed > 0 {
-                conn.execute(
-                    "INSERT INTO audit_events (ts, event, revision, detail) VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![crate::types::now_iso(), "fact-timeline-repaired", format!("facts:{}", slot), format!("repaired {healed} lone contaminated singleton rows")],
-                )?;
-            }
-            continue;
-        }
-        let sql = format!("SELECT {} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single' ORDER BY valid_from_epoch, fact_id LIMIT 1", crate::facts::FACT_COLUMNS);
-        let row = conn.query_row(&sql, rusqlite::params![slot], crate::facts::fact_from_row).ok();
-        if let Some(row) = row {
-            crate::facts::timeline::apply_belief_revision_tx(conn, &row)?;
-        }
-    }
-    conn.execute(
-        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('multi_timeline_repaired_v1', '1')",
-        [],
-    )?;
-    Ok(())
-}
-
-/// Atomic, idempotent upgrade of the derived facts FTS format. Stores written
-/// before `fact-fts-v2` carry rows whose indexed text baked in the durable
-/// tag union, so a revoked tag keeps matching lexically until the next manual
-/// rebuild. Because the table is derived state, the upgrade is a pure SQL
-/// rebuild with zero neural inference; it runs once on open, inside a
-/// savepoint, and records completion in kv_meta so a crash can never leave a
-/// half-upgraded index behind the completion marker.
+/// Stamp the derived facts-FTS format watermark. Fresh (fact-free) stores
+/// are born in the current format — the write path and `rebuild_index`
+/// produce only current-format rows — so the watermark is simply recorded.
+/// Stores already at the version no-op. A store carrying fact rows without
+/// the watermark predates the v1 format and is rejected fail-closed rather
+/// than silently reshaped: rebuild from snapshots.
 fn upgrade_fact_fts_format(conn: &Connection) -> Result<(), StoreError> {
     let done: Option<String> = conn.query_row(
         "SELECT value FROM kv_meta WHERE key = 'fact_fts_format'",
@@ -635,46 +454,15 @@ fn upgrade_fact_fts_format(conn: &Connection) -> Result<(), StoreError> {
     if done.as_deref() == Some(crate::facts::write::FACT_FTS_FORMAT_VERSION) {
         return Ok(());
     }
-    conn.execute_batch("SAVEPOINT upgrade_fact_fts_format")?;
-    let result = upgrade_fact_fts_format_inner(conn);
-    match result {
-        Ok(()) => {
-            conn.execute_batch("RELEASE upgrade_fact_fts_format")?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK TO upgrade_fact_fts_format");
-            let _ = conn.execute_batch("RELEASE upgrade_fact_fts_format");
-            Err(e)
-        }
+    let fact_rows: i64 = conn.query_row("SELECT COUNT(*) FROM facts", [], |row| row.get(0))?;
+    if fact_rows > 0 {
+        return Err(StoreError::SchemaMismatch {
+            detail: "facts index predates the v1 FTS format; rebuild the store from snapshots".to_string(),
+        });
     }
-}
-
-fn upgrade_fact_fts_format_inner(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch("
-        DROP TABLE IF EXISTS facts_fts;
-        CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, index_text);
-    ")?;
-    crate::facts::write::rebuild_facts_fts_conn(conn)?;
     conn.execute(
         "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_fts_format', ?1)",
         rusqlite::params![crate::facts::write::FACT_FTS_FORMAT_VERSION],
     )?;
-    Ok(())
-}
-
-/// Idempotent upgrade backfill for databases written before the normalized
-/// audience table existed. Rows are derived exclusively from live revisions;
-/// deletion purges join rows with the revision, so tombstones never recreate
-/// grants.
-fn backfill_revision_audiences(conn: &Connection) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare("SELECT revision, audience FROM revisions")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    for row in rows {
-        let (revision, audience) = row?;
-        sync_revision_audiences_tx(conn, &revision, &audience)?;
-    }
     Ok(())
 }

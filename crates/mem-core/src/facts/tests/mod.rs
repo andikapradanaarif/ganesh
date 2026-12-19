@@ -249,7 +249,6 @@ fn frozen_v1_salt_golden_pins() {
     assert_eq!(super::fact_id_for("proj", "idem-1"), "fact-57974191f484d209d9bd519b");
     assert_eq!(super::entity_id_for("proj", "alice"), "ent-0594d0b5c8f14d287ec00578");
     assert_eq!(super::write::assertion_id_for("proj", "idem-1"), "asrt-d42bfdd1226b910710582aad");
-    assert_eq!(super::write::legacy_assertion_id_for("fact-abc"), "asrt-a8915dda8f1b088e4eb51576");
     assert_eq!(super::edges::edge_id_for("proj", "fact-a", "fact-b", "depends"), "edge-5ca03aa9259bdc923ba5a6fd");
     assert_eq!(super::feedback::feedback_idempotency_key("km", "sm"), "feedback-5a32432f840d2b53ca6361b9");
 }

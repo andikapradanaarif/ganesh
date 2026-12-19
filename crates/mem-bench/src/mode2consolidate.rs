@@ -95,10 +95,6 @@ pub(crate) fn consolidate_direct(
         .env("MEM_REST_URL", rest)
         .env("MEM_API_KEY", cx.writer_key)
         .env_remove("MEM_SPOOL_DIR")
-        // The legacy spelling must be cleared too: dual-prefix resolution in the
-        // child would otherwise observe a caller-provided GANESH_SPOOL_DIR and
-        // silently flip this forced-direct invocation into spool mode.
-        .env_remove("GANESH_SPOOL_DIR")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     match transport {

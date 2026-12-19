@@ -579,10 +579,8 @@ fn recipient_project(
 }
 
 /// Credential resolution: prefer `X-Api-Key` or `Authorization: Bearer`
-/// headers so API keys never leak into URL query logs; the legacy
-/// pre-rename `X-Ganesh-Key` header is honored as a fallback for existing
-/// clients, and the `?key=` query parameter remains as a final
-/// backward-compatible fallback.
+/// headers so API keys never leak into URL query logs; the `?key=` query
+/// parameter remains as a final backward-compatible fallback.
 pub(crate) fn key_from_headers(headers: &axum::http::HeaderMap, query_key: Option<&str>) -> Option<String> {
     if let Some(v) = headers.get(mem_brand::AUTH_HEADER_LOWER).and_then(|v| v.to_str().ok()) {
         if !v.is_empty() {
@@ -594,11 +592,6 @@ pub(crate) fn key_from_headers(headers: &axum::http::HeaderMap, query_key: Optio
             if !tok.is_empty() {
                 return Some(tok.to_string());
             }
-        }
-    }
-    if let Some(v) = headers.get(mem_brand::LEGACY_AUTH_HEADER_LOWER).and_then(|v| v.to_str().ok()) {
-        if !v.is_empty() {
-            return Some(v.to_string());
         }
     }
     query_key.map(|s| s.to_string())

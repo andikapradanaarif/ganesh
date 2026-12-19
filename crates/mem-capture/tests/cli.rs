@@ -31,12 +31,6 @@ fn capture_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String,
     for k in ["MEM_SPOOL_DIR", "MEM_REST_URL", "MEM_API_KEY", "MEM_OPENAI_COMPAT_URL"] {
         cmd.env_remove(k);
     }
-    // Legacy pre-rename spellings too: dual-prefix resolution in the child
-    // means an ambient GANESH_* variable would otherwise leak into tests that
-    // assert absence behavior.
-    for k in ["GANESH_SPOOL_DIR", "GANESH_REST_URL", "GANESH_API_KEY", "GANESH_OPENAI_COMPAT_URL"] {
-        cmd.env_remove(k);
-    }
     for (k, v) in env {
         cmd.env(k, v);
     }

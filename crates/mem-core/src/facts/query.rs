@@ -71,35 +71,6 @@ pub(crate) fn load_all_facts(store: &Store) -> Result<Vec<FactRow>, StoreError> 
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-pub(crate) fn supports_by_fact(store: &Store, fact_ids: &[String]) -> Result<HashMap<String, Vec<(String, String)>>, StoreError> {
-    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    if fact_ids.is_empty() {
-        return Ok(out);
-    }
-    // SQLite caps bound variables (commonly 32,766). Fact reads scale with the
-    // whole durable store rather than top_k, so chunk the IN lookup instead of
-    // letting large memory stores fail once they cross that implementation
-    // limit. Each fact belongs to exactly one chunk, preserving per-fact
-    // passage ordering while keeping the aggregate map complete.
-    for chunk in fact_ids.chunks(500) {
-        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT fs.fact_id, fs.passage_id, p.revision FROM fact_supports fs
-             JOIN passages p ON p.id = fs.passage_id WHERE fs.fact_id IN ({marks})
-             ORDER BY fs.fact_id, fs.passage_id"
-        );
-        let mut stmt = store.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        })?;
-        for row in rows {
-            let (fact, passage, revision) = row?;
-            out.entry(fact).or_default().push((passage, revision));
-        }
-    }
-    Ok(out)
-}
-
 pub(crate) fn existing_citation_keys(store: &Store, passage_ids: &[String]) -> Result<HashSet<(String, String)>, StoreError> {
     let mut out = HashSet::new();
     if passage_ids.is_empty() {
@@ -317,7 +288,7 @@ pub fn fact_search_snapshot(
     // can never disagree about what is currently true.
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids, &eligible)?;
+    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids)?;
     let scans_after_sql = store.edge_scans.get();
 
     // Raw BM25 recall rows in their exact emitted order, captured unfiltered:

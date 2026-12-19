@@ -8,7 +8,7 @@
 //! the profile while suppressing the same base belief in search.
 
 use super::query::{entity_names, phrase_tokens};
-use super::truth::{assertion_time_for_supports, temporally_visible};
+use super::truth::temporally_visible;
 use super::{object_identity_key, unix_seconds_from_iso, FactRow};
 use crate::store::{Store, StoreError};
 use std::collections::{HashMap, HashSet};
@@ -392,7 +392,7 @@ pub fn profile_snapshot(
     // superset. Resolution and every downstream visibility decision run
     // off-lock inside `rank` over exactly this captured state.
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids, &eligible)?;
+    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids)?;
     let scans_after_sql = store.edge_scans.get();
 
     // Foreign entity superset keyed by id: every foreign-project entity
@@ -716,15 +716,4 @@ fn rank_profiles_assembled(query: &str, as_of: &str, entities: Vec<EntityRow>, l
         entity_profiles: profiles,
         effective_time: as_of.to_string(),
     }
-}
-
-// Referenced by tests and parity checks that need the raw assertion-time
-// derivation without the full profile pipeline.
-#[allow(dead_code)]
-pub(crate) fn asserted_at_for_supports(
-    rows: &[(String, String)],
-    eligible: &HashMap<String, crate::store::RevisionMeta>,
-    fallback: &str,
-) -> String {
-    assertion_time_for_supports(rows, eligible, fallback)
 }

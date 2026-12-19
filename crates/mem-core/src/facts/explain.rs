@@ -287,7 +287,7 @@ pub fn explain_snapshot(
     // the truth snapshot over the closure slice, diagnostic endpoint rows
     // for valid foreign-project edges only, display names, ranking biases.
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids, &eligible)?;
+    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids)?;
 
     // Diagnostic endpoint preload, restricted to exactly the edges whose
     // visibility decision needs the endpoint citation oracle: valid edges
@@ -355,7 +355,7 @@ pub fn explain_snapshot(
     let endpoint_sql = if endpoint_ids.is_empty() {
         super::truth::TruthSqlSnapshot::empty()
     } else {
-        super::truth::TruthSqlSnapshot::load(store, &endpoint_ids, &eligible)?
+        super::truth::TruthSqlSnapshot::load(store, &endpoint_ids)?
     };
 
     // Name superset: subject/object entities of the closure slice plus the
@@ -469,7 +469,7 @@ impl ExplainSnapshot {
     // belongs to a caller project or carries caller-eligible evidence.
     let caller_visible = |fact: &FactRow| {
         caller_projects.iter().any(|p| p == &fact.project)
-            || !super::truth::fact_evidence_citations(fact, &readout, eligible).is_empty()
+            || !super::truth::fact_evidence_citations(fact, &readout).is_empty()
     };
     // Scoped reads never select a differently scoped row as the explanation
     // target, matching the belief-resolution visibility rule exactly.
@@ -514,7 +514,7 @@ impl ExplainSnapshot {
     // Oracle boundary: anything the caller cannot see is indistinguishable
     // from nonexistence, with zero metadata leak.
     let owned = caller_projects.iter().any(|p| p == &fact.project);
-    let visible_citations = super::truth::fact_evidence_citations(fact, &readout, eligible);
+    let visible_citations = super::truth::fact_evidence_citations(fact, &readout);
     if !owned && visible_citations.is_empty() {
         return Ok((not_found(&self.as_of), counters, completeness));
     }
@@ -696,10 +696,10 @@ impl ExplainSnapshot {
         endpoint_facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
     let endpoint_citations = |fact_id: &str| -> Vec<String> {
         if let Some(f) = facts_by_id.get(fact_id) {
-            return super::truth::fact_evidence_citations(f, &readout, eligible);
+            return super::truth::fact_evidence_citations(f, &readout);
         }
         match (endpoint_by_id.get(fact_id), endpoint_readout.as_ref()) {
-            (Some(f), Some(ro)) => super::truth::fact_evidence_citations(f, ro, eligible),
+            (Some(f), Some(ro)) => super::truth::fact_evidence_citations(f, ro),
             _ => Vec::new(),
         }
     };
