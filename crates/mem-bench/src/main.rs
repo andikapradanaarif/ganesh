@@ -62,6 +62,7 @@ pub(crate) struct StructuralFinding {
 
 mod agenteval;
 mod benchutil;
+mod checkpoint;
 mod handoff;
 mod lifecycle;
 mod lifecheck;
@@ -250,7 +251,7 @@ fn main() {
             eprintln!("longmemeval requires --data <json>");
             std::process::exit(64);
         }
-        let m2 = match mode2::validate_config(&m2cfg) {
+        let m2 = match mode2::validate_config(&m2cfg, &cache) {
             Ok(v) => v,
             Err(e) => { eprintln!("{e}"); std::process::exit(2); }
         };
@@ -281,7 +282,7 @@ fn main() {
                 }
             }
         }
-        let m2 = match mode2::validate_config(&m2cfg) {
+        let m2 = match mode2::validate_config(&m2cfg, &cache) {
             Ok(v) => v,
             Err(e) => { eprintln!("{e}"); std::process::exit(2); }
         };
