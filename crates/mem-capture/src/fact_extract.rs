@@ -252,11 +252,11 @@ fn command_processor(cmd: &str, session: &SessionInput) -> Result<(String,u64,u6
 fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInput) -> Result<(String,u64,u64,u64), String> {
     let model = parsed.get("model").unwrap().to_string();
     let key = parsed.get("api-key-env").map(|name| std::env::var(name).map_err(|_| format!("env var {name} is not set"))).transpose()?;
-    let make_body = |with_format: bool, with_effort: bool| {
+    let make_body = |with_format: bool, with_effort: bool, temperature: f64| {
         let mut b = json!({"model":model,"messages":[
             {"role":"system","content":"You extract only verbatim-grounded durable facts. Return strict JSON."},
             {"role":"user","content":extraction_prompt(session)}
-        ],"temperature":0});
+        ],"temperature":temperature});
         if with_format { b["response_format"] = json!({"type":"json_object"}); }
         if with_effort { if let Some(effort) = parsed.get("reasoning-effort") { b["reasoning_effort"] = json!(effort); } }
         b
@@ -269,6 +269,12 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
     let mut prompt_tokens = 0u64;
     let mut completion_tokens = 0u64;
     let mut last = String::new();
+    // Repetition-loop escape hatch, content faults ONLY: a deterministic
+    // temperature-0 generation that truncates or degenerates into malformed
+    // JSON replays the exact same failure on every retry, so the first
+    // content-fault retry bumps temperature to 0.2 and subsequent ones to
+    // 0.4. Transport and HTTP 429/5xx retries stay strictly deterministic.
+    let mut content_fault_retries = 0u32;
     for attempt in 0..4 {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -284,8 +290,13 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
             req = req.set(header, session_id);
         }
         if let Some(k) = &key { req = req.set("Authorization",&format!("Bearer {k}")); }
+        let temperature = match content_fault_retries {
+            0 => 0.0,
+            1 => 0.2,
+            _ => 0.4,
+        };
         calls += 1;
-        match req.send_json(make_body(with_format, with_effort)) {
+        match req.send_json(make_body(with_format, with_effort, temperature)) {
             Ok(resp) => {
                 let body = match resp.into_string() {
                     Ok(body) => body,
@@ -312,10 +323,37 @@ fn openai_processor(parsed: &crate::args::Args, url: &str, session: &SessionInpu
                 };
                 prompt_tokens += v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
                 completion_tokens += v.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(c) = v["choices"][0]["message"]["content"].as_str().filter(|c| !c.is_empty()) {
-                    return Ok((c.to_string(),calls,prompt_tokens,completion_tokens));
+                let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
+                if finish_reason == "length" {
+                    // Truncated generation: the JSON payload is incomplete by
+                    // construction. A temperature-0 replay reproduces the
+                    // identical truncation, so this is a content fault.
+                    last = "openai response truncated (finish_reason=length)".to_string();
+                    content_fault_retries += 1;
+                    // No backoff: the server answered successfully, so there is
+                    // no congestion signal — the retry is a fresh generation.
+                    if deadline.saturating_duration_since(std::time::Instant::now()).is_zero() { break; }
+                    continue;
                 }
-                let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("missing");
+                if let Some(c) = v["choices"][0]["message"]["content"].as_str().filter(|c| !c.is_empty()) {
+                    // Structural validation before accepting: the payload must
+                    // parse as JSON and carry the `facts` array parse_and_ground
+                    // expects. A degenerate or repetition-loop reply is a
+                    // retryable content fault, never a silent empty extraction.
+                    let stripped = strip_fence(c);
+                    let shape_ok = serde_json::from_str::<Value>(&stripped)
+                        .map(|val| val.get("facts").and_then(Value::as_array).is_some())
+                        .unwrap_or(false);
+                    if shape_ok {
+                        return Ok((c.to_string(),calls,prompt_tokens,completion_tokens));
+                    }
+                    let tail: String = stripped.chars().rev().take(80).collect::<String>().chars().rev().collect();
+                    last = format!("malformed extraction JSON: payload does not parse to an object with a facts array; len={} tail={tail:?}", stripped.len());
+                    content_fault_retries += 1;
+                    if deadline.saturating_duration_since(std::time::Instant::now()).is_zero() { break; }
+                    continue;
+                }
+                let finish_reason = if finish_reason.is_empty() { "missing" } else { finish_reason };
                 last = format!("response missing choices[0].message.content; finish_reason={finish_reason}");
             }
             Err(ureq::Error::Status(400, resp)) if with_format || with_effort => {
@@ -1116,6 +1154,143 @@ ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
             "--session-id".into(), "mem-locomo-conv-26".into(),
         ], &[]).unwrap();
         assert!(crate::args::validate_session_flags(&ok).is_ok());
+    }
+
+    /// Spawn a scenario-driven mock openai-compat HTTP server. `scenario` is a
+    /// JSON array of step objects consumed one per POST (last step repeats):
+    /// `{"kind":"valid"|"truncated"|"malformed"|"error", "status":int,
+    ///   "pt":int, "ct":int, "retry_after":int?}`. Every request's temperature
+    /// is appended to `log_path` for assertions.
+    fn spawn_scenario_server(scenario: &str) -> (String, u16, std::process::Child, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("capture-scenario-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("requests.log");
+        let server = write_exe(&dir, "scenario_mock.py", r#"#!/usr/bin/env python3
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+SCENARIO = json.loads(sys.argv[2])
+LOG = sys.argv[3]
+class H(BaseHTTPRequestHandler):
+    n = 0
+    def do_POST(self):
+        type(self).n += 1
+        n = type(self).n
+        body = self.rfile.read(int(self.headers.get('content-length', '0')))
+        req = json.loads(body)
+        with open(LOG, 'a') as f:
+            f.write(json.dumps({'temperature': req.get('temperature')}) + '\n')
+        step = SCENARIO[min(n - 1, len(SCENARIO) - 1)]
+        kind = step.get('kind', 'valid')
+        status = step.get('status', 200)
+        pt = step.get('pt', 2)
+        ct = step.get('ct', 1)
+        if kind == 'valid':
+            content = json.dumps({'facts': []})
+            data = json.dumps({'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': pt, 'completion_tokens': ct}}).encode()
+        elif kind == 'truncated':
+            content = '{"facts": [{"subject": "Alice", "predicate": "liv'
+            data = json.dumps({'choices': [{'message': {'content': content}, 'finish_reason': 'length'}], 'usage': {'prompt_tokens': pt, 'completion_tokens': ct}}).encode()
+        elif kind == 'malformed':
+            content = '{"facts": [EOF while parsing a string'
+            data = json.dumps({'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': pt, 'completion_tokens': ct}}).encode()
+        elif kind == 'wrongshape':
+            content = json.dumps({'notfacts': True})
+            data = json.dumps({'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': pt, 'completion_tokens': ct}}).encode()
+        else:
+            data = json.dumps({'error': {'message': 'server error'}}).encode()
+        self.send_response(status)
+        if 'retry_after' in step:
+            self.send_header('Retry-After', str(step['retry_after']))
+        self.send_header('content-type', 'application/json')
+        self.send_header('content-length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def log_message(self, *args):
+        pass
+HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+"#);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let child = std::process::Command::new(server)
+            .arg(port.to_string())
+            .arg(scenario)
+            .arg(&log_path)
+            .spawn().unwrap();
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        (url, port, child, log_path)
+    }
+
+    fn scenario_args() -> crate::args::Args {
+        crate::args::parse(&["--model".into(), "mock-model".into()], &[]).unwrap()
+    }
+
+    fn scenario_session() -> SessionInput {
+        SessionInput { session_id: "s".into(), occurred_at: "2026-01-02".into(), passages: vec![("p".into(), "Alice lives in Paris.".into())] }
+    }
+
+    fn logged_temperatures(log_path: &std::path::Path) -> Vec<f64> {
+        std::fs::read_to_string(log_path).unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["temperature"].as_f64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn openai_processor_retries_truncated_finish_reason_with_temperature_escape() {
+        let (url, _port, mut child, log_path) = spawn_scenario_server(r#"[{"kind":"truncated","pt":5,"ct":3},{"kind":"valid","pt":7,"ct":2}]"#);
+        let args = scenario_args();
+        let (raw, calls, pt, ct) = openai_processor(&args, &url, &scenario_session()).unwrap();
+        assert_eq!(raw, r#"{"facts": []}"#);
+        assert_eq!(calls, 2);
+        // Tokens accumulate transparently across both attempts.
+        assert_eq!((pt, ct), (12, 5));
+        // Attempt 0 deterministic, first content-fault retry at 0.2.
+        assert_eq!(logged_temperatures(&log_path), vec![0.0, 0.2]);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn openai_processor_retries_malformed_extraction_json() {
+        let (url, _port, mut child, log_path) = spawn_scenario_server(r#"[{"kind":"malformed"},{"kind":"valid"}]"#);
+        let args = scenario_args();
+        let (raw, calls, _pt, _ct) = openai_processor(&args, &url, &scenario_session()).unwrap();
+        assert_eq!(raw, r#"{"facts": []}"#);
+        assert_eq!(calls, 2);
+        assert_eq!(logged_temperatures(&log_path), vec![0.0, 0.2]);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn openai_processor_persistent_content_faults_error_with_cause() {
+        let (url, _port, mut child, log_path) = spawn_scenario_server(r#"[{"kind":"truncated"},{"kind":"malformed"},{"kind":"wrongshape"},{"kind":"malformed"}]"#);
+        let args = scenario_args();
+        let err = openai_processor(&args, &url, &scenario_session()).unwrap_err();
+        assert!(err.contains("malformed extraction JSON"), "error must name the content fault, got: {err}");
+        assert_eq!(logged_temperatures(&log_path).len(), 4, "all four attempts exhausted");
+        // Temperature escape progression: 0 deterministic, then 0.2, then 0.4.
+        assert_eq!(logged_temperatures(&log_path), vec![0.0, 0.2, 0.4, 0.4]);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn openai_processor_http_503_retry_keeps_temperature_zero() {
+        let (url, _port, mut child, log_path) = spawn_scenario_server(r#"[{"kind":"error","status":503,"retry_after":0},{"kind":"valid"}]"#);
+        let args = scenario_args();
+        let (_raw, calls, _pt, _ct) = openai_processor(&args, &url, &scenario_session()).unwrap();
+        assert_eq!(calls, 2);
+        // HTTP 5xx is not a content fault: strictly deterministic retry.
+        assert_eq!(logged_temperatures(&log_path), vec![0.0, 0.0]);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
 }

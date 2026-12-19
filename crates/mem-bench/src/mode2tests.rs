@@ -11,7 +11,7 @@ fn cfg() -> Mode2Config {
     fn reader_without_judge_fails_closed() {
         let mut c = cfg();
         c.reader_cmd = "cat".into();
-        let err = validate_config(&c).unwrap_err();
+        let err = validate_config(&c, "").unwrap_err();
         assert!(err.contains("requires a judge"), "{err}");
     }
     #[test]
@@ -200,7 +200,7 @@ print(json.dumps({'answer':'ok','abstained':False}))
     #[test]
     fn judge_command_rejects_model_and_key_env() {
         let mut c = cfg();
-        c.reader_cmd = "cat".into(); c.judge_cmd = "cat".into(); c.judge_model = "ignored".into(); assert!(validate_config(&c).is_err());
+        c.reader_cmd = "cat".into(); c.judge_cmd = "cat".into(); c.judge_model = "ignored".into(); assert!(validate_config(&c, "").is_err());
     }    #[test]
     fn fenced_reader_and_judge_json_are_unwrapped() {
         let r=parse_reader_output("```json\n{\"answer\":\"Paris\",\"abstained\":false}\n```").unwrap();assert_eq!(r.answer,"Paris");
@@ -393,7 +393,7 @@ mod header_tests {
         c.judge_url = "http://127.0.0.1/v1/chat/completions".into();
         c.judge_model = "m".into();
         c.session_header = "x-api-key".into();
-        assert!(validate_config(&c).is_err());
+        assert!(validate_config(&c, "").is_err());
         let mut c = cfg();
         let args = vec!["--session-header".to_string(), "x-opencode-session".to_string()];
         assert_eq!(parse_flag(&mut c, &args, 0).unwrap(), Some(2));

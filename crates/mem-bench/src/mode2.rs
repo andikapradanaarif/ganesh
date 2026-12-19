@@ -35,6 +35,8 @@ pub(crate) struct Mode2Config {
     pub full_context_control: bool,
     pub full_context_max_words: usize,
     pub session_header: String,
+    pub eval_concurrency: String,
+    pub resume_qa: bool,
 }
 
 
@@ -97,6 +99,11 @@ pub(crate) fn parse_flag(cfg: &mut Mode2Config, args: &[String], i: usize) -> Re
             return Ok(Some(2));
         }
         "--session-header" => return string_flag(&mut cfg.session_header, flag).map(Some),
+        "--eval-concurrency" => return string_flag(&mut cfg.eval_concurrency, flag).map(Some),
+        "--resume-qa" => {
+            cfg.resume_qa = true;
+            return Ok(Some(1));
+        }
         // Credential hygiene is a CLI contract, not documentation: keys must
         // come from the environment. Exact key-bearing argv flags are rejected
         // explicitly rather than falling through as merely "unknown".
@@ -186,6 +193,8 @@ pub(crate) struct Mode2Runtime {
     pub full_context_control: bool,
     pub full_context_max_words: usize,
     pub session_header: Option<String>,
+    pub eval_concurrency: usize,
+    pub resume_qa: bool,
 }
 
 impl Default for Mode2Runtime {
@@ -205,6 +214,8 @@ impl Default for Mode2Runtime {
             full_context_control: false,
             full_context_max_words: 150000,
             session_header: None,
+            eval_concurrency: 1,
+            resume_qa: false,
         }
     }
 }
@@ -244,7 +255,19 @@ fn one_transport(kind: &str, cmd: &str, url: &str, model: &str, key_env: &str) -
     Ok(None)
 }
 
-pub(crate) fn validate_config(cfg: &Mode2Config) -> Result<Mode2Runtime, String> {
+pub(crate) fn validate_config(cfg: &Mode2Config, cache_dir: &str) -> Result<Mode2Runtime, String> {
+    let eval_concurrency = if cfg.eval_concurrency.is_empty() {
+        1usize
+    } else {
+        let n = cfg.eval_concurrency.parse::<usize>().map_err(|_| "--eval-concurrency must be numeric".to_string())?;
+        if !(1..=16).contains(&n) {
+            return Err("--eval-concurrency must be in 1..=16".to_string());
+        }
+        n
+    };
+    if cfg.resume_qa && cache_dir.is_empty() {
+        return Err("--resume-qa requires --cache-dir so checkpoints have a durable home".to_string());
+    }
     let reader = one_transport("reader", &cfg.reader_cmd, &cfg.reader_url, &cfg.reader_model, &cfg.reader_api_key_env)?;
     let consolidator = one_transport(
         "consolidate",
@@ -339,6 +362,8 @@ pub(crate) fn validate_config(cfg: &Mode2Config) -> Result<Mode2Runtime, String>
         full_context_control: cfg.full_context_control,
         full_context_max_words: if cfg.full_context_max_words == 0 { 150000 } else { cfg.full_context_max_words },
         session_header,
+        eval_concurrency,
+        resume_qa: cfg.resume_qa,
     })
 }
 
@@ -376,10 +401,12 @@ pub(crate) fn runtime_json(runtime: &Mode2Runtime) -> Value {
         "full_context_control": runtime.full_context_control,
         "full_context_max_words": runtime.full_context_max_words,
         "session_header": runtime.session_header,
+        "eval_concurrency": runtime.eval_concurrency,
+        "qa_checkpoint_enabled": runtime.resume_qa,
     })
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ComponentUsage {
     pub calls: u64,
     pub prompt_tokens: u64,
@@ -391,9 +418,14 @@ impl ComponentUsage {
         self.prompt_tokens += prompt;
         self.completion_tokens += completion;
     }
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.calls += other.calls;
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+    }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProviderAccounting {
     pub reused_identical_payload_outcomes: usize,
     pub reader: ComponentUsage,
@@ -403,6 +435,13 @@ pub(crate) struct ProviderAccounting {
 }
 
 impl ProviderAccounting {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.reused_identical_payload_outcomes += other.reused_identical_payload_outcomes;
+        self.reader.merge(&other.reader);
+        self.judge.merge(&other.judge);
+        self.consolidator.merge(&other.consolidator);
+        self.agent.merge(&other.agent);
+    }
     pub fn benchmark_json(&self) -> Value {
         let reader = self.reader;
         let judge = self.judge;
@@ -1044,7 +1083,7 @@ pub(crate) fn evaluate_question(
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ArmStats {
     pub total: usize,
     pub correct: usize,
@@ -1055,6 +1094,19 @@ pub(crate) struct ArmStats {
     pub per_category: std::collections::BTreeMap<String, (usize, usize)>,
 }
 impl ArmStats {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.total += other.total;
+        self.correct += other.correct;
+        self.instrument_errors += other.instrument_errors;
+        self.adversarial_total += other.adversarial_total;
+        self.adversarial_correct += other.adversarial_correct;
+        self.adversarial_wrong += other.adversarial_wrong;
+        for (cat, (correct, total)) in &other.per_category {
+            let e = self.per_category.entry(cat.clone()).or_default();
+            e.0 += correct;
+            e.1 += total;
+        }
+    }
     pub fn record_outcome(&mut self, category: &str, adversarial: bool, outcome: &Mode2QuestionOutcome) -> bool {
         if outcome.reader_error.is_some() || outcome.judge_error.is_some() || outcome.verdict == "UNSCORED" || outcome.verdict == "ERROR" {
             self.instrument_errors += 1;
@@ -1106,6 +1158,53 @@ pub(crate) fn judge_kind(runtime: &Mode2Runtime) -> &'static str {
         None => "none",
     }
 }
+/// Bounded parallel evaluation over immutable work items using only
+/// `std::thread::scope` and an atomic work-queue index — zero extra crate
+/// dependencies. Each worker accumulates into its own `ProviderAccounting`;
+/// worker accountings are merged additively afterward (addition is
+/// commutative, so totals are independent of interleaving) and outcomes are
+/// stored at their exact input slot, making the ordered reduction identical
+/// for any worker count. Remote-only: callers must keep local mem-server
+/// retrieval strictly sequential so latency measurements stay uncontended.
+pub(crate) fn par_eval<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    f: &(dyn Fn(&T, &mut ProviderAccounting) -> R + Sync),
+) -> (Vec<R>, ProviderAccounting) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let n = items.len();
+    let results: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let counter = AtomicUsize::new(0);
+    let accts: Mutex<Vec<ProviderAccounting>> = Mutex::new(Vec::new());
+    let workers = workers.clamp(1, n.max(1));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut acct = ProviderAccounting::default();
+                loop {
+                    let i = counter.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let r = f(&items[i], &mut acct);
+                    *results[i].lock().unwrap() = Some(r);
+                }
+                accts.lock().unwrap().push(acct);
+            });
+        }
+    });
+    let mut merged = ProviderAccounting::default();
+    for a in accts.into_inner().unwrap() {
+        merged.merge(&a);
+    }
+    let out = results
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("worker completed every claimed slot"))
+        .collect();
+    (out, merged)
+}
+
 pub(crate) use crate::mode2eval::{evaluate_full_context, evaluate_question_dual};
 
 #[cfg(test)]
