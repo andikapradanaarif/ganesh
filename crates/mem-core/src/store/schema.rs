@@ -208,6 +208,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_fact_revision_tags_fact ON fact_revision_tags(fact_id);
              CREATE INDEX IF NOT EXISTS idx_facts_slot_card ON facts(claim_slot, slot_cardinality, valid_from_epoch);
              CREATE INDEX IF NOT EXISTS idx_facts_claim_identity ON facts(project, subject_entity_id, predicate, scope, slot_cardinality, valid_from_epoch);
+             CREATE INDEX IF NOT EXISTS idx_facts_open_slot ON facts(project, subject_entity_id, predicate, scope, slot_cardinality, valid_from_epoch DESC, authority DESC, fact_id ASC) WHERE status IN ('active', 'conflicted') AND valid_until_epoch IS NULL;
              CREATE INDEX IF NOT EXISTS idx_facts_logical_slot ON facts(subject_entity_id, project, predicate);
              CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject_entity_id, status);
              CREATE INDEX IF NOT EXISTS idx_facts_object ON facts(object_entity_id);
@@ -349,23 +350,52 @@ impl Store {
                 });
             }
         }
-        // VACUUM-safe passage→FTS-rowid backfill for pre-existing v1 stores:
-        // the mapping table is derived indexing state (like passage_entities),
-        // so a store written before it existed populates once, atomically, on
-        // first open — zero manual rebuild. `passages.rowid` is never trusted
-        // for this: without INTEGER PRIMARY KEY, VACUUM INTO may renumber it
-        // while FTS5 docids stay fixed, which is exactly why the decoupled
-        // mapping exists. An empty map in a store that has no FTS rows at all
-        // is simply a fresh store — nothing to backfill either way.
+        // VACUUM-safe passage→FTS-rowid mapping integrity (G1): the mapping
+        // table is derived indexing state (like passage_entities), so any
+        // divergence from an exact bijection with `passages_fts` is repaired
+        // once, atomically, on open — zero manual rebuild. The empty-map case
+        // covers pre-existing v1 stores written before the table existed;
+        // count-mismatch and row-level divergence cover partial writes and
+        // permuted docids left by mixed-version rebuilds. Because
+        // `passage_fts_map.passage_id` is PRIMARY KEY and `passages_fts.rowid`
+        // is unique per FTS row, `map_rows == fts_rows` combined with the
+        // NOT-EXISTS probe mathematically proves an exact 1-to-1 bijection —
+        // catching empty, partial, dangling AND permuted mappings. An empty
+        // FTS table means a fresh store: nothing to verify either way.
+        // `passages.rowid` is never trusted for any of this: without INTEGER
+        // PRIMARY KEY, VACUUM INTO may renumber it while FTS5 docids stay
+        // fixed, which is exactly why the decoupled mapping exists.
         let fts_rows: i64 = conn.query_row("SELECT COUNT(*) FROM passages_fts", [], |r| r.get(0))?;
-        if fts_rows > 0 {
-            let map_rows: i64 = conn.query_row("SELECT COUNT(*) FROM passage_fts_map", [], |r| r.get(0))?;
-            if map_rows == 0 {
-                conn.execute_batch(
-                    "INSERT OR REPLACE INTO passage_fts_map (passage_id, fts_rowid) SELECT passage_id, rowid FROM passages_fts",
-                )?;
-            }
+        let map_rows: i64 = conn.query_row("SELECT COUNT(*) FROM passage_fts_map", [], |r| r.get(0))?;
+        let needs_repair = map_rows != fts_rows || (fts_rows > 0 && {
+            let divergent: i64 = conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM passages_fts f
+                     LEFT JOIN passage_fts_map m ON m.passage_id = f.passage_id
+                     WHERE m.fts_rowid IS NULL OR m.fts_rowid != f.rowid
+                 )",
+                [],
+                |r| r.get(0),
+            )?;
+            divergent == 1
+        });
+        if needs_repair {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "DELETE FROM passage_fts_map;
+                 INSERT OR REPLACE INTO passage_fts_map (passage_id, fts_rowid)
+                 SELECT passage_id, rowid FROM passages_fts;",
+            )?;
+            tx.commit()?;
         }
+        // Docid uniqueness enforced AFTER the integrity repair so a
+        // pre-existing corrupt DB (duplicate fts_rowid entries) repairs
+        // cleanly before the unique index can exist. New writes then fail
+        // closed on any docid collision instead of silently double-mapping.
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_passage_fts_map_rowid ON passage_fts_map(fts_rowid);",
+        )?;
         upgrade_fact_fts_format(&conn)?;
         Ok(Store {
             conn,
@@ -373,6 +403,7 @@ impl Store {
             edge_scans: std::cell::Cell::new(0),
             slot_lookup_queries: std::cell::Cell::new(0),
             slot_member_queries: std::cell::Cell::new(0),
+            all_revision_meta_calls: std::cell::Cell::new(0),
             slot_metadata_scans: std::cell::Cell::new(0),
             eligibility_cache: std::cell::RefCell::new(Vec::new()),
             passage_count_cache: std::cell::RefCell::new(None),

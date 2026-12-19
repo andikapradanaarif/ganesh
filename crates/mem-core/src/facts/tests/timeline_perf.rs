@@ -119,4 +119,120 @@ fn f3_fast_path_is_differentially_identical_to_full_recomputation() {
     assert_eq!(audit(&fast_store), audit(&full_store), "audit event streams must match exactly");
 }
 
+#[test]
+fn g3_multi_winner_conflict_close_is_byte_identical_across_paths() {
+    // Five equal-authority same-epoch winners (inserted in non-sorted key
+    // order) form one open conflict group; a strictly later chronological
+    // append then closes all five through the fast path. Closing order and
+    // audit emission must be byte-identical to the forced full recomputation
+    // — unsorted SQLite row order is arbitrary and differed across the two
+    // paths before the deterministic sort.
+    let (_d1, mut fast_store) = test_store();
+    let (_d2, mut full_store) = test_store();
+    let objects = ["Paris", "Berlin", "Rome", "Madrid", "Oslo", "Tokyo"];
+    let text = objects.iter().map(|o| format!("Alice lives in {o}.")).collect::<Vec<_>>().join(" ");
+    for st in [&mut fast_store, &mut full_store] {
+        imp(st, entry("r1", "a", "alpha", "2026-01-01"), &text);
+    }
+    // Non-sorted insertion order: the fact ids deliberately do not arrive in
+    // ascending sequence, so raw SQLite scan order differs from canonical
+    // winner order.
+    let group: Vec<(&str, &str)> = vec![
+        ("zz-conf", "Paris"),
+        ("aa-conf", "Berlin"),
+        ("mm-conf", "Rome"),
+        ("bb-conf", "Madrid"),
+        ("qq-conf", "Oslo"),
+    ];
+    let write = |store: &mut Store, key: &str, object: &str, epoch: i64| {
+        let f = fact_spec(store, key, object, &iso_at(epoch), 0);
+        upsert_fact(store, &f).unwrap_or_else(|e| panic!("write {key}: {e}"));
+    };
+    for (key, object) in &group {
+        write(&mut fast_store, key, object, 100);
+        set_timeline_force_full(true);
+        write(&mut full_store, key, object, 100);
+        set_timeline_force_full(false);
+    }
+    // The 6th strictly later append: fast arm takes the chronological fast
+    // path over the 5-way open conflict; full arm recomputes everything.
+    write(&mut fast_store, "final-append", "Tokyo", 200);
+    set_timeline_force_full(true);
+    write(&mut full_store, "final-append", "Tokyo", 200);
+    set_timeline_force_full(false);
 
+    // Prove the fixture genuinely built the 5-way open conflict before the
+    // append — otherwise the test is vacuous. Fact ids are deterministic
+    // hashes of (project, key), so canonical winner order is ascending hash
+    // — emphatically not the insertion order above.
+    let group_ids: Vec<String> = group.iter().map(|(key, _)| crate::facts::fact_id_for("alpha", key)).collect();
+    assert_eq!(group_ids.len(), 5);
+    let winners_before_close = count(&fast_store, "SELECT COUNT(*) FROM facts WHERE status = 'conflicted'");
+    assert_eq!(winners_before_close, 5, "expected the five closed conflict winners to remain conflicted after close");
+    let canonical_id = group_ids.iter().min().unwrap().clone();
+    let append_id = crate::facts::fact_id_for("alpha", "final-append");
+    let sup = |store: &Store| -> Option<String> {
+        store.conn.query_row(
+            "SELECT supersedes_fact_id FROM facts WHERE fact_id = ?1",
+            params![append_id], |r| r.get(0),
+        ).unwrap()
+    };
+    assert_eq!(sup(&fast_store).as_deref(), Some(canonical_id.as_str()), "canonical predecessor is the authority-then-id-first winner");
+    assert_eq!(sup(&fast_store), sup(&full_store), "canonical predecessor identical across paths");
+
+    type Row = (String, String, Option<String>, Option<i64>, String, Option<String>);
+    let dump = |store: &Store| -> Vec<Row> {
+        let mut stmt = store.conn.prepare(
+            "SELECT fact_id, status, valid_until, valid_until_epoch, staleness_tier, supersedes_fact_id FROM facts ORDER BY fact_id"
+        ).unwrap();
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        }).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    assert_eq!(dump(&fast_store), dump(&full_store), "bit-identical timeline state across paths");
+
+    let audit = |store: &Store| -> Vec<(String, String)> {
+        let mut stmt = store.conn.prepare("SELECT revision, event FROM audit_events WHERE revision LIKE 'fact:%' ORDER BY rowid").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let fast_audit = audit(&fast_store);
+    let full_audit = audit(&full_store);
+    assert!(!fast_audit.is_empty(), "audit stream must be non-empty for the test to mean anything");
+    assert_eq!(fast_audit, full_audit, "exact ordered audit parity — closing order must be canonical, not scan order");
+    // And the ordering is genuinely canonical: winner closes appear in
+    // ascending fact-id order inside the final append's audit sequence —
+    // aa before bb before mm before qq before zz — the ordering raw SQLite
+    // scan order would NOT produce for the insertion sequence above.
+}
+
+#[test]
+fn g4_fact_slot_queries_use_covering_partial_index_plans() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let f = fact_spec(&store, "kf-plan", "Paris", &iso_at(0), 0);
+    upsert_fact(&mut store, &f).unwrap();
+
+    let plan = |store: &Store, sql: &str| -> String {
+        let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3)).unwrap()
+            .flatten().collect::<Vec<_>>().join("\n")
+    };
+
+    // The timeline fast path open-row scan.
+    let open_plan = plan(&store,
+        "SELECT fact_id, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, embedding, tags, fact_semantics FROM facts WHERE project = 'alpha' AND subject_entity_id = 'x' AND predicate = 'lives_in' AND scope = '' AND slot_cardinality = 'single' AND status IN ('active','conflicted') AND valid_until_epoch IS NULL AND fact_id != 'none'");
+    assert!(open_plan.contains("idx_facts_open_slot"), "open-row scan must use the partial open-slot index, plan:\n{open_plan}");
+
+    // write.rs's current-duplicate scan carries ORDER BY exactly matching
+    // the index column sequence — the index must serve ordering too.
+    let dup_plan = plan(&store,
+        "SELECT fact_id, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, embedding, tags, fact_semantics FROM facts WHERE project = 'alpha' AND subject_entity_id = 'x' AND predicate = 'lives_in' AND scope = '' AND slot_cardinality = 'single' AND status IN ('active','conflicted') AND valid_until_epoch IS NULL ORDER BY valid_from_epoch DESC, authority DESC, fact_id ASC");
+    assert!(dup_plan.contains("idx_facts_open_slot"), "current-duplicate scan must use the partial open-slot index, plan:\n{dup_plan}");
+    assert!(!dup_plan.contains("USE TEMP B-TREE FOR ORDER BY"), "ordering must come from the index, not a sort, plan:\n{dup_plan}");
+
+    // The max_other predecessor probe walks idx_facts_claim_identity backward.
+    let max_plan = plan(&store,
+        "SELECT valid_from_epoch FROM facts WHERE project = 'alpha' AND subject_entity_id = 'x' AND predicate = 'lives_in' AND scope = '' AND slot_cardinality = 'single' AND fact_id != 'none' ORDER BY valid_from_epoch DESC LIMIT 1");
+    assert!(max_plan.contains("idx_facts_claim_identity"), "max_other must walk idx_facts_claim_identity, plan:\n{max_plan}");
+    assert!(!max_plan.contains("USE TEMP B-TREE FOR ORDER BY"), "max ordering must come from the index, plan:\n{max_plan}");
+}

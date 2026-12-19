@@ -315,8 +315,10 @@ mod isolation_tests {
         let mut store = mem_store();
         imp(&mut store, entry("eqp-r1", "eqp-article", "public", None), "explain plan hydration evidence text");
         store.rebuild_index().expect("rebuild");
-        // The exact production candidate-hydration join shape (F5): passage ->
-        // mapping table -> FTS docid. FTS5 renders xBestIndex constraint
+        // The exact production candidate-hydration join shape (F5 + G1
+        // identity verification): passage -> mapping table -> FTS docid, with
+        // the `f.passage_id = p.id` guard that makes a stale map row miss
+        // rather than misjoin. FTS5 renders xBestIndex constraint
         // uptake in the VIRTUAL TABLE INDEX suffix: a bare `INDEX 0:` is the
         // full virtual-table scan (the old UNINDEXED passage_id join); the
         // `=` in `INDEX 0:=` is the rowid equality constraint pushed down for
@@ -329,7 +331,7 @@ mod isolation_tests {
                    JOIN sources s ON r.article_id = s.article_id
                    JOIN passage_fts_map m ON m.passage_id = p.id
                    JOIN passages_fts f ON f.rowid = m.fts_rowid
-                   WHERE p.id = 'eqp-r1#p1'";
+                   WHERE p.id = 'eqp-r1#p1' AND f.passage_id = p.id";
         let mut stmt = store.conn.prepare(sql).expect("prepare eqp");
         let rows = stmt.query_map([], |r| r.get::<_, String>(3)).expect("eqp rows");
         let plan = rows.flatten().collect::<Vec<_>>().join("\n");
@@ -584,15 +586,541 @@ mod isolation_tests {
             ).expect("noise insert");
         }
         imp(&mut store, entry("f9-cited", "cited-article", "alpha", None), "cited evidence text");
-        crate::store::eligibility::ALL_REVISION_META_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        store.all_revision_meta_calls.set(0);
         let decision = actual_citation_decision(&store, "f9-cited", &["alpha".to_string()]);
         assert_eq!(decision, Some(false), "plain cited revision opens unmarked");
-        let scans = crate::store::eligibility::ALL_REVISION_META_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let scans = store.all_revision_meta_calls.get();
         assert_eq!(scans, 0, "citation open must not perform a single whole-store metadata scan, got {scans}");
     }
+
+    // ---- G1/G2: passage_fts_map integrity, identity-verified deletion ----
+
+    fn fts_pairs(store: &Store) -> Vec<(String, i64)> {
+        let mut stmt = store.conn.prepare("SELECT passage_id, rowid FROM passages_fts ORDER BY passage_id").unwrap();
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    }
+    fn map_pairs(store: &Store) -> Vec<(String, i64)> {
+        let mut stmt = store.conn.prepare("SELECT passage_id, fts_rowid FROM passage_fts_map ORDER BY passage_id").unwrap();
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    #[test]
+    fn g1_partial_map_repairs_on_open_after_mixed_version_write() {
+        // Repro A: an older binary (pre-mapping) writes C into passages +
+        // passages_fts without touching passage_fts_map. Reopening must
+        // detect the partial map and repair it exactly.
+        let path = std::env::temp_dir().join(format!("mem-g1a-{}-{}.db", std::process::id(), uuid_simple()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut store = Store::open(&path).expect("open");
+            imp(&mut store, entry("g1a-ra", "g1a-art", "public", None), "alpha beacon passage text");
+            imp(&mut store, entry("g1a-rb", "g1a-art2", "public", None), "bravo beacon passage text");
+            store.rebuild_index().expect("rebuild");
+            // Simulate the older binary: raw C insertion bypassing the map.
+            imp(&mut store, entry("g1a-rc", "g1a-art3", "public", None), "charlie beacon passage text");
+            store.conn.execute("DELETE FROM passage_fts_map WHERE passage_id LIKE 'g1a-rc%'", []).expect("strip C map rows");
+            let stripped: i64 = store.conn.query_row("SELECT COUNT(*) FROM passage_fts_map WHERE passage_id LIKE 'g1a-rc%'", [], |r| r.get(0)).unwrap();
+            assert_eq!(stripped, 0, "C unmapped before reopen");
+        }
+        let store = Store::open(&path).expect("reopen repairs");
+        assert_eq!(fts_pairs(&store), map_pairs(&store), "exact bijection after repair");
+        assert!(map_pairs(&store).iter().any(|(pid, _)| pid.starts_with("g1a-rc")), "C mapped after repair");
+        let cfg = crate::search::RetrievalConfig::default();
+        let out = crate::search::search(&store, "charlie beacon", "alpha", &cfg).expect("search");
+        assert_eq!(out.status, "ok", "C searchable after repair: {}", out.status);
+        assert!(out.passages.iter().any(|p| p.text.contains("charlie beacon passage text")));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn g1_permuted_docids_repair_on_open_and_delete_stays_exact() {
+        // Repro B: an older binary rebuilds passages_fts wholesale in
+        // reversed order — docids permute while the stale map keeps the old
+        // numbering. Reopen must detect the permutation (counts match but
+        // rows diverge) and repair; deletion must then remove exactly the
+        // right rows.
+        let path = std::env::temp_dir().join(format!("mem-g1b-{}-{}.db", std::process::id(), uuid_simple()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut store = Store::open(&path).expect("open");
+            imp(&mut store, entry("g1b-ra", "g1b-art", "public", None), "alpha beacon passage text");
+            imp(&mut store, entry("g1b-rb", "g1b-art2", "public", None), "bravo beacon passage text");
+            imp(&mut store, entry("g1b-rc", "g1b-art3", "public", None), "charlie beacon passage text");
+            store.rebuild_index().expect("rebuild");
+            // Simulate the mixed-version rebuild: FTS rewritten in reversed
+            // order, map left stale with the pre-rebuild numbering.
+            let rows: Vec<(String, String)> = {
+                let mut stmt = store.conn.prepare("SELECT passage_id, index_text FROM passages_fts ORDER BY rowid").unwrap();
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+            };
+            store.conn.execute_batch("DELETE FROM passages_fts;").unwrap();
+            for (pid, text) in rows.iter().rev() {
+                store.conn.execute("INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)", params![pid, text]).unwrap();
+            }
+            assert_ne!(fts_pairs(&store), map_pairs(&store), "docids permuted before reopen");
+        }
+        let store = Store::open(&path).expect("reopen repairs permutation");
+        assert_eq!(fts_pairs(&store), map_pairs(&store), "bijection restored after permuted rebuild");
+        // Delete B: exactly B's rows leave the FTS table; C survives intact.
+        crate::store::delete_revision(&store, "g1b-rb").expect("delete B");
+        let remaining = fts_pairs(&store);
+        assert!(!remaining.iter().any(|(pid, _)| pid.starts_with("g1b-rb")), "B purged from FTS");
+        assert!(remaining.iter().any(|(pid, _)| pid.starts_with("g1b-rc")), "C survives in FTS");
+        let cfg = crate::search::RetrievalConfig::default();
+        let out = crate::search::search(&store, "charlie beacon", "alpha", &cfg).expect("search");
+        assert_eq!(out.status, "ok");
+        assert!(out.passages.iter().any(|p| p.text.contains("charlie beacon passage text")), "C still searchable");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn g2_in_session_stale_map_never_deletes_wrong_passage() {
+        // In-session staleness: the map is corrupted AFTER open (no reopen
+        // repair can intervene). The identity-verified delete must never
+        // remove the unrelated passage the stale rowid points at.
+        let mut store = mem_store();
+        imp(&mut store, entry("g2-ra", "g2-art", "public", None), "alpha beacon passage text");
+        imp(&mut store, entry("g2-rb", "g2-art2", "public", None), "bravo beacon passage text");
+        imp(&mut store, entry("g2-rc", "g2-art3", "public", None), "charlie beacon passage text");
+        store.rebuild_index().expect("rebuild");
+        // Swap B's and C's mapping rowids directly — in-session corruption
+        // (a true swap, so the unique docid index stays satisfied; the map
+        // is simply wrong about which docid belongs to which passage).
+        let rowid_of = |st: &Store, like: &str| -> i64 {
+            st.conn.query_row("SELECT fts_rowid FROM passage_fts_map WHERE passage_id LIKE ?1", params![like], |r| r.get(0)).expect("rowid")
+        };
+        let b_rowid = rowid_of(&store, "g2-rb%");
+        let c_rowid = rowid_of(&store, "g2-rc%");
+        store.conn.execute("UPDATE passage_fts_map SET fts_rowid = -1 WHERE passage_id LIKE 'g2-rb%'", []).unwrap();
+        store.conn.execute("UPDATE passage_fts_map SET fts_rowid = ?1 WHERE passage_id LIKE 'g2-rc%'", params![b_rowid]).unwrap();
+        store.conn.execute("UPDATE passage_fts_map SET fts_rowid = ?1 WHERE passage_id LIKE 'g2-rb%'", params![c_rowid]).unwrap();
+        crate::store::delete_revision(&store, "g2-rb").expect("delete B");
+        let fts = fts_pairs(&store);
+        assert!(!fts.iter().any(|(pid, _)| pid.starts_with("g2-rb")), "B fully absent from FTS");
+        assert!(fts.iter().any(|(pid, _)| pid.starts_with("g2-rc")), "C survives — the stale rowid never deleted C's text");
+        assert!(map_pairs(&store).iter().all(|(pid, _)| !pid.starts_with("g2-rb")), "B absent from map");
+        let cfg = crate::search::RetrievalConfig::default();
+        let out = crate::search::search(&store, "charlie beacon", "alpha", &cfg).expect("search");
+        assert_eq!(out.status, "ok");
+        assert!(out.passages.iter().any(|p| p.text.contains("charlie beacon passage text")), "C still searchable");
+    }
+
+    #[test]
+    fn g2_delete_error_rolls_back_entire_transaction() {
+        let mut store = mem_store();
+        imp(&mut store, entry("g2e-r1", "g2e-art", "public", None), "rollback beacon passage text");
+        store.rebuild_index().expect("rebuild");
+        let count = |st: &Store, sql: &str| st.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = (
+            count(&store, "SELECT COUNT(*) FROM revisions"),
+            count(&store, "SELECT COUNT(*) FROM passages"),
+            count(&store, "SELECT COUNT(*) FROM citations"),
+            count(&store, "SELECT COUNT(*) FROM passages_fts"),
+            count(&store, "SELECT COUNT(*) FROM passage_fts_map"),
+        );
+        store.conn.execute_batch(
+            "CREATE TRIGGER injected_fts_map_fault BEFORE DELETE ON passage_fts_map
+             BEGIN SELECT RAISE(ABORT, 'injected fts map fault'); END;",
+        ).expect("install fault trigger");
+        let err = crate::store::delete_revision(&store, "g2e-r1").expect_err("delete must fail closed");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("injected fts map fault"), "fault surfaces, got: {msg}");
+        let after = (
+            count(&store, "SELECT COUNT(*) FROM revisions"),
+            count(&store, "SELECT COUNT(*) FROM passages"),
+            count(&store, "SELECT COUNT(*) FROM citations"),
+            count(&store, "SELECT COUNT(*) FROM passages_fts"),
+            count(&store, "SELECT COUNT(*) FROM passage_fts_map"),
+        );
+        assert_eq!(before, after, "every table survives unchanged — full rollback");
+        store.conn.execute_batch("DROP TRIGGER injected_fts_map_fault").unwrap();
+    }
+
+    #[test]
+    fn g2_fts_delete_plan_uses_docid_lookup() {
+        let mut store = mem_store();
+        imp(&mut store, entry("g2q-r1", "g2q-art", "public", None), "plan beacon text");
+        store.rebuild_index().expect("rebuild");
+        // The production two-step delete shape: rowid + identity guard.
+        let mut stmt = store.conn.prepare(
+            "EXPLAIN QUERY PLAN DELETE FROM passages_fts WHERE rowid = 1 AND passage_id = 'x'"
+        ).expect("prepare");
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3)).expect("rows");
+        let plan = rows.flatten().collect::<Vec<_>>().join("\n");
+        assert!(
+            plan.contains("VIRTUAL TABLE INDEX 0:="),
+            "delete must push the rowid equality down as a docid point lookup, plan:\n{plan}"
+        );
+    }
+
+    // ---- G5/G6/G9: linear eligibility, bounded targeted support, cache key ----
+
+    fn insert_plain_revisions(store: &Store, prefix: &str, n: usize) -> Vec<String> {
+        store.conn.execute(
+            "INSERT OR IGNORE INTO sources (article_id, title, publisher, url, revision_url, license, retrieved, family) VALUES ('g5src', 'n', 'n', '', '', '', '', '')",
+            [],
+        ).expect("source");
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let rev = format!("{prefix}-{i}");
+            store.conn.execute(
+                "INSERT INTO revisions (revision, article_id, digest, bytes, ingested_at, project, supersedes, supersede_mode)
+                 VALUES (?1, 'g5src', 'd', 1, '2026-01-01', 'alpha', NULL, 'full')",
+                rusqlite::params![rev],
+            ).expect("revision");
+            ids.push(rev);
+        }
+        ids
+    }
+
+    fn link_supports(store: &Store, claim: &str, support: &str) {
+        store.conn.execute(
+            "INSERT INTO supports (claim_revision, support_revision) VALUES (?1, ?2)",
+            rusqlite::params![claim, support],
+        ).expect("support link");
+    }
+
+    #[test]
+    fn g5_large_support_closures_fall_back_to_bulk_with_exact_decisions() {
+        let mut store = mem_store();
+        // 1,000 direct supports on one citation target.
+        imp(&mut store, entry("g5-direct", "g5-art1", "alpha", None), "direct fanout claim text");
+        let fan = insert_plain_revisions(&store, "g5fan", 1000);
+        for s in &fan {
+            link_supports(&store, "g5-direct", s);
+        }
+        // 1,000-hop transitive support chain on a second target.
+        imp(&mut store, entry("g5-chain", "g5-art2", "alpha", None), "transitive chain claim text");
+        let chain = insert_plain_revisions(&store, "g5chain", 1000);
+        link_supports(&store, "g5-chain", &chain[0]);
+        for i in 0..999 {
+            link_supports(&store, &chain[i], &chain[i + 1]);
+        }
+
+        let alpha = vec!["alpha".to_string()];
+        // Valid large closures: correct decision AND the bulk fallback fired.
+        store.all_revision_meta_calls.set(0);
+        let d = actual_citation_decision(&store, "g5-direct", &alpha);
+        assert_eq!(d, Some(false), "1,000 valid direct supports ground the claim");
+        assert!(store.all_revision_meta_calls.get() > 0, "1,000 direct supports must trip the bulk fallback");
+        store.all_revision_meta_calls.set(0);
+        let c = actual_citation_decision(&store, "g5-chain", &alpha);
+        assert_eq!(c, Some(false), "1,000-hop valid transitive chain grounds the claim");
+        assert!(store.all_revision_meta_calls.get() > 0, "1,000-hop transitive chain must trip the bulk fallback");
+        // Reference parity is structural for the bulk path (it IS the
+        // reference algorithm), but the decisions must still match the
+        // spec-expected outcomes above — verified directly.
+
+        // Revoked root failure: the transitive chain's root evidence is
+        // revoked, cascading grounding failure all the way up.
+        revoke(&store, &chain[999], "alpha").expect("revoke chain root");
+        let c2 = actual_citation_decision(&store, "g5-chain", &alpha);
+        assert_eq!(c2, None, "revoked chain root must cascade-grounding-fail the claim");
+        let reference = reference_citation_decision(&store, "g5-chain", &alpha);
+        assert_eq!(c2, reference, "bulk fallback decision matches the reference exactly");
+
+        // Small closures stay strictly targeted: zero whole-store scans.
+        imp(&mut store, entry("g5-zero", "g5-art3", "alpha", None), "unsupported plain claim");
+        imp(&mut store, entry("g5-ev1", "g5-art4", "alpha", None), "single evidence");
+        let mut e1 = entry("g5-one", "g5-art5", "alpha", None);
+        e1.supports = vec!["g5-ev1".to_string()];
+        imp(&mut store, e1, "single-support claim");
+        let mut e10 = entry("g5-ten", "g5-art6", "alpha", None);
+        let ten = insert_plain_revisions(&store, "g5ten", 10);
+        e10.supports = ten.clone();
+        imp(&mut store, e10, "ten-support claim");
+        for (rev, want) in [("g5-zero", Some(false)), ("g5-one", Some(false)), ("g5-ten", Some(false))] {
+            store.all_revision_meta_calls.set(0);
+            let d = actual_citation_decision(&store, rev, &alpha);
+            assert_eq!(d, want, "small closure decision for {rev}");
+            assert_eq!(store.all_revision_meta_calls.get(), 0, "small closure for {rev} must stay targeted — zero whole-store scans");
+        }
+        // Cyclic small closure: never grounds, still zero scans.
+        let mut eyc = entry("g5-cyca", "g5-art7", "alpha", None);
+        eyc.supports = vec!["g5-cycb".to_string()];
+        imp(&mut store, eyc, "cyclic a");
+        let mut eyc2 = entry("g5-cycb", "g5-art8", "alpha", None);
+        eyc2.supports = vec!["g5-cyca".to_string()];
+        imp(&mut store, eyc2, "cyclic b");
+        store.all_revision_meta_calls.set(0);
+        assert_eq!(actual_citation_decision(&store, "g5-cyca", &alpha), None, "cyclic support never grounds");
+        assert_eq!(store.all_revision_meta_calls.get(), 0, "cyclic small closure stays targeted");
+        // Tier-2 home-grounded small closure: the reader view AND the home
+        // view both evaluate strictly targeted — zero whole-store scans.
+        imp(&mut store, entry("g5-tev", "g5-art9", "alpha", None), "private backing evidence");
+        let mut e_t2 = entry("g5-t2pub", "g5-art10", "alpha", None);
+        e_t2.supports = vec!["g5-tev".to_string()];
+        e_t2.audience = "beta".into();
+        imp(&mut store, e_t2, "tier2 small-closure publication");
+        store.conn.execute(
+            "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES ('g5-t2pub', 'lesson', 'c', '', '', 'proposed', '{}')",
+            [],
+        ).expect("tier2 meta");
+        let beta = vec!["beta".to_string()];
+        store.all_revision_meta_calls.set(0);
+        let t2 = actual_citation_decision(&store, "g5-t2pub", &beta);
+        assert_eq!(t2, Some(false), "tier-2 home-grounded publication opens for the recipient");
+        assert_eq!(store.all_revision_meta_calls.get(), 0, "tier-2 home-grounded small closure stays targeted across both view evaluations");
+    }
+
+    #[test]
+    fn g9_delimiter_colliding_project_views_never_alias_cache_entries() {
+        // The pre-fix view key joined sorted projects with \u{1f}: caller view
+        // ["a","b"] and single-project view ["a\u{1f}b"] aliased onto ONE cache
+        // entry. Inside one citation open the reader view is evaluated first
+        // and the tier-2 home view second — so a collision makes the home
+        // evaluation reuse the reader view's supersession decision.
+        let mut store = mem_store();
+        let home = "a\u{1f}b";
+        // Private backing evidence in the delimiter-named home project.
+        let mut e_ev = entry("g9-ev", "g9-art1", "alpha", None);
+        e_ev.project = home.to_string();
+        imp(&mut store, e_ev, "delimiter home evidence");
+        // A corrector in project b supersedes the evidence: superseded in the
+        // reader view ["a","b"], NOT superseded in the home view ["a\u{1f}b"].
+        let mut e_corr = entry("g9-corr", "g9-art1", "alpha", Some("g9-ev"));
+        e_corr.project = "b".to_string();
+        imp(&mut store, e_corr, "correction visible only to b");
+        // Tier-2 publication homed in the delimiter project, published to b.
+        let mut e_pub = entry("g9-pub", "g9-art2", "alpha", None);
+        e_pub.project = home.to_string();
+        e_pub.supports = vec!["g9-ev".to_string()];
+        e_pub.audience = "b".into();
+        imp(&mut store, e_pub, "delimiter home publication");
+        store.conn.execute(
+            "INSERT INTO tier2_meta (revision, record_kind, category, use_when, check_locally, verification_status, payload_json) VALUES ('g9-pub', 'lesson', 'c', '', '', 'proposed', '{}')",
+            [],
+        ).expect("tier2 meta");
+
+        let reader = vec!["a".to_string(), "b".to_string()];
+        let decision = actual_citation_decision(&store, "g9-pub", &reader);
+        let reference = reference_citation_decision(&store, "g9-pub", &reader);
+        assert_eq!(decision, reference, "targeted decision matches the reference: {decision:?} vs {reference:?}");
+        assert_eq!(
+            decision,
+            Some(false),
+            "home-grounded publication must open: the evidence is superseded in the reader view but intact in the home view — a cache collision would wrongly withhold it"
+        );
+    }
+
+    // ---- G6: linear supersession walk, differential + scaling ----
+
+    fn meta_of(revision: &str, supersedes: Option<&str>, mode: &str, scope: &str) -> crate::store::eligibility::RevisionMeta {
+        crate::store::eligibility::RevisionMeta {
+            revision: revision.to_string(),
+            article_id: String::new(),
+            effective_from: None,
+            effective_until: None,
+            occurred_at: None,
+            author: String::new(),
+            source_type: String::new(),
+            project: "alpha".to_string(),
+            scope: scope.to_string(),
+            authority: 0,
+            supersedes: supersedes.map(str::to_string),
+            supersede_mode: mode.to_string(),
+            claim_key: String::new(),
+            audience: String::new(),
+        }
+    }
+
+    /// The independent naive reference walker: per-head, per-walk visited set,
+    /// exactly the legacy O(V^2) semantics the linear walk must reproduce.
+    type WalkLink = (Option<String>, String, String);
+
+    fn naive_superseded(
+        heads: &[String],
+        link_of: &dyn Fn(&str) -> Option<WalkLink>,
+        query_scope: &str,
+    ) -> std::collections::HashSet<String> {
+        let mut superseded = std::collections::HashSet::new();
+        for head in heads {
+            let mut author = head.clone();
+            let mut visited = std::collections::HashSet::new();
+            loop {
+                if !visited.insert(author.clone()) {
+                    break;
+                }
+                let Some((supersedes, mode, scope)) = link_of(&author) else { break };
+                let Some(target) = supersedes else { break };
+                if !crate::store::eligibility::supersedes_in_scope_parts(&mode, &scope, query_scope) {
+                    break;
+                }
+                superseded.insert(target.clone());
+                author = target;
+            }
+        }
+        superseded
+    }
+
+    /// One shape = a link map; entries may be live revisions or tombstones.
+    /// Runs both walkers over every scope and several head orderings.
+    fn assert_walk_parity(
+        live: &[(&str, Option<&str>, &str, &str)],
+        tombstones: &[(&str, &str, &str, &str)],
+        scopes: &[&str],
+    ) {
+        let metas: Vec<crate::store::eligibility::RevisionMeta> = live.iter()
+            .map(|(r, s, m, sc)| meta_of(r, *s, m, sc))
+            .collect();
+        let meta_index: std::collections::HashMap<&str, &crate::store::eligibility::RevisionMeta> =
+            metas.iter().map(|m| (m.revision.as_str(), m)).collect();
+        let tomb_map: std::collections::HashMap<String, (String, String, String)> = tombstones.iter()
+            .map(|(r, t, m, s)| (r.to_string(), (t.to_string(), m.to_string(), s.to_string())))
+            .collect();
+        let link_of = |rev: &str| -> Option<WalkLink> {
+            if let Some(m) = meta_index.get(rev) {
+                return Some((m.supersedes.clone(), m.supersede_mode.clone(), m.scope.clone()));
+            }
+            tomb_map.get(rev).map(|(t, m, s)| {
+                (if t.is_empty() { None } else { Some(t.clone()) }, m.clone(), s.clone())
+            })
+        };
+        let all_heads: Vec<String> = live.iter().map(|(r, _, _, _)| r.to_string()).collect();
+        for scope in scopes {
+            for permutation in [all_heads.clone(), {
+                let mut v = all_heads.clone(); v.reverse(); v
+            }, {
+                let mut v = all_heads.clone(); v.rotate_left(1); v
+            }] {
+                let heads_meta: Vec<&crate::store::eligibility::RevisionMeta> = permutation.iter()
+                    .filter_map(|r| meta_index.get(r.as_str()).copied())
+                    .collect();
+                let (fast, _steps) = crate::store::eligibility::compute_superseded_set(
+                    heads_meta, &meta_index, &tomb_map, scope,
+                );
+                let naive = naive_superseded(&permutation, &link_of, scope);
+                assert_eq!(
+                    fast, naive,
+                    "walk parity failed for scope {scope:?} order {permutation:?}: fast {fast:?} vs naive {naive:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn g6_linear_walk_matches_naive_reference_on_every_graph_shape() {
+        let scopes = ["", "staging", "prod"];
+        // Linear chain.
+        assert_walk_parity(
+            &[("c1", None, "full", ""), ("c2", Some("c1"), "full", ""), ("c3", Some("c2"), "full", ""), ("c4", Some("c3"), "full", "")],
+            &[], &scopes,
+        );
+        // Branching reverse tree: two correctors of one root, each corrected.
+        assert_walk_parity(
+            &[
+                ("b1", None, "full", ""),
+                ("b2", Some("b1"), "full", ""),
+                ("b3", Some("b1"), "full", ""),
+                ("b4", Some("b2"), "full", ""),
+                ("b5", Some("b3"), "full", ""),
+            ],
+            &[], &scopes,
+        );
+        // Partial-scoped intermediate: r1(broad) <- r2(partial, staging) <- r3(full, staging).
+        assert_walk_parity(
+            &[
+                ("r1", None, "full", ""),
+                ("r2", Some("r1"), "partial", "staging"),
+                ("r3", Some("r2"), "full", "staging"),
+            ],
+            &[], &scopes,
+        );
+        // Revoked intermediates still propagate linkage — the pure walk
+        // treats them as ordinary live links (revocation filters heads and
+        // superseding visibility, never the linkage itself), so this shape
+        // is covered by the chain cases. Deletion tombstone intermediate:
+        // the link across the purge gap lives only in tombstones.
+        assert_walk_parity(
+            &[("t1", None, "full", ""), ("t3", Some("t2"), "full", "")],
+            &[("t2", "t1", "full", "")],
+            &scopes,
+        );
+        // Self-loop.
+        assert_walk_parity(&[("s1", Some("s1"), "full", "")], &[], &scopes);
+        // 2-cycle.
+        assert_walk_parity(
+            &[("x1", Some("x2"), "full", ""), ("x2", Some("x1"), "full", "")],
+            &[], &scopes,
+        );
+        // Lasso: tail into a cycle.
+        assert_walk_parity(
+            &[
+                ("l1", Some("l2"), "full", ""),
+                ("l2", Some("l3"), "full", ""),
+                ("l3", Some("l2"), "full", ""),
+            ],
+            &[], &scopes,
+        );
+        // Branch into a shared cycle from two tails.
+        assert_walk_parity(
+            &[
+                ("y1", Some("y3"), "full", ""),
+                ("y2", Some("y3"), "full", ""),
+                ("y3", Some("y4"), "full", ""),
+                ("y4", Some("y3"), "full", ""),
+            ],
+            &[], &scopes,
+        );
+    }
+
+    #[test]
+    fn g6_thousand_node_chain_walks_in_linear_steps() {
+        let n = 1000usize;
+        let metas: Vec<crate::store::eligibility::RevisionMeta> = (0..n)
+            .map(|i| {
+                let rev = format!("n{i}");
+                let sup = if i == 0 { None } else { Some(format!("n{}", i - 1)) };
+                meta_of(&rev, sup.as_deref(), "full", "")
+            })
+            .collect();
+        let meta_index: std::collections::HashMap<&str, &crate::store::eligibility::RevisionMeta> =
+            metas.iter().map(|m| (m.revision.as_str(), m)).collect();
+        let tomb = std::collections::HashMap::new();
+        let (superseded, steps) = crate::store::eligibility::compute_superseded_set(
+            metas.iter(), &meta_index, &tomb, "",
+        );
+        assert_eq!(superseded.len(), n - 1, "every node but the chain head is superseded");
+        assert!(!superseded.contains(&format!("n{}", n - 1)), "the live head survives");
+        assert!(superseded.contains("n0") && superseded.contains(&format!("n{}", n - 2)));
+        assert!(
+            steps <= 2 * n,
+            "walk steps {steps} exceed the linear bound 2N = {} — the quadratic per-head re-expansion is back",
+            2 * n
+        );
+    }
+
+    #[test]
+    fn supersession_parents_and_ancestors_never_scan_whole_store() {
+        let mut store = mem_store();
+        imp(&mut store, entry("pa-1", "pa-art", "alpha", None), "parents base");
+        imp(&mut store, entry("pa-2", "pa-art", "alpha", Some("pa-1")), "parents correction");
+        imp(&mut store, entry("pa-3", "pa-art", "alpha", Some("pa-2")), "parents head");
+        // Live-over-tombstone precedence: a revision row and a tombstone row
+        // with the same id disagree — the live row must win.
+        store.conn.execute(
+            "INSERT INTO revision_tombstones (revision, supersedes, supersede_mode, scope, deleted_at) VALUES ('pa-3', 'pa-1', 'full', '', '2026-01-02')",
+            [],
+        ).expect("conflicting tombstone");
+        store.all_revision_meta_calls.set(0);
+        let parents = crate::store::eligibility::load_supersession_parents(&store).expect("parents");
+        assert_eq!(store.all_revision_meta_calls.get(), 0, "load_supersession_parents must not scan whole-store metadata");
+        assert_eq!(parents.get("pa-2").map(String::as_str), Some("pa-1"));
+        assert_eq!(parents.get("pa-3").map(String::as_str), Some("pa-2"), "live linkage wins over the conflicting tombstone");
+        // Empty ancestor resolution never touches SQLite metadata at all.
+        store.all_revision_meta_calls.set(0);
+        let empty = crate::store::chain_ancestors_for(&store, std::iter::empty::<&str>()).expect("empty ancestors");
+        assert!(empty.is_empty());
+        assert_eq!(store.all_revision_meta_calls.get(), 0, "empty ancestor resolution must not scan");
+        // Non-empty resolution remains exact through the targeted loader.
+        store.all_revision_meta_calls.set(0);
+        let anc = crate::store::chain_ancestors_for(&store, ["pa-3"]).expect("ancestors");
+        assert_eq!(store.all_revision_meta_calls.get(), 0, "targeted ancestor resolution must not scan whole-store metadata");
+        let set = anc.get("pa-3").expect("pa-3 entry");
+        assert!(set.contains("pa-2") && set.contains("pa-1"), "full transitive ancestry, got {set:?}");
+    }
+
 }
-
-
 
 // ---- generation-keyed dense cache invalidation (issue #228) ----------------
 #[cfg(test)]
@@ -755,7 +1283,6 @@ mod dense_cache_tests {
     }
 
 }
-
 
 /// Pre-v1 schema rejection: a store missing the v1 `group_size` column is
 /// rejected fail-closed at open — pre-launch dev stores are never silently

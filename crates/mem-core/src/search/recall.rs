@@ -595,23 +595,48 @@ impl CorpusView {
         // its own.
         let mut hydrated = Vec::new();
         for (passage_id, _rrf_score, _bm_rank, dense_rank, bm25_score) in fused {
-            let row: PassageRow = store
-                .conn
-                .query_row(
-                    "SELECT f.index_text, p.revision, p.section, p.text, r.article_id, s.title,
+            // Hydration accelerates through passage_fts_map, but the map is
+            // a derived cache: a stale in-session entry must never hydrate
+            // the WRONG row (the `f.passage_id = p.id` identity guard makes
+            // a stale rowid miss rather than misjoin) and must never make an
+            // intact passage unsearchable. On a miss the identity-inherent
+            // direct join — a full virtual-table scan, exactly why the map
+            // exists — is the correct degradation: slow, never wrong.
+            let cols = "f.index_text, p.revision, p.section, p.text, r.article_id, s.title,
                             COALESCE(r.occurred_at,''), r.source_type, r.author,
-                            COALESCE(r.scope,''), COALESCE(r.effective_from,''), COALESCE(r.effective_until,'')
+                            COALESCE(r.scope,''), COALESCE(r.effective_from,''), COALESCE(r.effective_until,'')";
+            let read_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PassageRow> {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?))
+            };
+            let fast = format!(
+                "SELECT {cols}
                      FROM passages p
                      JOIN revisions r ON p.revision = r.revision
                      JOIN sources s ON r.article_id = s.article_id
                      JOIN passage_fts_map m ON m.passage_id = p.id
                      JOIN passages_fts f ON f.rowid = m.fts_rowid
-                     WHERE p.id = ?1",
-                    rusqlite::params![passage_id],
-                    |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?))
-                    },
-                )?;
+                     WHERE p.id = ?1 AND f.passage_id = p.id"
+            );
+            let row: PassageRow = match store
+                .conn
+                .query_row(&fast, rusqlite::params![passage_id], read_row)
+            {
+                Ok(row) => row,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    let fallback = format!(
+                        "SELECT {cols}
+                             FROM passages p
+                             JOIN revisions r ON p.revision = r.revision
+                             JOIN sources s ON r.article_id = s.article_id
+                             JOIN passages_fts f ON f.passage_id = p.id
+                             WHERE p.id = ?1"
+                    );
+                    store
+                        .conn
+                        .query_row(&fallback, rusqlite::params![passage_id], read_row)?
+                }
+                Err(e) => return Err(e.into()),
+            };
             hydrated.push((passage_id, dense_rank, bm25_score, _bm_rank, row));
         }
         let chain_ancestors = crate::store::chain_ancestors_for(

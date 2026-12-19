@@ -4,6 +4,13 @@ use super::*;
 
 /// Delete one revision and its derived rows (passages, citations, embeddings)
 /// under the retention policy. Returns the number of passages removed.
+///
+/// Fail-closed contract: derived tables are always created up front by
+/// `Store::open` — never lazily — so every derived-row delete executes inside
+/// the deletion transaction and any derived delete error (including a missing
+/// or stale `passage_fts_map` row) propagates as `Err` and rolls the whole
+/// transaction back rather than reporting a false `deleted` status over
+/// half-purged state.
 pub fn delete_revision(store: &Store, revision: &str) -> Result<usize, StoreError> {
     delete_revision_with_actor(store, revision, "")
 }
@@ -44,10 +51,11 @@ pub fn revision_owner_project(store: &Store, revision: &str) -> Option<String> {
 /// caller owns the transaction boundary so `delete_source` can atomically
 /// cover every revision plus the source row. Removes citations, embeddings,
 /// passages, supports, the revision row and the audit event. Derived rows
-/// (FTS, entity extraction) are deleted best-effort inside the same
-/// transaction — tolerating a missing derived table — because the roadmap
-/// requires deletion to cover derived copies of content, and candidate
-/// materialization joins against canonical passages regardless.
+/// (FTS, entity extraction, the rowid mapping) are deleted fail-closed inside
+/// the same transaction: `Store::open` always creates the derived tables up
+/// front, so a deletion error there is real corruption or interference, and
+/// the v1 contract rolls the whole deletion transaction back rather than
+/// reporting a false `deleted` status over surviving derived copies.
 pub(crate) fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<usize, StoreError> {
     delete_revision_rows_audited(conn, revision, "")
 }
@@ -58,32 +66,45 @@ pub(crate) fn delete_revision_rows(conn: &Connection, revision: &str) -> Result<
 pub(crate) fn delete_revision_rows_audited(conn: &Connection, revision: &str, actor_detail: &str) -> Result<usize, StoreError> {
     let pids: Vec<String> = {
         let mut stmt = conn.prepare("SELECT id FROM passages WHERE revision = ?1")?;
-        stmt.query_map(params![revision], |row| row.get(0))
-            .map(|r| r.filter_map(|x| x.ok()).collect())
-            .unwrap_or_default()
+        let rows = stmt.query_map(params![revision], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<String>, _>>()?
     };
     let n = pids.len();
     for pid in &pids {
         conn.execute("DELETE FROM citations WHERE passage_id = ?1", params![pid])?;
         conn.execute("DELETE FROM embeddings WHERE passage_id = ?1", params![pid])?;
-        // Indexed FTS deletion (F5): the mapping table resolves the FTS
+        // Indexed FTS deletion (F5/G2): the mapping table resolves the FTS
         // docid in one indexed lookup instead of scanning the virtual table
-        // for the UNINDEXED passage_id column. A missing mapping row —
-        // legacy drift only — falls back to the column scan so deletion
-        // never silently leaves indexed text behind.
-        let fts_rowid: Option<i64> = conn
+        // for the UNINDEXED passage_id column. Every step is fail-closed —
+        // a lookup error or a delete error propagates and rolls back the
+        // deletion transaction. The rowid-targeted delete is IDENTITY-
+        // VERIFIED (`AND passage_id = ?2`): a stale in-session mapping
+        // pointing at another passage's docid can never delete that
+        // passage's indexed text — zero rows matched means the mapping was
+        // wrong, so the correct row is removed by passage_id instead.
+        let fts_rowid: Option<i64> = match conn
             .query_row("SELECT fts_rowid FROM passage_fts_map WHERE passage_id = ?1", params![pid], |r| r.get(0))
-            .ok();
+        {
+            Ok(id) => Some(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
         match fts_rowid {
             Some(rowid) => {
-                let _ = conn.execute("DELETE FROM passages_fts WHERE rowid = ?1", params![rowid]);
+                let deleted = conn.execute(
+                    "DELETE FROM passages_fts WHERE rowid = ?1 AND passage_id = ?2",
+                    params![rowid, pid],
+                )?;
+                if deleted == 0 {
+                    conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid])?;
+                }
             }
             None => {
-                let _ = conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid]);
+                conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid])?;
             }
         }
-        let _ = conn.execute("DELETE FROM passage_fts_map WHERE passage_id = ?1", params![pid]);
-        let _ = conn.execute("DELETE FROM passage_entities WHERE passage_id = ?1", params![pid]);
+        conn.execute("DELETE FROM passage_fts_map WHERE passage_id = ?1", params![pid])?;
+        conn.execute("DELETE FROM passage_entities WHERE passage_id = ?1", params![pid])?;
     }
     // Chain tombstone: deletion purges content but must not destroy chain
     // LINKAGE. With r1 <- r2 <- r3 (all full), purging intermediate r2 under

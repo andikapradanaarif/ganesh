@@ -82,11 +82,23 @@ fn try_chronological_append_tx(
     if new_fact.status != "active" || new_fact.valid_until_epoch.is_some() {
         return Ok(false);
     }
-    let max_other: Option<i64> = conn.query_row(
-        "SELECT MAX(valid_from_epoch) FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3 AND scope = ?4 AND slot_cardinality = 'single' AND fact_id != ?5",
+    // `ORDER BY valid_from_epoch DESC LIMIT 1` rather than `MAX()`: the
+    // `fact_id != ?5` predicate is not part of `idx_facts_claim_identity`'s
+    // column sequence, so SQLite cannot apply its single-seek MAX
+    // optimization and scanned every closed row in the slot — O(N) per
+    // append, reintroducing the quadratic write shape the fast path exists
+    // to eliminate. The descending walk uses the index backward and stops
+    // after at most two rows (the newest row overall, or the newest other
+    // row when the newest row is the new fact itself).
+    let max_other: Option<i64> = match conn.query_row(
+        "SELECT valid_from_epoch FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3 AND scope = ?4 AND slot_cardinality = 'single' AND fact_id != ?5 ORDER BY valid_from_epoch DESC LIMIT 1",
         params![new_fact.project, new_fact.subject_entity_id, new_fact.predicate, new_fact.scope, new_fact.fact_id],
         |r| r.get(0),
-    )?;
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
     let Some(max_other) = max_other else {
         // First row in the slot — nothing to close (the full path's
         // rows.len() <= 1 early return covers this identically, but falling
@@ -104,7 +116,7 @@ fn try_chronological_append_tx(
          AND status IN ('active','conflicted') AND valid_until_epoch IS NULL AND fact_id != ?5"
     );
     let mut q = conn.prepare(&open_sql)?;
-    let open_rows: Vec<FactRow> = q
+    let mut open_rows: Vec<FactRow> = q
         .query_map(params![new_fact.project, new_fact.subject_entity_id, new_fact.predicate, new_fact.scope, new_fact.fact_id], fact_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
     drop(q);
@@ -136,10 +148,14 @@ fn try_chronological_append_tx(
     }
     // Canonical predecessor winner: in the full recomputation the newest
     // group's winners are ordered by descending authority then ascending
-    // fact id, and the successor inherits winners.first().
-    let mut ordered = open_rows.clone();
-    ordered.sort_by(|a, b| b.authority.cmp(&a.authority).then(a.fact_id.cmp(&b.fact_id)));
-    let canonical = ordered[0].fact_id.clone();
+    // fact id, and the successor inherits winners.first(). The closing
+    // iteration below walks the SAME ordering, so multi-winner conflict
+    // groups close in a deterministic sequence and emit byte-identical
+    // `audit_events` rows in the same order the full recomputation would —
+    // unsorted SQLite result order is arbitrary and differed across the two
+    // paths for exactly that shape (G3).
+    open_rows.sort_by(|a, b| b.authority.cmp(&a.authority).then(a.fact_id.cmp(&b.fact_id)));
+    let canonical = open_rows[0].fact_id.clone();
     for row in &open_rows {
         let status = if row.status == "conflicted" { "conflicted" } else { "superseded" };
         update_timeline_row_tx(
