@@ -147,7 +147,14 @@ pub(crate) fn load_revision_audiences(store: &Store) -> Result<std::collections:
 /// Every revision row in the store with its lifecycle metadata. The returned
 /// `audience` string is a sequence-safe presentation encoding synthesized
 /// FROM `revision_audiences`; it is never read from the legacy CSV column.
+/// Test-only probe proving the targeted citation path never falls back to
+/// whole-store metadata scans (F9 scaling guard).
+#[cfg(test)]
+pub(crate) static ALL_REVISION_META_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub fn all_revision_meta(store: &Store) -> Result<Vec<RevisionMeta>, StoreError> {
+    #[cfg(test)]
+    ALL_REVISION_META_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let audiences = load_revision_audiences(store)?;
     let mut stmt = store.conn.prepare(
         "SELECT revision, article_id, effective_from, effective_until, occurred_at,
@@ -178,6 +185,274 @@ pub fn all_revision_meta(store: &Store) -> Result<Vec<RevisionMeta>, StoreError>
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+
+
+/// Single-revision metadata load by primary key — the targeted counterpart of
+/// `all_revision_meta` for citation opens (F9). The audience string is
+/// synthesized from `revision_audiences` with the exact same ordering, dedup
+/// and join encoding as the bulk loader, so visibility decisions are
+/// bit-identical.
+pub(crate) fn revision_meta_one(store: &Store, revision: &str) -> Result<Option<RevisionMeta>, StoreError> {
+    let mut audience: Vec<String> = Vec::new();
+    {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT project FROM revision_audiences WHERE revision = ?1 ORDER BY project")?;
+        let rows = stmt.query_map(params![revision], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let p = row?;
+            if !audience.contains(&p) {
+                audience.push(p);
+            }
+        }
+    }
+    let row = store.conn.query_row(
+        "SELECT revision, article_id, effective_from, effective_until, occurred_at,
+                author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key
+         FROM revisions WHERE revision = ?1",
+        params![revision],
+        |row| {
+            Ok(RevisionMeta {
+                revision: row.get(0)?,
+                article_id: row.get(1)?,
+                effective_from: row.get(2)?,
+                effective_until: row.get(3)?,
+                occurred_at: row.get(4)?,
+                author: row.get::<_, String>(5)?,
+                source_type: row.get::<_, String>(6)?,
+                project: row.get::<_, String>(7)?,
+                scope: row.get::<_, String>(8)?,
+                authority: row.get(9)?,
+                supersedes: row.get(10)?,
+                supersede_mode: row.get::<_, String>(11)?,
+                claim_key: row.get::<_, String>(12)?,
+                audience: audience.join(","),
+            })
+        },
+    );
+    match row {
+        Ok(m) => Ok(Some(m)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+
+/// Targeted supersession test for citation opens (F9): whether `target` is
+/// superseded under the unscoped (broad-read) rule, computed by walking
+/// REVERSE supersedes edges from the target instead of scanning every
+/// revision in the store. Exactly mirrors the forward chain semantics of
+/// `eligibility_compute` at query_scope = "":
+///
+/// - Forward: every visible+temporal live revision is a chain head; the walk
+///   crosses link X->Y only when `supersedes_in_scope(X, "")` holds (full
+///   mode or unscoped partial), marking every reached target. Intermediates
+///   propagate linkage whether or not they are themselves visible or even
+///   live (tombstones carry the chain across deletions).
+/// - Reverse: a node is superseded iff some reverse chain reaches a live,
+///   caller-visible revision across in-scope links. Because citation opens
+///   always evaluate at as_of = None, temporal admission is trivially true
+///   and visibility is the only head gate — matching the unfiltered head set
+///   exactly. Cycle safety comes from the visited set; self/mutual cycles
+///   mark their members exactly as the forward walk does because the target
+///   itself is never pre-seeded into the visited set.
+pub(crate) fn is_superseded_unscoped(store: &Store, target: &str, projects: &[String]) -> Result<bool, StoreError> {
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack: Vec<String> = vec![target.to_string()];
+    while let Some(node) = stack.pop() {
+        // Reverse edges authored by live revisions.
+        let live_children: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT revision FROM revisions WHERE supersedes = ?1")?;
+            let rows = stmt.query_map(params![node], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for child in live_children {
+            if !visited.insert(child.clone()) {
+                continue;
+            }
+            let Some(meta) = revision_meta_one(store, &child)? else { continue };
+            if !supersedes_in_scope(&meta, "") {
+                continue;
+            }
+            if visible_to(store, &meta, projects)? {
+                return Ok(true);
+            }
+            stack.push(child);
+        }
+        // Reverse edges carried by deletion tombstones: never heads (a
+        // tombstone is not a live revision), but valid linkage across the gap.
+        let tomb_children: Vec<(String, String, String)> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT revision, supersede_mode, scope FROM revision_tombstones WHERE supersedes = ?1")?;
+            let rows = stmt.query_map(params![node], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (child, mode, scope) in tomb_children {
+            if !visited.insert(child.clone()) {
+                continue;
+            }
+            let tomb_meta = RevisionMeta {
+                revision: child.clone(),
+                article_id: String::new(),
+                effective_from: None,
+                effective_until: None,
+                occurred_at: None,
+                author: String::new(),
+                source_type: String::new(),
+                project: String::new(),
+                scope,
+                authority: 0,
+                supersedes: Some(node.clone()),
+                supersede_mode: mode,
+                claim_key: String::new(),
+                audience: String::new(),
+            };
+            if !supersedes_in_scope(&tomb_meta, "") {
+                continue;
+            }
+            stack.push(child);
+        }
+    }
+    Ok(false)
+}
+
+
+/// Targeted support-grounding evaluation for citation opens (F9): the exact
+/// least-fixed-point grounding semantics of `eligibility_compute`, evaluated
+/// only over the support subgraph reachable from the citation's direct links
+/// instead of the entire store. Groundedness of any node depends solely on
+/// its transitive support closure plus per-node base membership (visible,
+/// live, non-superseded in the evaluating view) — both view-relative
+/// properties computed node-locally here with the same primitives the full
+/// analysis uses — so the restricted fixed point is bit-identical for every
+/// node in the closure.
+struct TargetedSupportEval<'a> {
+    store: &'a Store,
+    sups_of: std::collections::HashMap<String, Vec<String>>,
+    meta_cache: std::collections::HashMap<String, Option<RevisionMeta>>,
+    superseded_cache: std::collections::HashMap<(String, String), bool>,
+}
+
+impl<'a> TargetedSupportEval<'a> {
+    /// Explore the transitive support closure of `seeds` (inclusive).
+    fn explore(store: &'a Store, seeds: &[String]) -> Result<Self, StoreError> {
+        let mut sups_of: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        let mut queue: std::collections::VecDeque<String> = seeds.iter().cloned().collect();
+        while let Some(n) = queue.pop_front() {
+            if sups_of.contains_key(&n) {
+                continue;
+            }
+            let sups: Vec<String> = {
+                let mut stmt = store
+                    .conn
+                    .prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1")?;
+                let rows = stmt.query_map(params![n], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for s in &sups {
+                if !sups_of.contains_key(s) {
+                    queue.push_back(s.clone());
+                }
+            }
+            sups_of.insert(n, sups);
+        }
+        Ok(TargetedSupportEval {
+            store,
+            sups_of,
+            meta_cache: std::collections::HashMap::new(),
+            superseded_cache: std::collections::HashMap::new(),
+        })
+    }
+
+    fn meta(&mut self, rev: &str) -> Result<Option<RevisionMeta>, StoreError> {
+        if let Some(m) = self.meta_cache.get(rev) {
+            return Ok(m.clone());
+        }
+        let m = revision_meta_one(self.store, rev)?;
+        self.meta_cache.insert(rev.to_string(), m.clone());
+        Ok(m)
+    }
+
+    fn superseded_in_view(&mut self, rev: &str, view_key: &str, projects: &[String]) -> Result<bool, StoreError> {
+        let key = (rev.to_string(), view_key.to_string());
+        if let Some(v) = self.superseded_cache.get(&key) {
+            return Ok(*v);
+        }
+        let v = is_superseded_unscoped(self.store, rev, projects)?;
+        self.superseded_cache.insert(key, v);
+        Ok(v)
+    }
+
+    /// Least-fixed-point grounded set over the explored closure, restricted
+    /// to nodes surviving in the given view — a structural mirror of the
+    /// worklist algorithm in `eligibility_compute` (same seed rule, same
+    /// self-link exclusion, same reverse-dependent propagation).
+    fn grounded_in_view(&mut self, projects: &[String]) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut sorted = projects.to_vec();
+        sorted.sort();
+        let view_key = sorted.join("\u{1f}");
+        // Per-node base membership: live, visible in the view, and not
+        // superseded in the view. Temporal admission is trivially true at
+        // as_of = None — the only horizon citation opens ever evaluate.
+        let mut base: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let nodes: Vec<String> = self.sups_of.keys().cloned().collect();
+        for node in &nodes {
+            let Some(meta) = self.meta(node)? else { continue };
+            if !visible_to(self.store, &meta, projects)? {
+                continue;
+            }
+            if self.superseded_in_view(node, &view_key, projects)? {
+                continue;
+            }
+            base.insert(node.clone());
+        }
+        let mut grounded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut dependents: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        let mut worklist: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for rev in &base {
+            match self.sups_of.get(rev) {
+                None => {
+                    grounded.insert(rev.clone());
+                    worklist.push_back(rev.clone());
+                }
+                Some(sups) if sups.is_empty() => {
+                    grounded.insert(rev.clone());
+                    worklist.push_back(rev.clone());
+                }
+                Some(sups) => {
+                    for sup in sups {
+                        if *sup != *rev {
+                            dependents.entry(sup.clone()).or_default().push(rev.clone());
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(rev) = worklist.pop_front() {
+            if let Some(deps) = dependents.get(&rev) {
+                for dep in deps.clone() {
+                    if grounded.contains(&dep) {
+                        continue;
+                    }
+                    let ok = match self.sups_of.get(&dep) {
+                        Some(sups) => sups.iter().any(|sup| *sup != dep && grounded.contains(sup)),
+                        _ => true,
+                    };
+                    if ok {
+                        grounded.insert(dep.clone());
+                        worklist.push_back(dep);
+                    }
+                }
+            }
+        }
+        Ok(grounded)
+    }
+}
 
 pub(crate) fn temporal_ok(meta: &RevisionMeta, as_of: &str) -> bool {
     // Date-only effective bounds denote whole calendar days. Fact grounding can
@@ -593,6 +868,15 @@ pub(crate) fn eligibility_compute_depth(store: &Store, projects: &[String], as_o
 /// the retrieval pool is truncated and often lacks the intermediate links
 /// needed to prove ancestry.
 pub(crate) fn supersession_links(store: &Store) -> Result<std::collections::HashMap<String, String>, StoreError> {
+    load_supersession_parents(store)
+}
+
+/// The immediate supersession parent map — child revision → the revision it
+/// supersedes — from live revisions UNION deletion tombstones, loaded in one
+/// O(V) pass. Live rows win where both exist; tombstones fill the gaps
+/// deletion left. Shared by every ancestor-resolution consumer so no caller
+/// ever re-derives linkage inconsistently.
+pub(crate) fn load_supersession_parents(store: &Store) -> Result<std::collections::HashMap<String, String>, StoreError> {
     let mut links: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for m in all_revision_meta(store)? {
         if let Some(target) = m.supersedes.as_deref().filter(|t| !t.is_empty()) {
@@ -624,25 +908,62 @@ pub(crate) fn supersession_links(store: &Store) -> Result<std::collections::Hash
 /// while linear chains (one member descending from the other, even through
 /// ineligible or purged intermediates) never do.
 pub fn chain_ancestors(store: &Store) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, StoreError> {
-    let links = supersession_links(store)?;
+    let links = load_supersession_parents(store)?;
+    let starts: Vec<&str> = links.keys().map(|s| s.as_str()).collect();
+    Ok(resolve_ancestors_for(&links, starts))
+}
+
+/// On-demand ancestor resolution: the parent map still loads once in O(V),
+/// but transitive ancestor sets are materialized ONLY for the deduplicated
+/// requested revisions — never for every revision in the store. Search
+/// inspects ancestry solely for its handful of hydrated candidates and the
+/// brief solely for lessons in multi-member claim groups, so full-store
+/// materialization was quadratic waste (every chain node resolved against
+/// every other) on correction-heavy corpora. Walk semantics — direction,
+/// branching, tombstone traversal and cycle protection — are identical to
+/// `chain_ancestors`; the result is exactly that function's output
+/// restricted to the requested revisions.
+pub fn chain_ancestors_for<'a, I>(store: &Store, revisions: I) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, StoreError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let links = load_supersession_parents(store)?;
+    let mut dedup: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for rev in revisions {
+        if seen.insert(rev) {
+            dedup.push(rev);
+        }
+    }
+    Ok(resolve_ancestors_for(&links, dedup))
+}
+
+fn resolve_ancestors_for(
+    links: &std::collections::HashMap<String, String>,
+    starts: Vec<&str>,
+) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
     let mut out: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
-    for start in links.keys() {
+    for start in starts {
         // Walk the supersedes chain, collecting every reachable ancestor.
         // The visited set doubles as cycle protection: a cyclic link ends
         // the walk instead of looping. Chains in correction histories are
         // short, so an unmemoized walk per revision is cheap and — more
-        // importantly — obviously correct.
+        // importantly — obviously correct. Revisions without a parent link
+        // carry no entry at all — exactly as in the full-store resolution.
+        if !links.contains_key(start) {
+            continue;
+        }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut cur = start.clone();
+        let mut cur = start.to_string();
         while let Some(next) = links.get(&cur).cloned() {
             if !seen.insert(next.clone()) {
                 break;
             }
             cur = next;
         }
-        out.insert(start.clone(), seen);
+        out.insert(start.to_string(), seen);
     }
-    Ok(out)
+    out
 }
 
 impl Store {
@@ -675,9 +996,9 @@ impl Store {
         let Some((pid, revision, section, text, article_id, title, publisher, url, revision_url, license)) = row else {
             return Ok(None);
         };
-        let metas = all_revision_meta(self)?;
+        let meta_one = revision_meta_one(self, &revision)?;
         let superseded_marker;
-        if let Some(meta) = metas.iter().find(|m| m.revision == revision) {
+        if let Some(meta) = meta_one.as_ref() {
             if !visible_to(self, meta, projects)? {
                 return Ok(None);
             }
@@ -693,7 +1014,6 @@ impl Store {
             // contract. Such citations resolve with the historical marker —
             // and the marker means ACTUAL supersession, not ineligibility
             // for any other reason.
-            let analysis = eligibility_analysis(self, projects, None, "")?;
             let mut stmt = self
                 .conn
                 .prepare("SELECT support_revision FROM supports WHERE claim_revision = ?1")?;
@@ -703,28 +1023,46 @@ impl Store {
             // support link is valid when reader-relative grounded, exactly
             // as in search and briefs. Tier-2 publications additionally
             // validate when the publication itself is home-grounded — keyed
-            // on the tier-2 revision's membership in that set, so no private
-            // home-project revision ever becomes citation-validating support
-            // for an unrelated claim (the confused-deputy shape the old
-            // unioned grounded set permitted).
-            let tier2_backed = analysis.tier2_home_supported.contains(&revision)
-                && crate::store::is_tier2(self, &revision)?;
-            let support_valid = links.is_empty()
-                || links.iter().any(|sup| analysis.grounded.contains(sup))
-                || tier2_backed;
+            // on the publication's tier-2 status, so no private home-project
+            // revision ever becomes citation-validating support for an
+            // unrelated claim (the confused-deputy shape the old unioned
+            // grounded set permitted). Evaluated TARGETED (F9): only the
+            // support subgraph reachable from this citation's links is
+            // explored — groundedness is a closure-local property, so the
+            // restricted least fixed point is bit-identical to the full-store
+            // analysis for these nodes — and the zero-link fast path runs no
+            // support queries at all. Self-loops and cycles never ground
+            // (same seed/propagation rules), revoked/superseded supports fail
+            // closed, and tier-2 home grounding re-evaluates the same
+            // closure from the home project's view at depth-1 semantics.
+            let support_valid = if links.is_empty() {
+                true
+            } else {
+                let mut eval = TargetedSupportEval::explore(self, &links)?;
+                let reader_grounded = eval.grounded_in_view(projects)?;
+                if links.iter().any(|sup| reader_grounded.contains(sup)) {
+                    true
+                } else if crate::store::is_tier2(self, &revision)? {
+                    // Home-project grounding, mirroring the depth-1 nested
+                    // analysis: the home IS the publication's own project
+                    // (tier2_home joins tier2_meta against the revision row).
+                    let home_projects = vec![meta.project.clone()];
+                    let home_grounded = eval.grounded_in_view(&home_projects)?;
+                    links.iter().any(|sup| home_grounded.contains(sup))
+                } else {
+                    false
+                }
+            };
             if !support_valid {
                 return Ok(None);
             }
-            if analysis.eligible.contains_key(&revision) {
-                superseded_marker = false;
-            } else if analysis.superseded.contains(&revision) {
-                superseded_marker = true;
-            } else {
-                // Ineligible for a reason that is neither supersession nor
-                // support (should not happen post-visibility check, but fail
-                // closed rather than guess).
-                return Ok(None);
-            }
+            // Marker parity (F9): given visibility and support validity —
+            // both already established — the full analysis's eligible set
+            // contains this revision iff it is not superseded, and the
+            // superseded set is the exact complement on that axis, so the
+            // targeted reverse-chain test reproduces both branches of the
+            // reference decision with no residual neither-case.
+            superseded_marker = is_superseded_unscoped(self, &revision, projects)?;
         } else {
             // The citation join already proved the revision row exists. A
             // successful metadata scan that omits it is internally inconsistent;

@@ -66,7 +66,23 @@ pub(crate) fn delete_revision_rows_audited(conn: &Connection, revision: &str, ac
     for pid in &pids {
         conn.execute("DELETE FROM citations WHERE passage_id = ?1", params![pid])?;
         conn.execute("DELETE FROM embeddings WHERE passage_id = ?1", params![pid])?;
-        let _ = conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid]);
+        // Indexed FTS deletion (F5): the mapping table resolves the FTS
+        // docid in one indexed lookup instead of scanning the virtual table
+        // for the UNINDEXED passage_id column. A missing mapping row —
+        // legacy drift only — falls back to the column scan so deletion
+        // never silently leaves indexed text behind.
+        let fts_rowid: Option<i64> = conn
+            .query_row("SELECT fts_rowid FROM passage_fts_map WHERE passage_id = ?1", params![pid], |r| r.get(0))
+            .ok();
+        match fts_rowid {
+            Some(rowid) => {
+                let _ = conn.execute("DELETE FROM passages_fts WHERE rowid = ?1", params![rowid]);
+            }
+            None => {
+                let _ = conn.execute("DELETE FROM passages_fts WHERE passage_id = ?1", params![pid]);
+            }
+        }
+        let _ = conn.execute("DELETE FROM passage_fts_map WHERE passage_id = ?1", params![pid]);
         let _ = conn.execute("DELETE FROM passage_entities WHERE passage_id = ?1", params![pid]);
     }
     // Chain tombstone: deletion purges content but must not destroy chain

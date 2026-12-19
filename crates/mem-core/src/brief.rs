@@ -104,8 +104,6 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
     // written against a pre-correction ancestor outranks the owner correction
     // it attacks, making "agent tier-2 strictly below owner corrections"
     // false exactly where it matters most.
-    let ancestors = crate::store::chain_ancestors(store)?;
-    let empty_anc: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut claim_groups: std::collections::BTreeMap<String, Vec<(String, i64)>> = std::collections::BTreeMap::new();
     for row in &ordered {
         if row.kind != "lesson" {
@@ -117,6 +115,25 @@ pub fn build_brief(store: &Store, projects: &[String], project: &str, as_of: Opt
             }
         }
     }
+    // Relatedness is only ever evaluated between members of multi-member
+    // claim groups, so ancestry is resolved on demand for exactly those
+    // lesson revisions — the full-store materialization was quadratic on
+    // correction-heavy corpora while most revisions never participate in
+    // any claim group at all.
+    let mut lineage_targets: Vec<&str> = Vec::new();
+    let mut seen_targets: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for members in claim_groups.values() {
+        if members.len() < 2 {
+            continue;
+        }
+        for (rev, _) in members {
+            if seen_targets.insert(rev.as_str()) {
+                lineage_targets.push(rev.as_str());
+            }
+        }
+    }
+    let ancestors = crate::store::chain_ancestors_for(store, lineage_targets)?;
+    let empty_anc: std::collections::HashSet<String> = std::collections::HashSet::new();
     let related = |a: &str, b: &str| {
         ancestors.get(a).unwrap_or(&empty_anc).contains(b) || ancestors.get(b).unwrap_or(&empty_anc).contains(a)
     };

@@ -586,10 +586,14 @@ impl CorpusView {
             return Ok(None);
         }
 
-        // Chain lineage from the store's full revision metadata — the
-        // truncated pool can never prove ancestry on its own.
-        let chain_ancestors = crate::store::chain_ancestors(store)?;
-        let mut candidates = Vec::new();
+        // Hydrate the fused candidates first, then resolve chain lineage
+        // ONLY for their distinct revisions: the full-store ancestor
+        // materialization was quadratic on correction-heavy corpora while
+        // this loop never inspects ancestry for anything outside the
+        // truncated pool. Lineage still comes from the store's full
+        // revision linkage — the truncated pool can never prove ancestry on
+        // its own.
+        let mut hydrated = Vec::new();
         for (passage_id, _rrf_score, _bm_rank, dense_rank, bm25_score) in fused {
             let row: PassageRow = store
                 .conn
@@ -600,13 +604,22 @@ impl CorpusView {
                      FROM passages p
                      JOIN revisions r ON p.revision = r.revision
                      JOIN sources s ON r.article_id = s.article_id
-                     JOIN passages_fts f ON f.passage_id = p.id
+                     JOIN passage_fts_map m ON m.passage_id = p.id
+                     JOIN passages_fts f ON f.rowid = m.fts_rowid
                      WHERE p.id = ?1",
                     rusqlite::params![passage_id],
                     |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?))
                     },
                 )?;
+            hydrated.push((passage_id, dense_rank, bm25_score, _bm_rank, row));
+        }
+        let chain_ancestors = crate::store::chain_ancestors_for(
+            store,
+            hydrated.iter().map(|(_, _, _, _, row): &(_, _, _, _, PassageRow)| row.1.as_str()),
+        )?;
+        let mut candidates = Vec::new();
+        for (passage_id, dense_rank, bm25_score, _bm_rank, row) in hydrated {
             let (index_text, revision, section, text, article_id, title, occurred, stype, author, scope, eff_from, eff_until) = row;
             let (claim_key, authority) = eligible_revs
                 .get(&revision)

@@ -40,6 +40,15 @@ pub(crate) fn index_passage_derived(
         "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
         params![passage_id, index_text],
     )?;
+    // VACUUM-safe rowid mapping for indexed hydration (F5): the FTS docid is
+    // captured in the same transaction as the insert, so the mapping can
+    // never drift from the virtual table it indexes — and it survives
+    // VACUUM INTO renumbering of the rowid-unstable passages table.
+    let fts_rowid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT OR REPLACE INTO passage_fts_map (passage_id, fts_rowid) VALUES (?1, ?2)",
+        params![passage_id, fts_rowid],
+    )?;
     // Derived entity-passage graph (zero-LLM, deterministic): salient
     // proper nouns/years extracted from the passage text plus the
     // speaker/author metadata power cross-session evidence linking at
@@ -532,6 +541,7 @@ impl Store {
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS passages_fts;
              CREATE VIRTUAL TABLE passages_fts USING fts5(passage_id UNINDEXED, index_text);
+             DELETE FROM passage_fts_map;
              DROP TABLE IF EXISTS facts_fts;
              CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, index_text);
              DROP TABLE IF EXISTS passage_entities;

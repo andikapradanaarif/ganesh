@@ -212,6 +212,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject_entity_id, status);
              CREATE INDEX IF NOT EXISTS idx_facts_object ON facts(object_entity_id);
              CREATE INDEX IF NOT EXISTS idx_fact_supports_passage ON fact_supports(passage_id);
+             CREATE INDEX IF NOT EXISTS idx_revisions_supersedes ON revisions(supersedes);
+             CREATE INDEX IF NOT EXISTS idx_tombstones_supersedes ON revision_tombstones(supersedes);
+             CREATE TABLE IF NOT EXISTS passage_fts_map (passage_id TEXT PRIMARY KEY, fts_rowid INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS fact_assertions (
                assertion_id TEXT PRIMARY KEY,
                fact_id TEXT NOT NULL REFERENCES facts(fact_id),
@@ -344,6 +347,23 @@ impl Store {
                 return Err(StoreError::SchemaMismatch {
                     detail: format!("revision_tombstones table predates the v1 schema (missing {required}); rebuild the store from snapshots"),
                 });
+            }
+        }
+        // VACUUM-safe passage→FTS-rowid backfill for pre-existing v1 stores:
+        // the mapping table is derived indexing state (like passage_entities),
+        // so a store written before it existed populates once, atomically, on
+        // first open — zero manual rebuild. `passages.rowid` is never trusted
+        // for this: without INTEGER PRIMARY KEY, VACUUM INTO may renumber it
+        // while FTS5 docids stay fixed, which is exactly why the decoupled
+        // mapping exists. An empty map in a store that has no FTS rows at all
+        // is simply a fresh store — nothing to backfill either way.
+        let fts_rows: i64 = conn.query_row("SELECT COUNT(*) FROM passages_fts", [], |r| r.get(0))?;
+        if fts_rows > 0 {
+            let map_rows: i64 = conn.query_row("SELECT COUNT(*) FROM passage_fts_map", [], |r| r.get(0))?;
+            if map_rows == 0 {
+                conn.execute_batch(
+                    "INSERT OR REPLACE INTO passage_fts_map (passage_id, fts_rowid) SELECT passage_id, rowid FROM passages_fts",
+                )?;
             }
         }
         upgrade_fact_fts_format(&conn)?;
