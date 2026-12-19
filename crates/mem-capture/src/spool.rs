@@ -77,10 +77,10 @@ fn restrict_path(path: &Path, mode: u32) -> Result<(), String> {
 }
 
 /// Highest capture_seq currently in the spool, scanning event files.
-/// O(N) per first-write: the honest price of cross-process monotonicity at
-/// personal-spool scale. Concurrent writers can tie on the same seq — the
-/// kind-weight tie-break in read_events keeps evidence before dependents
-/// even then, and the multi-pass flush loop is the residual safety net.
+/// O(N) per write: the honest price of cross-process monotonicity at
+/// personal-spool scale. Concurrent writers can no longer tie on the same
+/// seq — the spool lock serializes every allocation — and the scan only
+/// seeds the durable allocator so pre-existing spools never regress.
 fn scan_max_capture_seq(dir: &Path) -> Option<u64> {
     let mut max_seq = 0u64;
     let rd = std::fs::read_dir(dir).ok()?;
@@ -98,6 +98,121 @@ fn scan_max_capture_seq(dir: &Path) -> Option<u64> {
         }
     }
     Some(max_seq)
+}
+
+/// In-process serializer for spool mutations. The OS file lock alone cannot
+/// order threads inside one process on every platform, and the in-process
+/// mutex alone cannot order independent processes sharing one spool — both
+/// layers are required, acquired in this exact order everywhere.
+static SPOOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII guard holding BOTH the in-process mutex and the cross-process OS
+/// file lock on <spool>/events/.spool.lock. Every spool mutation — capture
+/// writes, sequence allocation, flush state transitions — must run under
+/// this guard so a concurrent capture, consolidate, or flush in another
+/// process (or thread) can never interleave inside the
+/// check → compare → sequence → write → fsync → rename → fsync-dir
+/// transaction. Before this lock existed, two processes writing the same
+/// event id could both pass the absence check and rename over each other,
+/// silently acking a payload that is not the one on disk.
+pub(crate) struct SpoolGuard {
+    file: std::fs::File,
+    _inproc: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Acquire the spool mutation lock for `dir` (the events directory, which
+/// must already exist). Blocking is the correct semantic: captures queue
+/// behind each other rather than failing spuriously — a capture is never
+/// in a hurry compared to the cost of losing memory.
+pub(crate) fn lock_spool(dir: &Path) -> Result<SpoolGuard, String> {
+    let inproc = SPOOL_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = dir.join(".spool.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The lock file is created before any chmod can apply — create it
+        // 0600 from the start even though it carries no contents, both for
+        // hygiene and to model the pattern the event temp files depend on.
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).map_err(|e| format!("open spool lock {}: {e}", lock_path.display()))?;
+    file.lock().map_err(|e| format!("acquire spool lock {}: {e}", lock_path.display()))?;
+    Ok(SpoolGuard { file, _inproc: inproc })
+}
+
+/// Allocate the next capture_seq under the held spool lock. The sequence
+/// is durable: the last allocated value lives in <spool>/events/.capture_seq
+/// (atomically updated like every other spool write), and allocation seeds
+/// from max(stored, scan of existing events) so a pre-existing spool —
+/// including one written before the durable allocator existed — never
+/// regresses or collides. Fails loudly on u64 exhaustion rather than
+/// wrapping into collisions.
+fn allocate_capture_seq(dir: &Path) -> Result<u64, String> {
+    let seq_path = dir.join(".capture_seq");
+    let stored = match std::fs::read_to_string(&seq_path) {
+        Ok(text) => match text.trim().parse::<u64>() {
+            Ok(v) => v,
+            Err(e) => return Err(format!("spool sequence file {} is corrupt ({e}) — refusing to allocate a possibly-colliding capture_seq; inspect the spool before capturing further", seq_path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("read spool sequence file {}: {e}", seq_path.display())),
+    };
+    let scanned = scan_max_capture_seq(dir).unwrap_or(0);
+    let base = stored.max(scanned);
+    let next = match base.checked_add(1) {
+        Some(s) => s,
+        // A u64::MAX capture_seq means a hand-edited or corrupt-but-valid
+        // spool file — fail loudly rather than wrap to a colliding sequence
+        // or panic debug builds.
+        None => return Err("capture_seq space exhausted (u64::MAX present in spool) — inspect the spool for a hand-edited or corrupt sequence number before capturing further".to_string()),
+    };
+    // Persist BEFORE use: a crash after the rename but before this write
+    // would otherwise re-issue the same seq to the next capture. Atomicity
+    // is the same unique-temp + fsync + rename + dir-sync pattern as event
+    // writes.
+    write_small_atomic(&seq_path, next.to_string().as_bytes())?;
+    Ok(next)
+}
+
+/// Write small internal spool metadata bytes atomically: unique temp file,
+/// fsync, rename, fsync the directory. Used for the capture_seq counter —
+/// event writes carry their own transaction in write_event_atomic.
+fn write_small_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = path.parent().ok_or_else(|| format!("no parent for {}", path.display()))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("meta");
+    let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| format!("create tmp {}: {e}", tmp.display()))?;
+        f.write_all(bytes).map_err(|e| format!("write tmp {}: {e}", tmp.display()))?;
+        f.sync_all().map_err(|e| format!("sync tmp {}: {e}", tmp.display()))?;
+        drop(f);
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename tmp {}: {e}", tmp.display()))?;
+        if let Ok(d) = std::fs::File::open(dir) {
+            d.sync_all().map_err(|e| format!("sync spool directory: {e}"))?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result
 }
 
 /// Kind weights for causal ordering: dependencies in this system flow only
@@ -129,9 +244,15 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
     // everything beneath it.
     #[cfg(unix)]
     restrict_path(&dir, 0o700)?;
-    let tmp = dir.join(format!(".{event_id}.tmp"));
     let fin = dir.join(format!("{event_id}.json"));
     let text = serde_json::to_string_pretty(doc).map_err(|e| format!("encode: {e}"))?;
+    // The entire mutation transaction — existence check, payload comparison,
+    // sequence allocation, temp write, fsync, rename, directory fsync —
+    // runs under the spool lock. Without it, two processes (or a capture
+    // racing a flush state transition) could both pass the absence check
+    // and rename over each other: the loser's payload silently vanished
+    // while BOTH callers reported a durable capture of their own bytes.
+    let _guard = lock_spool(&dir)?;
     // Idempotency keys on the canonical PAYLOAD bytes — the same identity
     // the service dedupes by. The doc envelope legitimately mutates across
     // flush state transitions (captured_locally → accepted_by_service plus
@@ -140,7 +261,28 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
     // conflict — never a silent overwrite, because overwriting would rewrite
     // history the service may already have accepted under the original
     // payload.
-    if let Ok(existing) = std::fs::read_to_string(&fin) {
+    //
+    // Read semantics are fail-closed, three-way: genuinely absent is the
+    // only case treated as a fresh capture. An UNREADABLE file (permission
+    // or IO error) aborts the write instead of being mistaken for absence —
+    // and an existing file that is not valid UTF-8 + valid JSON is
+    // corruption the write must never pave over: the bytes are exactly what
+    // an operator has left to diagnose, so the error preserves them
+    // untouched on disk.
+    let existing: Option<String> = match std::fs::read(&fin) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("existing spool entry {} unreadable ({e}) — refusing to overwrite; inspect or remove it manually", fin.display())),
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Err(_) => return Err(format!("existing spool entry {} is not valid UTF-8 — refusing to overwrite corrupt local history; inspect or remove it manually", fin.display())),
+            Ok(text) => {
+                if serde_json::from_str::<Value>(&text).is_err() {
+                    return Err(format!("existing spool entry {} is malformed JSON — refusing to overwrite corrupt local history; inspect or remove it manually", fin.display()));
+                }
+                Some(text)
+            }
+        },
+    };
+    if let Some(existing) = existing.as_deref() {
         let payload_of = |text: &str| -> String {
             serde_json::from_str::<Value>(text)
                 .ok()
@@ -148,7 +290,7 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
                 .map(|p| serde_json::to_string(&p).unwrap_or_default())
                 .unwrap_or_else(|| text.to_string())
         };
-        if payload_of(&existing) == payload_of(&text) {
+        if payload_of(existing) == payload_of(&text) {
             // Same event payload — but a fresh capture must never regress
             // the envelope: an event the service already accepted (or
             // dead-lettered) stays in that terminal state with its receipt,
@@ -157,7 +299,7 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
             // itself may rewrite terminal/accepted envelopes, and it always
             // preserves or advances state — so detect a state regression and
             // make the rewrite a no-op.
-            if let Ok(ev) = serde_json::from_str::<Value>(&existing) {
+            if let Ok(ev) = serde_json::from_str::<Value>(existing) {
                 if let Ok(nv) = serde_json::from_str::<Value>(&text) {
                     let terminal = |s: Option<&str>| matches!(s, Some("accepted_by_service") | Some("rejected_deleted") | Some("rejected_invalid") | Some("rejected_conflict"));
                     let old_s = ev["state"].as_str();
@@ -176,52 +318,71 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
         }
     }
     // Explicit causal ordering: capture_seq is a monotonically increasing
-    // write-order number assigned here, at the only point that knows the
-    // spool's actual state. Timestamps cannot carry this invariant —
-    // second-precision now_iso ties on every consolidation batch, and the
-    // alphabetical filename tie-break is ANTI-causal (cnc- checkpoint sorts
-    // before cne- evidence), so flush was delivering dependents before
-    // their supports on every batch and relying on error classification to
-    // survive the wrong order. Rewrites (flush state transitions) preserve
-    // the original seq: a state update is not a new capture.
+    // write-order number allocated here, under the spool lock, from a durable
+    // on-disk counter seeded by the spool scan — concurrent processes can
+    // never tie or regress, including on pre-existing spools. Timestamps
+    // cannot carry this invariant — second-precision now_iso ties on every
+    // consolidation batch, and the alphabetical filename tie-break is
+    // ANTI-causal (cnc- checkpoint sorts before cne- evidence), so flush
+    // was delivering dependents before their supports on every batch and
+    // relying on error classification to survive the wrong order. Rewrites
+    // (flush state transitions) preserve the original seq: a state update
+    // is not a new capture.
     let doc = if doc.get("capture_seq").is_some() {
         doc.clone()
     } else {
         let mut owned = doc.clone();
-        let inherited = std::fs::read_to_string(&fin)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        let inherited = existing
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
             .and_then(|v| v.get("capture_seq").and_then(Value::as_u64));
         let seq = match inherited {
             Some(s) => s,
-            None => match scan_max_capture_seq(&dir).unwrap_or(0).checked_add(1) {
-                Some(s) => s,
-                // A u64::MAX capture_seq means a hand-edited or corrupt-but-
-                // valid spool file — fail loudly rather than wrap to a
-                // colliding sequence or panic debug builds.
-                None => return Err("capture_seq space exhausted (u64::MAX present in spool) — inspect the spool for a hand-edited or corrupt sequence number before capturing further".to_string()),
-            },
+            None => allocate_capture_seq(&dir)?,
         };
         owned["capture_seq"] = serde_json::json!(seq);
         owned
     };
     let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("encode: {e}"))?;
-    std::fs::write(&tmp, &text).map_err(|e| format!("write tmp: {e}"))?;
-    // fsync the file before rename, and propagate failure: a capture that
-    // cannot survive a crash must not report itself durable.
-    {
-        let f = std::fs::File::open(&tmp).map_err(|e| format!("open tmp for sync: {e}"))?;
+    // Unique temp file per writer — never a shared fixed name. The old
+    // fixed .{id}.tmp let two concurrent writers truncate each other's
+    // in-flight bytes mid-fsync. create_new makes a collision with another
+    // live writer impossible (pid+counter are unique within and across
+    // processes), and 0600 means memory contents are never even transiently
+    // world-readable through a permissive umask.
+    use std::io::Write;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(".{event_id}.{}.{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| format!("create tmp: {e}"))?;
+        // fsync the file before rename, and propagate failure: a capture
+        // that cannot survive a crash must not report itself durable.
+        f.write_all(text.as_bytes()).map_err(|e| format!("write tmp: {e}"))?;
         f.sync_all().map_err(|e| format!("sync tmp: {e}"))?;
+        drop(f);
+        std::fs::rename(&tmp, &fin).map_err(|e| format!("rename: {e}"))?;
+        #[cfg(unix)]
+        restrict_path(&fin, 0o600)?;
+        // fsync the parent directory so the rename itself is durable — file
+        // content sync alone does not guarantee the directory entry survives.
+        if let Ok(d) = std::fs::File::open(&dir) {
+            d.sync_all().map_err(|e| format!("sync spool directory: {e}"))?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        // Never strand a temp file on failure — a dot-prefixed leftover is
+        // invisible to read_events, so it would leak silently otherwise.
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, &fin).map_err(|e| format!("rename: {e}"))?;
-    #[cfg(unix)]
-    restrict_path(&fin, 0o600)?;
-    // fsync the parent directory so the rename itself is durable — file
-    // content sync alone does not guarantee the directory entry survives.
-    if let Ok(d) = std::fs::File::open(&dir) {
-        d.sync_all().map_err(|e| format!("sync spool directory: {e}"))?;
-    }
-    Ok(())
+    write_result
 }
 
 /// A spool scan: the healthy events plus a LOUD accounting of every entry

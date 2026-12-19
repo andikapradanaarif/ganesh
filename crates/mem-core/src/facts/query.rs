@@ -672,7 +672,10 @@ impl FactSearchSnapshot {
     }
     // Evaluate every eligible mate, including archived and non-recalled
     // contradictions, before the display or neural shortlist is truncated.
-    let mut slots = HashMap::<(&str, &str, &str), Slot>::new();
+    // Four-column slot identity: unscoped reads distinguish scope exactly
+    // (cross-scope leakage prevention); scoped reads intentionally merge
+    // scopes because a scoped correction overlays the unscoped base belief.
+    let mut slots = HashMap::<(&str, &str, &str, &str), Slot>::new();
     for row in &rows {
         let fact = &facts[row.fact_idx];
         let score = scores.get(&fact.fact_id);
@@ -683,9 +686,9 @@ impl FactSearchSnapshot {
             continue;
         }
         let key = if scope.is_empty() {
-            (fact.project.as_str(), fact.claim_slot.as_str(), "")
+            (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), fact.scope.as_str())
         } else {
-            (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str())
+            (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), "")
         };
         let slot = slots.entry(key).or_default();
         let identity = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);

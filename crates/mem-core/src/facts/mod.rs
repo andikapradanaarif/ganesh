@@ -393,6 +393,50 @@ pub(crate) fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow
     })
 }
 
+/// Structured logical claim identity: the four columns that decide whether
+/// two fact rows compete for the same truth slot. Identity MUST be derived
+/// from these columns directly — never from the stored `claim_slot` string.
+/// The historical pipe-joined encoding is not injective: ("city",
+/// "travel|prod") and ("city|travel", "prod") concatenate to the same key,
+/// so slot lookups keyed on the string collapsed two unrelated claims into
+/// one timeline, falsely superseding one of them across write, search,
+/// profile, explain, timeline, and alerts. The struct ordering derives are
+/// required for deterministic slot iteration.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ClaimSlotKey {
+    pub project: String,
+    pub subject_entity_id: String,
+    pub predicate: String,
+    pub scope: String,
+}
+
+impl ClaimSlotKey {
+    pub(crate) fn from_fact(fact: &FactRow) -> Self {
+        ClaimSlotKey {
+            project: fact.project.clone(),
+            subject_entity_id: fact.subject_entity_id.clone(),
+            predicate: fact.predicate.clone(),
+            scope: fact.scope.clone(),
+        }
+    }
+
+    /// Borrowed-key variant for hot paths: same identity, zero allocation.
+    pub(crate) fn borrowed(fact: &FactRow) -> (&str, &str, &str, &str) {
+        (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), fact.scope.as_str())
+    }
+}
+
+/// Injective canonical encoding of a claim slot for the durable `claim_slot`
+/// column and receipt fields: a JSON array string. Unlike delimiter
+/// concatenation this is mathematically collision-free for arbitrary field
+/// contents, because JSON string escaping is a bijection. The column remains
+/// display/audit lineage only — every identity decision in the engine keys
+/// on the underlying columns — but a canonical injective form keeps that
+/// audit data honest for databases written after this change.
+pub(crate) fn encode_claim_slot(project: &str, subject_entity_id: &str, predicate: &str, scope: &str) -> String {
+    serde_json::to_string(&[project, subject_entity_id, predicate, scope]).expect("string array serialization is infallible")
+}
+
 pub(crate) const FACT_COLUMNS: &str = "fact_id, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, embedding, tags, fact_semantics";
 
 /// Parse the repository's two accepted ISO chronology forms (YYYY-MM-DD and

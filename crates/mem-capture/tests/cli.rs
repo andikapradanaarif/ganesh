@@ -16,6 +16,19 @@ fn tmpdir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Event entries in a spool events directory, excluding dot-prefixed
+/// internal spool metadata (.spool.lock, .capture_seq) — the exact filter
+/// read_events applies, because spool internals are not events. Tests scan
+/// through this helper so the on-disk internal files the durability
+/// hardening introduces never masquerade as spooled memory records.
+fn event_entries(events_dir: &Path) -> Vec<std::fs::DirEntry> {
+    std::fs::read_dir(events_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .collect()
+}
+
 fn capture(dir: &Path, args: &[&str]) -> (i32, String, String) {
     capture_env(dir, args, &[])
 }
@@ -142,7 +155,7 @@ fn hook_git_commit_is_deterministic_idempotent_and_content_free() {
     let (code2, out2, _) = capture(&repo, &["hook", "git-commit", "--project", "proj-a", "--spool", spool.to_str().unwrap()]);
     assert_eq!(code2, 0);
     assert!(out2.contains("already_captured"), "idempotent rerun: {out2}");
-    assert_eq!(std::fs::read_dir(spool.join("events")).unwrap().count(), 1, "no duplicates");
+    assert_eq!(event_entries(&spool.join("events")).len(), 1, "no duplicates");
 
     // Unknown flags exit 2; missing project exits 2.
     assert_eq!(capture(&repo, &["hook", "git-commit", "--project", "p", "--spool", "x", "--bogus"]).0, 2);
@@ -287,7 +300,7 @@ fn consolidate_strips_cross_project_audience_by_default() {
     // Every spooled lesson must carry EMPTY audience — private memory can
     // never leak cross-project on an LLM hallucination alone.
     let mut found_lesson = false;
-    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+    for entry in event_entries(&spool.join("events")).into_iter() {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         if doc["kind"] == "lesson" {
             found_lesson = true;
@@ -310,12 +323,12 @@ fn consolidate_deterministic_ids_regenerate_for_same_input() {
     ];
     let (c1, _, _) = capture(&dir, &args);
     assert_eq!(c1, 0);
-    let first: Vec<String> = std::fs::read_dir(spool.join("events")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let first: Vec<String> = event_entries(&spool.join("events")).into_iter().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     assert_eq!(first.len(), 3, "three records spooled");
     // Second run on identical input derives identical ids — no new files.
     let (c2, _, _) = capture(&dir, &args);
     assert_eq!(c2, 0);
-    let second: Vec<String> = std::fs::read_dir(spool.join("events")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let second: Vec<String> = event_entries(&spool.join("events")).into_iter().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     assert_eq!(second.len(), 3, "no duplicate spool files");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -466,11 +479,11 @@ fn hook_captures_same_commit_independently_per_project() {
         assert_eq!(code, 0, "hook succeeds for {project}: {err}");
         assert!(out.starts_with("captured_locally"), "{project} capture is NOT a false already_captured: {out}");
     }
-    let count = std::fs::read_dir(spool.join("events")).unwrap().count();
+    let count = event_entries(&spool.join("events")).len();
     assert_eq!(count, 2, "both projects carry independent evidence");
     // Ids embed project + full hash: unique per project, stable per commit.
     let mut proj_b_found = false;
-    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+    for entry in event_entries(&spool.join("events")).into_iter() {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         if doc["payload"]["project"] == "proj-b" {
             proj_b_found = true;
@@ -1138,7 +1151,7 @@ fn flush_rejects_malformed_acceptance_receipts() {
     let (fc, fout, _) = capture_env(&dir, &["flush", "--spool", spool.to_str().unwrap(), "--url", &url], &[("MEM_API_KEY", "gk-x")]);
     let _ = fc;
     assert!(!fout.contains("accepted_by_service"), "malformed receipt never retires the event: {fout}");
-    let events: Vec<_> = std::fs::read_dir(spool.join("events")).unwrap().flatten().collect();
+    let events: Vec<_> = event_entries(&spool.join("events")).into_iter().collect();
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(events[0].path()).unwrap()).unwrap();
     assert_eq!(doc["state"], "captured_locally", "event stays retryable, not silently lost");
     assert!(doc["last_error"].as_str().unwrap_or("").contains("malformed acceptance receipt"), "clear diagnostic: {}", doc["last_error"]);
@@ -1291,7 +1304,7 @@ fn verbatim_stores_exactly_the_validated_bytes() {
         "--processor-cmd", padded.to_str().unwrap(), "--apply", "--spool", spool.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "padded-but-trimmable span validates: {out}");
-    let events: Vec<_> = std::fs::read_dir(spool.join("events")).unwrap().flatten().collect();
+    let events: Vec<_> = event_entries(&spool.join("events")).into_iter().collect();
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(events[0].path()).unwrap()).unwrap();
     let stored = doc["payload"]["text"].as_str().unwrap();
     assert_eq!(stored, "the deploy was postponed today", "stored bytes are exactly the validated span");
@@ -1515,7 +1528,7 @@ fn flush_delivers_consolidation_batch_in_causal_order() {
     assert!(!ferr.contains("not usable"), "no transient grounding failure: {ferr}");
     assert!(fout.contains("3 accepted"), "all three accepted first-pass: {fout}");
     let mut saw_stale = false;
-    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+    for entry in event_entries(&spool.join("events")).into_iter() {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         if doc.get("last_error").is_some() {
             saw_stale = true;
@@ -1642,7 +1655,7 @@ fn processor_supplied_occurred_at_is_validated_and_carried() {
     assert_eq!(code, 0, "dated checkpoint applies: {err}");
     // The spooled checkpoint carries the processor-supplied occurred_at.
     let mut found = false;
-    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+    for entry in event_entries(&spool.join("events")).into_iter() {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         if doc["kind"].as_str() == Some("checkpoint") {
             found = true;
@@ -1688,7 +1701,7 @@ fn hook_handles_project_names_outside_event_id_alphabet() {
     let spool = dir.join("spool");
     let (code, _, err) = capture(&repo, &["hook", "git-commit", "--project", "client work", "--spool", spool.to_str().unwrap()]);
     assert_eq!(code, 0, "spaced project captures: {err}");
-    let entries: Vec<_> = std::fs::read_dir(spool.join("events")).unwrap().flatten().collect();
+    let entries: Vec<_> = event_entries(&spool.join("events")).into_iter().collect();
     assert_eq!(entries.len(), 1);
     let name = entries[0].file_name().to_string_lossy().to_string();
     assert!(name.starts_with("git-proj-"), "digest-encoded component: {name}");
@@ -1697,13 +1710,13 @@ fn hook_handles_project_names_outside_event_id_alphabet() {
     let spool2 = dir.join("spool2");
     let (code2, _, _) = capture(&repo, &["hook", "git-commit", "--project", "plain", "--spool", spool2.to_str().unwrap()]);
     assert_eq!(code2, 0);
-    let entries2: Vec<_> = std::fs::read_dir(spool2.join("events")).unwrap().flatten().collect();
+    let entries2: Vec<_> = event_entries(&spool2.join("events")).into_iter().collect();
     let name2 = entries2[0].file_name().to_string_lossy().to_string();
     assert!(name2.starts_with("git-plain-"), "raw component for valid alphabet: {name2}");
     // Idempotency: re-running the spaced capture is a safe no-op.
     let (code3, out3, _) = capture(&repo, &["hook", "git-commit", "--project", "client work", "--spool", spool.to_str().unwrap()]);
     assert_eq!(code3, 0, "re-run idempotent: {out3}");
-    let entries3: Vec<_> = std::fs::read_dir(spool.join("events")).unwrap().flatten().collect();
+    let entries3: Vec<_> = event_entries(&spool.join("events")).into_iter().collect();
     assert_eq!(entries3.len(), 1, "no duplicate event");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1779,7 +1792,7 @@ fn checkpoint_occurred_at_is_required_lesson_optional() {
     // The timeless lesson still lands — partial-batch semantics preserved.
     let mut lesson_found = false;
     let mut checkpoint_found = false;
-    for entry in std::fs::read_dir(spool.join("events")).unwrap().flatten() {
+    for entry in event_entries(&spool.join("events")).into_iter() {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         match doc["kind"].as_str() {
             Some("lesson") => lesson_found = true,
@@ -2031,5 +2044,187 @@ fn consolidate_since_rejects_impossible_calendar_dates() {
         ],
     );
     assert_eq!(c3, 0, "valid calendar date must succeed: {e3}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- F1: multiprocess spool durability ----------
+
+/// Spawn a capture child without waiting for it — the concurrency tests
+/// need both processes in flight simultaneously to exercise the race.
+fn spawn_capture(dir: &Path, args: &[&str]) -> std::process::Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mem-capture"));
+    cmd.args(args).current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for k in ["MEM_SPOOL_DIR", "MEM_REST_URL", "MEM_API_KEY", "MEM_OPENAI_COMPAT_URL"] {
+        cmd.env_remove(k);
+    }
+    cmd.spawn().expect("spawn capture child")
+}
+
+fn child_output(child: std::process::Child) -> (i32, String, String) {
+    let out = child.wait_with_output().expect("wait capture child");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+fn checkpoint_args<'a>(spool: &'a str, event_id: &'a str, objective: &'a str) -> Vec<&'a str> {
+    vec![
+        "checkpoint", "--spool", spool, "--project", "proj-race", "--objective", objective,
+        "--verification-status", "observed", "--event-id", event_id,
+    ]
+}
+
+#[test]
+fn multiprocess_same_event_id_conflict_never_misacknowledges() {
+    // F1 core repro: two independent processes capture the same event id
+    // with different payloads into one spool, simultaneously, across many
+    // rounds. Before the spool lock, both could pass the absence check and
+    // rename over each other — both exited 0 while only one payload
+    // survived, a durable acknowledgement of bytes that are not on disk
+    // (23/24 wrong under stress). Now: exactly one process may succeed,
+    // the loser must fail with the payload-conflict error, and the
+    // persisted file must carry EXACTLY the winning process's payload.
+    for round in 0..20 {
+        let dir = tmpdir(&format!("race{round}"));
+        let spool = dir.join("spool");
+        let spool_s = spool.to_str().unwrap().to_string();
+        let args_a = checkpoint_args(&spool_s, "evt-contended", "payload-alpha");
+        let args_b = checkpoint_args(&spool_s, "evt-contended", "payload-beta");
+        let a = spawn_capture(&dir, &args_a);
+        let b = spawn_capture(&dir, &args_b);
+        let (ca, _oa, ea) = child_output(a);
+        let (cb, _ob, eb) = child_output(b);
+        let successes = [ca, cb].iter().filter(|c| **c == 0).count();
+        assert_eq!(successes, 1, "round {round}: exactly one process may win (a={ca} b={cb}; ea={ea} eb={eb})");
+        let (loser_err, winner_objective) = if ca == 0 {
+            (eb, "payload-alpha")
+        } else {
+            (ea, "payload-beta")
+        };
+        assert!(loser_err.contains("different payload"), "round {round}: loser must fail with the payload-conflict error: {loser_err}");
+        let on_disk = std::fs::read_to_string(spool.join("events").join("evt-contended.json")).expect("round {round}: winning event on disk");
+        let doc: Value = serde_json::from_str(&on_disk).expect("round {round}: on-disk event valid JSON");
+        assert_eq!(doc["payload"]["objective"].as_str().unwrap(), winner_objective, "round {round}: disk payload must be exactly the winner's — zero mismatched acknowledgements");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn invalid_utf8_existing_entry_fails_closed_and_preserves_bytes() {
+    // F1 fail-closed contract: an existing entry that is not valid UTF-8 is
+    // corruption evidence — capture must refuse to overwrite it and the
+    // exact original bytes must survive untouched. Before the fix the
+    // read_to_string error was swallowed as "file absent" and the rename
+    // silently paved over the corruption.
+    let dir = tmpdir("utf8");
+    let spool = dir.join("spool");
+    let events = spool.join("events");
+    std::fs::create_dir_all(&events).expect("events dir");
+    let raw: [u8; 3] = [0xff, 0xfe, 0x00];
+    std::fs::write(events.join("evt-corrupt.json"), raw).expect("plant corrupt entry");
+    let spool_s = spool.to_str().unwrap().to_string();
+    let args = checkpoint_args(&spool_s, "evt-corrupt", "replacement-payload");
+    let (code, _out, err) = capture(&dir, &args);
+    assert_eq!(code, 1, "capture over corrupt entry must fail closed: {err}");
+    assert!(err.contains("not valid UTF-8") || err.contains("refusing to overwrite"), "error must name the corruption: {err}");
+    let after = std::fs::read(events.join("evt-corrupt.json")).expect("entry still present");
+    assert_eq!(after, raw, "exact original bytes preserved untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_json_existing_entry_fails_closed_and_preserves_bytes() {
+    // Sibling case: valid UTF-8 but malformed JSON — same fail-closed
+    // contract, distinct corruption class.
+    let dir = tmpdir("badjson");
+    let spool = dir.join("spool");
+    let events = spool.join("events");
+    std::fs::create_dir_all(&events).expect("events dir");
+    let raw = b"{\"event_id\": \"evt-torn\", \"paylo".to_vec();
+    std::fs::write(events.join("evt-torn.json"), &raw).expect("plant torn entry");
+    let spool_s = spool.to_str().unwrap().to_string();
+    let args = checkpoint_args(&spool_s, "evt-torn", "replacement-payload");
+    let (code, _out, err) = capture(&dir, &args);
+    assert_eq!(code, 1, "capture over malformed entry must fail closed: {err}");
+    assert!(err.contains("malformed JSON"), "error must name the corruption class: {err}");
+    let after = std::fs::read(events.join("evt-torn.json")).expect("entry still present");
+    assert_eq!(after, raw, "exact original bytes preserved untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiprocess_capture_seq_is_strictly_distinct_across_processes() {
+    // F1 allocator repro: N concurrent processes capturing distinct events
+    // into one spool must all succeed with pairwise-distinct capture_seq
+    // values. Before the lock + durable allocator, concurrent scanners read
+    // the same max and tied — collapsing the causal write order flush
+    // depends on.
+    let dir = tmpdir("seqrace");
+    let spool = dir.join("spool");
+    let spool_s = spool.to_str().unwrap().to_string();
+    let n = 8;
+    let mut children = Vec::new();
+    for i in 0..n {
+        let event_id = format!("evt-seq-{i}");
+        let objective = format!("objective-{i}");
+        let child = {
+            let args = checkpoint_args(&spool_s, &event_id, &objective);
+            spawn_capture(&dir, &args)
+        };
+        children.push((event_id, child));
+    }
+    let mut seqs = std::collections::HashSet::new();
+    for (event_id, child) in children {
+        let (code, _out, err) = child_output(child);
+        assert_eq!(code, 0, "{event_id} capture must succeed: {err}");
+        let on_disk = std::fs::read_to_string(spool.join("events").join(format!("{event_id}.json"))).expect("event on disk");
+        let doc: Value = serde_json::from_str(&on_disk).expect("valid JSON");
+        let seq = doc["capture_seq"].as_u64().expect("capture_seq present");
+        assert!(seqs.insert(seq), "capture_seq {seq} tied across processes — allocator regression");
+    }
+    assert_eq!(seqs.len(), n, "all {n} capture_seq values strictly distinct");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn facts_profile_failed_extraction_preserves_provider_usage_accounting() {
+    // F10 exact repro: the mock provider returns malformed extraction JSON
+    // on all 4 retry attempts, each carrying usage prompt_tokens=10 /
+    // completion_tokens=2. The extraction must fail — but the cost must
+    // NOT vanish: provider_calls 4, prompt_tokens 40, completion_tokens 8.
+    // Before the typed ProcessorError, the Err path discarded every token
+    // the retry loop had already consumed, so failure-heavy batches
+    // misreported as near-free.
+    let dir = tmpdir("f10-usage");
+    // Valid openai envelope; the extraction payload inside content is
+    // truncated JSON — a content fault on every attempt.
+    let malformed_content = r#"{\"facts\": [{\"subject\": \"Alice\", \"pred"#;
+    let body = format!(
+        r#"{{"choices":[{{"message":{{"content":"{malformed_content}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":10,"completion_tokens":2}}}}"#
+    );
+    // The mock body must be 'static for the thread-per-connection server;
+    // leak is fine in a test process.
+    let body_static: &'static str = Box::leak(body.into_boxed_str());
+    let (port, _h) = mock_server_once(body_static);
+    let session = dir.join("session.json");
+    std::fs::write(&session, json!({
+        "session_id": "s-f10",
+        "occurred_at": "2026-01-02",
+        "passages": [{"passage_id": "rev-f10#p1", "text": "Alice lives in Paris."}],
+    }).to_string()).unwrap();
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let (code, out, err) = capture(&dir, &[
+        "consolidate", "--project", "proj-a", "--profile", "facts",
+        "--input", session.to_str().unwrap(),
+        "--openai-compat-url", &url, "--model", "test-model",
+    ]);
+    assert_ne!(code, 0, "all-attempts-malformed extraction must fail: {err}\n{out}");
+    let report: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("summary json parses: {e}\n{out}\n{err}"));
+    assert_eq!(report["sessions_failed"], json!(1), "one session failed: {report}");
+    assert_eq!(report["provider_calls"], json!(4), "all 4 retry attempts count: {report}");
+    assert_eq!(report["token_usage"]["prompt_tokens"], json!(40), "prompt tokens preserved across failure: {report}");
+    assert_eq!(report["token_usage"]["completion_tokens"], json!(8), "completion tokens preserved across failure: {report}");
     let _ = std::fs::remove_dir_all(&dir);
 }

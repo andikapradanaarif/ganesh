@@ -64,20 +64,22 @@ pub(crate) fn apply_belief_revision_tx(conn: &Connection, new_fact: &FactRow) ->
     // must never have its valid_until moved by a later write. Closed rows are
     // nevertheless loaded separately below because repairing an out-of-order
     // insertion requires adjusting the predecessor interval that they encode.
+    // Composite column identity — the claim_slot string is audit lineage
+    // only, and pre-existing databases carry a non-injective encoding in it.
     let open_sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single'
+        "SELECT {FACT_COLUMNS} FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3 AND scope = ?4 AND slot_cardinality = 'single'
          AND status IN ('active','conflicted') AND valid_until_epoch IS NULL"
     );
     let mut stmt = conn.prepare(&open_sql)?;
-    let open_rows = stmt.query_map(params![new_fact.claim_slot], fact_from_row)?;
+    let open_rows = stmt.query_map(params![new_fact.project, new_fact.subject_entity_id, new_fact.predicate, new_fact.scope], fact_from_row)?;
     let mut rows: Vec<FactRow> = open_rows.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     let closed_sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = 'single'
+        "SELECT {FACT_COLUMNS} FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3 AND scope = ?4 AND slot_cardinality = 'single'
          AND NOT (status IN ('active','conflicted') AND valid_until_epoch IS NULL)"
     );
     let mut stmt = conn.prepare(&closed_sql)?;
-    let closed_rows = stmt.query_map(params![new_fact.claim_slot], fact_from_row)?;
+    let closed_rows = stmt.query_map(params![new_fact.project, new_fact.subject_entity_id, new_fact.predicate, new_fact.scope], fact_from_row)?;
     rows.extend(closed_rows.collect::<Result<Vec<_>, _>>()?);
     drop(stmt);
     rows.sort_by(|a, b| {

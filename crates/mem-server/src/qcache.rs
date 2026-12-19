@@ -141,6 +141,14 @@ impl QueryCache {
     /// Poison-tolerant like the store lock: a panicking writer must not
     /// permanently wedge search. A dropped-inconsistency here costs at most
     /// an entry, never correctness — keys self-invalidate on mutation.
+    ///
+    /// THE counting point: hits and misses are each incremented exactly once
+    /// per call, so this must be invoked exactly once per served query —
+    /// at the post-lock double-checked recheck, the point where a miss is
+    /// final and the query is definitely recomputed. The optimistic pre-lock
+    /// probe must use get_if_present instead, or every uncached query
+    /// increments misses twice (once per lookup), doubling the reported
+    /// miss count.
     pub(crate) fn get(&self, key: &QueryKey) -> Option<mem_core::types::SearchResponse> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         purge_stale(&mut guard, key);
@@ -149,6 +157,20 @@ impl QueryCache {
             Some(_) => self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             None => self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
+        hit
+    }
+
+    /// Uncounted probe for the optimistic pre-lock check: a hit is a real
+    /// serve and increments hits, but a miss is NOT final — the post-lock
+    /// recheck still runs and is the authoritative counting point — so it
+    /// increments nothing.
+    pub(crate) fn get_if_present(&self, key: &QueryKey) -> Option<mem_core::types::SearchResponse> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        purge_stale(&mut guard, key);
+        let hit = guard.0.get(key).cloned();
+        if hit.is_some() {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         hit
     }
 

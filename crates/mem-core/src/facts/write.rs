@@ -827,7 +827,11 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
         None => (None, false),
     };
     let aliases_changed = subject_aliases_added || object_aliases_added;
-    let claim_slot = format!("{}|{}|{}|{}", spec.project, subject_id, spec.predicate, spec.scope);
+    // Canonical injective encoding — see encode_claim_slot. Identity
+    // decisions below key on the raw columns, never on this string: the
+    // historical pipe-joined form collapsed predicates/scopes containing
+    // '|' into false slot collisions.
+    let claim_slot = super::encode_claim_slot(&spec.project, &subject_id, &spec.predicate, &spec.scope);
 
     // Targeted confirmation: bypass lexical/dense duplicate resolution
     // entirely and merge directly into the pinned target fact. Identity is
@@ -869,12 +873,15 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
     let current = if normalized_spec.fact_semantics == "episode" {
         Vec::new()
     } else {
+        // Composite column identity, never the claim_slot string: correct
+        // for every existing v1 database regardless of the historical
+        // encoding written into the column.
         let sql = format!(
-            "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND slot_cardinality = ?2 AND status IN ('active','conflicted') AND valid_until_epoch IS NULL
+            "SELECT {FACT_COLUMNS} FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3 AND scope = ?4 AND slot_cardinality = ?5 AND status IN ('active','conflicted') AND valid_until_epoch IS NULL
              ORDER BY valid_from_epoch DESC, authority DESC, fact_id ASC"
         );
         let mut stmt = tx.prepare(&sql)?;
-        let rows = stmt.query_map(params![claim_slot, normalized_spec.slot_cardinality], fact_from_row)?;
+        let rows = stmt.query_map(params![spec.project, subject_id, spec.predicate, spec.scope, normalized_spec.slot_cardinality], fact_from_row)?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
@@ -888,11 +895,11 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
     // ordering mirrors timeline canonicalization so legacy databases converge
     // on the surviving winner.
     let same_time_sql = format!(
-        "SELECT {FACT_COLUMNS} FROM facts WHERE claim_slot = ?1 AND valid_from_epoch = ?2 AND slot_cardinality = ?3
+        "SELECT {FACT_COLUMNS} FROM facts WHERE project = ?1 AND subject_entity_id = ?2 AND predicate = ?3 AND scope = ?4 AND valid_from_epoch = ?5 AND slot_cardinality = ?6
          ORDER BY authority DESC, fact_id ASC"
     );
     let mut stmt = tx.prepare(&same_time_sql)?;
-    let rows = stmt.query_map(params![claim_slot, valid_from_epoch, normalized_spec.slot_cardinality], fact_from_row)?;
+    let rows = stmt.query_map(params![spec.project, subject_id, spec.predicate, spec.scope, valid_from_epoch, normalized_spec.slot_cardinality], fact_from_row)?;
     let same_time: Vec<FactRow> = rows.collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter(|row| row.valid_until_epoch != Some(row.valid_from_epoch))

@@ -352,11 +352,13 @@ impl<'a> EvalCtx<'a> {
                 || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| self.as_of_epoch < u)))
     }
 
-    fn slot_key(&self, fact: &'a FactRow) -> (&'a str, &'a str, &'a str) {
+    fn slot_key(&self, fact: &'a FactRow) -> (&'a str, &'a str, &'a str, &'a str) {
+        // Four-column identity: unscoped reads key per exact scope; scoped
+        // reads merge scopes because scoped beliefs overlay unscoped ones.
         if self.scope.is_empty() {
-            (&fact.project, &fact.claim_slot, "")
+            (&fact.project, &fact.subject_entity_id, &fact.predicate, &fact.scope)
         } else {
-            (&fact.project, &fact.subject_entity_id, &fact.predicate)
+            (&fact.project, &fact.subject_entity_id, &fact.predicate, "")
         }
     }
 
@@ -442,7 +444,7 @@ enum PremiseResolution<'a> {
 /// restoration links, then mutates the uncertainty set the view borrowed).
 struct SlotView<'c, 'a> {
     ctx: &'c EvalCtx<'a>,
-    active_slots: HashMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
+    active_slots: HashMap<(&'a str, &'a str, &'a str, &'a str), Vec<&'a str>>,
 }
 
 impl<'c, 'a> SlotView<'c, 'a> {
@@ -1229,7 +1231,7 @@ pub(crate) fn evaluate_edges(
     // only inputs that stay constant across outer passes: which singletons
     // CAN carry their slots at all, and which dependents listen to each
     // singleton slot.
-    let mut slot_candidates: HashMap<(&str, &str, &str), Vec<&FactRow>> = HashMap::new();
+    let mut slot_candidates: HashMap<(&str, &str, &str, &str), Vec<&FactRow>> = HashMap::new();
     for fact in ctx.facts.values() {
         if fact.slot_cardinality == "single" && ctx.active_at(&fact.fact_id) {
             slot_candidates.entry(ctx.slot_key(fact)).or_default().push(*fact);
@@ -1246,7 +1248,7 @@ pub(crate) fn evaluate_edges(
             candidates.sort_unstable_by(|a, b| a.fact_id.cmp(&b.fact_id));
         }
     }
-    type SlotKey<'a> = (&'a str, &'a str, &'a str);
+    type SlotKey<'a> = (&'a str, &'a str, &'a str, &'a str);
     let mut singleton_dependents_by_slot: HashMap<SlotKey, Vec<(&str, &FactEdgeRow)>> = HashMap::new();
     for (from, edge_list) in &ctx.depends_on_by_from {
         if !ctx.facts.contains_key(*from) || !ctx.active_at(from) {
@@ -1508,7 +1510,7 @@ pub(crate) fn evaluate_edges(
                 && !temporal_conflicted.contains(w)
                 && matches!(round_status.get(w).copied().unwrap_or(NodeStatus::Active), NodeStatus::Active)
         };
-        let mut uncertain_slots: Vec<(&str, &str, &str)> = Vec::new();
+        let mut uncertain_slots: Vec<(&str, &str, &str, &str)> = Vec::new();
         {
             let mut seen = HashSet::new();
             for id in &ctx.uncertain {

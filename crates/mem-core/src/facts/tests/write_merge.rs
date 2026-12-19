@@ -1392,3 +1392,71 @@ fn replay_after_enriched_merge() {
     assert_eq!(replay_merger.subject_entity_id, first.subject_entity_id);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), 1, "no duplicate resurrection");
 }
+
+#[test]
+fn pipe_in_predicate_or_scope_never_collides_claim_slots() {
+    // F2 regression: the historical pipe-joined claim_slot encoding is not
+    // injective — (predicate="city", scope="travel|prod") and
+    // (predicate="city|travel", scope="prod") concatenate to the SAME
+    // string. Slot lookups keyed on that string collapsed two unrelated
+    // claims into one timeline: the second write superseded/conflicted the
+    // first, and the false supersession surfaced across search, profiles,
+    // and explain. Identity must be column-derived everywhere.
+    let (_d, mut store) = test_store();
+    let fa = write_grounded_scoped(&mut store, "r-csa", "k-csa", "Alice", "city", "Paris", "single", "2026-01-01", "2026-01-01", "travel|prod");
+    let fb = write_grounded_scoped(&mut store, "r-csb", "k-csb", "Alice", "city|travel", "Berlin", "single", "2026-01-02", "2026-01-02", "prod");
+    assert_ne!(fa, fb, "distinct claims must carry distinct fact ids");
+
+    // Distinct canonical claim_slot encodings (and neither is the ambiguous
+    // pipe-joined form — JSON array encoding is injective by construction).
+    fn slot_of(store: &Store, fid: &str) -> String {
+        store.conn.query_row("SELECT claim_slot FROM facts WHERE fact_id = ?1", params![fid], |r| r.get(0)).unwrap()
+    }
+    let (sa, sb) = (slot_of(&store, &fa), slot_of(&store, &fb));
+    assert_ne!(sa, sb, "distinct claims must carry distinct claim_slot encodings");
+    assert!(sa.starts_with('['), "canonical encoding is a JSON array: {sa}");
+
+    // Both facts remain ACTIVE in storage — zero write-time false supersession.
+    fn status_of(store: &Store, fid: &str) -> String {
+        store.conn.query_row("SELECT status FROM facts WHERE fact_id = ?1", params![fid], |r| r.get(0)).unwrap()
+    }
+    assert_eq!(status_of(&store, &fa), "active", "first fact must survive the second write untouched");
+    assert_eq!(status_of(&store, &fb), "active");
+
+    // Both remain active through SEARCH.
+    let hits = search_facts(&store, &projects(), "Alice", "2026-02-01", "", false, 50).unwrap();
+    for fid in [&fa, &fb] {
+        let hit = hits.facts.iter().find(|f| &f.fact_id == fid);
+        assert!(hit.is_some(), "fact {fid} must surface in unscoped search");
+        // read-side identity is projection-based; storage status is the
+        // supersession oracle and is asserted active above.
+    }
+
+    // Both remain present through entity PROFILES.
+    let profiles = crate::facts::profile::build_entity_profiles(&store, &projects(), "Alice", "2026-02-01", "", false, 80).unwrap();
+    let profile_objects: Vec<String> = profiles.entity_profiles.iter()
+        .flat_map(|e| e.categories.iter())
+        .flat_map(|c| c.items.iter())
+        .map(|i| format!("{}:{}", i.predicate, i.object))
+        .collect();
+    assert!(profile_objects.iter().any(|x| x == "city:Paris"), "first fact in profile: {profile_objects:?}");
+    assert!(profile_objects.iter().any(|x| x == "city|travel:Berlin"), "second fact in profile: {profile_objects:?}");
+
+    // Both explain as resolution=active.
+    for fid in [&fa, &fb] {
+        let response = crate::facts::explain::explain_fact(&store, &projects(), &crate::facts::explain::ExplainRequest {
+            fact_id: Some(fid.to_string()), subject: None, predicate: None, query: None,
+            as_of: Some("2026-02-01".into()), scope: None, include_metrics: false,
+        }).unwrap();
+        let resolution = response.resolution.unwrap_or_else(|| panic!("fact {fid} must explain with resolution"));
+        assert_eq!(resolution.reason, "active", "fact {fid} must explain as active, not superseded/conflicted");
+    }
+
+    // Equal-value write into the SECOND slot must never merge into the first
+    // fact — under the collided encoding, (city|travel, prod, Paris) would
+    // duplicate-match the first fact's object text inside the false shared
+    // slot and fold into its fact id.
+    let fc = write_grounded_scoped(&mut store, "r-csc", "k-csc", "Alice", "city|travel", "Paris", "single", "2026-01-03", "2026-01-03", "prod");
+    assert_ne!(fc, fa, "equal-object write in a DIFFERENT claim slot must never merge into the first fact id");
+    assert_eq!(status_of(&store, &fa), "active", "first fact still untouched");
+}
