@@ -66,6 +66,39 @@
     }
 
     #[test]
+    fn locomo_missing_sample_id_is_rejected_exit2() {
+        // F7 polish: a row with a missing/null/non-string sample_id must not
+        // silently validate as a synthetic id — it is an empty identity and
+        // a hard exit-2 data bug before any checkpoint work.
+        let conv = json!({
+            "conversation": {
+                "speaker_a":"Alice","speaker_b":"Bob",
+                "session_1_date_time":"1:56 pm on 8 May, 2023",
+                "session_1":[{"speaker":"Alice","text":"I bought a red bicycle on May 8.","dia_id":"D1"}]
+            },
+            "qa":[{"question":"What color bicycle did Alice buy?","category":1,"evidence":["D1"],"answer":"red"}]
+        });
+        assert!(conv.get("sample_id").is_none(), "fixture deliberately omits sample_id");
+        for (c, label) in [(conv.clone(), "missing"), ({
+            let mut c = conv.clone(); c["sample_id"] = json!(null); c
+        }, "null"), ({
+            let mut c = conv.clone(); c["sample_id"] = json!(42); c
+        }, "non-string")] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("loco-noid.json");
+            std::fs::write(&data, serde_json::to_string(&json!([c])).unwrap()).unwrap();
+            let cache = dir.path().join("cache");
+            let runtime = Mode2Runtime { resume_qa: true, ..Default::default() };
+            let out = dir.path().join("out.json");
+            assert_eq!(
+                run_locomo(data.to_str().unwrap(), 10, 1, out.to_str().unwrap(), cache.to_str().unwrap(), &runtime),
+                2,
+                "{label} sample id must exit 2 before any checkpoint work"
+            );
+        }
+    }
+
+    #[test]
     fn blip_caption_is_preserved_verbatim_in_turn_text() {
         let turn = json!({"text":"Look at this.", "blip_caption":"a red kite over the beach"});
         let body = turn_text_with_blip(&turn);

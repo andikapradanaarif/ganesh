@@ -162,11 +162,16 @@ fn allocate_capture_seq(dir: &Path) -> Result<u64, String> {
             Ok(v) => v,
             Err(e) => return Err(format!("spool sequence file {} is corrupt ({e}) — refusing to allocate a possibly-colliding capture_seq; inspect the spool before capturing further", seq_path.display())),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        // Cold spool (no counter file yet): seed from a scan of existing
+        // events so pre-feature spools never regress or collide. Steady
+        // state — the counter file exists — trusts it alone: every
+        // allocation is persisted before use, so the stored value can never
+        // lag the events on disk, and skipping the directory scan keeps
+        // sequence allocation O(1) in spool size.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => scan_max_capture_seq(dir).unwrap_or(0),
         Err(e) => return Err(format!("read spool sequence file {}: {e}", seq_path.display())),
     };
-    let scanned = scan_max_capture_seq(dir).unwrap_or(0);
-    let base = stored.max(scanned);
+    let base = stored;
     let next = match base.checked_add(1) {
         Some(s) => s,
         // A u64::MAX capture_seq means a hand-edited or corrupt-but-valid
@@ -304,7 +309,14 @@ pub(crate) fn write_event_atomic(spool: &Path, event_id: &str, doc: &Value) -> R
                     let terminal = |s: Option<&str>| matches!(s, Some("accepted_by_service") | Some("rejected_deleted") | Some("rejected_invalid") | Some("rejected_conflict"));
                     let old_s = ev["state"].as_str();
                     let new_s = nv["state"].as_str();
-                    let regressing = (terminal(old_s) && new_s == Some("captured_locally"))
+                    // Terminal states are immutable receipts: once the
+                    // service has accepted or dead-lettered an event, NO
+                    // same-payload rewrite may alter that outcome — in
+                    // particular two racing flush processes can classify the
+                    // same delivery differently (one accepted, one rejected),
+                    // and the loser must never overwrite the winner's
+                    // terminal receipt. First terminal writer wins.
+                    let regressing = terminal(old_s)
                         || (old_s != new_s && new_s == Some("captured_locally") && ev.get("revision").is_some());
                     if regressing {
                         return Ok(());
@@ -466,3 +478,69 @@ pub(crate) fn read_events(spool: &Path) -> SpoolScan {
 }
 
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "mem-capture-spool-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ))
+    }
+
+    fn event_doc(state: &str, payload: &str) -> Value {
+        json!({
+            "kind": "checkpoint",
+            "state": state,
+            "captured_at": "2025-01-01T00:00:00Z",
+            "payload": { "text": payload }
+        })
+    }
+
+    #[test]
+    fn terminal_acceptance_is_immutable_under_same_payload_rewrite() {
+        // F1 hardening: once an event carries a terminal receipt, no
+        // same-payload rewrite may alter it — two racing flush processes can
+        // classify the same delivery differently, and the loser must never
+        // overwrite the winner's accepted_by_service receipt with a
+        // rejection (or vice versa). First terminal writer wins.
+        let dir = test_dir("term");
+        let spool = dir.as_path();
+        let mut accepted = event_doc("accepted_by_service", "the remembered fact");
+        accepted["revision"] = json!("rev-1");
+        write_event_atomic(spool, "evt-term", &accepted).unwrap();
+        let before = std::fs::read(spool.join("events").join("evt-term.json")).unwrap();
+
+        // A racing flush that classified the delivery as a rejection must be
+        // a no-op — Ok(()) without touching the file.
+        let rejected = event_doc("rejected_invalid", "the remembered fact");
+        write_event_atomic(spool, "evt-term", &rejected).unwrap();
+        let after = std::fs::read(spool.join("events").join("evt-term.json")).unwrap();
+        assert_eq!(before, after, "terminal receipt must survive a same-payload rejection rewrite byte-identically");
+        let persisted: Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(persisted["state"].as_str(), Some("accepted_by_service"));
+        assert_eq!(persisted["revision"].as_str(), Some("rev-1"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Dead-lettered terminal states are equally immutable.
+        let dir2 = test_dir("term2");
+        let rejected_first = event_doc("rejected_conflict", "the remembered fact");
+        write_event_atomic(dir2.as_path(), "evt-term2", &rejected_first).unwrap();
+        let before2 = std::fs::read(dir2.join("events").join("evt-term2.json")).unwrap();
+        write_event_atomic(dir2.as_path(), "evt-term2", &accepted).unwrap();
+        assert_eq!(before2, std::fs::read(dir2.join("events").join("evt-term2.json")).unwrap(), "rejected terminal state must not be overwritten by a late acceptance either");
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // Control: the normal flush transition from captured_locally still
+        // rewrites — otherwise delivery progress would never persist.
+        let dir3 = test_dir("live");
+        write_event_atomic(dir3.as_path(), "evt-live", &event_doc("captured_locally", "the remembered fact")).unwrap();
+        write_event_atomic(dir3.as_path(), "evt-live", &accepted).unwrap();
+        let live: Value = serde_json::from_slice(&std::fs::read(dir3.join("events").join("evt-live.json")).unwrap()).unwrap();
+        assert_eq!(live["state"].as_str(), Some("accepted_by_service"), "captured_locally must still advance to terminal states");
+        let _ = std::fs::remove_dir_all(&dir3);
+    }
+}

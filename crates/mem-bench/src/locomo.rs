@@ -1034,7 +1034,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     // checkpoint and silently inflate resumed scores. Reject them before ANY
     // work: never proceed, never write or reuse checkpoints.
     {
-        let unit_ids: Vec<&str> = convs.iter().take(max_convs).map(|conv| conv["sample_id"].as_str().unwrap_or("conv")).collect();
+        let unit_ids: Vec<&str> = convs.iter().take(max_convs).map(|conv| conv["sample_id"].as_str().unwrap_or("")).collect();
         if let Err(e) = crate::checkpoint::validate_unit_ids("locomo", &unit_ids) {
             eprintln!("error: {e}");
             return 2;

@@ -1010,7 +1010,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     // checkpoint and silently inflate resumed scores. Reject them before ANY
     // work: never proceed, never write or reuse checkpoints.
     {
-        let unit_ids: Vec<&str> = selection.iter().map(|&i| data[i]["question_id"].as_str().unwrap_or("q")).collect();
+        let unit_ids: Vec<&str> = selection.iter().map(|&i| data[i]["question_id"].as_str().unwrap_or("")).collect();
         if let Err(e) = crate::checkpoint::validate_unit_ids("longmemeval", &unit_ids) {
             eprintln!("error: {e}");
             return 2;
@@ -1747,6 +1747,47 @@ print(json.dumps({'answer':'x','abstained':False}))
         };
         let out = dir.path().join("dup-out.json");
         assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out.to_str().unwrap(), cache.to_str().unwrap(), &rt), 2, "duplicate question ids must exit 2");
+    }
+
+    #[test]
+    fn longmemeval_missing_question_id_is_rejected_exit2() {
+        // F7 polish: a row with a missing/null/non-string question_id must
+        // not silently validate as a synthetic id — it is an empty identity
+        // and a hard exit-2 data bug before any checkpoint work.
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = json!({
+            "question_type": "single-session-user",
+            "question": "What drink does the user like?",
+            "answer": "mint tea",
+            "question_date": "2023/05/08 (Mon) 10:00",
+            "haystack_session_ids": ["s-noid"],
+            "haystack_dates": ["2023-05-08"],
+            "answer_session_ids": ["s-noid"],
+            "haystack_sessions": [[{"role":"user","content":"I like mint tea."},{"role":"assistant","content":"Noted."}]]
+        });
+        assert!(q.get("question_id").is_none(), "fixture deliberately omits question_id");
+        let data = dir.path().join("lme-noid.json");
+        std::fs::write(&data, serde_json::to_string(&json!([q])).unwrap()).unwrap();
+        let reader = lme_exe(dir.path(), "noid_reader.py", "#!/usr/bin/env python3
+import sys,json
+json.load(sys.stdin)
+print(json.dumps({'answer':'x','abstained':False}))
+");
+        let cache = dir.path().join("cache");
+        let rt = Mode2Runtime {
+            reader: Some(Transport::Command(reader)),
+            judge: Some(JudgeTransport::Exact),
+            resume_qa: true,
+            ..Default::default()
+        };
+        let out = dir.path().join("noid-out.json");
+        assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out.to_str().unwrap(), cache.to_str().unwrap(), &rt), 2, "missing question_id must exit 2");
+        // Null and non-string ids are the same empty-identity data bug.
+        for bad in [json!(null), json!(42)] {
+            q["question_id"] = bad;
+            std::fs::write(&data, serde_json::to_string(&json!([q.clone()])).unwrap()).unwrap();
+            assert_eq!(run_longmemeval(data.to_str().unwrap(), 10, 0, out.to_str().unwrap(), cache.to_str().unwrap(), &rt), 2, "null/non-string question_id must exit 2");
+        }
     }
 
     #[test]
