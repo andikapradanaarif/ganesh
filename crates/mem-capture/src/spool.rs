@@ -273,10 +273,10 @@ pub(crate) fn read_events(spool: &Path) -> SpoolScan {
     // after the evidence its supports cite, because supports can only be
     // constructed for evidence already written (consolidation builds
     // evidence records before dependents, and manual capture cannot cite a
-    // revision it has not seen). Events without capture_seq are legacy:
-    // they predate the seq era itself, hence predate every seq-bearing
-    // event in write order, and sort first with the pre-seq captured_at
-    // ordering among themselves. Ties (concurrent writers scanning the same
+    // revision it has not seen). Events without capture_seq are defensive
+    // cases (hand-edited or partially written entries): they cannot be
+    // ordered against the seq chain, so they sort first with the
+    // captured_at ordering among themselves. Ties (concurrent writers scanning the same
     // max) break by kind weight — evidence before checkpoints before
     // lessons, the direction dependencies actually flow — then captured_at,
     // then filename for determinism.

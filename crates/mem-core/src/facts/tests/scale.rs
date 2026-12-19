@@ -1,46 +1,5 @@
 use super::*;
 
-/// C5: a legacy assertion-free store at scale resolves a search in bounded
-/// time with correct results — the per-fact SQL storm (two roundtrips per
-/// fact per read) is eliminated by the shared bulk preload.
-#[test]
-fn legacy_store_at_scale_searches_without_sql_storm() {
-    let (_d, mut store) = test_store();
-    // 4,000 legacy facts sharing a small set of passages: 40 revisions x
-    // 100 facts each, every fact backed by a span in its revision.
-    let fact_count = 4000;
-    for batch in 0..40 {
-        let rev = format!("scale-r{batch}");
-        let text = format!("Batch {batch} notes. ").repeat(4);
-        imp(&mut store, entry(&rev, "a", "alpha", "2026-01-01"), &text);
-        let (pid, ptext) = passage(&store, &rev);
-        for i in 0..100 {
-            let needle = format!("Batch {batch}");
-            let s = support(&pid, &ptext, &needle);
-            let f = spec_full(&format!("scale-k{batch}-{i}"), &format!("Entity{batch}_{i}"), "likes",
-                &format!("thing{i}"), "multi", "2026-01-01", vec![s]);
-            let fact_id = upsert_fact(&mut store, &f).unwrap().fact_id;
-            // Strip assertions: legacy pre-M3.6-C durable shape.
-            store.conn.execute(
-                "DELETE FROM fact_support_groups WHERE assertion_id IN (SELECT assertion_id FROM fact_assertions WHERE fact_id = ?1)",
-                params![fact_id]).unwrap();
-            store.conn.execute("DELETE FROM fact_assertions WHERE fact_id = ?1", params![fact_id]).unwrap();
-        }
-    }
-    assert_eq!(count(&store, "SELECT COUNT(*) FROM facts"), fact_count);
-    assert_eq!(count(&store, "SELECT COUNT(*) FROM fact_assertions"), 0);
-
-    let start = std::time::Instant::now();
-    let out = search_facts(&store, &projects(), "Entity0_0 thing0", "2026-01-15", "", false, 10).unwrap();
-    let elapsed = start.elapsed();
-    assert!(out.facts.iter().any(|h| h.object == "thing0"), "scale search correct: {:?}", out.facts.len());
-    // With per-fact SQL the read issues ~8000 roundtrips (2 per fact) and
-    // takes tens of seconds in release; the shared preload keeps it in the
-    // low seconds even in unoptimized CI environments.
-    assert!(elapsed.as_secs() < 20, "legacy scale read bounded, took {elapsed:?}");
-}
-
-
 // ---------- Hardening commit: C6/C7/C8 regression tests ----------
 
 

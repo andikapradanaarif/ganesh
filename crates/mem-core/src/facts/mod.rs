@@ -83,9 +83,9 @@ pub(crate) fn object_identity_key(object_entity_id: Option<&str>, object_text: &
 }
 
 /// Default episodic/membership/state semantics when the write omits the
-/// field (the pre-M3.6-B-v6 shape) or a legacy database row carries ''.
-/// Singletons are state slots; multi rows default to durable memberships.
-/// Extraction assigns "episode" explicitly for episodic event predicates.
+/// field. Singletons are state slots; multi rows default to durable
+/// memberships. Extraction assigns "episode" explicitly for episodic event
+/// predicates.
 pub(crate) fn default_fact_semantics(slot_cardinality: &str) -> &'static str {
     if slot_cardinality == "single" {
         truth::FactSemantics::State.as_str()
@@ -94,9 +94,11 @@ pub(crate) fn default_fact_semantics(slot_cardinality: &str) -> &'static str {
     }
 }
 
-/// Normalize a stored or incoming fact_semantics value. Invalid explicit
+/// Normalize an incoming write's fact_semantics value. Invalid explicit
 /// values are rejected at the write boundary; this function only maps the
-/// backwards-compatible empty value onto the cardinality default.
+/// omitted empty input onto the cardinality default so the durable row is
+/// always explicit. Write-path only — readers consume the canonical stored
+/// value directly.
 pub(crate) fn normalize_fact_semantics<'a>(value: &'a str, slot_cardinality: &str) -> &'a str {
     if value.is_empty() {
         default_fact_semantics(slot_cardinality)
@@ -178,7 +180,6 @@ pub struct FactWriteReceipt {
     /// inserted | merged | already_present
     pub status: String,
     pub fact_id: String,
-    #[allow(dead_code)]
     pub idempotency_key: String,
     pub subject_entity_id: String,
     pub object_entity_id: Option<String>,
@@ -307,56 +308,26 @@ pub struct ArchiveReport {
 pub(crate) struct AssertionRow {
     pub assertion_id: String,
     pub fact_id: String,
-    #[allow(dead_code)]
-    pub project: String,
-    #[allow(dead_code)]
-    pub scope: String,
-    #[allow(dead_code)]
-    pub claim_slot: String,
-    #[allow(dead_code)]
-    pub subject_entity_id: String,
-    #[allow(dead_code)]
-    pub predicate: String,
-    #[allow(dead_code)]
-    pub object_text: String,
     pub object_entity_id: Option<String>,
-    #[allow(dead_code)]
-    pub slot_cardinality: String,
-    #[allow(dead_code)]
-    pub fact_semantics: String,
     pub valid_from: String,
     pub valid_from_epoch: i64,
     pub authority: i64,
     pub tags: Vec<String>,
-    #[allow(dead_code)]
-    pub extractor_id: String,
-    #[allow(dead_code)]
-    pub created_at: String,
 }
 
 pub(crate) fn assertion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssertionRow> {
     Ok(AssertionRow {
         assertion_id: row.get(0)?,
         fact_id: row.get(1)?,
-        project: row.get(2)?,
-        scope: row.get(3)?,
-        claim_slot: row.get(4)?,
-        subject_entity_id: row.get(5)?,
-        predicate: row.get(6)?,
-        object_text: row.get(7)?,
-        object_entity_id: row.get(8)?,
-        slot_cardinality: row.get(9)?,
-        fact_semantics: row.get(10)?,
-        valid_from: row.get(11)?,
-        valid_from_epoch: row.get(12)?,
-        authority: row.get(13)?,
-        tags: parse_tags(&row.get::<_, String>(14)?),
-        extractor_id: row.get(15)?,
-        created_at: row.get(16)?,
+        object_entity_id: row.get(2)?,
+        valid_from: row.get(3)?,
+        valid_from_epoch: row.get(4)?,
+        authority: row.get(5)?,
+        tags: parse_tags(&row.get::<_, String>(6)?),
     })
 }
 
-pub(crate) const ASSERTION_COLUMNS: &str = "assertion_id, fact_id, project, scope, claim_slot, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, fact_semantics, valid_from, valid_from_epoch, authority, tags, extractor_id, created_at";
+pub(crate) const ASSERTION_COLUMNS: &str = "assertion_id, fact_id, object_entity_id, valid_from, valid_from_epoch, authority, tags";
 
 /// Canonical fact row used internally by write, query and lifecycle code.
 /// Keeping the projection in one place prevents SQL column drift without
@@ -364,8 +335,6 @@ pub(crate) const ASSERTION_COLUMNS: &str = "assertion_id, fact_id, project, scop
 #[derive(Debug, Clone)]
 pub(crate) struct FactRow {
     pub fact_id: String,
-    #[allow(dead_code)]
-    pub idempotency_key: String,
     pub project: String,
     pub scope: String,
     pub subject_entity_id: String,
@@ -381,12 +350,8 @@ pub(crate) struct FactRow {
     pub last_confirmed_at: String,
     pub authority: i64,
     pub status: String,
-    #[allow(dead_code)]
     pub supersedes_fact_id: Option<String>,
     pub staleness_tier: String,
-    pub extractor_id: String,
-    #[allow(dead_code)]
-    pub created_at: String,
     pub embedding: Option<Vec<u8>>,
     pub tags: Vec<String>,
     /// Raw stored fact_semantics ('' for pre-v6 rows). Use `fact_semantics()`
@@ -395,43 +360,40 @@ pub(crate) struct FactRow {
 }
 
 impl FactRow {
-    /// Effective semantics with the cardinality-derived default applied to
-    /// legacy empty values.
+    /// Durable semantics. Every v1 write canonicalizes the cardinality
+    /// default into the stored row, so the field is always explicit.
     pub(crate) fn semantics(&self) -> &str {
-        normalize_fact_semantics(&self.fact_semantics, &self.slot_cardinality)
+        &self.fact_semantics
     }
 }
 
 pub(crate) fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
     Ok(FactRow {
         fact_id: row.get(0)?,
-        idempotency_key: row.get(1)?,
-        project: row.get(2)?,
-        scope: row.get(3)?,
-        subject_entity_id: row.get(4)?,
-        predicate: row.get(5)?,
-        object_text: row.get(6)?,
-        object_entity_id: row.get(7)?,
-        slot_cardinality: row.get(8)?,
-        claim_slot: row.get(9)?,
-        valid_from: row.get(10)?,
-        valid_from_epoch: row.get(11)?,
-        valid_until: row.get(12)?,
-        valid_until_epoch: row.get(13)?,
-        last_confirmed_at: row.get(14)?,
-        authority: row.get(15)?,
-        status: row.get(16)?,
-        supersedes_fact_id: row.get(17)?,
-        staleness_tier: row.get(18)?,
-        extractor_id: row.get(19)?,
-        created_at: row.get(20)?,
-        embedding: row.get(21)?,
-        tags: parse_tags(&row.get::<_, String>(22)?),
-        fact_semantics: row.get(23)?,
+        project: row.get(1)?,
+        scope: row.get(2)?,
+        subject_entity_id: row.get(3)?,
+        predicate: row.get(4)?,
+        object_text: row.get(5)?,
+        object_entity_id: row.get(6)?,
+        slot_cardinality: row.get(7)?,
+        claim_slot: row.get(8)?,
+        valid_from: row.get(9)?,
+        valid_from_epoch: row.get(10)?,
+        valid_until: row.get(11)?,
+        valid_until_epoch: row.get(12)?,
+        last_confirmed_at: row.get(13)?,
+        authority: row.get(14)?,
+        status: row.get(15)?,
+        supersedes_fact_id: row.get(16)?,
+        staleness_tier: row.get(17)?,
+        embedding: row.get(18)?,
+        tags: parse_tags(&row.get::<_, String>(19)?),
+        fact_semantics: row.get(20)?,
     })
 }
 
-pub(crate) const FACT_COLUMNS: &str = "fact_id, idempotency_key, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, extractor_id, created_at, embedding, tags, fact_semantics";
+pub(crate) const FACT_COLUMNS: &str = "fact_id, project, scope, subject_entity_id, predicate, object_text, object_entity_id, slot_cardinality, claim_slot, valid_from, valid_from_epoch, valid_until, valid_until_epoch, last_confirmed_at, authority, status, supersedes_fact_id, staleness_tier, embedding, tags, fact_semantics";
 
 /// Parse the repository's two accepted ISO chronology forms (YYYY-MM-DD and
 /// RFC3339 UTC) into Unix seconds. Bare dates mean midnight UTC, matching the

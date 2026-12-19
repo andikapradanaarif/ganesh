@@ -1526,11 +1526,11 @@ fn write_receipts_report_truthful_index_status_never_rebuilt() {
 /// Auth compatibility: the same protected endpoint (`POST /v1/events/use` —
 /// outcome reporting requires a recognized credential, so it exercises the
 /// full resolution chain) succeeds identically with the canonical
-/// `X-Api-Key` header, `Authorization: Bearer`, AND the legacy pre-rename
-/// `X-Ganesh-Key` header — and rejects missing/invalid keys identically
-/// regardless of which header form is used.
+/// `X-Api-Key` header and `Authorization: Bearer`, rejects missing/invalid
+/// keys identically regardless of which header form is used — and no longer
+/// honors the pre-rename `X-Ganesh-Key` header.
 #[test]
-fn auth_header_three_way_compatibility() {
+fn auth_header_compatibility() {
     let (server, _db) = boot("authcompat");
     let body = json!({"revision": "alpha-shared-r1", "project": "alpha", "outcome": "used"});
     let url = format!("{}/v1/events/use", server.rest);
@@ -1547,26 +1547,19 @@ fn auth_header_three_way_compatibility() {
         }
     };
 
-    // All three credential forms authenticate key-alpha identically.
+    // Both credential forms authenticate key-alpha identically.
     assert_eq!(send(Some(("X-Api-Key", "key-alpha"))), 200, "canonical header");
     assert_eq!(send(Some(("authorization", "Bearer key-alpha"))), 200, "bearer header");
-    assert_eq!(send(Some(("X-Ganesh-Key", "key-alpha"))), 200, "legacy pre-rename header");
 
     // An invalid key is rejected identically through every form.
-    for (name, value) in [("X-Api-Key", "key-nope"), ("authorization", "Bearer key-nope"), ("X-Ganesh-Key", "key-nope")] {
+    for (name, value) in [("X-Api-Key", "key-nope"), ("authorization", "Bearer key-nope")] {
         assert_eq!(send(Some((name, value))), 401, "invalid key via {name}");
     }
 
     // No credential at all is rejected identically.
     assert_eq!(send(None), 401, "missing key rejected");
 
-    // Precedence: the canonical header wins over legacy when both are present.
-    let mut req = ureq::post(&url);
-    req = req.set(mem_brand::AUTH_HEADER, "key-alpha").set("X-Ganesh-Key", "key-nope");
-    let code = match req.send_json(body.clone()) {
-        Ok(r) => r.status(),
-        Err(ureq::Error::Status(c, _)) => c,
-        Err(_) => 599,
-    };
-    assert_eq!(code, 200, "canonical header takes precedence over legacy");
+    // The pre-rename legacy header is not a credential: a valid key presented
+    // only through `X-Ganesh-Key` authenticates nothing.
+    assert_eq!(send(Some(("X-Ganesh-Key", "key-alpha"))), 401, "legacy header no longer honored");
 }

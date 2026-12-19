@@ -113,12 +113,6 @@ enum EntityResolution {
     WouldCreate { display: String, canonical_norm: String },
 }
 
-enum OptionalEntityMatch {
-    Omitted,
-    Resolved(String),
-    Unresolved,
-}
-
 /// Decide canonical or unique-alias identity without touching entity state.
 /// An ambiguous alias requires its own canonical entity on a genuine write.
 fn decide_entity_resolution_tx(conn: &Connection, project: &str, canonical_name: &str) -> Result<EntityResolution, StoreError> {
@@ -310,16 +304,6 @@ pub(crate) fn load_fact_tx(conn: &Connection, fact_id: &str) -> Result<Option<Fa
     }
 }
 
-fn load_fact_by_key_tx(conn: &Connection, project: &str, idempotency_key: &str) -> Result<Option<FactRow>, StoreError> {
-    let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE project = ?1 AND idempotency_key = ?2");
-    match conn.query_row(&sql, params![project, idempotency_key], fact_from_row) {
-        Ok(row) => Ok(Some(row)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-
 fn insert_supports_tx(conn: &Connection, fact_id: &str, spec: &FactWriteSpec) -> Result<(), StoreError> {
     for s in &flattened_supports(spec) {
         for tag in &spec.tags {
@@ -346,27 +330,6 @@ fn merge_duplicate_into_fact_tx(
     now: &str,
     aliases_changed: bool,
 ) -> Result<(Option<String>, bool), StoreError> {
-    // On the first tagged merge into a legacy store, preserve its original
-    // tags on the pre-existing supports, not on the newly added revision.
-    if !existing.tags.is_empty() && !conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM fact_revision_tags WHERE fact_id = ?1)", [&existing.fact_id], |r| r.get::<_, bool>(0),
-    )? {
-        for tag in &existing.tags {
-            conn.execute("INSERT OR IGNORE INTO fact_revision_tags SELECT fs.fact_id, p.revision, ?2
-                FROM fact_supports fs JOIN passages p ON p.id = fs.passage_id WHERE fs.fact_id = ?1",
-                params![existing.fact_id, tag])?;
-        }
-    }
-    // Assertion-layer evidence preservation (E9): before the first
-    // assertion-carrying merge into a legacy fact, its pre-merge durable
-    // state is captured as a synthesized legacy assertion with independent
-    // single-span groups. The incoming write then adds its own immutable
-    // assertion — merge folds must never discard temporal evidence.
-    if !conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM fact_assertions WHERE fact_id = ?1)", [&existing.fact_id], |r| r.get::<_, bool>(0),
-    )? {
-        backfill_legacy_assertion_tx(conn, existing, now)?;
-    }
     insert_supports_tx(conn, &existing.fact_id, normalized_spec)?;
     // A grounded merge is fresh eligible evidence for this exact fact: it
     // lifts any active owner retraction (the reversal path the retraction
@@ -595,17 +558,6 @@ pub(crate) fn assertion_id_for(project: &str, idempotency_key: &str) -> String {
     format!("asrt-{}", &crate::citation::sha256_hex(input.as_bytes())[..24])
 }
 
-/// Deterministic identity of the synthesized assertion representing a
-/// pre-M3.6-C fact row's durable state. Backfilled exactly once — at the
-/// first assertion-carrying merge into a legacy fact — so stores upgraded in
-/// place keep their pre-existing evidence visible under the exact same
-/// independent-corroboration semantics they were written with.
-pub(crate) fn legacy_assertion_id_for(fact_id: &str) -> String {
-    // FROZEN v1 wire/storage format salt — must remain byte-identical forever.
-    let input = format!("ganesh-assertion-legacy-v1|{fact_id}");
-    format!("asrt-{}", &crate::citation::sha256_hex(input.as_bytes())[..24])
-}
-
 /// Canonical conjunctive support structure of a write. Explicit groups are
 /// conjunctions inside the outer disjunction; every plain `supports` span not
 /// already inside an explicit group keeps the legacy independent-corroboration
@@ -720,115 +672,6 @@ pub(crate) fn insert_assertion_groups_tx(
                 params![group_id, assertion_id, span.passage_id, span.span_start as i64, span.span_end as i64, span.span_digest, group.len() as i64],
             )?;
         }
-    }
-    Ok(())
-}
-
-/// E9 provenance boundary for legacy facts: the FIRST assertion-carrying
-/// merge into a pre-M3.6-C fact synthesizes a durable assertion capturing the
-/// fact's pre-merge state (valid time, authority, tags, object identity) with
-/// every pre-existing `fact_supports` span as an independent single-span
-/// group — exactly the legacy union semantics, so upgrading a store never
-/// silently withdraws or strengthens existing evidence. Entity registration
-/// (`entities`, `entity_aliases`) is durable project-level application
-/// identity and is NOT assertion-derived; only belief content (tags, object
-/// enrichment, valid time, supports) flows through assertion provenance.
-pub(crate) fn backfill_legacy_assertion_tx(conn: &Connection, existing: &FactRow, now: &str) -> Result<(), StoreError> {
-    // Revision-aware provenance preservation: legacy spans carry their
-    // source revision, and provenance-era stores track per-revision tags in
-    // fact_revision_tags. When that table has rows, each revision with
-    // surviving spans becomes its own deterministic legacy assertion
-    // carrying ONLY that revision's tags — a withdrawn or revoked revision
-    // can never graft its tags onto surviving revisions. Pre-provenance
-    // stores (zero tag rows) keep the single synthesized union assertion:
-    // their legacy semantics genuinely were the undifferentiated union.
-    let mut span_stmt = conn.prepare(
-        "SELECT fs.passage_id, fs.span_start, fs.span_end, fs.span_digest, p.revision
-         FROM fact_supports fs JOIN passages p ON p.id = fs.passage_id
-         WHERE fs.fact_id = ?1 ORDER BY p.revision, fs.passage_id",
-    )?;
-    let span_rows = span_stmt.query_map(params![existing.fact_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?))
-    })?;
-    let spans: Vec<(String, i64, i64, String, String)> = span_rows.collect::<Result<Vec<_>, _>>()?;
-    let mut tag_stmt = conn.prepare(
-        "SELECT revision, tag FROM fact_revision_tags WHERE fact_id = ?1 ORDER BY revision, tag",
-    )?;
-    let tag_rows = tag_stmt.query_map(params![existing.fact_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let revision_tags: Vec<(String, String)> = tag_rows.collect::<Result<Vec<_>, _>>()?;
-
-    let insert_assertion = |assertion_id: &str, tags: &[String]| -> Result<usize, StoreError> {
-        Ok(conn.execute(
-            "INSERT OR IGNORE INTO fact_assertions (
-               assertion_id, fact_id, project, scope, claim_slot, subject_entity_id, predicate,
-               object_text, object_entity_id, slot_cardinality, fact_semantics, valid_from,
-               valid_from_epoch, authority, tags, extractor_id, created_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-            params![
-                assertion_id,
-                existing.fact_id,
-                existing.project,
-                existing.scope,
-                existing.claim_slot,
-                existing.subject_entity_id,
-                existing.predicate,
-                existing.object_text,
-                existing.object_entity_id,
-                existing.slot_cardinality,
-                existing.semantics(),
-                existing.valid_from,
-                existing.valid_from_epoch,
-                existing.authority,
-                tags_blob(tags),
-                existing.extractor_id,
-                now,
-            ],
-        )?)
-    };
-    let group_of = |passage_id: String, span_start: i64, span_end: i64, span_digest: String| {
-        vec![FactSupportInput {
-            passage_id,
-            span_start: span_start as usize,
-            span_end: span_end as usize,
-            span_digest,
-        }]
-    };
-
-    if revision_tags.is_empty() {
-        let assertion_id = legacy_assertion_id_for(&existing.fact_id);
-        if insert_assertion(&assertion_id, &existing.tags)? == 0 {
-            return Ok(());
-        }
-        let groups: Vec<Vec<FactSupportInput>> = spans
-            .into_iter()
-            .map(|(passage_id, span_start, span_end, span_digest, _)| group_of(passage_id, span_start, span_end, span_digest))
-            .collect();
-        return insert_assertion_groups_tx(conn, &assertion_id, &groups);
-    }
-
-    let mut tags_by_revision: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
-    for (revision, tag) in &revision_tags {
-        tags_by_revision.entry(revision.as_str()).or_default().push(tag.clone());
-    }
-    let mut by_revision: std::collections::BTreeMap<String, Vec<(String, i64, i64, String)>> = std::collections::BTreeMap::new();
-    for (passage_id, span_start, span_end, span_digest, revision) in spans {
-        by_revision.entry(revision).or_default().push((passage_id, span_start, span_end, span_digest));
-    }
-    for (revision, rev_spans) in by_revision {
-        // FROZEN v1 wire/storage format salt — must remain byte-identical forever.
-        let input = format!("ganesh-assertion-legacy-v1|{}|{}", existing.fact_id, revision);
-        let assertion_id = format!("asrt-{}", &crate::citation::sha256_hex(input.as_bytes())[..24]);
-        let tags = tags_by_revision.get(revision.as_str()).cloned().unwrap_or_default();
-        if insert_assertion(&assertion_id, &tags)? == 0 {
-            continue;
-        }
-        let groups: Vec<Vec<FactSupportInput>> = rev_spans
-            .into_iter()
-            .map(|(passage_id, span_start, span_end, span_digest)| group_of(passage_id, span_start, span_end, span_digest))
-            .collect();
-        insert_assertion_groups_tx(conn, &assertion_id, &groups)?;
     }
     Ok(())
 }
@@ -967,61 +810,6 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
             claim_slot: existing.claim_slot,
         }, MutationEffects::UNCHANGED));
     }
-    // Compatibility with rows written before the separate receipt table
-    // existed: exact original writes may still be looked up from facts itself.
-    // Identity comparison uses the same read-only decision as genuine writes
-    // before backfilling a receipt or changing entity state.
-    // The subset check is deliberate — later duplicate folds may have added
-    // supports without making the original replay a different write.
-    if let Some(existing) = load_fact_by_key_tx(tx, &spec.project, &spec.idempotency_key)? {
-        let subject_matches = matches!(
-            decide_entity_resolution_tx(tx, &spec.project, &spec.subject)?,
-            EntityResolution::Existing(id) if id == existing.subject_entity_id
-        );
-        let object_match = match spec.object_entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            None => OptionalEntityMatch::Omitted,
-            Some(name) => match decide_entity_resolution_tx(tx, &spec.project, name)? {
-                EntityResolution::Existing(id) => OptionalEntityMatch::Resolved(id),
-                EntityResolution::WouldCreate { .. } => OptionalEntityMatch::Unresolved,
-            },
-        };
-        let object_matches = match object_match {
-            OptionalEntityMatch::Omitted => existing.object_entity_id.is_none(),
-            OptionalEntityMatch::Resolved(id) => existing.object_entity_id.as_deref() == Some(id.as_str()),
-            OptionalEntityMatch::Unresolved => false,
-        };
-        let stored_supports = support_set_tx(tx, &existing.fact_id)?;
-        let identity_matches = existing.fact_id == fact_id
-            && subject_matches
-            && object_matches
-            && existing.project == normalized_spec.project
-            && existing.scope == normalized_spec.scope
-            && existing.predicate == normalized_spec.predicate
-            && existing.object_text == normalized_spec.object_text
-            && existing.slot_cardinality == normalized_spec.slot_cardinality
-            && existing.valid_from == normalized_spec.valid_from.as_deref().unwrap_or(&existing.valid_from)
-            && existing.authority == normalized_spec.authority
-            && existing.extractor_id == normalized_spec.extractor_id
-            && existing.tags == normalize_tags(&normalized_spec.tags)
-            && existing.semantics() == normalize_fact_semantics(&normalized_spec.fact_semantics, &normalized_spec.slot_cardinality)
-            && supports_subset(&stored_supports, &input_supports);
-        if !identity_matches {
-            return Err(invalid_fact_conflict(format!(
-                "idempotency_key {:?} already exists with different fact payload",
-                spec.idempotency_key
-            )));
-        }
-        insert_fact_key_mapping_tx(tx, &spec.project, &spec.idempotency_key, &existing.fact_id, &payload_hash)?;
-        return Ok((FactWriteReceipt {
-            status: "already_present".to_string(),
-            fact_id: existing.fact_id.clone(),
-            idempotency_key: spec.idempotency_key.clone(),
-            subject_entity_id: existing.subject_entity_id,
-            object_entity_id: existing.object_entity_id,
-            claim_slot: existing.claim_slot,
-        }, MutationEffects { durable_changed: true, retrieval_changed: false }));
-    }
-
     // Genuine writes beyond this point: entity resolution mutates durable
     // entity state exactly once per write.
     let (subject_id, subject_aliases_added) = resolve_or_create_entity_tx(

@@ -61,14 +61,14 @@ SQLite file and the same permission decision.
 | QA verifier | `deepset/minilm-uncased-squad2` | `209727cb5bfa77e9` | active |
 
 Alternative rerankers (MiniLM-L-6, jina-reranker-turbo) are env-selectable via
-`GANESH_RERANKER_MODEL_DIR`; the trade-off measurements are documented in
+`MEM_RERANKER_MODEL_DIR`; the trade-off measurements are documented in
 `evaluations/EVALUATION-m2-final.md`. Model weights are gitignored and must be placed in
 `fixtures/embedder-model/`, `fixtures/reranker-model/` and
 `fixtures/qa-verifier-model/`; with the fail-loud guards on (recommended),
 the system refuses to silently degrade when weights are absent:
 
 ```
-export GANESH_REQUIRE_EMBEDDER=1 GANESH_REQUIRE_RERANKER=1 GANESH_REQUIRE_QA_VERIFIER=1
+export MEM_REQUIRE_EMBEDDER=1 MEM_REQUIRE_RERANKER=1 MEM_REQUIRE_QA_VERIFIER=1
 ```
 
 ## Building and testing
@@ -220,7 +220,7 @@ curl -s -X POST localhost:4315/v1/search -H 'content-type: application/json' \
 The MCP bridge attaches to the running service:
 
 ```
-GANESH_REST_URL=http://127.0.0.1:4315 target/release/ganesh-mcp   # stdio JSON-RPC
+MEM_REST_URL=http://127.0.0.1:4315 target/release/mem-mcp   # stdio JSON-RPC
 ```
 
 ## Documentation

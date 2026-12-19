@@ -82,18 +82,15 @@ pub(crate) fn unknown_flag(kind: &str, parsed: &Args) -> Option<String> {
 
 /// Dead-letter classification: true when the failure is provably permanent
 /// and retrying can never deliver the event. The server's structured
-/// error_kind is authoritative — validation is byte-state (permanent),
-/// grounding is world-state ordering-transience (retry). Substring matching
-/// on human error text is spoofable through user-controlled input echoed
-/// into messages, so it survives only as a fallback for pre-contract servers.
+/// error_kind is authoritative and universal — validation is byte-state
+/// (permanent), grounding is world-state ordering-transience (retry). A
+/// missing or unrecognized kind is never dead-lettered: only a real
+/// memory-service classification may retire a write, so anomalies retry
+/// (and stay visibly pending) rather than risk silent memory loss.
 pub(crate) fn permanent_failure(last_error: &str, error_kind: Option<&str>) -> bool {
     let is400 = last_error.starts_with("http 400");
     let conflict = last_error.starts_with("http 409");
-    let validation400 = match error_kind {
-        Some("validation") => is400,
-        Some("grounding") => false,
-        _ => is400 && !last_error.contains("not usable"),
-    };
+    let validation400 = matches!(error_kind, Some("validation")) && is400;
     validation400 || conflict
 }
 

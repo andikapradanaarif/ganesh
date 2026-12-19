@@ -47,7 +47,7 @@ durable state and verifies parity.
 Credential levels, weakest to strongest: *public* (no key), *registered key*
 (project membership), *project member* (key listing the project), *owner*
 (registered key flagged `owner: true`). Authentication precedence:
-`X-Api-Key` header → `Authorization: Bearer` → legacy `X-Ganesh-Key` header →
+`X-Api-Key` header → `Authorization: Bearer` →
 `key` body field or `?key=` query parameter (backward compatibility only —
 headers are the supported surface). **Zero secrets in SQLite — raw or
 hashed**: API keys live exclusively in the `--policy` JSON file and never
@@ -144,8 +144,8 @@ startup validator flags and repairs missing semantic watermarks.
 
 Databases written by pre-rename (`ganesh-*` binary lineage) stores open
 without modification: schema and identity salts are byte-identical across the
-rename, legacy `GANESH_*` environment spellings resolve through the fallback
-chain, and no re-keying of any derived identity is needed.
+rename, and no re-keying of any derived identity is needed. Environment
+configuration is canonical-only — only the `MEM_*` spellings are honored.
 
 ### 4.5 Interrupted-write recovery
 

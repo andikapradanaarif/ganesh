@@ -710,7 +710,6 @@ mod evidence_scorer_tests {
             fact: "f".into(),
             acceptable: acceptable.iter().map(|s| s.to_string()).collect(),
             spans: spans.iter().map(|s| s.to_string()).collect(),
-            answer_polarity: None,
         }
     }
 

@@ -210,9 +210,6 @@ pub(crate) fn flush_spool(spool: &Path, url: &str) -> i32 {
         // world-state (the support may simply not have been captured yet —
         // retry forever, the correct semantics for early-not-invalid
         // memory), validation is byte-state (permanent — dead-letter).
-        // Substring matching on human error text is spoofable through
-        // user-controlled input echoed into messages, so it is only a
-        // fallback for servers older than the error_kind contract.
         let permanent = permanent_failure(
             doc["last_error"].as_str().unwrap_or(""),
             doc["last_error_kind"].as_str(),
@@ -439,11 +436,9 @@ mod tests {
         // Transient server failures never dead-letter.
         assert!(!permanent_failure("http 500: internal", None));
         assert!(!permanent_failure("transport: connection refused", None));
-        // Legacy fallback for pre-contract servers: bare 400 without the
-        // grounding vocabulary dead-letters; echoed user input containing
-        // the vocabulary can no longer spoof the class when the structured
-        // kind is present.
-        assert!(permanent_failure("http 400: occurred_at invalid", None));
+        // A missing kind is never dead-lettered: anomalies retry (visibly
+        // pending) rather than risk silent memory loss.
+        assert!(!permanent_failure("http 400: occurred_at invalid", None));
         assert!(permanent_failure("http 400: occurred_at invalid grounding-x", Some("validation")));
     }
 }

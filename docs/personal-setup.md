@@ -20,9 +20,7 @@ Place the three certified INT8 ONNX model directories anywhere stable, e.g.
 `~/.mem/models/qa-verifier-model/` (each containing its `.onnx` weights,
 tokenizer and config). Point the server at them through
 `MEM_EMBEDDER_MODEL_DIR`, `MEM_RERANKER_MODEL_DIR`,
-`MEM_QA_VERIFIER_MODEL_DIR`. (Every `MEM_*` variable also accepts its legacy
-pre-rename `GANESH_*` spelling as a fallback, and the server accepts the
-legacy `X-Ganesh-Key` header in addition to `X-Api-Key`.) Without models the server still runs —
+`MEM_QA_VERIFIER_MODEL_DIR`. Without models the server still runs —
 retrieval degrades honestly and `/v1/health` says so — but dense recall,
 reranking and verification are weaker. Never substitute other weights for
 certified runs; substitution invalidates comparability.

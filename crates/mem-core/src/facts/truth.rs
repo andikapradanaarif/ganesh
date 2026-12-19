@@ -550,13 +550,9 @@ pub(crate) struct ResolvedTruth {
     /// before any edge correction collapses windows — keyed by fact_id with
     /// the exact epoch the successor opened.
     pub singleton_superseded_at: HashMap<String, i64>,
-    /// Resolution observability: consumed by the deterministic scale and
-    /// work-counter regression tests. Production read paths derive the same
-    /// truth regardless of what these fields report — they are measurement,
-    /// never input — so the lib target legitimately never reads them.
-    #[allow(dead_code)]
+    /// Resolution observability: surfaced by the explain diagnostics and
+    /// asserted by the deterministic scale and work-counter regression tests.
     pub completeness: ResolutionCompleteness,
-    #[allow(dead_code)]
     pub counters: ResolutionCounters,
 }
 
@@ -582,7 +578,6 @@ pub(crate) struct EffectiveBelief {
 /// only when assertions exist — so SQL query counts are bit-identical.
 pub(crate) struct TruthSqlSnapshot {
     pub retractions: HashSet<String>,
-    pub preload: EvidencePreload,
     pub assertions: HashMap<String, Vec<AssertionRow>>,
     pub support_groups: HashMap<String, Vec<GroupRow>>,
     pub citation_keys: HashSet<(String, String)>,
@@ -599,7 +594,6 @@ impl TruthSqlSnapshot {
     pub(crate) fn empty() -> Self {
         TruthSqlSnapshot {
             retractions: HashSet::new(),
-            preload: EvidencePreload::default(),
             assertions: HashMap::new(),
             support_groups: HashMap::new(),
             citation_keys: HashSet::new(),
@@ -613,7 +607,6 @@ impl TruthSqlSnapshot {
         eligible: &HashMap<String, crate::store::RevisionMeta>,
     ) -> Result<Self, StoreError> {
         let retractions = super::feedback::load_retractions(store)?;
-        let preload = EvidencePreload::load(store, fact_ids)?;
         let assertions = assertions_by_fact(store, fact_ids)?;
         let mut support_groups: HashMap<String, Vec<GroupRow>> = HashMap::new();
         let mut citation_keys: HashSet<(String, String)> = HashSet::new();
@@ -647,7 +640,7 @@ impl TruthSqlSnapshot {
                 }
             }
         }
-        Ok(Self { retractions, preload, assertions, support_groups, citation_keys, revision_tags })
+        Ok(Self { retractions, assertions, support_groups, citation_keys, revision_tags })
     }
 }
 
@@ -657,7 +650,7 @@ impl TruthSqlSnapshot {
 /// `resolve_visible_beliefs`. Input rows must cover COMPLETE logical slots
 /// as documented on `resolve_visible_beliefs`; rows are mutated in place to
 /// their effective state exactly as before this consolidation.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn resolve_truth(
     store: &Store,
     facts: &mut [FactRow],
@@ -698,10 +691,11 @@ impl ClosureArtifacts {
     }
 }
 
-/// `resolve_truth` for closure-narrowed reads (explain, profiles): the
+/// `resolve_truth` for closure-narrowed reads: the
 /// completeness of the slot-closure materialization merges into the truth
 /// verdict worst-first, so a depth/breadth-truncated closure is observable
 /// on the same surface as a non-convergent fixpoint.
+#[cfg(test)]
 pub(crate) fn resolve_truth_with_closure(
     store: &Store,
     facts: &mut [FactRow],
@@ -899,9 +893,8 @@ pub(crate) fn support_groups_by_assertion(
 
 /// Per-fact assertion-derived read projection: caller-visible citations,
 /// tags and assertion time computed strictly from currently eligible
-/// assertions. A fact carrying assertion rows is governed entirely by them;
-/// facts with zero assertion rows (pre-M3.6-C stores never merged since)
-/// fall back to the legacy union path unchanged.
+/// assertions. Every fact is unconditionally assertion-backed and governed
+/// entirely by its assertion rows.
 /// Passage/revision backing pair for one evidentiary span.
 type BackingPair = (String, String);
 /// One timeline epoch entry: (epoch seconds, valid_from, winners) where each
@@ -993,7 +986,6 @@ pub(crate) fn recompute_singleton_slot(
     facts: &mut [FactRow],
     members: &[usize],
     eligible_map: &HashMap<String, Vec<EligibleAssertion<'_>>>,
-    legacy_ok: &HashMap<String, bool>,
     as_of_epoch: i64,
     superseded_at: &mut HashMap<String, i64>,
 ) -> SingletonTimelineWork {
@@ -1019,18 +1011,6 @@ pub(crate) fn recompute_singleton_slot(
                     assertion.valid_from.clone(),
                 ));
             }
-        } else if legacy_ok.get(&fact.fact_id).copied().unwrap_or(false) {
-            // Legacy pre-M3.6-C rows (zero assertion rows) participate with
-            // their durable write-time shape whenever their legacy evidence
-            // survives — mixed slots never collapse legacy history simply
-            // because a sibling row carries assertions.
-            entries.push((
-                fact.valid_from_epoch,
-                fact.authority,
-                object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
-                fact.fact_id.clone(),
-                fact.valid_from.clone(),
-            ));
         }
     }
     entries.sort();
@@ -1229,11 +1209,10 @@ pub(crate) struct FactAssertionProjection {
 /// row's temporal/status fields IN PLACE with the deterministic effective
 /// state — singleton slots by cross-row valid-time timeline, memberships and
 /// episodes by earliest eligible onset — making the visible projection
-/// insertion-order independent by construction. Facts with zero assertion
-/// rows are left untouched for the legacy fallback path. The caller passes
+/// insertion-order independent by construction. The caller passes
 /// the same `eligible` revision map it will use for belief resolution, so
 /// projection and resolution can never disagree about evidentiary force.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn project_assertion_state(
     store: &Store,
     facts: &mut [FactRow],
@@ -1269,10 +1248,6 @@ fn projection_from_snapshot(
 ) -> AssertionReadout {
     let mut readout = AssertionReadout {
         retractions: snap.retractions.clone(),
-        preload: EvidencePreload {
-            supports: snap.preload.supports.clone(),
-            citation_keys: snap.preload.citation_keys.clone(),
-        },
         ..AssertionReadout::default()
     };
     let assertions_map = &snap.assertions;
@@ -1360,20 +1335,10 @@ fn projection_from_snapshot(
     }
     let mut slot_order: Vec<String> = singleton_slots.keys().cloned().collect();
     slot_order.sort_unstable();
-    let mut legacy_ok: HashMap<String, bool> = HashMap::new();
-    for fact in facts.iter() {
-        if assertions_map.contains_key(&fact.fact_id) {
-            continue;
-        }
-        let ok = !readout.retractions.contains(&fact.fact_id)
-            && !readout.preload.legacy_citations(&fact.fact_id, eligible).is_empty();
-        legacy_ok.insert(fact.fact_id.clone(), ok);
-    }
-    // Every fact participating in a recomputed singleton slot — including
-    // legacy assertion-free rows — is governed by the slot timeline: the
-    // recomputation can reopen intervals that write-time supersession
-    // closed, so tier reconciliation below must cover them all, not just
-    // assertion-carrying rows.
+    // Every fact participating in a recomputed singleton slot is governed
+    // by the slot timeline: the recomputation can reopen intervals that
+    // write-time supersession closed, so tier reconciliation below must
+    // cover them all, not just assertion-carrying rows.
     let mut slot_participants: HashSet<String> = HashSet::new();
     for slot in &slot_order {
         let members = singleton_slots[slot].clone();
@@ -1381,7 +1346,7 @@ fn projection_from_snapshot(
         for &member in &members {
             slot_participants.insert(facts[member].fact_id.clone());
         }
-        let work = recompute_singleton_slot(facts, &members, &eligible_map, &legacy_ok, as_of_epoch, &mut readout.singleton_superseded_at);
+        let work = recompute_singleton_slot(facts, &members, &eligible_map, as_of_epoch, &mut readout.singleton_superseded_at);
         counters.timeline_intervals_built += work.intervals_built;
         counters.timeline_winner_entries += work.winner_entries;
         counters.timeline_participation_lookups += work.participation_lookups;
@@ -1428,9 +1393,8 @@ fn projection_from_snapshot(
     // the row's projected unbroken interval chain, so a post-interruption
     // return (Paris in January AND again in March, merged into one row)
     // contributes only the evidence of the chain segment governing as_of.
-    // Facts with no eligible assertions get an empty backing entry —
-    // marking them assertion-governed so the legacy support union can never
-    // resurrect evidence the assertion layer withdrew.
+    // Facts with no eligible assertions get an empty backing entry,
+    // so withdrawn evidence can never resurrect.
     // O(1) row lookups for the readout pass: one index over the fact slice
     // replaces the per-row linear scans.
     let by_fact_id: HashMap<&str, usize> = facts
@@ -1505,8 +1469,10 @@ fn projection_from_snapshot(
     readout
 }
 
-/// Per-fact projection results keyed by fact id. Presence in the map marks
-/// the fact as assertion-governed; absence means the legacy fallback applies.
+/// Per-fact projection results keyed by fact id. Every fact is
+/// unconditionally assertion-backed, so presence in the map is universal
+/// for existing rows; a fact with no eligible assertions carries an empty
+/// backing and contributes no evidence.
 #[derive(Default)]
 pub(crate) struct AssertionReadout {
     /// Exact singleton-successor closure provenance: fact_id -> the epoch at
@@ -1520,9 +1486,6 @@ pub(crate) struct AssertionReadout {
     /// Owner retracted fact ids, loaded BEFORE projection so withdrawn
     /// beliefs never participate as winners, premises or alert endpoints.
     pub retractions: HashSet<String>,
-    /// Shared legacy-support preload reused by evidence evaluation, alert
-    /// pairing and belief resolution (one constant-cost bulk load per read).
-    pub preload: EvidencePreload,
 }
 
 /// Shared deterministic belief resolution. Input rows must cover COMPLETE
@@ -1541,47 +1504,6 @@ pub(crate) struct AssertionReadout {
 /// for conflict-mate detection. Consumers apply `temporally_visible` as part
 /// of their display projection, keeping search and profiles bit-identical in
 /// what they consider true.
-/// One bulk preload of legacy support structure for a read: passage/revision
-/// backing rows plus the existing citation keys for every referenced passage.
-/// Computed exactly once per read path (inside `project_assertion_state`) and
-/// reused by evidence evaluation, alert pairing and belief resolution — a
-/// legacy assertion-free store therefore costs a constant small number of
-/// SQL roundtrips per read regardless of fact count, never two per fact.
-#[derive(Default)]
-pub(crate) struct EvidencePreload {
-    pub supports: HashMap<String, Vec<(String, String)>>,
-    pub citation_keys: HashSet<(String, String)>,
-}
-
-impl EvidencePreload {
-    pub(crate) fn load(store: &Store, fact_ids: &[String]) -> Result<Self, StoreError> {
-        let supports = supports_by_fact(store, fact_ids)?;
-        let passage_ids: Vec<String> = supports
-            .values()
-            .flatten()
-            .map(|(passage, _)| passage.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let citation_keys = existing_citation_keys(store, &passage_ids)?;
-        Ok(Self { supports, citation_keys })
-    }
-
-    /// Caller-eligible citation-backed legacy evidence tokens for one fact.
-    fn legacy_citations(&self, fact_id: &str, eligible: &HashMap<String, crate::store::RevisionMeta>) -> Vec<String> {
-        let mut out = Vec::new();
-        for (passage, revision) in self.supports.get(fact_id).into_iter().flatten() {
-            if eligible.contains_key(revision) {
-                let token = crate::citation::token_for(passage);
-                if self.citation_keys.contains(&(passage.clone(), token.clone())) && !out.contains(&token) {
-                    out.push(token);
-                }
-            }
-        }
-        out
-    }
-}
-
 /// Citation tokens of a fact's currently caller-eligible evidence, exactly
 /// the resolution rule but available for rows that valid-time containment
 /// excluded (superseded premises still need citation-backed alerts).
@@ -1600,14 +1522,16 @@ pub(crate) fn fact_evidence_citations(
         }
         return out;
     }
-    readout.preload.legacy_citations(&fact.fact_id, eligible)
+    // Every fact is unconditionally assertion-backed: absence from the
+    // readout means no assertion rows exist, hence no evidence at all.
+    let _ = eligible;
+    Vec::new()
 }
 
 /// Per-fact surviving-evidence oracle for edge evaluation: true iff any
 /// caller-eligible, non-revoked citation-backed evidence supports the fact
-/// at this as_of (assertion backing or legacy visible citations). Retracted
-/// facts never carry surviving evidence: the owner's withdrawal precedes
-/// every downstream truth computation.
+/// at this as_of. Retracted facts never carry surviving evidence: the
+/// owner's withdrawal precedes every downstream truth computation.
 fn evidence_ok_map(
     facts: &[FactRow],
     readout: &AssertionReadout,
@@ -1672,7 +1596,7 @@ pub(crate) fn evaluate_and_apply_edges(
     uncertainty: &ClosureUncertainty<'_>,
 ) -> Result<EdgeApplication, StoreError> {
     // Retractions were already applied upstream: `project_assertion_state`
-    // excluded retracted facts from eligible assertions and legacy evidence,
+    // excluded retracted facts from eligible assertions and evidence,
     // and `evidence_ok_map` treats them as evidence-free — so edge evaluation
     // here already sees a retracted premise as dead, a retracted correction
     // as inert and a retracted contradiction side as withdrawn.
@@ -1731,14 +1655,9 @@ pub(crate) fn resolve_visible_beliefs<'a>(
     scope: &str,
     readout: &AssertionReadout,
 ) -> Result<Vec<BeliefRow<'a>>, StoreError> {
-    // Legacy support structure rides on the shared per-read preload computed
-    // inside the snapshot — zero additional SQL roundtrips here.
-    let support_rows = &readout.preload.supports;
-    let citation_keys = &readout.preload.citation_keys;
-    // A provenance row suppresses legacy fallback even if *all* of its
-    // contributing revisions are hidden. Never project the durable tag union.
-    // Loaded inside the snapshot under the store lock; cloned here so the
-    // consume-by-removal iteration below is unchanged.
+    // Never project the durable tag union: provenance rows decide visible
+    // tags. Loaded inside the snapshot under the store lock; cloned here so
+    // the consume-by-removal iteration below is unchanged.
     let mut tags = snap.revision_tags.clone();
     let mut valid_rows: Vec<BeliefRow> = Vec::new();
     for (fact_idx, fact) in facts.iter().enumerate() {
@@ -1764,16 +1683,6 @@ pub(crate) fn resolve_visible_beliefs<'a>(
                 }
             }
             visible_tags = Some(projection.tags.clone());
-        } else if let Some(rows) = support_rows.get(&fact.fact_id) {
-            for (passage, revision) in rows {
-                if eligible.contains_key(revision) {
-                    assertion_rows.push((passage.clone(), revision.clone()));
-                    let token = crate::citation::token_for(passage);
-                    if citation_keys.contains(&(passage.clone(), token.clone())) && !citations.contains(&token) {
-                        citations.push(token);
-                    }
-                }
-            }
         }
         if citations.is_empty() {
             continue;

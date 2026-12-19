@@ -25,9 +25,6 @@ pub(crate) struct KeyQuestion {
     required_facts: Vec<KeyFact>,
     #[serde(default)]
     missing_detail: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    plausible_misleading: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,9 +33,6 @@ pub(crate) struct KeyFact {
     acceptable: Vec<String>,
     #[serde(default)]
     spans: Vec<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    answer_polarity: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
