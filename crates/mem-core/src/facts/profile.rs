@@ -392,7 +392,7 @@ pub fn profile_snapshot(
     // superset. Resolution and every downstream visibility decision run
     // off-lock inside `rank` over exactly this captured state.
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids, &eligible)?;
+    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids)?;
     let scans_after_sql = store.edge_scans.get();
 
     // Foreign entity superset keyed by id: every foreign-project entity

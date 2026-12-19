@@ -288,7 +288,7 @@ pub fn fact_search_snapshot(
     // can never disagree about what is currently true.
     let edge_snapshot = super::truth::EdgeSnapshot::load(store)?;
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids, &eligible)?;
+    let sql = super::truth::TruthSqlSnapshot::load(store, &all_ids)?;
     let scans_after_sql = store.edge_scans.get();
 
     // Raw BM25 recall rows in their exact emitted order, captured unfiltered:

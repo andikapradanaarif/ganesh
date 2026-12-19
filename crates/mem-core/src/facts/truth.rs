@@ -581,11 +581,6 @@ pub(crate) struct TruthSqlSnapshot {
     pub assertions: HashMap<String, Vec<AssertionRow>>,
     pub support_groups: HashMap<String, Vec<GroupRow>>,
     pub citation_keys: HashSet<(String, String)>,
-    /// fact_revision_tags rows exactly as belief resolution consumed them:
-    /// an entry exists for every fact with any tag row at all (even when
-    /// every contributing revision is hidden), with tags pushed only for
-    /// caller-eligible revisions.
-    pub revision_tags: HashMap<String, Vec<String>>,
 }
 
 impl TruthSqlSnapshot {
@@ -597,14 +592,12 @@ impl TruthSqlSnapshot {
             assertions: HashMap::new(),
             support_groups: HashMap::new(),
             citation_keys: HashSet::new(),
-            revision_tags: HashMap::new(),
         }
     }
 
     pub(crate) fn load(
         store: &Store,
         fact_ids: &[String],
-        eligible: &HashMap<String, crate::store::RevisionMeta>,
     ) -> Result<Self, StoreError> {
         let retractions = super::feedback::load_retractions(store)?;
         let assertions = assertions_by_fact(store, fact_ids)?;
@@ -626,21 +619,7 @@ impl TruthSqlSnapshot {
                 .collect();
             citation_keys = existing_citation_keys(store, &passage_ids)?;
         }
-        let mut revision_tags = HashMap::<String, Vec<String>>::new();
-        for ids in fact_ids.chunks(500) {
-            let marks = vec!["?"; ids.len()].join(",");
-            let mut stmt = store.conn.prepare(&format!(
-                "SELECT fact_id, revision, tag FROM fact_revision_tags WHERE fact_id IN ({marks})"
-            ))?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
-            while let Some(row) = rows.next()? {
-                let visible = revision_tags.entry(row.get(0)?).or_default();
-                if eligible.contains_key(&row.get::<_, String>(1)?) {
-                    visible.push(row.get(2)?);
-                }
-            }
-        }
-        Ok(Self { retractions, assertions, support_groups, citation_keys, revision_tags })
+        Ok(Self { retractions, assertions, support_groups, citation_keys })
     }
 }
 
@@ -706,7 +685,7 @@ pub(crate) fn resolve_truth_with_closure(
     closure: &ClosureArtifacts,
 ) -> Result<ResolvedTruth, StoreError> {
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let sql_snapshot = TruthSqlSnapshot::load(store, &all_ids, eligible)?;
+    let sql_snapshot = TruthSqlSnapshot::load(store, &all_ids)?;
     let scans_after_sql = store.edge_scans.get();
     resolve_truth_from_snapshot_parts(&sql_snapshot, facts, eligible, as_of_epoch, scope, snapshot, closure, scans_after_sql)
 }
@@ -750,7 +729,7 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         unloaded_neighbors,
         unloaded_causes: &closure.unloaded_causes,
     };
-    let application = evaluate_and_apply_edges(facts, eligible, as_of_epoch, &readout, scope, &snapshot.rows, &uncertainty)?;
+    let application = evaluate_and_apply_edges(facts, as_of_epoch, &readout, scope, &snapshot.rows, &uncertainty)?;
     counters.edge_scans = scans_after_sql.saturating_sub(snapshot.scans_before);
     counters.edge_rows_loaded = snapshot.total_rows;
     counters.cached_edge_rows = snapshot.total_rows;
@@ -767,7 +746,7 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
     counters.winner_candidates_examined = application.winner_candidates_examined;
     counters.correction_rounds = application.correction_rounds;
     counters.uncertainty_rounds = application.uncertainty_rounds;
-    let beliefs = resolve_visible_beliefs(sql_snapshot, facts, eligible, as_of_epoch, scope, &readout)?
+    let beliefs = resolve_visible_beliefs(facts, eligible, as_of_epoch, scope, &readout)?
         .into_iter()
         .map(|row| EffectiveBelief {
             fact_idx: row.fact_idx,
@@ -1220,7 +1199,7 @@ pub(crate) fn project_assertion_state(
     as_of_epoch: i64,
 ) -> Result<AssertionReadout, StoreError> {
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
-    let snap = TruthSqlSnapshot::load(store, &all_ids, eligible)?;
+    let snap = TruthSqlSnapshot::load(store, &all_ids)?;
     Ok(projection_from_snapshot(&snap, facts, eligible, as_of_epoch, &mut ResolutionCounters::default()))
 }
 
@@ -1510,7 +1489,6 @@ pub(crate) struct AssertionReadout {
 pub(crate) fn fact_evidence_citations(
     fact: &FactRow,
     readout: &AssertionReadout,
-    eligible: &HashMap<String, crate::store::RevisionMeta>,
 ) -> Vec<String> {
     if let Some(projection) = readout.facts.get(&fact.fact_id) {
         let mut out = Vec::new();
@@ -1524,7 +1502,6 @@ pub(crate) fn fact_evidence_citations(
     }
     // Every fact is unconditionally assertion-backed: absence from the
     // readout means no assertion rows exist, hence no evidence at all.
-    let _ = eligible;
     Vec::new()
 }
 
@@ -1535,12 +1512,11 @@ pub(crate) fn fact_evidence_citations(
 fn evidence_ok_map(
     facts: &[FactRow],
     readout: &AssertionReadout,
-    eligible: &HashMap<String, crate::store::RevisionMeta>,
 ) -> HashMap<String, bool> {
     let mut out = HashMap::new();
     for fact in facts {
         let ok = !readout.retractions.contains(&fact.fact_id)
-            && !fact_evidence_citations(fact, readout, eligible).is_empty();
+            && !fact_evidence_citations(fact, readout).is_empty();
         out.insert(fact.fact_id.clone(), ok);
     }
     out
@@ -1588,7 +1564,6 @@ pub(crate) struct ClosureUncertainty<'a> {
 
 pub(crate) fn evaluate_and_apply_edges(
     facts: &mut [FactRow],
-    eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     readout: &AssertionReadout,
     scope: &str,
@@ -1600,7 +1575,7 @@ pub(crate) fn evaluate_and_apply_edges(
     // and `evidence_ok_map` treats them as evidence-free — so edge evaluation
     // here already sees a retracted premise as dead, a retracted correction
     // as inert and a retracted contradiction side as withdrawn.
-    let evidence_ok = evidence_ok_map(facts, readout, eligible);
+    let evidence_ok = evidence_ok_map(facts, readout);
     let evaluation = super::edges::evaluate_edges(edges, facts, &evidence_ok, as_of_epoch, scope, uncertainty.unloaded_neighbors, uncertainty.unloaded_causes);
     let retractions = &readout.retractions;
 
@@ -1628,7 +1603,7 @@ pub(crate) fn evaluate_and_apply_edges(
         }
     }
 
-    let pairs = super::alerts::collect_alert_pairs(facts, &evidence_ok, &evaluation, readout, eligible, scope, as_of_epoch);
+    let pairs = super::alerts::collect_alert_pairs(facts, &evidence_ok, &evaluation, readout, scope, as_of_epoch);
     let corrected = evaluation.corrected.clone();
     let contradicted = evaluation.contradicted.clone();
     Ok(EdgeApplication {
@@ -1648,17 +1623,12 @@ pub(crate) fn evaluate_and_apply_edges(
 }
 
 pub(crate) fn resolve_visible_beliefs<'a>(
-    snap: &TruthSqlSnapshot,
     facts: &'a [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
     scope: &str,
     readout: &AssertionReadout,
 ) -> Result<Vec<BeliefRow<'a>>, StoreError> {
-    // Never project the durable tag union: provenance rows decide visible
-    // tags. Loaded inside the snapshot under the store lock; cloned here so
-    // the consume-by-removal iteration below is unchanged.
-    let mut tags = snap.revision_tags.clone();
     let mut valid_rows: Vec<BeliefRow> = Vec::new();
     for (fact_idx, fact) in facts.iter().enumerate() {
         if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
@@ -1667,22 +1637,20 @@ pub(crate) fn resolve_visible_beliefs<'a>(
         if !valid_time_contains(fact, as_of_epoch) {
             continue;
         }
+        // Assertion-governed rows only: citations, tags and assertion time
+        // are computed strictly from the complete groups of currently
+        // eligible assertions. An assertion with zero complete groups
+        // contributes nothing — joint evidence fails closed as a unit. A
+        // fact absent from the readout carries no evidence at all.
+        let Some(projection) = readout.facts.get(&fact.fact_id) else { continue; };
         let mut citations = Vec::new();
         let mut assertion_rows = Vec::new();
-        let mut visible_tags: Option<Vec<String>> = None;
-        if let Some(projection) = readout.facts.get(&fact.fact_id) {
-            // Assertion-governed rows: citations, tags and assertion time
-            // were computed strictly from the complete groups of currently
-            // eligible assertions. An assertion with zero complete groups
-            // contributes nothing — joint evidence fails closed as a unit.
-            for (passage, revision) in &projection.backing {
-                assertion_rows.push((passage.clone(), revision.clone()));
-                let token = crate::citation::token_for(passage);
-                if !citations.contains(&token) {
-                    citations.push(token);
-                }
+        for (passage, revision) in &projection.backing {
+            assertion_rows.push((passage.clone(), revision.clone()));
+            let token = crate::citation::token_for(passage);
+            if !citations.contains(&token) {
+                citations.push(token);
             }
-            visible_tags = Some(projection.tags.clone());
         }
         if citations.is_empty() {
             continue;
@@ -1691,9 +1659,7 @@ pub(crate) fn resolve_visible_beliefs<'a>(
             fact_idx,
             asserted_at: assertion_time_for_supports(&assertion_rows, eligible, &fact.valid_from),
             citations,
-            tags: visible_tags.unwrap_or_else(|| {
-                tags.remove(&fact.fact_id).map(|v| normalize_tags(&v)).unwrap_or_else(|| fact.tags.clone())
-            }),
+            tags: projection.tags.clone(),
             fact,
         });
     }
