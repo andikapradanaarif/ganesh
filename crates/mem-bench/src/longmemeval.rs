@@ -1114,7 +1114,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
 
     // ---- Deterministic ordered reduction: strict selection order.
     let mut qrows: Vec<Value> = Vec::new();
-    for qi in 0..selection.len() {
+    for (qi, &di) in selection.iter().enumerate() {
         let d = results.remove(&qi).expect("every selected question produced a delta");
         acct.merge(&d.acct);
         arm_a.merge(&d.arm_a);
@@ -1154,7 +1154,6 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         questions_scored += d.scored;
         retrieval_instrument_errors += d.retrieval_errors;
         if d.failed {
-            let di = selection[qi];
             failed_questions.insert(data[di]["question_id"].as_str().unwrap_or("q").to_string());
         }
         profiles_gated_in += d.profiles_gated_in;

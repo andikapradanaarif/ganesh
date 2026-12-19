@@ -350,12 +350,10 @@ print(json.dumps(out))
         assert_eq!(r1, r4, "eval_concurrency 1 vs 4 must produce identical reports modulo wall-clock timing");
         // Explicit spec-mandated invariants, redundant with the full equality
         // but pinning the exact contract by name.
-        for r in [&r1] {
-            let arms = &r["mode2"]["arms"];
-            assert_eq!(arms["verbatim-only"]["overall_5cat_full"]["total"], json!(6));
-            assert!(r["provider_calls"]["reader_calls"].as_u64().unwrap() >= 24, "2 convs x 3 questions x 4 arm evals, minus any reused consolidated payloads");
-            assert_eq!(r["aggregate"]["instrument_errors"], json!(0));
-        }
+        let arms = &r1["mode2"]["arms"];
+        assert_eq!(arms["verbatim-only"]["overall_5cat_full"]["total"], json!(6));
+        assert!(r1["provider_calls"]["reader_calls"].as_u64().unwrap() >= 24, "2 convs x 3 questions x 4 arm evals, minus any reused consolidated payloads");
+        assert_eq!(r1["aggregate"]["instrument_errors"], json!(0));
         // Row order identical by construction of the equality check; pin qa_rows lengths.
         assert_eq!(r1["conversations"][0]["qa_rows"].as_array().unwrap().len(), 3);
         assert_eq!(r1["conversations"][1]["qa_rows"].as_array().unwrap().len(), 3);
