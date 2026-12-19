@@ -216,3 +216,304 @@ else: print(json.dumps({'answer':'red bicycle','abstained':False}))
         assert!(payloads.iter().all(|p| !p["passage_ids"].as_array().unwrap().iter().any(|id| id == "full-context")), "transcript is never wrapped in a fake retrieved passage: {payloads:?}");
         assert_eq!(r4["aggregate"]["citations_ok"], r4["aggregate"]["citations_checked"], "every passage and fact citation verifies");
     }
+
+    // ------------------------------------------------------------------
+    // Concurrency-equivalence and checkpoint-resume tests
+    // ------------------------------------------------------------------
+
+    fn write_counting_reader(dir: &std::path::Path, log: &std::path::Path) -> String {
+        let body = r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+with open('__LOG__','a') as f:
+    f.write(json.dumps({'q':d.get('question','')})+'\n')
+if 'alien' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT_CONTEXT','abstained':True}))
+else: print(json.dumps({'answer':'red bicycle','abstained':False}))
+"#.replace("__LOG__", log.to_str().unwrap());
+        write_exe(dir, "counting_reader.py", &body)
+    }
+
+    fn write_mock_judge(dir: &std::path::Path) -> String {
+        write_exe(dir, "judge.py", r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+p=d['prediction'].lower(); g=d['gold_answer'].lower()
+ok=('insufficient' in p) if d['is_adversarial'] else (g.split()[0] in p)
+print(json.dumps({'verdict':'CORRECT' if ok else 'WRONG','reason':'mock'}))
+"#)
+    }
+
+    fn write_facts_proc(dir: &std::path::Path) -> String {
+        write_exe(dir, "facts_proc.py", r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+out={'facts':[]}
+for p in d['passages']:
+    if 'bicycle' in p['text']:
+        out={'facts':[{
+            'subject':'Alice','subject_aliases':[],'entity_kind':'person',
+            'predicate':'bought','object_text':'a red bicycle','object_entity':None,
+            'slot_cardinality':'single','valid_from':d['occurred_at'],
+            'passage_id':p['passage_id'],'quote':'bicycle'
+        }]}
+        break
+print(json.dumps(out))
+"#)
+    }
+
+    fn two_conv_fixture(dir: &std::path::Path) -> std::path::PathBuf {
+        let conv = |id: &str, color: &str| json!({
+            "sample_id": id,
+            "conversation": {
+                "speaker_a":"Alice","speaker_b":"Bob",
+                "session_1_date_time":"1:56 pm on 8 May, 2023",
+                "session_1":[
+                    {"speaker":"Alice","text":format!("I bought a {} bicycle on May 8.", color),"dia_id":"D1"},
+                    {"speaker":"Bob","text":"That sounds useful for commuting.","dia_id":"D2"}
+                ]
+            },
+            "qa":[
+                {"question":"What color bicycle did Alice buy?","category":1,"evidence":["D1"],"answer":"red"},
+                {"question":"When did Alice buy the bicycle?","category":2,"evidence":["D1"],"answer":"May 8"},
+                {"question":"What alien spacecraft did Alice buy?","category":5,"evidence":[],"answer":"no alien spacecraft"}
+            ]
+        });
+        let fixture = json!([conv("conv-a", "red"), conv("conv-b", "blue")]);
+        let data = dir.join("loco2.json");
+        std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+        data
+    }
+
+    /// Scrub wall-clock-measured keys so two runs can be compared exactly.
+    /// Everything else in the report is a deterministic function of inputs.
+    fn scrub_timing(v: &mut Value) {
+        let keys = [
+            "latency_mean_ms","latency_p50_ms","latency_p95_ms",
+            "profile_latency_mean_ms","profile_latency_p50_ms","profile_latency_p95_ms",
+            "passage_search_p50_ms","fact_search_p50_ms","profile_build_p50_ms",
+            "retrieval_bundle_p50_ms","retrieval_bundle_p95_ms",
+            "ingest_total_ms","peak_rss_mb",
+        ];
+        if let Some(agg) = v.get_mut("aggregate").and_then(|a| a.as_object_mut()) {
+            for k in keys { agg.insert(k.to_string(), json!(0)); }
+        }
+        // eval_concurrency is the independent variable of the equivalence
+        // test; the report echoes it as provenance, so normalize it away.
+        if let Some(t) = v.get_mut("mode2").and_then(|m| m.get_mut("transports")).and_then(|t| t.as_object_mut()) {
+            t.insert("eval_concurrency".to_string(), json!(0));
+        }
+        if let Some(convs) = v.get_mut("conversations").and_then(|c| c.as_array_mut()) {
+            for c in convs {
+                if let Some(o) = c.as_object_mut() {
+                    o.insert("mean_latency_ms".to_string(), json!(0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locomo_eval_concurrency_equivalence() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = two_conv_fixture(dir.path());
+        let log = dir.path().join("reader.log");
+        let reader = write_counting_reader(dir.path(), &log);
+        let judge = write_mock_judge(dir.path());
+        let proc = write_facts_proc(dir.path());
+        let cache = dir.path().join("cache");
+        let cache_s = cache.to_string_lossy().to_string();
+
+        let mk = |conc: usize| Mode2Runtime {
+            reader: Some(Transport::Command(reader.clone())),
+            judge: Some(JudgeTransport::Command(judge.clone())),
+            consolidator: Some(Transport::Command(proc.clone())),
+            consolidate_profile: "facts".into(),
+            strict_control: true,
+            full_context_control: true,
+            eval_concurrency: conc,
+            ..Default::default()
+        };
+        // Warm up the ingest+consolidated caches so both compared runs see
+        // identical cache-hit behavior (a cold first run would consolidate
+        // while the second reused the cache — a legitimate run-order cache
+        // effect unrelated to eval concurrency).
+        let warm = dir.path().join("warm.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 2, warm.to_str().unwrap(), &cache_s, &mk(1)), 0);
+        let out1 = dir.path().join("c1.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 2, out1.to_str().unwrap(), &cache_s, &mk(1)), 0);
+        let out4 = dir.path().join("c4.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 2, out4.to_str().unwrap(), &cache_s, &mk(4)), 0);
+
+        let mut r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+        let mut r4: Value = serde_json::from_str(&std::fs::read_to_string(&out4).unwrap()).unwrap();
+        scrub_timing(&mut r1);
+        scrub_timing(&mut r4);
+        assert_eq!(r1, r4, "eval_concurrency 1 vs 4 must produce identical reports modulo wall-clock timing");
+        // Explicit spec-mandated invariants, redundant with the full equality
+        // but pinning the exact contract by name.
+        let arms = &r1["mode2"]["arms"];
+        assert_eq!(arms["verbatim-only"]["overall_5cat_full"]["total"], json!(6));
+        assert!(r1["provider_calls"]["reader_calls"].as_u64().unwrap() >= 24, "2 convs x 3 questions x 4 arm evals, minus any reused consolidated payloads");
+        assert_eq!(r1["aggregate"]["instrument_errors"], json!(0));
+        // Row order identical by construction of the equality check; pin qa_rows lengths.
+        assert_eq!(r1["conversations"][0]["qa_rows"].as_array().unwrap().len(), 3);
+        assert_eq!(r1["conversations"][1]["qa_rows"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn locomo_checkpoint_resume_equivalence() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = two_conv_fixture(dir.path());
+        let log = dir.path().join("reader.log");
+        let reader = write_counting_reader(dir.path(), &log);
+        let judge = write_mock_judge(dir.path());
+        let proc = write_facts_proc(dir.path());
+        let cache = dir.path().join("cache");
+        let cache_s = cache.to_string_lossy().to_string();
+
+        let mk = || Mode2Runtime {
+            reader: Some(Transport::Command(reader.clone())),
+            judge: Some(JudgeTransport::Command(judge.clone())),
+            consolidator: Some(Transport::Command(proc.clone())),
+            consolidate_profile: "facts".into(),
+            strict_control: true,
+            full_context_control: true,
+            eval_concurrency: 4,
+            resume_qa: true,
+            ..Default::default()
+        };
+
+        // Warm up ingest+consolidated caches (without checkpointing) so the
+        // baseline and every resume see identical consolidation cache-hit
+        // behavior — otherwise a recomputed unit would reuse a consolidated
+        // cache the uninterrupted baseline had to build, skewing accounting.
+        let mut warm_rt = mk();
+        warm_rt.resume_qa = false;
+        let warm = dir.path().join("warm.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 2, warm.to_str().unwrap(), &cache_s, &warm_rt), 0);
+
+        // Baseline uninterrupted run: populates checkpoints.
+        let out_base = dir.path().join("base.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 2, out_base.to_str().unwrap(), &cache_s, &mk()), 0);
+        let base: Value = serde_json::from_str(&std::fs::read_to_string(&out_base).unwrap()).unwrap();
+        assert_eq!(base["mode2"]["qa_checkpoint_hits"], json!(0), "first run computes everything");
+        assert_eq!(base["aggregate"]["instrument_errors"], json!(0));
+        let ckdir = cache.join("qa-checkpoints");
+        let fp_dirs: Vec<_> = std::fs::read_dir(&ckdir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(fp_dirs.len(), 1, "one fingerprint namespace");
+        let units: Vec<_> = std::fs::read_dir(&fp_dirs[0]).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(units.len(), 2, "both conversations checkpointed: {units:?}");
+
+        // Full resume: zero provider invocations, bit-identical report.
+        std::fs::write(&log, "").unwrap();
+        let out_res = dir.path().join("resumed.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 2, out_res.to_str().unwrap(), &cache_s, &mk()), 0);
+        let resumed: Value = serde_json::from_str(&std::fs::read_to_string(&out_res).unwrap()).unwrap();
+        assert_eq!(resumed["mode2"]["qa_checkpoint_hits"], json!(2));
+        let new_calls = std::fs::read_to_string(&log).unwrap().lines().count();
+        assert_eq!(new_calls, 0, "checkpointed conversations make zero provider calls");
+        assert_eq!(resumed["provider_calls"]["reader_calls"], base["provider_calls"]["reader_calls"], "accounting replays exactly");
+        // Every number in a full-resume report is replayed from checkpoints,
+        // so the reports are identical except the checkpoint hit counter.
+        let mut a = base.clone();
+        let mut b = resumed.clone();
+        a["mode2"]["qa_checkpoint_hits"] = json!(2);
+        b["mode2"]["qa_checkpoint_hits"] = json!(2);
+        a["aggregate"]["qa_checkpoint_hits"] = json!(2);
+        b["aggregate"]["qa_checkpoint_hits"] = json!(2);
+        assert_eq!(a, b, "full-resume report replays bit-exactly");
+
+        // Partial resume: delete one unit checkpoint, confirm exactly that
+        // unit is recomputed and the aggregate still matches the baseline.
+        let victim = fp_dirs[0].join("conv-b.json");
+        assert!(victim.exists(), "unit file named by conversation id");
+        std::fs::remove_file(&victim).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let out_part = dir.path().join("partial.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 10, 2, out_part.to_str().unwrap(), &cache_s, &mk()), 0);
+        let partial: Value = serde_json::from_str(&std::fs::read_to_string(&out_part).unwrap()).unwrap();
+        assert_eq!(partial["mode2"]["qa_checkpoint_hits"], json!(1));
+        let partial_log = std::fs::read_to_string(&log).unwrap();
+        let partial_calls = partial_log.lines().count();
+        assert!((12..=15).contains(&partial_calls), "only conv-b recomputed: 3 questions x 4-5 arm evals (consolidated payload reuse decides), got {partial_calls}");
+        let distinct: std::collections::HashSet<String> = partial_log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["q"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(distinct.len(), 3, "exactly conv-b's three questions were re-evaluated");
+        let mut x = base.clone();
+        let mut y = partial.clone();
+        scrub_timing(&mut x);
+        scrub_timing(&mut y);
+        x["mode2"]["qa_checkpoint_hits"] = json!(1);
+        y["mode2"]["qa_checkpoint_hits"] = json!(1);
+        x["aggregate"]["qa_checkpoint_hits"] = json!(1);
+        y["aggregate"]["qa_checkpoint_hits"] = json!(1);
+        assert_eq!(x, y, "partial resume matches uninterrupted baseline modulo live wall-clock timing");
+
+        // Fingerprint invalidation: a different top_k is a different
+        // provenance namespace, so nothing is reused.
+        let mut alt = mk();
+        let out_alt = dir.path().join("alt.json");
+        assert_eq!(run_locomo(data.to_str().unwrap(), 5, 2, out_alt.to_str().unwrap(), &cache_s, &alt), 0);
+        alt.eval_concurrency = 4;
+        let alt_r: Value = serde_json::from_str(&std::fs::read_to_string(&out_alt).unwrap()).unwrap();
+        assert_eq!(alt_r["mode2"]["qa_checkpoint_hits"], json!(0), "top_k change invalidates all checkpoints");
+    }
+
+    #[test]
+    fn locomo_checkpoint_skips_errored_units_and_retries_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = two_conv_fixture(dir.path());
+        let log = dir.path().join("reader.log");
+        // Reader fails (exit 1) only for conv-b's temporal question, making
+        // conv-b an errored unit that must never be checkpointed.
+        let body = r#"#!/usr/bin/env python3
+import sys,json
+d=json.load(sys.stdin)
+with open('__LOG__','a') as f:
+    f.write(json.dumps({'q':d.get('question','')})+'\n')
+if 'blue' in json.dumps(d):
+    sys.exit(1)
+if 'alien' in d['question'].lower(): print(json.dumps({'answer':'INSUFFICIENT_CONTEXT','abstained':True}))
+else: print(json.dumps({'answer':'red bicycle','abstained':False}))
+"#.replace("__LOG__", log.to_str().unwrap());
+        let reader = write_exe(dir.path(), "flaky_reader.py", &body);
+        let judge = write_mock_judge(dir.path());
+        let proc = write_facts_proc(dir.path());
+        let cache = dir.path().join("cache");
+        let cache_s = cache.to_string_lossy().to_string();
+        let mk = || Mode2Runtime {
+            reader: Some(Transport::Command(reader.clone())),
+            judge: Some(JudgeTransport::Command(judge.clone())),
+            consolidator: Some(Transport::Command(proc.clone())),
+            consolidate_profile: "facts".into(),
+            eval_concurrency: 2,
+            resume_qa: true,
+            ..Default::default()
+        };
+        let mut warm_rt = mk();
+        warm_rt.resume_qa = false;
+        let warm = dir.path().join("warm.json");
+        let _ = run_locomo(data.to_str().unwrap(), 10, 2, warm.to_str().unwrap(), &cache_s, &warm_rt);
+        let out1 = dir.path().join("run1.json");
+        // The run itself reports instrument errors (exit 1) — the point is
+        // checkpoint behavior, not the exit code.
+        let rc = run_locomo(data.to_str().unwrap(), 10, 2, out1.to_str().unwrap(), &cache_s, &mk());
+        assert_eq!(rc, 3, "instrument errors surface as INCOMPLETE exit");
+        let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+        assert!(r1["aggregate"]["instrument_errors"].as_u64().unwrap() > 0);
+        let ckdir = cache.join("qa-checkpoints");
+        let fp_dirs: Vec<_> = std::fs::read_dir(&ckdir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(fp_dirs.len(), 1);
+        let units: Vec<String> = std::fs::read_dir(&fp_dirs[0]).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(units, vec!["conv-a.json".to_string()], "only the clean conversation is checkpointed: {units:?}");
+
+        // Resume: conv-a replays, conv-b recomputes (and fails again — the
+        // reader is still flaky — but the retry must be observable).
+        std::fs::write(&log, "").unwrap();
+        let out2 = dir.path().join("run2.json");
+        let _ = run_locomo(data.to_str().unwrap(), 10, 2, out2.to_str().unwrap(), &cache_s, &mk());
+        let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
+        assert_eq!(r2["mode2"]["qa_checkpoint_hits"], json!(1));
+        let retried = std::fs::read_to_string(&log).unwrap().lines().count();
+        assert!(retried > 0, "errored conversation is retried on resume");
+        // conv-a had zero invocations: every logged call belongs to conv-b.
+        assert!((6..=9).contains(&retried), "conv-b's 3 questions x 2-3 arm evals retried, got {retried}");
+    }

@@ -377,7 +377,7 @@ pub(crate) fn verify_compacted_profile_citations(cache: &mut CitationCache<'_>, 
 }
 
 /// Accumulator for post-compaction profile instrumentation across one benchmark run.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProfileCompactionTotals {
     pub nonempty_queries: u64,
     pub emptied_by_facts_dedup: u64,
@@ -389,6 +389,15 @@ pub(crate) struct ProfileCompactionTotals {
 }
 
 impl ProfileCompactionTotals {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.nonempty_queries += other.nonempty_queries;
+        self.emptied_by_facts_dedup += other.emptied_by_facts_dedup;
+        self.dropped_by_compaction += other.dropped_by_compaction;
+        self.items_total += other.items_total;
+        self.bytes.extend_from_slice(&other.bytes);
+        self.citations_checked += other.citations_checked;
+        self.citations_ok += other.citations_ok;
+    }
     /// Measure one query from the exact compacted vector embedded in the
     /// reader payload. The callsite compacts ONCE per question and reuses the
     /// output for both instrumentation and the payload, so the bytes measured
