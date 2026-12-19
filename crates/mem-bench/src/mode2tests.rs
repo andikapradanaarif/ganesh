@@ -15,6 +15,107 @@ fn cfg() -> Mode2Config {
         assert!(err.contains("requires a judge"), "{err}");
     }
     #[test]
+    fn eval_concurrency_cli_validation() {
+        let mut c = cfg();
+        c.reader_cmd = "cat".into();
+        c.judge_cmd = "cat".into();
+
+        c.eval_concurrency = "0".into();
+        let err = validate_config(&c, "").unwrap_err();
+        assert!(err.contains("--eval-concurrency"), "{err}");
+
+        c.eval_concurrency = "abc".into();
+        let err = validate_config(&c, "").unwrap_err();
+        assert!(err.contains("--eval-concurrency"), "{err}");
+
+        c.eval_concurrency = "17".into();
+        let err = validate_config(&c, "").unwrap_err();
+        assert!(err.contains("--eval-concurrency"), "{err}");
+
+        c.eval_concurrency = "8".into();
+        let rt = validate_config(&c, "").unwrap();
+        assert_eq!(rt.eval_concurrency, 8);
+
+        let mut c2 = cfg();
+        c2.reader_cmd = "cat".into();
+        c2.judge_cmd = "cat".into();
+        let rt = validate_config(&c2, "").unwrap();
+        assert_eq!(rt.eval_concurrency, 1, "default concurrency is sequential");
+        assert!(!rt.resume_qa, "checkpointing is strictly opt-in");
+    }
+
+    #[test]
+    fn resume_qa_requires_cache_dir() {
+        let mut c = cfg();
+        c.reader_cmd = "cat".into();
+        c.judge_cmd = "cat".into();
+        c.resume_qa = true;
+        let err = validate_config(&c, "").unwrap_err();
+        assert!(err.contains("--resume-qa requires --cache-dir"), "{err}");
+        let rt = validate_config(&c, "some-cache").unwrap();
+        assert!(rt.resume_qa);
+    }
+
+    #[test]
+    fn eval_concurrency_and_resume_qa_parse_as_mode2_flags() {
+        let mut c = cfg();
+        let args = vec!["--eval-concurrency".to_string(), "4".to_string(), "--resume-qa".to_string()];
+        assert_eq!(parse_flag(&mut c, &args, 0).unwrap(), Some(2));
+        assert_eq!(parse_flag(&mut c, &args, 2).unwrap(), Some(1));
+        assert_eq!(c.eval_concurrency, "4");
+        assert!(c.resume_qa);
+    }
+
+    #[test]
+    fn runtime_json_exposes_eval_concurrency_and_checkpoint_flag() {
+        let mut c = cfg();
+        c.reader_cmd = "cat".into();
+        c.judge_cmd = "cat".into();
+        c.eval_concurrency = "8".into();
+        c.resume_qa = true;
+        let rt = validate_config(&c, "cache").unwrap();
+        let j = runtime_json(&rt);
+        assert_eq!(j["eval_concurrency"], serde_json::json!(8));
+        assert_eq!(j["qa_checkpoint_enabled"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn arm_stats_and_accounting_merge_is_additive() {
+        let mut a = ArmStats::default();
+        a.record("cat1", false, true);
+        a.record("cat1", false, false);
+        a.record("cat5", true, true);
+        a.instrument_errors += 1;
+        let mut b = ArmStats::default();
+        b.record("cat1", false, true);
+        b.record("cat2", false, false);
+        b.instrument_errors += 2;
+        a.merge(&b);
+        assert_eq!(a.total, 5);
+        assert_eq!(a.correct, 3);
+        assert_eq!(a.instrument_errors, 3);
+        assert_eq!(a.per_category.get("cat1"), Some(&(2, 3)));
+        assert_eq!(a.per_category.get("cat2"), Some(&(0, 1)));
+        assert_eq!(a.adversarial_total, 1);
+
+        let mut x = ProviderAccounting::default();
+        x.reader.calls = 3;
+        x.reader.prompt_tokens = 10;
+        x.judge.calls = 2;
+        x.reused_identical_payload_outcomes = 1;
+        let mut y = ProviderAccounting::default();
+        y.reader.calls = 4;
+        y.consolidator.calls = 1;
+        y.reused_identical_payload_outcomes = 2;
+        x.merge(&y);
+        assert_eq!(x.reader.calls, 7);
+        assert_eq!(x.judge.calls, 2);
+        assert_eq!(x.consolidator.calls, 1);
+        assert_eq!(x.reused_identical_payload_outcomes, 3);
+        assert_eq!(x.reader.prompt_tokens, 10);
+    }
+
+    #[test]
     fn raw_api_key_flags_are_explicitly_rejected() {
         let mut c = cfg();
         let err = parse_flag(&mut c, &["--reader-api-key".into(), "sk-live".into()], 0).unwrap_err();

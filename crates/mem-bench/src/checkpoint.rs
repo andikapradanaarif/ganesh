@@ -86,6 +86,45 @@ pub(crate) fn unit_path(dir: &std::path::Path, unit_id: &str) -> std::path::Path
     dir.join(format!("{}.json", sanitize_unit_id(unit_id)))
 }
 
+/// serde_json's float parser is not correctly rounded for every input: a
+/// ryu-serialized shortest form like 12.914639000000001 can parse back one
+/// ULP away from the original f64. Checkpoint replay must reproduce the exact
+/// final aggregate bit-for-bit, so every f64 inside a checkpoint payload is
+/// stored as its IEEE-754 bit pattern in a tagged string — lossless in both
+/// directions regardless of parser precision. Integers and strings are
+/// untouched; the tag is long enough that benchmark content never collides.
+const F64_TAG: &str = "__membench_qa_checkpoint_f64bits_v1:";
+
+fn encode_floats(v: &mut Value) {
+    match v {
+        Value::Number(n) => {
+            if n.is_f64() {
+                if let Some(f) = n.as_f64() {
+                    *v = Value::String(format!("{F64_TAG}{:016x}", f.to_bits()));
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(encode_floats),
+        Value::Object(o) => o.values_mut().for_each(encode_floats),
+        _ => {}
+    }
+}
+
+fn decode_floats(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            if let Some(hex) = s.strip_prefix(F64_TAG) {
+                if let Ok(bits) = u64::from_str_radix(hex, 16) {
+                    *v = serde_json::json!(f64::from_bits(bits));
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(decode_floats),
+        Value::Object(o) => o.values_mut().for_each(decode_floats),
+        _ => {}
+    }
+}
+
 /// Atomically persist one unit's checkpoint payload. The payload envelope
 /// carries schema version, fingerprint and unit id so a later load can
 /// validate provenance without trusting the file name.
@@ -94,6 +133,8 @@ pub(crate) fn write_unit(dir: &std::path::Path, unit_id: &str, fingerprint: &str
         eprintln!("qa-checkpoint: cannot create {}: {e}", dir.display());
         return;
     }
+    let mut payload = payload.clone();
+    encode_floats(&mut payload);
     let envelope = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "fingerprint": fingerprint,
@@ -145,5 +186,7 @@ pub(crate) fn read_unit(dir: &std::path::Path, unit_id: &str, fingerprint: &str)
         eprintln!("qa-checkpoint: unit id mismatch in {} ignored; recomputing", path.display());
         return None;
     }
-    Some(v["payload"].clone())
+    let mut payload = v["payload"].clone();
+    decode_floats(&mut payload);
+    Some(payload)
 }

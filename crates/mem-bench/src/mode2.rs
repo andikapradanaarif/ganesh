@@ -1170,39 +1170,36 @@ pub(crate) fn par_eval<T: Sync, R: Send>(
     items: &[T],
     workers: usize,
     f: &(dyn Fn(&T, &mut ProviderAccounting) -> R + Sync),
-) -> (Vec<R>, ProviderAccounting) {
+) -> Vec<(R, ProviderAccounting)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     let n = items.len();
-    let results: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let results: Vec<Mutex<Option<(R, ProviderAccounting)>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let counter = AtomicUsize::new(0);
-    let accts: Mutex<Vec<ProviderAccounting>> = Mutex::new(Vec::new());
     let workers = workers.clamp(1, n.max(1));
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
-                let mut acct = ProviderAccounting::default();
                 loop {
                     let i = counter.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
                         break;
                     }
+                    // A fresh accounting per item (not per worker) keeps every
+                    // unit's provider cost attributable for checkpointing;
+                    // merging them in any order yields the same totals because
+                    // every field is additive.
+                    let mut acct = ProviderAccounting::default();
                     let r = f(&items[i], &mut acct);
-                    *results[i].lock().unwrap() = Some(r);
+                    *results[i].lock().unwrap() = Some((r, acct));
                 }
-                accts.lock().unwrap().push(acct);
             });
         }
     });
-    let mut merged = ProviderAccounting::default();
-    for a in accts.into_inner().unwrap() {
-        merged.merge(&a);
-    }
-    let out = results
+    results
         .into_iter()
         .map(|m| m.into_inner().unwrap().expect("worker completed every claimed slot"))
-        .collect();
-    (out, merged)
+        .collect()
 }
 
 pub(crate) use crate::mode2eval::{evaluate_full_context, evaluate_question_dual};

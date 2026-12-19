@@ -868,9 +868,9 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
         let eval_closure = |w: &P1Work, acct: &mut mode2::ProviderAccounting| {
             eval_p1_item(m2, w, &brief_a, &brief_a_error, consolidation_ref, max_date_ref, session_ref, acct)
         };
-        let (evals, eval_acct) = mode2::par_eval(&p1_works, m2.eval_concurrency, &eval_closure);
-        d.acct.merge(&eval_acct);
-        for (qi, (verbatim, strict, full)) in evals.into_iter().enumerate() {
+        let evals = mode2::par_eval(&p1_works, m2.eval_concurrency, &eval_closure);
+        for (qi, ((verbatim, strict, full), item_acct)) in evals.into_iter().enumerate() {
+            d.acct.merge(&item_acct);
             let w = &p1_works[qi];
             if d.arm_a.record_outcome(&w.label, w.adversarial, &verbatim) {
                 d.failed_qis.push(qi);
@@ -988,9 +988,9 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
         let eval_closure = |w: &P2Work, acct: &mut mode2::ProviderAccounting| {
             eval_p2_item(m2, w, &brief_b, &brief_b_error, max_date_ref, session_ref, acct)
         };
-        let (evals, eval_acct) = mode2::par_eval(&p2_works, m2.eval_concurrency, &eval_closure);
-        d.acct.merge(&eval_acct);
-        for (qi, (out, facts_only)) in evals.into_iter().enumerate() {
+        let evals = mode2::par_eval(&p2_works, m2.eval_concurrency, &eval_closure);
+        for (qi, ((out, facts_only), item_acct)) in evals.into_iter().enumerate() {
+            d.acct.merge(&item_acct);
             let w = &p2_works[qi];
             if d.arm_b.record_outcome(&w.label, w.adversarial, &out) {
                 d.failed_qis.push(qi);
