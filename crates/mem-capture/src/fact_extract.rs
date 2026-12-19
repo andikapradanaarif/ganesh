@@ -860,6 +860,33 @@ mod tests {
         assert!(parse_and_ground("alpha", &s, "not json", &mut t, "test-extractor").is_err());
     }
 
+    /// Spawn a mock HTTP server that binds its own ephemeral port and writes
+    /// it to a port file. The classic alternative — bind a probe listener,
+    /// drop it, then have the child rebind the number — opens a race window
+    /// in which another parallel test can claim the same port, cross-wiring
+    /// two mock servers; under full-workspace test load that race produced
+    /// spurious extra retries and exact-call-count failures. Having the child
+    /// bind port 0 itself and report back eliminates the window entirely.
+    fn spawn_port_file_server(server: &str, extra_args: &[String], port_file: &std::path::Path) -> (u16, std::process::Child) {
+        let mut cmd = std::process::Command::new(server);
+        cmd.arg(port_file);
+        for a in extra_args {
+            cmd.arg(a);
+        }
+        let mut child = cmd.spawn().unwrap();
+        for _ in 0..500 {
+            if let Ok(s) = std::fs::read_to_string(port_file) {
+                if let Ok(p) = s.trim().parse::<u16>() {
+                    return (p, child);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("mock server {server} did not report its port within 10s")
+    }
+
     fn write_exe(dir: &std::path::Path, name: &str, body: &str) -> String {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
@@ -911,16 +938,13 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def log_message(self, *args):
         pass
-ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+srv = ThreadingHTTPServer(('127.0.0.1', 0), H)
+with open(sys.argv[1], 'w') as pf:
+    pf.write(str(srv.server_address[1]))
+srv.serve_forever()
 "#);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut child = std::process::Command::new(server).arg(port.to_string()).spawn().unwrap();
-        for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let port_file = dir.join("port");
+        let (port, mut child) = spawn_port_file_server(&server, &[], &port_file);
         let args = crate::args::parse(&["--model".into(), "mock-model".into()], &[]).unwrap();
         let session = SessionInput { session_id: "s".into(), occurred_at: "2026-01-02".into(), passages: vec![("p".into(), "Alice lives in Paris.".into())] };
         let (raw, calls, pt, ct) = openai_processor(&args, &format!("http://127.0.0.1:{port}/v1/chat/completions"), &session).unwrap();
@@ -966,16 +990,13 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def log_message(self, *args):
         pass
-HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+srv = HTTPServer(('127.0.0.1', 0), H)
+with open(sys.argv[1], 'w') as pf:
+    pf.write(str(srv.server_address[1]))
+srv.serve_forever()
 "#);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut child = std::process::Command::new(server).arg(port.to_string()).spawn().unwrap();
-        for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let port_file = dir.join("port");
+        let (port, mut child) = spawn_port_file_server(&server, &[], &port_file);
         let args = crate::args::parse(&["--model".into(), "mock-model".into()], &[]).unwrap();
         let session = SessionInput { session_id: "s".into(), occurred_at: "2026-01-02".into(), passages: vec![("p".into(), "Alice lives in Paris.".into())] };
         let (raw, calls, pt, ct) = openai_processor(&args, &format!("http://127.0.0.1:{port}/v1/chat/completions"), &session).unwrap();
@@ -1099,7 +1120,10 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def log_message(self, *args):
         pass
-ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+srv = ThreadingHTTPServer(('127.0.0.1', 0), H)
+with open(sys.argv[1], 'w') as pf:
+    pf.write(str(srv.server_address[1]))
+srv.serve_forever()
 "#)
     }
 
@@ -1110,14 +1134,8 @@ ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
         std::fs::create_dir_all(&dir).unwrap();
         let server = write_header_capture_exe(&dir, "header_capture.py");
         let headers_path = dir.join("headers.txt");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut child = std::process::Command::new(server).arg(port.to_string()).arg(headers_path.to_string_lossy().as_ref()).spawn().unwrap();
-        for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let port_file = dir.join("port");
+        let (port, mut child) = spawn_port_file_server(&server, &[headers_path.to_string_lossy().to_string()], &port_file);
         let args = crate::args::parse(&[
             "--model".into(), "mock-model".into(),
             "--session-header".into(), "x-opencode-session".into(),
@@ -1208,20 +1226,13 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def log_message(self, *args):
         pass
-HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+srv = HTTPServer(('127.0.0.1', 0), H)
+with open(sys.argv[1], 'w') as pf:
+    pf.write(str(srv.server_address[1]))
+srv.serve_forever()
 "#);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let child = std::process::Command::new(server)
-            .arg(port.to_string())
-            .arg(scenario)
-            .arg(&log_path)
-            .spawn().unwrap();
-        for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let port_file = dir.join("port");
+        let (port, child) = spawn_port_file_server(&server, &[scenario.to_string(), log_path.to_string_lossy().to_string()], &port_file);
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         (url, port, child, log_path)
     }
