@@ -868,7 +868,14 @@ mod tests {
     /// spurious extra retries and exact-call-count failures. Having the child
     /// bind port 0 itself and report back eliminates the window entirely.
     fn spawn_port_file_server(server: &str, extra_args: &[String], port_file: &std::path::Path) -> (u16, std::process::Child) {
-        let mut cmd = std::process::Command::new(server);
+        // Exec the python3 interpreter with the script as an argument rather
+        // than exec'ing the script through its shebang: ETXTBSY ("Text file
+        // busy") can only hit the exec target, and the interpreter binary is
+        // never open for writing, whereas a just-written script file can be —
+        // Linux CI observed exactly that flake. sys.argv positions are
+        // identical either way, so the mock scripts need no changes.
+        let mut cmd = std::process::Command::new("python3");
+        cmd.arg(server);
         cmd.arg(port_file);
         for a in extra_args {
             cmd.arg(a);
@@ -1180,8 +1187,16 @@ srv.serve_forever()
     ///   "pt":int, "ct":int, "retry_after":int?}`. Every request's temperature
     /// is appended to `log_path` for assertions.
     fn spawn_scenario_server(scenario: &str) -> (String, u16, std::process::Child, std::path::PathBuf) {
+        // Unique-per-invocation directory: a bare nanosecond timestamp can
+        // collide when parallel test threads start within one clock tick —
+        // two servers then share a dir and one rewrites scenario_mock.py
+        // while the other executes it, which is ETXTBSY ("Text file busy")
+        // on Linux (observed in CI) even though close-before-exec is
+        // otherwise race-free.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("capture-scenario-{nanos}"));
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("capture-scenario-{}-{nanos}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("requests.log");
         let server = write_exe(&dir, "scenario_mock.py", r#"#!/usr/bin/env python3
