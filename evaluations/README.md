@@ -1,4 +1,5 @@
 # Evaluation records — frozen historical evidence, newest first; supersede here, never edit
+- [EVALUATION-m3.6-final.md](EVALUATION-m3.6-final.md) — M3.6-D certified freeze: deterministic core + full LoCoMo-10 5-arm (LME-500 deferred post-M4).
 - [EVALUATION-m3-errata.md](EVALUATION-m3-errata.md) — M3 evaluation errata.
 - [EVALUATION-m3-final.md](EVALUATION-m3-final.md) — Mode-2 live-LLM benchmark.
 - [EVALUATION-m3-phase1.md](EVALUATION-m3-phase1.md) — Tier-2 memory, briefs, capture and handoff.
