@@ -313,40 +313,19 @@ fn facts_search_body(args: &Value) -> Value {
     body
 }
 
-/// Pure entity-profile request construction — every packing/gating field
-/// forwards verbatim; the service owns validation, gating and visibility.
+/// Pure entity-profile request construction — an exact allowlist forwarder.
+/// Every field passes verbatim so malformed input (`token_budget: -1`,
+/// `"0"`, scalar exclusion lists) reaches REST validation and comes back as
+/// a tool error instead of being silently dropped into an unbudgeted
+/// request. `key` and `project` are deliberately absent from the allowlist:
+/// credentials and project scope can never be smuggled through tool
+/// arguments.
 fn entity_profile_body(args: &Value) -> Value {
-    let mut body = json!({ "query": args.get("query").and_then(Value::as_str).unwrap_or("") });
-    for f in ["as_of", "scope"] {
-        if let Some(v) = args.get(f).and_then(Value::as_str) {
-            body[f] = json!(v);
-        }
-    }
-    if let Some(v) = args.get("include_archived").and_then(Value::as_bool) {
-        body["include_archived"] = json!(v);
-    }
-    if let Some(v) = args.get("max_facts_per_entity").and_then(Value::as_u64) {
-        body["max_facts_per_entity"] = json!(v);
-    }
-    if let Some(v) = args.get("token_budget").and_then(Value::as_u64) {
-        body["token_budget"] = json!(v);
-    }
-    if let Some(v) = args.get("intent_gate").and_then(Value::as_bool) {
-        body["intent_gate"] = json!(v);
-    }
-    if let Some(v) = args.get("evidence_gap_only").and_then(Value::as_bool) {
-        body["evidence_gap_only"] = json!(v);
-    }
-    if let Some(v) = args.get("exclude_fact_ids").and_then(Value::as_array) {
-        body["exclude_fact_ids"] = json!(v);
-    }
-    if let Some(v) = args.get("exclude_citations").and_then(Value::as_array) {
-        body["exclude_citations"] = json!(v);
-    }
-    if let Some(v) = args.get("min_relevance").and_then(Value::as_f64) {
-        body["min_relevance"] = json!(v);
-    }
-    body
+    forward_body(args, &[
+        "query", "as_of", "scope", "include_archived", "max_facts_per_entity",
+        "token_budget", "intent_gate", "evidence_gap_only",
+        "exclude_fact_ids", "exclude_citations", "min_relevance",
+    ])
 }
 
 /// Citation-open URL with the telemetry attestation — percent-encoded so
@@ -569,6 +548,22 @@ mod tests {
         // service sees the exact legacy request shape for legacy callers.
         let bare = super::entity_profile_body(&json!({"query": "q"}));
         assert_eq!(bare, json!({"query": "q"}));
+    }
+
+    #[test]
+    fn entity_profile_body_forwards_malformed_verbatim_and_strips_credentials() {
+        // I3: malformed inputs are forwarded EXACTLY so REST validation
+        // rejects them — silently dropping `-1` or `"0"` would degrade the
+        // caller into an unbudgeted profile without any error.
+        let body = super::entity_profile_body(&json!({
+            "query": "q", "token_budget": -1, "min_relevance": "bad",
+            "exclude_fact_ids": "f1", "key": "smuggled-key", "project": "smuggled-project"
+        }));
+        assert_eq!(body["token_budget"], json!(-1), "malformed budget forwarded verbatim");
+        assert_eq!(body["min_relevance"], json!("bad"), "non-numeric relevance forwarded verbatim");
+        assert_eq!(body["exclude_fact_ids"], json!("f1"), "scalar exclusion forwarded verbatim");
+        assert!(body.get("key").is_none(), "credential smuggling impossible");
+        assert!(body.get("project").is_none(), "project smuggling impossible");
     }
 
     #[test]

@@ -471,7 +471,17 @@ pub(crate) struct ProfileCompactionTotals {
     #[serde(default)]
     pub core_net_new_items_total: u64,
     #[serde(default)]
+    pub core_dropped_by_duplicate_fact: u64,
+    #[serde(default)]
+    pub core_dropped_by_entity_cap: u64,
+    #[serde(default)]
     pub core_tokens: Vec<f64>,
+    /// Reader-visible token measurements (`estimate_tokens` over the exact
+    /// serialized compacted profiles the reader payload carried) in BOTH
+    /// packing modes — the apples-to-apples companion to the endpoint wire
+    /// estimate, which additionally prices `fact_id` and `relevance_rank`.
+    #[serde(default)]
+    pub reader_tokens: Vec<f64>,
 }
 
 impl ProfileCompactionTotals {
@@ -490,7 +500,10 @@ impl ProfileCompactionTotals {
         self.core_dropped_by_passage_overlap += other.core_dropped_by_passage_overlap;
         self.core_dropped_by_budget += other.core_dropped_by_budget;
         self.core_net_new_items_total += other.core_net_new_items_total;
+        self.core_dropped_by_duplicate_fact += other.core_dropped_by_duplicate_fact;
+        self.core_dropped_by_entity_cap += other.core_dropped_by_entity_cap;
         self.core_tokens.extend_from_slice(&other.core_tokens);
+        self.reader_tokens.extend_from_slice(&other.reader_tokens);
     }
 
     /// Accumulate one core-mode endpoint packing summary verbatim — the
@@ -512,6 +525,8 @@ impl ProfileCompactionTotals {
         self.core_dropped_by_relevance += packing["dropped_by_relevance"].as_u64().unwrap_or(0);
         self.core_dropped_by_passage_overlap += packing["dropped_by_passage_overlap"].as_u64().unwrap_or(0);
         self.core_dropped_by_budget += packing["dropped_by_budget"].as_u64().unwrap_or(0);
+        self.core_dropped_by_duplicate_fact += packing["dropped_by_duplicate_fact"].as_u64().unwrap_or(0);
+        self.core_dropped_by_entity_cap += packing["dropped_by_entity_cap"].as_u64().unwrap_or(0);
         self.core_net_new_items_total += packing["net_new_items_kept"].as_u64().unwrap_or(0);
     }
     /// Measure one query from the exact compacted vector embedded in the
@@ -533,7 +548,13 @@ impl ProfileCompactionTotals {
             self.nonempty_queries += 1;
         }
         self.items_total += compacted_items as u64;
-        self.bytes.push(serde_json::to_string(compacted).map(|s| s.len()).unwrap_or(0) as f64);
+        let serialized = serde_json::to_string(compacted).unwrap_or_default();
+        self.bytes.push(serialized.len() as f64);
+        if compacted_items > 0 {
+            // Apples-to-apples reader-visible token measurement — the exact
+            // JSON the reader payload carried, in BOTH packing modes.
+            self.reader_tokens.push(mem_core::facts::pack::estimate_tokens(&serialized) as f64);
+        }
         let verif = verify_compacted_profile_citations(cache, compacted);
         self.citations_checked += verif.references_checked as u64;
         self.citations_ok += verif.references_verified as u64;
@@ -550,6 +571,11 @@ impl ProfileCompactionTotals {
         let ct_mean = core_tokens.iter().sum::<f64>() / core_tokens.len().max(1) as f64;
         let ct_p50 = core_tokens.get(core_tokens.len() / 2).copied().unwrap_or(0.0);
         let ct_max = core_tokens.last().copied().unwrap_or(0.0);
+        let mut reader_tokens = self.reader_tokens.clone();
+        reader_tokens.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let rt_mean = reader_tokens.iter().sum::<f64>() / reader_tokens.len().max(1) as f64;
+        let rt_p50 = reader_tokens.get(reader_tokens.len() / 2).copied().unwrap_or(0.0);
+        let rt_max = reader_tokens.last().copied().unwrap_or(0.0);
         json!({
             "profiles_nonempty_queries": self.nonempty_queries,
             "profiles_emptied_by_facts_dedup": self.emptied_by_facts_dedup,
@@ -567,9 +593,14 @@ impl ProfileCompactionTotals {
             "core_dropped_by_passage_overlap": self.core_dropped_by_passage_overlap,
             "core_dropped_by_budget": self.core_dropped_by_budget,
             "core_net_new_items_total": self.core_net_new_items_total,
-            "profile_tokens_mean": ct_mean,
-            "profile_tokens_p50": ct_p50,
-            "profile_tokens_max": ct_max,
+            "core_dropped_by_duplicate_fact": self.core_dropped_by_duplicate_fact,
+            "core_dropped_by_entity_cap": self.core_dropped_by_entity_cap,
+            "endpoint_profile_tokens_mean": ct_mean,
+            "endpoint_profile_tokens_p50": ct_p50,
+            "endpoint_profile_tokens_max": ct_max,
+            "reader_profile_tokens_mean": rt_mean,
+            "reader_profile_tokens_p50": rt_p50,
+            "reader_profile_tokens_max": rt_max,
         })
     }
 }
@@ -947,6 +978,14 @@ pub(crate) fn consolidated_retrieval(
     let fact_ms = facts_resp.as_ref().map(|(_, ms)| *ms);
     let facts_resp = facts_resp.map(|(fr, _)| fr);
     let facts_valid = facts_resp.as_ref().map(|fr| retrieval_valid(fr["status"].as_str().unwrap_or("error"), &fact_verif)).unwrap_or(true);
+    // Fact-citation bridging runs BEFORE the profile fetch: the bridged
+    // passages are delivered to the reader verbatim, so their citations are
+    // already-covered evidence and MUST join the subtractive exclusion set —
+    // otherwise up to six reader-visible passages would look like net-new
+    // profile evidence (I2).
+    let (resp, bridge_checked, bridge_ok) = bridge_fact_citations(cache, &resp, facts_resp.as_ref());
+    cites_checked += bridge_checked;
+    cites_ok += bridge_ok;
     // Profile attachment is intent-gated: aggregate questions (list/count,
     // comparison, preference, current state) gain a cross-session supplement,
     // while narrow single/temporal lookups skip the endpoint entirely so
@@ -1009,9 +1048,6 @@ pub(crate) fn consolidated_retrieval(
     if let (Some(pr), Some(c)) = (profile_resp.as_ref(), compacted.as_ref()) {
         compaction.record_compacted(cache, pr, c);
     }
-    let (resp, bc, bo) = bridge_fact_citations(cache, &resp, facts_resp.as_ref());
-    cites_checked += bc;
-    cites_ok += bo;
     ConsolidatedRetrieval {
         resp, resp_valid, facts_resp, facts_valid, profile_resp, compacted,
         profile_valid, profile_gated_in, bundle_ms, passage_ms, fact_ms, profile_ms,
@@ -1159,6 +1195,115 @@ mod tests {
         // Fact/profile/brief entries carrying the real token verify cleanly.
         let fact = verify_fact_citations(&mut cache, &json!({"facts":[{"fact_id":"f","citations":[token]}]}));
         assert!(fact.is_valid(), "resolvable fact citation must verify: {fact:?}");
+    }
+
+    /// I2 regression: facts grounded in a passage that reaches the reader
+    /// ONLY through fact-citation bridging must count as already-covered
+    /// evidence for the core-mode profile fetch. Thirty facts share one
+    /// filler passage; the facts endpoint returns a strict subset, so the
+    /// unretrieved remainder is invisible to `exclude_fact_ids` and can only
+    /// be covered through the bridged passage citation. Pre-fix the bridge
+    /// ran after the profile fetch, the remainder looked net-new, and the
+    /// profile attached; post-fix the response must gate out with zero
+    /// net-new items.
+    #[test]
+    fn bridged_passage_counts_as_covered_evidence_in_core_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("i2.db");
+        // The filler lines stay in ONE passage (no blank lines between them);
+        // forty travel-rich decoys outrank it for the city query in both
+        // lexical and dense recall, so the filler never appears in the
+        // initial soft response — bridging is its only path to the reader.
+        let filler_lines: Vec<String> = (0..30)
+            .map(|i| format!("Ledger sheet {} was initialed and countersigned by the night clerk.", i + 1))
+            .collect();
+        let filler = filler_lines.join("\n");
+        // Genuinely varied travel narratives: distinct vocabulary per decoy so
+        // near-duplicate suppression never collapses them, and every one
+        // outranks the bureaucratic filler for the city question in both
+        // lexical and dense recall.
+        let cities = ["Lisbon", "Prague", "Vienna", "Oslo", "Ghent", "Porto", "Bruges", "Turin",
+            "Krakow", "Bergen", "Lyon", "Seville", "Bilbao", "Tallinn", "Riga", "Vilnius",
+            "Zagreb", "Split", "Dresden", "Leipzig", "Utrecht", "Leiden", "Antwerp", "Basel",
+            "Lausanne", "Graz", "Salzburg", "Innsbruck", "Bologna", "Parma", "Modena", "Aarhus",
+            "Odense", "Malmö", "Uppsala", "Tampere", "Turku", "Cork", "Galway", "Valetta"];
+        let verbs = ["visited", "toured", "explored", "crossed", "roamed"];
+        let frames = [
+            "A traveler {v} the city of {c} and recorded every stop of the journey in a worn notebook.",
+            "During spring the group {v} {c}, spending evenings comparing the harbor lights.",
+            "The expedition {v} {c} before dawn, climbing the old citadel for the view.",
+            "Nobody forgot how the cyclists {v} {c} in the rain and still smiled for the photograph.",
+            "By autumn the crew had {v} {c} twice, once by rail and once along the coastal road.",
+        ];
+        let decoys: Vec<String> = cities.iter().enumerate()
+            .map(|(i, c)| frames[i % frames.len()].replace("{v}", verbs[i % verbs.len()]).replace("{c}", c))
+            .collect();
+        let text = format!("{filler}\n\n{}", decoys.join("\n\n"));
+        {
+            let mut store = mem_core::store::Store::open(&db).unwrap();
+            let entry: mem_core::types::ManifestEntry = serde_json::from_value(json!({
+                "article_id": "a", "title": "a", "revision": "i2-r1", "bytes": text.len(),
+                "sha256": mem_core::citation::sha256_hex(text.as_bytes()),
+                "file": "a.txt", "project": "alpha", "occurred_at": "2026-01-01"
+            })).unwrap();
+            store.import_snapshot(&entry, text.as_bytes()).unwrap();
+            store.rebuild_index().unwrap();
+        }
+        let policy = dir.path().join("policy.json");
+        std::fs::write(&policy, json!({"keys":{"owner-key":{"installation":"bench","projects":["alpha"],"owner":true}}}).to_string()).unwrap();
+        let server = spawn_server(&db, &policy);
+
+        // Ground each fact in its own filler line inside the shared passage.
+        let detail = HTTP.get(&format!("{}/v1/revisions/i2-r1", server.rest)).set(mem_brand::AUTH_HEADER, "owner-key").call()
+            .expect("revision detail").into_json::<Value>().expect("revision json");
+        let passages = detail["passages"].as_array().cloned().unwrap_or_default();
+        let filler_pid = passages.iter()
+            .find(|p| p["text"].as_str().unwrap_or("").contains("Ledger sheet 1"))
+            .and_then(|p| p["passage_id"].as_str().map(str::to_string))
+            .expect("filler passage id");
+        let filler_text = passages.iter()
+            .find(|p| p["passage_id"].as_str() == Some(&filler_pid))
+            .and_then(|p| p["text"].as_str().map(str::to_string))
+            .unwrap();
+        for (i, line) in filler_lines.iter().enumerate() {
+            let start = filler_text.find(line.as_str()).unwrap();
+            let support = json!({"passage_id": filler_pid, "span_start": start, "span_end": start + line.len(),
+                "span_digest": mem_core::facts::sha256_span_prefix(&filler_text.as_bytes()[start..start + line.len()])});
+            let body = json!({
+                "idempotency_key": format!("i2-fact-{i}"), "project": "alpha", "subject": "Alice",
+                "predicate": "visited", "object_text": format!("City{}", i + 1),
+                "slot_cardinality": "multi", "valid_from": "2026-01-01", "supports": [support],
+            });
+            let receipt = post_json(&server.rest, "owner-key", "/v1/facts", body)
+                .unwrap_or_else(|e| panic!("fact write {i}: {e}"));
+            assert!(matches!(receipt["status"].as_str().unwrap_or(""), "inserted" | "already_present"), "{receipt}");
+        }
+
+        let unique = std::cell::Cell::new(0);
+        let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
+        let mut compaction = ProfileCompactionTotals::default();
+        let out = consolidated_retrieval(
+            &server.rest, &mut cache, true, "Which cities has Alice visited?",
+            8, Some("2026-02-01"), &mut compaction, "core", 600,
+        );
+
+        // The discrimination scenario must genuinely exist: a strict subset
+        // of the thirty facts retrieved, so the unretrieved remainder is not
+        // in `exclude_fact_ids` and only the bridged citation can cover it.
+        let retrieved = out.facts_resp.as_ref().and_then(|fr| fr["facts"].as_array()).map(|f| f.len()).unwrap_or(0);
+        assert!(retrieved > 0 && retrieved < 30, "need a strict subset of facts retrieved for the reproduction, got {retrieved}");
+        // The filler passage reached the reader exclusively through bridging.
+        let bridged: Vec<&Value> = out.resp["passages"].as_array().map(|ps| ps.iter().filter(|p| p["passage_id"].as_str() == Some(&filler_pid)).collect()).unwrap_or_default();
+        assert_eq!(bridged.len(), 1, "filler passage must reach the reader exactly once");
+        assert!(bridged[0]["grounded_by_fact"].is_string(), "filler passage must arrive via bridging, not retrieval: {}", bridged[0]);
+        // Post-fix outcome: every fact is covered — the profile gates out
+        // with zero net-new items instead of attaching covered evidence.
+        let pr = out.profile_resp.expect("core mode always fetches the profile");
+        let packing = &pr["packing"];
+        assert_eq!(packing["gate_decision"].as_str().unwrap_or(""), "gated_out_no_evidence_gap", "{pr}");
+        assert_eq!(packing["items_kept"].as_u64().unwrap_or(1), 0, "{packing}");
+        assert_eq!(packing["net_new_items_kept"].as_u64().unwrap_or(1), 0, "{packing}");
+        assert!(packing["dropped_by_passage_overlap"].as_u64().unwrap_or(0) > 0, "coverage must come through passage overlap: {packing}");
     }
 
     #[test]
@@ -1400,6 +1545,9 @@ mod tests {
         let mut errors = 0usize;
         let mut cite_checked = 0usize;
         let mut cite_ok = 0usize;
+        let mut unique_opens = 0usize;
+        let mut conservation_failures = 0usize;
+        let mut roster = std::collections::BTreeMap::<String, usize>::new();
 
         for conv_id in ["conv-26", "conv-30"] {
             // The cached consolidated stores are benchmark evidence: copy into
@@ -1438,21 +1586,35 @@ mod tests {
             for qa in conv["qa"].as_array().unwrap() {
                 let question = qa["question"].as_str().unwrap_or("");
                 let category = format!("cat{}", qa["category"].as_u64().unwrap_or(0));
+                *roster.entry(conv_id.to_string()).or_default() += 1;
                 let as_of = Some(max_date.as_str());
                 let top_k = mem_core::search::plan::planned_top_k(question, 14);
 
-                // Search-side inputs are arm-independent: fetch once, build
-                // the exact production exclusion sets once.
+                // Search-side inputs are arm-independent: fetch once, then
+                // bridge fact citations BEFORE building exclusions — the exact
+                // corrected production ordering (I2). Bridged passages reach
+                // the reader verbatim, so they are covered evidence.
                 let resp = search_soft(&server.rest, "owner-key", question, top_k, as_of, true);
                 if resp["status"].as_str() == Some("error") { errors += 1; }
                 let facts_resp = facts_search(&server.rest, "owner-key", question, top_k, as_of);
                 if facts_resp["status"].as_str() == Some("error") { errors += 1; }
+                let unique = std::cell::Cell::new(0usize);
+                let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
+                let pv = verify_citations(&mut cache, &resp);
+                assert!(pv.is_valid(), "passage verification failure for {question:?}: {pv:?}");
+                cite_checked += pv.references_checked;
+                cite_ok += pv.references_verified;
+                let fv = verify_fact_citations(&mut cache, &facts_resp);
+                assert!(fv.is_valid(), "fact verification failure for {question:?}: {fv:?}");
+                cite_checked += fv.references_checked;
+                cite_ok += fv.references_verified;
+                let (resp, bc, bo) = bridge_fact_citations(&mut cache, &resp, Some(&facts_resp));
+                cite_checked += bc;
+                cite_ok += bo;
                 let exclude_fact_ids: Vec<String> = facts_resp["facts"].as_array().cloned().unwrap_or_default()
                     .iter().filter_map(|f| f["fact_id"].as_str().map(str::to_string)).collect();
                 let exclude_citations: Vec<String> = resp["passages"].as_array().cloned().unwrap_or_default()
                     .iter().filter_map(|p| p["citation"].as_str().map(str::to_string)).collect();
-                let unique = std::cell::Cell::new(0usize);
-                let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
 
                 let mut row = json!({"conv": conv_id, "category": category, "question": question, "arms": {}});
 
@@ -1468,18 +1630,24 @@ mod tests {
                     let items: usize = comp.profiles.iter().flat_map(|p| p["categories"].as_array().cloned().unwrap_or_default())
                         .flat_map(|c| c["items"].as_array().cloned().unwrap_or_default()).count();
                     let v = verify_profile_citations(&mut cache, &profile);
+                    assert!(v.is_valid(), "legacy raw profile verification failure for {question:?}: {v:?}");
                     cite_checked += v.references_checked;
                     cite_ok += v.references_verified;
+                    let cv = verify_compacted_profile_citations(&mut cache, &comp.profiles);
+                    assert!(cv.is_valid(), "legacy reader-visible profile verification failure for {question:?}: {cv:?}");
+                    cite_checked += cv.references_checked;
+                    cite_ok += cv.references_verified;
                     row["arms"]["legacy"] = json!({
                         "intent_gate_pass": true,
                         "attached": !comp.profiles.is_empty(),
                         "items": items,
                         "bytes": serialized.len(),
                         "tokens": mem_core::facts::pack::estimate_tokens(&serialized),
+                        "reader_tokens": mem_core::facts::pack::estimate_tokens(&serialized),
                         "profile_ms": ms,
                     });
                 } else {
-                    row["arms"]["legacy"] = json!({"intent_gate_pass": false, "attached": false, "items": 0, "bytes": 0, "tokens": 0, "profile_ms": 0.0});
+                    row["arms"]["legacy"] = json!({"intent_gate_pass": false, "attached": false, "items": 0, "bytes": 0, "tokens": 0, "reader_tokens": 0, "profile_ms": 0.0});
                 }
 
                 // Core arms: server-side packing with the production exclusion
@@ -1494,39 +1662,70 @@ mod tests {
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
                     if pr["status"].as_str() == Some("error") { errors += 1; }
                     let v = verify_profile_citations(&mut cache, &pr);
+                    assert!(v.is_valid(), "core raw profile verification failure for {question:?}: {v:?}");
                     cite_checked += v.references_checked;
                     cite_ok += v.references_verified;
                     let p = &pr["packing"];
+                    // Universal counter conservation on EVERY core response.
+                    let kept = p["items_kept"].as_u64().unwrap_or(0);
+                    let dropped: u64 = ["dropped_by_fact_dedup", "dropped_by_duplicate_fact", "dropped_by_relevance",
+                        "dropped_by_passage_overlap", "dropped_by_entity_cap", "dropped_by_budget"]
+                        .iter().map(|k| p[k].as_u64().unwrap_or(0)).sum();
+                    let total = p["candidates_total"].as_u64().unwrap_or(0);
+                    if total != kept + dropped {
+                        conservation_failures += 1;
+                        println!("CONSERVATION FAILURE {question:?} budget {budget}: total {total} != kept {kept} + dropped {dropped}");
+                    }
+                    // Reader-visible projection: the production core-mode
+                    // schema-only compaction, measured for apples-to-apples
+                    // reader tokens.
+                    let reader_profiles = format_packed_profiles(&pr);
+                    let cv = verify_compacted_profile_citations(&mut cache, &reader_profiles);
+                    assert!(cv.is_valid(), "core reader-visible profile verification failure for {question:?}: {cv:?}");
+                    cite_checked += cv.references_checked;
+                    cite_ok += cv.references_verified;
+                    let reader_serialized = serde_json::to_string(&reader_profiles).unwrap_or_default();
                     row["arms"][format!("core-{budget}")] = json!({
                         "gate_decision": p["gate_decision"].as_str().unwrap_or("missing"),
                         "attached": p["gate_decision"].as_str() == Some("attached"),
                         "tokens": p["estimated_tokens"].as_u64().unwrap_or(0),
+                        "endpoint_tokens": p["estimated_tokens"].as_u64().unwrap_or(0),
+                        "reader_tokens": mem_core::facts::pack::estimate_tokens(&reader_serialized) as u64,
                         "bytes": p["serialized_bytes"].as_u64().unwrap_or(0),
                         "items_kept": p["items_kept"].as_u64().unwrap_or(0),
                         "net_new_items_kept": p["net_new_items_kept"].as_u64().unwrap_or(0),
                         "dropped_by_relevance": p["dropped_by_relevance"].as_u64().unwrap_or(0),
                         "dropped_by_fact_dedup": p["dropped_by_fact_dedup"].as_u64().unwrap_or(0),
+                        "dropped_by_duplicate_fact": p["dropped_by_duplicate_fact"].as_u64().unwrap_or(0),
                         "dropped_by_passage_overlap": p["dropped_by_passage_overlap"].as_u64().unwrap_or(0),
+                        "dropped_by_entity_cap": p["dropped_by_entity_cap"].as_u64().unwrap_or(0),
                         "dropped_by_budget": p["dropped_by_budget"].as_u64().unwrap_or(0),
                         "candidates_total": p["candidates_total"].as_u64().unwrap_or(0),
                         "profile_ms": ms,
                     });
                 }
+                unique_opens += unique.get();
                 rows.push(row);
             }
         }
 
-        // ---- aggregate per arm × category ----
+        // I8 roster integrity: the exact dev slice, no silent drift.
+        assert_eq!(roster.get("conv-26").copied().unwrap_or(0), 199, "conv-26 roster drift: {roster:?}");
+        assert_eq!(roster.get("conv-30").copied().unwrap_or(0), 105, "conv-30 roster drift: {roster:?}");
+        assert_eq!(rows.len(), 304, "dev slice must be exactly 304 questions, got {}", rows.len());
+
+        // ---- aggregate per arm x category ----
         let arm_names: Vec<String> = std::iter::once("legacy".to_string())
             .chain(budgets.iter().map(|b| format!("core-{b}"))).collect();
         let cats = ["cat1", "cat2", "cat3", "cat4", "cat5"];
         let mut report = json!({"questions": rows.len(), "errors": errors,
-            "citations_checked": cite_checked, "citations_verified": cite_ok, "arms": {}});
+            "citation_references_checked": cite_checked, "citation_references_verified": cite_ok,
+            "unique_citation_opens": unique_opens, "conservation_failures": conservation_failures, "arms": {}});
         println!("\n===== M4-A dev-slice diagnostic ({} questions, conv-26+conv-30) =====", rows.len());
-        println!("citations: {cite_ok}/{cite_checked} verified, errors: {errors}\n");
+        println!("citation references: {cite_ok}/{cite_checked} verified, unique physical opens: {unique_opens}, errors: {errors}, conservation failures: {conservation_failures}\n");
         for arm in &arm_names {
             println!("--- arm {arm} ---");
-            println!("cat    total  attached  gated  tok_p50  tok_mean  tok_max  lat_p50ms");
+            println!("cat    total  attached  gated  endp_tok_p50  reader_tok_p50  reader_tok_mean  lat_p50ms");
             let mut arm_json = json!({});
             let mut all_lat: Vec<f64> = Vec::new();
             for cat in cats {
@@ -1534,20 +1733,23 @@ mod tests {
                 let arms: Vec<&Value> = cat_rows.iter().map(|r| &r["arms"][arm]).collect();
                 let total = arms.len();
                 let attached = arms.iter().filter(|a| a["attached"].as_bool() == Some(true)).count();
-                let mut tokens: Vec<u64> = arms.iter().filter(|a| a["attached"].as_bool() == Some(true))
+                let mut endp: Vec<u64> = arms.iter().filter(|a| a["attached"].as_bool() == Some(true))
                     .filter_map(|a| a["tokens"].as_u64()).collect();
-                tokens.sort_unstable();
-                let p50 = if tokens.is_empty() { 0 } else { tokens[tokens.len() / 2] };
-                let mean = if tokens.is_empty() { 0.0 } else { tokens.iter().sum::<u64>() as f64 / tokens.len() as f64 };
-                let max = tokens.iter().copied().max().unwrap_or(0);
+                endp.sort_unstable();
+                let mut reader: Vec<u64> = arms.iter().filter(|a| a["attached"].as_bool() == Some(true))
+                    .filter_map(|a| a["reader_tokens"].as_u64()).collect();
+                reader.sort_unstable();
+                let ep50 = if endp.is_empty() { 0 } else { endp[endp.len() / 2] };
+                let rp50 = if reader.is_empty() { 0 } else { reader[reader.len() / 2] };
+                let rmean = if reader.is_empty() { 0.0 } else { reader.iter().sum::<u64>() as f64 / reader.len() as f64 };
                 let mut lats: Vec<f64> = arms.iter().filter_map(|a| a["profile_ms"].as_f64()).filter(|ms| *ms > 0.0).collect();
                 lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let lat50 = if lats.is_empty() { 0.0 } else { lats[lats.len() / 2] };
                 all_lat.extend(lats);
-                println!("{cat:<6} {total:>4}  {attached:>7}  {gated:>5}  {p50:>7}  {mean:>8.1}  {max:>7}  {lat50:>9.1}",
+                println!("{cat:<6} {total:>4}  {attached:>7}  {gated:>5}  {ep50:>12}  {rp50:>14}  {rmean:>15.1}  {lat50:>9.1}",
                     gated = total - attached);
                 arm_json[cat] = json!({"total": total, "attached": attached, "gated": total - attached,
-                    "token_p50": p50, "token_mean": mean, "token_max": max, "latency_p50_ms": lat50});
+                    "endpoint_token_p50": ep50, "reader_token_p50": rp50, "reader_token_mean": rmean, "latency_p50_ms": lat50});
             }
             all_lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let overall_lat50 = if all_lat.is_empty() { 0.0 } else { all_lat[all_lat.len() / 2] };
@@ -1570,6 +1772,7 @@ mod tests {
         println!("\nreport written to {}", out.display());
         assert_eq!(errors, 0, "server/client errors during diagnostic");
         assert_eq!(cite_checked, cite_ok, "citation resolution must be 100%");
+        assert_eq!(conservation_failures, 0, "counter conservation must hold on every core response");
     }
 
 }

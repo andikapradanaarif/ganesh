@@ -14,6 +14,49 @@ fn workspace_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
+fn sibling_binary(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        if dir.file_name().is_some_and(|n| n == "target") {
+            break;
+        }
+    }
+    panic!("sibling binary {name} not found beside {}", exe.display());
+}
+
+fn mcp_session(rest: &str, key: &str) -> (Child, std::process::ChildStdin, std::io::Lines<BufReader<std::process::ChildStdout>>) {
+    let mut child = Command::new(sibling_binary("mem-mcp"))
+        .env("MEM_REST_URL", rest)
+        .env("MEM_API_KEY", key)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    (child, stdin, BufReader::new(stdout).lines())
+}
+
+fn mcp_call(
+    stdin: &mut std::process::ChildStdin,
+    lines: &mut std::io::Lines<BufReader<std::process::ChildStdout>>,
+    id: u64, name: &str, args: Value,
+) -> Value {
+    use std::io::Write;
+    let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+    writeln!(stdin, "{}", msg).unwrap();
+    stdin.flush().unwrap();
+    for line in lines.by_ref() {
+        let line = line.unwrap();
+        if line.trim().is_empty() { continue; }
+        let v: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+        if v["id"] == json!(id) { return v; }
+    }
+    json!({"error":"no response"})
+}
+
 fn entry(revision: &str, project: &str) -> ManifestEntry {
     ManifestEntry {
         article_id: "pack-article".into(), title: "Pack article".into(), pageid: 0,
@@ -63,7 +106,8 @@ fn seed(db: &std::path::Path) {
     let alpha_text = "Alice lives in Paris.\nAlice went camping in the woods.\nAlice resides at an apartment in the 7th arrondissement.";
     let beta_text = "Alice keeps her beta ledger in Zurich.";
     let mut store = Store::open(db).unwrap();
-    for (rev, project, text) in [("pack-alpha-r1", "alpha", alpha_text), ("pack-beta-r1", "beta", beta_text)] {
+    let alpha_split = "Alice lives in Paris.\n\nAlice went camping in the woods.\n\nAlice resides at an apartment in the 7th arrondissement.";
+    for (rev, project, text) in [("pack-alpha-r1", "alpha", alpha_text), ("pack-alpha-r2", "alpha", alpha_split), ("pack-beta-r1", "beta", beta_text)] {
         let mut e = entry(rev, project);
         e.sha256 = sha256_hex(text.as_bytes());
         e.bytes = text.len() as u64;
@@ -339,4 +383,138 @@ fn exclusion_filters_are_oracle_free_for_foreign_ids() {
         "excluding a visible own fact must change the outcome"
     );
     assert_eq!(own["packing"]["dropped_by_fact_dedup"], 1);
+}
+
+/// I1 end-to-end reproduction through the real HTTP path: a short covered
+/// sibling plus a long net-new item on a list query with evidence-gap gating.
+/// Costs are measured through the endpoint itself so the ladder is exact for
+/// this fixture's serialization, then the semantic ladder is asserted:
+/// below the net-new fit (but above the covered fit) the profile MUST gate
+/// out budget — never attaching covered-only content.
+#[test]
+fn evidence_gap_never_attaches_covered_only_profiles_http() {
+    let (server, _dir) = boot();
+    let long_berlin = "Berlin and an extensive recounting of everything that happened during the long winter visit including museums galleries walks along the river cafes theaters bookshops markets train rides across the sprawling districts and endless conversations about architecture history music and the shifting weather over several unforgettable months";
+    write_fact(&server.rest, "key-alpha", "pack-alpha-r2", json!({
+        "idempotency_key": "i1-paris", "project": "alpha", "subject": "Alice", "predicate": "visited",
+        "object_text": "Paris", "slot_cardinality": "multi", "valid_from": "2026-01-01",
+        "needle": "Alice lives in Paris",
+    }));
+    write_fact(&server.rest, "key-alpha", "pack-alpha-r2", json!({
+        "idempotency_key": "i1-berlin", "project": "alpha", "subject": "Alice", "predicate": "visited",
+        "object_text": long_berlin, "slot_cardinality": "multi", "valid_from": "2026-01-02",
+        "needle": "Alice resides at an apartment in the 7th arrondissement",
+    }));
+    let query = "Which cities has Alice visited?";
+    let profile_at = |budget: usize, exclude_facts: &[&str], exclude_cites: &[&str]| -> Value {
+        let (status, body) = profile(&server.rest, "key-alpha", json!({
+            "query": query, "as_of": "2026-01-15", "token_budget": budget,
+            "evidence_gap_only": true, "min_relevance": 0.0,
+            "exclude_fact_ids": exclude_facts, "exclude_citations": exclude_cites,
+        }));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    // Measure exact in-envelope costs through the endpoint itself.
+    let both = profile_at(32_768, &[], &[]);
+    let paris_citation = both["entity_profiles"].as_array().unwrap().iter()
+        .flat_map(|p| p["categories"].as_array().unwrap().iter())
+        .flat_map(|c| c["items"].as_array().unwrap().iter())
+        .find(|i| i["object"].as_str() == Some("Paris"))
+        .and_then(|i| i["citations"].as_array().unwrap().first().and_then(Value::as_str))
+        .expect("paris item citation")
+        .to_string();
+    let fact_ids: Vec<String> = both["entity_profiles"].as_array().unwrap().iter()
+        .flat_map(|p| p["categories"].as_array().unwrap().iter())
+        .flat_map(|c| c["items"].as_array().unwrap().iter())
+        .filter_map(|i| i["fact_id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(fact_ids.len(), 2, "{fact_ids:?}");
+    let berlin_only = profile_at(32_768, &[&fact_ids[0]], &[]);
+    let b = berlin_only["packing"]["estimated_tokens"].as_u64().unwrap() as usize;
+    let paris_only = profile_at(32_768, &[&fact_ids[1]], &[]);
+    let p_cost = paris_only["packing"]["estimated_tokens"].as_u64().unwrap() as usize;
+    assert!(p_cost < b, "fixture calibration: covered paris {p_cost} must cost less than net-new berlin {b}");
+
+    // Danger zone: [p_cost, b) — covered Paris WOULD fit, net-new Berlin does
+    // not. Control first: with the berlin fact excluded outright, Paris
+    // attaches at the tight budget, proving the zone is real.
+    let tight = b - 1;
+    assert!(tight >= p_cost, "tight budget must admit the covered item");
+    let control = profile_at(tight, &[&fact_ids[1]], &[]);
+    assert_eq!(control["packing"]["gate_decision"], "attached", "control: covered item fits the tight budget: {control}");
+
+    // The I1 assertions: with evidence-gap gating and the paris citation
+    // covered, the same tight budget must gate out — never attach.
+    let gated = profile_at(tight, &[], &[&paris_citation]);
+    let gp = &gated["packing"];
+    assert_eq!(gated["status"], "insufficient_context", "{gated}");
+    assert_eq!(gp["gate_decision"], "gated_out_budget", "{gp}");
+    assert_eq!(gp["items_kept"], 0, "{gp}");
+    assert_eq!(gp["net_new_items_kept"], 0, "{gp}");
+    assert!(gated["entity_profiles"].as_array().unwrap().is_empty(), "{gated}");
+    assert_eq!(gp["estimated_tokens"], 0, "{gp}");
+    let conserved = gp["candidates_total"].as_u64().unwrap()
+        == gp["items_kept"].as_u64().unwrap()
+            + gp["dropped_by_fact_dedup"].as_u64().unwrap()
+            + gp["dropped_by_duplicate_fact"].as_u64().unwrap()
+            + gp["dropped_by_relevance"].as_u64().unwrap()
+            + gp["dropped_by_passage_overlap"].as_u64().unwrap()
+            + gp["dropped_by_entity_cap"].as_u64().unwrap()
+            + gp["dropped_by_budget"].as_u64().unwrap();
+    assert!(conserved, "counter conservation on the wire: {gp}");
+
+    // Mid budget: net-new Berlin fits — attached with net-new evidence.
+    let mid = profile_at(b, &[], &[&paris_citation]);
+    assert_eq!(mid["packing"]["gate_decision"], "attached", "{mid}");
+    assert_eq!(mid["packing"]["net_new_items_kept"], 1, "{mid}");
+    // Wide budget: the covered sibling joins the complete list.
+    let wide = profile_at(32_768, &[], &[&paris_citation]);
+    assert_eq!(wide["packing"]["items_kept"], 2, "{wide}");
+    assert_eq!(wide["packing"]["net_new_items_kept"], 1, "{wide}");
+}
+
+/// I3 live parity: malformed packing fields reach REST validation through
+/// the MCP bridge instead of being silently dropped — the MCP tool error
+/// carries the same rejection status the direct REST call returns.
+#[test]
+fn mcp_forwards_malformed_packing_fields_to_rest_validation() {
+    let (server, _dir) = boot();
+    seed_facts(&server.rest);
+    let malformed = [
+        json!({"query": "Which cities has Alice lived in?", "token_budget": -1}),
+        json!({"query": "Which cities has Alice lived in?", "token_budget": 0.0}),
+        json!({"query": "Which cities has Alice lived in?", "token_budget": "0"}),
+        json!({"query": "Which cities has Alice lived in?", "exclude_fact_ids": "f1"}),
+        json!({"query": "Which cities has Alice lived in?", "min_relevance": "bad"}),
+    ];
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&server.rest, "key-alpha");
+    for (i, args) in malformed.iter().enumerate() {
+        // Direct REST: the same body must be rejected by validation.
+        let (rest_status, _rest_body) = post(&server.rest, "/v1/facts/profile", "key-alpha", {
+            let mut b = args.clone();
+            b["as_of"] = json!("2026-01-15");
+            b
+        });
+        assert!(rest_status >= 400, "REST must reject malformed input {}: status {rest_status}", args);
+        // MCP: the bridge forwards the fields verbatim and surfaces the same
+        // rejection as a tool error — never silently degrading into an
+        // unbudgeted profile.
+        let resp = mcp_call(&mut stdin, &mut lines, (i + 1) as u64, "get_entity_profile", args.clone());
+        let content = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert_eq!(resp["result"]["isError"], json!(true), "MCP must surface tool error for {args}: {resp}");
+        assert!(
+            content.contains(&rest_status.to_string()),
+            "MCP error {content:?} must carry the REST rejection status {rest_status}"
+        );
+    }
+    // key/project smuggling stays impossible even when well-formed input is
+    // otherwise valid.
+    let resp = mcp_call(&mut stdin, &mut lines, 99, "get_entity_profile", json!({
+        "query": "Which cities has Alice lived in?", "as_of": "2026-01-15",
+        "token_budget": 600, "key": "key-beta", "project": "beta",
+    }));
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(!text.contains("Zurich"), "stripped project/key can never reach foreign rows: {text}");
+    let _ = mcp.kill();
 }

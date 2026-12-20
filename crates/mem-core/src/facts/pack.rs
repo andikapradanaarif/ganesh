@@ -125,11 +125,35 @@ pub struct ProfilePackingSummary {
     pub gate_decision: String,
     pub candidates_total: usize,
     pub dropped_by_fact_dedup: usize,
+    /// Same `fact_id` already accepted under a higher-priority entity in
+    /// this packed response — global dedup inside Stage 3 selection.
+    #[serde(default)]
+    pub dropped_by_duplicate_fact: usize,
     pub dropped_by_relevance: usize,
     pub dropped_by_passage_overlap: usize,
+    /// Skipped because the entity already carries `max_facts_per_entity`
+    /// accepted items.
+    #[serde(default)]
+    pub dropped_by_entity_cap: usize,
     pub dropped_by_budget: usize,
     pub items_kept: usize,
     pub net_new_items_kept: usize,
+}
+
+impl ProfilePackingSummary {
+    /// Universal accounting invariant: every authorized candidate ends in
+    /// exactly one bucket on EVERY return path — attached or gated out.
+    /// Pre-SQL gated responses are trivially conserved at zero.
+    pub fn is_conserved(&self) -> bool {
+        self.candidates_total
+            == self.items_kept
+                + self.dropped_by_fact_dedup
+                + self.dropped_by_duplicate_fact
+                + self.dropped_by_relevance
+                + self.dropped_by_passage_overlap
+                + self.dropped_by_entity_cap
+                + self.dropped_by_budget
+    }
 }
 
 pub fn intent_name(intent: QueryIntent) -> &'static str {
@@ -241,8 +265,10 @@ pub fn gated_pack_response(query: &str, as_of: &str, gate_decision: &str, token_
             gate_decision: gate_decision.to_string(),
             candidates_total: 0,
             dropped_by_fact_dedup: 0,
+            dropped_by_duplicate_fact: 0,
             dropped_by_relevance: 0,
             dropped_by_passage_overlap: 0,
+            dropped_by_entity_cap: 0,
             dropped_by_budget: 0,
             items_kept: 0,
             net_new_items_kept: 0,
@@ -271,6 +297,367 @@ const CATEGORY_ORDER: &[&str] = &[
 
 fn item_json(item: &EntityProfileItem) -> String {
     serde_json::to_string(item).unwrap_or_default()
+}
+
+
+// ---------------------------------------------------------------------------
+// Exact incremental token accounting (I5). `estimate_tokens` depends solely
+// on maximal contiguous runs of alphanumeric (`n.div_ceil(4)`) and
+// non-whitespace punctuation (`m.div_ceil(2)`) characters, so any string
+// reduces to its first run, its last run, and the fully-charged interior —
+// an exact associative monoid under concatenation. Boundary runs merge when
+// kinds match, and the merge algebra below is bit-for-bit identical to
+// `estimate_tokens(a + b)` for ALL strings, verified by exhaustive property
+// tests plus a differential test against the reference whole-envelope trial
+// packer.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunKind {
+    Alnum,
+    Punct,
+}
+
+impl RunKind {
+    fn cost(self, len: usize) -> usize {
+        match self {
+            RunKind::Alnum => len.div_ceil(4),
+            RunKind::Punct => len.div_ceil(2),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TokenMonoid {
+    /// First maximal run of the string.
+    first: Option<(RunKind, usize)>,
+    /// Charged interior runs, i.e. every maximal run except the boundary
+    /// runs carried in `first` / `last`.
+    mid_tokens: usize,
+    /// Last maximal run — `None` when the string has zero or one run (a
+    /// single run lives in `first` only, never double-counted).
+    last: Option<(RunKind, usize)>,
+    /// Any characters at all — whitespace-only strings are NOT the empty
+    /// monoid element: they are pure separators that block boundary merging.
+    nonempty: bool,
+    /// First character is whitespace — blocks merging on the leading edge.
+    leading_ws: bool,
+    /// Last character is whitespace — blocks merging on the trailing edge.
+    trailing_ws: bool,
+}
+
+impl TokenMonoid {
+    fn of(s: &str) -> Self {
+        let mut runs: Vec<(RunKind, usize)> = Vec::new();
+        // Whitespace contributes nothing itself but TERMINATES the open run —
+        // exactly like the reference estimator's flush — so track openness
+        // explicitly instead of inferring it from the last pushed run.
+        let mut open: Option<RunKind> = None;
+        for ch in s.chars() {
+            let kind = if ch.is_alphanumeric() {
+                RunKind::Alnum
+            } else if ch.is_whitespace() {
+                open = None;
+                continue;
+            } else {
+                RunKind::Punct
+            };
+            if open == Some(kind) {
+                if let Some((_, n)) = runs.last_mut() {
+                    *n += 1;
+                }
+            } else {
+                runs.push((kind, 1));
+            }
+            open = Some(kind);
+        }
+        let mut mono = TokenMonoid {
+            nonempty: !s.is_empty(),
+            leading_ws: s.chars().next().is_some_and(|c| c.is_whitespace()),
+            trailing_ws: s.chars().next_back().is_some_and(|c| c.is_whitespace()),
+            ..TokenMonoid::default()
+        };
+        for (i, (kind, len)) in runs.iter().enumerate() {
+            if i == 0 {
+                mono.first = Some((*kind, *len));
+            } else if i == runs.len() - 1 {
+                mono.last = Some((*kind, *len));
+            } else {
+                mono.mid_tokens += kind.cost(*len);
+            }
+        }
+        mono
+    }
+
+    fn cost_of(run: (RunKind, usize)) -> usize {
+        run.0.cost(run.1)
+    }
+
+    fn has_runs(self) -> bool {
+        self.first.is_some()
+    }
+
+    /// Associative exact concatenation, bit-identical to
+    /// `estimate_tokens(a + b)` for ALL strings — verified by exhaustive
+    /// property tests over the run alphabet including whitespace. Boundary
+    /// runs merge only when kinds match AND neither side is separated by
+    /// whitespace; whitespace-only operands act as pure separators.
+    fn concat(self, rhs: Self) -> Self {
+        let (a, b) = (self, rhs);
+        if !a.nonempty {
+            return b;
+        }
+        if !b.nonempty {
+            return a;
+        }
+        if !a.has_runs() {
+            // Whitespace-only `a`: pure leading separator, b's runs intact.
+            let mut out = b;
+            out.leading_ws = true;
+            return out;
+        }
+        if !b.has_runs() {
+            let mut out = a;
+            out.trailing_ws = true;
+            return out;
+        }
+        let a_trail = a.last.or(a.first).expect("string with runs has a trailing run");
+        let b_lead = b.first.expect("string with runs has a leading run");
+        let can_merge = !a.trailing_ws && !b.leading_ws && a_trail.0 == b_lead.0;
+        let (first, mid_tokens, last) = if can_merge {
+            // Boundary merge: the merged run is maximal in the result. Which
+            // boundary positions it occupies depends on whether each side is
+            // a single run (last == None).
+            let merged = (a_trail.0, a_trail.1 + b_lead.1);
+            let a_single = a.last.is_none();
+            let b_single = b.last.is_none();
+            let first = if a_single { Some(merged) } else { a.first };
+            let last = if b_single {
+                if a_single {
+                    // Both single runs: the whole result is the merged run,
+                    // carried in `first` only by invariant.
+                    None
+                } else {
+                    Some(merged)
+                }
+            } else {
+                b.last
+            };
+            let mid = a.mid_tokens
+                + b.mid_tokens
+                + if a_single || b_single { 0 } else { Self::cost_of(merged) };
+            (first, mid, last)
+        } else {
+            // No merge: trailing run of `a` becomes interior unless it is the
+            // result's leading boundary (single-run `a`); symmetric for `b`.
+            let mid = a.mid_tokens
+                + b.mid_tokens
+                + if a.last.is_some() { Self::cost_of(a_trail) } else { 0 }
+                + if b.last.is_some() { Self::cost_of(b_lead) } else { 0 };
+            (a.first, mid, b.last.or(b.first))
+        };
+        TokenMonoid {
+            first,
+            mid_tokens,
+            last,
+            nonempty: true,
+            leading_ws: a.leading_ws,
+            trailing_ws: b.trailing_ws,
+        }
+    }
+
+    fn tokens(self) -> usize {
+        self.first.map_or(0, Self::cost_of) + self.mid_tokens + self.last.map_or(0, Self::cost_of)
+    }
+}
+
+impl<'a> std::iter::FromIterator<&'a str> for TokenMonoid {
+    fn from_iter<I: IntoIterator<Item = &'a str>>(iter: I) -> Self {
+        iter.into_iter().fold(TokenMonoid::default(), |acc, s| acc.concat(TokenMonoid::of(s)))
+    }
+}
+
+/// Fragment monoid memoizer. Envelope fragments (serde punctuation, escaped
+/// entity/category strings) repeat across every trial of a request, so one
+/// small map eliminates all per-trial serialization and allocation.
+#[derive(Default)]
+struct FragCache {
+    monos: std::collections::HashMap<String, TokenMonoid>,
+}
+
+impl FragCache {
+    fn frag(&mut self, s: &str) -> TokenMonoid {
+        if let Some(m) = self.monos.get(s) {
+            return *m;
+        }
+        let m = TokenMonoid::of(s);
+        self.monos.insert(s.to_string(), m);
+        m
+    }
+
+    /// The exact serde_json rendering of one string value, memoized — using
+    /// serde itself keeps escaping byte-identical to whole-envelope
+    /// serialization for arbitrary unicode/control content.
+    fn serde_str(&mut self, s: &str) -> TokenMonoid {
+        let rendered = serde_json::to_string(s).unwrap_or_default();
+        self.frag(&rendered)
+    }
+}
+
+/// One packed candidate's memoized exact item-object monoid. The item JSON
+/// is serialized at most once per request (on first trial), with the
+/// relevance rank it would carry as the next selected item — append-only
+/// selection means that rank is final, so the memo is exact.
+#[derive(Clone, Copy)]
+struct ItemMemo {
+    mono: TokenMonoid,
+}
+
+/// Per-category accumulation: entries sorted by presentation order
+/// (valid_from_epoch asc, fact_id asc) with the exact items-array monoid
+/// refolded on change. Category sizes are bounded by `max_facts_per_entity`
+/// (clamped <= 200), so refolding is constant-work per trial.
+struct CatAcc {
+    entries: Vec<(i64, String, TokenMonoid)>,
+    mono: TokenMonoid,
+    relevance: f64,
+}
+
+impl CatAcc {
+    fn fold_entries(entries: &[(i64, String, TokenMonoid)], frags: &mut FragCache) -> TokenMonoid {
+        let mut body = TokenMonoid::default();
+        for (i, (_, _, mono)) in entries.iter().enumerate() {
+            if i > 0 {
+                body = body.concat(frags.frag(","));
+            }
+            body = body.concat(*mono);
+        }
+        frags.frag("[").concat(body).concat(frags.frag("]"))
+    }
+
+    fn insert(&mut self, epoch: i64, fact_id: &str, memo: ItemMemo, relevance: f64, frags: &mut FragCache) {
+        let pos = self
+            .entries
+            .binary_search_by(|(e, f, _)| e.cmp(&epoch).then(f.as_str().cmp(fact_id)))
+            .unwrap_or_else(|p| p);
+        self.entries.insert(pos, (epoch, fact_id.to_string(), memo.mono));
+        self.relevance += relevance;
+        self.mono = Self::fold_entries(&self.entries, frags);
+    }
+
+    /// Hypothetical items-array monoid with one entry inserted — pure, no
+    /// mutation, exact same fold as `insert` would produce.
+    fn trial_mono(&self, epoch: i64, fact_id: &str, memo: ItemMemo, frags: &mut FragCache) -> TokenMonoid {
+        let pos = self
+            .entries
+            .binary_search_by(|(e, f, _)| e.cmp(&epoch).then(f.as_str().cmp(fact_id)))
+            .unwrap_or_else(|p| p);
+        let n = self.entries.len();
+        let mut body = TokenMonoid::default();
+        for i in 0..=n {
+            let mono = match i.cmp(&pos) {
+                std::cmp::Ordering::Less => self.entries[i].2,
+                std::cmp::Ordering::Equal => memo.mono,
+                std::cmp::Ordering::Greater => self.entries[i - 1].2,
+            };
+            if i > 0 {
+                body = body.concat(frags.frag(","));
+            }
+            body = body.concat(mono);
+        }
+        frags.frag("[").concat(body).concat(frags.frag("]"))
+    }
+
+    fn object_mono(&self, cat: &'static str, frags: &mut FragCache) -> TokenMonoid {
+        cat_object_mono(cat, self.mono, frags)
+    }
+}
+
+fn cat_object_mono(cat: &str, items_mono: TokenMonoid, frags: &mut FragCache) -> TokenMonoid {
+    frags.frag("{\"name\":")
+        .concat(frags.serde_str(cat))
+        .concat(frags.frag(",\"items\":"))
+        .concat(items_mono)
+        .concat(frags.frag("}"))
+}
+
+/// Per-entity accumulation. Only collision-independent state is cached: the
+/// joined categories body. The entity header depends on the global
+/// display-name collision set, so it is folded just-in-time (O(1), all
+/// fragments memoized) — collision flips never invalidate anything.
+struct EntityAcc {
+    entity: String,
+    entity_id: String,
+    cats: std::collections::HashMap<&'static str, CatAcc>,
+    /// Collision-independent joined-categories monoid cache, refreshed on
+    /// every accepted insertion into this entity.
+    cats_joined: TokenMonoid,
+}
+
+impl EntityAcc {
+    /// Category objects joined in final presentation order (relevance desc,
+    /// canonical category order), collision-independent. Bounded by the
+    /// fixed 10-category universe.
+    fn cats_joined_mono(&self, override_cat: Option<(&'static str, TokenMonoid, f64)>, frags: &mut FragCache) -> TokenMonoid {
+        let mut rows: Vec<(f64, &'static str, TokenMonoid)> = Vec::with_capacity(self.cats.len() + 1);
+        for (cat, acc) in &self.cats {
+            if Some(*cat) == override_cat.map(|(c, _, _)| c) {
+                continue;
+            }
+            rows.push((acc.relevance, *cat, acc.object_mono(cat, frags)));
+        }
+        if let Some((cat, mono, relevance)) = override_cat {
+            rows.push((relevance, cat, cat_object_mono(cat, mono, frags)));
+        }
+        rows.sort_by(|a, b| {
+            b.0.total_cmp(&a.0).then(
+                CATEGORY_ORDER.iter().position(|x| *x == a.1).unwrap_or(99)
+                    .cmp(&CATEGORY_ORDER.iter().position(|x| *x == b.1).unwrap_or(99)),
+            )
+        });
+        let mut body = TokenMonoid::default();
+        for (i, (_, _, mono)) in rows.iter().enumerate() {
+            if i > 0 {
+                body = body.concat(frags.frag(","));
+            }
+            body = body.concat(*mono);
+        }
+        body
+    }
+
+    /// Full entity-object monoid under the given display name — exact serde
+    /// layout `{"entity":..,"entity_id":..,"categories":[..]}`.
+    fn envelope_mono(&self, display: &str, cats_joined: TokenMonoid, frags: &mut FragCache) -> TokenMonoid {
+        frags.frag("{\"entity\":")
+            .concat(frags.serde_str(display))
+            .concat(frags.frag(",\"entity_id\":"))
+            .concat(frags.serde_str(&self.entity_id))
+            .concat(frags.frag(",\"categories\":["))
+            .concat(cats_joined)
+            .concat(frags.frag("]}"))
+    }
+}
+
+/// Display-name resolution shared by the incremental fold and the final
+/// renderer: distinct entity ids sharing one display name get the
+/// id-disambiguated label. `extra` layers one hypothetical entity into the
+/// collision set so trial evaluation is exact without mutation.
+fn display_map<'a>(
+    entities: impl Iterator<Item = (&'a str, &'a str)>,
+    extra: Option<(&'a str, &'a str)>,
+) -> std::collections::HashMap<&'a str, String> {
+    let mut name_ids: std::collections::HashMap<&str, std::collections::HashSet<&str>> = std::collections::HashMap::new();
+    for (entity, entity_id) in entities.chain(extra) {
+        name_ids.entry(entity).or_default().insert(entity_id);
+    }
+    let mut out = std::collections::HashMap::new();
+    for (entity, ids) in name_ids {
+        for id in &ids {
+            let display = if ids.len() > 1 { format!("{entity} [{id}]") } else { entity.to_string() };
+            out.insert(*id, display);
+        }
+    }
+    out
 }
 
 /// Render the selected candidates into the final grouped profile structure.
@@ -375,8 +762,10 @@ pub(crate) fn pack_candidates(
         gate_decision: String::new(),
         candidates_total: candidates.len(),
         dropped_by_fact_dedup: 0,
+        dropped_by_duplicate_fact: 0,
         dropped_by_relevance: 0,
         dropped_by_passage_overlap: 0,
+        dropped_by_entity_cap: 0,
         dropped_by_budget: 0,
         items_kept: 0,
         net_new_items_kept: 0,
@@ -451,50 +840,111 @@ pub(crate) fn pack_candidates(
     });
     let max_facts = max_facts_per_entity.clamp(1, 200);
     let mut per_entity: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut seen_fact_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut selected: Vec<&PackItem> = Vec::new();
-    let mut current_tokens = estimate_tokens(&profiles_json(&render_selected(&selected)));
-    // Hoist empty-selection render cost out of the loop; the empty structure
-    // serializes to `[]`, two chars — deterministic baseline.
+    // I5: incremental exact token-accounting state. Active only when a
+    // budget applies; every fragment is memoized, every candidate is
+    // serialized at most once, and no trial ever re-renders the envelope.
+    let accounting = options.token_budget.is_some();
+    let mut frags = FragCache::default();
+    let mut acc_entities: std::collections::HashMap<&str, EntityAcc> = std::collections::HashMap::new();
+    let mut net_new_selected = 0usize;
+    let mut net_new_dropped_by_budget = 0usize;
+
     for cand in &remaining {
-        let count = per_entity.get(cand.entity_id.as_str()).copied().unwrap_or(0);
-        if count >= max_facts {
+        let cand_net_new = is_net_new(cand);
+        // I1 strict evidence-gap ordering: every net-new candidate sorts
+        // strictly before every passage-covered sibling, so once a covered
+        // candidate is reached `net_new_selected` is final. While it is zero
+        // the covered sibling is ineligible outright — it can never ride the
+        // budget into an attached profile carrying zero net-new evidence.
+        if options.evidence_gap_only && !cand_net_new && net_new_selected == 0 {
+            summary.dropped_by_passage_overlap += 1;
             continue;
         }
+        // I4: global fact dedup across entity placements. The global sort
+        // tries the highest-priority placement first; the id enters the seen
+        // set only on acceptance, so a fact skipped here (entity full,
+        // over-budget) can still legitimately appear under another entity.
+        if seen_fact_ids.contains(cand.fact_id.as_str()) {
+            summary.dropped_by_duplicate_fact += 1;
+            continue;
+        }
+        let count = per_entity.get(cand.entity_id.as_str()).copied().unwrap_or(0);
+        if count >= max_facts {
+            summary.dropped_by_entity_cap += 1;
+            continue;
+        }
+        let mut accepted_memo: Option<(ItemMemo, TokenMonoid, f64)> = None;
         if let Some(budget) = options.token_budget {
-            // Fast lower-bound skip: the item's own token cost alone can only
-            // grow inside its entity/category envelope, so when it cannot fit
-            // the remaining budget even envelope-free it never will.
-            let item_lower = estimate_tokens(&item_json(&EntityProfileItem {
+            // Serialize the candidate exactly once, with the relevance rank
+            // it carries as the next selected item — append-only selection
+            // makes that rank final, so the memo is exact.
+            let item_json_once = item_json(&EntityProfileItem {
                 fact_id: cand.fact_id.clone(),
                 subject: cand.subject.clone(),
                 predicate: cand.predicate.clone(),
                 object: cand.object.clone(),
                 valid_from: cand.valid_from.clone(),
                 asserted_at: cand.asserted_at.clone(),
-                relevance_rank: 1,
+                relevance_rank: selected.len() + 1,
                 tags: cand.tags.clone(),
                 citations: cand.citations.clone(),
-            }));
-            if current_tokens + item_lower > budget {
-                summary.dropped_by_budget += 1;
-                continue;
-            }
-            // Transactional whole-item fit check: trial-render the complete
-            // structure with this item added — envelope growth included — and
-            // accept only when the WHOLE rendered JSON stays inside budget.
-            let mut trial = selected.clone();
-            trial.push(cand);
-            let trial_tokens = estimate_tokens(&profiles_json(&render_selected(&trial)));
+            });
+            let memo = ItemMemo { mono: TokenMonoid::of(&item_json_once) };
+            let entity_id = cand.entity_id.as_str();
+            let cat = cand.category;
+            // Hypothetical category state — pure, nothing mutates on trial.
+            let (trial_cat_mono, trial_cat_rel) = match acc_entities.get(entity_id).and_then(|e| e.cats.get(cat)) {
+                Some(acc) => (
+                    acc.trial_mono(cand.valid_from_epoch, &cand.fact_id, memo, &mut frags),
+                    acc.relevance + cand.score,
+                ),
+                None => (
+                    frags.frag("[").concat(memo.mono).concat(frags.frag("]")),
+                    cand.score,
+                ),
+            };
+            let trial_tokens = root_tokens_trial(
+                &acc_entities,
+                (entity_id, cand.entity.as_str(), cat, trial_cat_mono, trial_cat_rel),
+                &mut frags,
+            );
             if trial_tokens > budget {
                 summary.dropped_by_budget += 1;
+                if cand_net_new {
+                    net_new_dropped_by_budget += 1;
+                }
                 continue;
             }
-            selected = trial;
-            current_tokens = trial_tokens;
-        } else {
-            selected.push(cand);
+            accepted_memo = Some((memo, trial_cat_mono, trial_cat_rel));
         }
+        // Accept: apply the insertion to the incremental state.
+        if accounting {
+            let (memo, _, _) = accepted_memo.expect("memo computed whenever accounting runs");
+            let entity_id = cand.entity_id.as_str();
+            let ent = acc_entities.entry(entity_id).or_insert_with(|| EntityAcc {
+                entity: cand.entity.clone(),
+                entity_id: cand.entity_id.clone(),
+                cats: std::collections::HashMap::new(),
+                cats_joined: TokenMonoid::default(),
+            });
+            {
+                let cat_acc = ent.cats.entry(cand.category).or_insert_with(|| CatAcc {
+                    entries: Vec::new(),
+                    mono: TokenMonoid::default(),
+                    relevance: 0.0,
+                });
+                cat_acc.insert(cand.valid_from_epoch, &cand.fact_id, memo, cand.score, &mut frags);
+            }
+            ent.cats_joined = ent.cats_joined_mono(None, &mut frags);
+        }
+        selected.push(cand);
+        seen_fact_ids.insert(cand.fact_id.as_str());
         per_entity.insert(cand.entity_id.as_str(), count + 1);
+        if cand_net_new {
+            net_new_selected += 1;
+        }
     }
 
     let profiles = render_selected(&selected);
@@ -503,6 +953,32 @@ pub(crate) fn pack_candidates(
     summary.serialized_bytes = rendered.len();
     summary.items_kept = selected.len();
     summary.net_new_items_kept = selected.iter().filter(|c| is_net_new(c)).count();
+    if accounting {
+        // I5 agreement proof: the incremental monoid accounting must be
+        // bit-identical to the exact whole-envelope measurement — every
+        // trial decision was made on these numbers.
+        let incremental = root_tokens_trial(&acc_entities, ("", "", "other", TokenMonoid::default(), 0.0), &mut frags);
+        debug_assert_eq!(
+            incremental, summary.estimated_tokens,
+            "incremental monoid accounting diverged from exact envelope measurement"
+        );
+    }
+    // I1 fail-closed guard: with the evidence-gap gate active a profile
+    // carrying zero net-new evidence never attaches, whatever the budget
+    // arithmetic produced. Covered-only selection is already impossible by
+    // the in-loop ordering rule; this guard is the defense-in-depth layer.
+    if options.evidence_gap_only && summary.net_new_items_kept == 0 {
+        summary.estimated_tokens = 0;
+        summary.serialized_bytes = 0;
+        debug_assert_eq!(summary.items_kept, 0, "covered-only selection must be impossible");
+        summary.items_kept = 0;
+        summary.gate_decision = if net_new_dropped_by_budget > 0 {
+            "gated_out_budget".to_string()
+        } else {
+            "gated_out_no_evidence_gap".to_string()
+        };
+        return finish("insufficient_context", Vec::new(), summary);
+    }
     let (status, decision) = if summary.items_kept > 0 {
         ("ok", "attached")
     } else if summary.dropped_by_budget > 0 {
@@ -511,7 +987,69 @@ pub(crate) fn pack_candidates(
         ("insufficient_context", "gated_out_empty")
     };
     summary.gate_decision = decision.to_string();
+    debug_assert!(summary.is_conserved(), "counter conservation violated: {summary:?}");
     finish(status, profiles, summary)
+}
+
+/// Exact root-array token count for the current accumulation state plus one
+/// hypothetical candidate insertion — pure (nothing mutates), so rejected
+/// trials leave no trace. Entity envelopes fold just-in-time from memoized
+/// collision-independent parts; ordering at every level replicates
+/// `render_selected` exactly.
+fn root_tokens_trial(
+    acc_entities: &std::collections::HashMap<&str, EntityAcc>,
+    trial: (&str, &str, &'static str, TokenMonoid, f64),
+    frags: &mut FragCache,
+) -> usize {
+    let (trial_eid, trial_entity, trial_cat, trial_cat_mono, trial_cat_rel) = trial;
+    let has_trial = !trial_eid.is_empty();
+    let displays = display_map(
+        acc_entities.values().map(|e| (e.entity.as_str(), e.entity_id.as_str())),
+        has_trial.then_some((trial_entity, trial_eid)),
+    );
+    let mut rows: Vec<(&str, &str, TokenMonoid)> = Vec::with_capacity(acc_entities.len() + 1);
+    let mut trial_pending = has_trial;
+    for e in acc_entities.values() {
+        let is_target = e.entity_id == trial_eid;
+        let cats_joined = if is_target {
+            trial_pending = false;
+            e.cats_joined_mono(Some((trial_cat, trial_cat_mono, trial_cat_rel)), frags)
+        } else {
+            e.cats_joined
+        };
+        let display = displays.get(e.entity_id.as_str()).cloned().unwrap_or_else(|| e.entity.clone());
+        rows.push((e.entity_id.as_str(), "", e.envelope_mono(&display, cats_joined, frags)));
+    }
+    if trial_pending {
+        // Brand-new entity: the joined categories body is the single trial
+        // category object.
+        let new_ent = EntityAcc {
+            entity: trial_entity.to_string(),
+            entity_id: trial_eid.to_string(),
+            cats: std::collections::HashMap::new(),
+            cats_joined: TokenMonoid::default(),
+        };
+        let cats_joined = cat_object_mono(trial_cat, trial_cat_mono, frags);
+        let display = displays.get(trial_eid).cloned().unwrap_or_else(|| trial_entity.to_string());
+        rows.push((trial_eid, "", new_ent.envelope_mono(&display, cats_joined, frags)));
+    }
+    // Final entity ordering: display name asc, then entity id asc — exactly
+    // the renderer's closing sort.
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    let display_of = |eid: &str| displays.get(eid).cloned().unwrap_or_default();
+    order.sort_by(|a, b| {
+        let da = display_of(rows[*a].0);
+        let db = display_of(rows[*b].0);
+        da.cmp(&db).then(rows[*a].0.cmp(rows[*b].0))
+    });
+    let mut body = TokenMonoid::default();
+    for (i, idx) in order.iter().enumerate() {
+        if i > 0 {
+            body = body.concat(frags.frag(","));
+        }
+        body = body.concat(rows[*idx].2);
+    }
+    frags.frag("[").concat(body).concat(frags.frag("]")).tokens()
 }
 
 #[cfg(test)]
@@ -872,6 +1410,258 @@ mod tests {
     }
 
     #[test]
+    fn monoid_is_bit_identical_to_estimate_tokens_property() {
+        // Exhaustive small-alphabet property: standalone construction,
+        // pairwise concatenation at every split, and associativity on
+        // triples — the algebra the incremental packer relies on.
+        let alphabet = ['a', '!', ' '];
+        let mut strings: Vec<String> = vec![String::new()];
+        for len in 1..=4usize {
+            let mut cur = vec![String::new()];
+            for _ in 0..len {
+                let mut next = Vec::new();
+                for s in &cur {
+                    for c in alphabet {
+                        let mut ns = s.clone();
+                        ns.push(c);
+                        next.push(ns);
+                    }
+                }
+                cur = next;
+            }
+            strings.extend(cur);
+        }
+        for a in &strings {
+            assert_eq!(TokenMonoid::of(a).tokens(), estimate_tokens(a), "standalone {a:?}");
+            for b in &strings {
+                let direct = estimate_tokens(&format!("{a}{b}"));
+                let via = TokenMonoid::of(a).concat(TokenMonoid::of(b)).tokens();
+                assert_eq!(direct, via, "concat {a:?} + {b:?}");
+            }
+        }
+        let tiny: Vec<&String> = strings.iter().filter(|s| s.len() <= 2).collect();
+        for a in &tiny {
+            for b in &tiny {
+                for c in &tiny {
+                    let direct = estimate_tokens(&format!("{a}{b}{c}"));
+                    let left = TokenMonoid::of(a).concat(TokenMonoid::of(b)).concat(TokenMonoid::of(c)).tokens();
+                    let right = TokenMonoid::of(a).concat(TokenMonoid::of(b).concat(TokenMonoid::of(c))).tokens();
+                    assert_eq!(direct, left, "left-assoc {a:?}+{b:?}+{c:?}");
+                    assert_eq!(direct, right, "right-assoc {a:?}+{b:?}+{c:?}");
+                }
+            }
+        }
+        // Multi-byte unicode control: non-ASCII letters join alnum runs.
+        for s in ["héllo wörld", "café!", " test", "\u{1f600} emoji"] {
+            assert_eq!(TokenMonoid::of(s).tokens(), estimate_tokens(s), "unicode standalone {s:?}");
+        }
+    }
+
+    /// Reference whole-envelope trial packer — the pre-I5 quadratic
+    /// implementation preserved verbatim inside the test module as the
+    /// differential oracle. Production must select byte-identically while
+    /// never paying this re-serialization cost.
+    fn reference_pack_selection(
+        remaining: &[PackItem],
+        max_facts: usize,
+        budget: usize,
+        is_net_new: impl Fn(&PackItem) -> bool,
+    ) -> Vec<bool> {
+        let mut per_entity: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut selected: Vec<&PackItem> = Vec::new();
+        let mut accepted = vec![false; remaining.len()];
+        for (idx, cand) in remaining.iter().enumerate() {
+            let count = per_entity.get(cand.entity_id.as_str()).copied().unwrap_or(0);
+            if count >= max_facts {
+                continue;
+            }
+            let mut trial = selected.clone();
+            trial.push(cand);
+            let trial_tokens = estimate_tokens(&profiles_json(&render_selected(&trial)));
+            if trial_tokens > budget {
+                continue;
+            }
+            selected = trial;
+            per_entity.insert(cand.entity_id.as_str(), count + 1);
+            accepted[idx] = true;
+        }
+        let _ = is_net_new;
+        accepted
+    }
+
+    fn differential_packing_matches_reference(
+        query: &str,
+        candidates: Vec<PackItem>,
+        budget: usize,
+    ) {
+        // Production path.
+        let out = pack_candidates(query, "2026-01-15", candidates.clone(), 80, &ProfilePackOptions {
+            token_budget: Some(budget),
+            min_relevance: Some(0.0),
+            ..Default::default()
+        }, true);
+        // Oracle path: same global ordering rules, reference trial packer.
+        let mut remaining = candidates;
+        remaining.retain(|c| c.score >= 0.0);
+        remaining.sort_by(|a, b| {
+            // evidence_gap_only is off and exclude_citations is empty, so
+            // every item is net-new and the net-new sort key is constant.
+            b.score.total_cmp(&a.score)
+                .then(b.valid_from_epoch.cmp(&a.valid_from_epoch))
+                .then(a.fact_id.cmp(&b.fact_id))
+                .then(a.entity_id.cmp(&b.entity_id))
+        });
+        let accepted = reference_pack_selection(&remaining, 200, budget, |_| true);
+        let ref_selected: Vec<&PackItem> = remaining.iter().zip(&accepted).filter(|(_, a)| **a).map(|(c, _)| c).collect();
+        let ref_profiles = render_selected(&ref_selected);
+        let ref_json = profiles_json(&ref_profiles);
+        let prod_json = profiles_json(&out.entity_profiles);
+        assert_eq!(
+            prod_json, ref_json,
+            "packed profiles diverge from reference at budget {budget}\nprod: {prod_json}\nref:  {ref_json}"
+        );
+        let packing = out.packing.as_ref().unwrap();
+        assert_eq!(packing.estimated_tokens, estimate_tokens(&ref_json), "token measurement diverges at budget {budget}");
+        assert_eq!(packing.serialized_bytes, ref_json.len(), "byte measurement diverges at budget {budget}");
+        assert!(packing.is_conserved(), "counter conservation: {packing:?}");
+    }
+
+    fn diverse_candidates() -> Vec<PackItem> {
+        vec![
+            item("f1", "Alice", "e1", "places_travel", "Paris the city of lights", 1.0, 3.0, 100, &["c1", "c1b"]),
+            item("f2", "Alice", "e1", "places_travel", "Berlin with compound nouns", 1.0, 2.9, 99, &["c2"]),
+            item("f3", "Alice", "e1", "activities_hobbies", "oil painting on weekends", 1.0, 2.8, 98, &["c3"]),
+            item("f4", "Bob", "e2", "places_travel", "Rome in springtime", 1.0, 2.7, 97, &["c4"]),
+            item("f5", "Alice", "e1", "work_projects", "the quarterly report", 1.0, 2.6, 96, &["c5"]),
+        ]
+    }
+
+    #[test]
+    fn differential_packing_is_bit_identical_to_reference() {
+        // Single entity, multi-entity, display-name collision, multi-category,
+        // tight budgets, and the 200-candidate high-budget workload.
+        for budget in [1usize, 160, 200, 240, 300, 600, 32_768] {
+            differential_packing_matches_reference(SINGLE_QUERY, diverse_candidates(), budget);
+        }
+        // Display-name collision: two entity ids sharing the name Paris.
+        let collision = vec![
+            item("f1", "Paris", "e-paris-fr", "places_travel", " Seine riverbanks", 1.0, 3.0, 100, &["c1"]),
+            item("f2", "Paris", "e-paris-tx", "places_travel", " the Texas courthouse", 1.0, 2.9, 99, &["c2"]),
+            item("f3", "Paris", "e-paris-fr", "events", " the flood of 1910", 1.0, 2.8, 98, &["c3", "c3b"]),
+        ];
+        for budget in [1usize, 160, 200, 240, 300, 600, 32_768] {
+            differential_packing_matches_reference(SINGLE_QUERY, collision.clone(), budget);
+        }
+        // 200-candidate workload across three entities.
+        let mut big = Vec::new();
+        for i in 0..200usize {
+            let (entity, eid) = match i % 3 {
+                0 => ("Alice", "e1"),
+                1 => ("Bob", "e2"),
+                _ => ("Carol", "e3"),
+            };
+            let cat = CATEGORY_ORDER[i % CATEGORY_ORDER.len()];
+            big.push(item(
+                &format!("f{i}"), entity, eid, cat,
+                &format!("object number {i} with some descriptive text"),
+                1.0, 3.0 - (i as f64) * 0.001, 100 - (i as i64 % 50), &[&format!("citation-{i}")],
+            ));
+        }
+        for budget in [600usize, 32_768] {
+            differential_packing_matches_reference(SINGLE_QUERY, big.clone(), budget);
+        }
+    }
+
+    #[test]
+    fn evidence_gap_covered_sibling_never_attaches_without_net_new() {
+        // I1 exact reproduction: short covered sibling fits the budget, long
+        // net-new item does not — the profile must gate out rather than
+        // attach covered-only content.
+        let list_query = "Which cities has Alice visited?";
+        assert_eq!(crate::search::plan::plan_query(list_query, 3).intent, crate::search::plan::QueryIntent::ListOrCount);
+        let candidates = || vec![
+            item("f-berlin", "Alice", "e1", "places_travel", "Berlin the city with very long descriptive text indeed and an extensive additional recounting of everything that happened during the long winter visit including museums galleries long walks along the river cafes theaters bookshops markets train rides across the sprawling districts and endless conversations about architecture history music and the shifting weather over the course of several unforgettable months spent exploring every corner", 1.0, 3.0, 200, &["c-fresh-long"]),
+            item("f-paris", "Alice", "e1", "places_travel", "Paris", 1.0, 2.9, 100, &["c-covered"]),
+        ];
+        let mk_opts = |budget: usize| ProfilePackOptions {
+            token_budget: Some(budget),
+            evidence_gap_only: true,
+            exclude_citations: vec!["c-covered".to_string()],
+            min_relevance: Some(0.0),
+            ..Default::default()
+        };
+        // Tight budgets: nothing attaches — zero net-new evidence survived.
+        for budget in [1usize, 160, 200, 240] {
+            let out = pack_candidates(list_query, "2026-01-15", candidates(), 80, &mk_opts(budget), true);
+            let p = out.packing.as_ref().unwrap();
+            assert_eq!(out.status, "insufficient_context", "budget {budget}");
+            assert_eq!(p.gate_decision, "gated_out_budget", "budget {budget}: {p:?}");
+            assert_eq!(p.items_kept, 0, "budget {budget}");
+            assert_eq!(p.net_new_items_kept, 0, "budget {budget}");
+            assert!(out.entity_profiles.is_empty(), "budget {budget}");
+            assert_eq!(p.estimated_tokens, 0, "budget {budget}");
+            assert!(p.is_conserved(), "budget {budget}: {p:?}");
+        }
+        // Mid budget: only the net-new item fits — attached with it alone.
+        let mid = pack_candidates(list_query, "2026-01-15", candidates(), 80, &mk_opts(300), true);
+        let mp = mid.packing.as_ref().unwrap();
+        assert_eq!(mp.gate_decision, "attached", "{mp:?}");
+        assert_eq!(mp.net_new_items_kept, 1);
+        // Wide budget: net-new first, then the covered sibling joins it.
+        let wide = pack_candidates(list_query, "2026-01-15", candidates(), 80, &mk_opts(600), true);
+        let wp = wide.packing.as_ref().unwrap();
+        assert_eq!(wp.gate_decision, "attached");
+        assert_eq!(wp.items_kept, 2, "{wp:?}");
+        assert_eq!(wp.net_new_items_kept, 1);
+        assert!(wp.is_conserved());
+    }
+
+    #[test]
+    fn shared_fact_across_entities_dedups_globally() {
+        // I4: one relationship fact surfaced through both matched entities is
+        // emitted once in its highest-priority placement — never consuming
+        // double budget or inflating items_kept.
+        let candidates = vec![
+            item("f-shared", "Charlie", "e-charlie", "people_family", "knows Danielle well", 1.0, 3.0, 100, &["c1"]),
+            item("f-shared", "Danielle", "e-danielle", "people_family", "knows Danielle well", 1.0, 2.9, 100, &["c1"]),
+        ];
+        let out = pack_candidates(SINGLE_QUERY, "2026-01-15", candidates, 80, &ProfilePackOptions {
+            token_budget: Some(600),
+            min_relevance: Some(0.0),
+            ..Default::default()
+        }, true);
+        let p = out.packing.as_ref().unwrap();
+        assert_eq!(p.items_kept, 1, "{p:?}");
+        assert_eq!(p.net_new_items_kept, 1);
+        assert_eq!(p.dropped_by_duplicate_fact, 1);
+        assert!(p.is_conserved(), "{p:?}");
+        // The surviving placement is the higher-scored entity (Charlie).
+        assert_eq!(out.entity_profiles.len(), 1);
+        assert_eq!(out.entity_profiles[0].entity, "Charlie");
+    }
+
+    #[test]
+    fn entity_cap_is_counted_and_conserved() {
+        // I7: two eligible candidates on one entity with cap 1 — the second
+        // lands in dropped_by_entity_cap and conservation stays exact.
+        let candidates = vec![
+            item("f1", "Alice", "e1", "places_travel", "Paris", 1.0, 3.0, 100, &["c1"]),
+            item("f2", "Alice", "e1", "places_travel", "Berlin", 1.0, 2.9, 99, &["c2"]),
+        ];
+        let out = pack_candidates(SINGLE_QUERY, "2026-01-15", candidates, 1, &ProfilePackOptions {
+            token_budget: Some(600),
+            min_relevance: Some(0.0),
+            ..Default::default()
+        }, true);
+        let p = out.packing.as_ref().unwrap();
+        assert_eq!(p.items_kept, 1, "{p:?}");
+        assert_eq!(p.dropped_by_entity_cap, 1, "{p:?}");
+        assert_eq!(p.candidates_total, 2);
+        assert!(p.is_conserved(), "{p:?}");
+    }
+
+
+    #[test]
     fn chronological_ordering_and_category_grouping_survive_packing() {
         let out = pack_candidates(SINGLE_QUERY, "2026-01-15", vec![
             item("f-new", "Alice", "e1", "places_travel", "Berlin", 1.0, 3.0, 200, &["c2"]),
@@ -884,5 +1674,66 @@ mod tests {
         assert_eq!(epochs, vec!["2026-01-01", "2026-01-01"], "same-date fixture control");
         let objects: Vec<&str> = cat.items.iter().map(|i| i.object.as_str()).collect();
         assert_eq!(objects, vec!["Paris", "Berlin"], "epoch 100 precedes epoch 200: {objects:?}");
+    }
+
+    /// I5 latency probe (manual, release mode): 200-candidate workload under
+    /// unlimited vs tight vs maximal budgets. Pre-monoid the maximal-budget
+    /// arm was ~5x the unlimited arm because every candidate trial cloned and
+    /// re-serialized the whole selection; post-monoid all three arms must sit
+    /// in the same band. Run:
+    ///   cargo test --release -p mem-core token_budget_latency_probe -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual latency probe"]
+    fn token_budget_latency_probe() {
+        let candidates: Vec<PackItem> = (0..200)
+            .map(|i| item(
+                &format!("f-{i:03}"), "Alice", "e1", "places_travel",
+                &format!("destination number {i} with enough descriptive detail to mimic a realistic object text"),
+                1.0, 3.0 - i as f64 * 0.001, 100 + i, &["c1"],
+            ))
+            .collect();
+        let mut report = Vec::new();
+        for (label, budget) in [("unlimited", None), ("budget-600", Some(600usize)), ("budget-32768", Some(32_768usize))] {
+            // Warmup, then best-of-15 to damp scheduler noise.
+            for _ in 0..3 {
+                let _ = pack_candidates(SINGLE_QUERY, "2026-01-15", candidates.clone(), 80, &ProfilePackOptions {
+                    token_budget: budget, min_relevance: Some(0.0), ..Default::default()
+                }, true);
+            }
+            let mut best = f64::MAX;
+            let mut total = 0.0;
+            for _ in 0..15 {
+                let t = std::time::Instant::now();
+                let out = pack_candidates(SINGLE_QUERY, "2026-01-15", candidates.clone(), 80, &ProfilePackOptions {
+                    token_budget: budget, min_relevance: Some(0.0), ..Default::default()
+                }, true);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                best = best.min(ms);
+                total += ms;
+                std::hint::black_box(&out);
+            }
+            report.push((label, best, total / 15.0));
+        }
+        // Pre-fix baseline: the quadratic whole-envelope reference trial
+        // packer over the same 200-candidate workload at budget 32768.
+        let remaining: Vec<PackItem> = candidates.clone();
+        let mut best_ref = f64::MAX;
+        let mut total_ref = 0.0;
+        for _ in 0..15 {
+            let t = std::time::Instant::now();
+            let accepted = reference_pack_selection(&remaining, 80, 32_768, |_| true);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            best_ref = best_ref.min(ms);
+            total_ref += ms;
+            std::hint::black_box(&accepted);
+        }
+        println!("\nI5 200-candidate packing latency (release, best/mean of 15):");
+        for (label, best, mean) in &report {
+            println!("  {label:<14} best {best:>7.2} ms   mean {mean:>7.2} ms");
+        }
+        println!("  {:<14} best {:>7.2} ms   mean {:>7.2} ms   (pre-fix quadratic reference, budget 32768)",
+            "reference", best_ref, total_ref / 15.0);
+        let monoid_32768 = report.iter().find(|(l, _, _)| *l == "budget-32768").map(|(_, b, _)| *b).unwrap_or(1.0);
+        println!("  speedup at budget 32768: {:.1}x", best_ref / monoid_32768.max(0.001));
     }
 }
