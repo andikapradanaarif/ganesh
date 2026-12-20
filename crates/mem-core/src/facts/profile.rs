@@ -17,6 +17,10 @@ type ScoredProfileFact = (f64, FactRow, Vec<String>, String, usize);
 /// (fact with caller-visible tags, citations, asserted_at, visible semantic
 /// text when it differs from the stored embedding's durable tag union)
 type DedupedProfileFact = (FactRow, Vec<String>, String, Option<String>);
+/// Tuple returned by [`ProfileSnapshot::resolve_rows`]: visible entities,
+/// entity-linked fact ids, display names, and the truth-resolved fact rows
+/// shared verbatim by the legacy and packed presentation paths.
+type ResolvedProfileRows = (Vec<EntityRow>, HashMap<String, Vec<String>>, HashMap<String, String>, Vec<DedupedProfileFact>);
 type CategoryFacts = HashMap<&'static str, Vec<ScoredProfileFact>>;
 
 /// SQLite's bound-parameter limit is 999 in modern builds; chunk well below
@@ -60,6 +64,10 @@ pub struct EntityProfileResponse {
     pub query: String,
     pub entity_profiles: Vec<EntityProfile>,
     pub effective_time: String,
+    /// Present exactly when the caller requested packing/gating options;
+    /// omitted entirely on the wire for legacy unpacked callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packing: Option<super::pack::ProfilePackingSummary>,
 }
 
 fn invalid_profile(detail: String) -> StoreError {
@@ -310,6 +318,7 @@ fn insufficient(query: &str, as_of: &str) -> EntityProfileResponse {
         query: query.to_string(),
         entity_profiles: Vec::new(),
         effective_time: as_of.to_string(),
+        packing: None,
     }
 }
 
@@ -447,10 +456,35 @@ pub fn profile_snapshot(
 }
 
 impl ProfileSnapshot {
-    pub fn rank(mut self, max_facts_per_entity: usize) -> EntityProfileResponse {
-        // Off-lock truth resolution over the pre-acquired SQL snapshot, then
-        // the exact visibility/matching/assembly sequence the constructor
-        // historically ran under the lock.
+    /// Legacy unpacked ranking: byte-identical to the historical response,
+    /// `packing` omitted. Delegates to `rank_packed` with default (inactive)
+    /// options — one resolution path, two presentations.
+    pub fn rank(self, max_facts_per_entity: usize) -> EntityProfileResponse {
+        self.rank_packed(max_facts_per_entity, &super::pack::ProfilePackOptions::default())
+    }
+
+    /// Ranking entrypoint with packing/gating options. Inactive options take
+    /// the exact legacy assembly path with `packing: None`; active options
+    /// run the deterministic 3-stage packer in `facts::pack`.
+    pub fn rank_packed(self, max_facts_per_entity: usize, options: &super::pack::ProfilePackOptions) -> EntityProfileResponse {
+        if let Some(decision) = super::pack::presql_gate_decision(&self.query, options) {
+            return super::pack::gated_pack_response(&self.query, &self.as_of, decision, options.token_budget);
+        }
+        let query = self.query.clone();
+        let as_of = self.as_of.clone();
+        let Some((entities, linked, names, rows)) = self.resolve_rows() else {
+            return insufficient(&query, &as_of);
+        };
+        if !options.is_active() {
+            return rank_profiles_assembled(&query, &as_of, entities, linked, names, rows, max_facts_per_entity);
+        }
+        rank_profiles_packed(&query, &as_of, entities, linked, names, rows, max_facts_per_entity, options)
+    }
+
+    /// Off-lock truth resolution over the pre-acquired SQL snapshot, then the
+    /// exact visibility/matching sequence the constructor historically ran
+    /// under the lock. Shared verbatim by the legacy and packed presentations.
+    fn resolve_rows(mut self) -> Option<ResolvedProfileRows> {
         let component_eligible = super::truth::EligibleEdgeSnapshot::from_component(
             &self.edge_snapshot.graph,
             &self.component_edges,
@@ -461,7 +495,7 @@ impl ProfileSnapshot {
             &component_eligible, &self.closure_artifacts, self.scans_after_sql,
         ) {
             Ok(truth) => truth,
-            Err(_) => return insufficient(&self.query, &self.as_of),
+            Err(_) => return None,
         };
         let assertion_readout = truth.readout;
         let resolved = truth.beliefs;
@@ -543,7 +577,7 @@ impl ProfileSnapshot {
                 &subject, &row.0.predicate, &row.0.object_text, &object_entity, &tags,
             ));
         }
-        rank_profiles_assembled(&self.query, &self.as_of, entities, linked, self.names.clone(), rows, max_facts_per_entity)
+        Some((entities, linked, self.names.clone(), rows))
     }
 }
 
@@ -552,81 +586,14 @@ fn rank_profiles_assembled(query: &str, as_of: &str, entities: Vec<EntityRow>, l
     if rows.is_empty() || entities.is_empty() { return insufficient(query, as_of); }
     let qwords = norm_words(query);
     let qvec = crate::embed::embed_query(query);
-    // Embed every withdrawn-tag visible semantic text once for the whole
-    // snapshot rather than per entity: the same fact can appear in several
-    // linked profiles, and inference cost must never multiply with fan-out.
-    let mut visible_vectors: HashMap<String, Vec<f32>> = HashMap::new();
-    if qvec.is_some() {
-        let texts: Vec<(&str, &str)> = rows.iter().filter_map(|r| r.3.as_deref().map(|t| (r.0.fact_id.as_str(), t))).collect();
-        let batch: Vec<String> = texts.iter().map(|(_, t)| t.to_string()).collect();
-        if let Some(vectors) = super::cache::cached_projected_fact_embeddings(&batch) {
-            if vectors.len() == texts.len() {
-                for ((fact_id, _), vector) in texts.iter().zip(vectors) {
-                    visible_vectors.insert(fact_id.to_string(), vector);
-                }
-            }
-        }
-    }
+    let visible_vectors = embed_visible_semantics(&rows, &qvec);
     let max_facts = max_facts_per_entity.clamp(1, 200);
     let mut profiles = Vec::new();
 
     for primary in &entities {
         let mut idset = HashSet::from([primary.id.as_str()]);
         idset.extend(linked.get(&primary.id).into_iter().flatten().map(String::as_str));
-        let mut by_category: HashMap<&'static str, HashMap<String, DedupedProfileFact>> = HashMap::new();
-        for (fact, citations, asserted_at, visible_semantic) in &rows {
-            let matched = idset.contains(fact.subject_entity_id.as_str())
-                || fact.object_entity_id.as_deref().is_some_and(|id| idset.contains(id));
-            if !matched {
-                continue;
-            }
-            let category = category_for(fact);
-            // Deduplication identity uses canonical object identity: resolved
-            // entities with identical display text (Paris, France versus
-            // Paris, Texas) are different memories and never merge. Episodes
-            // are countable occurrences: valid time is part of episodic
-            // identity, so two different-dated visits to the same place stay
-            // distinct while reinforcements of one occurrence still fold.
-            let episodic_time = if fact.semantics() == "episode" { fact.valid_from.as_str() } else { "" };
-            let key = format!(
-                "{}|{}|{}|{}|{}|{}",
-                category,
-                fact.subject_entity_id,
-                if negative_predicate_polarity(&fact.predicate) { "negative" } else { "positive" },
-                fact.predicate,
-                object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
-                episodic_time,
-            );
-            let entry = by_category.entry(category).or_default();
-            entry
-                .entry(key)
-                .and_modify(|(old, old_cites, old_asserted, old_semantic)| {
-                    if fact.valid_from_epoch > old.valid_from_epoch {
-                        *old_semantic = visible_semantic.clone();
-                        let mut merged = old_cites.clone();
-                        for token in citations {
-                            if !merged.contains(token) {
-                                merged.push(token.clone());
-                            }
-                        }
-                        *old = fact.clone();
-                        *old_cites = merged;
-                        if asserted_at.as_str() > old_asserted.as_str() {
-                            *old_asserted = asserted_at.clone();
-                        }
-                    } else {
-                        for token in citations {
-                            if !old_cites.contains(token) {
-                                old_cites.push(token.clone());
-                            }
-                        }
-                        if asserted_at.as_str() > old_asserted.as_str() {
-                            *old_asserted = asserted_at.clone();
-                        }
-                    }
-                })
-                .or_insert_with(|| (fact.clone(), citations.clone(), asserted_at.clone(), visible_semantic.clone()));
-        }
+        let by_category = dedup_facts_for_entity(&rows, &idset);
 
         // Apply the caller's bound per entity, not per category. Query-relevant
         // and recent facts win globally, then presentation regroups them by
@@ -634,24 +601,7 @@ fn rank_profiles_assembled(query: &str, as_of: &str, entities: Vec<EntityRow>, l
         let mut scored: Vec<(f64, &'static str, FactRow, Vec<String>, String)> = Vec::new();
         for (name, facts) in by_category {
             for (fact, citations, asserted_at, visible_semantic) in facts.into_values() {
-                let mut words = norm_words(&fact.predicate.replace('_', " "));
-                words.extend(norm_words(&fact.object_text));
-                words.extend(fact.tags.iter().cloned());
-                let lexical = words.intersection(&qwords).count() as f64;
-                let dense = match visible_semantic {
-                    // Withdrawn-tag row: the stored union vector is never
-                    // consulted; only the caller-visible embedding counts.
-                    Some(_) => qvec
-                        .as_deref()
-                        .zip(visible_vectors.get(&fact.fact_id))
-                        .map(|(qv, vector)| crate::embed::dot(qv, vector).max(0.0) as f64 * 6.0)
-                        .unwrap_or(0.0),
-                    None => qvec
-                        .as_deref()
-                        .zip(fact.embedding.as_deref())
-                        .map(|(qv, blob)| crate::embed::dot_le_bytes(qv, blob).max(0.0) as f64 * 6.0)
-                        .unwrap_or(0.0),
-                };
+                let (lexical, dense) = score_candidate(&fact, &visible_semantic, &qwords, &qvec, &visible_vectors);
                 scored.push((lexical + dense, name, fact, citations, asserted_at));
             }
         }
@@ -715,5 +665,167 @@ fn rank_profiles_assembled(query: &str, as_of: &str, entities: Vec<EntityRow>, l
         query: query.to_string(),
         entity_profiles: profiles,
         effective_time: as_of.to_string(),
+        packing: None,
     }
+}
+
+/// Embed every withdrawn-tag visible semantic text once for the whole
+/// snapshot rather than per entity: the same fact can appear in several
+/// linked profiles, and inference cost must never multiply with fan-out.
+fn embed_visible_semantics(rows: &[DedupedProfileFact], qvec: &Option<Vec<f32>>) -> HashMap<String, Vec<f32>> {
+    let mut visible_vectors: HashMap<String, Vec<f32>> = HashMap::new();
+    if qvec.is_some() {
+        let texts: Vec<(&str, &str)> = rows.iter().filter_map(|r| r.3.as_deref().map(|t| (r.0.fact_id.as_str(), t))).collect();
+        let batch: Vec<String> = texts.iter().map(|(_, t)| t.to_string()).collect();
+        if let Some(vectors) = super::cache::cached_projected_fact_embeddings(&batch) {
+            if vectors.len() == texts.len() {
+                for ((fact_id, _), vector) in texts.iter().zip(vectors) {
+                    visible_vectors.insert(fact_id.to_string(), vector);
+                }
+            }
+        }
+    }
+    visible_vectors
+}
+
+/// The lexical/dense relevance components for one deduped fact. Lexical is
+/// the query-term overlap count over predicate/object/tags; dense is the
+/// embedder cosine scaled by 6.0, strictly over the caller-visible embedding
+/// for withdrawn-tag rows and the stored union vector otherwise.
+fn score_candidate(
+    fact: &FactRow,
+    visible_semantic: &Option<String>,
+    qwords: &HashSet<String>,
+    qvec: &Option<Vec<f32>>,
+    visible_vectors: &HashMap<String, Vec<f32>>,
+) -> (f64, f64) {
+    let mut words = norm_words(&fact.predicate.replace('_', " "));
+    words.extend(norm_words(&fact.object_text));
+    words.extend(fact.tags.iter().cloned());
+    let lexical = words.intersection(qwords).count() as f64;
+    let dense = match visible_semantic {
+        // Withdrawn-tag row: the stored union vector is never
+        // consulted; only the caller-visible embedding counts.
+        Some(_) => qvec
+            .as_deref()
+            .zip(visible_vectors.get(&fact.fact_id))
+            .map(|(qv, vector)| crate::embed::dot(qv, vector).max(0.0) as f64 * 6.0)
+            .unwrap_or(0.0),
+        None => qvec
+            .as_deref()
+            .zip(fact.embedding.as_deref())
+            .map(|(qv, blob)| crate::embed::dot_le_bytes(qv, blob).max(0.0) as f64 * 6.0)
+            .unwrap_or(0.0),
+    };
+    (lexical, dense)
+}
+
+/// Citation-preserving near-duplicate merging for one entity's matched rows,
+/// keyed by canonical object identity: resolved entities with identical
+/// display text (Paris, France versus Paris, Texas) are different memories
+/// and never merge. Episodes are countable occurrences: valid time is part of
+/// episodic identity, so two different-dated visits to the same place stay
+/// distinct while reinforcements of one occurrence still fold. Shared
+/// verbatim by the legacy and packed presentations.
+fn dedup_facts_for_entity(rows: &[DedupedProfileFact], idset: &HashSet<&str>) -> HashMap<&'static str, HashMap<String, DedupedProfileFact>> {
+    let mut by_category: HashMap<&'static str, HashMap<String, DedupedProfileFact>> = HashMap::new();
+    for (fact, citations, asserted_at, visible_semantic) in rows {
+        let matched = idset.contains(fact.subject_entity_id.as_str())
+            || fact.object_entity_id.as_deref().is_some_and(|id| idset.contains(id));
+        if !matched {
+            continue;
+        }
+        let category = category_for(fact);
+        let episodic_time = if fact.semantics() == "episode" { fact.valid_from.as_str() } else { "" };
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            category,
+            fact.subject_entity_id,
+            if negative_predicate_polarity(&fact.predicate) { "negative" } else { "positive" },
+            fact.predicate,
+            object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
+            episodic_time,
+        );
+        let entry = by_category.entry(category).or_default();
+        entry
+            .entry(key)
+            .and_modify(|(old, old_cites, old_asserted, old_semantic)| {
+                if fact.valid_from_epoch > old.valid_from_epoch {
+                    *old_semantic = visible_semantic.clone();
+                    let mut merged = old_cites.clone();
+                    for token in citations {
+                        if !merged.contains(token) {
+                            merged.push(token.clone());
+                        }
+                    }
+                    *old = fact.clone();
+                    *old_cites = merged;
+                    if asserted_at.as_str() > old_asserted.as_str() {
+                        *old_asserted = asserted_at.clone();
+                    }
+                } else {
+                    for token in citations {
+                        if !old_cites.contains(token) {
+                            old_cites.push(token.clone());
+                        }
+                    }
+                    if asserted_at.as_str() > old_asserted.as_str() {
+                        *old_asserted = asserted_at.clone();
+                    }
+                }
+            })
+            .or_insert_with(|| (fact.clone(), citations.clone(), asserted_at.clone(), visible_semantic.clone()));
+    }
+    by_category
+}
+
+/// The packed presentation: per-entity deduped candidates are scored exactly
+/// as in the legacy path, then handed whole to the deterministic 3-stage
+/// packer — never re-resolved, never truncated mid-item.
+#[allow(clippy::too_many_arguments)]
+fn rank_profiles_packed(
+    query: &str,
+    as_of: &str,
+    entities: Vec<EntityRow>,
+    linked: HashMap<String, Vec<String>>,
+    names: HashMap<String, String>,
+    rows: Vec<DedupedProfileFact>,
+    max_facts_per_entity: usize,
+    options: &super::pack::ProfilePackOptions,
+) -> EntityProfileResponse {
+    if rows.is_empty() || entities.is_empty() {
+        return super::pack::pack_candidates(query, as_of, Vec::new(), max_facts_per_entity, options, false);
+    }
+    let qwords = norm_words(query);
+    let qvec = crate::embed::embed_query(query);
+    let visible_vectors = embed_visible_semantics(&rows, &qvec);
+    let mut candidates: Vec<super::pack::PackItem> = Vec::new();
+    for primary in &entities {
+        let mut idset = HashSet::from([primary.id.as_str()]);
+        idset.extend(linked.get(&primary.id).into_iter().flatten().map(String::as_str));
+        let by_category = dedup_facts_for_entity(&rows, &idset);
+        for (category, facts) in by_category {
+            for (fact, citations, asserted_at, visible_semantic) in facts.into_values() {
+                let (lexical, dense) = score_candidate(&fact, &visible_semantic, &qwords, &qvec, &visible_vectors);
+                candidates.push(super::pack::PackItem {
+                    entity: primary.name.clone(),
+                    entity_id: primary.id.clone(),
+                    category,
+                    score: lexical + dense,
+                    lexical,
+                    dense,
+                    fact_id: fact.fact_id.clone(),
+                    subject: names.get(&fact.subject_entity_id).cloned().unwrap_or_else(|| fact.subject_entity_id.clone()),
+                    predicate: fact.predicate.clone(),
+                    object: fact.object_text.clone(),
+                    valid_from: fact.valid_from.clone(),
+                    valid_from_epoch: fact.valid_from_epoch,
+                    asserted_at,
+                    tags: fact.tags.clone(),
+                    citations,
+                });
+            }
+        }
+    }
+    super::pack::pack_candidates(query, as_of, candidates, max_facts_per_entity, options, qvec.is_some())
 }

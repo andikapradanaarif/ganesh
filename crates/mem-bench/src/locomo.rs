@@ -71,7 +71,7 @@ fn restore_sqlite_cache(src: &std::path::Path, dst: &std::path::Path, expected_r
 }
 
 /// "1:56 pm on 8 May, 2023" -> "2023-05-08"
-fn normalize_date(s: &str) -> String {
+pub(crate) fn normalize_date(s: &str) -> String {
     let months = [("january", "01"), ("february", "02"), ("march", "03"), ("april", "04"), ("may", "05"), ("june", "06"), ("july", "07"), ("august", "08"), ("september", "09"), ("october", "10"), ("november", "11"), ("december", "12")];
     let low = s.to_lowercase();
     let toks: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
@@ -954,6 +954,7 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
             // construction because each component is timed separately.
             let retr = benchutil::consolidated_retrieval(
                 &server.rest, &mut question_caches[qi], m2.consolidate_profile == "facts", question, top_k, Some(&max_date), &mut d.profile_compaction,
+                &m2.profile_packing, m2.profile_token_budget,
             );
             let bundle_ms = retr.bundle_ms;
             d.conv_lat.push(retr.passage_ms);

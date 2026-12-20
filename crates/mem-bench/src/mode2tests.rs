@@ -659,3 +659,68 @@ mod header_tests {
     }
 
 }
+
+    // ---- M4-A: profile packing CLI validation + provenance sensitivity ----
+
+    #[test]
+    fn profile_token_budget_cli_validation() {
+        let mut c = cfg();
+        // Range enforcement: above 4096 is a usage error.
+        c.profile_token_budget = Some(4097);
+        let err = validate_config(&c, "").unwrap_err();
+        assert!(err.contains("--profile-token-budget"), "{err}");
+        // Boundary values are valid; zero is a meaningful ablation arm.
+        c.profile_token_budget = Some(4096);
+        assert_eq!(validate_config(&c, "").unwrap().profile_token_budget, 4096);
+        c.profile_token_budget = Some(0);
+        assert_eq!(validate_config(&c, "").unwrap().profile_token_budget, 0);
+        // Unset defaults to 600.
+        c.profile_token_budget = None;
+        assert_eq!(validate_config(&c, "").unwrap().profile_token_budget, 600);
+    }
+
+    #[test]
+    fn profile_packing_cli_validation() {
+        let mut c = cfg();
+        c.profile_packing = "garbage".into();
+        let err = validate_config(&c, "").unwrap_err();
+        assert!(err.contains("--profile-packing"), "{err}");
+        c.profile_packing = "legacy".into();
+        assert_eq!(validate_config(&c, "").unwrap().profile_packing, "legacy");
+        c.profile_packing = String::new();
+        assert_eq!(validate_config(&c, "").unwrap().profile_packing, "core", "default packing is core");
+    }
+
+    #[test]
+    fn profile_flags_parse_as_mode2_flags() {
+        let mut c = cfg();
+        let args = vec!["--profile-token-budget".to_string(), "300".to_string(), "--profile-packing".to_string(), "legacy".to_string()];
+        assert_eq!(parse_flag(&mut c, &args, 0).unwrap(), Some(2));
+        assert_eq!(c.profile_token_budget, Some(300));
+        assert_eq!(parse_flag(&mut c, &args, 2).unwrap(), Some(2));
+        assert_eq!(c.profile_packing, "legacy");
+        // Malformed numeric input fails cleanly.
+        let bad = vec!["--profile-token-budget".to_string(), "abc".to_string()];
+        assert!(parse_flag(&mut c, &bad, 0).is_err());
+    }
+
+    #[test]
+    fn provenance_fingerprint_reacts_to_budget_and_packing_mode() {
+        let rt = validate_config(&cfg(), "some-cache").unwrap();
+        let base = crate::checkpoint::fingerprint("locomo", 3, &rt, "data");
+        // Budget change 600 -> 300: disjoint checkpoint namespace.
+        let mut c300 = cfg();
+        c300.profile_token_budget = Some(300);
+        let rt300 = validate_config(&c300, "some-cache").unwrap();
+        let fp300 = crate::checkpoint::fingerprint("locomo", 3, &rt300, "data");
+        assert_ne!(base, fp300, "--resume-qa must never silently reuse checkpoints across budgets");
+        // Packing mode change core -> legacy: disjoint namespace.
+        let mut clegacy = cfg();
+        clegacy.profile_packing = "legacy".into();
+        let rtlegacy = validate_config(&clegacy, "some-cache").unwrap();
+        let fplegacy = crate::checkpoint::fingerprint("locomo", 3, &rtlegacy, "data");
+        assert_ne!(base, fplegacy, "--resume-qa must never silently reuse checkpoints across packing modes");
+        // Same config twice: stable fingerprint.
+        let rt2 = validate_config(&cfg(), "some-cache").unwrap();
+        assert_eq!(base, crate::checkpoint::fingerprint("locomo", 3, &rt2, "data"));
+    }
