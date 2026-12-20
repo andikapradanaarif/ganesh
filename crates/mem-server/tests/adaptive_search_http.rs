@@ -15,6 +15,18 @@ fn workspace_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
+/// Neural-dependent scenarios (semantic multi-hop intent classification,
+/// cross-encoder decoy disqualification, QA verification) behave differently
+/// on the degraded fresh-clone path by design, exactly like the mem-core
+/// `adaptive_models` integration tests — so they skip unless the gitignored
+/// ONNX weights are present on disk.
+fn models_present() -> bool {
+    let root = workspace_root();
+    ["embedder-model", "reranker-model", "qa-verifier-model"]
+        .iter()
+        .all(|d| root.join("fixtures").join(d).join("model-int8.onnx").exists())
+}
+
 fn entry(revision: &str, article: &str, project: &str) -> ManifestEntry {
     ManifestEntry {
         article_id: article.into(), title: article.into(), pageid: 0,
@@ -397,6 +409,10 @@ fn legacy_default_response_is_byte_identical() {
 
 #[test]
 fn l4_entity_chain_bridges_across_sessions_http() {
+    if !models_present() {
+        eprintln!("ONNX weights unavailable — skipping neural-dependent scenario");
+        return;
+    }
     let (server, _tmp) = boot_chain("alpha", "2025-01-01", false);
     let rest = server.rest.clone();
     let (st, resp) = post(&rest, "/v1/search", "key-alpha", chain_query());
@@ -440,6 +456,10 @@ fn oracle_shape(resp: &Value) -> Value {
 
 #[test]
 fn restricted_linking_fact_is_oracle_free_over_http() {
+    if !models_present() {
+        eprintln!("ONNX weights unavailable — skipping neural-dependent scenario");
+        return;
+    }
     // Baseline: the linking fact exists in alpha — positive control that
     // the bridge fires when everything is visible.
     let (visible_server, _t0) = boot_chain("alpha", "2025-01-01", false);
@@ -575,6 +595,10 @@ fn rest_mcp_adaptive_parity() {
 // -------------------------------------------------------------------
 #[test]
 fn adversarial_decoy_never_certifies_at_l1_over_http() {
+    if !models_present() {
+        eprintln!("ONNX weights unavailable — skipping neural-dependent scenario");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("k1.db");
     let policy = policy_file(dir.path());
