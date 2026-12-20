@@ -214,6 +214,11 @@ pub struct Store {
     /// parallel tests, unlike a process-global atomic. Test-only
     /// observability — never read on production paths.
     pub(crate) all_revision_meta_calls: std::cell::Cell<usize>,
+    /// Exact SQL-operation counter for the targeted citation paths (H2/H3):
+    /// incremented on every query `is_superseded_unscoped` and
+    /// `TargetedSupportEval` execute, so tests assert deterministic operation
+    /// bounds instead of timing shapes.
+    pub(crate) citation_targeted_sql_ops: std::cell::Cell<usize>,
     pub(crate) slot_metadata_scans: std::cell::Cell<usize>,
     /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
     pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,

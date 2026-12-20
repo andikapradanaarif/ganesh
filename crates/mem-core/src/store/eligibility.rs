@@ -232,123 +232,153 @@ pub(crate) fn revision_meta_one(store: &Store, revision: &str) -> Result<Option<
 }
 
 
-/// Targeted supersession test for citation opens (F9): whether `target` is
-/// superseded under the unscoped (broad-read) rule, computed by walking
-/// REVERSE supersedes edges from the target instead of scanning every
-/// revision in the store. Exactly mirrors the forward chain semantics of
-/// `eligibility_compute` at query_scope = "":
-///
-/// - Forward: every visible+temporal live revision is a chain head; the walk
-///   crosses link X->Y only when `supersedes_in_scope(X, "")` holds (full
-///   mode or unscoped partial), marking every reached target. Intermediates
-///   propagate linkage whether or not they are themselves visible or even
-///   live (tombstones carry the chain across deletions).
-/// - Reverse: a node is superseded iff some reverse chain reaches a live,
-///   caller-visible revision across in-scope links. Because citation opens
-///   always evaluate at as_of = None, temporal admission is trivially true
-///   and visibility is the only head gate — matching the unfiltered head set
-///   exactly. Cycle safety comes from the visited set; self/mutual cycles
-///   mark their members exactly as the forward walk does because the target
-///   itself is never pre-seeded into the visited set.
-pub(crate) fn is_superseded_unscoped(store: &Store, target: &str, projects: &[String]) -> Result<bool, StoreError> {
-    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut stack: Vec<String> = vec![target.to_string()];
-    while let Some(node) = stack.pop() {
-        // Reverse edges authored by live revisions.
-        let live_children: Vec<String> = {
-            let mut stmt = store
-                .conn
-                .prepare("SELECT revision FROM revisions WHERE supersedes = ?1")?;
-            let rows = stmt.query_map(params![node], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        for child in live_children {
-            if !visited.insert(child.clone()) {
-                continue;
-            }
-            let Some(meta) = revision_meta_one(store, &child)? else { continue };
-            if !supersedes_in_scope(&meta, "") {
-                continue;
-            }
-            if visible_to(store, &meta, projects)? {
-                return Ok(true);
-            }
-            stack.push(child);
-        }
-        // Reverse edges carried by deletion tombstones: never heads (a
-        // tombstone is not a live revision), but valid linkage across the gap.
-        let tomb_children: Vec<(String, String, String)> = {
-            let mut stmt = store
-                .conn
-                .prepare("SELECT revision, supersede_mode, scope FROM revision_tombstones WHERE supersedes = ?1")?;
-            let rows = stmt.query_map(params![node], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        for (child, mode, scope) in tomb_children {
-            if !visited.insert(child.clone()) {
-                continue;
-            }
-            let tomb_meta = RevisionMeta {
-                revision: child.clone(),
-                article_id: String::new(),
-                effective_from: None,
-                effective_until: None,
-                occurred_at: None,
-                author: String::new(),
-                source_type: String::new(),
-                project: String::new(),
-                scope,
-                authority: 0,
-                supersedes: Some(node.clone()),
-                supersede_mode: mode,
-                claim_key: String::new(),
-                audience: String::new(),
-            };
-            if !supersedes_in_scope(&tomb_meta, "") {
-                continue;
-            }
-            stack.push(child);
-        }
-    }
-    Ok(false)
+/// Effective granting projects for visibility evaluation (H2): the caller's
+/// sorted+deduplicated projects plus `"public"` — exactly the granting-source
+/// domain `visible_to` evaluates, where a public revision or audience grant
+/// is visible to every caller regardless of its credentialed projects.
+pub(crate) fn effective_grant_projects(projects: &[String]) -> Vec<String> {
+    let mut v = projects.to_vec();
+    v.push("public".to_string());
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Grant-count safety bound for the targeted SQL paths: numbered parameters
+/// must stay far below SQLite's 999-variable ceiling, and past 100 granting
+/// projects the bulk analysis wins on constant factors anyway — so the
+/// targeted helpers return `Ok(None)` and the citation path falls back
+/// cleanly to `eligibility_analysis` with an identical decision.
+const TARGETED_GRANT_LIMIT: usize = 100;
+
+/// The exact visibility rule of `visible_to` as a SQL fragment over a
+/// `revisions` row aliased `r_alias`, with `grant_ph` the comma-separated
+/// numbered placeholders binding the effective grant projects. A revision is
+/// visible when ANY granting source exists without a matching revocation —
+/// keyed per granting project, exactly as in `visible_to`: the project arm
+/// revokes on the revision's own project, the audience arm on the granting
+/// audience project.
+fn visibility_sql_fragment(r_alias: &str, grant_ph: &str) -> String {
+    // Single-line construction: Rust's `\\` string continuation strips
+    // leading whitespace, which once fused `a` and `WHERE` into a syntax
+    // error — keep every token boundary explicit instead.
+    "(({r}.project IN ({g}) AND NOT EXISTS (SELECT 1 FROM revocations v WHERE v.revision = {r}.revision AND v.project = {r}.project)) OR EXISTS (SELECT 1 FROM revision_audiences a WHERE a.revision = {r}.revision AND a.project IN ({g}) AND NOT EXISTS (SELECT 1 FROM revocations v WHERE v.revision = {r}.revision AND v.project = a.project)))"
+        .replace("{r}", r_alias)
+        .replace("{g}", grant_ph)
 }
 
 
-/// Targeted support-grounding evaluation for citation opens (F9): the exact
+fn bump_sql_ops(store: &Store) {
+    store.citation_targeted_sql_ops.set(store.citation_targeted_sql_ops.get() + 1);
+}
+
+/// The direct 4-arm reverse-supersession recursive CTE body (H2/H3), shared
+/// verbatim by the single-target probe and the batched cone evaluation.
+/// NEVER wrap `revisions UNION ALL revision_tombstones` in an `edges` CTE —
+/// SQLite materializes that with a full `SCAN revisions`, while this direct
+/// shape runs a `CO-ROUTINE` whose every arm is an index seek on
+/// `idx_revisions_supersedes` / `idx_tombstones_supersedes`. Edge filter:
+/// `supersede_mode = 'full' OR scope = ''` is exactly
+/// `supersedes_in_scope_parts(mode, scope, "")` — the unscoped-read rule.
+/// Tombstone rows participate only where no live revision carries the same
+/// id — a live row wins linkage and is the only possible visible head,
+/// matching the legacy per-node walk bit-for-bit.
+fn reverse_chain_cte(chain: &str, seed_tail: &str, with_parent: bool) -> String {
+    // Column lists: the cone evaluation carries each node's own supersession
+    // target as `parent` (unique per node — out-degree <= 1); the single
+    // probe needs only the node id.
+    let (live, live_rec, tomb, tomb_rec) = if with_parent {
+        (
+            "revision, supersedes",
+            "r.revision, r.supersedes",
+            "t.revision, t.supersedes",
+            "t.revision, t.supersedes",
+        )
+    } else {
+        ("revision", "r.revision", "t.revision", "t.revision")
+    };
+    format!(
+        "SELECT {live} FROM revisions \
+         WHERE supersedes {seed_tail} AND (supersede_mode = 'full' OR scope = '') \
+         UNION \
+         SELECT {tomb} FROM revision_tombstones t \
+         WHERE t.supersedes {seed_tail} AND (t.supersede_mode = 'full' OR t.scope = '') \
+           AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.revision = t.revision) \
+         UNION \
+         SELECT {live_rec} FROM revisions r \
+         JOIN {chain} c ON r.supersedes = c.rev \
+         WHERE r.supersede_mode = 'full' OR r.scope = '' \
+         UNION \
+         SELECT {tomb_rec} FROM revision_tombstones t \
+         JOIN {chain} c ON t.supersedes = c.rev \
+         WHERE (t.supersede_mode = 'full' OR t.scope = '') \
+           AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.revision = t.revision)"
+    )
+}
+
+/// Bounded single-query reverse supersession probe (H2): `Ok(None)` when the
+/// effective grant count exceeds the parameter-safety budget — the caller
+/// then falls back to the bulk analysis. Otherwise ONE streaming recursive
+/// CTE answers the whole question inside SQLite's C VM: visible chains short-
+/// circuit at the first hit through `LIMIT 1` (the `CO-ROUTINE` never expands
+/// the rest); invisible chains of any depth cost one query and zero
+/// Rust↔SQLite round trips; cycles terminate through `UNION` dedup.
+/// The exact probe SQL for a given effective-grant count — factored out so
+/// the EQP regression test exercises the production query shape byte-for-byte
+/// instead of a drifting copy.
+pub(crate) fn supersession_probe_sql(grant_count: usize) -> String {
+    let grant_ph: Vec<String> = (0..grant_count).map(|i| format!("?{}", i + 2)).collect();
+    let vis = visibility_sql_fragment("r", &grant_ph.join(", "));
+    let cte_body = reverse_chain_cte("rev_chain", "= ?1", false);
+    format!(
+        "WITH RECURSIVE rev_chain(rev) AS (\n{cte_body}\n)\n\
+         SELECT 1 FROM rev_chain c CROSS JOIN revisions r ON r.revision = c.rev WHERE {vis} LIMIT 1"
+    )
+}
+
+pub(crate) fn is_superseded_unscoped_bounded(store: &Store, target: &str, projects: &[String]) -> Result<Option<bool>, StoreError> {
+    let grants = effective_grant_projects(projects);
+    if grants.len() > TARGETED_GRANT_LIMIT {
+        return Ok(None);
+    }
+    let sql = supersession_probe_sql(grants.len());
+    bump_sql_ops(store);
+    let mut stmt = store.conn.prepare(&sql)?;
+    let mut param_values: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+    param_values.push(&target);
+    for g in &grants {
+        param_values.push(g);
+    }
+    let mut rows = stmt.query(rusqlite::params_from_iter(param_values))?;
+    let hit = rows.next()?.is_some();
+    Ok(Some(hit))
+}
+
+/// Targeted support-grounding evaluation for citation opens (F9/H3): the exact
 /// least-fixed-point grounding semantics of `eligibility_compute`, evaluated
 /// only over the support subgraph reachable from the citation's direct links
 /// instead of the entire store. Groundedness of any node depends solely on
 /// its transitive support closure plus per-node base membership (visible,
 /// live, non-superseded in the evaluating view) — both view-relative
-/// properties computed node-locally here with the same primitives the full
+/// properties computed here in batch with the same primitives the full
 /// analysis uses — so the restricted fixed point is bit-identical for every
-/// node in the closure.
+/// node in the closure. Every step is budget-aware: any overflow returns
+/// `Ok(None)` and the citation path falls back to the reference algorithm
+/// wholesale, so a truncated evaluation NEVER produces a decision.
 struct TargetedSupportEval<'a> {
     store: &'a Store,
     sups_of: std::collections::HashMap<String, Vec<String>>,
-    meta_cache: std::collections::HashMap<String, Option<RevisionMeta>>,
-    superseded_cache: std::collections::HashMap<(String, Vec<String>), bool>,
+    max_nodes: usize,
 }
-
-/// Closure-size bound for targeted support evaluation (G5): beyond this many
-/// discovered nodes the per-node SQL shape (one meta load + one revocation
-/// probe + reverse-chain walk per node) loses to the bulk analysis's flat
-/// O(V) scans, so the citation path falls back to `eligibility_analysis`
-/// wholesale — same bit-identical decision through the reference algorithm
-/// itself. At 64 nodes the targeted path is strictly cheaper: roughly three
-/// small indexed point queries per node against one full scan of every
-/// revision, revocation, audience, tombstone and support row in the store.
-const TARGETED_SUPPORT_MAX_NODES: usize = 64;
 
 impl<'a> TargetedSupportEval<'a> {
     /// Explore the transitive support closure of `seeds` (inclusive) with
-    /// batched frontier queries. Returns `Ok(None)` the moment the closure
-    /// outgrows `TARGETED_SUPPORT_MAX_NODES` — the caller then falls back to
-    /// the bulk analysis, so pathological support fan-out never turns one
-    /// citation open into unbounded per-node SQL.
-    fn explore(store: &'a Store, seeds: &[String]) -> Result<Option<Self>, StoreError> {
+    /// batched frontier queries chunked at 400 placeholders. Returns
+    /// `Ok(None)` the moment the closure outgrows `max_nodes` — including
+    /// MID-CURSOR, while streaming a batch result, so a single high-fan-out
+    /// node can never force materialization of an unbounded edge set before
+    /// the budget check fires.
+    fn explore(store: &'a Store, seeds: &[String], max_nodes: usize) -> Result<Option<Self>, StoreError> {
         let mut dedup_seeds: Vec<String> = Vec::new();
         let mut seen_seeds: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for s in seeds {
@@ -356,100 +386,180 @@ impl<'a> TargetedSupportEval<'a> {
                 dedup_seeds.push(s.clone());
             }
         }
-        if dedup_seeds.len() > TARGETED_SUPPORT_MAX_NODES {
+        if dedup_seeds.len() > max_nodes {
             return Ok(None);
         }
+        let mut discovered: std::collections::HashSet<String> = dedup_seeds.iter().cloned().collect();
         let mut sups_of: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
         let mut frontier: Vec<String> = dedup_seeds;
         while !frontier.is_empty() {
-            // Discovered-but-unexplored nodes count against the bound too:
-            // a frontier explosion must abort before the next batch, not
-            // after the damage is done.
-            if sups_of.len() + frontier.len() > TARGETED_SUPPORT_MAX_NODES {
-                return Ok(None);
-            }
-            // One batched IN query per frontier level instead of one query
-            // per node — frontier fan-out no longer multiplies round trips.
-            let marks = std::iter::repeat_n("?", frontier.len()).collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT claim_revision, support_revision FROM supports WHERE claim_revision IN ({marks})");
-            let mut stmt = store.conn.prepare(&sql)?;
-            let rows = stmt.query_map(
-                rusqlite::params_from_iter(frontier.iter()),
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )?;
-            let mut per_node: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-            for row in rows {
-                let (claim, sup) = row?;
-                per_node.entry(claim).or_default().push(sup);
-            }
-            drop(stmt);
             let mut next: Vec<String> = Vec::new();
-            let mut next_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for node in &frontier {
-                let sups = per_node.get(node).cloned().unwrap_or_default();
-                for s in &sups {
-                    if !sups_of.contains_key(s) && !frontier.contains(s) && next_seen.insert(s.clone()) {
-                        next.push(s.clone());
+            for chunk in frontier.chunks(400) {
+                let marks: Vec<String> = (0..chunk.len()).map(|i| format!("?{}", i + 1)).collect();
+                let sql = format!(
+                    "SELECT claim_revision, support_revision FROM supports WHERE claim_revision IN ({})",
+                    marks.join(", ")
+                );
+                bump_sql_ops(store);
+                let mut stmt = store.conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                // Stream the cursor row by row: the budget check fires the
+                // instant the closure overflows, never after materializing
+                // the whole batch.
+                while let Some(row) = rows.next()? {
+                    let claim: String = row.get(0)?;
+                    let sup: String = row.get(1)?;
+                    sups_of.entry(claim).or_default().push(sup.clone());
+                    if !discovered.contains(&sup) {
+                        discovered.insert(sup.clone());
+                        if discovered.len() > max_nodes {
+                            return Ok(None);
+                        }
+                        next.push(sup);
                     }
                 }
-                sups_of.insert(node.clone(), sups);
+                drop(rows);
+                drop(stmt);
+            }
+            // Explored frontier nodes become closure keys even when they
+            // carry no outgoing edges — the key set IS the closure.
+            for node in &frontier {
+                sups_of.entry(node.clone()).or_default();
             }
             frontier = next;
         }
-        Ok(Some(TargetedSupportEval {
-            store,
-            sups_of,
-            meta_cache: std::collections::HashMap::new(),
-            superseded_cache: std::collections::HashMap::new(),
-        }))
-    }
-
-    fn meta(&mut self, rev: &str) -> Result<Option<RevisionMeta>, StoreError> {
-        if let Some(m) = self.meta_cache.get(rev) {
-            return Ok(m.clone());
-        }
-        let m = revision_meta_one(self.store, rev)?;
-        self.meta_cache.insert(rev.to_string(), m.clone());
-        Ok(m)
-    }
-
-    fn superseded_in_view(&mut self, rev: &str, view_key: &[String], projects: &[String]) -> Result<bool, StoreError> {
-        let key = (rev.to_string(), view_key.to_vec());
-        if let Some(v) = self.superseded_cache.get(&key) {
-            return Ok(*v);
-        }
-        let v = is_superseded_unscoped(self.store, rev, projects)?;
-        self.superseded_cache.insert(key, v);
-        Ok(v)
+        Ok(Some(TargetedSupportEval { store, sups_of, max_nodes }))
     }
 
     /// Least-fixed-point grounded set over the explored closure, restricted
-    /// to nodes surviving in the given view — delegating to the ONE shared
-    /// `compute_grounded_set` implementation (G5) so whole-store reads and
-    /// targeted citation opens can never diverge in support semantics.
-    fn grounded_in_view(&mut self, projects: &[String]) -> Result<std::collections::HashSet<String>, StoreError> {
-        // Injective view key (G9): the sorted+deduplicated project sequence
-        // itself, never a joined string — no delimiter collision can alias
-        // two distinct caller views onto one cached supersession decision.
-        let mut view_key = projects.to_vec();
-        view_key.sort();
-        view_key.dedup();
-        // Per-node base membership: live, visible in the view, and not
-        // superseded in the view. Temporal admission is trivially true at
-        // as_of = None — the only horizon citation opens ever evaluate.
-        let mut base: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let nodes: Vec<String> = self.sups_of.keys().cloned().collect();
-        for node in &nodes {
-            let Some(meta) = self.meta(node)? else { continue };
-            if !visible_to(self.store, &meta, projects)? {
-                continue;
-            }
-            if self.superseded_in_view(node, &view_key, projects)? {
-                continue;
-            }
-            base.insert(node.clone());
+    /// to nodes surviving in the given view — evaluated in two batched SQL
+    /// steps (visibility, then reverse-supersession cone) plus the shared
+    /// `compute_grounded_set` engine, so whole-store reads and targeted
+    /// citation opens can never diverge in support semantics. `Ok(None)` on
+    /// any budget overflow — never a truncated answer.
+    fn grounded_in_view(&mut self, projects: &[String]) -> Result<Option<std::collections::HashSet<String>>, StoreError> {
+        let grants = effective_grant_projects(projects);
+        if grants.len() > TARGETED_GRANT_LIMIT {
+            return Ok(None);
         }
-        Ok(compute_grounded_set(&base, &self.sups_of))
+        let nodes: Vec<String> = self.sups_of.keys().cloned().collect();
+        if nodes.is_empty() {
+            return Ok(Some(std::collections::HashSet::new()));
+        }
+        // Step A — batched visibility: one query per 400-node chunk answers
+        // live-and-visible-in-view for the whole closure, exact `visible_to`
+        // semantics in SQL (granting-source revocation keying included).
+        let mut visible_nodes: Vec<String> = Vec::new();
+        for chunk in nodes.chunks(400) {
+            let node_ph: Vec<String> = (0..chunk.len()).map(|i| format!("?{}", i + 1)).collect();
+            let grant_ph: Vec<String> = (0..grants.len()).map(|i| format!("?{}", chunk.len() + i + 1)).collect();
+            let vis = visibility_sql_fragment("r", &grant_ph.join(", "));
+            let sql = format!(
+                "SELECT r.revision FROM revisions r WHERE r.revision IN ({}) AND {vis}",
+                node_ph.join(", ")
+            );
+            bump_sql_ops(self.store);
+            let mut stmt = self.store.conn.prepare(&sql)?;
+            let mut param_values: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+            for n in chunk {
+                param_values.push(n);
+            }
+            for g in &grants {
+                param_values.push(g);
+            }
+            let mut rows = stmt.query(rusqlite::params_from_iter(param_values))?;
+            while let Some(row) = rows.next()? {
+                visible_nodes.push(row.get::<_, String>(0)?);
+            }
+            drop(rows);
+            drop(stmt);
+        }
+        if visible_nodes.is_empty() {
+            return Ok(Some(std::collections::HashSet::new()));
+        }
+        // Step B — batched reverse-supersession cone: one recursive CTE per
+        // 400-node chunk expands every in-scope descendant edge of the
+        // visible closure nodes. Because every revision supersedes at most
+        // one target (functional graph), each cone node emits exactly one row
+        // — zero cross-product. The LIMIT is a truncation sentinel: a chunk
+        // returning max_nodes+1 rows means the cone MAY be incomplete, and an
+        // unexhausted cone could hide a visible superseder — so overflow
+        // returns Ok(None) and the caller falls back, never misclassifying a
+        // superseded support as current.
+        let lim = (self.max_nodes + 1) as i64;
+        let mut parent_of: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+        let mut visible_seeds: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cone_total = 0usize;
+        for chunk in visible_nodes.chunks(400) {
+            let node_ph: Vec<String> = (0..chunk.len()).map(|i| format!("?{}", i + 1)).collect();
+            let in_list = node_ph.join(", ");
+            let grant_ph: Vec<String> = (0..grants.len()).map(|i| format!("?{}", chunk.len() + i + 1)).collect();
+            let vis = visibility_sql_fragment("r", &grant_ph.join(", "));
+            let lim_ph = format!("?{}", chunk.len() + grants.len() + 1);
+            // The cone carries each node's own supersession target as
+            // `parent` — since out-degree <= 1 the edge is unique per node,
+            // never path-dependent.
+            let cte_body = reverse_chain_cte("rev_cone", &format!("IN ({in_list})"), true);
+            let sql = format!(
+                "WITH RECURSIVE rev_cone(rev, parent) AS (\n{cte_body}\n)\n\
+                 SELECT c.rev, c.parent, CASE WHEN r.revision IS NOT NULL AND {vis} THEN 1 ELSE 0 END \
+                 FROM rev_cone c LEFT JOIN revisions r ON r.revision = c.rev \
+                 LIMIT {lim_ph}"
+            );
+            bump_sql_ops(self.store);
+            let mut stmt = self.store.conn.prepare(&sql)?;
+            let mut param_values: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+            for n in chunk {
+                param_values.push(n);
+            }
+            for g in &grants {
+                param_values.push(g);
+            }
+            param_values.push(&lim);
+            let mut rows = stmt.query(rusqlite::params_from_iter(param_values))?;
+            let mut chunk_rows = 0usize;
+            while let Some(row) = rows.next()? {
+                chunk_rows += 1;
+                if chunk_rows > self.max_nodes {
+                    return Ok(None);
+                }
+                let rev: String = row.get(0)?;
+                let parent: Option<String> = row.get(1)?;
+                let vis_flag: i64 = row.get(2)?;
+                if parent_of.insert(rev.clone(), parent).is_none() {
+                    cone_total += 1;
+                    if cone_total > self.max_nodes {
+                        return Ok(None);
+                    }
+                }
+                if vis_flag == 1 {
+                    visible_seeds.insert(rev);
+                }
+            }
+            drop(rows);
+            drop(stmt);
+        }
+        // Forward propagation over the cone: every visible descendant marks
+        // its supersession targets toward the closure, functional-walk style
+        // — exactly the per-node probe's semantics, batched. The global
+        // insert-gate terminates cycles and makes the walk strictly
+        // O(V_cone) across all seeds.
+        let mut superseded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for seed in &visible_seeds {
+            let mut cur: &str = seed.as_str();
+            while let Some(parent) = parent_of.get(cur).and_then(|p| p.as_deref()) {
+                if parent.is_empty() || !superseded.insert(parent.to_string()) {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        let base: std::collections::HashSet<String> = visible_nodes
+            .into_iter()
+            .filter(|n| !superseded.contains(n))
+            .collect();
+        // Step C — the ONE shared grounding engine.
+        Ok(Some(compute_grounded_set(&base, &self.sups_of)))
     }
 }
 
@@ -480,10 +590,6 @@ pub(crate) fn temporal_ok(meta: &RevisionMeta, as_of: &str) -> bool {
 /// retires its predecessor only inside its own scope for scoped reads; a
 /// global correction (empty scope) retires it everywhere. Phase-1 semantics:
 /// broad unscoped reads apply only global supersessions.
-pub(crate) fn supersedes_in_scope(s: &RevisionMeta, query_scope: &str) -> bool {
-    supersedes_in_scope_parts(&s.supersede_mode, &s.scope, query_scope)
-}
-
 /// Field-level form of the supersession scope rule — the linear chain walk
 /// (G6) tests links without ever materializing a `RevisionMeta`.
 /// Full supersession (explicit mode or a global scope-less correction)
@@ -1097,40 +1203,72 @@ impl Store {
             // on the supersession decision with no residual neither-case.
             if links.is_empty() {
                 // Zero-link fast path: no support evaluation at all.
-                superseded_marker = is_superseded_unscoped(self, &revision, projects)?;
-            } else if let Some(mut eval) = TargetedSupportEval::explore(self, &links)? {
-                // Small closure (<= TARGETED_SUPPORT_MAX_NODES): strictly
-                // targeted — zero whole-store scans.
-                let reader_grounded = eval.grounded_in_view(projects)?;
-                let targeted_valid = if links.iter().any(|sup| reader_grounded.contains(sup)) {
-                    true
-                } else if crate::store::is_tier2(self, &revision)? {
-                    // Home-project grounding, mirroring the depth-1 nested
-                    // analysis: the home IS the publication's own project
-                    // (tier2_home joins tier2_meta against the revision row).
-                    let home_projects = vec![meta.project.clone()];
-                    let home_grounded = eval.grounded_in_view(&home_projects)?;
-                    links.iter().any(|sup| home_grounded.contains(sup))
-                } else {
-                    false
+                superseded_marker = match is_superseded_unscoped_bounded(self, &revision, projects)? {
+                    Some(v) => v,
+                    None => {
+                        let analysis = eligibility_analysis(self, projects, None, "")?;
+                        analysis.superseded.contains(&revision)
+                    }
                 };
-                if !targeted_valid {
-                    return Ok(None);
-                }
-                superseded_marker = is_superseded_unscoped(self, &revision, projects)?;
             } else {
-                // Large closure: per-node targeted SQL loses to the bulk
-                // analysis past the crossover, so fall back to the reference
-                // algorithm wholesale — bit-identical by construction.
-                let analysis = eligibility_analysis(self, projects, None, "")?;
-                let tier2_backed = analysis.tier2_home_supported.contains(&revision)
-                    && crate::store::is_tier2(self, &revision)?;
-                let support_valid = links.iter().any(|sup| analysis.grounded.contains(sup))
-                    || tier2_backed;
-                if !support_valid {
-                    return Ok(None);
+                // Adaptive store-size-aware budget (H3): the targeted closure
+                // bound scales with the store instead of cliffing at a fixed
+                // constant — a 64-node closure is trivially cheap in a
+                // 10,000-revision store, and the crossover where the bulk
+                // analysis wins is a function of store size. Clamped: never
+                // below the small-store floor, never above the parameter-
+                // safety ceiling.
+                bump_sql_ops(self);
+                let total_revs: i64 = self.conn.query_row("SELECT COUNT(*) FROM revisions", [], |r| r.get(0))?;
+                let max_nodes = ((total_revs as usize) / 4).clamp(64, 2048);
+                // Every targeted step is budget-aware: explore overflow,
+                // visibility/cone truncation, and grant-count overflow each
+                // yield None here, never a truncated decision.
+                let targeted: Option<bool> = 'targeted: {
+                    let Some(mut eval) = TargetedSupportEval::explore(self, &links, max_nodes)? else {
+                        break 'targeted None;
+                    };
+                    let Some(reader_grounded) = eval.grounded_in_view(projects)? else {
+                        break 'targeted None;
+                    };
+                    let targeted_valid = if links.iter().any(|sup| reader_grounded.contains(sup)) {
+                        true
+                    } else if crate::store::is_tier2(self, &revision)? {
+                        // Home-project grounding, mirroring the depth-1 nested
+                        // analysis: the home IS the publication's own project
+                        // (tier2_home joins tier2_meta against the revision row).
+                        let home_projects = vec![meta.project.clone()];
+                        let Some(home_grounded) = eval.grounded_in_view(&home_projects)? else {
+                            break 'targeted None;
+                        };
+                        links.iter().any(|sup| home_grounded.contains(sup))
+                    } else {
+                        false
+                    };
+                    if !targeted_valid {
+                        // Bit-identical to the bulk decision — an invalid
+                        // support set withholds on either path.
+                        return Ok(None);
+                    }
+                    is_superseded_unscoped_bounded(self, &revision, projects)?
+                };
+                match targeted {
+                    Some(v) => superseded_marker = v,
+                    None => {
+                        // Budget overflow anywhere in the targeted evaluation:
+                        // fall back to the reference algorithm wholesale —
+                        // bit-identical by construction, never failing open.
+                        let analysis = eligibility_analysis(self, projects, None, "")?;
+                        let tier2_backed = analysis.tier2_home_supported.contains(&revision)
+                            && crate::store::is_tier2(self, &revision)?;
+                        let support_valid = links.iter().any(|sup| analysis.grounded.contains(sup))
+                            || tier2_backed;
+                        if !support_valid {
+                            return Ok(None);
+                        }
+                        superseded_marker = analysis.superseded.contains(&revision);
+                    }
                 }
-                superseded_marker = analysis.superseded.contains(&revision);
             }
         } else {
             // The citation join already proved the revision row exists. A

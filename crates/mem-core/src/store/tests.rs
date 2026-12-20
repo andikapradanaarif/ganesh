@@ -903,6 +903,273 @@ mod isolation_tests {
         );
     }
 
+    // ---- H2: single-query recursive supersession probe ----
+
+    /// Raw chain-node insert with full control over linkage, scope and
+    /// project — the differential fixtures need shapes the import path
+    /// writes only indirectly.
+    fn insert_rev_node(store: &Store, rev: &str, supersedes: Option<&str>, mode: &str, scope: &str, project: &str) {
+        store.conn.execute(
+            "INSERT OR IGNORE INTO sources (article_id, title, publisher, url, revision_url, license, retrieved, family) VALUES ('h2src', 'n', 'n', '', '', '', '', '')",
+            [],
+        ).expect("source");
+        store.conn.execute(
+            "INSERT INTO revisions (revision, article_id, digest, bytes, ingested_at, project, supersedes, supersede_mode, scope)
+             VALUES (?1, 'h2src', 'd', 1, '2026-01-01', ?4, ?2, ?3, ?5)",
+            rusqlite::params![rev, supersedes, mode, project, scope],
+        ).expect("revision node");
+    }
+
+    /// A linear supersession descendant chain over `target`:
+    /// `{prefix}0` supersedes target, `{prefix}{i}` supersedes `{prefix}{i-1}`.
+    fn insert_chain(store: &Store, target: &str, prefix: &str, n: usize, project: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut prev = target.to_string();
+        for i in 0..n {
+            let rev = format!("{prefix}{i}");
+            insert_rev_node(store, &rev, Some(&prev), "full", "", project);
+            prev = rev.clone();
+            ids.push(rev);
+        }
+        ids
+    }
+
+    fn probe(store: &Store, target: &str, projects: &[String]) -> bool {
+        crate::store::eligibility::is_superseded_unscoped_bounded(store, target, projects)
+            .expect("probe").expect("grants within budget")
+    }
+
+    fn reference_superseded(store: &Store, target: &str, projects: &[String]) -> bool {
+        crate::store::eligibility_analysis(store, projects, None, "")
+            .expect("analysis").superseded.contains(target)
+    }
+
+    #[test]
+    fn h2_probe_plan_is_indexed_coroutine_without_table_scans() {
+        let mut store = mem_store();
+        imp(&mut store, entry("h2q-r1", "h2q-art", "alpha", None), "plan fixture text");
+        let sql = crate::store::eligibility::supersession_probe_sql(2);
+        let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).expect("prepare eqp");
+        let rows = stmt.query_map(rusqlite::params!["x", "alpha", "public"], |r| r.get::<_, String>(3)).expect("eqp rows");
+        let plan = rows.flatten().collect::<Vec<_>>().join("\n");
+        assert!(plan.contains("CO-ROUTINE rev_chain"), "recursive chain must run as a co-routine, plan:\n{plan}");
+        assert!(plan.contains("idx_revisions_supersedes"), "live-edge arms must seek the supersedes index, plan:\n{plan}");
+        assert!(plan.contains("idx_tombstones_supersedes"), "tombstone arms must seek the supersedes index, plan:\n{plan}");
+        assert!(!plan.contains("SCAN revisions"), "no full scan of revisions, plan:\n{plan}");
+        assert!(!plan.contains("SCAN revision_tombstones"), "no full scan of tombstones, plan:\n{plan}");
+        assert!(!plan.contains("MATERIALIZE"), "the chain must stream, never materialize, plan:\n{plan}");
+        // Stronger than the literal guard: the ONLY scan-like step anywhere
+        // in the plan is iteration over the recursive chain output itself —
+        // every table access is an index seek. In particular the outer
+        // visibility join must probe revisions by primary key (CROSS JOIN
+        // ordering), never drive from a full revisions scan.
+        for line in plan.lines() {
+            if line.contains("SCAN") {
+                assert!(line.contains("SCAN c"), "only the chain co-routine may scan, offending line: {line}\nplan:\n{plan}");
+            }
+        }
+    }
+
+    #[test]
+    fn h2_probe_matches_reference_on_every_shape_with_flat_sql_ops() {
+        let store = mem_store();
+        let alpha = vec!["alpha".to_string()];
+
+        // ---- The three 1,000-descendant scaling cases ----
+        // 1. Visible chain: probe short-circuits at the first visible
+        //    descendant — but must still be ONE SQL operation.
+        insert_rev_node(&store, "h2t-vis", None, "", "", "alpha");
+        insert_chain(&store, "h2t-vis", "h2v", 1000, "alpha");
+        // 2. Fully revoked chain: the probe expands every descendant inside
+        //    SQLite's VM and still answers in ONE operation.
+        insert_rev_node(&store, "h2t-rev", None, "", "", "alpha");
+        let revchain = insert_chain(&store, "h2t-rev", "h2r", 1000, "alpha");
+        for rev in &revchain {
+            store.conn.execute(
+                "INSERT INTO revocations (revision, project) VALUES (?1, 'alpha')",
+                rusqlite::params![rev],
+            ).expect("revoke");
+        }
+        // 3. Foreign-project chain: invisible to the alpha caller.
+        insert_rev_node(&store, "h2t-for", None, "", "", "alpha");
+        insert_chain(&store, "h2t-for", "h2f", 1000, "gamma");
+
+        for (target, want, label) in [
+            ("h2t-vis", true, "1,000 visible descendants"),
+            ("h2t-rev", false, "1,000 revoked descendants"),
+            ("h2t-for", false, "1,000 foreign-project descendants"),
+        ] {
+            store.citation_targeted_sql_ops.set(0);
+            store.all_revision_meta_calls.set(0);
+            let got = probe(&store, target, &alpha);
+            assert_eq!(got, want, "{label}: probe decision");
+            assert_eq!(got, reference_superseded(&store, target, &alpha), "{label}: bit-parity with eligibility_analysis");
+            // The reference call above bumped the meta counter — re-measure
+            // the probe in isolation for the flat-ops guarantee.
+            store.citation_targeted_sql_ops.set(0);
+            store.all_revision_meta_calls.set(0);
+            let again = probe(&store, target, &alpha);
+            assert_eq!(again, want);
+            assert_eq!(store.citation_targeted_sql_ops.get(), 1, "{label}: exactly ONE SQL query");
+            assert_eq!(store.all_revision_meta_calls.get(), 0, "{label}: zero whole-store metadata scans");
+        }
+
+        // ---- Tombstone-bridged chain: live visible head across purged
+        // intermediates still retires the target; a chain ending in
+        // tombstones alone does not. ----
+        insert_rev_node(&store, "h2t-tomb", None, "", "", "alpha");
+        store.conn.execute_batch(
+            "INSERT INTO revision_tombstones (revision, supersedes, supersede_mode, scope, deleted_at) VALUES ('h2tm1', 'h2t-tomb', 'full', '', '2026-01-02');
+             INSERT INTO revision_tombstones (revision, supersedes, supersede_mode, scope, deleted_at) VALUES ('h2tm2', 'h2tm1', 'full', '', '2026-01-02');",
+        ).expect("tombstones");
+        insert_rev_node(&store, "h2th", Some("h2tm2"), "full", "", "alpha");
+        assert!(probe(&store, "h2t-tomb", &alpha), "tombstone-bridged visible head supersedes");
+        assert_eq!(probe(&store, "h2t-tomb", &alpha), reference_superseded(&store, "h2t-tomb", &alpha));
+        // Negative control: no live head anywhere — tombstones never count.
+        insert_rev_node(&store, "h2t-dead", None, "", "", "alpha");
+        store.conn.execute(
+            "INSERT INTO revision_tombstones (revision, supersedes, supersede_mode, scope, deleted_at) VALUES ('h2tm3', 'h2t-dead', 'full', '', '2026-01-02')",
+            [],
+        ).expect("dead tombstone");
+        assert!(!probe(&store, "h2t-dead", &alpha), "tombstone-only chain never supersedes");
+        assert_eq!(probe(&store, "h2t-dead", &alpha), reference_superseded(&store, "h2t-dead", &alpha));
+
+        // ---- Partial-scoped boundary: the partial link never propagates
+        // into an unscoped read, even with a full correction above it. ----
+        insert_rev_node(&store, "h2t-part", None, "", "", "alpha");
+        insert_rev_node(&store, "h2p1", Some("h2t-part"), "partial", "staging", "alpha");
+        insert_rev_node(&store, "h2p2", Some("h2p1"), "full", "", "alpha");
+        assert!(!probe(&store, "h2t-part", &alpha), "partial boundary walls off the target");
+        assert_eq!(probe(&store, "h2t-part", &alpha), reference_superseded(&store, "h2t-part", &alpha));
+        assert!(probe(&store, "h2p1", &alpha), "the partial corrector itself IS superseded by the full one");
+        assert_eq!(probe(&store, "h2p1", &alpha), reference_superseded(&store, "h2p1", &alpha));
+
+        // ---- Cycles: self-loop and mutual pair both terminate and match. ----
+        insert_rev_node(&store, "h2self", Some("h2self"), "full", "", "alpha");
+        assert!(probe(&store, "h2self", &alpha), "visible self-loop supersedes itself");
+        assert_eq!(probe(&store, "h2self", &alpha), reference_superseded(&store, "h2self", &alpha));
+        insert_rev_node(&store, "h2cycA", Some("h2cycB"), "full", "", "alpha");
+        insert_rev_node(&store, "h2cycB", Some("h2cycA"), "full", "", "alpha");
+        for t in ["h2cycA", "h2cycB"] {
+            assert!(probe(&store, t, &alpha), "mutual cycle member {t} superseded");
+            assert_eq!(probe(&store, t, &alpha), reference_superseded(&store, t, &alpha));
+        }
+
+        // ---- Multi-grant partial revocation: revoked in its own project
+        // but granted through an unrevoked audience project — still visible
+        // to a caller holding the audience grant, invisible without it. ----
+        insert_rev_node(&store, "h2t-mg", None, "", "", "alpha");
+        insert_rev_node(&store, "h2mg1", Some("h2t-mg"), "full", "", "alpha");
+        store.conn.execute(
+            "INSERT INTO revision_audiences (revision, project) VALUES ('h2mg1', 'beta')",
+            [],
+        ).expect("audience grant");
+        store.conn.execute(
+            "INSERT INTO revocations (revision, project) VALUES ('h2mg1', 'alpha')",
+            [],
+        ).expect("own-project revocation");
+        let alpha_beta = vec!["alpha".to_string(), "beta".to_string()];
+        assert!(probe(&store, "h2t-mg", &alpha_beta), "unrevoked audience grant keeps the corrector visible");
+        assert_eq!(probe(&store, "h2t-mg", &alpha_beta), reference_superseded(&store, "h2t-mg", &alpha_beta));
+        assert!(!probe(&store, "h2t-mg", &alpha), "own-project revocation alone hides it");
+        assert_eq!(probe(&store, "h2t-mg", &alpha), reference_superseded(&store, "h2t-mg", &alpha));
+
+        // ---- Unbroken target control: nothing supersedes it. ----
+        insert_rev_node(&store, "h2t-free", None, "", "", "alpha");
+        assert!(!probe(&store, "h2t-free", &alpha));
+        assert_eq!(probe(&store, "h2t-free", &alpha), reference_superseded(&store, "h2t-free", &alpha));
+    }
+
+    // ---- H3: adaptive budget, no cliff, bounded aborts ----
+
+    #[test]
+    fn h3_no_cliff_63_to_66_supports_all_stay_targeted() {
+        let mut store = mem_store();
+        // 1,200 independent background revisions: max_nodes = total/4 far
+        // above the 64/65/66 closure sizes — the adaptive budget must keep
+        // ALL of them on the batched targeted path where the fixed-64
+        // budget cliffed at 65.
+        insert_plain_revisions(&store, "h3bg", 1200);
+        for n in [63usize, 64, 65, 66] {
+            let sups = insert_plain_revisions(&store, &format!("h3s{n}"), n);
+            let claim = format!("h3-c{n}");
+            let mut e = entry(&claim, &format!("h3-art{n}"), "alpha", None);
+            e.supports = sups;
+            imp(&mut store, e, &format!("{n}-support claim text"));
+        }
+        let alpha = vec!["alpha".to_string()];
+        for n in [63usize, 64, 65, 66] {
+            let claim = format!("h3-c{n}");
+            store.citation_targeted_sql_ops.set(0);
+            store.all_revision_meta_calls.set(0);
+            let d = actual_citation_decision(&store, &claim, &alpha);
+            assert_eq!(d, Some(false), "{n} direct supports: valid grounded claim opens");
+            assert_eq!(store.all_revision_meta_calls.get(), 0, "{n} direct supports must stay targeted — zero whole-store scans");
+            let ops = store.citation_targeted_sql_ops.get();
+            assert!(ops <= 10, "{n} direct supports: batched evaluation in <= 10 SQL ops, got {ops}");
+            assert!(ops >= 3, "{n} direct supports: adaptive count + batches actually ran, got {ops}");
+            assert_eq!(d, reference_citation_decision(&store, &claim, &alpha), "{n}: bit-parity with reference");
+        }
+    }
+
+    #[test]
+    fn h3_fanout_beyond_budget_aborts_mid_cursor_with_exact_fallback_parity() {
+        let mut store = mem_store();
+        // Small store: max_nodes is the 64 floor. One claim supported by a
+        // node that is itself supported by 200 fan-out nodes — the closure
+        // explodes past the budget inside the FIRST frontier batch, so the
+        // cursor-streaming abort must fire mid-iteration.
+        let fan = insert_plain_revisions(&store, "h3fan", 200);
+        insert_rev_node(&store, "h3mid", None, "", "", "alpha");
+        for f in &fan {
+            link_supports(&store, "h3mid", f);
+        }
+        let mut e = entry("h3-wide", "h3-artw", "alpha", None);
+        e.supports = vec!["h3mid".to_string()];
+        imp(&mut store, e, "wide fanout claim text");
+        let alpha = vec!["alpha".to_string()];
+        store.citation_targeted_sql_ops.set(0);
+        store.all_revision_meta_calls.set(0);
+        let d = actual_citation_decision(&store, "h3-wide", &alpha);
+        assert_eq!(d, Some(false), "valid wide-fanout support still grounds through the bulk fallback");
+        assert!(store.all_revision_meta_calls.get() > 0, "fan-out beyond budget must fall back to the bulk analysis");
+        assert_eq!(d, reference_citation_decision(&store, "h3-wide", &alpha), "fallback decision is bit-identical");
+        // The abort is cheap: a handful of batched ops, never per-node SQL.
+        let ops = store.citation_targeted_sql_ops.get();
+        assert!(ops <= 10, "mid-cursor abort stays batched, got {ops} ops");
+    }
+
+    #[test]
+    fn h3_reverse_cone_overflow_falls_back_without_misclassifying_superseded_support() {
+        let mut store = mem_store();
+        // Small store (64-node budget). The claim's only support is
+        // superseded through a 100-deep visible chain: the reverse cone is
+        // larger than the budget, so a truncated cone would hide the visible
+        // head and misclassify the support as current. The budget guard must
+        // fire instead and the bulk fallback must withhold the citation.
+        insert_rev_node(&store, "h3sup", None, "", "", "alpha");
+        insert_chain(&store, "h3sup", "h3d", 100, "alpha");
+        let mut e = entry("h3-deep", "h3-artd", "alpha", None);
+        e.supports = vec!["h3sup".to_string()];
+        imp(&mut store, e, "deeply superseded support claim");
+        let alpha = vec!["alpha".to_string()];
+        store.citation_targeted_sql_ops.set(0);
+        store.all_revision_meta_calls.set(0);
+        let d = actual_citation_decision(&store, "h3-deep", &alpha);
+        assert_eq!(d, None, "superseded support must NEVER ground the claim — no misclassification");
+        assert!(store.all_revision_meta_calls.get() > 0, "cone overflow must fall back to the bulk analysis");
+        assert_eq!(d, reference_citation_decision(&store, "h3-deep", &alpha), "fallback matches the reference exactly");
+        // Control: without the chain the same claim opens strictly targeted,
+        // proving the fixture itself is otherwise valid.
+        insert_rev_node(&store, "h3sup2", None, "", "", "alpha");
+        let mut e2 = entry("h3-ctrl", "h3-artc", "alpha", None);
+        e2.supports = vec!["h3sup2".to_string()];
+        imp(&mut store, e2, "control claim");
+        store.all_revision_meta_calls.set(0);
+        assert_eq!(actual_citation_decision(&store, "h3-ctrl", &alpha), Some(false), "control claim opens");
+        assert_eq!(store.all_revision_meta_calls.get(), 0, "control stays targeted");
+    }
+
     // ---- G6: linear supersession walk, differential + scaling ----
 
     fn meta_of(revision: &str, supersedes: Option<&str>, mode: &str, scope: &str) -> crate::store::eligibility::RevisionMeta {
@@ -1120,7 +1387,140 @@ mod isolation_tests {
         assert!(set.contains("pa-2") && set.contains("pa-1"), "full transitive ancestry, got {set:?}");
     }
 
+    // ---- H1: three-way startup integrity ----
+
+    fn three_way_sets(store: &Store) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let ids = |sql: &str| -> Vec<String> {
+            let mut stmt = store.conn.prepare(sql).unwrap();
+            let mut v: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().flatten().collect();
+            v.sort();
+            v
+        };
+        (
+            ids("SELECT id FROM passages"),
+            ids("SELECT passage_id FROM passages_fts"),
+            ids("SELECT passage_id FROM passage_fts_map"),
+        )
+    }
+
+    #[test]
+    fn h1_duplicate_fts_rows_rebuild_canonically_on_open() {
+        // Repro A: passages_fts holds (A, A) — count-matching but missing B
+        // with a duplicated A — and the map is corrupted alongside.
+        let path = std::env::temp_dir().join(format!("mem-h1a-{}-{}.db", std::process::id(), uuid_simple()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut store = Store::open(&path).expect("open");
+            imp(&mut store, entry("h1a-ra", "h1a-art", "public", None), "alpha beacon passage text");
+            imp(&mut store, entry("h1a-rb", "h1a-art2", "public", None), "bravo beacon passage text");
+            store.rebuild_index().expect("rebuild");
+            // Corrupt: drop B's FTS row, duplicate A's, scramble the map.
+            store.conn.execute("DELETE FROM passages_fts WHERE passage_id LIKE 'h1a-rb%'", []).unwrap();
+            let a_row: (String, String) = store.conn.query_row(
+                "SELECT passage_id, index_text FROM passages_fts WHERE passage_id LIKE 'h1a-ra%'",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            store.conn.execute(
+                "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
+                params![a_row.0, a_row.1],
+            ).unwrap();
+            store.conn.execute_batch("DELETE FROM passage_fts_map").unwrap();
+        }
+        let store = Store::open(&path).expect("reopen must repair duplicate FTS rows");
+        let (p, f, m) = three_way_sets(&store);
+        assert_eq!(p, f, "FTS set equals canonical passages after repair");
+        assert_eq!(p, m, "map set equals canonical passages after repair");
+        assert!(p.iter().any(|id| id.starts_with("h1a-ra")) && p.iter().any(|id| id.starts_with("h1a-rb")), "both A and B present");
+        // Delete A: zero indexed trace of A survives anywhere; B intact.
+        crate::store::delete_revision(&store, "h1a-ra").expect("delete A");
+        let fts_after = fts_pairs(&store);
+        assert!(!fts_after.iter().any(|(pid, _)| pid.starts_with("h1a-ra")), "zero FTS rows for A");
+        assert!(map_pairs(&store).iter().all(|(pid, _)| !pid.starts_with("h1a-ra")), "zero map rows for A");
+        let terms: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM passages_fts WHERE passages_fts MATCH 'alpha*'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(terms, 0, "zero indexed terms for A remain");
+        assert!(fts_after.iter().any(|(pid, _)| pid.starts_with("h1a-rb")), "B intact in FTS");
+        let cfg = crate::search::RetrievalConfig::default();
+        let out = crate::search::search(&store, "bravo beacon", "public", &cfg).expect("search");
+        assert_eq!(out.status, "ok");
+        assert!(out.passages.iter().any(|pp| pp.text.contains("bravo beacon passage text")), "B searchable");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn h1_damaged_upgrade_equal_counts_rebuilds_from_canonical() {
+        // Repro B: the draft-889d043 damage shape — canonical passages = {C}
+        // only, while passages_fts and passage_fts_map = {B} only, with EQUAL
+        // counts (1/1/1) defeating any count-only integrity check.
+        let path = std::env::temp_dir().join(format!("mem-h1b-{}-{}.db", std::process::id(), uuid_simple()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut store = Store::open(&path).expect("open");
+            imp(&mut store, entry("h1b-ra", "h1b-art", "public", None), "alpha beacon passage text");
+            imp(&mut store, entry("h1b-rb", "h1b-art2", "public", None), "bravo beacon passage text");
+            imp(&mut store, entry("h1b-rc", "h1b-art3", "public", None), "charlie beacon passage text");
+            store.rebuild_index().expect("rebuild");
+            crate::store::delete_revision(&store, "h1b-ra").expect("delete A");
+            // Simulate the damage: canonical passages keep ONLY C; the index
+            // side keeps ONLY B. Equal cardinalities 1/1/1.
+            store.conn.execute_batch(
+                "DELETE FROM citations WHERE passage_id IN (SELECT id FROM passages WHERE revision != 'h1b-rc');
+                 DELETE FROM embeddings WHERE passage_id IN (SELECT id FROM passages WHERE revision != 'h1b-rc');
+                 DELETE FROM passages WHERE revision != 'h1b-rc';
+                 DELETE FROM passages_fts WHERE passage_id NOT LIKE 'h1b-rb%';
+                 DELETE FROM passage_fts_map WHERE passage_id NOT LIKE 'h1b-rb%';
+                 DELETE FROM passages_fts WHERE passage_id LIKE 'h1b-rc%';
+                 DELETE FROM passage_fts_map WHERE passage_id LIKE 'h1b-rc%';"
+            ).unwrap();
+            let counts: (i64, i64, i64) = (
+                store.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0)).unwrap(),
+                store.conn.query_row("SELECT COUNT(*) FROM passages_fts", [], |r| r.get(0)).unwrap(),
+                store.conn.query_row("SELECT COUNT(*) FROM passage_fts_map", [], |r| r.get(0)).unwrap(),
+            );
+            assert_eq!(counts, (1, 1, 1), "damage fixture: equal counts, divergent sets");
+        }
+        let store = Store::open(&path).expect("reopen must repair the damaged upgrade state");
+        let (p, f, m) = three_way_sets(&store);
+        assert_eq!(p.len(), 1, "exactly one canonical passage");
+        assert!(p[0].starts_with("h1b-rc"), "canonical is C");
+        assert_eq!(p, f, "FTS rebuilt to exactly canonical C");
+        assert_eq!(p, m, "map rebuilt to exactly canonical C");
+        // C searchable; B abstains.
+        let cfg = crate::search::RetrievalConfig::default();
+        let out = crate::search::search(&store, "charlie beacon", "public", &cfg).expect("search C");
+        assert_eq!(out.status, "ok", "C searchable after repair");
+        assert!(out.passages.iter().any(|pp| pp.text.contains("charlie beacon passage text")));
+        let out_b = crate::search::search(&store, "bravo beacon", "public", &cfg).expect("search B");
+        assert!(out_b.status != "ok" || out_b.passages.iter().all(|pp| !pp.text.contains("bravo beacon passage text")),
+            "B abstains — completely gone from the index");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn h1_healthy_pre_f5_store_repairs_map_only_keeping_docids() {
+        // Tier-1 control: a pre-F5 store (canonical passages == FTS, map
+        // empty) must repair map-only WITHOUT rebuilding the FTS table —
+        // docids unchanged.
+        let path = std::env::temp_dir().join(format!("mem-h1c-{}-{}.db", std::process::id(), uuid_simple()));
+        let _ = std::fs::remove_file(&path);
+        let pre_docids: Vec<(String, i64)>;
+        {
+            let mut store = Store::open(&path).expect("open");
+            imp(&mut store, entry("h1c-ra", "h1c-art", "public", None), "alpha beacon passage text");
+            imp(&mut store, entry("h1c-rb", "h1c-art2", "public", None), "bravo beacon passage text");
+            store.rebuild_index().expect("rebuild");
+            pre_docids = fts_pairs(&store);
+            // Simulate the pre-F5 state: drop the map entirely.
+            store.conn.execute_batch("DELETE FROM passage_fts_map").unwrap();
+        }
+        let store = Store::open(&path).expect("reopen repairs map-only");
+        assert_eq!(fts_pairs(&store), pre_docids, "FTS docids byte-identical — Tier 1 never touched the FTS table");
+        assert_eq!(map_pairs(&store), pre_docids, "map backfilled to the exact docid bijection");
+        let _ = std::fs::remove_file(&path);
+    }
 }
+
 
 // ---- generation-keyed dense cache invalidation (issue #228) ----------------
 #[cfg(test)]
