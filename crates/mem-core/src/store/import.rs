@@ -40,6 +40,15 @@ pub(crate) fn index_passage_derived(
         "INSERT INTO passages_fts (passage_id, index_text) VALUES (?1, ?2)",
         params![passage_id, index_text],
     )?;
+    // VACUUM-safe rowid mapping for indexed hydration (F5): the FTS docid is
+    // captured in the same transaction as the insert, so the mapping can
+    // never drift from the virtual table it indexes — and it survives
+    // VACUUM INTO renumbering of the rowid-unstable passages table.
+    let fts_rowid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT OR REPLACE INTO passage_fts_map (passage_id, fts_rowid) VALUES (?1, ?2)",
+        params![passage_id, fts_rowid],
+    )?;
     // Derived entity-passage graph (zero-LLM, deterministic): salient
     // proper nouns/years extracted from the passage text plus the
     // speaker/author metadata power cross-session evidence linking at
@@ -59,6 +68,57 @@ pub(crate) fn index_passage_derived(
     }
     Ok(())
 }
+
+/// Canonical lexical derived-index rebuild (H1): drop and repopulate the
+/// passage-side indexing tables — `passages_fts`, `passage_fts_map`,
+/// `passage_entities` — from canonical `passages JOIN revisions JOIN sources`
+/// in one pass through the same `index_passage_derived` row path the
+/// incremental writer uses. Pure lexical/SQLite work: no ONNX embedding
+/// calls, no `facts_fts` mutation, no `kv_meta` watermark — those belong to
+/// the full `rebuild_index` flow, which composes this helper. Atomicity is
+/// the caller's transaction: startup recovery and `rebuild_index` share ONE
+/// implementation so the two paths can never drift.
+pub(crate) fn rebuild_passage_lexical_index_tx(conn: &Connection) -> Result<usize, StoreError> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS passages_fts;
+         CREATE VIRTUAL TABLE passages_fts USING fts5(passage_id UNINDEXED, index_text);
+         DELETE FROM passage_fts_map;
+         DROP TABLE IF EXISTS passage_entities;
+         CREATE TABLE passage_entities(entity TEXT NOT NULL, passage_id TEXT NOT NULL);
+         CREATE INDEX idx_passage_entities_entity ON passage_entities(entity);",
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.text, p.section, s.title,
+                COALESCE(r.occurred_at,''), r.source_type, r.author
+         FROM passages p JOIN revisions r ON p.revision = r.revision
+         JOIN sources s ON r.article_id = s.article_id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, String>(6)?))
+    })?;
+    let mut count = 0usize;
+    for row in rows {
+        let (id, text, section, title, occurred, stype, author) = row?;
+        // Same single-passage derived indexer the incremental write path
+        // uses — one implementation, zero drift.
+        index_passage_derived(
+            conn,
+            &DerivedPassage {
+                passage_id: &id,
+                title: &title,
+                section: &section,
+                text: &text,
+                occurred: &occurred,
+                source_type: &stype,
+                author: &author,
+            },
+        )?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 
 /// Transaction-scoped insertion core shared by `import_snapshot` and composed
 /// writes (inline evidence + tier-2 record committing atomically). Validation
@@ -529,44 +589,11 @@ impl Store {
     }
 
     pub(crate) fn rebuild_index_populate(&self) -> Result<usize, StoreError> {
+        let count = rebuild_passage_lexical_index_tx(&self.conn)?;
         self.conn.execute_batch(
-            "DROP TABLE IF EXISTS passages_fts;
-             CREATE VIRTUAL TABLE passages_fts USING fts5(passage_id UNINDEXED, index_text);
-             DROP TABLE IF EXISTS facts_fts;
-             CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, index_text);
-             DROP TABLE IF EXISTS passage_entities;
-             CREATE TABLE passage_entities(entity TEXT NOT NULL, passage_id TEXT NOT NULL);
-             CREATE INDEX idx_passage_entities_entity ON passage_entities(entity);",
+            "DROP TABLE IF EXISTS facts_fts;
+             CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, index_text);",
         )?;
-        let mut stmt = self.conn.prepare(
-            "SELECT p.id, p.text, p.section, s.title,
-                    COALESCE(r.occurred_at,''), r.source_type, r.author
-             FROM passages p JOIN revisions r ON p.revision = r.revision
-             JOIN sources s ON r.article_id = s.article_id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, String>(6)?))
-        })?;
-        let mut count = 0usize;
-        for row in rows {
-            let (id, text, section, title, occurred, stype, author) = row?;
-            // Same single-passage derived indexer the incremental write path
-            // uses — one implementation, zero drift.
-            index_passage_derived(
-                &self.conn,
-                &DerivedPassage {
-                    passage_id: &id,
-                    title: &title,
-                    section: &section,
-                    text: &text,
-                    occurred: &occurred,
-                    source_type: &stype,
-                    author: &author,
-                },
-            )?;
-            count += 1;
-        }
         crate::facts::write::rebuild_facts_fts_conn(&self.conn)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_fts_format', ?1)",

@@ -31,7 +31,7 @@ pub fn project_name_invalid(project: &str) -> bool {
 pub use import::Tier2MetaWrite;
 pub use schema::SnapshotStats;
 pub use eligibility::{
-    all_revision_meta, chain_ancestors, eligibility_analysis, eligible_revisions, permitted, visible_to,
+    all_revision_meta, chain_ancestors, chain_ancestors_for, eligibility_analysis, eligible_revisions, permitted, visible_to,
     EligibilityAnalysis, RevisionMeta,
 };
 pub use delete::{
@@ -208,6 +208,17 @@ pub struct Store {
     /// observability — never read on production paths.
     pub(crate) slot_lookup_queries: std::cell::Cell<usize>,
     pub(crate) slot_member_queries: std::cell::Cell<usize>,
+    /// Whole-store metadata scan counter (G8): every `all_revision_meta`
+    /// call increments it, so the targeted citation path's zero-scan
+    /// discipline is directly observable per store — race-free under
+    /// parallel tests, unlike a process-global atomic. Test-only
+    /// observability — never read on production paths.
+    pub(crate) all_revision_meta_calls: std::cell::Cell<usize>,
+    /// Exact SQL-operation counter for the targeted citation paths (H2/H3):
+    /// incremented on every query `is_superseded_unscoped` and
+    /// `TargetedSupportEval` execute, so tests assert deterministic operation
+    /// bounds instead of timing shapes.
+    pub(crate) citation_targeted_sql_ops: std::cell::Cell<usize>,
     pub(crate) slot_metadata_scans: std::cell::Cell<usize>,
     /// Generation-keyed dense matrix cache — see `dense_cache.rs`.
     pub(crate) dense_cache: std::cell::RefCell<Option<dense_cache::DenseMatrix>>,

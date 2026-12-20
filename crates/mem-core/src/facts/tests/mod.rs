@@ -234,6 +234,7 @@ mod graph;
 mod migration;
 mod profiles;
 mod scale;
+mod timeline_perf;
 mod write_merge;
 
 
