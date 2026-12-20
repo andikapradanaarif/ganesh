@@ -41,6 +41,9 @@ pub(crate) struct QueryKey {
     scope: String,
     top_k: usize,
     include_abstained_passages: bool,
+    adaptive: bool,
+    max_tier: String,
+    include_execution_trace: bool,
     models: String,
 }
 
@@ -54,6 +57,9 @@ impl QueryKey {
         scope: &str,
         top_k: usize,
         include_abstained_passages: bool,
+        adaptive: bool,
+        max_tier: Option<mem_core::types::ExecutionTier>,
+        include_execution_trace: bool,
         models: &str,
     ) -> Self {
         let mut sorted: Vec<String> = projects.to_vec();
@@ -73,6 +79,12 @@ impl QueryKey {
             scope: scope.to_string(),
             top_k,
             include_abstained_passages,
+            adaptive,
+            // M4-B isolation: adaptive responses are computed by a different
+            // pipeline than legacy ones, and caps change semantics — entries
+            // across modes/caps/trace shapes must never alias.
+            max_tier: max_tier.map(|t| t.as_str().to_string()).unwrap_or_default(),
+            include_execution_trace,
             models: models.to_string(),
         }
     }
@@ -213,14 +225,27 @@ mod tests {
     use super::*;
 
     fn key(gen: u64, dv: i64) -> QueryKey {
-        QueryKey::new((gen, dv), "q", &["p".to_string()], "2026-01-02", "", 3, false, "m")
+        QueryKey::new((gen, dv), "q", &["p".to_string()], "2026-01-02", "", 3, false, false, None, false, "m")
     }
 
     #[test]
     fn include_abstained_passages_separates_keys() {
         let base = key(7, 8);
-        let soft = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, true, "m");
+        let soft = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, true, false, None, false, "m");
         assert!(base != soft, "hard and soft abstention responses must never share a cache entry");
+    }
+
+    #[test]
+    fn adaptive_mode_cap_and_trace_separate_keys() {
+        let base = key(7, 8);
+        let adaptive = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, None, false, "m");
+        let capped = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, Some(mem_core::types::ExecutionTier::L2), false, "m");
+        let capped_other = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, Some(mem_core::types::ExecutionTier::L3), false, "m");
+        let traced = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, false, None, true, "m");
+        assert!(base != adaptive, "adaptive responses are computed by a different pipeline — never alias");
+        assert!(adaptive != capped, "tier caps change semantics — never alias");
+        assert!(capped != capped_other, "distinct caps never alias");
+        assert!(base != traced, "trace-bearing responses differ in shape — never alias");
     }
 
     fn response() -> mem_core::types::SearchResponse {
@@ -235,6 +260,7 @@ mod tests {
             idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: vec![],
+            execution: None,
         }
     }
 

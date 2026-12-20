@@ -651,7 +651,7 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
     // Keep the measured Mode-1 retrieval strict; the reader arm alone
     // opts into soft abstention through a separate request.
     let reader_resp = if m2.reader.is_some() {
-        benchutil::search_soft(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true)
+        benchutil::search_soft_m2(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true, m2.search_adaptive, m2.max_tier.as_deref())
     } else {
         resp.clone()
     };

@@ -232,9 +232,25 @@ pub(crate) fn post_json(rest: &str, key: &str, path: &str, body: Value) -> Resul
 }
 
 pub(crate) fn search_soft(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>, include_abstained: bool) -> Value {
+    search_soft_m2(rest, key, question, top_k, as_of, include_abstained, false, None)
+}
+
+/// Mode-2 aware soft search: when the benchmark runs `--search-mode
+/// adaptive` the request carries the ladder opt-in and execution trace, and
+/// an optional tier cap — legacy callers pass `false`/`None` and produce the
+/// byte-identical historical request shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_soft_m2(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>, include_abstained: bool, adaptive: bool, max_tier: Option<&str>) -> Value {
     let mut body = json!({"query": question, "key": key, "top_k": top_k, "include_abstained_passages": include_abstained});
     if let Some(a) = as_of.filter(|s| !s.is_empty()) {
         body["as_of"] = json!(a);
+    }
+    if adaptive {
+        body["adaptive"] = json!(true);
+        body["include_execution_trace"] = json!(true);
+        if let Some(t) = max_tier {
+            body["max_tier"] = json!(t);
+        }
     }
     post_json(rest, key, "/v1/search", body).unwrap_or(json!({"status": "error"}))
 }
@@ -1773,6 +1789,231 @@ mod tests {
         assert_eq!(errors, 0, "server/client errors during diagnostic");
         assert_eq!(cite_checked, cite_ok, "citation resolution must be 100%");
         assert_eq!(conservation_failures, 0, "counter conservation must hold on every core response");
+    }
+
+
+    /// M4-B offline dev-slice diagnostic: replays the exact 304 dev-seen
+    /// LoCoMo-2 questions (conv-26 + conv-30) against READ-ONLY copies of the
+    /// cached consolidated stores, comparing baseline retrieval
+    /// (`adaptive: false`) against the adaptive L0-L4 ladder on gold
+    /// evidence-turn recall, tier distribution, latency, L4 bridging counters
+    /// and citation integrity. Zero LLM calls — embedder, reranker and QA
+    /// verifier are local ONNX models.
+    /// Run: cargo test --release -p mem-bench --bin mem-bench m4b_devslice -- --ignored --nocapture
+    #[test]
+    #[ignore = "offline diagnostic over cached dev-slice stores"]
+    fn m4b_devslice_offline_diagnostic() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ws = manifest.parent().and_then(|p| p.parent()).expect("workspace root");
+        let cache_dir = mem_brand::env_var("M4B_DIAG_CACHE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| ws.join(".local/m36d-cert/locomo10-cache"));
+        let fixture_raw = std::fs::read_to_string(ws.join("fixtures/benchmarks/locomo10.json")).expect("locomo10 fixture");
+        let fixture: Value = serde_json::from_str(&fixture_raw).expect("parse locomo10");
+
+        let mut rows: Vec<Value> = Vec::new();
+        let mut errors = 0usize;
+        let mut cite_checked = 0usize;
+        let mut cite_ok = 0usize;
+        let mut unique_opens = 0usize;
+        let mut roster = std::collections::BTreeMap::<String, usize>::new();
+
+        for conv_id in ["conv-26", "conv-30"] {
+            let entry = std::fs::read_dir(&cache_dir)
+                .unwrap_or_else(|e| panic!("cache dir {}: {e}", cache_dir.display()))
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .find(|n| n.starts_with(&format!("{conv_id}-")) && n.contains(".facts-") && n.ends_with(".db"))
+                .unwrap_or_else(|| panic!("no consolidated facts db cached for {conv_id}"));
+            let tmp = tempfile::tempdir().unwrap();
+            let copy = tmp.path().join("diag.db");
+            std::fs::copy(cache_dir.join(&entry), &copy).unwrap();
+            let policy = tmp.path().join("policy.json");
+            std::fs::write(&policy, json!({"keys":{"owner-key":{
+                "installation":"bench-owner", "projects":[conv_id], "owner":true
+            }}}).to_string()).unwrap();
+            let server = spawn_server(&copy, &policy);
+
+            let conv = fixture.as_array().unwrap().iter()
+                .find(|c| c["sample_id"].as_str() == Some(conv_id))
+                .expect("conv in fixture");
+            let body = &conv["conversation"];
+            let mut max_date = String::new();
+            for key in body.as_object().unwrap().keys() {
+                if key.starts_with("session_") && key.ends_with("_date_time") {
+                    let raw = body[key].as_str().unwrap_or("");
+                    let date = crate::locomo::normalize_date(raw);
+                    if max_date.is_empty() || date > max_date { max_date = date; }
+                }
+            }
+            assert!(!max_date.is_empty(), "no session dates for {conv_id}");
+
+            for qa in conv["qa"].as_array().unwrap() {
+                let question = qa["question"].as_str().unwrap_or("");
+                let category = format!("cat{}", qa["category"].as_u64().unwrap_or(0));
+                *roster.entry(conv_id.to_string()).or_default() += 1;
+                let evidence: Vec<String> = qa["evidence"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|e| e.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let as_of = Some(max_date.as_str());
+                let top_k = mem_core::search::plan::planned_top_k(question, 14);
+
+                // ---- baseline arm: legacy pipeline ----
+                let t = std::time::Instant::now();
+                let base = search_soft_m2(&server.rest, "owner-key", question, top_k, as_of, true, false, None);
+                let base_ms = t.elapsed().as_secs_f64() * 1000.0;
+                if base["status"].as_str() == Some("error") { errors += 1; }
+
+                // ---- adaptive arm: the L0-L4 ladder ----
+                let t = std::time::Instant::now();
+                let adap = search_soft_m2(&server.rest, "owner-key", question, top_k, as_of, true, true, None);
+                let adap_ms = t.elapsed().as_secs_f64() * 1000.0;
+                if adap["status"].as_str() == Some("error") { errors += 1; }
+
+                // 100% citation verification on BOTH responses through one
+                // per-question cache — overlapping passages cost zero extra
+                // physical opens, exactly the production accounting.
+                let unique = std::cell::Cell::new(0usize);
+                let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
+                for resp in [&base, &adap] {
+                    let v = verify_citations(&mut cache, resp);
+                    assert!(v.is_valid(), "citation verification failure for {question:?}: {v:?}");
+                    cite_checked += v.references_checked;
+                    cite_ok += v.references_verified;
+                }
+                unique_opens += unique.get();
+
+                let recall = |resp: &Value, take: usize| -> (f64, bool) {
+                    let texts: Vec<String> = resp["passages"].as_array()
+                        .map(|a| a.iter().filter_map(|p| p["text"].as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    if evidence.is_empty() {
+                        return (1.0, true);
+                    }
+                    let found = evidence.iter()
+                        .filter(|e| texts.iter().take(take).any(|t| t.contains(&format!("[{e}]"))))
+                        .count();
+                    (found as f64 / evidence.len() as f64, found == evidence.len())
+                };
+                let (base_recall, base_all) = recall(&base, top_k);
+                let (adap_recall, adap_all) = recall(&adap, top_k);
+
+                let exec = &adap["execution"];
+                rows.push(json!({
+                    "conv": conv_id,
+                    "category": category,
+                    "question": question,
+                    "baseline": { "recall": base_recall, "all": base_all, "ms": base_ms },
+                    "adaptive": {
+                        "recall": adap_recall, "all": adap_all, "ms": adap_ms,
+                        "tier": exec["tier_executed"].as_str().unwrap_or("?"),
+                        "l4_found": exec["l4_candidates_found"].as_u64().unwrap_or(0),
+                        "l4_selected": exec["l4_passages_selected"].as_u64().unwrap_or(0),
+                        "dense_used": exec["dense_used"].as_bool().unwrap_or(false),
+                        "rerank_used": exec["rerank_used"].as_bool().unwrap_or(false),
+                        "steps": exec["steps"].as_array().map(|s| s.len()).unwrap_or(0),
+                    },
+                }));
+            }
+        }
+
+        // Exact dev-slice roster integrity.
+        assert_eq!(roster.get("conv-26").copied().unwrap_or(0), 199, "conv-26 roster drift: {roster:?}");
+        assert_eq!(roster.get("conv-30").copied().unwrap_or(0), 105, "conv-30 roster drift: {roster:?}");
+        assert_eq!(rows.len(), 304, "dev slice must be exactly 304 questions, got {}", rows.len());
+
+        let cats = ["cat1", "cat2", "cat3", "cat4", "cat5"];
+        let pct = |lats: &mut Vec<f64>, p: f64| -> f64 {
+            if lats.is_empty() { return 0.0 }
+            lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let idx = ((lats.len() - 1) as f64 * p).round() as usize;
+            lats[idx]
+        };
+
+        let mut report = json!({"questions": rows.len(), "errors": errors,
+            "citation_references_checked": cite_checked, "citation_references_verified": cite_ok,
+            "unique_citation_opens": unique_opens, "categories": {}});
+        println!("\n===== M4-B dev-slice diagnostic: baseline vs adaptive ({} questions, conv-26+conv-30) =====", rows.len());
+        println!("citation references: {cite_ok}/{cite_checked} verified, unique physical opens: {unique_opens}, errors: {errors}\n");
+        println!("cat    total | base_mean_recall base_all | adap_mean_recall adap_all | delta_pp");
+        let mut tier_counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut tier_lat: std::collections::BTreeMap<String, Vec<f64>> = std::collections::BTreeMap::new();
+        let mut all_base_lat: Vec<f64> = Vec::new();
+        let mut all_adap_lat: Vec<f64> = Vec::new();
+        let mut l4_found_total = 0u64;
+        let mut l4_selected_total = 0u64;
+        let mut l4_questions = 0usize;
+
+        for cat in cats {
+            let cat_rows: Vec<&Value> = rows.iter().filter(|r| r["category"].as_str() == Some(cat)).collect();
+            let total = cat_rows.len();
+            if total == 0 { continue }
+            let bm: f64 = cat_rows.iter().map(|r| r["baseline"]["recall"].as_f64().unwrap_or(0.0)).sum::<f64>() / total as f64;
+            let ba = cat_rows.iter().filter(|r| r["baseline"]["all"].as_bool() == Some(true)).count();
+            let am: f64 = cat_rows.iter().map(|r| r["adaptive"]["recall"].as_f64().unwrap_or(0.0)).sum::<f64>() / total as f64;
+            let aa = cat_rows.iter().filter(|r| r["adaptive"]["all"].as_bool() == Some(true)).count();
+            println!("{cat:<6} {total:>4} | {bm:>15.3} {ba:>8} | {am:>15.3} {aa:>8} | {:+.1}", (am - bm) * 100.0);
+            report["categories"][cat] = json!({
+                "total": total,
+                "baseline": { "mean_evidence_recall": bm, "all_evidence_recalled": ba },
+                "adaptive": { "mean_evidence_recall": am, "all_evidence_recalled": aa },
+                "delta_pp": (am - bm) * 100.0,
+            });
+            for r in cat_rows {
+                let tier = r["adaptive"]["tier"].as_str().unwrap_or("?").to_string();
+                *tier_counts.entry(tier.clone()).or_default() += 1;
+                tier_lat.entry(tier).or_default().push(r["adaptive"]["ms"].as_f64().unwrap_or(0.0));
+                all_base_lat.push(r["baseline"]["ms"].as_f64().unwrap_or(0.0));
+                all_adap_lat.push(r["adaptive"]["ms"].as_f64().unwrap_or(0.0));
+                let found = r["adaptive"]["l4_found"].as_u64().unwrap_or(0);
+                l4_found_total += found;
+                l4_selected_total += r["adaptive"]["l4_selected"].as_u64().unwrap_or(0);
+                if found > 0 { l4_questions += 1; }
+            }
+        }
+
+        // Per-category tier distribution.
+        println!("\n--- tier distribution per category ---");
+        for cat in cats {
+            let cat_rows: Vec<&Value> = rows.iter().filter(|r| r["category"].as_str() == Some(cat)).collect();
+            let mut dist = std::collections::BTreeMap::<String, usize>::new();
+            for r in &cat_rows {
+                *dist.entry(r["adaptive"]["tier"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+            }
+            println!("{cat}: {dist:?}");
+        }
+        println!("overall tiers: {tier_counts:?}");
+
+        // Latency overall and by tier.
+        let bp50 = pct(&mut all_base_lat.clone(), 0.50);
+        let bp95 = pct(&mut all_base_lat.clone(), 0.95);
+        let ap50 = pct(&mut all_adap_lat.clone(), 0.50);
+        let ap95 = pct(&mut all_adap_lat.clone(), 0.95);
+        println!("\n--- passage search latency ---");
+        println!("baseline: p50 {bp50:.1} ms, p95 {bp95:.1} ms");
+        println!("adaptive: p50 {ap50:.1} ms, p95 {ap95:.1} ms");
+        let mut tier_lat_json = json!({});
+        for (tier, lats) in tier_lat.iter_mut() {
+            let p50 = pct(lats, 0.50);
+            let p95 = pct(lats, 0.95);
+            println!("tier {tier}: n {} p50 {p50:.1} ms p95 {p95:.1} ms", lats.len());
+            tier_lat_json[tier] = json!({"n": lats.len(), "p50_ms": p50, "p95_ms": p95});
+        }
+        println!("\nL4 bridging: candidates total {l4_found_total}, selected total {l4_selected_total}, questions with bridge candidates {l4_questions}");
+        report["latency"] = json!({
+            "baseline": {"p50_ms": bp50, "p95_ms": bp95},
+            "adaptive": {"p50_ms": ap50, "p95_ms": ap95},
+            "by_tier": tier_lat_json,
+        });
+        report["tiers"] = json!(tier_counts);
+        report["l4"] = json!({"candidates_total": l4_found_total, "selected_total": l4_selected_total, "questions_with_candidates": l4_questions});
+
+        let out = ws.join(".local/m4b-devslice-report.json");
+        std::fs::write(&out, serde_json::to_string_pretty(&json!({"summary": report, "rows": rows})).unwrap()).unwrap();
+        println!("\nreport written to {}", out.display());
+        assert_eq!(errors, 0, "server/client errors during diagnostic");
+        assert_eq!(cite_checked, cite_ok, "citation resolution must be 100%");
     }
 
 }

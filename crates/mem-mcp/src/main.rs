@@ -70,7 +70,10 @@ fn main() {
                                         "top_k": { "type": "integer", "description": "Passages to return (default 3, up to 15)." },
                                         "include_abstained_passages": { "type": "boolean", "description": "Opt-in: when retrieval abstains, still return eligible passages with explicit insufficient_context status and confidence." },
                                         "scope": { "type": "string", "description": "Optional applicability scope for scoped supersession (e.g. staging, canary). Takes precedence over query-text scope derivation." },
-                                        "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only, never affects visibility. Required for correct cross-project attribution when your credential holds multiple projects." }
+                                        "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only, never affects visibility. Required for correct cross-project attribution when your credential holds multiple projects." },
+                                        "adaptive": { "type": "boolean", "description": "Opt-in adaptive execution ladder (L0 exact lexical to L4 deterministic multi-hop). Default false: the unchanged legacy pipeline." },
+                                        "max_tier": { "type": "string", "enum": ["L0", "L1", "L2", "L3", "L4"], "description": "Optional cap on the adaptive ladder. Requires adaptive: true." },
+                                        "include_execution_trace": { "type": "boolean", "description": "Attach the typed ExecutionTrace observability object to the response." }
                                     },
                                     "required": ["query"]
                                 }
@@ -274,25 +277,18 @@ fn url_encode(s: &str) -> String {
 
 /// Pure search-request construction — extracted so forwarding fidelity is
 /// unit-testable without a live server.
+/// Pure search request construction — an exact allowlist forwarder. Every
+/// field passes verbatim so malformed input (`max_tier: "L99"`,
+/// `adaptive: "yes"`, `max_tier` without `adaptive`) reaches REST validation
+/// and comes back as a tool error instead of being silently dropped or
+/// coerced. `key` and `project` are deliberately absent from the allowlist:
+/// credentials and project scope can never be smuggled through tool
+/// arguments.
 fn search_body(args: &Value) -> Value {
-    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-    let mut body = json!({ "query": query });
-    if let Some(as_of) = args.get("as_of").and_then(Value::as_str) {
-        body["as_of"] = json!(as_of);
-    }
-    if let Some(scope) = args.get("scope").and_then(Value::as_str) {
-        body["scope"] = json!(scope);
-    }
-    if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
-        body["top_k"] = json!(top_k);
-    }
-    if let Some(v) = args.get("include_abstained_passages").and_then(Value::as_bool) {
-        body["include_abstained_passages"] = json!(v);
-    }
-    if let Some(ap) = args.get("active_project").and_then(Value::as_str) {
-        body["active_project"] = json!(ap);
-    }
-    body
+    forward_body(args, &[
+        "query", "as_of", "scope", "top_k", "include_abstained_passages",
+        "active_project", "adaptive", "max_tier", "include_execution_trace",
+    ])
 }
 
 /// Pure fact-search request construction. The service owns validation,

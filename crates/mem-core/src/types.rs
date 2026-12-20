@@ -79,6 +79,57 @@ pub struct Manifest {
     pub articles: Vec<ManifestEntry>,
 }
 
+/// Adaptive execution tier (M4-B). Ordered: L0 exact lexical fast-path,
+/// L1 entity/temporal targeted lookup, L2 hybrid consensus, L3 cross-encoder
+/// reranked hybrid, L4 deterministic multi-hop graph expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ExecutionTier {
+    L0,
+    L1,
+    L2,
+    L3,
+    L4,
+}
+
+impl ExecutionTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecutionTier::L0 => "L0",
+            ExecutionTier::L1 => "L1",
+            ExecutionTier::L2 => "L2",
+            ExecutionTier::L3 => "L3",
+            ExecutionTier::L4 => "L4",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecutionStep {
+    pub tier: ExecutionTier,
+    /// "satisfied" | "escalated" | "capped" | "skipped"
+    pub outcome: String,
+    /// Deterministic machine-readable reason (e.g. "exact_lexical_consensus",
+    /// "entity_temporal_direct_hit", "hybrid_consensus", "reranked_sufficient",
+    /// "multihop_expanded", "intent_requires_escalation", "low_coverage",
+    /// "ambiguous_margin", "bm25_dense_disagreement", "strict_abstention_escalate",
+    /// "conflict_detected", "uncovered_multipart_clause", "max_tier_reached", "no_candidates").
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecutionTrace {
+    pub tier_executed: ExecutionTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tier: Option<ExecutionTier>,
+    pub steps: Vec<ExecutionStep>,
+    /// Distinct authorized cross-session L4 bridge candidates discovered.
+    pub l4_candidates_found: usize,
+    /// Distinct L4 bridge candidates that entered final selected passages.
+    pub l4_passages_selected: usize,
+    pub dense_used: bool,
+    pub rerank_used: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchRequest {
     pub query: String,
@@ -115,6 +166,20 @@ pub struct SearchRequest {
     /// preserves the strict evidence contract byte-for-byte.
     #[serde(default)]
     pub include_abstained_passages: bool,
+    /// Opt-in adaptive execution ladder (M4-B): when false the exact legacy
+    /// retrieval pipeline runs bit-for-bit. Default false.
+    #[serde(default)]
+    pub adaptive: bool,
+    /// Optional adaptive tier cap. Requires `adaptive: true` — the server
+    /// rejects the combination with HTTP 400 so a caller can never believe
+    /// retrieval is capped while the legacy pipeline actually runs.
+    #[serde(default)]
+    pub max_tier: Option<ExecutionTier>,
+    /// Opt-in observability: populate `execution` on the response even when
+    /// the legacy (non-adaptive) pipeline runs. Default false keeps the wire
+    /// shape byte-identical for all existing callers.
+    #[serde(default)]
+    pub include_execution_trace: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -178,6 +243,11 @@ pub struct SearchResponse {
     /// Acceptance rationale exposed only in opt-in soft-abstention responses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abstention_reasons: Vec<String>,
+    /// Adaptive execution observability (M4-B). Populated whenever the
+    /// request set `adaptive` or `include_execution_trace`; omitted otherwise
+    /// so default callers keep byte-identical wire responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionTrace>,
 }
 
 /// Current UTC date in ISO YYYY-MM-DD form, computed without external crates.

@@ -26,6 +26,7 @@ pub struct CorpusView {
 }
 
 
+#[derive(Clone)]
 pub struct CandidateRow {
     pub passage_id: String,
     pub score: f64,
@@ -57,6 +58,10 @@ pub struct CandidateRow {
     /// floating-point score, because high-df terms legitimately score
     /// near-zero.
     pub lexically_matched: bool,
+    /// Rank in the BM25 stream when lexically matched (usize::MAX otherwise)
+    /// — the exact value fusion already carried; exposed for adaptive-tier
+    /// consensus checks (M4-B). Read-only observability, zero behavior change.
+    pub bm_rank: usize,
     pub scope: String,
     pub effective_from: String,
     pub effective_until: String,
@@ -668,6 +673,7 @@ impl CorpusView {
                 authority,
                 ancestors,
                 lexically_matched: _bm_rank != usize::MAX,
+                bm_rank: _bm_rank,
                 scope,
                 effective_from: eff_from,
                 effective_until: eff_until,

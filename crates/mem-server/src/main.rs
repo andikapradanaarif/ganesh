@@ -383,6 +383,17 @@ async fn search_handler(
             ));
         }
     }
+    // M4-B contract: a tier cap only means something when the adaptive
+    // ladder actually runs. Reject the combination loudly so no caller can
+    // believe retrieval was capped while the legacy pipeline executed.
+    if req.max_tier.is_some() && !req.adaptive {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "max_tier requires adaptive: true".to_string(),
+            }),
+        ));
+    }
     let as_of = req.as_of.clone().unwrap_or_else(mem_core::types::now_iso);
     let top_k = req.top_k.unwrap_or(3);
     // Explicit scope takes precedence; otherwise derive from corpus-known
@@ -390,6 +401,9 @@ async fn search_handler(
     let explicit_scope = req.scope.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let query = req.query.clone();
     let as_of2 = as_of.clone();
+    let adaptive = req.adaptive;
+    let max_tier = req.max_tier;
+    let include_trace = req.include_execution_trace;
     let mut cfg = state.config.clone();
     cfg.include_abstained_passages = req.include_abstained_passages;
     let state2 = Arc::clone(&state);
@@ -417,6 +431,7 @@ async fn search_handler(
             idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: vec![],
+            execution: None,
         };
         // Scope resolution and the cache validity token share one short
         // lock: the token must describe exactly the store state the scope
@@ -438,50 +453,129 @@ async fn search_handler(
         // version, query, sorted resolved projects, as_of, scope, top_k and
         // active model identities. Delivery telemetry is outside this
         // boundary (the handler records it identically for hits and misses).
-        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, req.include_abstained_passages, &state2.model_identities);
+        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
         // Optimistic probe only: a miss here is not final (the post-lock
         // recheck below still runs) and must not increment misses — the
         // recheck is the single authoritative counting point per query.
         if let Some(cached) = state2.qcache.get_if_present(&cache_key) {
             return Ok(cached);
         }
-        // Embed OUTSIDE the store lock: ONNX inference is the expensive part
-        // of the fetch phase and must not serialize against other readers.
-        let qvec = mem_core::embed::embed_query(&query);
-        let view = {
-            let guard = lock_store(&state2)?;
-            // Consistent-snapshot revalidation: if a write committed since
-            // the scope derivation, the derived scope describes a different
-            // generation than the rows fetch would read. Re-derive under THIS
-            // held lock instead, so scope and rows always describe one
-            // generation; the cache key below then keys on the generation the
-            // response was actually computed from.
-            let live_token = guard.storage_version_token();
-            let (fetch_scope, fetch_token) = if live_token == token {
-                (scope.clone(), token)
-            } else {
-                let fs = match &explicit_scope {
-                    Some(s) => s.clone(),
-                    None => query_scope_of(&query, &mem_core::store::distinct_scopes(&guard)),
-                };
-                (fs, live_token)
-            };
-            token = fetch_token;
-            cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, &state2.model_identities);
-            // A concurrent request may already have computed this generation:
-            // a hit here is exact, and costs one hash lookup.
-            if let Some(cached) = state2.qcache.get(&cache_key) {
-                return Ok(cached);
+        let out = if adaptive {
+            // M4-B: the adaptive ladder runs in rounds — SQL fetch rounds
+            // under the lock, neural evaluation rounds lock-free, with a
+            // generation revalidation at every acquisition. A write that
+            // commits mid-escalation restarts the driver so no response ever
+            // mixes generations.
+            use mem_core::search::adaptive::{AdaptiveDriver, AdaptiveNeed};
+            let cap = max_tier.unwrap_or(mem_core::types::ExecutionTier::L4);
+            let mut driver = AdaptiveDriver::new(&query, &as_of2, top_k, &cfg, cap);
+            let mut restarts = 0usize;
+            let mut fetch_scope = scope.clone();
+            loop {
+                if driver.need() == AdaptiveNeed::Done {
+                    break;
+                }
+                // The raw-query embedding runs OFF the store lock, exactly
+                // like the legacy fetch path.
+                if driver.needs_query_embedding() {
+                    let qvec = mem_core::embed::embed_query(&query);
+                    driver.set_query_embedding(qvec);
+                }
+                {
+                    let guard = lock_store(&state2)?;
+                    let live_token = guard.storage_version_token();
+                    if live_token != token && restarts < 3 {
+                        token = live_token;
+                        fetch_scope = match &explicit_scope {
+                            Some(s) => s.clone(),
+                            None => query_scope_of(&query, &mem_core::store::distinct_scopes(&guard)),
+                        };
+                        driver.restart();
+                        restarts += 1;
+                    }
+                    driver.fetch_round(&guard, &projects, &as_of2, &fetch_scope).map_err(|e| {
+                        eprintln!("search storage error: {e}");
+                        LockErr
+                    })?;
+                }
+                driver.evaluate_round();
             }
-            mem_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg)
-                .map_err(|e| {
-                    eprintln!("search storage error: {e}");
-                    LockErr
-                })?
-        };
-        let out = match view.0 {
-            Some(v) => mem_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
-            None => insufficient(&query, &as_of2),
+            // Key the cache entry on the generation the response was actually
+            // computed from — restarts may have advanced the token.
+            cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
+            let (mut resp, trace) = match driver.take_result() {
+                Some(pair) => pair,
+                None => (insufficient(&query, &as_of2), mem_core::types::ExecutionTrace {
+                    tier_executed: mem_core::types::ExecutionTier::L0,
+                    max_tier: Some(cap),
+                    steps: vec![],
+                    l4_candidates_found: 0,
+                    l4_passages_selected: 0,
+                    dense_used: false,
+                    rerank_used: false,
+                }),
+            };
+            resp.execution = Some(trace);
+            resp
+        } else {
+            // Embed OUTSIDE the store lock: ONNX inference is the expensive part
+            // of the fetch phase and must not serialize against other readers.
+            let qvec = mem_core::embed::embed_query(&query);
+            let view = {
+                let guard = lock_store(&state2)?;
+                // Consistent-snapshot revalidation: if a write committed since
+                // the scope derivation, the derived scope describes a different
+                // generation than the rows fetch would read. Re-derive under THIS
+                // held lock instead, so scope and rows always describe one
+                // generation; the cache key below then keys on the generation the
+                // response was actually computed from.
+                let live_token = guard.storage_version_token();
+                let (fetch_scope, fetch_token) = if live_token == token {
+                    (scope.clone(), token)
+                } else {
+                    let fs = match &explicit_scope {
+                        Some(s) => s.clone(),
+                        None => query_scope_of(&query, &mem_core::store::distinct_scopes(&guard)),
+                    };
+                    (fs, live_token)
+                };
+                token = fetch_token;
+                cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
+                // A concurrent request may already have computed this generation:
+                // a hit here is exact, and costs one hash lookup.
+                if let Some(cached) = state2.qcache.get(&cache_key) {
+                    return Ok(cached);
+                }
+                mem_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg)
+                    .map_err(|e| {
+                        eprintln!("search storage error: {e}");
+                        LockErr
+                    })?
+            };
+            let mut out = match view.0 {
+                Some(v) => mem_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
+                None => insufficient(&query, &as_of2),
+            };
+            if include_trace {
+                // Non-adaptive observability: the legacy pipeline is the L3
+                // gold standard — the trace says exactly that, with the
+                // model-availability reality recorded, and zero behavioral
+                // change otherwise.
+                out.execution = Some(mem_core::types::ExecutionTrace {
+                    tier_executed: mem_core::types::ExecutionTier::L3,
+                    max_tier: None,
+                    steps: vec![mem_core::types::ExecutionStep {
+                        tier: mem_core::types::ExecutionTier::L3,
+                        outcome: "satisfied".to_string(),
+                        reason: "reranked_sufficient".to_string(),
+                    }],
+                    l4_candidates_found: 0,
+                    l4_passages_selected: 0,
+                    dense_used: mem_core::embed::available(),
+                    rerank_used: mem_core::rerank::available(),
+                });
+            }
+            out
         };
         // Cache only when the store did not mutate across the unlocked
         // compute: a response assembled over a mutation boundary belongs to

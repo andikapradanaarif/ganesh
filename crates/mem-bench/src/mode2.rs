@@ -39,6 +39,8 @@ pub(crate) struct Mode2Config {
     pub session_header: String,
     pub eval_concurrency: String,
     pub resume_qa: bool,
+    pub search_mode: String,
+    pub max_tier: String,
 }
 
 
@@ -112,6 +114,8 @@ pub(crate) fn parse_flag(cfg: &mut Mode2Config, args: &[String], i: usize) -> Re
             cfg.resume_qa = true;
             return Ok(Some(1));
         }
+        "--search-mode" => return string_flag(&mut cfg.search_mode, flag).map(Some),
+        "--max-tier" => return string_flag(&mut cfg.max_tier, flag).map(Some),
         // Credential hygiene is a CLI contract, not documentation: keys must
         // come from the environment. Exact key-bearing argv flags are rejected
         // explicitly rather than falling through as merely "unknown".
@@ -205,6 +209,8 @@ pub(crate) struct Mode2Runtime {
     pub session_header: Option<String>,
     pub eval_concurrency: usize,
     pub resume_qa: bool,
+    pub search_adaptive: bool,
+    pub max_tier: Option<String>,
 }
 
 impl Default for Mode2Runtime {
@@ -228,6 +234,8 @@ impl Default for Mode2Runtime {
             session_header: None,
             eval_concurrency: 1,
             resume_qa: false,
+            search_adaptive: false,
+            max_tier: None,
         }
     }
 }
@@ -371,6 +379,27 @@ pub(crate) fn validate_config(cfg: &Mode2Config, cache_dir: &str) -> Result<Mode
     if !matches!(profile_packing.as_str(), "core" | "legacy") {
         return Err("--profile-packing must be core or legacy".to_string());
     }
+    let search_mode = if cfg.search_mode.is_empty() {
+        "legacy".to_string()
+    } else {
+        cfg.search_mode.clone()
+    };
+    if !matches!(search_mode.as_str(), "legacy" | "adaptive") {
+        return Err("--search-mode must be legacy or adaptive".to_string());
+    }
+    let search_adaptive = search_mode == "adaptive";
+    let max_tier = if cfg.max_tier.is_empty() {
+        None
+    } else {
+        let t = cfg.max_tier.to_ascii_uppercase();
+        if !matches!(t.as_str(), "L0" | "L1" | "L2" | "L3" | "L4") {
+            return Err("--max-tier must be L0, L1, L2, L3 or L4".to_string());
+        }
+        Some(t)
+    };
+    if max_tier.is_some() && !search_adaptive {
+        return Err("--max-tier requires --search-mode adaptive".to_string());
+    }
     Ok(Mode2Runtime {
         reader,
         reader_reasoning_effort: if cfg.reader_reasoning_effort.is_empty() { None } else { Some(cfg.reader_reasoning_effort.clone()) },
@@ -390,6 +419,8 @@ pub(crate) fn validate_config(cfg: &Mode2Config, cache_dir: &str) -> Result<Mode
         session_header,
         eval_concurrency,
         resume_qa: cfg.resume_qa,
+        search_adaptive,
+        max_tier,
     })
 }
 
@@ -431,6 +462,11 @@ pub(crate) fn runtime_json(runtime: &Mode2Runtime) -> Value {
         "session_header": runtime.session_header,
         "eval_concurrency": runtime.eval_concurrency,
         "qa_checkpoint_enabled": runtime.resume_qa,
+        // M4-B retrieval mode is provenance: adaptive and legacy responses
+        // are computed by different pipelines, so a checkpoint must never
+        // survive a mode or cap change.
+        "search_adaptive": runtime.search_adaptive,
+        "max_tier": runtime.max_tier,
     })
 }
 

@@ -62,6 +62,7 @@ fn observe(store: &Store, projects: &[String]) -> (serde_json::Value, std::colle
                 idf_union_coverage: None,
                 qa_passages: None,
                 abstention_reasons: vec![],
+                execution: None,
             },
         };
         out[q] = serde_json::to_value(&resp).expect("serialize");

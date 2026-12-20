@@ -54,6 +54,7 @@ fn cand(pid: &str, rev: &str, text: &str) -> CandidateRow {
         authority: 0,
         ancestors: Default::default(),
         lexically_matched: true,
+        bm_rank: usize::MAX,
         scope: String::new(),
         effective_from: String::new(),
         effective_until: String::new(),
@@ -83,6 +84,7 @@ fn cfg(top_k: usize) -> RetrievalConfig {
         context_chain: false,
         action_check: false,
         include_abstained_passages: true,
+        expanded_pool_floor: 64,
     }
 }
 

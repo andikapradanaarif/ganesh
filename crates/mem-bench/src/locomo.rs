@@ -186,6 +186,11 @@ struct ConvDelta {
     arm_strict: mode2::ArmStats,
     arm_full: mode2::ArmStats,
     conv_lat: Vec<f64>,
+    // M4-B adaptive execution telemetry: tier distribution and L4 bridging
+    // counters, populated only when the run uses --search-mode adaptive.
+    tier_counts: std::collections::HashMap<String, usize>,
+    l4_candidates_total: usize,
+    l4_passages_selected_total: usize,
     conv_fact_lat: Vec<f64>,
     conv_profile_lat: Vec<f64>,
     conv_bundle_lat: Vec<f64>,
@@ -229,6 +234,9 @@ impl ConvDelta {
 
 #[derive(Default)]
 struct Globals {
+    tier_counts: std::collections::HashMap<String, usize>,
+    l4_candidates_total: usize,
+    l4_passages_selected_total: usize,
     acct: mode2::ProviderAccounting,
     arm_a: mode2::ArmStats,
     arm_b: mode2::ArmStats,
@@ -258,6 +266,11 @@ struct Globals {
 }
 
 fn fold_conv(g: &mut Globals, ci: usize, d: ConvDelta) {
+    for (tier, n) in d.tier_counts.iter() {
+        *g.tier_counts.entry(tier.clone()).or_insert(0) += n;
+    }
+    g.l4_candidates_total += d.l4_candidates_total;
+    g.l4_passages_selected_total += d.l4_passages_selected_total;
     g.acct.merge(&d.acct);
     g.arm_a.merge(&d.arm_a);
     g.arm_b.merge(&d.arm_b);
@@ -782,10 +795,16 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
         // soft search only when a reader is active rather than changing
         // the Mode-1 measurement.
         let reader_resp = if m2.reader.is_some() {
-            benchutil::search_soft(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date), true)
+            benchutil::search_soft_m2(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date), true, m2.search_adaptive, m2.max_tier.as_deref())
         } else {
             resp.clone()
         };
+        if let Some(exec) = reader_resp.get("execution") {
+            let tier = exec["tier_executed"].as_str().unwrap_or("?");
+            *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+            d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
+            d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
+        }
 
         if cat == "5" && valid_response {
             d.abstain_total += 1;
@@ -1191,6 +1210,13 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         "unique_citations_opened": g.unique_opens,
         "citations_ok": g.cites_ok,
     });
+    if m2.search_adaptive {
+        report["aggregate"]["search_mode"] = json!("adaptive");
+        report["aggregate"]["max_tier"] = json!(m2.max_tier);
+        report["aggregate"]["tier_counts"] = json!(g.tier_counts);
+        report["aggregate"]["l4_candidates_total"] = json!(g.l4_candidates_total);
+        report["aggregate"]["l4_passages_selected_total"] = json!(g.l4_passages_selected_total);
+    }
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }

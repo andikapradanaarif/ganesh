@@ -16,6 +16,16 @@ fn skip_qa_verifier(cfg: &RetrievalConfig) -> bool {
 }
 
 pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str) -> (SearchResponse, SearchDebug) {
+    evaluate_inner(view, query, caller, cfg, as_of, false, None)
+}
+
+/// Tiered-evaluation variant (M4-B): `skip_rerank` force-elides cross-encoder
+/// inference for the L0-L2 fast paths even when the model is installed, and
+/// `rerank_memo` carries deterministic base cross-encoder scores keyed by
+/// passage id across re-evaluation rounds so L4 bridge merging pays inference
+/// only for genuinely new passages. Both are inert on the legacy path, which
+/// calls `evaluate` above.
+pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str, skip_rerank: bool, mut rerank_memo: Option<&mut std::collections::HashMap<String, f32>>) -> (SearchResponse, SearchDebug) {
     let mut debug = SearchDebug {
         union_coverage: 0.0,
         top_coverage: 0.0,
@@ -42,6 +52,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
         idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: vec![],
+            execution: None,
     };
 
     let terms = query_terms(query);
@@ -175,7 +186,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
     // Pool, eligibility, acceptance, and the three-passage limit are
     // unchanged. Ties keep better bm25 rank via stable sort over eligible order.
     let mut rerank_order: Option<Vec<usize>> = None;
-    if crate::rerank::available() {
+    if crate::rerank::available() && !skip_rerank {
         let mut scored: Vec<(usize, f32)> = Vec::new();
         let mut contexts: Vec<(usize, String)> = Vec::new();
         for &i in &eligible {
@@ -238,14 +249,38 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
                 }
             }
         }
-        let rerank_scores = if cfg.top_k > 3 {
-            crate::rerank::score_batch_wide(query, &passages)
+        // Memoized base scoring (M4-B): base cross-encoder scores are a pure
+        // deterministic function of (query, passage context), so scores
+        // computed in an earlier tier round are reused verbatim and only
+        // genuinely new passages (L4 bridges) cost inference. The legacy path
+        // passes no memo and every score is computed exactly as before.
+        let mut base_scores: Vec<Option<f32>> = Vec::with_capacity(contexts.len());
+        let mut missing: Vec<usize> = Vec::new();
+        for (pos, (i, _)) in contexts.iter().enumerate() {
+            let pid = &view.candidates[*i].passage_id;
+            let hit = rerank_memo.as_deref().and_then(|m| m.get(pid).copied());
+            if hit.is_none() {
+                missing.push(pos);
+            }
+            base_scores.push(hit);
+        }
+        let infer: Vec<String> = missing.iter().map(|&pos| passages[pos].clone()).collect();
+        let inferred: Option<Vec<f32>> = if infer.is_empty() {
+            Some(Vec::new())
+        } else if cfg.top_k > 3 {
+            crate::rerank::score_batch_wide(query, &infer)
         } else {
-            crate::rerank::score_batch(query, &passages)
+            crate::rerank::score_batch(query, &infer)
         };
-        if let Some(sc) = rerank_scores {
-            for ((i, _), s) in contexts.iter().zip(sc.iter()) {
-                let mut v = *s;
+        if let Some(sc) = inferred {
+            for (min_pos, s) in missing.iter().zip(sc.iter()) {
+                base_scores[*min_pos] = Some(*s);
+                if let Some(m) = rerank_memo.as_deref_mut() {
+                    m.insert(view.candidates[contexts[*min_pos].0].passage_id.clone(), *s);
+                }
+            }
+            for ((i, _), base) in contexts.iter().zip(base_scores.iter()) {
+                let mut v = base.unwrap_or(f32::MIN);
                 if let Some(w) = temporal_window.as_ref().filter(|w| cfg.top_k > 3 || w.kind != "relative_months") {
                     let occ = view
                         .candidates
@@ -718,6 +753,7 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
             idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: debug.trace.reasons.clone(),
+            execution: None,
         }, debug);
     }
 
