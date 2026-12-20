@@ -111,7 +111,32 @@ pub struct FactProfileHttpRequest {
     #[serde(default)]
     pub max_facts_per_entity: Option<usize>,
     #[serde(default)]
+    pub token_budget: Option<usize>,
+    #[serde(default)]
+    pub intent_gate: bool,
+    #[serde(default)]
+    pub evidence_gap_only: bool,
+    #[serde(default)]
+    pub exclude_fact_ids: Vec<String>,
+    #[serde(default)]
+    pub exclude_citations: Vec<String>,
+    #[serde(default)]
+    pub min_relevance: Option<f64>,
+    #[serde(default)]
     pub key: Option<String>,
+}
+
+impl FactProfileHttpRequest {
+    fn pack_options(&self) -> mem_core::facts::pack::ProfilePackOptions {
+        mem_core::facts::pack::ProfilePackOptions {
+            token_budget: self.token_budget,
+            intent_gate: self.intent_gate,
+            evidence_gap_only: self.evidence_gap_only,
+            exclude_fact_ids: self.exclude_fact_ids.clone(),
+            exclude_citations: self.exclude_citations.clone(),
+            min_relevance: self.min_relevance,
+        }
+    }
 }
 
 /// POST /v1/facts/profile: deterministic citation-grounded aggregation over
@@ -131,13 +156,36 @@ pub async fn profile_facts_handler(
     if req.query.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "query must be non-empty"}))));
     }
+    // Bounded-work validation for the additive packing options: budgets are
+    // capped, the relevance override must be a finite non-negative score,
+    // and exclusion lists stay small enough that subtractive filtering can
+    // never become a request-amplification vector.
+    if req.token_budget.is_some_and(|b| b > 32_768) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "token_budget must be <= 32768"}))));
+    }
+    if req.min_relevance.is_some_and(|v| !v.is_finite() || v < 0.0) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "min_relevance must be a finite non-negative number"}))));
+    }
+    if req.exclude_fact_ids.len() > 512 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "exclude_fact_ids must contain at most 512 entries"}))));
+    }
+    if req.exclude_citations.len() > 512 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "exclude_citations must contain at most 512 entries"}))));
+    }
+    let options = req.pack_options();
+    // Lock-free early exit: intent-gated-out and zero-budget requests never
+    // touch the store mutex, SQLite or ONNX — the gated response is a pure
+    // function of the query string.
+    if let Some(decision) = mem_core::facts::pack::presql_gate_decision(&req.query, &options) {
+        return Ok(Json(mem_core::facts::pack::gated_pack_response(&req.query, &as_of, decision, options.token_budget)));
+    }
     tokio::task::spawn_blocking(move || {
         let snapshot = {
             let guard = crate::lock_store(&state)?;
             facts::profile::profile_snapshot(&guard, &projects, &req.query, &as_of, &req.scope, req.include_archived)
                 .map_err(fact_error)?
         };
-        Ok(Json(snapshot.rank(req.max_facts_per_entity.unwrap_or(80))))
+        Ok(Json(snapshot.rank_packed(req.max_facts_per_entity.unwrap_or(80), &options)))
     }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "profile worker failed"}))))?
 }
 

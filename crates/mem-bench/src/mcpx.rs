@@ -121,3 +121,111 @@ impl Drop for Mcp {
         let _ = self.child.kill();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mem_core::citation::sha256_hex;
+    use mem_core::facts::sha256_span_prefix;
+    use mem_core::store::Store;
+    use mem_core::types::ManifestEntry;
+
+    fn entry(revision: &str, project: &str) -> ManifestEntry {
+        ManifestEntry {
+            article_id: "parity-article".into(), title: "Parity article".into(), pageid: 0,
+            revision: revision.into(), revision_url: String::new(), publisher: "t".into(), url: String::new(),
+            license: "CC0".into(), license_url: String::new(), permission: "t".into(), retrieved: String::new(),
+            bytes: 0, sha256: String::new(), file: String::new(), family: String::new(),
+            effective_from: None, effective_until: None, occurred_at: Some("2026-01-01".into()),
+            author: "seed".into(), source_type: "log".into(), project: project.into(), scope: String::new(),
+            authority: 0, supersedes: None, supersede_mode: String::new(), claim_key: String::new(),
+            audience: String::new(), supports: vec![],
+        }
+    }
+
+    /// Boot a server over a two-fact fixture written through the real HTTP
+    /// write path: one query-relevant residence fact plus unrelated trivia.
+    fn boot_parity() -> (crate::benchutil::Server, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("facts.db");
+        let text = "Alice lives in Paris.\nAlice went camping in the woods.";
+        let mut store = Store::open(&db).unwrap();
+        let mut e = entry("parity-r1", "alpha");
+        e.sha256 = sha256_hex(text.as_bytes());
+        e.bytes = text.len() as u64;
+        store.import_snapshot(&e, text.as_bytes()).unwrap();
+        store.rebuild_index().unwrap();
+        drop(store);
+        let policy = dir.path().join("policy.json");
+        std::fs::write(&policy, json!({"keys":{
+            "key-alpha":{"installation":"alpha-owner","projects":["alpha"],"owner":true}
+        }}).to_string()).unwrap();
+        let server = crate::benchutil::spawn_server(&db, &policy);
+        // Write both facts through the real write API.
+        let detail = crate::benchutil::post_json(&server.rest, "key-alpha", "/v1/revisions/parity-r1", json!({}))
+            .or_else(|_| -> Result<Value, String> {
+                ureq::get(&format!("{}/v1/revisions/parity-r1", server.rest)).set(mem_brand::AUTH_HEADER, "key-alpha").call()
+                    .map_err(|e| format!("{e}"))?.into_json::<Value>().map_err(|e| format!("{e}"))
+            }).unwrap();
+        let passages = detail["passages"].as_array().unwrap();
+        let write = |key: &str, object: &str, predicate: &str, needle: &str, cardinality: &str| {
+            let (pid, ptext) = passages.iter()
+                .map(|p| (p["passage_id"].as_str().unwrap().to_string(), p["text"].as_str().unwrap().to_string()))
+                .find(|(_, t)| t.contains(needle)).expect("needle in a passage");
+            let start = ptext.find(needle).unwrap();
+            let end = start + needle.len();
+            let body = json!({
+                "idempotency_key": key, "project": "alpha", "subject": "Alice", "predicate": predicate,
+                "object_text": object, "slot_cardinality": cardinality, "valid_from": "2026-01-01",
+                "supports": [{"passage_id": pid, "span_start": start, "span_end": end,
+                    "span_digest": sha256_span_prefix(&ptext.as_bytes()[start..end])}],
+            });
+            let receipt = crate::benchutil::post_json(&server.rest, "key-alpha", "/v1/facts", body).unwrap();
+            assert!(matches!(receipt["status"].as_str().unwrap_or(""), "inserted" | "already_present"), "{receipt}");
+        };
+        write("parity-live", "Paris", "lives_in", "Alice lives in Paris", "single");
+        write("parity-trivia", "camping in the woods", "went_camping", "Alice went camping in the woods", "multi");
+        (server, dir)
+    }
+
+    fn rest_profile(rest: &str, args: &Value) -> Value {
+        crate::benchutil::post_json(rest, "key-alpha", "/v1/facts/profile", args.clone()).unwrap()
+    }
+
+    #[test]
+    fn rest_and_mcp_entity_profile_are_byte_identical() {
+        let (server, _dir) = boot_parity();
+        let mut mcp = Mcp::spawn(&server.rest, "key-alpha");
+        let requests = vec![
+            // Unpacked legacy shape: no packing keys anywhere.
+            json!({"query": "Where does Alice live?", "as_of": "2026-01-15"}),
+            // Packed + gated core shape with every option forwarded.
+            json!({
+                "query": "Which cities has Alice lived in?", "as_of": "2026-01-15",
+                "token_budget": 600, "intent_gate": true, "evidence_gap_only": true,
+                "exclude_fact_ids": ["never-existed"], "exclude_citations": ["0123456789abcdef01234567"],
+            }),
+            // Pre-SQL intent-gated response parity.
+            json!({"query": "Where does Alice live?", "intent_gate": true}),
+            // Zero-budget deterministic gate-out.
+            json!({"query": "Which cities has Alice lived in?", "token_budget": 0}),
+        ];
+        for args in &requests {
+            let rest_body = rest_profile(&server.rest, args);
+            let mcp_body = mcp.tool("get_entity_profile", args.clone());
+            assert_eq!(
+                serde_json::to_string(&rest_body).unwrap(),
+                serde_json::to_string(&mcp_body).unwrap(),
+                "REST and MCP payloads diverge for {args}"
+            );
+            assert_ne!(mcp_body["status"].as_str().unwrap_or(""), "mcp_error", "{mcp_body}");
+        }
+        // Invalid input: REST rejects with a client error; MCP surfaces the
+        // same rejection as a tool error naming the status — never silent.
+        let bad = json!({"query": "q", "token_budget": 99999});
+        assert!(crate::benchutil::post_json(&server.rest, "key-alpha", "/v1/facts/profile", bad.clone()).is_err());
+        let err = mcp.tool("get_entity_profile", bad);
+        assert_eq!(err["status"], "error", "invalid input surfaces as tool error: {err}");
+        assert!(err["raw"].as_str().unwrap_or("").contains("400"), "{err}");
+    }
+}

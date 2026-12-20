@@ -30,6 +30,8 @@ pub(crate) struct Mode2Config {
     pub consolidate_profile: String,
     pub consolidate_reasoning_effort: String,
     pub consolidate_concurrency: String,
+    pub profile_token_budget: Option<usize>,
+    pub profile_packing: String,
     pub rpm_delay_ms: u64,
     pub strict_control: bool,
     pub full_context_control: bool,
@@ -80,6 +82,12 @@ pub(crate) fn parse_flag(cfg: &mut Mode2Config, args: &[String], i: usize) -> Re
         "--consolidate-profile" => return string_flag(&mut cfg.consolidate_profile, flag).map(Some),
         "--consolidator-reasoning-effort" | "--consolidate-reasoning-effort" => return string_flag(&mut cfg.consolidate_reasoning_effort, flag).map(Some),
         "--consolidator-concurrency" | "--consolidate-concurrency" => return string_flag(&mut cfg.consolidate_concurrency, flag).map(Some),
+        "--profile-token-budget" => {
+            let v = value(flag)?;
+            cfg.profile_token_budget = Some(v.parse::<usize>().map_err(|_| "--profile-token-budget requires a numeric token count".to_string())?);
+            return Ok(Some(2));
+        }
+        "--profile-packing" => return string_flag(&mut cfg.profile_packing, flag).map(Some),
         "--rpm-delay-ms" => {
             let v = value(flag)?;
             cfg.rpm_delay_ms = v.parse::<u64>().map_err(|_| "--rpm-delay-ms requires a numeric millisecond value".to_string())?;
@@ -187,6 +195,8 @@ pub(crate) struct Mode2Runtime {
     pub consolidate_profile: String,
     pub consolidate_reasoning_effort: Option<String>,
     pub consolidate_concurrency: usize,
+    pub profile_token_budget: usize,
+    pub profile_packing: String,
     pub judge_api: String,
     pub rpm_delay_ms: u64,
     pub strict_control: bool,
@@ -208,6 +218,8 @@ impl Default for Mode2Runtime {
             consolidate_profile: "facts".to_string(),
             consolidate_reasoning_effort: None,
             consolidate_concurrency: 1,
+            profile_token_budget: 600,
+            profile_packing: "core".to_string(),
             judge_api: "openai".to_string(),
             rpm_delay_ms: 0,
             strict_control: false,
@@ -347,6 +359,18 @@ pub(crate) fn validate_config(cfg: &Mode2Config, cache_dir: &str) -> Result<Mode
     if !matches!(consolidate_profile.as_str(), "facts" | "coding") {
         return Err("--consolidate-profile must be facts or coding".to_string());
     }
+    let profile_token_budget = cfg.profile_token_budget.unwrap_or(600);
+    if profile_token_budget > 4096 {
+        return Err("--profile-token-budget must be in 0..=4096".to_string());
+    }
+    let profile_packing = if cfg.profile_packing.is_empty() {
+        "core".to_string()
+    } else {
+        cfg.profile_packing.clone()
+    };
+    if !matches!(profile_packing.as_str(), "core" | "legacy") {
+        return Err("--profile-packing must be core or legacy".to_string());
+    }
     Ok(Mode2Runtime {
         reader,
         reader_reasoning_effort: if cfg.reader_reasoning_effort.is_empty() { None } else { Some(cfg.reader_reasoning_effort.clone()) },
@@ -356,6 +380,8 @@ pub(crate) fn validate_config(cfg: &Mode2Config, cache_dir: &str) -> Result<Mode
         consolidate_profile,
         consolidate_reasoning_effort: if cfg.consolidate_reasoning_effort.is_empty() { None } else { Some(cfg.consolidate_reasoning_effort.clone()) },
         consolidate_concurrency,
+        profile_token_budget,
+        profile_packing,
         judge_api,
         rpm_delay_ms: cfg.rpm_delay_ms,
         strict_control: cfg.strict_control,
@@ -391,6 +417,8 @@ pub(crate) fn runtime_json(runtime: &Mode2Runtime) -> Value {
         }),
         "consolidator": runtime.consolidator.as_ref().map(transport),
         "consolidate_profile": runtime.consolidate_profile,
+        "profile_token_budget": runtime.profile_token_budget,
+        "profile_packing": runtime.profile_packing,
         "judge_api": runtime.judge_api,
         "reader_reasoning_effort": runtime.reader_reasoning_effort,
         "judge_reasoning_effort": runtime.judge_reasoning_effort,

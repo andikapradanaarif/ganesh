@@ -357,3 +357,165 @@ fn profile_preserves_distinct_object_entity_ids() {
         .collect();
     assert_eq!(items.len(), 2, "distinct object entities with identical text remain separate profile items");
 }
+
+
+// ---- M4-A: packed profile integration over real truth resolution ----
+
+/// Two-fact fixture: one query-relevant residence fact plus one unrelated
+/// trivia fact, each grounded in its own passage.
+fn packed_fixture() -> (tempfile::TempDir, Store, String, String) {
+    let (d, mut store) = test_store();
+    imp(&mut store, entry("pk-live-r", "pk-live", "alpha", "2026-01-04"), "Alice lives in Paris.");
+    imp(&mut store, entry("pk-trivia-r", "pk-trivia", "alpha", "2026-01-04"), "Alice went camping in the woods last weekend.");
+    let (lpid, ltext) = passage(&store, "pk-live-r");
+    let (tpid, ttext) = passage(&store, "pk-trivia-r");
+    let mut live = spec("pk-live-fact", "Paris", "single", "2026-01-04", vec![support(&lpid, &ltext, "Alice lives in Paris")]);
+    live.predicate = "lives_in".into();
+    live.tags = vec!["residence".into()];
+    upsert_fact(&mut store, &live).unwrap();
+    let mut trivia = spec("pk-trivia-fact", "camping in the woods last weekend", "multi", "2026-01-04", vec![support(&tpid, &ttext, "Alice went camping in the woods last weekend")]);
+    trivia.predicate = "went_camping".into();
+    trivia.tags = vec!["hobbies".into()];
+    upsert_fact(&mut store, &trivia).unwrap();
+    let live_citation = crate::store::citation_token_for_revision(&store, "pk-live-r").unwrap();
+    let trivia_citation = crate::store::citation_token_for_revision(&store, "pk-trivia-r").unwrap();
+    (d, store, live_citation, trivia_citation)
+}
+
+#[test]
+fn packed_profile_omits_packing_field_and_matches_legacy_when_inactive() {
+    let (_d, store, _, _) = packed_fixture();
+    let snapshot = crate::facts::profile::profile_snapshot(&store, &projects(), "Where does Alice live?", "2026-01-15", "", false).unwrap();
+    let legacy = snapshot.rank(80);
+    assert!(legacy.packing.is_none(), "legacy path never emits the packing field");
+    // The serialized wire form carries no `packing` key at all — the exact
+    // backward-compatibility contract for existing callers.
+    let wire = serde_json::to_string(&legacy).unwrap();
+    assert!(!wire.contains("packing"), "packing key absent on the wire: {wire}");
+
+    // rank_packed with default (inactive) options is bit-identical.
+    let snapshot2 = crate::facts::profile::profile_snapshot(&store, &projects(), "Where does Alice live?", "2026-01-15", "", false).unwrap();
+    let packed_inactive = snapshot2.rank_packed(80, &crate::facts::pack::ProfilePackOptions::default());
+    assert!(packed_inactive.packing.is_none());
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), serde_json::to_string(&packed_inactive).unwrap(), "inactive packing must be bit-identical to legacy");
+}
+
+#[test]
+fn packed_profile_end_to_end_relevance_gap_and_citations() {
+    let (_d, store, live_citation, trivia_citation) = packed_fixture();
+    // The live fact is already retrieved (excluded) and its citation already
+    // seen; trivia carries no query relevance. The whole profile must gate
+    // out — zero filler — while counters explain exactly why.
+    let live_fact_id = crate::facts::fact_id_for("alpha", "pk-live-fact");
+    let snapshot = crate::facts::profile::profile_snapshot(&store, &projects(), "Where does Alice live?", "2026-01-15", "", false).unwrap();
+    let out = snapshot.rank_packed(80, &crate::facts::pack::ProfilePackOptions {
+        token_budget: Some(600),
+        intent_gate: false,
+        evidence_gap_only: true,
+        exclude_fact_ids: vec![live_fact_id.clone()],
+        exclude_citations: vec![live_citation.clone()],
+        min_relevance: None,
+    });
+    let packing = out.packing.as_ref().expect("packing summary when active");
+    assert_eq!(packing.candidates_total, 2, "both authorized facts are candidates: {packing:?}");
+    assert_eq!(packing.dropped_by_fact_dedup, 1);
+    assert!(out.entity_profiles.is_empty(), "no trivia filler: {:?}", out.entity_profiles);
+    assert_eq!(out.status, "insufficient_context");
+
+    // Net-new control: unexclude the live fact — it carries a citation the
+    // caller has not seen, so the profile attaches with verified evidence.
+    let snapshot2 = crate::facts::profile::profile_snapshot(&store, &projects(), "Where does Alice live?", "2026-01-15", "", false).unwrap();
+    let attached = snapshot2.rank_packed(80, &crate::facts::pack::ProfilePackOptions {
+        token_budget: Some(600),
+        intent_gate: false,
+        evidence_gap_only: true,
+        exclude_fact_ids: vec![],
+        exclude_citations: vec![],
+        min_relevance: None,
+    });
+    let ap = attached.packing.as_ref().unwrap();
+    assert_eq!(attached.status, "ok", "{ap:?}");
+    assert_eq!(ap.gate_decision, "attached");
+    assert!(ap.net_new_items_kept >= 1);
+    assert!(ap.estimated_tokens <= 600, "budget respected: {}", ap.estimated_tokens);
+    let items: Vec<_> = attached.entity_profiles.iter().flat_map(|p| p.categories.iter()).flat_map(|c| c.items.iter()).collect();
+    assert!(!items.is_empty());
+    for item in &items {
+        assert!(!item.citations.is_empty(), "every surviving item carries complete citations");
+    }
+    // The relevant item is present; the camping trivia is not (relevance floor).
+    let objects: Vec<&str> = items.iter().map(|i| i.object.as_str()).collect();
+    assert!(objects.iter().any(|o| o.contains("Paris")), "{objects:?}");
+    assert!(!objects.iter().any(|o| o.contains("camping")), "trivia defeated end-to-end: {objects:?}");
+    let _ = trivia_citation;
+}
+
+#[test]
+fn packed_profile_zero_budget_early_exit_needs_no_store_work() {
+    let (_d, store, _, _) = packed_fixture();
+    let snapshot = crate::facts::profile::profile_snapshot(&store, &projects(), "Where does Alice live?", "2026-01-15", "", false).unwrap();
+    let out = snapshot.rank_packed(80, &crate::facts::pack::ProfilePackOptions {
+        token_budget: Some(0),
+        ..Default::default()
+    });
+    let p = out.packing.as_ref().unwrap();
+    assert_eq!(p.gate_decision, "gated_out_budget");
+    assert_eq!(p.candidates_total, 0, "the zero-budget short-circuit runs before candidate assembly");
+    assert!(out.entity_profiles.is_empty());
+}
+
+#[test]
+fn packed_profile_dense_rescues_zero_lexical_paraphrase_when_embedder_present() {
+    // Positive paraphrase control: the fact shares ZERO content terms with
+    // the query ("live" vs "resides at apartment in the 7th arrondissement"
+    // — different stems, no object overlap). Under the real bge-small
+    // embedder the dense component (measured 4.58, above the strict 4.2
+    // single-hop floor) must rescue it; in embedder-less deployments the
+    // same item correctly fails the lexical-only floor. Both branches are
+    // pinned so REQUIRE-mode and default-mode runs each verify their mode.
+    let (d, mut store) = test_store();
+    let _ = d;
+    imp(&mut store, entry("pk-apt-r", "pk-apt", "alpha", "2026-01-04"), "Alice resides at an apartment in the 7th arrondissement.");
+    let (pid, ptext) = passage(&store, "pk-apt-r");
+    let mut apt = spec("pk-apt-fact", "apartment in the 7th arrondissement", "single", "2026-01-04", vec![support(&pid, &ptext, "Alice resides at an apartment in the 7th arrondissement")]);
+    apt.predicate = "resides_at".into();
+    apt.tags = vec![];
+    upsert_fact(&mut store, &apt).unwrap();
+
+    let query = "Where does Alice live?";
+    let embedder_present = crate::embed::embed_query(query).is_some();
+    let snapshot = crate::facts::profile::profile_snapshot(&store, &projects(), query, "2026-01-15", "", false).unwrap();
+    let out = snapshot.rank_packed(80, &crate::facts::pack::ProfilePackOptions {
+        token_budget: Some(600),
+        evidence_gap_only: true,
+        ..Default::default()
+    });
+    let packing = out.packing.as_ref().unwrap();
+    if embedder_present {
+        assert_eq!(packing.gate_decision, "attached", "dense paraphrase rescue under real bge-small: {packing:?}");
+        assert_eq!(packing.dropped_by_relevance, 0, "{packing:?}");
+        let objects: Vec<&str> = out.entity_profiles.iter().flat_map(|p| p.categories.iter()).flat_map(|c| c.items.iter()).map(|i| i.object.as_str()).collect();
+        assert!(objects.iter().any(|o| o.contains("arrondissement")), "{objects:?}");
+    } else {
+        assert_eq!(packing.dropped_by_relevance, 1, "lexical-only mode: zero-overlap paraphrase cannot pass: {packing:?}");
+    }
+}
+
+#[test]
+fn packed_profile_drops_same_entity_trivia_even_with_embedder() {
+    // Negative trivia control under real bge-small: same-entity unrelated
+    // facts score dense 3.2-4.0 (measured) — below the recalibrated strict
+    // floor 4.2 — so the trivia must drop in BOTH embedder modes, not just
+    // lexical-only mode. This is the cat4 regression class end to end.
+    let (_d, store, _, _) = packed_fixture();
+    let snapshot = crate::facts::profile::profile_snapshot(&store, &projects(), "Where does Alice live?", "2026-01-15", "", false).unwrap();
+    let out = snapshot.rank_packed(80, &crate::facts::pack::ProfilePackOptions {
+        token_budget: Some(600),
+        ..Default::default()
+    });
+    let packing = out.packing.as_ref().unwrap();
+    let objects: Vec<&str> = out.entity_profiles.iter().flat_map(|p| p.categories.iter()).flat_map(|c| c.items.iter()).map(|i| i.object.as_str()).collect();
+    assert!(objects.iter().any(|o| o.contains("Paris")), "relevant item survives: {objects:?}");
+    assert!(!objects.iter().any(|o| o.contains("camping")), "same-entity trivia dropped in every embedder mode: {objects:?}");
+    assert!(packing.dropped_by_relevance >= 1, "trivia counted: {packing:?}");
+}

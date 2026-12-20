@@ -1,7 +1,8 @@
 //! Thin local MCP bridge: stdio JSON-RPC server forwarding to the REST service.
-//! Implements initialize, tools/list and tools/call with seven tools:
+//! Implements initialize, tools/list and tools/call with these tools:
 //!   search_context {query}  -> POST /v1/search
 //!   search_facts {query} -> POST /v1/facts/search
+//!   get_entity_profile {query} -> POST /v1/facts/profile
 //!   open_citation {citation} -> GET /v1/citations/{token}
 //!   get_brief {project} -> POST /v1/brief
 //!   save_checkpoint -> POST /v1/checkpoints
@@ -103,6 +104,27 @@ fn main() {
                                         "scope": { "type": "string" },
                                         "include_metrics": { "type": "boolean" }
                                     }
+                                }
+                            },
+                            {
+                                "name": "get_entity_profile",
+                                "description": "Deterministic citation-grounded entity profiles for a query. Optional token-budgeted packing, relevance filtering and evidence-gap gating: token_budget, intent_gate, evidence_gap_only, exclude_fact_ids, exclude_citations, min_relevance. Pure forwarder for POST /v1/facts/profile.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "query": { "type": "string" },
+                                        "as_of": { "type": "string", "description": "ISO date (YYYY-MM-DD) for the factual valid-time read." },
+                                        "scope": { "type": "string" },
+                                        "include_archived": { "type": "boolean" },
+                                        "max_facts_per_entity": { "type": "integer" },
+                                        "token_budget": { "type": "integer", "description": "Hard whole-item token budget for the rendered entity_profiles JSON (max 32768). 0 gates the profile out deterministically." },
+                                        "intent_gate": { "type": "boolean", "description": "Gate out structurally profile-free queries before any retrieval work." },
+                                        "evidence_gap_only": { "type": "boolean", "description": "Attach only when at least one relevant item carries net-new citation evidence beyond exclude_citations." },
+                                        "exclude_fact_ids": { "type": "array", "items": { "type": "string" }, "description": "Caller-already-retrieved fact IDs to subtract from profile output." },
+                                        "exclude_citations": { "type": "array", "items": { "type": "string" }, "description": "Caller-already-retrieved passage citation tokens used to measure passage overlap." },
+                                        "min_relevance": { "type": "number", "description": "Optional override for the relevance score floor." }
+                                    },
+                                    "required": ["query"]
                                 }
                             },
                             {
@@ -291,6 +313,21 @@ fn facts_search_body(args: &Value) -> Value {
     body
 }
 
+/// Pure entity-profile request construction — an exact allowlist forwarder.
+/// Every field passes verbatim so malformed input (`token_budget: -1`,
+/// `"0"`, scalar exclusion lists) reaches REST validation and comes back as
+/// a tool error instead of being silently dropped into an unbudgeted
+/// request. `key` and `project` are deliberately absent from the allowlist:
+/// credentials and project scope can never be smuggled through tool
+/// arguments.
+fn entity_profile_body(args: &Value) -> Value {
+    forward_body(args, &[
+        "query", "as_of", "scope", "include_archived", "max_facts_per_entity",
+        "token_budget", "intent_gate", "evidence_gap_only",
+        "exclude_fact_ids", "exclude_citations", "min_relevance",
+    ])
+}
+
 /// Citation-open URL with the telemetry attestation — percent-encoded so
 /// caller-controlled values can never inject extra query parameters.
 fn citation_url(base: &str, token: &str, args: &Value) -> String {
@@ -328,6 +365,9 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
         }
         "search_facts" => {
             post_json(base, "/v1/facts/search", facts_search_body(args))
+        }
+        "get_entity_profile" => {
+            post_json(base, "/v1/facts/profile", entity_profile_body(args))
         }
         "explain_fact" => {
             post_json(base, "/v1/explain", forward_body(args, &[
@@ -482,6 +522,48 @@ mod tests {
         assert_eq!(body["include_archived"], json!(true));
         assert_eq!(body["top_k"], json!(7));
         assert!(facts_search_body(&json!({"query":"q"})).get("include_archived").is_none());
+    }
+
+    #[test]
+    fn entity_profile_body_forwards_all_fields_verbatim() {
+        let body = super::entity_profile_body(&json!({
+            "query": "What does Alice like?", "as_of": "2026-01-01", "scope": "prod",
+            "include_archived": true, "max_facts_per_entity": 40,
+            "token_budget": 600, "intent_gate": true, "evidence_gap_only": true,
+            "exclude_fact_ids": ["f1", "f2"], "exclude_citations": ["0123456789abcdef01234567"],
+            "min_relevance": 1.5
+        }));
+        assert_eq!(body["query"], json!("What does Alice like?"));
+        assert_eq!(body["as_of"], json!("2026-01-01"));
+        assert_eq!(body["scope"], json!("prod"));
+        assert_eq!(body["include_archived"], json!(true));
+        assert_eq!(body["max_facts_per_entity"], json!(40));
+        assert_eq!(body["token_budget"], json!(600));
+        assert_eq!(body["intent_gate"], json!(true));
+        assert_eq!(body["evidence_gap_only"], json!(true));
+        assert_eq!(body["exclude_fact_ids"], json!(["f1", "f2"]));
+        assert_eq!(body["exclude_citations"], json!(["0123456789abcdef01234567"]));
+        assert_eq!(body["min_relevance"], json!(1.5));
+        // Bare query: nothing invented — absent options stay absent so the
+        // service sees the exact legacy request shape for legacy callers.
+        let bare = super::entity_profile_body(&json!({"query": "q"}));
+        assert_eq!(bare, json!({"query": "q"}));
+    }
+
+    #[test]
+    fn entity_profile_body_forwards_malformed_verbatim_and_strips_credentials() {
+        // I3: malformed inputs are forwarded EXACTLY so REST validation
+        // rejects them — silently dropping `-1` or `"0"` would degrade the
+        // caller into an unbudgeted profile without any error.
+        let body = super::entity_profile_body(&json!({
+            "query": "q", "token_budget": -1, "min_relevance": "bad",
+            "exclude_fact_ids": "f1", "key": "smuggled-key", "project": "smuggled-project"
+        }));
+        assert_eq!(body["token_budget"], json!(-1), "malformed budget forwarded verbatim");
+        assert_eq!(body["min_relevance"], json!("bad"), "non-numeric relevance forwarded verbatim");
+        assert_eq!(body["exclude_fact_ids"], json!("f1"), "scalar exclusion forwarded verbatim");
+        assert!(body.get("key").is_none(), "credential smuggling impossible");
+        assert!(body.get("project").is_none(), "project smuggling impossible");
     }
 
     #[test]
