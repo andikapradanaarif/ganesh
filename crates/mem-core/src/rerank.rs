@@ -85,7 +85,7 @@ impl ParallelLocalReranker {
         if passages.is_empty() {
             return Some(Vec::new());
         }
-        if passages.len() <= 8 || self.workers.len() == 1 {
+        if passages.len() < 2 || self.workers.len() == 1 {
             return crate::models::Reranker::score_batch(self.workers.first()?.as_ref(), question, passages);
         }
         let worker_count = self.workers.len().min(passages.len()).max(1);
@@ -447,6 +447,26 @@ pub fn score_batch_wide(question: &str, passages: &[String]) -> Option<Vec<f32>>
         }
     }
     score_batch(question, passages)
+}
+
+/// Small-batch exact parallel scoring for adaptive bridge rescoring: fans
+/// out across the prewarmed wide workers whenever they exist (2-8 passages
+/// would otherwise serialize on one session at ~150ms each), falling back
+/// to the single-session exact scorer. Never used by any frozen path —
+/// narrow and legacy reads keep their exact historical batch composition.
+pub fn score_batch_parallel_small(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    if passages.is_empty() {
+        return Some(Vec::new());
+    }
+    if let Some(backend) = crate::models::reranker_override() {
+        return backend.score_batch(question, passages);
+    }
+    if passages.len() >= 2 {
+        if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
+            return backend.score_batch_exact(question, passages);
+        }
+    }
+    crate::models::Reranker::score_batch(MODEL.get_or_init(load).as_ref()?, question, passages)
 }
 
 /// Exact fact-reranking entry point. Fact strings are already short, so this

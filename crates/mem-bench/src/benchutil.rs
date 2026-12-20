@@ -231,6 +231,7 @@ pub(crate) fn post_json(rest: &str, key: &str, path: &str, body: Value) -> Resul
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn search_soft(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>, include_abstained: bool) -> Value {
     search_soft_m2(rest, key, question, top_k, as_of, include_abstained, false, None)
 }
@@ -967,12 +968,14 @@ pub(crate) fn consolidated_retrieval(
     compaction: &mut ProfileCompactionTotals,
     profile_packing: &str,
     profile_token_budget: usize,
+    adaptive: bool,
+    max_tier: Option<&str>,
 ) -> ConsolidatedRetrieval {
     let mut cites_checked = 0;
     let mut cites_ok = 0;
     let mut bundle_ms = 0.0f64;
     let t = std::time::Instant::now();
-    let resp = search_soft(rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), as_of, true);
+    let resp = search_soft_m2(rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), as_of, true, adaptive, max_tier);
     let passage_ms = t.elapsed().as_secs_f64() * 1000.0;
     bundle_ms += passage_ms;
     let resp_verif = verify_citations(cache, &resp);
@@ -1300,7 +1303,7 @@ mod tests {
         let mut compaction = ProfileCompactionTotals::default();
         let out = consolidated_retrieval(
             &server.rest, &mut cache, true, "Which cities has Alice visited?",
-            8, Some("2026-02-01"), &mut compaction, "core", 600,
+            8, Some("2026-02-01"), &mut compaction, "core", 600, false, None,
         );
 
         // The discrimination scenario must genuinely exist: a strict subset
@@ -1320,6 +1323,49 @@ mod tests {
         assert_eq!(packing["items_kept"].as_u64().unwrap_or(1), 0, "{packing}");
         assert_eq!(packing["net_new_items_kept"].as_u64().unwrap_or(1), 0, "{packing}");
         assert!(packing["dropped_by_passage_overlap"].as_u64().unwrap_or(0) > 0, "coverage must come through passage overlap: {packing}");
+    }
+
+    /// K6 (F4): consolidated_retrieval must forward the adaptive execution
+    /// configuration to /v1/search — the consolidated arm of the benchmark
+    /// measures the same retrieval pipeline the per-question arm does.
+    #[test]
+    fn consolidated_retrieval_forwards_adaptive_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("k6.db");
+        let text = "Ryan Dahl created Node.js in 2009. Node.js is a JavaScript runtime built on the V8 engine.";
+        {
+            let mut store = mem_core::store::Store::open(&db).unwrap();
+            let entry: mem_core::types::ManifestEntry = serde_json::from_value(json!({
+                "article_id": "a", "title": "a", "revision": "k6-r1", "bytes": text.len(),
+                "sha256": mem_core::citation::sha256_hex(text.as_bytes()),
+                "file": "a.txt", "project": "alpha", "occurred_at": "2026-01-01"
+            })).unwrap();
+            store.import_snapshot(&entry, text.as_bytes()).unwrap();
+            store.rebuild_index().unwrap();
+        }
+        let policy = dir.path().join("policy.json");
+        std::fs::write(&policy, json!({"keys":{"owner-key":{"installation":"bench","projects":["alpha"],"owner":true}}}).to_string()).unwrap();
+        let server = spawn_server(&db, &policy);
+        let unique = std::cell::Cell::new(0);
+        let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
+        let mut compaction = ProfileCompactionTotals::default();
+        let out = consolidated_retrieval(
+            &server.rest, &mut cache, false, "Who created Node.js?",
+            3, Some("2026-06-01"), &mut compaction, "core", 600, true, Some("L1"),
+        );
+        let exec = &out.resp["execution"];
+        assert!(exec.is_object(), "the adaptive trace must be present — adaptive config reached the server: {}", out.resp);
+        assert_eq!(exec["max_tier"].as_str(), Some("L1"), "max_tier forwarded verbatim: {exec}");
+        let executed = exec["tier_executed"].as_str().unwrap_or("");
+        assert!(matches!(executed, "L0" | "L1"), "the ladder is genuinely capped at L1, not legacy/uncapped: {executed}");
+        // Control: the same consolidated call without adaptive config carries
+        // no adaptive trace at all.
+        let mut cache2 = CitationCache::new(&server.rest, "owner-key", &unique);
+        let out2 = consolidated_retrieval(
+            &server.rest, &mut cache2, false, "Who created Node.js?",
+            3, Some("2026-06-01"), &mut compaction, "core", 600, false, None,
+        );
+        assert!(out2.resp["execution"].is_null(), "legacy consolidated retrieval carries no adaptive trace: {}", out2.resp["execution"]);
     }
 
     #[test]

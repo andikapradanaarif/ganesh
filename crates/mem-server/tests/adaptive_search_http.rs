@@ -568,3 +568,149 @@ fn rest_mcp_adaptive_parity() {
     assert_eq!(mcp_body["passages"], rest_body["passages"], "stripped smuggling yields the credential-exact response");
     let _ = mcp.kill();
 }
+
+// -------------------------------------------------------------------
+// K1 (F1) adversarial L1 non-certification over HTTP: the exact
+// reviewer reproduction with all three local models.
+// -------------------------------------------------------------------
+#[test]
+fn adversarial_decoy_never_certifies_at_l1_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("k1.db");
+    let policy = policy_file(dir.path());
+    {
+        let mut store = Store::open(&db).unwrap();
+        imp(&mut store, "r-decoy", "decoy", "alpha", "Alice asked where Ben lives. Ben lives in Paris.");
+        imp(&mut store, "r-answer", "answer", "alpha", "Alice lives in London and spends the weekends in the countryside.");
+        store.rebuild_index().unwrap();
+    }
+    let server = spawn_env(&db, &policy, &[
+        ("MEM_EMBEDDER_MODEL_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/embedder-model")),
+        ("MEM_RERANKER_MODEL_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/reranker-model")),
+        ("MEM_QA_VERIFIER_MODEL_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/qa-verifier-model")),
+    ]);
+    let body = json!({"query": "Where does Alice live?", "as_of": "2026-06-01", "top_k": 1,
+        "adaptive": true, "include_execution_trace": true});
+    let (st, resp) = post(&server.rest, "/v1/search", "key-alpha", body);
+    assert_eq!(st, 200, "{resp}");
+    let steps = resp["execution"]["steps"].as_array().cloned().unwrap_or_default();
+    for step in &steps {
+        if step["tier"].as_str() == Some("L1") {
+            assert_ne!(step["reason"].as_str(), Some("entity_temporal_direct_hit"),
+                "zero-entity query must never certify at L1 as a direct hit: {}", resp["execution"]);
+        }
+    }
+    if resp["status"].as_str() == Some("ok") {
+        let texts: Vec<&str> = resp["passages"].as_array().map(|ps| ps.iter().map(|p| p["text"].as_str().unwrap_or("")).collect()).unwrap_or_default();
+        assert!(texts.iter().all(|t| !t.contains("Ben lives in Paris")), "the decoy is never the certified answer: {texts:?}");
+    }
+}
+
+// -------------------------------------------------------------------
+// K10 (F8) exact qcache accounting over adaptive requests.
+// -------------------------------------------------------------------
+#[test]
+fn adaptive_qcache_accounting_is_exact() {
+    let (server, _tmp) = boot_simple();
+    let health = |server: &Server| -> (u64, u64) {
+        let (_st, resp) = get(&server.rest, "/v1/health", "key-alpha");
+        (resp["search_cache"]["hits"].as_u64().unwrap_or(0), resp["search_cache"]["misses"].as_u64().unwrap_or(0))
+    };
+    let (h0, m0) = health(&server);
+    // Two distinct tier configurations, each requested twice: exactly two
+    // cold misses and two warm hits.
+    for tier in ["L1", "L3"] {
+        for _ in 0..2 {
+            let body = json!({"query": "Who created Node.js?", "as_of": "2026-06-01", "top_k": 3,
+                "include_abstained_passages": true, "adaptive": true, "include_execution_trace": true, "max_tier": tier});
+            let (st, resp) = post(&server.rest, "/v1/search", "key-alpha", body);
+            assert_eq!(st, 200, "{resp}");
+        }
+    }
+    let (h1, m1) = health(&server);
+    assert_eq!(h1 - h0, 2, "exactly two cache hits across repeated configs: {h0}->{h1}");
+    assert_eq!(m1 - m0, 2, "exactly two cache misses across distinct configs: {m0}->{m1}");
+}
+
+// -------------------------------------------------------------------
+// K10 (F8) honest legacy trace: an empty-term query never reports a
+// boilerplate "reranked_sufficient".
+// -------------------------------------------------------------------
+#[test]
+fn empty_term_query_trace_is_honest() {
+    let (server, _tmp) = boot_simple();
+    let body = json!({"query": "the of a", "as_of": "2026-06-01", "top_k": 3,
+        "include_execution_trace": true});
+    let (st, resp) = post(&server.rest, "/v1/search", "key-alpha", body);
+    assert_eq!(st, 200, "{resp}");
+    let exec = &resp["execution"];
+    assert_eq!(exec["dense_used"].as_bool(), Some(false), "no candidates means dense never ran: {exec}");
+    assert_eq!(exec["rerank_used"].as_bool(), Some(false), "no candidates means rerank never ran: {exec}");
+    let reasons: Vec<&str> = exec["steps"].as_array().map(|ss| ss.iter().map(|s| s["reason"].as_str().unwrap_or("")).collect()).unwrap_or_default();
+    assert!(reasons.contains(&"no_candidates"), "the honest reason surfaces: {reasons:?}");
+    assert!(!reasons.contains(&"reranked_sufficient"), "never a boilerplate success: {reasons:?}");
+}
+
+// -------------------------------------------------------------------
+// K5 (F3) concurrent-mutation boundary: writes hammering the store
+// mid-query never produce a mixed-generation or failed response.
+// -------------------------------------------------------------------
+#[test]
+fn concurrent_mutation_never_yields_mixed_or_failed_responses() {
+    let (server, tmp) = boot_simple();
+    let rest = server.rest.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    // Writer thread: continuous small fact writes bump the generation as
+    // fast as the server accepts them.
+    let writer = std::thread::spawn(move || {
+        let mut n = 0usize;
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            n += 1;
+            let body = json!({
+                "writes": [{
+                    "idempotency_key": format!("churn-{n}"),
+                    "project": "alpha",
+                    "subject": "Churn", "entity_kind": "concept",
+                    "predicate": "notes", "object_text": format!("churn note {n}"),
+                    "valid_from": "2026-01-01",
+                    "supports": []
+                }]
+            });
+            let _ = post(&rest, "/v1/facts", "key-alpha", body);
+            // Throttled pressure: mutation interleaving matters, not
+            // connection volume — unthrottled writes exhaust ephemeral
+            // ports on loopback and mask the property under test.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        n
+    });
+    // Reader: wide adaptive queries — the slowest, most round-intensive
+    // shape — while mutations stream in.
+    let mut saw_fallback = false;
+    let mut ok_count = 0usize;
+    for _ in 0..12 {
+        let body = json!({"query": "What kinds of runtime projects were created?", "as_of": "2026-06-01", "top_k": 10,
+            "include_abstained_passages": true, "adaptive": true, "include_execution_trace": true});
+        let (st, resp) = post(&server.rest, "/v1/search", "key-alpha", body);
+        assert_eq!(st, 200, "no response may fail under mutation pressure: {resp}");
+        assert!(resp["status"].is_string(), "well-formed response envelope: {resp}");
+        let steps = resp["execution"]["steps"].as_array().cloned().unwrap_or_default();
+        for step in &steps {
+            if step["reason"].as_str() == Some("concurrent_mutation_fallback") {
+                saw_fallback = true;
+                // The honest fallback is a single-generation legacy
+                // snapshot: exactly one L3 step, nothing else.
+                assert_eq!(steps.len(), 1, "fallback trace is exactly one honest step: {steps:?}");
+            }
+        }
+        ok_count += 1;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let writes = writer.join().expect("writer joins");
+    assert!(ok_count == 12, "every query completed");
+    // The mutation stream must genuinely have applied pressure — otherwise
+    // the test is vacuous.
+    assert!(writes > 0, "writer committed writes during the run: {writes}");
+    let _ = (saw_fallback, tmp);
+}

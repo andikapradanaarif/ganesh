@@ -1,0 +1,122 @@
+//! Tier exit verdicts — pure functions over evaluation output, shared by
+//! every driver round so the escalation contract lives in exactly one place.
+
+use crate::search::{CorpusView, RetrievalConfig, SearchDebug};
+use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier, SearchResponse};
+
+pub(crate) enum Verdict {
+    Satisfied(String),
+    Escalate(String),
+}
+
+pub(crate) fn cap_step(tier: ExecutionTier) -> ExecutionStep {
+    ExecutionStep { tier, outcome: ExecutionOutcome::Capped, reason: "max_tier_reached".to_string() }
+}
+
+pub(crate) fn l0_verdict(view: &CorpusView, resp: &SearchResponse, debug: &SearchDebug, cfg: &RetrievalConfig) -> Verdict {
+    // Acceptance is never weakened at any tier: a conflicting or abstaining
+    // decision ALWAYS escalates — even in soft mode, where passages ride
+    // along with the abstention — so dense recall, reranking and QA get
+    // their chance to rescue or confirm. Early exits are pure accelerators
+    // over a strictly-ok acceptance.
+    if resp.status == "conflicting_evidence" {
+        return Verdict::Escalate("conflict_detected".to_string());
+    }
+    if resp.status != "ok" {
+        return Verdict::Escalate("strict_abstention_escalate".to_string());
+    }
+    if debug.top_coverage < 0.85 || debug.idf_union_coverage < 0.90 {
+        return Verdict::Escalate("low_coverage".to_string());
+    }
+    // Unambiguous BM25 dominance — FTS5 bm25 scores are negative, more
+    // negative = stronger. The relative margin is expressed as division:
+    // rank-1 dominates when it is at least 1/0.70 (~1.43x) stronger than
+    // rank-2, i.e. score_1 <= score_2 / 0.70. (Multiplying by 0.70 instead
+    // would weaken the reference toward zero, making the check vacuously
+    // true for every negative score pair.)
+    let dominance = {
+        let mut lexical: Vec<&crate::search::CandidateRow> = view.candidates.iter().filter(|c| c.lexically_matched).collect();
+        lexical.sort_by_key(|r| r.bm_rank);
+        if lexical.len() <= 1 {
+            true
+        } else {
+            lexical[0].score <= lexical[1].score / 0.70
+        }
+    };
+    if !dominance {
+        return Verdict::Escalate("ambiguous_margin".to_string());
+    }
+    let strict_ok = cfg.include_abstained_passages || resp.status == "ok";
+    if !strict_ok {
+        return Verdict::Escalate("strict_abstention_escalate".to_string());
+    }
+    Verdict::Satisfied("exact_lexical_consensus".to_string())
+}
+
+pub(crate) fn escalate_reason(resp: &SearchResponse, coverage: f64, floor: f64) -> String {
+    if resp.status == "conflicting_evidence" {
+        "conflict_detected".to_string()
+    } else if coverage < floor {
+        "low_coverage".to_string()
+    } else if resp.status != "ok" {
+        "strict_abstention_escalate".to_string()
+    } else {
+        "ambiguous_margin".to_string()
+    }
+}
+
+/// L1 corroboration verdict (K1): an entity/temporal targeted lookup may
+/// only certify what real corroboration supports — never an unchanged
+/// ambiguous lexical pool. Returns the satisfaction reason when the exit is
+/// legitimate, or the escalation reason otherwise.
+///
+/// `l0_escalated_ambiguous` — L0 escalated on `ambiguous_margin`,
+/// `low_coverage` or `strict_abstention_escalate`, i.e. the lexical pool
+/// itself carries doubt L1 must resolve rather than inherit.
+pub(crate) fn l1_corroboration(
+    view: &CorpusView,
+    resp: &SearchResponse,
+    temporal_window: Option<&crate::temporal::TemporalWindow>,
+    l1_targeted_pids: &std::collections::HashSet<String>,
+    _l0_escalated_ambiguous: bool,
+) -> Result<(), String> {
+    let Some(top1) = resp.passages.first() else {
+        return Err("no_targeted_corroboration".to_string());
+    };
+    // Temporal corroboration: the selected top-1 falls inside the window.
+    if let Some(w) = temporal_window {
+        let in_window = view
+            .candidates
+            .iter()
+            .any(|c| c.passage_id == top1.passage_id && crate::search::temporal_in_window(&c.occurred_at, w));
+        return if in_window { Ok(()) } else { Err("no_targeted_corroboration".to_string()) };
+    }
+    // Zero entity/temporal hits at all: an ordinary lexical hit is never an
+    // "entity_temporal_direct_hit" — escalate unconditionally.
+    if l1_targeted_pids.is_empty() {
+        return Err("no_targeted_corroboration".to_string());
+    }
+    // Entity corroboration: the selected top-1 is itself grounded by an
+    // effective entity fact, AND targeting uniquely prefers it over every
+    // rival in the competitive lexical head.
+    if !l1_targeted_pids.contains(&top1.passage_id) {
+        return Err("no_targeted_corroboration".to_string());
+    }
+    let head: Vec<&crate::search::CandidateRow> = view
+        .candidates
+        .iter()
+        .filter(|c| c.lexically_matched && c.bm_rank <= 1)
+        .collect();
+    let head_targeted = head.iter().filter(|c| l1_targeted_pids.contains(&c.passage_id)).count();
+    if head_targeted > 1 {
+        // Targeting does not disambiguate: multiple competitive hits are
+        // equally grounded — escalate rather than pick a winner.
+        return Err("ambiguous_margin".to_string());
+    }
+    // L0's prior lexical ambiguity is exactly what the corroboration
+    // resolves: the entity fact uniquely preferring the selected passage
+    // over every non-targeted rival IS the disambiguation signal. When the
+    // head contains no second targeted competitor, the preference is unique
+    // even where L0 could not separate the raw lexical tie.
+    Ok(())
+}

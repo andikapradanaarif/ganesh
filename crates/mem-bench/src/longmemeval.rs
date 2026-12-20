@@ -802,7 +802,7 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
             // each component is timed separately.
             let retr = benchutil::consolidated_retrieval(
                 &server.rest, &mut citations, m2.consolidate_profile == "facts", question, top_k, Some(&qdate), &mut d.profile_compaction,
-                &m2.profile_packing, m2.profile_token_budget,
+                &m2.profile_packing, m2.profile_token_budget, m2.search_adaptive, m2.max_tier.as_deref(),
             );
             d.consolidated_passage_lat.push(retr.passage_ms);
             if let Some(ms) = retr.fact_ms { d.fact_lat.push(ms); }

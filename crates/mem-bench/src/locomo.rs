@@ -973,8 +973,15 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
             // construction because each component is timed separately.
             let retr = benchutil::consolidated_retrieval(
                 &server.rest, &mut question_caches[qi], m2.consolidate_profile == "facts", question, top_k, Some(&max_date), &mut d.profile_compaction,
-                &m2.profile_packing, m2.profile_token_budget,
+                &m2.profile_packing, m2.profile_token_budget, m2.search_adaptive, m2.max_tier.as_deref(),
             );
+            if let Some(exec) = retr.resp["execution"].as_object() {
+                if let Some(tier) = exec["tier_executed"].as_str() {
+                    *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+                    d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
+                    d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
+                }
+            }
             let bundle_ms = retr.bundle_ms;
             d.conv_lat.push(retr.passage_ms);
             if let Some(ms) = retr.fact_ms { d.conv_fact_lat.push(ms); }

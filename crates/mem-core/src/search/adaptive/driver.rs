@@ -1,0 +1,597 @@
+//! The adaptive execution driver: tier orchestration in lock-free
+//! evaluation rounds alternating with locked pure-SQL fetch rounds.
+
+use std::collections::HashSet;
+
+use crate::facts::graph_read;
+use crate::search::plan::{self, QueryIntent};
+use crate::search::{evaluate_inner, plan::QueryPlan, query_terms, CorpusView, RetrievalConfig};
+use crate::search::select::RerankMemo;
+use crate::store::{eligible_revisions, Store, StoreError};
+use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier, ExecutionTrace, SearchResponse};
+
+use super::bridge::{append_candidates, bridge_passages, build_corpus_view_from_passages};
+use super::verdict::{cap_step, escalate_reason, l0_verdict, l1_corroboration, Verdict};
+use super::{insufficient, AdaptiveNeed};
+
+pub struct AdaptiveDriver {
+    query: String,
+    as_of: String,
+    cfg: RetrievalConfig,
+    top_k: usize,
+    max_tier: ExecutionTier,
+    pub(crate) need: AdaptiveNeed,
+    pub(crate) tier: ExecutionTier,
+    pub(crate) steps: Vec<ExecutionStep>,
+    qvec: Option<Vec<f32>>,
+    /// Precomputed hybrid query plan — injected off-lock alongside the
+    /// embedding so semantic planning never runs under the store lock.
+    qplan: Option<QueryPlan>,
+    pub(crate) lexical_view: Option<CorpusView>,
+    pub(crate) hybrid_view: Option<CorpusView>,
+    pub(crate) rerank_memo: RerankMemo,
+    pub(crate) dense_used: bool,
+    pub(crate) rerank_used: bool,
+    pub(crate) l4_candidates_found: usize,
+    pub(crate) l4_passages_selected: usize,
+    pub(crate) l4_bridge_ids: Vec<String>,
+    result: Option<(SearchResponse, ExecutionTrace)>,
+    pub(crate) l3_top: Vec<(String, String)>,
+    pub(crate) l3_idf_union: f64,
+    pub(crate) l3_evaluated: bool,
+    l3_resp: Option<SearchResponse>,
+    pub(crate) pending_targeted: Vec<String>,
+    // ---- K1 corroboration state ----
+    /// L0 escalated in doubt (`ambiguous_margin`, `low_coverage` or
+    /// `strict_abstention_escalate`) — L1 must resolve, not inherit.
+    l0_escalated_ambiguous: bool,
+    /// Entities the indexed resolver matched in the query.
+    l1_matched_entities: Vec<String>,
+    /// Eligible passages grounded by effective entity facts at L1.
+    l1_targeted_pids: HashSet<String>,
+}
+
+impl AdaptiveDriver {
+    pub fn new(query: &str, as_of: &str, top_k: usize, cfg: &RetrievalConfig, max_tier: ExecutionTier) -> Self {
+        let mut cfg2 = cfg.clone();
+        cfg2.top_k = top_k.clamp(1, 24);
+        let mut driver = AdaptiveDriver {
+            query: query.to_string(),
+            as_of: as_of.to_string(),
+            cfg: cfg2,
+            top_k: top_k.clamp(1, 24),
+            max_tier,
+            need: AdaptiveNeed::LexicalView,
+            tier: ExecutionTier::L0,
+            steps: Vec::new(),
+            qvec: None,
+            qplan: None,
+            lexical_view: None,
+            hybrid_view: None,
+            rerank_memo: RerankMemo::default(),
+            dense_used: false,
+            rerank_used: false,
+            l4_candidates_found: 0,
+            l4_passages_selected: 0,
+            l4_bridge_ids: Vec::new(),
+            result: None,
+            l3_top: Vec::new(),
+            l3_idf_union: 0.0,
+            l3_evaluated: false,
+            l3_resp: None,
+            pending_targeted: Vec::new(),
+            l0_escalated_ambiguous: false,
+            l1_matched_entities: Vec::new(),
+            l1_targeted_pids: HashSet::new(),
+        };
+        // K11a: wide reads can never satisfy L0/L1 (narrow-only tiers) —
+        // record the structural skips up front and start directly at the
+        // hybrid fetch, eliminating the wasted duplicate lexical fetch AND
+        // the wasted L1 entity scan on every wide query. Capped reads still
+        // execute their tier honestly.
+        if driver.top_k > 3 && max_tier > ExecutionTier::L1 {
+            driver.steps.push(ExecutionStep { tier: ExecutionTier::L0, outcome: ExecutionOutcome::Skipped, reason: "intent_requires_escalation".to_string() });
+            driver.steps.push(ExecutionStep { tier: ExecutionTier::L1, outcome: ExecutionOutcome::Skipped, reason: "intent_requires_escalation".to_string() });
+            driver.tier = ExecutionTier::L2;
+            driver.need = AdaptiveNeed::HybridView;
+        }
+        driver
+    }
+
+    /// Full reset after a store-generation mismatch: every accumulated
+    /// snapshot belongs to the old generation and must never mix with the
+    /// new one. Structural fast-path skips are re-derived by `new`.
+    pub fn restart(&mut self) {
+        let fresh = AdaptiveDriver::new(&self.query, &self.as_of, self.top_k, &self.cfg, self.max_tier);
+        *self = fresh;
+    }
+
+    pub fn need(&self) -> AdaptiveNeed {
+        self.need
+    }
+
+    pub fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    /// The hybrid fetch consumes the raw-query embedding — computed by the
+    /// caller OFF the store lock exactly like the legacy fetch path.
+    pub fn needs_query_embedding(&self) -> bool {
+        self.need == AdaptiveNeed::HybridView && self.qvec.is_none() && crate::embed::available()
+    }
+
+    pub fn set_query_embedding(&mut self, qvec: Option<Vec<f32>>) {
+        self.qvec = qvec;
+    }
+
+    /// Inject the off-lock computed embedding AND semantic plan together
+    /// (K9): `plan_query_with_embedding` — including any cold exemplar
+    /// centroid initialization — must never run under the store lock.
+    pub fn set_query_embedding_and_plan(&mut self, qvec: Option<Vec<f32>>, plan: QueryPlan) {
+        self.qvec = qvec;
+        self.qplan = Some(plan);
+    }
+
+    pub fn take_result(self) -> Option<(SearchResponse, ExecutionTrace)> {
+        self.result
+    }
+
+    fn trace(&self, tier_executed: ExecutionTier) -> ExecutionTrace {
+        ExecutionTrace {
+            tier_executed,
+            max_tier: Some(self.max_tier),
+            steps: self.steps.clone(),
+            l4_candidates_found: self.l4_candidates_found,
+            l4_passages_selected: self.l4_passages_selected,
+            dense_used: self.dense_used,
+            rerank_used: self.rerank_used,
+        }
+    }
+
+    fn finish(&mut self, tier: ExecutionTier, resp: SearchResponse) {
+        let trace = self.trace(tier);
+        self.result = Some((resp, trace));
+        self.need = AdaptiveNeed::Done;
+    }
+
+    /// The hybrid query plan: precomputed off-lock when injected, else
+    /// derived here (lock-free evaluation rounds only).
+    fn hybrid_plan(&self) -> QueryPlan {
+        self.qplan
+            .unwrap_or_else(|| plan::plan_query_with_embedding(&self.query, self.top_k, self.qvec.as_deref()))
+    }
+
+    // ------------------------------------------------------------------
+    // Fetch rounds — run under the store lock, pure SQL.
+    // ------------------------------------------------------------------
+
+    pub fn fetch_round(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<(), StoreError> {
+        match self.need {
+            AdaptiveNeed::LexicalView => {
+                let terms = query_terms(&self.query);
+                if terms.is_empty() {
+                    return Ok(());
+                }
+                let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
+                // Expanded-recall parity with the legacy pipeline: wide
+                // intent classes widen the pool exactly as the non-adaptive
+                // read path does — the ladder accelerates narrow lookups and
+                // adds structured bridging, it never narrows retrieval.
+                let mut cfg = self.cfg.clone();
+                if query_plan.expanded_recall {
+                    cfg.candidate_limit = cfg.candidate_limit.max(cfg.expanded_pool_floor);
+                }
+                let temporal_window = if self.top_k > 3 {
+                    crate::temporal::parse_temporal_query_as_of(&self.query, as_of)
+                } else {
+                    None
+                };
+                // qvec = None: the dense scan inside fetch is skipped entirely,
+                // so L0/L1 pay zero embedding scan cost.
+                let view = CorpusView::fetch_with_temporal(store, &terms, None, &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
+                self.lexical_view = view;
+                Ok(())
+            }
+            AdaptiveNeed::TargetedL1 => {
+                let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+                // Indexed entity resolution + bounded effective-truth read —
+                // the single graph_read owner, zero ad-hoc visibility SQL.
+                let seeds = graph_read::resolve_query_entities_indexed(store, &self.query, projects, 8)?;
+                self.l1_matched_entities = seeds.clone();
+                let (targeted, _facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+                self.l1_targeted_pids = targeted.iter().cloned().collect();
+                match self.lexical_view.as_mut() {
+                    Some(view) => append_candidates(store, view, targeted, &eligible)?,
+                    None => {
+                        if targeted.is_empty() {
+                            self.pending_targeted = targeted;
+                        } else {
+                            // K7: zero lexical hits but genuine grounded
+                            // evidence — L1 must evaluate THAT evidence, so
+                            // construct the corpus view directly from it.
+                            let terms = query_terms(&self.query);
+                            let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
+                            let view = build_corpus_view_from_passages(store, &terms, targeted, &eligible, query_plan)?;
+                            if view.candidates.is_empty() {
+                                self.pending_targeted = Vec::new();
+                            } else {
+                                self.lexical_view = Some(view);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            AdaptiveNeed::HybridView => {
+                let terms = query_terms(&self.query);
+                if terms.is_empty() {
+                    return Ok(());
+                }
+                self.dense_used = self.qvec.is_some();
+                let query_plan = self.hybrid_plan();
+                let mut cfg = self.cfg.clone();
+                if query_plan.expanded_recall {
+                    cfg.candidate_limit = cfg.candidate_limit.max(cfg.expanded_pool_floor);
+                }
+                let temporal_window = if self.top_k > 3 {
+                    crate::temporal::parse_temporal_query_as_of(&self.query, as_of)
+                } else {
+                    None
+                };
+                let view = CorpusView::fetch_with_temporal(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
+                self.hybrid_view = view;
+                // L1 targeted hits join the hybrid pool (spec 2.3), even
+                // when the lexical pool was empty and they never merged.
+                if !self.pending_targeted.is_empty() {
+                    if let Some(hybrid) = self.hybrid_view.as_mut() {
+                        let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+                        let pending = std::mem::take(&mut self.pending_targeted);
+                        append_candidates(store, hybrid, pending, &eligible)?;
+                    }
+                }
+                if let (Some(hybrid), Some(lexical)) = (self.hybrid_view.as_mut(), self.lexical_view.as_ref()) {
+                    let present: HashSet<String> = hybrid.candidates.iter().map(|c| c.passage_id.clone()).collect();
+                    let missing: Vec<crate::search::CandidateRow> = lexical
+                        .candidates
+                        .iter()
+                        .filter(|c| !c.lexically_matched && !present.contains(&c.passage_id))
+                        .cloned()
+                        .collect();
+                    for cand in missing {
+                        if !hybrid.candidates.iter().any(|c| c.passage_id == cand.passage_id) {
+                            hybrid.candidates.push(cand);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            AdaptiveNeed::BridgeL4 => {
+                if self.hybrid_view.is_none() {
+                    return Ok(());
+                }
+                let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref())?;
+                self.l4_candidates_found = bridges.len();
+                // At most the 6 highest-priority bridges are admitted for
+                // rescoring (up to 12 discovered still report in
+                // l4_candidates_found) — bounding marginal MiniLM inference.
+                let top: Vec<String> = bridges.into_iter().take(6).collect();
+                self.l4_bridge_ids = top.clone();
+                if let Some(view) = self.hybrid_view.as_mut() {
+                    let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+                    append_candidates(store, view, top, &eligible)?;
+                }
+                Ok(())
+            }
+            AdaptiveNeed::Done => Ok(()),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Evaluation rounds — pure lock-free compute over owned snapshots.
+    // ------------------------------------------------------------------
+
+    pub fn evaluate_round(&mut self) {
+        if self.need == AdaptiveNeed::Done {
+            return;
+        }
+        loop {
+            match self.tier {
+                ExecutionTier::L0 => {
+                    if !self.eval_tier0() { return; }
+                }
+                ExecutionTier::L1 => {
+                    if !self.eval_tier1() { return; }
+                }
+                ExecutionTier::L2 => {
+                    if !self.eval_tier2() { return; }
+                }
+                ExecutionTier::L3 => {
+                    if !self.eval_tier3() { return; }
+                }
+                ExecutionTier::L4 => {
+                    self.eval_tier4();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Returns true while the loop should continue evaluating (the next
+    /// tier's data is already available); false means a fetch is needed.
+    fn eval_tier0(&mut self) -> bool {
+        let plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
+        let multipart = crate::search::multipart::detect(&self.query);
+        let temporal_window = crate::temporal::parse_temporal_query_as_of(&self.query, &self.as_of);
+        // Narrow lookups only: coverage/acceptance at a lexical-only tier
+        // cannot certify the wide conversational recall shape — measured on
+        // the dev slice, wide questions that exit here lose evidence the
+        // hybrid pipeline recovers, so wide reads always advance.
+        let preconditions = plan.intent == QueryIntent::Single && temporal_window.is_none() && multipart.is_none() && self.top_k <= 3;
+        let capped = self.max_tier == ExecutionTier::L0;
+
+        // Skip evaluation entirely when the tier can never terminate the
+        // ladder — the fetch still honestly ran, but acceptance inference is
+        // wasted on a certain escalation.
+        if !preconditions && !capped {
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L0, outcome: ExecutionOutcome::Skipped, reason: "intent_requires_escalation".to_string() });
+            self.tier = ExecutionTier::L1;
+            self.need = AdaptiveNeed::TargetedL1;
+            return false;
+        }
+
+        let Some(view) = self.lexical_view.as_ref() else {
+            return self.zero_candidates(ExecutionTier::L0, capped, AdaptiveNeed::TargetedL1, ExecutionTier::L1);
+        };
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        if capped {
+            self.steps.push(cap_step(ExecutionTier::L0));
+            self.finish(ExecutionTier::L0, resp);
+            return false;
+        }
+        match l0_verdict(view, &resp, &debug, &self.cfg) {
+            Verdict::Satisfied(reason) => {
+                self.steps.push(ExecutionStep { tier: ExecutionTier::L0, outcome: ExecutionOutcome::Satisfied, reason });
+                self.finish(ExecutionTier::L0, resp);
+                false
+            }
+            Verdict::Escalate(reason) => {
+                if matches!(reason.as_str(), "ambiguous_margin" | "low_coverage" | "strict_abstention_escalate") {
+                    self.l0_escalated_ambiguous = true;
+                }
+                self.steps.push(ExecutionStep { tier: ExecutionTier::L0, outcome: ExecutionOutcome::Escalated, reason });
+                self.tier = ExecutionTier::L1;
+                self.need = AdaptiveNeed::TargetedL1;
+                false
+            }
+        }
+    }
+
+    fn eval_tier1(&mut self) -> bool {
+        let plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
+        let multipart = crate::search::multipart::detect(&self.query);
+        let temporal_window = crate::temporal::parse_temporal_query_as_of(&self.query, &self.as_of);
+        let preconditions = matches!(plan.intent, QueryIntent::Single | QueryIntent::Temporal | QueryIntent::CurrentState) && multipart.is_none() && self.top_k <= 3;
+        let capped = self.max_tier == ExecutionTier::L1;
+
+        if !preconditions && !capped {
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L1, outcome: ExecutionOutcome::Skipped, reason: "intent_requires_escalation".to_string() });
+            self.tier = ExecutionTier::L2;
+            self.need = AdaptiveNeed::HybridView;
+            return false;
+        }
+
+        let Some(view) = self.lexical_view.as_ref() else {
+            return self.zero_candidates(ExecutionTier::L1, capped, AdaptiveNeed::HybridView, ExecutionTier::L2);
+        };
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        if capped {
+            self.steps.push(cap_step(ExecutionTier::L1));
+            self.finish(ExecutionTier::L1, resp);
+            return false;
+        }
+        // Acceptance is never weakened by soft mode: an abstaining decision
+        // escalates so dense, rerank and QA can rescue or confirm it.
+        let strict_ok = resp.status == "ok";
+        let strong_hit = debug.idf_union_coverage >= 0.90;
+        // K1: L1 never certifies an unchanged ambiguous lexical pool. Real
+        // corroboration — an in-window temporal hit or an effective entity-
+        // grounded fact confirming the selected passage — is mandatory.
+        let corroboration = l1_corroboration(view, &resp, temporal_window.as_ref(), &self.l1_targeted_pids, self.l0_escalated_ambiguous);
+        let satisfied = corroboration.is_ok()
+            && strong_hit
+            && resp.status != "conflicting_evidence"
+            && strict_ok
+            && !resp.passages.is_empty();
+        if satisfied {
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L1, outcome: ExecutionOutcome::Satisfied, reason: "entity_temporal_direct_hit".to_string() });
+            self.finish(ExecutionTier::L1, resp);
+            false
+        } else {
+            let reason = match corroboration {
+                Err(r) if r == "no_targeted_corroboration" => r,
+                Err(r) if r == "ambiguous_margin" => r,
+                _ => escalate_reason(&resp, debug.idf_union_coverage, 0.90),
+            };
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L1, outcome: ExecutionOutcome::Escalated, reason });
+            self.tier = ExecutionTier::L2;
+            self.need = AdaptiveNeed::HybridView;
+            false
+        }
+    }
+
+    fn eval_tier2(&mut self) -> bool {
+        let plan = self.hybrid_plan();
+        let multipart = crate::search::multipart::detect(&self.query);
+        let temporal_window = crate::temporal::parse_temporal_query_as_of(&self.query, &self.as_of);
+        let preconditions = plan.intent == QueryIntent::Single && multipart.is_none() && temporal_window.is_none();
+        let capped = self.max_tier == ExecutionTier::L2;
+
+        if !preconditions && !capped {
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L2, outcome: ExecutionOutcome::Skipped, reason: "intent_requires_escalation".to_string() });
+            // No fetch needed for L3 — the same hybrid view serves it.
+            self.tier = ExecutionTier::L3;
+            return true;
+        }
+
+        let Some(view) = self.hybrid_view.as_ref() else {
+            if capped {
+                self.steps.push(cap_step(ExecutionTier::L2));
+                self.finish(ExecutionTier::L2, insufficient(&self.query, &self.as_of));
+                return false;
+            }
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L2, outcome: ExecutionOutcome::Escalated, reason: "no_candidates".to_string() });
+            self.tier = ExecutionTier::L3;
+            return true;
+        };
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        if capped {
+            self.steps.push(cap_step(ExecutionTier::L2));
+            self.finish(ExecutionTier::L2, resp);
+            return false;
+        }
+        // BM25+dense consensus: the fused #1 sits in the top-2 of BOTH
+        // retrievers. bm_rank/dense_rank are 0-indexed; top-2 means <= 1.
+        let consensus = view.candidates.first().is_some_and(|c| c.bm_rank <= 1 && c.dense_rank.is_some_and(|r| r <= 1));
+        let strict_ok = resp.status == "ok";
+        let satisfied = consensus
+            && debug.idf_union_coverage >= 0.85
+            && resp.status != "conflicting_evidence"
+            && strict_ok
+            && !resp.passages.is_empty();
+        if satisfied {
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L2, outcome: ExecutionOutcome::Satisfied, reason: "hybrid_consensus".to_string() });
+            self.finish(ExecutionTier::L2, resp);
+            false
+        } else {
+            let reason = if !consensus {
+                "bm25_dense_disagreement".to_string()
+            } else {
+                escalate_reason(&resp, debug.idf_union_coverage, 0.85)
+            };
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L2, outcome: ExecutionOutcome::Escalated, reason });
+            self.tier = ExecutionTier::L3;
+            true
+        }
+    }
+
+    fn eval_tier3(&mut self) -> bool {
+        let capped = self.max_tier == ExecutionTier::L3;
+        let Some(view) = self.hybrid_view.as_ref() else {
+            // The hybrid fetch found nothing at all — L3 has no input; the
+            // honest terminal answer is insufficient context, and L4 bridging
+            // has no seeds to work with either.
+            let resp = insufficient(&self.query, &self.as_of);
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: "no_candidates".to_string() });
+            self.finish(ExecutionTier::L3, resp);
+            return false;
+        };
+        self.rerank_used = crate::rerank::available();
+        let mut memo = std::mem::take(&mut self.rerank_memo);
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
+        self.rerank_memo = memo;
+        // Capture L4 seed material: the final selected passages with text.
+        self.l3_top = resp
+            .passages
+            .iter()
+            .take(3)
+            .map(|p| {
+                let text = view.candidates.iter().find(|c| c.passage_id == p.passage_id).map(|c| c.text.clone()).unwrap_or_default();
+                (p.passage_id.clone(), text)
+            })
+            .collect();
+        self.l3_idf_union = debug.idf_union_coverage;
+        self.l3_evaluated = true;
+        self.l3_resp = Some(resp.clone());
+
+        if capped {
+            self.steps.push(cap_step(ExecutionTier::L3));
+            self.finish(ExecutionTier::L3, resp);
+            return false;
+        }
+        // K11b — surgical L4 escalation criteria: multi-hop structure,
+        // uncovered multipart clauses, or genuinely cross-session-starved
+        // list/preference reads. Single and Temporal questions NEVER
+        // escalate on coverage alone — their evidence is single-source by
+        // construction, so bridging them is pure latency cost.
+        let plan = self.hybrid_plan();
+        let multipart = crate::search::multipart::detect(&self.query);
+        let uncovered_clause = multipart.as_ref().is_some_and(|mp| {
+            mp.clauses.len() >= 2 && mp.clauses.iter().any(|clause| {
+                !clause.is_empty() && clause.iter().all(|t| {
+                    !self.l3_top.iter().any(|(_, text)| {
+                        let stemmed = crate::search::stemmed_tokens(text);
+                        stemmed.iter().any(|tok| tok == t)
+                    })
+                })
+            })
+        });
+        let distinct_revs: HashSet<&str> = resp.passages.iter().map(|p| p.revision.as_str()).collect();
+        let list_starved = self.top_k > 3
+            && plan.intent == QueryIntent::ListOrCount
+            && (distinct_revs.len() < 2 || debug.idf_union_coverage < 0.75);
+        let preference_starved = self.top_k > 3
+            && plan.intent == QueryIntent::PreferenceInference
+            && debug.idf_union_coverage < 0.60;
+        let escalate = plan.intent == QueryIntent::MultiHop || uncovered_clause || list_starved || preference_starved;
+        if escalate {
+            let reason = if plan.intent == QueryIntent::MultiHop {
+                "intent_requires_escalation"
+            } else if uncovered_clause {
+                "uncovered_multipart_clause"
+            } else {
+                "low_coverage"
+            };
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Escalated, reason: reason.to_string() });
+            self.tier = ExecutionTier::L4;
+            self.need = AdaptiveNeed::BridgeL4;
+            false
+        } else {
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: "reranked_sufficient".to_string() });
+            self.finish(ExecutionTier::L3, resp);
+            false
+        }
+    }
+
+    fn eval_tier4(&mut self) {
+        let Some(view) = self.hybrid_view.as_ref() else {
+            let resp = insufficient(&self.query, &self.as_of);
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "no_candidates".to_string() });
+            self.finish(ExecutionTier::L4, resp);
+            return;
+        };
+        if self.l4_bridge_ids.is_empty() {
+            // Zero bridges survived eligibility: the pool is byte-identical
+            // to the one L3 just evaluated and evaluation is deterministic,
+            // so re-running selection would reproduce the identical response
+            // at full cost — reuse the captured L3 result verbatim.
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "multihop_no_bridges".to_string() });
+            let resp = self.l3_resp.clone().unwrap_or_else(|| insufficient(&self.query, &self.as_of));
+            self.finish(ExecutionTier::L4, resp);
+            return;
+        }
+        let mut memo = std::mem::take(&mut self.rerank_memo);
+        let (resp, _debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
+        self.rerank_memo = memo;
+        self.l4_passages_selected = resp
+            .passages
+            .iter()
+            .filter(|p| self.l4_bridge_ids.iter().any(|b| b == &p.passage_id))
+            .count();
+        self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "multihop_expanded".to_string() });
+        self.finish(ExecutionTier::L4, resp);
+    }
+
+    /// Shared empty-pool escalation: record the miss and advance, or finish
+    /// at the cap with honest insufficient context.
+    fn zero_candidates(&mut self, tier: ExecutionTier, capped: bool, next_need: AdaptiveNeed, next_tier: ExecutionTier) -> bool {
+        if capped {
+            self.steps.push(cap_step(tier));
+            self.finish(tier, insufficient(&self.query, &self.as_of));
+        } else {
+            self.steps.push(ExecutionStep { tier, outcome: ExecutionOutcome::Escalated, reason: "no_candidates".to_string() });
+            self.tier = next_tier;
+            self.need = next_need;
+        }
+        false
+    }
+}

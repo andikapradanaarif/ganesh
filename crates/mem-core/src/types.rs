@@ -103,11 +103,32 @@ impl ExecutionTier {
     }
 }
 
+/// Terminal or transitional disposition of one execution-tier step. Wire
+/// strings are frozen snake_case exactly as the untyped M4-B literals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionOutcome {
+    Satisfied,
+    Escalated,
+    Capped,
+    Skipped,
+}
+
+impl ExecutionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecutionOutcome::Satisfied => "satisfied",
+            ExecutionOutcome::Escalated => "escalated",
+            ExecutionOutcome::Capped => "capped",
+            ExecutionOutcome::Skipped => "skipped",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionStep {
     pub tier: ExecutionTier,
-    /// "satisfied" | "escalated" | "capped" | "skipped"
-    pub outcome: String,
+    pub outcome: ExecutionOutcome,
     /// Deterministic machine-readable reason (e.g. "exact_lexical_consensus",
     /// "entity_temporal_direct_hit", "hybrid_consensus", "reranked_sufficient",
     /// "multihop_expanded", "intent_requires_escalation", "low_coverage",

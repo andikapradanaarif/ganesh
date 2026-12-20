@@ -78,7 +78,7 @@ fn conflicting_candidates_escalate_to_l3_with_rerank() {
     for step in &trace.steps {
         if matches!(step.tier, ExecutionTier::L0 | ExecutionTier::L1 | ExecutionTier::L2) {
             assert_ne!(
-                step.outcome, "satisfied",
+                step.outcome, mem_core::types::ExecutionOutcome::Satisfied,
                 "no early tier may satisfy through a live conflict: {step:?}"
             );
         }
@@ -124,8 +124,86 @@ fn ambiguous_low_coverage_escalates_to_l3() {
     // No early satisfied exit: coverage was spread too thin to certify.
     for step in &trace.steps {
         if matches!(step.tier, ExecutionTier::L0 | ExecutionTier::L1 | ExecutionTier::L2) {
-            assert_ne!(step.outcome, "satisfied", "thin coverage must not satisfy {} : {step:?}", step.tier.as_str());
+            assert_ne!(step.outcome, mem_core::types::ExecutionOutcome::Satisfied, "thin coverage must not satisfy {} : {step:?}", step.tier.as_str());
         }
     }
     let _ = resp;
+}
+
+// ---------------------------------------------------------------
+// K1 (F1) — the exact adversarial reviewer reproduction: a lexical
+// decoy outcompeting the genuine answer must NEVER be certified by
+// L1 without real entity/temporal corroboration.
+// ---------------------------------------------------------------
+
+fn support_json(passage_id: &str, text: &str, needle: &str) -> mem_core::facts::FactSupportInput {
+    let start = text.find(needle).expect("needle in passage");
+    mem_core::facts::FactSupportInput {
+        passage_id: passage_id.into(),
+        span_start: start,
+        span_end: start + needle.len(),
+        span_digest: mem_core::facts::sha256_span_prefix(&text.as_bytes()[start..start + needle.len()]),
+    }
+}
+
+#[test]
+fn adversarial_lexical_decoy_never_certifies_at_l1() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("k1adv.db")).unwrap();
+    // The exact reviewer reproduction, zero entities in the fact graph.
+    imp(&mut store, "r-decoy", "decoy", "Alice asked where Ben lives. Ben lives in Paris.");
+    imp(&mut store, "r-answer", "answer", "Alice lives in London and spends the weekends in the countryside.");
+    store.rebuild_index().expect("rebuild");
+
+    let cfg = RetrievalConfig::default();
+    let (resp, trace) = search_adaptive(&store, "Where does Alice live?", &projects(), "2026-06-01", 1, "", &cfg, ExecutionTier::L4).expect("search");
+    // L1 must never certify the unchanged ambiguous lexical pool as an
+    // "entity_temporal_direct_hit" — there are zero entities and zero
+    // temporal anchors, so no corroboration channel exists at all.
+    for step in &trace.steps {
+        if step.tier == ExecutionTier::L1 {
+            assert_ne!(step.reason, "entity_temporal_direct_hit", "uncorroborated L1 certification: {step:?}");
+        }
+    }
+    // The terminal answer, if any, is the genuine evidence — the cross-
+    // encoder prefers the passage that actually answers the question over
+    // the topical decoy.
+    if resp.status == "ok" {
+        assert!(
+            resp.passages.iter().all(|p| !p.text.contains("Ben lives in Paris")),
+            "the decoy must never be the certified answer: {:?}",
+            resp.passages.iter().map(|p| &p.text).collect::<Vec<_>>()
+        );
+    }
+    // Control 1 — corroborated entity fact: when an effective fact genuinely
+    // grounds the correct answer passage, L1 MAY terminate early — the
+    // corroboration channel is what legitimizes the exit.
+    let pid_answer = mem_core::store::first_passage_id(&store, "r-answer").expect("pid");
+    let text_answer = "Alice lives in London and spends the weekends in the countryside.";
+    let spec = mem_core::facts::FactWriteSpec {
+        idempotency_key: "fact-k1".into(), project: "alpha".into(), scope: String::new(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "lives_in".into(), object_text: "London".into(),
+        object_entity: Some("London".into()), object_entity_aliases: vec![],
+        slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+        authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+        supports: vec![support_json(&pid_answer, text_answer, "Alice lives in London")],
+        support_groups: vec![],
+    };
+    mem_core::facts::write::upsert_fact(&mut store, &spec).expect("write fact");
+    store.rebuild_index().expect("rebuild");
+    let (resp2, trace2) = search_adaptive(&store, "Where does Alice live?", &projects(), "2026-06-01", 1, "", &cfg, ExecutionTier::L4).expect("search2");
+    // Corroborated or escalated — but never the decoy as a certified answer.
+    if resp2.status == "ok" {
+        assert!(
+            resp2.passages.iter().all(|p| !p.text.contains("Ben lives in Paris")),
+            "corroborated run never certifies the decoy either: {:?}",
+            resp2.passages.iter().map(|p| &p.text).collect::<Vec<_>>()
+        );
+    }
+    let _ = trace2;
 }

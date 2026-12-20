@@ -21,11 +21,25 @@ pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &Retri
 
 /// Tiered-evaluation variant (M4-B): `skip_rerank` force-elides cross-encoder
 /// inference for the L0-L2 fast paths even when the model is installed, and
+/// Memoized cross-encoder state shared across adaptive tier rounds: exact
+/// per-passage base logits plus the wide-cascade precise/backfill floor
+/// envelope captured when the L3 cascade ran. The envelope lets a later
+/// round place genuinely new passages (L4 bridges) on the same scale:
+/// bridges that do not beat the precise head are clamped strictly below
+/// the synthetic backfill tail so they can never evict direct candidates
+/// the cascade itself would have floored.
+#[derive(Default)]
+pub(crate) struct RerankMemo {
+    pub scores: std::collections::HashMap<String, f32>,
+    pub min_precise: Option<f32>,
+    pub min_backfill: Option<f32>,
+}
+
 /// `rerank_memo` carries deterministic base cross-encoder scores keyed by
 /// passage id across re-evaluation rounds so L4 bridge merging pays inference
 /// only for genuinely new passages. Both are inert on the legacy path, which
 /// calls `evaluate` above.
-pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str, skip_rerank: bool, mut rerank_memo: Option<&mut std::collections::HashMap<String, f32>>) -> (SearchResponse, SearchDebug) {
+pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str, skip_rerank: bool, mut rerank_memo: Option<&mut RerankMemo>) -> (SearchResponse, SearchDebug) {
     let mut debug = SearchDebug {
         union_coverage: 0.0,
         top_coverage: 0.0,
@@ -254,29 +268,79 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         // computed in an earlier tier round are reused verbatim and only
         // genuinely new passages (L4 bridges) cost inference. The legacy path
         // passes no memo and every score is computed exactly as before.
+        let memoized = rerank_memo.is_some();
         let mut base_scores: Vec<Option<f32>> = Vec::with_capacity(contexts.len());
         let mut missing: Vec<usize> = Vec::new();
         for (pos, (i, _)) in contexts.iter().enumerate() {
             let pid = &view.candidates[*i].passage_id;
-            let hit = rerank_memo.as_deref().and_then(|m| m.get(pid).copied());
+            let hit = rerank_memo.as_deref().and_then(|m| m.scores.get(pid).copied());
             if hit.is_none() {
                 missing.push(pos);
             }
             base_scores.push(hit);
         }
-        let infer: Vec<String> = missing.iter().map(|&pos| passages[pos].clone()).collect();
-        let inferred: Option<Vec<f32>> = if infer.is_empty() {
+        // Legacy path (no memo): the whole pool is missing by construction,
+        // so scoring `passages` directly is identical and saves the clone.
+        let infer: Vec<String> = if memoized { missing.iter().map(|&pos| passages[pos].clone()).collect() } else { Vec::new() };
+        let infer_ref: &[String] = if memoized { &infer } else { &passages };
+        // The inversion-guard envelope is snapshotted at ENTRY: a cascade
+        // batch that itself captures the envelope this round must keep its
+        // own genuine/synthetic scale verbatim — only genuinely new rows in
+        // LATER rounds (L4 bridges) are placed relative to it.
+        let clamp_envelope = rerank_memo.as_deref().and_then(|m| m.min_precise.zip(m.min_backfill));
+        // Memoized wide rounds score small bridge-only batches through the
+        // parallel exact path — a handful of new passages must not serialize
+        // on one worker when prewarmed wide workers idle.
+        let small_memoized_wide = memoized && cfg.top_k > 3 && !infer_ref.is_empty() && infer_ref.len() <= 8;
+        let inferred: Option<Vec<f32>> = if infer_ref.is_empty() {
             Some(Vec::new())
+        } else if small_memoized_wide {
+            crate::rerank::score_batch_parallel_small(query, infer_ref)
         } else if cfg.top_k > 3 {
-            crate::rerank::score_batch_wide(query, &infer)
+            crate::rerank::score_batch_wide(query, infer_ref)
         } else {
-            crate::rerank::score_batch(query, &infer)
+            crate::rerank::score_batch(query, infer_ref)
         };
+        // Wide-cascade envelope capture: when the infer batch itself ran as
+        // a cascade (top_k > 3 with more rows than the precise window), the
+        // first precise_n logits are genuine and the tail is synthetic
+        // floor — remember both minima so a later round can place genuinely
+        // new passages relative to them.
+        let precise_n = crate::rerank::wide_precise_rerank_n();
+        if memoized && cfg.top_k > 3 && !small_memoized_wide && infer_ref.len() > precise_n {
+            if let Some(sc) = inferred.as_ref() {
+                if sc.len() == infer_ref.len() {
+                    let min_p = sc[..precise_n].iter().copied().fold(f32::INFINITY, f32::min);
+                    let min_b = sc[precise_n..].iter().copied().fold(f32::INFINITY, f32::min);
+                    if min_p.is_finite() && min_b.is_finite() {
+                        if let Some(m) = rerank_memo.as_deref_mut() {
+                            if m.min_precise.is_none() {
+                                m.min_precise = Some(min_p);
+                                m.min_backfill = Some(min_b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(sc) = inferred {
-            for (min_pos, s) in missing.iter().zip(sc.iter()) {
-                base_scores[*min_pos] = Some(*s);
+            for (seq, (min_pos, s)) in missing.iter().zip(sc.iter()).enumerate() {
+                // Synthetic-backfill inversion guard: a genuinely new
+                // passage (an L4 bridge) whose real logit does not beat the
+                // precise head is clamped strictly below the backfill tail —
+                // weak bridges can never evict direct RRF candidates the
+                // original cascade would itself have floored. Genuinely
+                // strong bridges (s >= min_precise) keep their real score
+                // and legitimately enter the head.
+                let mut v = *s;
+                if let Some((min_p, min_b)) = clamp_envelope {
+                    if v < min_p {
+                        v = min_b - 0.01 - (seq + 1) as f32 * 1e-4;
+                    }
+                }
+                base_scores[*min_pos] = Some(v);
                 if let Some(m) = rerank_memo.as_deref_mut() {
-                    m.insert(view.candidates[contexts[*min_pos].0].passage_id.clone(), *s);
+                    m.scores.insert(view.candidates[contexts[*min_pos].0].passage_id.clone(), v);
                 }
             }
             for ((i, _), base) in contexts.iter().zip(base_scores.iter()) {

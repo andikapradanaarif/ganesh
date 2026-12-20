@@ -470,17 +470,27 @@ async fn search_handler(
             let cap = max_tier.unwrap_or(mem_core::types::ExecutionTier::L4);
             let mut driver = AdaptiveDriver::new(&query, &as_of2, top_k, &cfg, cap);
             let mut restarts = 0usize;
+            let mut cache_checked = false;
             let mut fetch_scope = scope.clone();
             loop {
                 if driver.need() == AdaptiveNeed::Done {
                     break;
                 }
-                // The raw-query embedding runs OFF the store lock, exactly
-                // like the legacy fetch path.
+                // The raw-query embedding AND the semantic query plan run
+                // OFF the store lock, exactly like the legacy fetch path:
+                // plan_query_with_embedding may initialize cold exemplar
+                // centroids (ONNX inference over 30 exemplars) and must never
+                // serialize against the store.
                 if driver.needs_query_embedding() {
                     let qvec = mem_core::embed::embed_query(&query);
-                    driver.set_query_embedding(qvec);
+                    let plan = mem_core::search::plan::plan_query_with_embedding(&query, driver.top_k(), qvec.as_deref());
+                    driver.set_query_embedding_and_plan(qvec, plan);
                 }
+                // Mutation-pressure fallback inputs are computed OFF-LOCK:
+                // the embedding is generation-independent, so precomputing
+                // it before the acquisition keeps zero ONNX under lock even
+                // on the rare restart-exhaustion path.
+                let pressure_qvec = if restarts >= 1 { mem_core::embed::embed_query(&query) } else { None };
                 {
                     let guard = lock_store(&state2)?;
                     let live_token = guard.storage_version_token();
@@ -492,6 +502,68 @@ async fn search_handler(
                         };
                         driver.restart();
                         restarts += 1;
+                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
+                        // A generation-scoped recompute needs its own
+                        // authoritative cache check: exactly one counted
+                        // lookup per generation actually recomputed.
+                        cache_checked = false;
+                    }
+                    if live_token != token && restarts >= 3 {
+                        // Restart exhaustion (K5): NEVER evaluate over a
+                        // driver whose accumulated snapshots span multiple
+                        // store generations. Capture ONE fresh consistent
+                        // legacy snapshot under THIS held lock, then evaluate
+                        // it off-lock — zero mixed generations, and the
+                        // trace says exactly what happened.
+                        token = live_token;
+                        fetch_scope = match &explicit_scope {
+                            Some(s) => s.clone(),
+                            None => query_scope_of(&query, &mem_core::store::distinct_scopes(&guard)),
+                        };
+                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
+                        if let Some(cached) = state2.qcache.get(&cache_key) {
+                            return Ok(cached);
+                        }
+                        let qvec = pressure_qvec.or_else(|| mem_core::embed::embed_query(&query));
+                        let view = mem_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg)
+                            .map_err(|e| {
+                                eprintln!("search storage error: {e}");
+                                LockErr
+                            })?;
+                        let had_candidates = view.0.as_ref().is_some_and(|v| !v.candidates.is_empty());
+                        drop(guard);
+                        let mut out = match view.0 {
+                            Some(v) => mem_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
+                            None => insufficient(&query, &as_of2),
+                        };
+                        out.execution = Some(mem_core::types::ExecutionTrace {
+                            tier_executed: mem_core::types::ExecutionTier::L3,
+                            max_tier: Some(cap),
+                            steps: vec![mem_core::types::ExecutionStep {
+                                tier: mem_core::types::ExecutionTier::L3,
+                                outcome: mem_core::types::ExecutionOutcome::Satisfied,
+                                reason: "concurrent_mutation_fallback".to_string(),
+                            }],
+                            l4_candidates_found: 0,
+                            l4_passages_selected: 0,
+                            dense_used: had_candidates && qvec.is_some(),
+                            rerank_used: had_candidates && mem_core::rerank::available(),
+                        });
+                        if let Ok(g2) = lock_store(&state2) {
+                            if g2.storage_version_token() == token {
+                                state2.qcache.insert(cache_key, out.clone());
+                            }
+                        }
+                        return Ok(out);
+                    }
+                    if !cache_checked {
+                        cache_checked = true;
+                        // The single authoritative counting point per
+                        // generation-scoped recompute: exactly one miss per
+                        // cold recompute, exactly one hit per serve.
+                        if let Some(cached) = state2.qcache.get(&cache_key) {
+                            return Ok(cached);
+                        }
                     }
                     driver.fetch_round(&guard, &projects, &as_of2, &fetch_scope).map_err(|e| {
                         eprintln!("search storage error: {e}");
@@ -552,27 +624,39 @@ async fn search_handler(
                         LockErr
                     })?
             };
+            let had_candidates = view.0.as_ref().is_some_and(|v| !v.candidates.is_empty());
+            let view_present = view.0.is_some();
             let mut out = match view.0 {
                 Some(v) => mem_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
                 None => insufficient(&query, &as_of2),
             };
             if include_trace {
                 // Non-adaptive observability: the legacy pipeline is the L3
-                // gold standard — the trace says exactly that, with the
-                // model-availability reality recorded, and zero behavioral
-                // change otherwise.
+                // gold standard — the trace records the ACTUAL evaluation
+                // reality, never a boilerplate success. dense/rerank only
+                // count as used when candidates actually flowed through
+                // them, and the terminal reason mirrors the response status.
+                let reason = if !had_candidates {
+                    "no_candidates"
+                } else if out.status == "insufficient_context" {
+                    "abstained"
+                } else if out.status == "conflicting_evidence" {
+                    "conflicting_evidence"
+                } else {
+                    "reranked_sufficient"
+                };
                 out.execution = Some(mem_core::types::ExecutionTrace {
                     tier_executed: mem_core::types::ExecutionTier::L3,
                     max_tier: None,
                     steps: vec![mem_core::types::ExecutionStep {
                         tier: mem_core::types::ExecutionTier::L3,
-                        outcome: "satisfied".to_string(),
-                        reason: "reranked_sufficient".to_string(),
+                        outcome: mem_core::types::ExecutionOutcome::Satisfied,
+                        reason: reason.to_string(),
                     }],
                     l4_candidates_found: 0,
                     l4_passages_selected: 0,
-                    dense_used: mem_core::embed::available(),
-                    rerank_used: mem_core::rerank::available(),
+                    dense_used: view_present && qvec.is_some(),
+                    rerank_used: view_present && mem_core::rerank::available(),
                 });
             }
             out
