@@ -263,8 +263,7 @@ fn discover_candidate_slots(
     // slot (every row including future/scoped/retracted) so supersession,
     // dominance and correction semantics stay intact. Scan windows
     // overfetch 4x so the refill loop has candidates in reserve.
-    let plausible = "AND f.valid_from_epoch <= ? AND (f.scope = '' OR f.scope = ?)
-               AND NOT EXISTS (SELECT 1 FROM fact_retractions fr WHERE fr.fact_id = f.fact_id)";
+    let plausible = plausible_active_fragment(read.scope);
     let collect = |sql: String, params: Vec<Box<dyn rusqlite::types::ToSql>>, priority: u8,
                    seen: &mut HashSet<FactSlot>, ordered: &mut Vec<(FactSlot, u8)>|
      -> Result<(), StoreError> {
@@ -294,8 +293,7 @@ fn discover_candidate_slots(
         for p in read.projects { params.push(Box::new(p.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
-        params.push(Box::new(as_of_epoch));
-        params.push(Box::new(read.scope.to_string()));
+        push_plausible_params(&mut params, as_of_epoch, read.scope);
         collect(sql, params, 1, &mut seen, &mut ordered)?;
     }
 
@@ -321,8 +319,7 @@ fn discover_candidate_slots(
         for p in read.projects { params.push(Box::new(p.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
-        params.push(Box::new(as_of_epoch));
-        params.push(Box::new(read.scope.to_string()));
+        push_plausible_params(&mut params, as_of_epoch, read.scope);
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
         })?;
@@ -347,11 +344,37 @@ fn discover_candidate_slots(
         for p in read.projects { params.push(Box::new(p.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
-        params.push(Box::new(as_of_epoch));
-        params.push(Box::new(read.scope.to_string()));
+        push_plausible_params(&mut params, as_of_epoch, read.scope);
         collect(sql, params, 3, &mut seen, &mut ordered)?;
     }
     Ok(ordered)
+}
+
+/// S3: the plausible-active SQL fragment for discovery scans, mirroring the
+/// authoritative scope rule (`truth.rs`/`edges.rs`: `read_scope.is_empty()
+/// || fact_scope.is_empty() || fact_scope.eq_ignore_ascii_case(read_scope)`)
+/// exactly — an unscoped read sees every scope (no scope filter at all), a
+/// scoped read sees unscoped facts plus ASCII-case-insensitive scope matches
+/// (`COLLATE NOCASE` is exact ASCII case-insensitive comparison in SQLite).
+fn plausible_active_fragment(scope: &str) -> String {
+    let scope_clause = if scope.is_empty() {
+        ""
+    } else {
+        " AND (f.scope = '' OR f.scope = ? COLLATE NOCASE)"
+    };
+    format!(
+        "AND f.valid_from_epoch <= ?{scope_clause}
+               AND NOT EXISTS (SELECT 1 FROM fact_retractions fr WHERE fr.fact_id = f.fact_id)"
+    )
+}
+
+/// Params for `plausible_active_fragment`, in fragment order: the scope
+/// placeholder exists only when the read is scoped.
+fn push_plausible_params(params: &mut Vec<Box<dyn rusqlite::types::ToSql>>, as_of_epoch: i64, scope: &str) {
+    params.push(Box::new(as_of_epoch));
+    if !scope.is_empty() {
+        params.push(Box::new(scope.to_string()));
+    }
 }
 
 /// Resolve the bounded effective-truth bridge graph for the seed entities:
@@ -383,7 +406,15 @@ pub fn effective_bridge_graph(store: &Store, read: &BridgeRead<'_>) -> Result<Ve
     };
     let mut selected: Vec<(FactSlot, u8)> = Vec::new();
     let mut selected_keys: HashSet<FactSlot> = HashSet::new();
-    let mut cursor = 0usize;
+    // S2: independent per-priority pending queues — a candidate is never
+    // discarded just because its priority happened to be at budget when
+    // first reached; if resolution later kills some of that priority's
+    // slots, the remaining candidates of THAT priority refill the deficit
+    // in order. The total cap counts selections exactly once.
+    let mut pending: [std::collections::VecDeque<FactSlot>; 4] = Default::default();
+    for (slot, priority) in candidates {
+        pending[priority as usize].push_back(slot);
+    }
     let mut facts = Vec::new();
     for _pass in 0..4 {
         // Count currently surviving slots per priority.
@@ -397,31 +428,46 @@ pub fn effective_bridge_graph(store: &Store, read: &BridgeRead<'_>) -> Result<Ve
                 *surv_count.entry(*priority).or_insert(0) += 1;
             }
         }
-        // Refill deficient priorities in candidate order.
+        // Refill deficient priorities in priority order, popping each
+        // queue in discovery order without ever skipping past candidates
+        // of a momentarily-full priority.
         let mut added = 0usize;
-        while cursor < candidates.len() && selected.len() + added < 96 {
-            let (slot, priority) = &candidates[cursor];
-            cursor += 1;
-            if selected_keys.contains(slot) {
-                continue;
+        for p in [1u8, 2, 3] {
+            while surv_count.get(&p).copied().unwrap_or(0) < budget(p) && selected.len() < 96 {
+                let Some(slot) = pending[p as usize].pop_front() else { break };
+                if selected_keys.contains(&slot) {
+                    continue;
+                }
+                // The optimistic increment assumes each newly selected slot
+                // survives; the next pass corrects any that resolution
+                // discards, so invalid slots can never crowd out valid ones.
+                selected_keys.insert(slot.clone());
+                selected.push((slot, p));
+                *surv_count.entry(p).or_insert(0) += 1;
+                added += 1;
             }
-            let surviving_now = *surv_count.get(priority).unwrap_or(&0);
-            // A priority refills while its SURVIVING count is below budget
-            // — dead slots (discarded by resolution) count for nothing.
-            // The optimistic increment assumes each newly selected slot
-            // survives; the next pass corrects any that resolution still
-            // discards, so invalid slots can never crowd out valid ones.
-            if surviving_now >= budget(*priority) {
-                continue;
-            }
-            selected_keys.insert(slot.clone());
-            selected.push((slot.clone(), *priority));
-            *surv_count.entry(*priority).or_insert(0) += 1;
-            added += 1;
+        }
+        if added == 0 {
+            break;
         }
         let slot_set: HashSet<FactSlot> = selected.iter().map(|(s, _)| s.clone()).collect();
         facts = resolve_effective_facts(store, slot_set, read.scope, as_of_epoch, &eligible)?;
-        if added == 0 || cursor >= candidates.len() {
+        // Stop early once every priority is either satisfied by surviving
+        // slots or has no candidates left to refill with (or the total cap
+        // is reached).
+        let surviving_after: HashSet<FactSlot> = facts
+            .iter()
+            .map(|f: &EffectiveFact| (f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone()))
+            .collect();
+        let mut all_done = true;
+        for p in [1u8, 2, 3] {
+            let cnt = selected.iter().filter(|(s, pr)| *pr == p && surviving_after.contains(s)).count();
+            if cnt < budget(p) && !pending[p as usize].is_empty() && selected.len() < 96 {
+                all_done = false;
+                break;
+            }
+        }
+        if all_done {
             break;
         }
     }
@@ -545,12 +591,12 @@ pub fn entities_grounded_in_passages(
     // could not be computed. The window overfetches 4x so the refill loop
     // below can replace slots resolution still discards.
     let as_of_epoch_early = unix_seconds_from_iso(as_of).unwrap_or(0);
+    let plausible = plausible_active_fragment(scope);
     let sql = format!(
         "SELECT DISTINCT f.project, f.subject_entity_id, f.predicate FROM facts f
          JOIN fact_supports fs ON fs.fact_id = f.fact_id
          WHERE fs.passage_id IN ({pidmarks}) AND f.project IN ({pmarks})
-           AND f.valid_from_epoch <= ? AND (f.scope = '' OR f.scope = ?)
-           AND NOT EXISTS (SELECT 1 FROM fact_retractions fr WHERE fr.fact_id = f.fact_id)
+           {plausible}
          ORDER BY f.project, f.subject_entity_id, f.predicate
          LIMIT 256"
     );
@@ -562,8 +608,7 @@ pub fn entities_grounded_in_passages(
     for p in projects {
         params.push(Box::new(p.clone()));
     }
-    params.push(Box::new(as_of_epoch_early));
-    params.push(Box::new(scope.to_string()));
+    push_plausible_params(&mut params, as_of_epoch_early, scope);
     let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?;

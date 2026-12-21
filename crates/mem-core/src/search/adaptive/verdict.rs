@@ -69,9 +69,14 @@ pub(crate) fn escalate_reason(resp: &SearchResponse, coverage: f64, floor: f64) 
 /// only certify what real corroboration supports — never an unchanged
 /// ambiguous lexical pool. Returns the satisfaction reason when the exit is
 /// legitimate, or the escalation reason otherwise.
-/// H4 claim relevance: the fact's stemmed predicate words (split on
-/// `_`/`-`/non-alphanumeric) or its stemmed object text overlaps at least
-/// one non-entity content term of the query. Domain-general — no predicate
+/// H4 claim relevance, tightened to predicate alignment (S1): the fact's
+/// stemmed predicate words (split on `_`/`-`/non-alphanumeric) must overlap
+/// at least one non-entity content term of the query. Object-text overlap
+/// is NOT sufficient for L1 early-exit certification — a fact like
+/// (Alice, asked_about, "where Ben lives") shares object words with the
+/// query yet asserts nothing about where Alice lives. Object-grounded
+/// candidates stay in the pool so L2/L3 still evaluate them; only the L1
+/// early exit demands predicate alignment. Domain-general — no predicate
 /// tables, purely lexical-claim overlap.
 pub(crate) fn claim_relevant(
     evidence: &crate::facts::graph_read::TargetedEvidence,
@@ -88,11 +93,6 @@ pub(crate) fn claim_relevant(
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
     for t in crate::search::tokenize::stemmed_tokens(&pred_text) {
-        if non_entity_terms.contains(&t) {
-            return true;
-        }
-    }
-    for t in crate::search::tokenize::stemmed_tokens(&evidence.object_text) {
         if non_entity_terms.contains(&t) {
             return true;
         }

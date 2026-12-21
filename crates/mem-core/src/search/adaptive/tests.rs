@@ -1102,6 +1102,40 @@ fn claim_relevant_grounding_positively_corroborates() {
 }
 
 #[test]
+fn object_overlap_decoy_never_certifies_l1() {
+    // S1 model-independent half: the decoy passage physically mentions Alice
+    // and the claim words ("where ... lives") but its grounding fact's
+    // predicate (asked_about) is claim-irrelevant, so L1 never certifies on
+    // it and the ladder escalates to the reranking tiers. (The end-to-end
+    // selection of the truthful passage needs the QA verifier — pinned in
+    // tests/adaptive_models.rs where real models are present.)
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-home", "alice", "alpha", "Alice lives in London. She moved there in 2021.");
+    imp(&mut store, "r-decoy", "decoy", "alpha", "Alice asked where Ben lives. Ben lives in Paris.");
+    imp(&mut store, "r-fill", "filler", "alpha", "The weather report discusses rain and wind across the region.");
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-decoy");
+    write_fact(&mut store, "fact-decoy", "alpha", "Alice", "asked_about", "where Ben lives", None, "2025-01-01",
+        vec![support(&pd, &td, "Alice asked where Ben lives")]);
+    let cfg = crate::search::RetrievalConfig::default();
+    let (_resp, trace) = search_adaptive(&store, "Where does Alice live?", &projects(), "2026-06-01", 3, "", &cfg, ExecutionTier::L4).expect("search");
+    let l1 = trace.steps.iter().find(|s| s.tier == ExecutionTier::L1);
+    if let Some(step) = l1 {
+        assert!(
+            !(step.outcome == ExecutionOutcome::Satisfied),
+            "object-overlap decoy must never satisfy L1: {:?}",
+            trace.steps
+        );
+    }
+    assert!(
+        trace.steps.iter().any(|s| matches!(s.tier, ExecutionTier::L2 | ExecutionTier::L3)),
+        "query escalates past L1: {:?}",
+        trace.steps
+    );
+    drop(store); drop(dir);
+}
+
+#[test]
 fn claim_relevance_unit() {
     use crate::facts::graph_read::TargetedEvidence;
     let ev = |pred: &str, obj: &str| TargetedEvidence {
@@ -1114,6 +1148,11 @@ fn claim_relevance_unit() {
     assert!(!super::verdict::claim_relevant(&ev("likes", "Paris"), &terms), "likes is irrelevant");
     assert!(!super::verdict::claim_relevant(&ev("visited", "Paris"), &terms), "visited is irrelevant");
     assert!(!super::verdict::claim_relevant(&ev("asked_about", "Ben"), &terms), "asked_about is irrelevant");
+    // S1: object-text overlap NEVER certifies — "where Ben lives" shares
+    // the stemmed content term "live" with the query, yet the fact asserts
+    // nothing about where Alice lives. Only predicate alignment counts.
+    assert!(!super::verdict::claim_relevant(&ev("asked_about", "where Ben lives"), &terms),
+        "object overlap with the claim term never substitutes for predicate alignment");
     // Empty non-entity terms: nothing to discriminate with — corroborates.
     assert!(super::verdict::claim_relevant(&ev("likes", "Paris"), &std::collections::HashSet::new()));
 }
@@ -1152,7 +1191,10 @@ fn crowd_fixture(
             // valid_from after as_of — invisible now
             "future" => write_fact_slotted(store, &format!("crowd-f-{i}"), "alpha", "", "Alice", &pred, "X", None,
                 "2027-01-01", "multi", vec![support(&pc, &tc, &format!("crowd topic number {i}"))]),
-            // scope mismatch — invisible in the empty-scope read
+            // scope mismatch under a NON-empty scoped read — an empty-scope
+            // read sees every scope (S3 truth rule), so genuine invisibility
+            // requires reading with a scope that matches neither the crowd
+            // ("secret") nor the unscoped valid fact
             "wrong-scope" => write_fact_slotted(store, &format!("crowd-w-{i}"), "alpha", "secret", "Alice", &pred, "X", None,
                 "2025-01-01", "multi", vec![support(&pc, &tc, &format!("crowd topic number {i}"))]),
             // retracted after writing
@@ -1192,11 +1234,11 @@ fn crowd_fixture(
     (dir, store, pv, tv)
 }
 
-fn assert_valid_slot_survives_crowd(store: &Store, pv: &str, label: &str) {
+fn assert_valid_slot_survives_crowd(store: &Store, pv: &str, read_scope: &str, label: &str) {
     let alice = crate::facts::graph_read::resolve_query_entities_indexed(store, "What ensemble does Alice play with?", &projects(), 8).expect("resolve alice");
     assert!(!alice.is_empty(), "{label}: Alice resolves");
     // L1 channel: the targeted passage survives the crowd.
-    let (targeted, facts) = crate::facts::graph_read::effective_targeted_passages(store, &alice, &projects(), "2026-06-01", "", 16).expect("targeted");
+    let (targeted, facts) = crate::facts::graph_read::effective_targeted_passages(store, &alice, &projects(), "2026-06-01", read_scope, 16).expect("targeted");
     assert!(
         targeted.iter().any(|p| p == pv),
         "{label}: valid targeted passage never crowded out of L1 discovery: {targeted:?}"
@@ -1210,21 +1252,143 @@ fn assert_valid_slot_survives_crowd(store: &Store, pv: &str, label: &str) {
     assert!(object_injected, "{label}: object entity available for L4 expansion");
     // Grounded-passage seed channel: the valid fact's object entity is
     // injected from its grounding passage.
-    let grounded = crate::facts::graph_read::entities_grounded_in_passages(store, &[pv.to_string()], &projects(), "2026-06-01", "").expect("grounded");
+    let grounded = crate::facts::graph_read::entities_grounded_in_passages(store, &[pv.to_string()], &projects(), "2026-06-01", read_scope).expect("grounded");
     assert!(
         !grounded.is_empty(),
         "{label}: valid fact injects its object entity through entities_grounded_in_passages"
     );
 }
 
+// S3: scope visibility parity — discovery reads apply the authoritative
+// truth.rs/edges.rs rule exactly: unscoped reads see all scopes, scoped
+// reads match ASCII-case-insensitively. L1, L4 and profile agree on all
+// five cases.
+#[test]
+fn scope_visibility_parity_across_discovery_channels() {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-scoped", "alice-scoped", "alpha", "Alice runs the release train. The crew meets on Fridays.");
+    store.rebuild_index().expect("rebuild");
+    let (pv, tv) = passage_of(&store, "r-scoped");
+    write_fact_slotted(&mut store, "fact-scoped", "alpha", "Production", "Alice", "runs", "release train", Some("release train"),
+        "2025-01-01", "multi", vec![support(&pv, &tv, "Alice runs the release train")]);
+    let alice = crate::facts::graph_read::resolve_query_entities_indexed(&store, "What does Alice run?", &projects(), 8).expect("resolve alice");
+    assert!(!alice.is_empty(), "Alice resolves");
+    for (read_scope, visible) in [
+        ("Production", true),
+        ("production", true),
+        ("PRODUCTION", true),
+        ("", true),
+        ("staging", false),
+    ] {
+        let label = format!("scope={read_scope:?}");
+        // L1 channel
+        let (targeted, facts) = crate::facts::graph_read::effective_targeted_passages(&store, &alice, &projects(), "2026-06-01", read_scope, 16).expect("targeted");
+        assert_eq!(
+            facts.iter().any(|f| f.predicate == "runs"), visible,
+            "{label}: L1 visibility disagrees (targeted passages {targeted:?})"
+        );
+        // L4 channel
+        let empty_terms: Vec<String> = Vec::new();
+        let read = crate::facts::graph_read::BridgeRead {
+            seeds: &alice, uncovered_terms: &empty_terms, projects: &projects(), as_of: "2026-06-01", scope: read_scope,
+        };
+        let graph = crate::facts::graph_read::effective_bridge_graph(&store, &read).expect("bridge graph");
+        assert_eq!(
+            graph.iter().any(|f| f.predicate == "runs"), visible,
+            "{label}: L4 bridge-graph visibility disagrees"
+        );
+        // Grounded-passage seed channel
+        let grounded = crate::facts::graph_read::entities_grounded_in_passages(&store, std::slice::from_ref(&pv), &projects(), "2026-06-01", read_scope).expect("grounded");
+        assert_eq!(
+            !grounded.is_empty(), visible,
+            "{label}: entities_grounded_in_passages visibility disagrees: {grounded:?}"
+        );
+        // Profile channel
+        let snapshot = crate::facts::profile::profile_snapshot(&store, &projects(), "Alice", "2026-06-01", read_scope, false).expect("profile");
+        let response = snapshot.rank(24);
+        let body = serde_json::to_string(&response).expect("serialize profile");
+        assert_eq!(
+            body.contains("runs"), visible,
+            "{label}: profile visibility disagrees"
+        );
+    }
+    drop(store); drop(dir);
+}
+
+// S2: date-ordered refill regression — NEWER dead facts sort ahead of the
+// valid OLDER fact in the priority-3 recency scan (valid_from_epoch DESC),
+// so a refill that cannot return to skipped candidates starves the valid
+// slot exactly at the budget boundary.
+fn date_ordered_crowd_fixture(crowd: usize) -> (tempfile::TempDir, Store, String) {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-valid", "alice-valid", "alpha", "Alice won the Gold Medal at the national regatta. The ceremony took place in June.");
+    imp(&mut store, "r-broken", "broken-evidence", "alpha", "Alice appears in a now-revoked evidence source.");
+    store.rebuild_index().expect("rebuild");
+    let (pv, tv) = passage_of(&store, "r-valid");
+    write_fact_slotted(&mut store, "fact-valid", "alpha", "", "Alice", "won_award", "Gold Medal", Some("Gold Medal"),
+        "2025-01-01", "multi", vec![support(&pv, &tv, "Alice won the Gold Medal")]);
+    // The crowd: NEWER (2026) facts sharing the soon-revoked supporting
+    // revision — discovery cannot see their death (the fact rows themselves
+    // are plausible), only truth resolution discards them.
+    let (pb, tb) = passage_of(&store, "r-broken");
+    for i in 0..crowd {
+        write_fact_slotted(&mut store, &format!("crowd-d-{i}"), "alpha", "", "Alice", &format!("crowdrel{i}"), "X", None,
+            "2026-01-01", "multi", vec![support(&pb, &tb, "now-revoked evidence")]);
+    }
+    crate::store::revoke(&store, "r-broken", "alpha").expect("revoke broken evidence revision");
+    (dir, store, pv)
+}
+
+#[test]
+fn newer_dead_facts_never_crowd_out_older_valid_discovery() {
+    for crowd in [23usize, 24, 25] {
+        let (_dir, store, pv) = date_ordered_crowd_fixture(crowd);
+        let label = format!("crowd={crowd}");
+        let alice = crate::facts::graph_read::resolve_query_entities_indexed(&store, "Which award did Alice win?", &projects(), 8).expect("resolve alice");
+        assert!(!alice.is_empty(), "{label}: Alice resolves");
+        // L1 channel: the 2025 award's targeted passage survives.
+        let (targeted, facts) = crate::facts::graph_read::effective_targeted_passages(&store, &alice, &projects(), "2026-06-01", "", 16).expect("targeted");
+        assert!(
+            targeted.iter().any(|p| p == &pv),
+            "{label}: the 2025 award passage is never crowded out of L1 discovery: {targeted:?}"
+        );
+        assert!(
+            facts.iter().any(|f| f.predicate == "won_award"),
+            "{label}: the 2025 award fact survives L1 resolution"
+        );
+        // L4 channel: the bridge graph surfaces the award's object entity.
+        let empty_terms: Vec<String> = Vec::new();
+        let read = crate::facts::graph_read::BridgeRead {
+            seeds: &alice, uncovered_terms: &empty_terms, projects: &projects(), as_of: "2026-06-01", scope: "",
+        };
+        let graph = crate::facts::graph_read::effective_bridge_graph(&store, &read).expect("bridge graph");
+        assert!(
+            graph.iter().any(|f| f.predicate == "won_award"),
+            "{label}: the 2025 award survives L4 bridge-graph discovery"
+        );
+        // Profile control: the complete-slot profile loader always returns it.
+        let snapshot = crate::facts::profile::profile_snapshot(&store, &projects(), "Alice award", "2026-06-01", "", false).expect("profile");
+        let response = snapshot.rank(24);
+        let body = serde_json::to_string(&response).expect("serialize profile");
+        assert!(
+            body.contains("won_award"),
+            "{label}: profile returns the 2025 award"
+        );
+    }
+}
+
 #[test]
 fn invalid_slots_never_crowd_out_valid_discovery() {
     for shape in ["future", "wrong-scope", "retracted", "broken-support"] {
+        // S3 truth semantics: an unscoped read sees EVERY scope, so the
+        // wrong-scope crowd is only genuinely invisible under a scoped read
+        // that matches neither "secret" nor the unscoped valid fact.
+        let read_scope = if shape == "wrong-scope" { "production" } else { "" };
         for crowd in [23usize, 24, 25] {
             for valid_first in [false, true] {
                 let (_dir, store, pv, _tv) = crowd_fixture(crowd, shape, valid_first);
                 let order = if valid_first { "valid-first" } else { "valid-last" };
-                assert_valid_slot_survives_crowd(&store, &pv, &format!("{shape}/{crowd}/{order}"));
+                assert_valid_slot_survives_crowd(&store, &pv, read_scope, &format!("{shape}/{crowd}/{order}"));
             }
         }
     }

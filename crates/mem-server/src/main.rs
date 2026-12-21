@@ -468,6 +468,13 @@ async fn search_handler(
             // mixes generations.
             use mem_core::search::adaptive::{AdaptiveDriver, AdaptiveNeed};
             let cap = max_tier.unwrap_or(mem_core::types::ExecutionTier::L4);
+            // S5: a cap at or below L1 never executes hybrid/dense work, so
+            // the request must never pay embedding or semantic-centroid
+            // planning costs — not even under mutation-pressure restarts.
+            // (The driver can never reach AdaptiveNeed::HybridView under
+            // this cap, so `needs_query_embedding` is structurally false and
+            // the prep-expect below is unreachable.)
+            let lexical_only_cap = cap <= mem_core::types::ExecutionTier::L1;
             let mut driver = AdaptiveDriver::new(&query, &as_of2, top_k, &cfg, cap);
             let mut restarts = 0usize;
             let mut cache_checked = false;
@@ -488,7 +495,7 @@ async fn search_handler(
                 // serialize against the store. Computed at most once per
                 // request: the mutation-pressure fallback reuses the same
                 // generation-independent inputs.
-                if prep.is_none() && (driver.needs_query_embedding() || restarts >= 1) {
+                if prep.is_none() && !lexical_only_cap && (driver.needs_query_embedding() || restarts >= 1) {
                     let qvec = mem_core::embed::embed_query(&query);
                     let plan = mem_core::search::plan::plan_query_with_embedding(&query, driver.top_k(), qvec.as_deref());
                     prep = Some((qvec, plan));
@@ -539,16 +546,20 @@ async fn search_handler(
                         if let Some(cached) = state2.qcache.get(&cache_key) {
                             return Ok(cached);
                         }
-                        let qvec = prep.as_ref().and_then(|(q, _)| q.clone()).or_else(|| mem_core::embed::embed_query(&query));
+                        // Honor the caller's max_tier cap (M3/S5): a cap at
+                        // or below L1 forbids dense work entirely, so the
+                        // fallback never even computes the embedding — the
+                        // fetch is lexical-only and the plan is pure grammar
+                        // (zero ONNX).
+                        let qvec = if lexical_only_cap {
+                            None
+                        } else {
+                            prep.as_ref().and_then(|(q, _)| q.clone()).or_else(|| mem_core::embed::embed_query(&query))
+                        };
                         let plan = prep.map(|(_, p)| p).unwrap_or_else(|| {
                             mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), qvec.as_deref())
                         });
-                        // Honor the caller's max_tier cap (M3): a cap below
-                        // L3 forbids the model work that tier would execute,
-                        // so the fallback fetch and evaluation narrow to
-                        // exactly what the cap permits.
-                        let lexical_only = cap <= mem_core::types::ExecutionTier::L1;
-                        let fetch_qvec = if lexical_only { None } else { qvec.as_deref() };
+                        let fetch_qvec = if lexical_only_cap { None } else { qvec.as_deref() };
                         let view = mem_core::search::fetch_phase_with_plan(&guard, &query, fetch_qvec, &projects, &as_of2, top_k, &fetch_scope, &cfg, plan)
                             .map_err(|e| {
                                 eprintln!("search storage error: {e}");

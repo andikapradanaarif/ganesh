@@ -650,11 +650,15 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
     // genuinely execute adaptive retrieval as the Mode-1 measurement; the
     // strict legacy default stays bit-identical.
     let retrieval_only_adaptive = m2.reader.is_none() && m2.search_adaptive;
+    // S4: identical effective width in both retrieval-only arms — see
+    // locomo.rs. Legacy stays bit-identical; adaptive answers the same
+    // width request.
+    let mode1_k = top_k.max(10);
     let resp = if retrieval_only_adaptive {
-        benchutil::search_soft_m2(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), false, true, m2.max_tier.as_deref())
+        benchutil::search_soft_m2(&server.rest, "owner-key", question, mode1_k, Some(&qdate), false, true, m2.max_tier.as_deref())
     } else {
         benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
-            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
+            .send_json(json!({"query": question, "key": "owner-key", "top_k": mode1_k, "as_of": qdate}))
             .ok()
             .and_then(|r| r.into_json::<Value>().ok())
             .unwrap_or(json!({"status": "error"}))
@@ -1284,6 +1288,8 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     }
     report["aggregate"]["requested_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
     report["aggregate"]["executed_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
+    report["aggregate"]["requested_top_k"] = json!(top_k);
+    report["aggregate"]["executed_top_k"] = json!(top_k.max(10));
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }
@@ -1464,6 +1470,35 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
         assert!(r2["mode2"]["arms"]["strict-verbatim"].is_object(), "strict control arm reported");
         assert!(r2["mode2"]["arms"]["full-context-control"].is_object(), "full-context control arm reported");
     }
+    // S4: longmemeval retrieval-only Mode 1 records requested/executed width
+    // and both search modes execute the identical effective width.
+    #[test]
+    fn longmemeval_retrieval_only_width_is_equal_across_search_modes() {
+        for adaptive in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = json!([{
+                "question_id":"q1","question_type":"single-session-user","question":"What tea does the user like?",
+                "answer":"mint tea","question_date":"2023/05/08 (Mon) 10:00","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                "answer_session_ids":["s1"],
+                "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+            }]);
+            let data = dir.path().join("lme.json");
+            std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+            let m2rt = Mode2Runtime { search_adaptive: adaptive, reader: None, judge: None, consolidator: None, ..Default::default() };
+            let out = dir.path().join("report.json");
+            let rc = run_longmemeval(data.to_str().unwrap(), 4, 0, out.to_str().unwrap(), "", &m2rt);
+            assert!(rc == 0 || rc == 1, "run completes (rc {rc})");
+            let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("report json");
+            let agg = &report["aggregate"];
+            assert_eq!(agg["requested_top_k"].as_u64(), Some(4), "requested width recorded verbatim: {agg}");
+            assert_eq!(
+                agg["executed_top_k"].as_u64(), Some(10),
+                "executed Mode-1 width is exactly top_k.max(10) in the {} arm: {agg}",
+                if adaptive { "adaptive" } else { "legacy" }
+            );
+        }
+    }
+
     #[test]
     fn longmemeval_consolidation_failure_exits_incomplete() {
         let dir = tempfile::tempdir().unwrap();

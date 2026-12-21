@@ -217,6 +217,112 @@ fn adversarial_lexical_decoy_never_certifies_at_l1() {
     let _ = trace2;
 }
 // -------------------------------------------------------------------
+// S1: predicate-level claim alignment. The decoy passage is grounded by a
+// real effective fact whose OBJECT text shares the claim's content words
+// ("where Ben lives") while its predicate (asked_about) asserts nothing
+/// about where Alice lives — object overlap must never certify L1.
+// -------------------------------------------------------------------
+struct DecoyFact<'a> {
+    key: &'a str,
+    predicate: &'a str,
+    object_text: &'a str,
+    object_entity: Option<&'a str>,
+    passage_id: &'a str,
+    passage_text: &'a str,
+    needle: &'a str,
+}
+
+fn write_decoy_fact(store: &mut Store, f: &DecoyFact<'_>) {
+    let spec = mem_core::facts::FactWriteSpec {
+        idempotency_key: f.key.into(), project: "alpha".into(), scope: String::new(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: f.predicate.into(), object_text: f.object_text.into(),
+        object_entity: f.object_entity.map(|s| s.to_string()), object_entity_aliases: vec![],
+        slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+        authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+        supports: vec![support_json(f.passage_id, f.passage_text, f.needle)],
+        support_groups: vec![],
+    };
+    mem_core::facts::write::upsert_fact(store, &spec).expect("write fact");
+}
+
+#[test]
+fn object_overlap_grounded_decoy_escalates_and_selects_truth() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("s1decoy.db")).unwrap();
+    imp(&mut store, "r-answer", "answer", "Alice lives in London. She moved there in 2021.");
+    imp(&mut store, "r-decoy", "decoy", "Alice asked where Ben lives. Ben lives in Paris.");
+    imp(&mut store, "r-fill", "filler", "The weather report discusses rain and wind across the region.");
+    imp(&mut store, "r-fill2", "filler2", "City transit authorities published the updated bus schedule for commuters.");
+    imp(&mut store, "r-fill3", "filler3", "The botanical garden opened a new greenhouse for tropical orchids.");
+    imp(&mut store, "r-fill4", "filler4", "Regional chess clubs organized a weekend tournament for amateur players.");
+    store.rebuild_index().expect("rebuild");
+    // The decoy passage is genuinely grounded — but by a claim-irrelevant
+    // fact whose object text echoes the query's claim words.
+    let pid_decoy = mem_core::store::first_passage_id(&store, "r-decoy").expect("pid decoy");
+    write_decoy_fact(&mut store, &DecoyFact {
+        key: "fact-s1", predicate: "asked_about", object_text: "where Ben lives", object_entity: None,
+        passage_id: &pid_decoy, passage_text: "Alice asked where Ben lives. Ben lives in Paris.",
+        needle: "Alice asked where Ben lives",
+    });
+    store.rebuild_index().expect("rebuild");
+
+    let cfg = RetrievalConfig::default();
+    let (resp, trace) = search_adaptive(&store, "Where does Alice live?", &projects(), "2026-06-01", 3, "", &cfg, ExecutionTier::L4).expect("search");
+    // L1 must never certify on the object-overlap decoy corroboration.
+    for step in &trace.steps {
+        if step.tier == ExecutionTier::L1 {
+            assert_ne!(
+                step.outcome, mem_core::types::ExecutionOutcome::Satisfied,
+                "(Alice, asked_about, 'where Ben lives') must never satisfy L1: {:?}",
+                trace.steps
+            );
+        }
+    }
+    // The ladder escalates to the reranking tiers and the cross-encoder
+    // prefers the genuinely answering passage.
+    assert!(
+        trace.steps.iter().any(|s| matches!(s.tier, ExecutionTier::L2 | ExecutionTier::L3)),
+        "escalates past L1: {:?}",
+        trace.steps
+    );
+    assert_eq!(resp.status, "ok", "strict mode answers the well-covered question: {}", resp.status);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids.iter().any(|id| id.starts_with("r-answer#")), "selects the truthful London passage: {ids:?}");
+    // The cross-encoder ranks the genuinely answering passage first — the
+    // topically-adjacent decoy may appear in a wide selection but never
+    // outranks the truth.
+    assert!(ids.first().is_some_and(|id| id.starts_with("r-answer#")), "the truthful passage is the top-ranked selection: {ids:?}");
+
+    // Positive control: replace the grounding with a claim-aligned fact —
+    // (Alice, lives_in, London) corroborates and the answer is London.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut store2 = Store::open(&dir2.path().join("s1control.db")).unwrap();
+    imp(&mut store2, "r-answer", "answer", "Alice lives in London. She moved there in 2021.");
+    imp(&mut store2, "r-decoy", "decoy", "Alice asked where Ben lives. Ben lives in Paris.");
+    imp(&mut store2, "r-fill", "filler", "The weather report discusses rain and wind across the region.");
+    imp(&mut store2, "r-fill2", "filler2", "City transit authorities published the updated bus schedule for commuters.");
+    imp(&mut store2, "r-fill3", "filler3", "The botanical garden opened a new greenhouse for tropical orchids.");
+    imp(&mut store2, "r-fill4", "filler4", "Regional chess clubs organized a weekend tournament for amateur players.");
+    store2.rebuild_index().expect("rebuild");
+    let pid_answer = mem_core::store::first_passage_id(&store2, "r-answer").expect("pid answer");
+    write_decoy_fact(&mut store2, &DecoyFact {
+        key: "fact-s1c", predicate: "lives_in", object_text: "London", object_entity: Some("London"),
+        passage_id: &pid_answer, passage_text: "Alice lives in London. She moved there in 2021.",
+        needle: "Alice lives in London",
+    });
+    store2.rebuild_index().expect("rebuild");
+    let (resp2, _trace2) = search_adaptive(&store2, "Where does Alice live?", &projects(), "2026-06-01", 3, "", &cfg, ExecutionTier::L4).expect("search control");
+    assert_eq!(resp2.status, "ok", "control answers: {}", resp2.status);
+    let ids2: Vec<&str> = resp2.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids2.iter().any(|id| id.starts_with("r-answer#")), "control selects London: {ids2:?}");
+}
+
+// -------------------------------------------------------------------
 // H16: 7-case narrow strict-query adversarial suite. Every fixture pairs
 // the correct answer passage with a competitive distractor so the fused
 // pool is a genuine two-candidate race — ordinal retriever agreement

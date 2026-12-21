@@ -764,11 +764,17 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
         // never a legacy measurement masquerading under an adaptive label.
         // The strict default (legacy or reader-present Mode 1) is untouched.
         let retrieval_only_adaptive = m2.reader.is_none() && m2.search_adaptive;
+        // S4: retrieval-only Mode 1 measures both arms at the exact same
+        // effective width — legacy stays bit-identical to historical runs,
+        // and adaptive answers the identical width request (its internal
+        // expanded-recall pool widening is unaffected). Without this the
+        // adaptive arm silently enjoyed a wider response budget.
+        let mode1_k = top_k.max(10);
         let resp = if retrieval_only_adaptive {
-            benchutil::search_soft_m2(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date), false, true, m2.max_tier.as_deref())
+            benchutil::search_soft_m2(&server.rest, "owner-key", question, mode1_k, Some(&max_date), false, true, m2.max_tier.as_deref())
         } else {
             benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
-                .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": max_date}))
+                .send_json(json!({"query": question, "key": "owner-key", "top_k": mode1_k, "as_of": max_date}))
                 .ok()
                 .and_then(|r| r.into_json::<Value>().ok())
                 .unwrap_or(json!({"status": "error"}))
@@ -1258,6 +1264,10 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     // label, and an adaptive claim is backed by genuine adaptive execution.
     report["aggregate"]["requested_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
     report["aggregate"]["executed_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
+    // S4: Mode-1 retrieval width transparency — both arms execute the same
+    // effective width so recall comparisons are width-honest.
+    report["aggregate"]["requested_top_k"] = json!(top_k);
+    report["aggregate"]["executed_top_k"] = json!(top_k.max(10));
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }
