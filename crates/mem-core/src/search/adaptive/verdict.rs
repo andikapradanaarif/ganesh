@@ -69,27 +69,34 @@ pub(crate) fn escalate_reason(resp: &SearchResponse, coverage: f64, floor: f64) 
 /// only certify what real corroboration supports — never an unchanged
 /// ambiguous lexical pool. Returns the satisfaction reason when the exit is
 /// legitimate, or the escalation reason otherwise.
-///
-/// `l0_escalated_ambiguous` — L0 escalated on `ambiguous_margin`,
-/// `low_coverage` or `strict_abstention_escalate`, i.e. the lexical pool
-/// itself carries doubt L1 must resolve rather than inherit.
 pub(crate) fn l1_corroboration(
     view: &CorpusView,
     resp: &SearchResponse,
     temporal_window: Option<&crate::temporal::TemporalWindow>,
     l1_targeted_pids: &std::collections::HashSet<String>,
-    _l0_escalated_ambiguous: bool,
 ) -> Result<(), String> {
     let Some(top1) = resp.passages.first() else {
         return Err("no_targeted_corroboration".to_string());
     };
-    // Temporal corroboration: the selected top-1 falls inside the window.
+    // Temporal corroboration: the selected top-1 falls inside the window —
+    // and, exactly like the entity branch, the window must not certify an
+    // ambiguous lexical tie: multiple competitive head hits inside the same
+    // window mean the temporal filter does not disambiguate either.
     if let Some(w) = temporal_window {
-        let in_window = view
+        let in_window = |occurred: &str| crate::search::temporal_in_window(occurred, w);
+        let top_in = view.candidates.iter().any(|c| c.passage_id == top1.passage_id && in_window(&c.occurred_at));
+        if !top_in {
+            return Err("no_targeted_corroboration".to_string());
+        }
+        let head_in_window = view
             .candidates
             .iter()
-            .any(|c| c.passage_id == top1.passage_id && crate::search::temporal_in_window(&c.occurred_at, w));
-        return if in_window { Ok(()) } else { Err("no_targeted_corroboration".to_string()) };
+            .filter(|c| c.lexically_matched && c.bm_rank <= 1 && in_window(&c.occurred_at))
+            .count();
+        if head_in_window > 1 {
+            return Err("ambiguous_margin".to_string());
+        }
+        return Ok(());
     }
     // Zero entity/temporal hits at all: an ordinary lexical hit is never an
     // "entity_temporal_direct_hit" — escalate unconditionally.

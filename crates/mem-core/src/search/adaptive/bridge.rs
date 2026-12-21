@@ -208,6 +208,28 @@ pub(crate) fn build_corpus_view_from_passages(
     Ok(view)
 }
 
+/// Batched passage→revision lookup (M4): one `WHERE id IN (...)` query per
+/// chunk instead of a per-passage SQL loop — the same bounded batching the
+/// rest of the module already uses for hydration.
+fn batch_revisions(store: &Store, pids: &[String]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for chunk in pids.chunks(300) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id, revision FROM passages WHERE id IN ({marks})");
+        if let Ok(mut stmt) = store.conn.prepare(&sql) {
+            let params: Vec<&dyn rusqlite::types::ToSql> = chunk.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+            if let Ok(rows) = stmt.query_map(params.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    out.insert(row.0, row.1);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Bridge A (structured entity/fact/edge expansion through
 /// `facts::graph_read`) + Bridge B (uncovered-facet salient-entity
 /// cross-session FTS), priority ordered, deduplicated against the pool,
@@ -249,7 +271,7 @@ pub(crate) fn bridge_passages(
     // Entities referenced by facts grounded in the top-3 L3 passages — the
     // pivot channel from what L3 already found.
     if !top3_ids.is_empty() {
-        let grounded = graph_read::entities_grounded_in_passages(store, &top3_ids, projects)?;
+        let grounded = graph_read::entities_grounded_in_passages(store, &top3_ids, projects, as_of, query_scope)?;
         for e in grounded {
             if seeds.len() >= 8 {
                 break;
@@ -263,6 +285,20 @@ pub(crate) fn bridge_passages(
     if !seeds.is_empty() {
         let read = BridgeRead { seeds: &seeds, uncovered_terms: &uncovered, projects, as_of, scope: query_scope };
         let effective = graph_read::effective_bridge_graph(store, &read)?;
+        // One batched revision lookup for every bridge-graph passage —
+        // zero per-passage SQL loops in the priority computation.
+        let all_fpids: Vec<String> = {
+            let mut v: Vec<String> = Vec::new();
+            for f in &effective {
+                for pid in &f.passage_ids {
+                    if !v.contains(pid) {
+                        v.push(pid.clone());
+                    }
+                }
+            }
+            v
+        };
+        let revmap = batch_revisions(store, &all_fpids);
         let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
         let top3_set: HashSet<&str> = top3_ids.iter().map(String::as_str).collect();
         let top3_rev_set: &HashSet<String> = &top3_revs;
@@ -277,10 +313,7 @@ pub(crate) fn bridge_passages(
                 }
                 // Cross-session linkage: the passage's revision differs
                 // from every top-3 revision.
-                let rev = store
-                    .conn
-                    .query_row("SELECT revision FROM passages WHERE id = ?1", rusqlite::params![pid], |row| row.get::<_, String>(0))
-                    .unwrap_or_default();
+                let rev = revmap.get(pid).cloned().unwrap_or_default();
                 let mut prio = 0i64;
                 if connects_two {
                     prio += 2;
@@ -377,6 +410,8 @@ pub(crate) fn bridge_passages(
     let in_pool: HashSet<String> = hybrid_view
         .map(|v| v.candidates.iter().map(|c| c.passage_id.clone()).collect())
         .unwrap_or_default();
+    let tagged_pids: Vec<String> = tagged.iter().map(|(p, _)| p.clone()).collect();
+    let final_revs = batch_revisions(store, &tagged_pids);
     let mut out: Vec<String> = Vec::new();
     for (pid, _) in tagged {
         if out.len() >= 12 {
@@ -388,11 +423,7 @@ pub(crate) fn bridge_passages(
         // Strict final eligibility: the passage's revision must be visible
         // to this caller at this as_of — zero revoked/superseded/foreign/
         // future evidence can ever bridge.
-        let rev_ok = store
-            .conn
-            .query_row("SELECT revision FROM passages WHERE id = ?1", rusqlite::params![pid], |row| row.get::<_, String>(0))
-            .map(|rev| eligible.contains_key(&rev))
-            .unwrap_or(false);
+        let rev_ok = final_revs.get(&pid).map(|rev| eligible.contains_key(rev)).unwrap_or(false);
         if rev_ok {
             out.push(pid);
         }

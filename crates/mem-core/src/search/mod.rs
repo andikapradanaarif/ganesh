@@ -125,9 +125,29 @@ pub fn fetch_phase(
     query_scope: &str,
     cfg: &RetrievalConfig,
 ) -> Result<(Option<CorpusView>, RetrievalConfig), StoreError> {
+    let query_plan = plan::plan_query_with_embedding(query, top_k.clamp(1, 24), qvec);
+    fetch_phase_with_plan(store, query, qvec, projects, as_of, top_k, query_scope, cfg, query_plan)
+}
+
+/// Fetch phase with a caller-precomputed query plan (M3/K9): the plan —
+/// including any cold 30-exemplar centroid initialization — is computed
+/// OFF the store lock by the caller alongside the query embedding, so no
+/// ONNX inference ever runs under `Mutex<Store>`. The caller must plan
+/// against the same clamped width (`top_k.clamp(1, 24)`) this fetch uses.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_phase_with_plan(
+    store: &Store,
+    query: &str,
+    qvec: Option<&[f32]>,
+    projects: &[String],
+    as_of: &str,
+    top_k: usize,
+    query_scope: &str,
+    cfg: &RetrievalConfig,
+    query_plan: plan::QueryPlan,
+) -> Result<(Option<CorpusView>, RetrievalConfig), StoreError> {
     let mut cfg2 = cfg.clone();
     cfg2.top_k = top_k.clamp(1, 24);
-    let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec);
     if cfg2.top_k > 3 && query_plan.expanded_recall {
         cfg2.candidate_limit = cfg2.candidate_limit.max(cfg2.expanded_pool_floor);
     }
@@ -156,6 +176,54 @@ pub fn evaluate_phase(view: &CorpusView, query: &str, as_of: &str, cfg: &Retriev
     let (mut resp, _dbg) = evaluate(view, query, "", cfg, as_of);
     resp.effective_time = as_of.to_string();
     resp
+}
+
+/// Restart-exhaustion fallback evaluation (M3/K5): evaluate ONE consistent
+/// snapshot while honoring the caller's `max_tier` cap — never executing
+/// model work the cap forbids — and shape the honest
+/// `concurrent_mutation_fallback` trace:
+///
+/// - `cap <= L1`: lexical-only evaluation, no dense, no rerank,
+///   `tier_executed: cap`;
+/// - `cap == L2`: hybrid evaluation without the cross-encoder,
+///   `tier_executed: L2`, `rerank_used: false`;
+/// - `cap >= L3`: the full legacy evaluation, `tier_executed: L3`.
+///
+/// `dense_used` is reported exactly as the caller computed it from the
+/// fetch inputs (a lexical-only fallback fetch passes no embedding, so it
+/// is naturally false there).
+pub fn capped_snapshot_evaluation(
+    view: &CorpusView,
+    query: &str,
+    as_of: &str,
+    cfg: &RetrievalConfig,
+    cap: crate::types::ExecutionTier,
+    dense_used: bool,
+) -> (SearchResponse, crate::types::ExecutionTrace) {
+    use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier};
+    let execute_l3 = cap >= ExecutionTier::L3;
+    let tier = if execute_l3 { ExecutionTier::L3 } else { cap };
+    let resp = if execute_l3 {
+        evaluate_phase(view, query, as_of, cfg)
+    } else {
+        let (mut resp, _dbg) = evaluate_inner(view, query, "", cfg, as_of, true, None);
+        resp.effective_time = as_of.to_string();
+        resp
+    };
+    let trace = crate::types::ExecutionTrace {
+        tier_executed: tier,
+        max_tier: Some(cap),
+        steps: vec![ExecutionStep {
+            tier,
+            outcome: ExecutionOutcome::Satisfied,
+            reason: "concurrent_mutation_fallback".to_string(),
+        }],
+        l4_candidates_found: 0,
+        l4_passages_selected: 0,
+        dense_used,
+        rerank_used: execute_l3 && !view.candidates.is_empty() && crate::rerank::available(),
+    };
+    (resp, trace)
 }
 
 

@@ -491,6 +491,14 @@ async fn search_handler(
                 // it before the acquisition keeps zero ONNX under lock even
                 // on the rare restart-exhaustion path.
                 let pressure_qvec = if restarts >= 1 { mem_core::embed::embed_query(&query) } else { None };
+                // The fallback plan is generation-independent too: compute
+                // it OFF-LOCK so cold centroid initialization can never run
+                // under the store lock even on the exhaustion path.
+                let pressure_plan = if restarts >= 1 {
+                    Some(mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), pressure_qvec.as_deref()))
+                } else {
+                    None
+                };
                 {
                     let guard = lock_store(&state2)?;
                     let live_token = guard.storage_version_token();
@@ -525,30 +533,49 @@ async fn search_handler(
                             return Ok(cached);
                         }
                         let qvec = pressure_qvec.or_else(|| mem_core::embed::embed_query(&query));
-                        let view = mem_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg)
+                        let plan = pressure_plan.unwrap_or_else(|| {
+                            mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), qvec.as_deref())
+                        });
+                        // Honor the caller's max_tier cap (M3): a cap below
+                        // L3 forbids the model work that tier would execute,
+                        // so the fallback fetch and evaluation narrow to
+                        // exactly what the cap permits.
+                        let lexical_only = cap <= mem_core::types::ExecutionTier::L1;
+                        let fetch_qvec = if lexical_only { None } else { qvec.as_deref() };
+                        let view = mem_core::search::fetch_phase_with_plan(&guard, &query, fetch_qvec, &projects, &as_of2, top_k, &fetch_scope, &cfg, plan)
                             .map_err(|e| {
                                 eprintln!("search storage error: {e}");
                                 LockErr
                             })?;
                         let had_candidates = view.0.as_ref().is_some_and(|v| !v.candidates.is_empty());
                         drop(guard);
-                        let mut out = match view.0 {
-                            Some(v) => mem_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
-                            None => insufficient(&query, &as_of2),
+                        let out = match view.0 {
+                            Some(v) => {
+                                let dense_used = had_candidates && fetch_qvec.is_some();
+                                let (resp, trace) = mem_core::search::capped_snapshot_evaluation(&v, &query, &as_of2, &view.1, cap, dense_used);
+                                let mut resp = resp;
+                                resp.execution = Some(trace);
+                                resp
+                            }
+                            None => {
+                                let mut resp = insufficient(&query, &as_of2);
+                                let tier = if cap >= mem_core::types::ExecutionTier::L3 { mem_core::types::ExecutionTier::L3 } else { cap };
+                                resp.execution = Some(mem_core::types::ExecutionTrace {
+                                    tier_executed: tier,
+                                    max_tier: Some(cap),
+                                    steps: vec![mem_core::types::ExecutionStep {
+                                        tier,
+                                        outcome: mem_core::types::ExecutionOutcome::Satisfied,
+                                        reason: "concurrent_mutation_fallback".to_string(),
+                                    }],
+                                    l4_candidates_found: 0,
+                                    l4_passages_selected: 0,
+                                    dense_used: false,
+                                    rerank_used: false,
+                                });
+                                resp
+                            }
                         };
-                        out.execution = Some(mem_core::types::ExecutionTrace {
-                            tier_executed: mem_core::types::ExecutionTier::L3,
-                            max_tier: Some(cap),
-                            steps: vec![mem_core::types::ExecutionStep {
-                                tier: mem_core::types::ExecutionTier::L3,
-                                outcome: mem_core::types::ExecutionOutcome::Satisfied,
-                                reason: "concurrent_mutation_fallback".to_string(),
-                            }],
-                            l4_candidates_found: 0,
-                            l4_passages_selected: 0,
-                            dense_used: had_candidates && qvec.is_some(),
-                            rerank_used: had_candidates && mem_core::rerank::available(),
-                        });
                         if let Ok(g2) = lock_store(&state2) {
                             if g2.storage_version_token() == token {
                                 state2.qcache.insert(cache_key, out.clone());
@@ -592,7 +619,11 @@ async fn search_handler(
         } else {
             // Embed OUTSIDE the store lock: ONNX inference is the expensive part
             // of the fetch phase and must not serialize against other readers.
+            // The semantic query plan is computed here too (M3/K9): cold
+            // exemplar-centroid initialization is ONNX inference and must
+            // never run under the store lock.
             let qvec = mem_core::embed::embed_query(&query);
+            let query_plan = mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), qvec.as_deref());
             let view = {
                 let guard = lock_store(&state2)?;
                 // Consistent-snapshot revalidation: if a write committed since
@@ -618,7 +649,7 @@ async fn search_handler(
                 if let Some(cached) = state2.qcache.get(&cache_key) {
                     return Ok(cached);
                 }
-                mem_core::search::fetch_phase(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg)
+                mem_core::search::fetch_phase_with_plan(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg, query_plan)
                     .map_err(|e| {
                         eprintln!("search storage error: {e}");
                         LockErr

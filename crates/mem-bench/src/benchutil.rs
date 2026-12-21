@@ -231,11 +231,6 @@ pub(crate) fn post_json(rest: &str, key: &str, path: &str, body: Value) -> Resul
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn search_soft(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>, include_abstained: bool) -> Value {
-    search_soft_m2(rest, key, question, top_k, as_of, include_abstained, false, None)
-}
-
 /// Mode-2 aware soft search: when the benchmark runs `--search-mode
 /// adaptive` the request carries the ladder opt-in and execution trace, and
 /// an optional tier cap — legacy callers pass `false`/`None` and produce the
@@ -1656,7 +1651,7 @@ mod tests {
                 // bridge fact citations BEFORE building exclusions — the exact
                 // corrected production ordering (I2). Bridged passages reach
                 // the reader verbatim, so they are covered evidence.
-                let resp = search_soft(&server.rest, "owner-key", question, top_k, as_of, true);
+                let resp = search_soft_m2(&server.rest, "owner-key", question, top_k, as_of, true, false, None);
                 if resp["status"].as_str() == Some("error") { errors += 1; }
                 let facts_resp = facts_search(&server.rest, "owner-key", question, top_k, as_of);
                 if facts_resp["status"].as_str() == Some("error") { errors += 1; }

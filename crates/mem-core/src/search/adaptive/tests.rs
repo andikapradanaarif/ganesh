@@ -647,7 +647,7 @@ fn staging_fact_never_bridges_into_prod_scope() {
     // Mirror the driver pivot: entities referenced by facts grounded in the
     // direct-evidence passage join the seed set, exactly like the top-3 L3
     // channel — Harbor Quartet enters through Alice's membership fact.
-    for e in crate::facts::graph_read::entities_grounded_in_passages(&store, std::slice::from_ref(&p1), &projects()).expect("grounded") {
+    for e in crate::facts::graph_read::entities_grounded_in_passages(&store, std::slice::from_ref(&p1), &projects(), "2026-06-01", "prod").expect("grounded") {
         if !seeds.contains(&e) {
             seeds.push(e);
         }
@@ -812,4 +812,186 @@ fn broken_joint_support_disables_targeted_and_bridge_channels() {
     crate::store::revoke(&store, "r-ja", "alpha").expect("revoke");
     let (targeted_after, _f) = crate::facts::graph_read::effective_targeted_passages(&store, &seeds, &projects(), "2026-06-01", "", 16).expect("targeted");
     assert!(targeted_after.is_empty(), "broken joint group withdraws all targeted evidence: {targeted_after:?}");
+}
+// ---------------------------------------------------------------
+// M1: the grounded-passage seed channel is effective-truth safe — a
+// retracted, future-dated, wrong-scope, corrected or broken-joint-support
+// fact grounded in an eligible top-3 passage NEVER injects its object
+// entity into the L4 seed set; the active control in the SAME passage does.
+// ---------------------------------------------------------------
+fn seed_entity_id(store: &Store, canonical: &str) -> Option<String> {
+    store.conn.query_row(
+        "SELECT entity_id FROM entities WHERE canonical_name = ?1",
+        params![canonical],
+        |r| r.get(0),
+    ).ok()
+}
+
+#[test]
+fn grounded_seed_channel_never_leaks_ineffective_facts() {
+    let (_dir, mut store) = test_store();
+    // One passage grounding every case through distinct needles.
+    let text = "Alice archived the minutes. Alice joined Objactive in spring. Alice mentioned Objretracted once.                 Alice noted Objfuture for later. Alice linked Objscope privately. Alice lives in Objcorrected.                 Alice recorded Objjoint jointly.";
+    imp(&mut store, "r-seed", "seed-passage", "alpha", text);
+    imp(&mut store, "r-joint-b", "joint-other", "alpha", "Alice recorded Objjoint jointly, confirmed by the second source.");
+    imp(&mut store, "r-corr", "corrector", "alpha", "Alice works at the correction bureau since spring.");
+    store.rebuild_index().expect("rebuild");
+    let (p1, t1) = passage_of(&store, "r-seed");
+    let (pjb, tjb) = passage_of(&store, "r-joint-b");
+    let (pc, tc) = passage_of(&store, "r-corr");
+    // 1. retracted
+    let fid_retr = write_fact_slotted(&mut store, "fact-retr", "alpha", "", "Alice", "mentioned", "Objretracted", Some("Objretracted"), "2025-01-01", "multi",
+        vec![support(&p1, &t1, "Alice mentioned Objretracted once")]);
+    // 2. future-dated
+    write_fact_slotted(&mut store, "fact-future", "alpha", "", "Alice", "noted", "Objfuture", Some("Objfuture"), "2027-01-01", "multi",
+        vec![support(&p1, &t1, "Alice noted Objfuture for later")]);
+    // 3. wrong scope (staging fact, prod read)
+    write_fact_slotted(&mut store, "fact-scope", "alpha", "staging", "Alice", "linked", "Objscope", Some("Objscope"), "2025-01-01", "multi",
+        vec![support(&p1, &t1, "Alice linked Objscope privately")]);
+    // 4. corrected by an effective cross-slot corrects edge
+    let fid_corr = write_fact_slotted(&mut store, "fact-corr", "alpha", "", "Alice", "lives_in", "Objcorrected", Some("Objcorrected"), "2025-01-01", "multi",
+        vec![support(&p1, &t1, "Alice lives in Objcorrected")]);
+    let fid_corrector = write_fact_slotted(&mut store, "fact-corrector", "alpha", "", "Alice", "works_at", "correction bureau", None, "2025-01-01", "multi",
+        vec![support(&pc, &tc, "Alice works at the correction bureau")]);
+    crate::facts::edges::upsert_fact_edge(&mut store, &crate::facts::edges::FactEdgeSpec {
+        project: "alpha".into(), from_fact_id: fid_corrector, to_fact_id: fid_corr,
+        edge_type: "corrects".into(), revision: String::new(),
+    }).expect("corrects edge");
+    // 5. joint support group of two — one revision revoked below, so the
+    // conjunctive group is broken and the fact fails closed.
+    let spec_joint = FactWriteSpec {
+        idempotency_key: "fact-joint".into(), project: "alpha".into(), scope: String::new(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "recorded".into(), object_text: "Objjoint".into(),
+        object_entity: Some("Objjoint".into()), object_entity_aliases: vec![],
+        slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+        authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+        supports: vec![],
+        support_groups: vec![vec![
+            support(&p1, &t1, "Alice recorded Objjoint jointly"),
+            support(&pjb, &tjb, "Alice recorded Objjoint jointly, confirmed by the second source"),
+        ]],
+    };
+    upsert_fact(&mut store, &spec_joint).expect("joint fact");
+    // 6. active positive control
+    write_fact_slotted(&mut store, "fact-active", "alpha", "", "Alice", "joined", "Objactive", Some("Objactive"), "2025-01-01", "multi",
+        vec![support(&p1, &t1, "Alice joined Objactive in spring")]);
+    store.rebuild_index().expect("rebuild");
+    // Retract case 1 AFTER writing (the row physically exists).
+    store.conn.execute(
+        "INSERT OR REPLACE INTO fact_retractions (fact_id, project, retracted_at, actor, reason) VALUES (?1, 'alpha', '2026-01-01T00:00:00Z', 'test', 'seed leak test')",
+        params![fid_retr],
+    ).expect("retract");
+    crate::store::revoke(&store, "r-joint-b", "alpha").expect("revoke joint half");
+    let out = crate::facts::graph_read::entities_grounded_in_passages(&store, std::slice::from_ref(&p1), &projects(), "2026-06-01", "prod").expect("grounded");
+    for (case, name) in [("retracted", "Objretracted"), ("future-dated", "Objfuture"), ("wrong-scope", "Objscope"), ("corrected", "Objcorrected"), ("joint-broken", "Objjoint")] {
+        if let Some(eid) = seed_entity_id(&store, name) {
+            assert!(!out.contains(&eid), "{case} fact must never inject its object entity into L4 seeds: {out:?}");
+        }
+    }
+    // Positive control: the active fact's object entity IS injected.
+    let active_id = seed_entity_id(&store, "Objactive").expect("Objactive entity exists");
+    assert!(out.contains(&active_id), "active effective fact injects its object entity: {out:?}");
+}
+// ---------------------------------------------------------------
+// M2: temporal corroboration never certifies an ambiguous lexical tie —
+// two competitive in-window head hits escalate; a unique in-window top-1
+// certifies.
+// ---------------------------------------------------------------
+fn temporal_test_view(rows: Vec<(&str, usize, &str)>, query: &str) -> CorpusView {
+    let candidates = rows
+        .into_iter()
+        .map(|(pid, bm_rank, occurred)| CandidateRow {
+            passage_id: pid.into(), score: -5.0, index_text: "alpha beta".into(), article_id: "a".into(),
+            revision: "r1".into(), section: String::new(), text: "alpha beta".into(), title: "t".into(),
+            dense_rank: None, occurred_at: occurred.into(), source_type: "log".into(), author: "t".into(),
+            claim_key: String::new(), authority: 0, ancestors: std::collections::HashSet::new(),
+            lexically_matched: true, bm_rank, scope: String::new(),
+            effective_from: String::new(), effective_until: String::new(),
+        })
+        .collect();
+    CorpusView {
+        candidates,
+        sources: vec![("a".into(), "t".into())],
+        df: crate::search::query_terms(query).into_iter().map(|t| (t, 1)).collect(),
+        npass: 2,
+        plan: plan::plan_query_with_embedding(query, 3, None),
+    }
+}
+
+fn resp_with_top1(pid: &str) -> SearchResponse {
+    let passage = crate::types::PassageHit {
+        rank: 1, passage_id: pid.into(), article_id: "a".into(), revision: "r1".into(), section: String::new(),
+        text: "alpha beta".into(), citation: "c".into(), scope: String::new(), provenance: String::new(),
+        effective_from: String::new(), effective_until: String::new(), occurred_at: "2025-03-10".into(),
+    };
+    SearchResponse {
+        status: "ok".into(), query: "q".into(), passages: vec![passage], confidence: "supported".into(),
+        top_margin: None, effective_time: "2026-06-01".into(), qa_margin: None, idf_union_coverage: None,
+        qa_passages: None, abstention_reasons: Vec::new(), execution: None,
+    }
+}
+
+#[test]
+fn temporal_window_never_certifies_ambiguous_lexical_tie() {
+    let window = crate::temporal::TemporalWindow { start: "2025-03-01".into(), end: "2025-03-31".into(), kind: "month" };
+    let no_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Two competitive head hits (bm_rank 0 and 1) BOTH inside the window:
+    // the temporal filter cannot disambiguate the tie — escalate.
+    let view = temporal_test_view(
+        vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2025-03-12")],
+        "alpha beta",
+    );
+    let resp = resp_with_top1("r1#p1");
+    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets);
+    assert_eq!(verdict, Err("ambiguous_margin".to_string()), "in-window tie escalates: {verdict:?}");
+    // Positive control: the rival falls OUTSIDE the window — the in-window
+    // top-1 is uniquely preferred and temporal corroboration certifies.
+    let view = temporal_test_view(
+        vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2024-11-02")],
+        "alpha beta",
+    );
+    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets);
+    assert_eq!(verdict, Ok(()), "unique in-window top-1 certifies: {verdict:?}");
+    // And the top-1 outside the window never corroborates at all.
+    let resp_out = resp_with_top1("r1#p2");
+    let verdict = super::verdict::l1_corroboration(&view, &resp_out, Some(&window), &no_targets);
+    assert_eq!(verdict, Err("no_targeted_corroboration".to_string()), "out-of-window top-1 never corroborates: {verdict:?}");
+}
+// ---------------------------------------------------------------
+// M3: the restart-exhaustion fallback never executes work the caller's
+// max_tier cap forbids — the trace tier, dense and rerank flags mirror
+// exactly what the cap permits.
+// ---------------------------------------------------------------
+#[test]
+fn capped_snapshot_evaluation_honors_max_tier() {
+    let query = "alpha beta";
+    let view = temporal_test_view(
+        vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2025-03-12")],
+        query,
+    );
+    let cfg = cfg_soft_wide();
+    // cap L1: lexical-only — the tier is the cap itself, no dense, no
+    // rerank even when a reranker is loaded in process.
+    let (_resp, trace) = crate::search::capped_snapshot_evaluation(&view, query, "2026-06-01", &cfg, ExecutionTier::L1, false);
+    assert_eq!(trace.tier_executed, ExecutionTier::L1, "cap L1 executes at L1: {trace:?}");
+    assert!(!trace.dense_used && !trace.rerank_used, "cap L1 forbids dense and rerank: {trace:?}");
+    assert_eq!(trace.max_tier, Some(ExecutionTier::L1));
+    assert!(trace.steps.iter().all(|s| s.reason == "concurrent_mutation_fallback"), "honest fallback reason: {trace:?}");
+    // cap L0: same lexical-only shape at L0.
+    let (_resp, trace) = crate::search::capped_snapshot_evaluation(&view, query, "2026-06-01", &cfg, ExecutionTier::L0, false);
+    assert_eq!(trace.tier_executed, ExecutionTier::L0, "cap L0 executes at L0: {trace:?}");
+    assert!(!trace.rerank_used);
+    // cap L2: hybrid without the cross-encoder — dense may count, rerank
+    // never does.
+    let (_resp, trace) = crate::search::capped_snapshot_evaluation(&view, query, "2026-06-01", &cfg, ExecutionTier::L2, true);
+    assert_eq!(trace.tier_executed, ExecutionTier::L2, "cap L2 executes at L2: {trace:?}");
+    assert!(trace.dense_used, "the hybrid fetch genuinely used dense: {trace:?}");
+    assert!(!trace.rerank_used, "cap L2 forbids the cross-encoder: {trace:?}");
+    // cap L3/L4: the full legacy evaluation at exactly L3 — never above.
+    for cap in [ExecutionTier::L3, ExecutionTier::L4] {
+        let (_resp, trace) = crate::search::capped_snapshot_evaluation(&view, query, "2026-06-01", &cfg, cap, true);
+        assert_eq!(trace.tier_executed, ExecutionTier::L3, "cap {cap:?} falls back at exactly L3: {trace:?}");
+        assert_eq!(trace.max_tier, Some(cap));
+    }
 }

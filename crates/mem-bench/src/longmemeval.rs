@@ -222,6 +222,9 @@ struct QDelta {
     consolidated_cache_hit: bool,
     ingest_ms: f64,
     peak_rss_kb: u64,
+    tier_counts: std::collections::HashMap<String, usize>,
+    l4_candidates_total: usize,
+    l4_passages_selected_total: usize,
 }
 
 impl QDelta {
@@ -655,6 +658,12 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
     } else {
         resp.clone()
     };
+    if let Some(exec) = reader_resp.get("execution") {
+        let tier = exec["tier_executed"].as_str().unwrap_or("?");
+        *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+        d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
+        d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
+    }
 
     let status = resp["status"].as_str().unwrap_or("error");
     let valid_response = matches!(status, "ok" | "insufficient_context" | "conflicting_evidence");
@@ -804,6 +813,13 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
                 &server.rest, &mut citations, m2.consolidate_profile == "facts", question, top_k, Some(&qdate), &mut d.profile_compaction,
                 &m2.profile_packing, m2.profile_token_budget, m2.search_adaptive, m2.max_tier.as_deref(),
             );
+            if let Some(exec) = retr.resp["execution"].as_object() {
+                if let Some(tier) = exec["tier_executed"].as_str() {
+                    *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+                    d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
+                    d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
+                }
+            }
             d.consolidated_passage_lat.push(retr.passage_ms);
             if let Some(ms) = retr.fact_ms { d.fact_lat.push(ms); }
             if let Some(ms) = retr.profile_ms { d.profile_lat.push(ms); }
@@ -1127,8 +1143,16 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
 
     // ---- Deterministic ordered reduction: strict selection order.
     let mut qrows: Vec<Value> = Vec::new();
+    let mut tier_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut l4_candidates_total = 0usize;
+    let mut l4_passages_selected_total = 0usize;
     for (qi, &di) in selection.iter().enumerate() {
         let d = results.remove(&qi).expect("every selected question produced a delta");
+        for (tier, n) in d.tier_counts.iter() {
+            *tier_counts.entry(tier.clone()).or_insert(0) += n;
+        }
+        l4_candidates_total += d.l4_candidates_total;
+        l4_passages_selected_total += d.l4_passages_selected_total;
         acct.merge(&d.acct);
         arm_a.merge(&d.arm_a);
         arm_b.merge(&d.arm_b);
@@ -1229,6 +1253,13 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "citations_ok": cites_ok,
         },
     });
+    if m2.search_adaptive {
+        report["aggregate"]["search_mode"] = json!("adaptive");
+        report["aggregate"]["max_tier"] = json!(m2.max_tier);
+        report["aggregate"]["tier_counts"] = json!(tier_counts);
+        report["aggregate"]["l4_candidates_total"] = json!(l4_candidates_total);
+        report["aggregate"]["l4_passages_selected_total"] = json!(l4_passages_selected_total);
+    }
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }

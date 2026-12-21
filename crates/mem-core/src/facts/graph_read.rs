@@ -293,12 +293,29 @@ pub fn effective_bridge_graph(store: &Store, read: &BridgeRead<'_>) -> Result<Ve
     if slots.is_empty() {
         return Ok(Vec::new());
     }
-    // The exact production truth path — identical to entity profiles and
-    // explain: edge-closure expansion over revision-eligible, scope-
-    // applicable edges (a revoked/superseded/future establishing revision
-    // disables the edge), then snapshot resolution.
+    resolve_effective_facts(store, slots, read.scope, as_of_epoch, &eligible)
+}
+
+/// The exact M3.6-C truth pipeline over a complete set of candidate logical
+/// slots — shared by the bridge graph read and the grounded-passage seed
+/// channel so neither can drift from production truth semantics. Edge
+/// closure expansion runs over revision-eligible, scope-applicable edges (a
+/// revoked/superseded/future establishing revision disables the edge), then
+/// snapshot resolution enforces project visibility, scope dominance and
+/// isolation, valid-time projection, retractions, corrects/contradicts
+/// suppression and complete conjunctive support groups. Returns ONLY
+/// retrieval-visible facts — active at `as_of`, conflicted, or superseded
+/// strictly after `as_of` — each carrying its surviving eligible Tier-1
+/// support passages.
+fn resolve_effective_facts(
+    store: &Store,
+    slots: HashSet<FactSlot>,
+    scope: &str,
+    as_of_epoch: i64,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+) -> Result<Vec<EffectiveFact>, StoreError> {
     let edge_snapshot = EdgeSnapshot::load(store)?;
-    let closure = expand_slots_with_edge_closure(store, slots, &edge_snapshot, &eligible, read.scope)?;
+    let closure = expand_slots_with_edge_closure(store, slots, &edge_snapshot, eligible, scope)?;
     let mut facts = closure.facts;
     if facts.is_empty() {
         return Ok(Vec::new());
@@ -320,9 +337,9 @@ pub fn effective_bridge_graph(store: &Store, read: &BridgeRead<'_>) -> Result<Ve
     let truth = resolve_truth_from_snapshot_parts(
         &sql,
         &mut facts,
-        &eligible,
+        eligible,
         as_of_epoch,
-        read.scope,
+        scope,
         &component_eligible,
         &closure_artifacts,
         scans_after_sql,
@@ -367,24 +384,35 @@ pub fn effective_bridge_graph(store: &Store, read: &BridgeRead<'_>) -> Result<Ve
 }
 
 /// Entities referenced by effective facts grounded in the given passages —
-/// the seed channel that lets L4 pivot from what L3 already found. Indexed
-/// through `fact_supports`; slot truth is resolved by the caller's bridge
-/// read, this is pure seed discovery.
+/// the seed channel that lets L4 pivot from what L3 already found. This is
+/// NOT a raw fact_supports join: every candidate slot is resolved through
+/// the exact M3.6-C truth pipeline (the same `resolve_effective_facts` the
+/// bridge graph read uses), so a retracted, future-dated, wrong-scope,
+/// corrected, contradicted or broken-joint-support fact NEVER leaks its
+/// object entity into the L4 seed set. An entity pair is emitted only when
+/// the surviving effective fact still has surviving backing support in one
+/// of the input passages.
 pub fn entities_grounded_in_passages(
     store: &Store,
     passage_ids: &[String],
     projects: &[String],
+    as_of: &str,
+    scope: &str,
 ) -> Result<Vec<String>, StoreError> {
     if passage_ids.is_empty() || projects.is_empty() {
         return Ok(Vec::new());
     }
     let pidmarks = passage_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let pmarks = projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    // Distinct candidate logical slots referenced by supports in these
+    // passages — discovery only, deliberately unfiltered: truth resolution
+    // must see COMPLETE slots (including retracted, superseded, scoped and
+    // future rows) or dominance and suppression cannot be computed.
     let sql = format!(
-        "SELECT DISTINCT f.subject_entity_id, f.object_entity_id FROM facts f
+        "SELECT DISTINCT f.project, f.subject_entity_id, f.predicate FROM facts f
          JOIN fact_supports fs ON fs.fact_id = f.fact_id
          WHERE fs.passage_id IN ({pidmarks}) AND f.project IN ({pmarks})
-         LIMIT 64"
+         ORDER BY f.project, f.subject_entity_id, f.predicate"
     );
     let mut stmt = store.conn.prepare(&sql)?;
     let mut params: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
@@ -395,11 +423,38 @@ pub fn entities_grounded_in_passages(
         params.push(p as &dyn rusqlite::types::ToSql);
     }
     let rows = stmt.query_map(params.as_slice(), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?;
-    let mut out: Vec<String> = Vec::new();
+    let mut slots: HashSet<FactSlot> = HashSet::new();
     for row in rows {
-        let (s, o) = row?;
+        slots.insert(row?);
+        if slots.len() >= 64 {
+            break;
+        }
+    }
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let as_of_epoch = unix_seconds_from_iso(as_of).unwrap_or(0);
+    let eligible = eligible_revisions(store, projects, as_of, scope)?;
+    let effective = resolve_effective_facts(store, slots, scope, as_of_epoch, &eligible)?;
+    // Emit (subject, object) pairs ONLY for surviving effective facts whose
+    // surviving backing support still touches the input passages — the
+    // truth readout backing already reflects complete conjunctive groups,
+    // so a broken joint group or a revoked revision can never reach here.
+    let pidset: HashSet<&str> = passage_ids.iter().map(String::as_str).collect();
+    let mut pairs: Vec<(String, Option<String>)> = Vec::new();
+    for fact in &effective {
+        if !fact.passage_ids.iter().any(|p| pidset.contains(p.as_str())) {
+            continue;
+        }
+        pairs.push((fact.subject_entity_id.clone(), fact.object_entity_id.clone()));
+    }
+    // Deterministic order BEFORE capping: unrelated slots can never crowd
+    // out a true seed by physical row accident.
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut out: Vec<String> = Vec::new();
+    for (s, o) in pairs {
         if !out.contains(&s) {
             out.push(s);
         }
@@ -408,7 +463,11 @@ pub fn entities_grounded_in_passages(
                 out.push(o);
             }
         }
+        if out.len() >= 64 {
+            break;
+        }
     }
+    out.truncate(64);
     Ok(out)
 }
 

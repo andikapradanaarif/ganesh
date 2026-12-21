@@ -44,7 +44,6 @@ pub struct AdaptiveDriver {
     // ---- K1 corroboration state ----
     /// L0 escalated in doubt (`ambiguous_margin`, `low_coverage` or
     /// `strict_abstention_escalate`) — L1 must resolve, not inherit.
-    l0_escalated_ambiguous: bool,
     /// Entities the indexed resolver matched in the query.
     l1_matched_entities: Vec<String>,
     /// Eligible passages grounded by effective entity facts at L1.
@@ -80,7 +79,6 @@ impl AdaptiveDriver {
             l3_evaluated: false,
             l3_resp: None,
             pending_targeted: Vec::new(),
-            l0_escalated_ambiguous: false,
             l1_matched_entities: Vec::new(),
             l1_targeted_pids: HashSet::new(),
         };
@@ -355,9 +353,6 @@ impl AdaptiveDriver {
                 false
             }
             Verdict::Escalate(reason) => {
-                if matches!(reason.as_str(), "ambiguous_margin" | "low_coverage" | "strict_abstention_escalate") {
-                    self.l0_escalated_ambiguous = true;
-                }
                 self.steps.push(ExecutionStep { tier: ExecutionTier::L0, outcome: ExecutionOutcome::Escalated, reason });
                 self.tier = ExecutionTier::L1;
                 self.need = AdaptiveNeed::TargetedL1;
@@ -396,7 +391,7 @@ impl AdaptiveDriver {
         // K1: L1 never certifies an unchanged ambiguous lexical pool. Real
         // corroboration — an in-window temporal hit or an effective entity-
         // grounded fact confirming the selected passage — is mandatory.
-        let corroboration = l1_corroboration(view, &resp, temporal_window.as_ref(), &self.l1_targeted_pids, self.l0_escalated_ambiguous);
+        let corroboration = l1_corroboration(view, &resp, temporal_window.as_ref(), &self.l1_targeted_pids);
         let satisfied = corroboration.is_ok()
             && strong_hit
             && resp.status != "conflicting_evidence"
