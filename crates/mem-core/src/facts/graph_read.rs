@@ -332,13 +332,19 @@ fn discover_candidate_slots(
     }
 
     // Priority 3 — recent facts touching seeds, newest first, scan window 256.
+    // T2: dedupe logical slots in SQL BEFORE the LIMIT — one high-churn
+    // singleton slot with hundreds of historical update rows counts as ONE
+    // slot instead of starving every other valid slot of the entity out of
+    // the scan window. Recency orders by the slot's newest plausibly-active
+    // row, ties by smallest fact id for determinism.
     {
         let sql = format!(
             "SELECT f.project, f.subject_entity_id, f.predicate FROM facts f
              WHERE f.project IN ({pmarks})
                AND (f.subject_entity_id IN ({smarks}) OR f.object_entity_id IN ({smarks}))
                {plausible}
-             ORDER BY f.valid_from_epoch DESC, f.fact_id ASC LIMIT 256"
+             GROUP BY f.project, f.subject_entity_id, f.predicate
+             ORDER BY MAX(f.valid_from_epoch) DESC, MIN(f.fact_id) ASC LIMIT 256"
         );
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         for p in read.projects { params.push(Box::new(p.clone())); }
@@ -590,7 +596,7 @@ pub fn entities_grounded_in_passages(
     // including future/scoped/retracted) or dominance and suppression
     // could not be computed. The window overfetches 4x so the refill loop
     // below can replace slots resolution still discards.
-    let as_of_epoch_early = unix_seconds_from_iso(as_of).unwrap_or(0);
+    let as_of_epoch = unix_seconds_from_iso(as_of).unwrap_or(0);
     let plausible = plausible_active_fragment(scope);
     let sql = format!(
         "SELECT DISTINCT f.project, f.subject_entity_id, f.predicate FROM facts f
@@ -608,7 +614,7 @@ pub fn entities_grounded_in_passages(
     for p in projects {
         params.push(Box::new(p.clone()));
     }
-    push_plausible_params(&mut params, as_of_epoch_early, scope);
+    push_plausible_params(&mut params, as_of_epoch, scope);
     let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?;
@@ -623,7 +629,6 @@ pub fn entities_grounded_in_passages(
         return Ok(Vec::new());
     }
     // Budget 64 SURVIVING slots, refilled in deterministic scan order.
-    let as_of_epoch = unix_seconds_from_iso(as_of).unwrap_or(0);
     let eligible = eligible_revisions(store, projects, as_of, scope)?;
     let mut selected: Vec<FactSlot> = Vec::new();
     let mut cursor = 0usize;
@@ -646,9 +651,22 @@ pub fn entities_grounded_in_passages(
             want -= 1;
             added += 1;
         }
+        // T4: nothing new selected — the resolution output would be
+        // identical to the previous pass, so break BEFORE paying for a
+        // duplicate truth resolution (matching effective_bridge_graph).
+        if added == 0 {
+            break;
+        }
         let slot_set: HashSet<FactSlot> = selected.iter().cloned().collect();
         effective = resolve_effective_facts(store, slot_set, scope, as_of_epoch, &eligible)?;
-        if added == 0 || cursor >= candidates.len() {
+        // Stop early once the surviving budget is satisfied or there is
+        // nothing left to refill with.
+        let surviving_after: HashSet<FactSlot> = effective
+            .iter()
+            .map(|f: &EffectiveFact| (f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone()))
+            .collect();
+        let surv_after = selected.iter().filter(|s| surviving_after.contains(*s)).count();
+        if surv_after >= 64 || cursor >= candidates.len() || selected.len() >= 192 {
             break;
         }
     }    // Emit (subject, object) pairs ONLY for surviving effective facts whose
@@ -699,6 +717,15 @@ pub fn effective_targeted_passages(
     let read = BridgeRead { seeds, uncovered_terms: &[], projects, as_of, scope };
     let facts = effective_bridge_graph(store, &read)?;
     let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+    // T1: ONLY seed-touching facts may leave this function. The bridge
+    // graph legitimately includes edge-closure neighbors (a depends_on-
+    // linked premise fact about a DIFFERENT entity); returning them as
+    // targeted evidence would let a neighbor's predicate falsely satisfy
+    // L1 claim corroboration for the seed entity's query. `out` stays
+    // capped, but `touching_facts` is never truncated early — every
+    // seed-touching fact is collected in one pass so corroboration
+    // evidence is complete for every passage that made the cap.
+    let mut touching_facts: Vec<EffectiveFact> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for fact in &facts {
         let touches = seed_set.contains(fact.subject_entity_id.as_str())
@@ -707,18 +734,13 @@ pub fn effective_targeted_passages(
             continue;
         }
         for pid in &fact.passage_ids {
-            if !out.contains(pid) {
+            if out.len() < cap && !out.contains(pid) {
                 out.push(pid.clone());
             }
-            if out.len() >= cap {
-                break;
-            }
         }
-        if out.len() >= cap {
-            break;
-        }
+        touching_facts.push(fact.clone());
     }
-    Ok((out, facts))
+    Ok((out, touching_facts))
 }
 
 /// Eligibility map re-export for callers that hydrate passages — one

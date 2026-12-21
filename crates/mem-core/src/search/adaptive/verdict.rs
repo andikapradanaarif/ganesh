@@ -83,9 +83,12 @@ pub(crate) fn claim_relevant(
     non_entity_terms: &std::collections::HashSet<String>,
 ) -> bool {
     if non_entity_terms.is_empty() {
-        // No claim content beyond the entity mention itself — there is
-        // nothing to discriminate with, so any grounding corroborates.
-        return true;
+        // T3: fail CLOSED. No claim content beyond the entity mention
+        // itself means there is nothing to discriminate with — for an
+        // open-ended entity query ("Who is Alice?") ANY fact would
+        // otherwise corroborate, letting an arbitrary decoy certify an
+        // ambiguous pool at L1. Escalate to L2/L3 instead.
+        return false;
     }
     let pred_text: String = evidence
         .predicate
@@ -142,10 +145,10 @@ pub(crate) fn l1_corroboration(
     if !l1_targeted_pids.contains(&top1.passage_id) {
         return Err("no_targeted_corroboration".to_string());
     }
-    // H4: corroboration must be claim-relevant. A fact grounding the top-1
-    // only corroborates when its predicate/object wording overlaps the
-    // query's non-entity content terms — (Alice, likes, Paris) can never
-    // authorize answering "Where does Alice live?".
+    // H4/S1: corroboration must be claim-relevant. A fact grounding the
+    // top-1 only corroborates when its stemmed predicate tokens overlap
+    // the query's non-entity content terms — (Alice, likes, Paris) can
+    // never authorize answering "Where does Alice live?".
     let relevant_on = |pid: &str| {
         l1_targeted_evidence.iter().any(|e| e.passage_id == pid && claim_relevant(e, l1_non_entity_terms))
     };

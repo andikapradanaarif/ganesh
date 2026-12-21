@@ -1135,6 +1135,55 @@ fn object_overlap_decoy_never_certifies_l1() {
     drop(store); drop(dir);
 }
 
+// T1: edge-closure neighbor facts about OTHER entities must never leave
+// effective_targeted_passages as targeted evidence — otherwise a depends_on-
+// linked neighbor's predicate (Ben's lives_in) falsely satisfies L1 claim
+// corroboration for the seed entity's query.
+#[test]
+fn edge_closure_neighbor_fact_never_leaks_into_targeted_evidence() {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-home", "alice", "alpha", "Alice lives in London. She moved there in 2021.");
+    imp(&mut store, "r-decoy", "decoy", "alpha", "Alice asked where Ben lives. Ben lives in Paris.");
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-decoy");
+    // Both facts are grounded in the SAME decoy passage; the edge closure
+    // pulls Ben's fact into the bridge graph alongside Alice's.
+    let fact_alice = write_fact(&mut store, "fact-asked", "alpha", "Alice", "asked_about", "Ben", Some("Ben"), "2025-01-01",
+        vec![support(&pd, &td, "Alice asked where Ben lives")]);
+    let fact_ben = write_fact(&mut store, "fact-ben-home", "alpha", "Ben", "lives_in", "Paris", Some("Paris"), "2025-01-01",
+        vec![support(&pd, &td, "Ben lives in Paris")]);
+    upsert_fact_edge(&mut store, &FactEdgeSpec {
+        project: "alpha".into(), from_fact_id: fact_alice.clone(), to_fact_id: fact_ben.clone(),
+        edge_type: "depends_on".into(), revision: String::new(),
+    }).expect("edge");
+    store.rebuild_index().expect("rebuild");
+    let alice = crate::facts::graph_read::resolve_query_entities_indexed(&store, "Where does Alice live?", &projects(), 8).expect("resolve alice");
+    assert!(!alice.is_empty(), "Alice resolves");
+    let (_targeted, facts) = crate::facts::graph_read::effective_targeted_passages(&store, &alice, &projects(), "2026-06-01", "", 16).expect("targeted");
+    assert!(
+        facts.iter().any(|f| f.fact_id == fact_alice),
+        "Alice's own seed-touching fact is returned: {facts:?}"
+    );
+    assert!(
+        facts.iter().all(|f| f.fact_id != fact_ben),
+        "T1: Ben's edge-closure neighbor fact NEVER leaks into targeted evidence: {facts:?}"
+    );
+    // Driver-level: L1 must never certify on the decoy — Ben's lives_in
+    // would be the only claim-aligned predicate in the decoy's evidence,
+    // and it is no longer available to corroborate.
+    let cfg = crate::search::RetrievalConfig::default();
+    let (_resp, trace) = search_adaptive(&store, "Where does Alice live?", &projects(), "2026-06-01", 3, "", &cfg, ExecutionTier::L4).expect("search");
+    let l1 = trace.steps.iter().find(|s| s.tier == ExecutionTier::L1);
+    if let Some(step) = l1 {
+        assert!(
+            !(step.outcome == ExecutionOutcome::Satisfied),
+            "edge-closure neighbor evidence must never satisfy L1: {:?}",
+            trace.steps
+        );
+    }
+    drop(store); drop(dir);
+}
+
 #[test]
 fn claim_relevance_unit() {
     use crate::facts::graph_read::TargetedEvidence;
@@ -1153,8 +1202,10 @@ fn claim_relevance_unit() {
     // nothing about where Alice lives. Only predicate alignment counts.
     assert!(!super::verdict::claim_relevant(&ev("asked_about", "where Ben lives"), &terms),
         "object overlap with the claim term never substitutes for predicate alignment");
-    // Empty non-entity terms: nothing to discriminate with — corroborates.
-    assert!(super::verdict::claim_relevant(&ev("likes", "Paris"), &std::collections::HashSet::new()));
+    // T3: empty non-entity terms fail CLOSED — open-ended entity queries
+    // carry no claim content to discriminate with, so no fact corroborates
+    // and the ladder escalates to L2/L3 instead of certifying a decoy.
+    assert!(!super::verdict::claim_relevant(&ev("likes", "Paris"), &std::collections::HashSet::new()));
 }
 // ---------------------------------------------------------------
 // R4/H5: eligible-slot discovery vs complete-slot materialization —
@@ -1312,6 +1363,51 @@ fn scope_visibility_parity_across_discovery_channels() {
             "{label}: profile visibility disagrees"
         );
     }
+    drop(store); drop(dir);
+}
+
+// T2: one high-churn slot counts once in the priority-3 scan window —
+// 260 historical update rows on a single logical slot must never starve
+// the entity's other valid slots out of discovery.
+#[test]
+fn high_churn_slot_never_starves_other_slots_in_recency_scan() {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-valid", "alice-valid", "alpha", "Alice won the Gold Medal at the national regatta. The ceremony took place in June.");
+    imp(&mut store, "r-churn", "churn-evidence", "alpha", "Alice status updates are recorded here at high frequency.");
+    store.rebuild_index().expect("rebuild");
+    let (pv, tv) = passage_of(&store, "r-valid");
+    write_fact_slotted(&mut store, "fact-valid", "alpha", "", "Alice", "won_award", "Gold Medal", Some("Gold Medal"),
+        "2025-01-01", "multi", vec![support(&pv, &tv, "Alice won the Gold Medal")]);
+    // 260 rows in ONE logical slot (Alice, status, ...) — all newer than
+    // the award, so row-level scanning would fill the entire 256-row
+    // window before ever reaching the 2025 award row.
+    let (pc, tc) = passage_of(&store, "r-churn");
+    for i in 0..260 {
+        write_fact_slotted(&mut store, &format!("churn-{i}"), "alpha", "", "Alice", "status", &format!("status update {i}"), None,
+            "2026-01-01", "multi", vec![support(&pc, &tc, "status updates are recorded")]);
+    }
+    let alice = crate::facts::graph_read::resolve_query_entities_indexed(&store, "Which award did Alice win?", &projects(), 8).expect("resolve alice");
+    assert!(!alice.is_empty(), "Alice resolves");
+    // L1 channel
+    let (targeted, facts) = crate::facts::graph_read::effective_targeted_passages(&store, &alice, &projects(), "2026-06-01", "", 16).expect("targeted");
+    assert!(
+        targeted.iter().any(|p| p == &pv),
+        "the 2025 award passage survives the churn crowd in L1 discovery: {targeted:?}"
+    );
+    assert!(
+        facts.iter().any(|f| f.predicate == "won_award"),
+        "the 2025 award fact survives L1 resolution"
+    );
+    // L4 channel
+    let empty_terms: Vec<String> = Vec::new();
+    let read = crate::facts::graph_read::BridgeRead {
+        seeds: &alice, uncovered_terms: &empty_terms, projects: &projects(), as_of: "2026-06-01", scope: "",
+    };
+    let graph = crate::facts::graph_read::effective_bridge_graph(&store, &read).expect("bridge graph");
+    assert!(
+        graph.iter().any(|f| f.predicate == "won_award"),
+        "the 2025 award survives L4 bridge-graph discovery despite 260 churn rows"
+    );
     drop(store); drop(dir);
 }
 
