@@ -70,6 +70,7 @@ mod locomo;
 mod longmemeval;
 mod mcpx;
 mod memorylifecycle;
+mod modelprobe;
 mod stale;
 mod verification;
 mod mode2;
@@ -114,6 +115,12 @@ fn main() {
             }
         }
         std::process::exit(lifecycle::run_lifecycle(&cdir));
+    }
+    if args.len() >= 2 && args[1] == "model-probe" {
+        // mem-bench model-probe — zero-network zero-LLM calibration probe of
+        // the configured embedder/reranker (honors MEM_EMBEDDER_MODEL_DIR /
+        // MEM_RERANKER_MODEL_DIR), emitting model-probe.v1 JSON on stdout.
+        std::process::exit(modelprobe::run_model_probe());
     }
     if args.len() >= 2 && args[1] == "stale" {
         let mut out: Option<String> = None;

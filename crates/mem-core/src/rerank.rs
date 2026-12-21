@@ -29,6 +29,13 @@ pub struct LocalReranker {
     /// review): hashing the process-default directory instead certifies the
     /// wrong weights for cascade stages loaded via load_reranker_from.
     artifact_hash: String,
+    /// Output tensor name resolved at load time (first output unless the
+    /// manifest names a tensor).
+    output_tensor: String,
+    /// Multi-logit score column (None = single-logit / last-column default).
+    score_index: Option<usize>,
+    /// Resolved portability manifest — exact legacy defaults when absent.
+    manifest: crate::model_manifest::RerankerManifest,
 }
 
 static PARALLEL_MODEL: OnceLock<Option<ParallelLocalReranker>> = OnceLock::new();
@@ -161,9 +168,10 @@ impl crate::models::Reranker for ParallelLocalReranker {
                 let end = (start + chunk_size).min(score_n);
                 let tokenizer = &first.tokenizer;
                 let max_positions = first.max_positions;
+                let pt = first.manifest.passage_tokens;
                 handles.push(scope.spawn(move || {
                     (start..end)
-                        .map(|i| (i, encode_pair(tokenizer, max_positions, question, &passages[i]).0.len()))
+                        .map(|i| (i, encode_pair(tokenizer, max_positions, question, &passages[i], pt).0.len()))
                         .collect::<Vec<_>>()
                 }));
             }
@@ -260,8 +268,15 @@ fn load_from_dir(dir: &str) -> Option<LocalReranker> {
 
 fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker> {
     let dir = dir.to_string();
+    let manifest = match crate::model_manifest::load_reranker_manifest(&dir) {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("reranker manifest invalid — refusing to load model: {e}");
+            return None;
+        }
+    };
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
-    let weights = format!("{dir}/model-int8.onnx");
+    let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
         return None;
     }
@@ -273,26 +288,51 @@ fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker
     // Model positional capacity: ms-marco MiniLM families cap at 512 while
     // long-context rerankers (jina-turbo, 8192) accept far longer sequences.
     // The sequence cap honors the model ceiling so raising the passage-token
-    // budget cannot silently push positions beyond the embedding table.
-    let max_positions: usize = std::fs::read_to_string(format!("{dir}/config.json"))
+    // budget cannot silently push positions beyond the embedding table. A
+    // manifest max_seq_len tightens the ceiling further (never widens beyond
+    // the positional table — the loader already caps it there).
+    let config_positions: usize = std::fs::read_to_string(format!("{dir}/config.json"))
         .ok()
         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
         .and_then(|v| v["max_position_embeddings"].as_u64())
         .map(|n| n as usize)
         .unwrap_or(512);
-    let artifact_hash = sha256_prefix(&format!("{dir}/model-int8.onnx"));
-    Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash })
+    let max_positions = manifest.max_seq_len.map(|cap| cap.min(config_positions)).unwrap_or(config_positions);
+    let output_tensor = match &manifest.output_name {
+        Some(name) => {
+            if !session.outputs.iter().any(|o| &o.name == name) {
+                eprintln!("reranker manifest output_name {name:?} not present in model outputs — refusing to load");
+                return None;
+            }
+            name.clone()
+        }
+        None => session.outputs.first().map(|o| o.name.clone())?,
+    };
+    // Artifact identity: exactly the weights digest when no mem_model.json
+    // exists (bit-identical certification of the legacy artifact); the
+    // manifest bytes join the identity when present because score extraction
+    // and sequence budgets change scoring behavior.
+    let artifact_hash = if std::path::Path::new(&format!("{dir}/mem_model.json")).exists() {
+        let weights_digest = sha256_prefix(&format!("{dir}/{}", manifest.weights_file));
+        let manifest_digest = sha256_prefix(&format!("{dir}/mem_model.json"));
+        format!("{weights_digest}+manifest-{manifest_digest}")
+    } else {
+        sha256_prefix(&format!("{dir}/{}", manifest.weights_file))
+    };
+    let score_index = manifest.score_index;
+    Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash, output_tensor, score_index, manifest })
 }
 
-fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str, manifest_pt: usize) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     let q_trunc: String = question.split_whitespace().take(64).collect::<Vec<_>>().join(" ");
     // Passage truncation is env-parameterized: longer-context rerankers
     // (jina-reranker-v1-turbo-en handles 1024+ tokens) can ingest whole
-    // passages instead of clipping at 384 words.
+    // passages instead of clipping at 384 words. The env override wins over
+    // the manifest default; neither present means the legacy 384.
     let p_take: usize = mem_brand::env_var("RERANK_PASSAGE_TOKENS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(384);
+        .unwrap_or(manifest_pt);
     let p_trunc: String = passage.split_whitespace().take(p_take).collect::<Vec<_>>().join(" ");
     let encoding = match tok.encode((q_trunc.as_str(), p_trunc.as_str()), true) {
         Ok(e) => e,
@@ -519,7 +559,7 @@ impl crate::models::Reranker for LocalReranker {
     }
     let mut items: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = passages
         .iter()
-        .map(|p| encode_pair(&enc.tokenizer, enc.max_positions, question, p))
+        .map(|p| encode_pair(&enc.tokenizer, enc.max_positions, question, p, enc.manifest.passage_tokens))
         .collect();
     if items.iter().any(|(ids, _, _)| ids.is_empty()) {
         return None;
@@ -564,9 +604,24 @@ impl crate::models::Reranker for LocalReranker {
             } else {
                 session.run(ort::inputs![ids_t, mask_t]).ok()?
             };
-            let (_shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
-            for pos in 0..(end - start) {
-                out[start + pos] = data.get(pos).cloned().unwrap_or(0.0);
+            let (shape, data) = outputs.get(enc.output_tensor.as_str())?.try_extract_tensor::<f32>().ok()?;
+            // Width is the per-row logit count: 2-D [batch, w] yields w,
+            // a 1-D [batch] tensor is the single-logit layout (width 1) —
+            // never the batch dimension itself.
+            let width = if shape.len() >= 2 { shape.last().map(|d| *d as usize).unwrap_or(1) } else { 1 };
+            let row_count = end - start;
+            // Single-logit extraction is the exact legacy path; multi-logit
+            // cross-encoders follow the manifest score_index / last-column
+            // convention, always panic-free.
+            if width == 1 && enc.score_index.is_none() {
+                for pos in 0..row_count {
+                    out[start + pos] = data.get(pos).cloned().unwrap_or(0.0);
+                }
+            } else {
+                let scores = crate::model_manifest::extract_scores(data, row_count, width, enc.score_index)?;
+                for (pos, score) in scores.into_iter().enumerate() {
+                    out[start + pos] = score;
+                }
             }
             start = end;
         }
@@ -600,10 +655,18 @@ impl crate::models::Reranker for LocalReranker {
     } else {
         session.run(ort::inputs![ids_t, mask_t]).ok()?
     };
-    let (_shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+    let (shape, data) = outputs.get(enc.output_tensor.as_str())?.try_extract_tensor::<f32>().ok()?;
+    let width = if shape.len() >= 2 { shape.last().map(|d| *d as usize).unwrap_or(1) } else { 1 };
     let mut out = vec![0f32; batch];
-    for (pos, &orig) in order.iter().enumerate() {
-        out[orig] = data.get(pos).cloned().unwrap_or(0.0);
+    if width == 1 && enc.score_index.is_none() {
+        for (pos, &orig) in order.iter().enumerate() {
+            out[orig] = data.get(pos).cloned().unwrap_or(0.0);
+        }
+    } else {
+        let scores = crate::model_manifest::extract_scores(data, batch, width, enc.score_index)?;
+        for (&orig, score) in order.iter().zip(scores) {
+            out[orig] = score;
+        }
     }
     Some(out)
     }

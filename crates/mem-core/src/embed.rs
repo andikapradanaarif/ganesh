@@ -22,9 +22,17 @@ pub struct LocalEmbedder {
     /// Whether the ONNX graph takes token_type_ids as a third input
     /// (BERT-style yes; RoBERTa/DeBERTa-style no).
     has_types: bool,
-    /// Hidden width of the model output, read from config.json — drives
+    /// Effective emitted vector width — hidden size, or the Matryoshka
+    /// truncation width when the manifest sets truncate_dim. Drives
     /// dimension-aware pooling and the store's re-embed-on-dim-change logic.
     dim: usize,
+    /// Output tensor name resolved at load time (the first output unless
+    /// the manifest names a specific tensor) — SessionOutputs lookups are
+    /// name-keyed, so the position is resolved once at load.
+    output_tensor: String,
+    /// Resolved portability manifest — the exact legacy defaults when the
+    /// model directory carries no mem_model.json.
+    manifest: crate::model_manifest::EmbedderManifest,
 }
 
 static MODEL: OnceLock<Option<LocalEmbedder>> = OnceLock::new();
@@ -38,9 +46,23 @@ fn model_dir() -> String {
 }
 
 fn load() -> Option<LocalEmbedder> {
-    let dir = model_dir();
+    load_from_dir(&model_dir())
+}
+
+/// Load an embedder from an explicit directory, outside the process-wide
+/// OnceLock — the testable/cascade-shaped entry point (same contract as
+/// `rerank::load_reranker_from`). A broken mem_model.json fails the load
+/// loudly on stderr, exactly like a missing or corrupt weights file.
+pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
+    let manifest = match crate::model_manifest::load_embedder_manifest(dir) {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("embedder manifest invalid — refusing to load model: {e}");
+            return None;
+        }
+    };
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
-    let weights = format!("{dir}/model-int8.onnx");
+    let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
         return None;
     }
@@ -49,13 +71,27 @@ fn load() -> Option<LocalEmbedder> {
         .with_intra_threads(mem_brand::env_var("ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
         .commit_from_file(weights).ok()?;
     let has_types = session.inputs.iter().any(|i| i.name == "token_type_ids");
-    let dim = std::fs::read_to_string(format!("{dir}/config.json"))
+    let output_tensor = match &manifest.output_name {
+        Some(name) => {
+            if !session.outputs.iter().any(|o| &o.name == name) {
+                eprintln!("embedder manifest output_name {name:?} not present in model outputs — refusing to load");
+                return None;
+            }
+            name.clone()
+        }
+        None => session.outputs.first().map(|o| o.name.clone())?,
+    };
+    let hidden = std::fs::read_to_string(format!("{dir}/config.json"))
         .ok()
         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
         .and_then(|v| v["hidden_size"].as_u64())
         .map(|d| d as usize)
         .unwrap_or(DIM);
-    Some(LocalEmbedder { session: Mutex::new(session), tokenizer, has_types, dim })
+    // dim() reports the EMITTED width: Matryoshka truncation narrows the
+    // vector before normalization, so store watermarks must key on the
+    // truncated width or the rows and the watermark never agree.
+    let dim = manifest.truncate_dim.unwrap_or(hidden);
+    Some(LocalEmbedder { session: Mutex::new(session), tokenizer, has_types, dim, output_tensor, manifest })
 }
 
 /// Truncate encoded sequences to `cap`, preserving the template's terminal
@@ -78,17 +114,154 @@ pub(crate) fn truncate_keep_terminator(ids: &mut Vec<i64>, types: &mut Vec<i64>,
     }
 }
 
-fn encode_text(tok: &Tokenizer, text: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
-    let t_trunc: String = text.split_whitespace().take(384).collect::<Vec<_>>().join(" ");
-    let encoding = match tok.encode(t_trunc.as_str(), true) {
+fn encode_text(tok: &Tokenizer, text: &str, max_words: Option<usize>, max_seq_len: usize) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    // The 384-whitespace-word pre-clip is a bge-small legacy budget. Manifests
+    // that size the token budget explicitly (max_seq_len) drop the artificial
+    // pre-clip unless they opt back in with max_words.
+    let owned: String;
+    let input: &str = match max_words {
+        Some(cap) => {
+            owned = text.split_whitespace().take(cap).collect::<Vec<_>>().join(" ");
+            &owned
+        }
+        None => text,
+    };
+    let encoding = match tok.encode(input, true) {
         Ok(e) => e,
         Err(_) => return (vec![], vec![], vec![]),
     };
     let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
     let mut types: Vec<i64> = encoding.get_type_ids().iter().map(|&x| x as i64).collect();
     let mut mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
-    truncate_keep_terminator(&mut ids, &mut types, &mut mask, 512);
+    truncate_keep_terminator(&mut ids, &mut types, &mut mask, max_seq_len);
     (ids, types, mask)
+}
+
+/// Pure, unit-testable pooling over the raw output tensor of a bi-encoder
+/// forward pass. `shape` is the tensor shape (`[n, dim]` pre-pooled or
+/// `[n, maxlen, dim]` token-level), `data` the flat f32 payload, `masks` the
+/// flat row-major attention mask (`n * maxlen`). Matryoshka truncation is
+/// applied BEFORE L2 normalization (the exact MRL spec). Every bounds
+/// violation — short tensor, zero-active-token rows, truncate_dim wider than
+/// the raw width — is a clean `None`, never a panic inside the locked
+/// inference region.
+// The signature is the spec'd pure-testable contract — the parameters are
+// genuinely orthogonal (tensor shape, payload, mask, batch geometry, mode,
+// truncation, normalization) and bundling them would only obscure the test
+// call sites.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_embeddings(
+    shape: &[usize],
+    data: &[f32],
+    masks: &[i64],
+    n: usize,
+    maxlen: usize,
+    mode: crate::model_manifest::PoolingMode,
+    truncate_dim: Option<usize>,
+    normalize: bool,
+) -> Option<Vec<Vec<f32>>> {
+    use crate::model_manifest::PoolingMode;
+    fn finish(mut v: Vec<f32>, truncate_dim: Option<usize>, normalize: bool) -> Option<Vec<f32>> {
+        if let Some(td) = truncate_dim {
+            if td > v.len() {
+                return None;
+            }
+            v.truncate(td);
+        }
+        if normalize {
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in v.iter_mut() {
+                    *x /= norm;
+                }
+            }
+        }
+        Some(v)
+    }
+    let raw_dim = *shape.last()?;
+    if raw_dim == 0 || n == 0 {
+        return Some(Vec::new());
+    }
+    let mut out: Vec<Vec<f32>> = Vec::with_capacity(n);
+    if shape.len() == 2 {
+        // Pre-pooled output: rows are contiguous width-dim vectors.
+        for row in 0..n {
+            let slice = data.get(row * raw_dim..row * raw_dim + raw_dim)?;
+            out.push(finish(slice.to_vec(), truncate_dim, normalize)?);
+        }
+        return Some(out);
+    }
+    if shape.len() != 3 {
+        return None;
+    }
+    if maxlen == 0 {
+        return None;
+    }
+    for row in 0..n {
+        let row_base = row * maxlen * raw_dim;
+        // Panic-free slicing: an unexpected tensor shape must yield no
+        // embedding rather than panic inside the locked inference region
+        // (a poisoned mutex would abort every subsequent search/open).
+        data.get(row_base..row_base + maxlen * raw_dim)?;
+        let mask_at = |col: usize| -> i64 {
+            masks.get(row * maxlen + col).copied().unwrap_or(0)
+        };
+        let v: Vec<f32> = match mode {
+            PoolingMode::Cls => {
+                let slice = data.get(row_base..row_base + raw_dim)?;
+                slice.to_vec()
+            }
+            PoolingMode::Mean => {
+                let mut acc = vec![0f32; raw_dim];
+                let mut active = 0usize;
+                for col in 0..maxlen {
+                    if mask_at(col) > 0 {
+                        active += 1;
+                        let cell = data.get(row_base + col * raw_dim..row_base + col * raw_dim + raw_dim)?;
+                        for (a, x) in acc.iter_mut().zip(cell.iter()) {
+                            *a += *x;
+                        }
+                    }
+                }
+                if active == 0 {
+                    // A zero-active-token row has no mean — fail cleanly
+                    // rather than emit a zero vector masquerading as an
+                    // embedding (it would cosine-match everything at 0.0
+                    // and silently corrupt dense recall).
+                    return None;
+                }
+                for a in acc.iter_mut() {
+                    *a /= active as f32;
+                }
+                acc
+            }
+            PoolingMode::LastToken => {
+                // The last ACTIVE token. Right-padded sequences end at the
+                // final mask>0 cell; left-padded sequences cluster active
+                // tokens at the end — scanning backwards for the first
+                // active cell is correct for both.
+                let mut col = maxlen;
+                loop {
+                    if col == 0 {
+                        return None;
+                    }
+                    col -= 1;
+                    if mask_at(col) > 0 {
+                        break;
+                    }
+                }
+                let slice = data.get(row_base + col * raw_dim..row_base + col * raw_dim + raw_dim)?;
+                slice.to_vec()
+            }
+            PoolingMode::Pooled => {
+                // A pre-pooled model must emit a 2D tensor — a token-level
+                // tensor contradicts the manifest contract.
+                return None;
+            }
+        };
+        out.push(finish(v, truncate_dim, normalize)?);
+    }
+    Some(out)
 }
 
 /// Embed a batch of texts, internally chunked into padded forward passes of
@@ -116,20 +289,15 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
     crate::models::Embedder::embed_batch(MODEL.get_or_init(load).as_ref()?, texts)
 }
 
-impl crate::models::Embedder for LocalEmbedder {
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn identity(&self) -> String {
-        local_model_hash()
-    }
-
-    fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+impl LocalEmbedder {
+    /// Raw batched inference over already-final input strings — the one
+    /// place the ONNX session is driven. Prefix policy lives in the callers
+    /// (`embed_batch` documents vs `embed_query_batch` queries).
+    fn run_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
     if texts.len() > 32 {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(32) {
-            out.extend(crate::models::Embedder::embed_batch(self, chunk)?);
+            out.extend(self.run_batch(chunk)?);
         }
         return Some(out);
     }
@@ -138,7 +306,7 @@ impl crate::models::Embedder for LocalEmbedder {
         return Some(vec![]);
     }
     let encoded: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> =
-        texts.iter().map(|t| encode_text(&enc.tokenizer, t)).collect();
+        texts.iter().map(|t| encode_text(&enc.tokenizer, t, enc.manifest.max_words, enc.manifest.max_seq_len)).collect();
     let maxlen = encoded.iter().map(|(i, _, _)| i.len()).max().unwrap_or(0);
     if maxlen == 0 {
         return None;
@@ -159,7 +327,7 @@ impl crate::models::Embedder for LocalEmbedder {
         }
     }
     let ids_t = Tensor::from_array(([n, maxlen], ids)).ok()?;
-    let mask_t = Tensor::from_array(([n, maxlen], mask)).ok()?;
+    let mask_t = Tensor::from_array(([n, maxlen], mask.clone())).ok()?;
     let types_t = Tensor::from_array(([n, maxlen], types)).ok()?;
     let mut session = enc.session.lock().ok()?;
     let outputs = if enc.has_types {
@@ -167,39 +335,49 @@ impl crate::models::Embedder for LocalEmbedder {
     } else {
         session.run(ort::inputs![ids_t, mask_t]).ok()?
     };
-    // Output 0: last_hidden_state [n, maxlen, dim]; CLS pooling = index 0.
-    // The width is read from the tensor shape so 384-dim and 768-dim
-    // bi-encoders both work without recompilation.
-    let (shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
-    let dim = shape.last().map(|d| *d as usize).unwrap_or(enc.dim);
-    let mut out: Vec<Vec<f32>> = Vec::with_capacity(n);
-    for row in 0..n {
-        let base = row * maxlen * dim;
-        // Panic-free slicing: an unexpected tensor shape must yield no
-        // embedding rather than panic inside the locked inference region
-        // (a poisoned mutex would abort every subsequent search/open).
-        let mut v: Vec<f32> = {
-            let slice = data.get(base..base + dim)?;
-            slice.to_vec()
-        };
-        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for x in v.iter_mut() {
-                *x /= norm;
-            }
-        }
-        out.push(v);
+    // The output tensor shape is read per-batch so 384-dim and 768-dim
+    // bi-encoders both work without recompilation; pooling/truncation/
+    // normalization follow the resolved manifest (legacy CLS+L2 when no
+    // mem_model.json exists — bit-identical to the frozen baseline).
+    let output = outputs.get(enc.output_tensor.as_str())?;
+    let (shape, data) = output.try_extract_tensor::<f32>().ok()?;
+    let shape_usize: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+    pool_embeddings(&shape_usize, data, &mask, n, maxlen, enc.manifest.pooling, enc.manifest.truncate_dim, enc.manifest.normalize)
     }
-    Some(out)
+
+    /// Query-side batch under the asymmetric-retrieval convention: the env
+    /// override wins when explicitly set, otherwise the manifest prefix.
+    fn embed_queries(&self, queries: &[String]) -> Option<Vec<Vec<f32>>> {
+        // A/B verdict (v4 + 2-conv LoCoMo dev, commit-line 2e76b55): the BGE
+        // asymmetric prefix REGRESSED v4 24/24 -> 23/24 (w12 miss) against this
+        // engine's heavily formatted conversational passages, so it is OFF by
+        // default for bge-small; set MEM_EMBED_QUERY_PREFIX to force a value
+        // (including empty) or declare query_prefix in mem_model.json.
+        let prefix = mem_brand::env_var("EMBED_QUERY_PREFIX").unwrap_or_else(|_| self.manifest.query_prefix.clone());
+        let texts: Vec<String> = queries.iter().map(|q| format!("{prefix}{q}")).collect();
+        self.run_batch(&texts)
+    }
+}
+
+impl crate::models::Embedder for LocalEmbedder {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn identity(&self) -> String {
+        local_model_hash()
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        // Document/passage/fact embedding under the manifest's doc_prefix
+        // (empty for the legacy bge-small configuration — bit-identical).
+        let prefix = &self.manifest.doc_prefix;
+        let owned: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
+        self.run_batch(&owned)
     }
 
     fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
-    // A/B verdict (v4 + 2-conv LoCoMo dev, commit-line 2e76b55): the BGE
-    // asymmetric prefix REGRESSED v4 24/24 -> 23/24 (w12 miss) against this
-    // engine's heavily formatted conversational passages, so it is OFF by
-    // default; set MEM_EMBED_QUERY_PREFIX to re-enable for model swaps.
-    let prefix = mem_brand::env_var("EMBED_QUERY_PREFIX").unwrap_or_default();
-    crate::models::Embedder::embed_batch(self, &[format!("{prefix}{query}")]).and_then(|v| v.into_iter().next())
+        self.embed_queries(&[query.to_string()]).and_then(|v| v.into_iter().next())
     }
 }
 
@@ -217,6 +395,28 @@ pub fn embed_query(query: &str) -> Option<Vec<f32>> {
         return Some(vector);
     }
     crate::models::Embedder::embed_query(MODEL.get_or_init(load).as_ref()?, query)
+}
+
+/// Batched query embedding under the asymmetric-retrieval convention — one
+/// padded forward pass per 32 queries instead of one pass each. Used by
+/// intent-centroid construction, where the exemplars are QUERIES and must
+/// embed in query space for asymmetric models (bit-identical to per-text
+/// embed_query calls either way: the prefix is uniform).
+pub fn embed_query_batch(queries: &[String]) -> Option<Vec<Vec<f32>>> {
+    if let Some(backend) = crate::models::embedder_override() {
+        let dim = backend.dim();
+        let mut out = Vec::with_capacity(queries.len());
+        for q in queries {
+            let vector = backend.embed_query(q)?;
+            if dim > 0 && vector.len() != dim {
+                eprintln!("embedder override query vector width != dim {dim} — treating as unavailable");
+                return None;
+            }
+            out.push(vector);
+        }
+        return Some(out);
+    }
+    MODEL.get_or_init(load).as_ref()?.embed_queries(queries)
 }
 
 /// Cosine similarity of L2-normalized vectors = dot product.
@@ -255,16 +455,45 @@ pub fn model_dim() -> usize {
 /// sha256 bundle identity of the LOCAL model — the fallback when no override
 /// is installed, and the identity implementation of LocalEmbedder itself.
 fn local_model_hash() -> String {
-    // Model identity is the input-affecting BUNDLE, not the weights alone:
-    // a tokenizer or config change alters embedding inputs just as surely as
-    // a weights swap, so all three feed the hash in fixed order, each framed
-    // by its file name so ordering is unambiguous.
+    local_model_hash_for_dir(&model_dir())
+}
+
+/// Bundle identity for one model directory. Model identity is the
+/// input-affecting BUNDLE, not the weights alone: a tokenizer or config
+/// change alters embedding inputs just as surely as a weights swap, so the
+/// inputs feed the hash in fixed order, each framed by its file name so
+/// ordering is unambiguous.
+///
+/// - mem_model.json ABSENT: exactly the legacy triple
+///   [config.json, model-int8.onnx, tokenizer.json] — bit-identical to the
+///   frozen baseline, so existing stores keep their watermarks.
+/// - mem_model.json PRESENT: [config.json, <manifest weights_file>,
+///   tokenizer.json, mem_model.json] plus the MEM_EMBED_QUERY_PREFIX
+///   override when non-empty — pooling, prefixes, truncation or calibration
+///   edits all change embedding inputs or the vector space, so they must
+///   invalidate stored embeddings, dense matrices, intent centroids and
+///   query caches rather than silently compare across vector spaces.
+pub(crate) fn local_model_hash_for_dir(dir: &str) -> String {
     use sha2::Digest;
-    let dir = model_dir();
+    let manifest_path = format!("{dir}/mem_model.json");
+    let manifest_present = std::path::Path::new(&manifest_path).exists();
+    let weights = if manifest_present {
+        crate::model_manifest::load_embedder_manifest(dir)
+            .ok()
+            .flatten()
+            .map(|m| m.weights_file)
+            .unwrap_or_else(|| "model-int8.onnx".to_string())
+    } else {
+        "model-int8.onnx".to_string()
+    };
+    let mut files = vec!["config.json".to_string(), weights, "tokenizer.json".to_string()];
+    if manifest_present {
+        files.push("mem_model.json".to_string());
+    }
     let mut h = sha2::Sha256::new();
     use std::io::Read;
     let mut any = false;
-    for name in ["config.json", "model-int8.onnx", "tokenizer.json"] {
+    for name in &files {
         let path = format!("{dir}/{name}");
         let mut f = match std::fs::File::open(&path) {
             Ok(f) => f,
@@ -281,10 +510,33 @@ fn local_model_hash() -> String {
             }
         }
     }
+    if manifest_present {
+        if let Ok(prefix) = mem_brand::env_var("EMBED_QUERY_PREFIX") {
+            if !prefix.is_empty() {
+                h.update(b"MEM_EMBED_QUERY_PREFIX".as_slice());
+                h.update(prefix.as_bytes());
+            }
+        }
+    }
     if !any {
         return "missing".to_string();
     }
     format!("{:x}", h.finalize())[..12].to_string()
+}
+
+/// Retrieval calibration constants of the ACTIVE local embedder manifest —
+/// the exact frozen defaults when the directory carries no mem_model.json,
+/// when the model is unavailable, or when an override backend drives
+/// embedding (an override carries no manifest contract).
+pub fn active_calibration() -> crate::model_manifest::EmbedderCalibration {
+    if crate::models::embedder_override().is_some() {
+        return crate::model_manifest::EmbedderCalibration::default();
+    }
+    MODEL
+        .get_or_init(load)
+        .as_ref()
+        .map(|e| e.manifest.calibration)
+        .unwrap_or_default()
 }
 
 /// Identity of the ACTIVE embedder — the override backend when one is
@@ -318,12 +570,29 @@ pub fn available() -> bool {
 
 pub fn status_summary() -> String {
     let dir = model_dir();
-    let weights = format!("{dir}/model-int8.onnx");
+    let manifest = crate::model_manifest::load_embedder_manifest(&dir).ok().flatten();
+    let weights_file = manifest.as_ref().map(|m| m.weights_file.clone()).unwrap_or_else(|| "model-int8.onnx".to_string());
+    let weights = format!("{dir}/{weights_file}");
     let digest = sha256_prefix(&weights);
     if let Some(backend) = crate::models::embedder_override() {
         return format!("embedder: active (override backend, identity {}, dim {})", backend.identity(), backend.dim());
     }
+    // The legacy status line is byte-preserved when no mem_model.json
+    // exists — frozen reports embed it verbatim. Manifest details append
+    // only in the manifest-present configuration they describe.
+    let suffix = match &manifest {
+        Some(m) => format!(
+            ", mem_model.json(pooling={}, dim={}, max_seq_len={}, query_prefix={:?}, doc_prefix={:?})",
+            m.pooling.as_str(),
+            m.truncate_dim.map(|t| t.to_string()).unwrap_or_else(|| "full".to_string()),
+            m.max_seq_len,
+            m.query_prefix,
+            m.doc_prefix
+        ),
+        None => String::new(),
+    };
     match available() {
+        true if manifest.is_some() => format!("embedder: active (model {weights} int8-onnx, sha256 {digest}{suffix})"),
         true => format!("embedder: active (model {weights} int8-onnx, sha256 {digest})"),
         false => format!("embedder: unavailable (model {weights})"),
     }
@@ -348,6 +617,40 @@ fn sha256_prefix(path: &str) -> String {
     format!("{:x}", h.finalize())[..12].to_string()
 }
 
+/// Manifest parameters of the active local embedder as a JSON summary —
+/// `{"present": false}` when the directory carries no mem_model.json (or the
+/// model is unavailable), the resolved effective parameters otherwise.
+/// Report/certification tooling reads this rather than re-parsing the file
+/// because the EFFECTIVE values include config.json caps and defaults.
+pub fn active_manifest_params() -> serde_json::Value {
+    if crate::models::embedder_override().is_some() {
+        return serde_json::json!({"present": false, "backend": "override"});
+    }
+    let Some(e) = MODEL.get_or_init(load).as_ref() else {
+        return serde_json::json!({"present": false, "backend": "unavailable"});
+    };
+    let m = &e.manifest;
+    let present = std::path::Path::new(&format!("{}/mem_model.json", model_dir())).exists();
+    serde_json::json!({
+        "present": present,
+        "pooling": m.pooling.as_str(),
+        "normalize": m.normalize,
+        "query_prefix": m.query_prefix,
+        "doc_prefix": m.doc_prefix,
+        "max_seq_len": m.max_seq_len,
+        "max_words": m.max_words,
+        "truncate_dim": m.truncate_dim,
+        "weights_file": m.weights_file,
+        "effective_dim": e.dim,
+        "calibration": {
+            "profile_dense_floor_strict": m.calibration.profile_dense_floor_strict,
+            "profile_dense_floor_broad": m.calibration.profile_dense_floor_broad,
+            "intent_margin_scale": m.calibration.intent_margin_scale,
+            "intent_min_separation": m.calibration.intent_min_separation,
+        }
+    })
+}
+
 pub fn enforce_requirement(caller: &str) {
     if mem_brand::env_var("REQUIRE_EMBEDDER").ok().as_deref() == Some("1") && !available() {
         eprintln!("{caller}: MEM_REQUIRE_EMBEDDER=1 but embedder model unavailable");
@@ -358,6 +661,142 @@ pub fn enforce_requirement(caller: &str) {
 #[cfg(test)]
 mod tests {
     use super::truncate_keep_terminator;
+    use crate::model_manifest::PoolingMode;
+
+    /// Build a 3D token-level fixture: n rows, maxlen tokens, dim width —
+    /// row r token t cell d = (r*100 + t*10 + d) as f32.
+    fn token_fixture(n: usize, maxlen: usize, dim: usize) -> (Vec<usize>, Vec<f32>) {
+        let mut data = Vec::with_capacity(n * maxlen * dim);
+        for r in 0..n {
+            for t in 0..maxlen {
+                for d in 0..dim {
+                    data.push((r * 100 + t * 10 + d) as f32);
+                }
+            }
+        }
+        (vec![n, maxlen, dim], data)
+    }
+
+    #[test]
+    fn pool_cls_takes_first_token_and_normalizes() {
+        let (shape, data) = token_fixture(1, 3, 2);
+        let mask = vec![1i64; 3];
+        let out = super::pool_embeddings(&shape, &data, &mask, 1, 3, PoolingMode::Cls, None, true).expect("cls pools");
+        assert_eq!(out.len(), 1);
+        // token 0 cells: 0.0, 1.0 — L2 normalized: (0, 1)
+        assert!((out[0][0] - 0.0).abs() < 1e-6);
+        assert!((out[0][1] - 1.0).abs() < 1e-6);
+        let norm: f32 = out[0].iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "cls output is L2-normalized");
+    }
+
+    #[test]
+    fn pool_mean_ignores_padded_positions() {
+        let (shape, data) = token_fixture(1, 4, 2);
+        // Only the first two tokens active; trailing padding must NOT dilute
+        // the mean (a naive mean over maxlen would quarter the magnitude).
+        let mask = vec![1i64, 1, 0, 0];
+        let out = super::pool_embeddings(&shape, &data, &mask, 1, 4, PoolingMode::Mean, None, false).expect("mean pools");
+        // token0 = (0,1), token1 = (10,11) — mean = (5,6)
+        assert_eq!(out[0], vec![5.0, 6.0], "mean over ACTIVE tokens only, padding excluded");
+    }
+
+    #[test]
+    fn pool_last_token_right_and_left_padded() {
+        let (shape, data) = token_fixture(2, 4, 2);
+        // row 0 right-padded: active tokens 0,1 — last active is token 1.
+        // row 1 left-padded: active tokens 2,3 — last active is token 3.
+        let mask = vec![1i64, 1, 0, 0, /**/ 0, 0, 1, 1];
+        let out = super::pool_embeddings(&shape, &data, &mask, 2, 4, PoolingMode::LastToken, None, false).expect("last-token pools");
+        assert_eq!(out[0], vec![10.0, 11.0], "right-padded: last ACTIVE token, not the padded tail");
+        assert_eq!(out[1], vec![130.0, 131.0], "left-padded: final position is the last active token");
+    }
+
+    #[test]
+    fn pool_pooled_2d_rows_passthrough() {
+        let data = vec![3.0f32, 4.0, 0.0, 2.0];
+        let shape = vec![2usize, 2];
+        let mask = vec![];
+        let out = super::pool_embeddings(&shape, &data, &mask, 2, 0, PoolingMode::Pooled, None, true).expect("2d passthrough");
+        assert!((out[0][0] - 0.6).abs() < 1e-6 && (out[0][1] - 0.8).abs() < 1e-6, "normalized row");
+        assert!((out[1][0] - 0.0).abs() < 1e-6 && (out[1][1] - 1.0).abs() < 1e-6);
+        // A 3D tensor contradicts the Pooled contract — clean None.
+        let (shape3, data3) = token_fixture(1, 2, 2);
+        assert!(super::pool_embeddings(&shape3, &data3, &[1, 1], 1, 2, PoolingMode::Pooled, None, false).is_none());
+    }
+
+    #[test]
+    fn truncate_dim_applies_before_l2_normalization() {
+        // MRL spec: truncate the RAW vector, then normalize the truncated
+        // vector — never normalize-then-truncate. Vector (3, 4, 0, 0):
+        // truncating to width 2 then normalizing yields (0.6, 0.8); the
+        // wrong order would yield (0.6, 0.8) scaled by the full-width norm
+        // first — identical here, so use (3, 4, 12, 0): wrong order gives
+        // (0.6,0.8)*truncated-norm-after — distinguishable.
+        let data = vec![3.0f32, 4.0, 12.0, 0.0];
+        let shape = vec![1usize, 4];
+        let out = super::pool_embeddings(&shape, &data, &[], 1, 0, PoolingMode::Pooled, Some(2), true).expect("mrl truncate");
+        // correct order: truncate to (3,4), norm 5 → (0.6, 0.8)
+        assert!((out[0][0] - 0.6).abs() < 1e-6, "truncate-before-normalize: x");
+        assert!((out[0][1] - 0.8).abs() < 1e-6, "truncate-before-normalize: y");
+        assert_eq!(out[0].len(), 2, "output width IS the truncation width");
+        // normalize-first would have divided by 13 before truncating:
+        // (0.2307, 0.3077) — assert we are NOT there.
+        assert!((out[0][0] - 3.0 / 13.0).abs() > 1e-3, "not normalize-then-truncate");
+    }
+
+    #[test]
+    fn normalize_false_preserves_raw_magnitudes() {
+        let data = vec![3.0f32, 4.0];
+        let shape = vec![1usize, 2];
+        let out = super::pool_embeddings(&shape, &data, &[], 1, 0, PoolingMode::Pooled, None, false).expect("unnormalized");
+        assert_eq!(out[0], vec![3.0, 4.0], "normalize:false emits the raw pooled vector");
+    }
+
+    #[test]
+    fn pool_fail_clean_zero_mask_short_data_and_bad_truncate() {
+        let (shape, data) = token_fixture(1, 3, 2);
+        // zero active tokens under Mean — clean None, no panic
+        assert!(super::pool_embeddings(&shape, &data, &[0, 0, 0], 1, 3, PoolingMode::Mean, None, false).is_none());
+        // zero active tokens under LastToken — clean None
+        assert!(super::pool_embeddings(&shape, &data, &[0, 0, 0], 1, 3, PoolingMode::LastToken, None, false).is_none());
+        // truncated tensor data — clean None
+        assert!(super::pool_embeddings(&shape, &data[..data.len() - 1], &[1, 1, 1], 1, 3, PoolingMode::Cls, None, false).is_none());
+        // truncate_dim beyond the raw width — clean None
+        assert!(super::pool_embeddings(&shape, &data, &[1, 1, 1], 1, 3, PoolingMode::Cls, Some(99), false).is_none());
+        // empty batch is a clean empty result, not an error
+        assert_eq!(super::pool_embeddings(&shape, &data, &[], 0, 3, PoolingMode::Cls, None, true), Some(Vec::new()));
+    }
+
+    #[test]
+    fn bundle_identity_legacy_exact_and_manifest_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        std::fs::write(format!("{d}/config.json"), b"cfg").unwrap();
+        std::fs::write(format!("{d}/model-int8.onnx"), b"weights").unwrap();
+        std::fs::write(format!("{d}/tokenizer.json"), b"tok").unwrap();
+        let legacy = super::local_model_hash_for_dir(d);
+        // Exact legacy formula: sha256 over name-framed file bytes, first 12 hex.
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        for (name, bytes) in [("config.json", b"cfg".as_slice()), ("model-int8.onnx", b"weights"), ("tokenizer.json", b"tok")] {
+            h.update(name.as_bytes());
+            h.update(bytes);
+        }
+        let expect = format!("{:x}", h.finalize())[..12].to_string();
+        assert_eq!(legacy, expect, "absent mem_model.json reproduces the exact legacy hash formula");
+        // Adding a manifest MUST change the identity (vector-space inputs changed).
+        std::fs::write(format!("{d}/mem_model.json"), br#"{"pooling":"mean"}"#).unwrap();
+        let with_manifest = super::local_model_hash_for_dir(d);
+        assert_ne!(with_manifest, legacy, "manifest presence invalidates the bundle identity");
+        // Modifying the manifest changes it again.
+        std::fs::write(format!("{d}/mem_model.json"), br#"{"pooling":"cls"}"#).unwrap();
+        let modified = super::local_model_hash_for_dir(d);
+        assert_ne!(modified, with_manifest, "manifest edits invalidate the bundle identity");
+        // Removing it returns exactly to legacy.
+        std::fs::remove_file(format!("{d}/mem_model.json")).unwrap();
+        assert_eq!(super::local_model_hash_for_dir(d), legacy, "manifest removal restores bit-identical legacy identity");
+    }
 
     #[test]
     fn truncation_preserves_terminal_sep() {

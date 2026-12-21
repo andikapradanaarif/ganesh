@@ -6,6 +6,7 @@ pub mod cascade;
 pub mod citation;
 pub mod embed;
 pub mod facts;
+pub mod model_manifest;
 pub mod models;
 pub mod profiling;
 pub mod qa_verify;
