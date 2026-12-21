@@ -20,11 +20,23 @@ fn workspace_root() -> std::path::PathBuf {
 /// on the degraded fresh-clone path by design, exactly like the mem-core
 /// `adaptive_models` integration tests — so they skip unless the gitignored
 /// ONNX weights are present on disk.
+/// H15: model detection honors the configured env dirs exactly like the
+/// runtime does — an explicitly disabled path (`MEM_*_MODEL_DIR=/nonexistent`)
+/// means the model is absent and neural-dependent scenarios skip cleanly
+/// instead of failing on a fresh clone.
+fn model_dir_present(suffix: &str, default_dir: &str) -> bool {
+    let dir = mem_brand::env_var(suffix)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| workspace_root().join("fixtures").join(default_dir));
+    dir.join("model-int8.onnx").exists()
+}
+
 fn models_present() -> bool {
-    let root = workspace_root();
-    ["embedder-model", "reranker-model", "qa-verifier-model"]
-        .iter()
-        .all(|d| root.join("fixtures").join(d).join("model-int8.onnx").exists())
+    model_dir_present("EMBEDDER_MODEL_DIR", "embedder-model")
+        && model_dir_present("RERANKER_MODEL_DIR", "reranker-model")
+        && model_dir_present("QA_VERIFIER_MODEL_DIR", "qa-verifier-model")
 }
 
 fn entry(revision: &str, article: &str, project: &str) -> ManifestEntry {
@@ -683,31 +695,41 @@ fn empty_term_query_trace_is_honest() {
 fn concurrent_mutation_never_yields_mixed_or_failed_responses() {
     let (server, tmp) = boot_simple();
     let rest = server.rest.clone();
+    // Grounded write template: real support spans against the boot passage,
+    // exactly the owner-facing shape /v1/facts accepts — a bare
+    // FactWriteSpec, never a {"writes": [...]} wrapper.
+    let (bp, bt) = revision_passage(&rest, "r-node");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
+    let restw = rest.clone();
     // Writer thread: continuous small fact writes bump the generation as
-    // fast as the server accepts them.
+    // fast as the server accepts them. Every write asserts HTTP 200 and a
+    // valid fact_id receipt — a silently failing write stream would make
+    // the whole test vacuous.
     let writer = std::thread::spawn(move || {
         let mut n = 0usize;
+        let mut committed = 0usize;
         while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
             n += 1;
             let body = json!({
-                "writes": [{
-                    "idempotency_key": format!("churn-{n}"),
-                    "project": "alpha",
-                    "subject": "Churn", "entity_kind": "concept",
-                    "predicate": "notes", "object_text": format!("churn note {n}"),
-                    "valid_from": "2026-01-01",
-                    "supports": []
-                }]
+                "idempotency_key": format!("churn-{n}"),
+                "project": "alpha",
+                "subject": "Churn", "entity_kind": "concept",
+                "predicate": "notes", "object_text": format!("churn note {n}"),
+                "slot_cardinality": "multi",
+                "valid_from": "2026-01-01",
+                "supports": [support_json(&bp, &bt, "Ryan Dahl created Node.js")]
             });
-            let _ = post(&rest, "/v1/facts", "key-alpha", body);
+            let (st, receipt) = post(&restw, "/v1/facts", "key-alpha", body);
+            assert_eq!(st, 200, "churn write {n} is accepted: {receipt}");
+            assert!(receipt["fact_id"].as_str().is_some_and(|s| !s.is_empty()), "churn write {n} yields a fact_id: {receipt}");
+            committed += 1;
             // Throttled pressure: mutation interleaving matters, not
             // connection volume — unthrottled writes exhaust ephemeral
             // ports on loopback and mask the property under test.
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        n
+        committed
     });
     // Reader: wide adaptive queries — the slowest, most round-intensive
     // shape — while mutations stream in.
@@ -734,7 +756,143 @@ fn concurrent_mutation_never_yields_mixed_or_failed_responses() {
     let writes = writer.join().expect("writer joins");
     assert!(ok_count == 12, "every query completed");
     // The mutation stream must genuinely have applied pressure — otherwise
-    // the test is vacuous.
+    // the test is vacuous. Committed writes are visible through the facts
+    // read path, proving they advanced the store generation (every accepted
+    // non-replay write bumps storage_version_token server-side).
     assert!(writes > 0, "writer committed writes during the run: {writes}");
+    let (st, fs) = post(&server.rest, "/v1/facts/search", "key-alpha",
+        json!({"query": "churn note", "as_of": "2026-06-01", "top_k": 50}));
+    assert_eq!(st, 200, "{fs}");
+    let found = fs["facts"].as_array().map(|f| f.len()).unwrap_or(0);
+    assert!(found > 0, "committed churn writes are visible post-run — the generation genuinely advanced: {fs}");
     let _ = (saw_fallback, tmp);
+}
+
+// -------------------------------------------------------------------
+// H2a: one write between rounds — restart preserves neural preparation
+// and the response equals a fresh query on the new generation.
+// -------------------------------------------------------------------
+#[test]
+fn single_write_midflight_restarts_with_neural_prep_intact() {
+    let (server, _tmp) = boot_simple();
+    let rest = server.rest.clone();
+    let query = json!({"query": "What kinds of runtime projects were created?", "as_of": "2026-06-01", "top_k": 10,
+        "include_abstained_passages": true, "adaptive": true, "include_execution_trace": true});
+    // Fire the wide adaptive query in the background and commit one write
+    // immediately — the write lands while the query's early rounds are in
+    // flight, forcing a generation restart mid-escalation.
+    let restq = rest.clone();
+    let qbody = query.clone();
+    let reader = std::thread::spawn(move || post(&restq, "/v1/search", "key-alpha", qbody));
+    let (bp, bt) = revision_passage(&rest, "r-node");
+    let write = json!({
+        "idempotency_key": "midflight-1", "project": "alpha", "subject": "Churn", "entity_kind": "concept",
+        "predicate": "notes", "object_text": "midflight note", "slot_cardinality": "multi", "valid_from": "2026-01-01",
+        "supports": [support_json(&bp, &bt, "Ryan Dahl created Node.js")]
+    });
+    let (wst, wreceipt) = post(&rest, "/v1/facts", "key-alpha", write);
+    assert_eq!(wst, 200, "{wreceipt}");
+    let (st, resp) = reader.join().expect("reader joins");
+    assert_eq!(st, 200, "{resp}");
+    let exec = &resp["execution"];
+    // The restart never drops neural preparation: dense recall stays used
+    // whenever embeddings are available, and the response is well-formed.
+    if models_present() {
+        assert_eq!(exec["dense_used"].as_bool(), Some(true), "restart preserves dense recall: {exec}");
+    }
+    // A fresh query on the now-current generation returns the identical
+    // passages and status — the restarted response never mixed generations.
+    let (st2, fresh) = post(&rest, "/v1/search", "key-alpha", query.clone());
+    assert_eq!(st2, 200, "{fresh}");
+    assert_eq!(resp["status"], fresh["status"], "restarted and fresh agree on status");
+    let pids = |r: &Value| r["passages"].as_array().map(|a| a.iter().map(|p| p["passage_id"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    assert_eq!(pids(&resp), pids(&fresh), "restarted response equals fresh-generation truth");
+    // The cached repeat agrees exactly — the entry keys on the generation
+    // actually used.
+    let (st3, cached) = post(&rest, "/v1/search", "key-alpha", query.clone());
+    assert_eq!(st3, 200, "{cached}");
+    assert_eq!(pids(&fresh), pids(&cached), "cached repeat agrees");
+}
+
+// -------------------------------------------------------------------
+// H2b: true restart exhaustion — the fallback fires under sustained
+// mutation and never poisons qcache for a later calm read.
+// -------------------------------------------------------------------
+#[test]
+fn restart_exhaustion_fallback_never_poisoned_qcache() {
+    if !models_present() {
+        eprintln!("ONNX weights unavailable — skipping neural-dependent scenario");
+        return;
+    }
+    // The multi-hop chain fixture: its canonical query climbs the FULL
+    // ladder (L0 → targeted L1 → hybrid L2/L3 → L4 bridge fetch), four
+    // lock acquisitions per pass — the only query shape with enough round
+    // boundaries for sustained mutation to genuinely exhaust restarts.
+    let (server, _tmp) = boot_chain("alpha", "2025-01-01", false);
+    let rest = server.rest.clone();
+    let (bp, bt) = revision_passage(&rest, "r-s1");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let restw = rest.clone();
+    // Sustained committer: generation bumps faster than any query round.
+    let writer = std::thread::spawn(move || {
+        let mut n = 0usize;
+        let mut committed = 0usize;
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            n += 1;
+            let body = json!({
+                "idempotency_key": format!("exh-churn-{n}"), "project": "alpha", "subject": "Churn", "entity_kind": "concept",
+                "predicate": "notes", "object_text": format!("exhaustion note {n}"), "slot_cardinality": "multi", "valid_from": "2026-01-01",
+                "supports": [support_json(&bp, &bt, "Alice plays cello with the Harbor Quartet")]
+            });
+            let (st, receipt) = post(&restw, "/v1/facts", "key-alpha", body);
+            if st == 200 && receipt["fact_id"].as_str().is_some() {
+                committed += 1;
+            } else {
+                eprintln!("exhaustion write {n} rejected: {st} {receipt}");
+            }
+            // Light throttle: bump density only needs to exceed round-trip
+            // granularity for exhaustion — unthrottled writes exhaust
+            // ephemeral loopback ports and mask the property under test.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        eprintln!("exhaustion writer committed {committed}/{n}");
+        committed
+    });
+    // The chain query climbs the full ladder — wide reads execute a single
+    // hybrid fetch per pass and structurally cannot accumulate restarts,
+    // but this query's L0→targeted→hybrid→bridge round structure gives 4
+    // lock acquisitions per pass, each a restart opportunity.
+    let query = json!({"query": "What award did Alice's quartet win?", "as_of": "2026-06-01", "top_k": 6,
+        "include_abstained_passages": true, "adaptive": true, "include_execution_trace": true});
+    let mut saw_fallback = false;
+    for _ in 0..60 {
+        let (st, resp) = post(&rest, "/v1/search", "key-alpha", query.clone());
+        assert_eq!(st, 200, "{resp}");
+        let steps = resp["execution"]["steps"].as_array().cloned().unwrap_or_default();
+        if steps.iter().any(|s| s["reason"].as_str() == Some("concurrent_mutation_fallback")) {
+            saw_fallback = true;
+            break;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let committed = writer.join().expect("writer joins");
+    assert!(saw_fallback, "sustained mutation eventually exhausts restarts and fires the honest fallback (writer committed {committed})");
+    // Calm reads on the final generation: the fallback must NOT have been
+    // cached — the first calm read recomputes the full adaptive ladder and
+    // the repeat serves exactly that, never the degraded trace.
+    let mut full_ladder_seen = false;
+    for _ in 0..2 {
+        let (st, calm) = post(&rest, "/v1/search", "key-alpha", query.clone());
+        assert_eq!(st, 200, "{calm}");
+        let steps = calm["execution"]["steps"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !steps.iter().any(|s| s["reason"].as_str() == Some("concurrent_mutation_fallback")),
+            "a cached fallback must never surface on a calm generation: {steps:?}"
+        );
+        if steps.len() > 1 {
+            full_ladder_seen = true;
+        }
+    }
+    assert!(full_ladder_seen, "calm reads execute the real multi-round ladder: qcache was never poisoned");
 }

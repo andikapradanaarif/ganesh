@@ -223,6 +223,8 @@ struct QDelta {
     ingest_ms: f64,
     peak_rss_kb: u64,
     tier_counts: std::collections::HashMap<String, usize>,
+    pass1_tier_counts: std::collections::HashMap<String, usize>,
+    consolidated_tier_counts: std::collections::HashMap<String, usize>,
     l4_candidates_total: usize,
     l4_passages_selected_total: usize,
 }
@@ -644,11 +646,19 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
     let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
     let t = Instant::now();
     d.attempted = 1;
-    let resp = benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
-        .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
-        .ok()
-        .and_then(|r| r.into_json::<Value>().ok())
-        .unwrap_or(json!({"status": "error"}));
+    // H13: retrieval-only runs with an explicit --search-mode adaptive
+    // genuinely execute adaptive retrieval as the Mode-1 measurement; the
+    // strict legacy default stays bit-identical.
+    let retrieval_only_adaptive = m2.reader.is_none() && m2.search_adaptive;
+    let resp = if retrieval_only_adaptive {
+        benchutil::search_soft_m2(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), false, true, m2.max_tier.as_deref())
+    } else {
+        benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
+            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
+            .ok()
+            .and_then(|r| r.into_json::<Value>().ok())
+            .unwrap_or(json!({"status": "error"}))
+    };
     d.lat.push(t.elapsed().as_secs_f64() * 1000.0);
 
     // Keep the measured Mode-1 retrieval strict; the reader arm alone
@@ -661,6 +671,7 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
     if let Some(exec) = reader_resp.get("execution") {
         let tier = exec["tier_executed"].as_str().unwrap_or("?");
         *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+        *d.pass1_tier_counts.entry(tier.to_string()).or_insert(0) += 1;
         d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
         d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
     }
@@ -816,6 +827,7 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
             if let Some(exec) = retr.resp["execution"].as_object() {
                 if let Some(tier) = exec["tier_executed"].as_str() {
                     *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+                    *d.consolidated_tier_counts.entry(tier.to_string()).or_insert(0) += 1;
                     d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
                     d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
                 }
@@ -1144,12 +1156,20 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     // ---- Deterministic ordered reduction: strict selection order.
     let mut qrows: Vec<Value> = Vec::new();
     let mut tier_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut pass1_tier_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut consolidated_tier_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut l4_candidates_total = 0usize;
     let mut l4_passages_selected_total = 0usize;
     for (qi, &di) in selection.iter().enumerate() {
         let d = results.remove(&qi).expect("every selected question produced a delta");
         for (tier, n) in d.tier_counts.iter() {
             *tier_counts.entry(tier.clone()).or_insert(0) += n;
+        }
+        for (tier, n) in d.pass1_tier_counts.iter() {
+            *pass1_tier_counts.entry(tier.clone()).or_insert(0) += n;
+        }
+        for (tier, n) in d.consolidated_tier_counts.iter() {
+            *consolidated_tier_counts.entry(tier.clone()).or_insert(0) += n;
         }
         l4_candidates_total += d.l4_candidates_total;
         l4_passages_selected_total += d.l4_passages_selected_total;
@@ -1257,9 +1277,13 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
         report["aggregate"]["search_mode"] = json!("adaptive");
         report["aggregate"]["max_tier"] = json!(m2.max_tier);
         report["aggregate"]["tier_counts"] = json!(tier_counts);
+        report["aggregate"]["pass1_tier_counts"] = json!(pass1_tier_counts);
+        report["aggregate"]["consolidated_tier_counts"] = json!(consolidated_tier_counts);
         report["aggregate"]["l4_candidates_total"] = json!(l4_candidates_total);
         report["aggregate"]["l4_passages_selected_total"] = json!(l4_passages_selected_total);
     }
+    report["aggregate"]["requested_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
+    report["aggregate"]["executed_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }

@@ -943,7 +943,7 @@ fn temporal_window_never_certifies_ambiguous_lexical_tie() {
         "alpha beta",
     );
     let resp = resp_with_top1("r1#p1");
-    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets);
+    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets, &[], &std::collections::HashSet::new());
     assert_eq!(verdict, Err("ambiguous_margin".to_string()), "in-window tie escalates: {verdict:?}");
     // Positive control: the rival falls OUTSIDE the window — the in-window
     // top-1 is uniquely preferred and temporal corroboration certifies.
@@ -951,11 +951,11 @@ fn temporal_window_never_certifies_ambiguous_lexical_tie() {
         vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2024-11-02")],
         "alpha beta",
     );
-    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets);
+    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets, &[], &std::collections::HashSet::new());
     assert_eq!(verdict, Ok(()), "unique in-window top-1 certifies: {verdict:?}");
     // And the top-1 outside the window never corroborates at all.
     let resp_out = resp_with_top1("r1#p2");
-    let verdict = super::verdict::l1_corroboration(&view, &resp_out, Some(&window), &no_targets);
+    let verdict = super::verdict::l1_corroboration(&view, &resp_out, Some(&window), &no_targets, &[], &std::collections::HashSet::new());
     assert_eq!(verdict, Err("no_targeted_corroboration".to_string()), "out-of-window top-1 never corroborates: {verdict:?}");
 }
 // ---------------------------------------------------------------
@@ -994,4 +994,361 @@ fn capped_snapshot_evaluation_honors_max_tier() {
         assert_eq!(trace.tier_executed, ExecutionTier::L3, "cap {cap:?} falls back at exactly L3: {trace:?}");
         assert_eq!(trace.max_tier, Some(cap));
     }
+}
+// ---------------------------------------------------------------
+// R1/H1: restart() resets only generation-dependent state — the query
+// embedding and semantic plan (generation-independent preparation) survive,
+// while views, steps, snapshots and counters reset.
+// ---------------------------------------------------------------
+#[test]
+fn restart_preserves_generation_independent_prep() {
+    let cfg = cfg_soft_wide();
+    let mut driver = AdaptiveDriver::new("What kinds of things does Alice enjoy?", "2026-06-01", 14, &cfg, ExecutionTier::L4);
+    let fake_vec = vec![0.1f32, 0.2, 0.3];
+    let plan = plan::plan_query_with_embedding("What kinds of things does Alice enjoy?", 14, None);
+    driver.set_query_embedding_and_plan(Some(fake_vec.clone()), plan);
+    // Simulate generation-dependent accumulation: steps + a round marker.
+    let steps_before = driver.steps.len();
+    assert!(steps_before >= 2, "wide read pre-records structural skips");
+    driver.restart();
+    // Generation-dependent state is reset to a fresh driver modulo prep…
+    assert_eq!(driver.need(), AdaptiveNeed::HybridView, "wide structural skips re-derived after restart");
+    // …while the generation-independent preparation survives intact.
+    let mut probe = AdaptiveDriver::new("What kinds of things does Alice enjoy?", "2026-06-01", 14, &cfg, ExecutionTier::L4);
+    probe.set_query_embedding_and_plan(Some(fake_vec.clone()), plan);
+    assert!(!probe.needs_query_embedding(), "control: injected prep means no further embedding need");
+    assert!(!driver.needs_query_embedding(), "restart preserved the embedding — no redundant off-lock recompute: {:?}", driver.need());
+}
+// ---------------------------------------------------------------
+// R3/H4: claim-relevant L1 corroboration — a grounding fact only
+// corroborates when its predicate/object wording overlaps the query's
+// non-entity content terms. (Alice, asked_about/likes/visited) must NEVER
+// authorize L1 to answer "Where does Alice live?"; (Alice, lives_in,
+// London) positively corroborates.
+// ---------------------------------------------------------------
+fn corroboration_fixture(pred: &str, obj: &str) -> (tempfile::TempDir, Store) {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-home", "alice", "alpha", "Alice lives in London. She moved there in 2021.");
+    imp(&mut store, "r-fill", "filler", "alpha", "The weather report discusses rain and wind across the region.");
+    store.rebuild_index().expect("rebuild");
+    let (pa, ta) = passage_of(&store, "r-home");
+    write_fact(&mut store, "fact-home", "alpha", "Alice", pred, obj, None, "2025-01-01",
+        vec![support(&pa, &ta, "Alice lives in London")]);
+    (dir, store)
+}
+
+#[test]
+fn irrelevant_grounding_never_corroborates_l1() {
+    for (pred, obj) in [("asked_about", "Ben"), ("likes", "Paris"), ("visited", "Paris")] {
+        let (_dir, store) = corroboration_fixture(pred, obj);
+        let cfg = crate::search::RetrievalConfig::default();
+        let (_resp, trace) = search_adaptive(&store, "Where does Alice live?", &projects(), "2026-06-01", 3, "", &cfg, ExecutionTier::L4).expect("search");
+        let l1 = trace.steps.iter().find(|s| s.tier == ExecutionTier::L1);
+        if let Some(step) = l1 {
+            assert!(
+                !(step.outcome == ExecutionOutcome::Satisfied),
+                "({pred}, {obj}) must never satisfy L1 for a lives-in question: {:?}",
+                trace.steps
+            );
+        }
+        // The ladder climbs to the reranking tiers rather than certifying
+        // an irrelevantly-grounded hit early.
+        assert!(
+            trace.steps.iter().any(|s| matches!(s.tier, ExecutionTier::L2 | ExecutionTier::L3)),
+            "({pred}, {obj}): query escalates past L1: {:?}",
+            trace.steps
+        );
+    }
+}
+
+#[test]
+fn claim_relevant_grounding_positively_corroborates() {
+    // Deterministic corroboration-level proof: the same synthetic pool is
+    // evaluated with claim-relevant vs claim-irrelevant grounding — only
+    // the relevant fact certifies.
+    let ev = |pred: &str, obj: &str, pid: &str| crate::facts::graph_read::TargetedEvidence {
+        passage_id: pid.into(), fact_id: "f".into(), subject_entity_id: "e".into(),
+        predicate: pred.into(), object_text: obj.into(),
+    };
+    // Non-entity terms of "Where does Alice live?" minus the Alice mention.
+    let non_entity: std::collections::HashSet<String> = ["live".to_string()].into_iter().collect();
+    let targeted: std::collections::HashSet<String> = ["r1#p1".to_string()].into_iter().collect();
+    let view = temporal_test_view(vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2024-11-02")], "alpha beta");
+    let resp = resp_with_top1("r1#p1");
+    // Positive control: (Alice, lives_in, London) — predicate stems overlap
+    // the asked claim — corroborates.
+    let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted, &[ev("lives_in", "London", "r1#p1")], &non_entity);
+    assert_eq!(verdict, Ok(()), "claim-relevant grounding corroborates: {verdict:?}");
+    // Negative controls: irrelevant predicates NEVER corroborate, even
+    // though the fact physically grounds the selected passage.
+    for (pred, obj) in [("asked_about", "Ben"), ("likes", "Paris"), ("visited", "Paris")] {
+        let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted, &[ev(pred, obj, "r1#p1")], &non_entity);
+        assert_eq!(
+            verdict,
+            Err("no_targeted_corroboration".to_string()),
+            "({pred}, {obj}) never corroborates a lives-in question: {verdict:?}"
+        );
+    }
+    // Ambiguity: claim-relevant grounding on BOTH competitive head hits —
+    // escalate rather than pick a winner.
+    let targeted2: std::collections::HashSet<String> = ["r1#p1".to_string(), "r1#p2".to_string()].into_iter().collect();
+    let both = vec![ev("lives_in", "London", "r1#p1"), ev("lives_in", "Leeds", "r1#p2")];
+    let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted2, &both, &non_entity);
+    assert_eq!(verdict, Err("ambiguous_margin".to_string()), "two claim-relevant head hits escalate: {verdict:?}");
+    // But relevance disambiguates: only top1 relevant — certifies.
+    let mixed = vec![ev("lives_in", "London", "r1#p1"), ev("likes", "Paris", "r1#p2")];
+    let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted2, &mixed, &non_entity);
+    assert_eq!(verdict, Ok(()), "irrelevant rival grounding does not disambiguate against top1: {verdict:?}");
+}
+
+#[test]
+fn claim_relevance_unit() {
+    use crate::facts::graph_read::TargetedEvidence;
+    let ev = |pred: &str, obj: &str| TargetedEvidence {
+        passage_id: "p".into(), fact_id: "f".into(), subject_entity_id: "e".into(),
+        predicate: pred.into(), object_text: obj.into(),
+    };
+    let terms: std::collections::HashSet<String> = crate::search::tokenize::stemmed_tokens("Where does Alice live?")
+        .into_iter().filter(|t| t != "alic").collect();
+    assert!(super::verdict::claim_relevant(&ev("lives_in", "London"), &terms), "lives_in overlaps live");
+    assert!(!super::verdict::claim_relevant(&ev("likes", "Paris"), &terms), "likes is irrelevant");
+    assert!(!super::verdict::claim_relevant(&ev("visited", "Paris"), &terms), "visited is irrelevant");
+    assert!(!super::verdict::claim_relevant(&ev("asked_about", "Ben"), &terms), "asked_about is irrelevant");
+    // Empty non-entity terms: nothing to discriminate with — corroborates.
+    assert!(super::verdict::claim_relevant(&ev("likes", "Paris"), &std::collections::HashSet::new()));
+}
+// ---------------------------------------------------------------
+// R4/H5: eligible-slot discovery vs complete-slot materialization —
+// future / wrong-scope / retracted / broken-support crowd slots must
+// NEVER consume the discovery budgets that valid slots need. Exercised
+// through the shared graph_read machinery behind both L1 targeting and
+// L4 bridging, plus the grounded-passage seed channel.
+// ---------------------------------------------------------------
+/// Fixture: one valid (Alice, member_of, Harbor Quartet) bridge fact plus
+/// `crowd` invalid facts in the requested invalid shape, ingested before
+/// or after the valid one. Returns the store and the valid fact's passage.
+fn crowd_fixture(
+    crowd: usize,
+    shape: &str,
+    valid_first: bool,
+) -> (tempfile::TempDir, Store, String, String) {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-valid", "alice-valid", "alpha", "Alice plays cello with the Harbor Quartet. The ensemble rehearses weekly.");
+    imp(&mut store, "r-broken", "broken-evidence", "alpha", "Alice appears in a now-revoked evidence source.");
+    for i in 0..crowd {
+        imp(&mut store, &format!("r-crowd-{i}"), &format!("crowdart{i}"), "alpha",
+            &format!("Alice crowd topic number {i} discusses miscellaneous matter zzz{i}."));
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pv, tv) = passage_of(&store, "r-valid");
+    let write_valid = |store: &mut Store| {
+        write_fact_slotted(store, "fact-valid", "alpha", "", "Alice", "member_of", "Harbor Quartet", Some("Harbor Quartet"),
+            "2025-01-01", "multi", vec![support(&pv, &tv, "Alice plays cello with the Harbor Quartet")])
+    };
+    let write_crowd = |store: &mut Store, i: usize| {
+        let (pc, tc) = passage_of(store, &format!("r-crowd-{i}"));
+        let pred = format!("crowdrel{i}");
+        match shape {
+            // valid_from after as_of — invisible now
+            "future" => write_fact_slotted(store, &format!("crowd-f-{i}"), "alpha", "", "Alice", &pred, "X", None,
+                "2027-01-01", "multi", vec![support(&pc, &tc, &format!("crowd topic number {i}"))]),
+            // scope mismatch — invisible in the empty-scope read
+            "wrong-scope" => write_fact_slotted(store, &format!("crowd-w-{i}"), "alpha", "secret", "Alice", &pred, "X", None,
+                "2025-01-01", "multi", vec![support(&pc, &tc, &format!("crowd topic number {i}"))]),
+            // retracted after writing
+            "retracted" => {
+                let fid = write_fact_slotted(store, &format!("crowd-r-{i}"), "alpha", "", "Alice", &pred, "X", None,
+                    "2025-01-01", "multi", vec![support(&pc, &tc, &format!("crowd topic number {i}"))]);
+                store.conn.execute(
+                    "INSERT OR REPLACE INTO fact_retractions (fact_id, project, retracted_at, actor, reason) VALUES (?1, 'alpha', '2026-01-01T00:00:00Z', 'test', 'crowd')",
+                    params![fid],
+                ).expect("retract crowd");
+                fid
+            }
+            // broken support: backing revision is revoked — zero overlap
+            // with the eligible set at resolution time
+            "broken-support" => {
+                let (pb, tb) = passage_of(store, "r-broken");
+                write_fact_slotted(store, &format!("crowd-b-{i}"), "alpha", "", "Alice", &pred, "X", None,
+                    "2025-01-01", "multi", vec![support(&pb, &tb, "now-revoked evidence")])
+            }
+            other => panic!("unknown crowd shape {other}"),
+        }
+    };
+    if valid_first {
+        write_valid(&mut store);
+        for i in 0..crowd {
+            write_crowd(&mut store, i);
+        }
+    } else {
+        for i in 0..crowd {
+            write_crowd(&mut store, i);
+        }
+        write_valid(&mut store);
+    }
+    if shape == "broken-support" {
+        crate::store::revoke(&store, "r-broken", "alpha").expect("revoke broken evidence revision");
+    }
+    (dir, store, pv, tv)
+}
+
+fn assert_valid_slot_survives_crowd(store: &Store, pv: &str, label: &str) {
+    let alice = crate::facts::graph_read::resolve_query_entities_indexed(store, "What ensemble does Alice play with?", &projects(), 8).expect("resolve alice");
+    assert!(!alice.is_empty(), "{label}: Alice resolves");
+    // L1 channel: the targeted passage survives the crowd.
+    let (targeted, facts) = crate::facts::graph_read::effective_targeted_passages(store, &alice, &projects(), "2026-06-01", "", 16).expect("targeted");
+    assert!(
+        targeted.iter().any(|p| p == pv),
+        "{label}: valid targeted passage never crowded out of L1 discovery: {targeted:?}"
+    );
+    assert!(
+        facts.iter().any(|f| f.predicate == "member_of"),
+        "{label}: valid bridge fact survives resolution"
+    );
+    // L4 channel: the bridge graph surfaces the object entity as a seed.
+    let object_injected = facts.iter().any(|f| f.predicate == "member_of" && f.object_entity_id.is_some());
+    assert!(object_injected, "{label}: object entity available for L4 expansion");
+    // Grounded-passage seed channel: the valid fact's object entity is
+    // injected from its grounding passage.
+    let grounded = crate::facts::graph_read::entities_grounded_in_passages(store, &[pv.to_string()], &projects(), "2026-06-01", "").expect("grounded");
+    assert!(
+        !grounded.is_empty(),
+        "{label}: valid fact injects its object entity through entities_grounded_in_passages"
+    );
+}
+
+#[test]
+fn invalid_slots_never_crowd_out_valid_discovery() {
+    for shape in ["future", "wrong-scope", "retracted", "broken-support"] {
+        for crowd in [23usize, 24, 25] {
+            for valid_first in [false, true] {
+                let (_dir, store, pv, _tv) = crowd_fixture(crowd, shape, valid_first);
+                let order = if valid_first { "valid-first" } else { "valid-last" };
+                assert_valid_slot_survives_crowd(&store, &pv, &format!("{shape}/{crowd}/{order}"));
+            }
+        }
+    }
+}
+// ---------------------------------------------------------------
+// R5/H6: targeted-only candidates survive escalation — when the hybrid
+// fetch surfaces nothing at all, the evidence the graph knows about is
+// still what L2/L3 evaluate, at every width and cap.
+// ---------------------------------------------------------------
+fn targeted_only_fixture() -> (tempfile::TempDir, Store, String) {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-tx", "tx-1", "alpha", "She won the Pacific Chamber Prize in Portland. The ceremony took place in June.");
+    store.rebuild_index().expect("rebuild");
+    let (p1, t1) = passage_of(&store, "r-tx");
+    write_fact(&mut store, "fact-tx", "alpha", "Alice", "won_award", "Pacific Chamber Prize", Some("Pacific Chamber Prize"), "2025-01-01",
+        vec![support(&p1, &t1, "She won the Pacific Chamber Prize in Portland")]);
+    store.rebuild_index().expect("rebuild");
+    (dir, store, p1)
+}
+
+#[test]
+fn targeted_only_evidence_survives_escalation_all_widths() {
+    // Zero lexical overlap ("trophy"/"receive" appear nowhere in the
+    // corpus): the hybrid fetch is empty and only entity targeting can
+    // produce evidence. The (won_award) fact is claim-irrelevant to the
+    // trophy/receive phrasing, so narrow reads genuinely ESCALATE past L1
+    // — exactly the preservation scenario.
+    for top_k in [1usize, 3, 6] {
+        for max_tier in [ExecutionTier::L2, ExecutionTier::L4] {
+            let (_dir, store, p1) = targeted_only_fixture();
+            let cfg = cfg_soft_wide();
+            let (resp, trace) = run(&store, "Which trophy did Alice receive?", top_k, &cfg, max_tier);
+            let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+            assert!(
+                ids.contains(&p1.as_str()),
+                "top_k={top_k} cap={max_tier:?}: targeted-only grounded passage survives escalation into the hybrid evaluation: ids {ids:?} status {:?} steps {:?}",
+                resp.status, trace.steps
+            );
+        }
+        // L1 cap control: the grounded evidence still terminates honestly.
+        let (_dir, store, p1) = targeted_only_fixture();
+        let cfg = cfg_soft_wide();
+        let (resp, _trace) = run(&store, "Which trophy did Alice receive?", top_k, &cfg, ExecutionTier::L1);
+        let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+        assert!(ids.contains(&p1.as_str()), "top_k={top_k} cap=L1 control retains the passage: {ids:?}");
+    }
+}
+// ---------------------------------------------------------------
+// R7/H8: entity resolution is an indexed PK probe — never a full-project
+// LOWER(canonical_name) scan. EXPLAIN proves the query shape uses the
+// primary key; the scaling probe proves flat work at 100 vs 10,000
+// unrelated entities.
+// ---------------------------------------------------------------
+fn scale_fixture(scale: usize) -> (tempfile::TempDir, Store) {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-sc", "sc", "alpha", "Alice lives in Paris. She moved there in spring.");
+    store.rebuild_index().expect("rebuild");
+    let (pa, ta) = passage_of(&store, "r-sc");
+    write_fact(&mut store, "fact-sc", "alpha", "Alice", "lives_in", "Paris", Some("Paris"), "2025-01-01",
+        vec![support(&pa, &ta, "Alice lives in Paris")]);
+    for i in 0..scale {
+        store.conn.execute(
+            "INSERT OR IGNORE INTO entities (entity_id, project, canonical_name, entity_kind) VALUES (?1, 'alpha', ?2, 'other')",
+            params![format!("ent-scale-{i:06}"), format!("zz unrelated entity {i:06}")],
+        ).unwrap();
+    }
+    (dir, store)
+}
+
+fn min_resolution_micros(store: &Store, reps: usize) -> u128 {
+    // Best-case (minimum) sampling: contention on shared CI machines can
+    // only INFLATE a measurement, never shrink it, so the minimum across
+    // reps is the noise-robust estimator of true indexed-probe cost — and
+    // an algorithmic scan is slower even in its best case, so the scaling
+    // signal survives at full strength.
+    let mut best = u128::MAX;
+    for _ in 0..reps {
+        let start = std::time::Instant::now();
+        let out = crate::facts::graph_read::resolve_query_entities_indexed(store, "Where does Alice live?", &projects(), 8).expect("resolve");
+        best = best.min(start.elapsed().as_micros());
+        assert_eq!(out.len(), 1, "Alice resolves among the crowd");
+    }
+    best
+}
+
+
+#[test]
+fn entity_resolution_is_indexed_and_flat_at_scale() {
+    // EXPLAIN QUERY PLAN: the implementation's exact lookup shape — a bare
+    // entity_id IN probe with project enforced in Rust — must be a SEARCH
+    // over the entities primary key, never a project-led index scan. The
+    // wide 9-value IN list matters: with several parameter values SQLite's
+    // planner is tempted to probe idx_entities_project (project=?) instead,
+    // which scans the ENTIRE same-project partition — the failure this
+    // regression test exists to pin. Explained against the LARGE fixture,
+    // since the planner's choice is cost-dependent.
+    {
+        let (_dexp, large_exp) = scale_fixture(10_000);
+        let mut stmt = large_exp.conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT entity_id, project FROM entities WHERE entity_id IN ('a','b','c','d','e','f','g','h','i') ORDER BY entity_id"
+        ).expect("explain prepares");
+        let rows = stmt.query_map([], |row| row.get::<_, String>(3)).expect("explain runs");
+        let plan: Vec<String> = rows.map(|r| r.expect("row")).collect();
+        let joined = plan.join(" | ");
+        assert!(
+            !plan.iter().any(|p| p.contains("SCAN") && p.contains("entities")),
+            "entity lookup never scans the entities table: {joined}"
+        );
+        assert!(
+            !joined.contains("idx_entities_project"),
+            "entity lookup never leads with the project partition index: {joined}"
+        );
+        assert!(joined.contains("SEARCH"), "indexed PK probe in use: {joined}");
+    }
+
+    // Scaling probe: best-case work at 100 vs 10,000 unrelated entities —
+    // flat within noise for an indexed probe, ~100x for a scan. The 8x
+    // margin is huge signal yet robust to slow shared CI machines.
+    let (_d1, small) = scale_fixture(100);
+    let (_d2, large) = scale_fixture(10_000);
+    let small_us = min_resolution_micros(&small, 21);
+    let large_us = min_resolution_micros(&large, 21);
+    assert!(
+        large_us <= small_us.max(500) * 8,
+        "resolution work is flat at scale (100: {small_us}us vs 10,000: {large_us}us)"
+    );
 }

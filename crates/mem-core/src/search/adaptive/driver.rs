@@ -48,6 +48,11 @@ pub struct AdaptiveDriver {
     l1_matched_entities: Vec<String>,
     /// Eligible passages grounded by effective entity facts at L1.
     l1_targeted_pids: HashSet<String>,
+    /// H4: typed claim evidence behind every targeted hit — corroboration
+    /// is only meaningful when the grounding fact is even ABOUT the asked
+    /// claim, judged by overlap with the query's non-entity content terms.
+    pub(crate) l1_targeted_evidence: Vec<crate::facts::graph_read::TargetedEvidence>,
+    pub(crate) l1_non_entity_terms: std::collections::HashSet<String>,
 }
 
 impl AdaptiveDriver {
@@ -81,6 +86,8 @@ impl AdaptiveDriver {
             pending_targeted: Vec::new(),
             l1_matched_entities: Vec::new(),
             l1_targeted_pids: HashSet::new(),
+            l1_targeted_evidence: Vec::new(),
+            l1_non_entity_terms: std::collections::HashSet::new(),
         };
         // K11a: wide reads can never satisfy L0/L1 (narrow-only tiers) —
         // record the structural skips up front and start directly at the
@@ -96,12 +103,20 @@ impl AdaptiveDriver {
         driver
     }
 
-    /// Full reset after a store-generation mismatch: every accumulated
-    /// snapshot belongs to the old generation and must never mix with the
-    /// new one. Structural fast-path skips are re-derived by `new`.
+    /// Reset generation-dependent retrieval state after a store-generation
+    /// mismatch: every accumulated snapshot belongs to the old generation
+    /// and must never mix with the new one. The query embedding and semantic
+    /// plan are generation-INDEPENDENT preparation (they depend only on the
+    /// query text) and survive the restart — recomputing them would repeat
+    /// ONNX inference the caller already paid off-lock. Structural fast-path
+    /// skips are re-derived by `new`.
     pub fn restart(&mut self) {
+        let qvec = self.qvec.take();
+        let qplan = self.qplan.take();
         let fresh = AdaptiveDriver::new(&self.query, &self.as_of, self.top_k, &self.cfg, self.max_tier);
         *self = fresh;
+        self.qvec = qvec;
+        self.qplan = qplan;
     }
 
     pub fn need(&self) -> AdaptiveNeed {
@@ -194,10 +209,34 @@ impl AdaptiveDriver {
                 let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
                 // Indexed entity resolution + bounded effective-truth read —
                 // the single graph_read owner, zero ad-hoc visibility SQL.
-                let seeds = graph_read::resolve_query_entities_indexed(store, &self.query, projects, 8)?;
+                let detailed = graph_read::resolve_query_entities_detailed(store, &self.query, projects, 8)?;
+                let seeds: Vec<String> = {
+                    let mut v: Vec<String> = Vec::new();
+                    for (eid, _) in &detailed {
+                        if !v.contains(eid) {
+                            v.push(eid.clone());
+                        }
+                    }
+                    v
+                };
                 self.l1_matched_entities = seeds.clone();
-                let (targeted, _facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+                // H4: the query's non-entity stemmed content terms — the
+                // claim being asked ABOUT the entities. Stemmed tokens of
+                // every matched entity mention are subtracted, so "Where
+                // does Alice live?" reduces to {live} and a (Alice, likes,
+                // Paris) grounding can never corroborate it.
+                let all_terms: std::collections::HashSet<String> =
+                    crate::search::tokenize::stemmed_tokens(&self.query).into_iter().collect();
+                let mut mention_terms: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for (_, phrase_norm) in &detailed {
+                    for t in crate::search::tokenize::stemmed_tokens(phrase_norm) {
+                        mention_terms.insert(t);
+                    }
+                }
+                self.l1_non_entity_terms = all_terms.difference(&mention_terms).cloned().collect();
+                let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
                 self.l1_targeted_pids = targeted.iter().cloned().collect();
+                self.l1_targeted_evidence = graph_read::targeted_evidence_for(&facts);
                 match self.lexical_view.as_mut() {
                     Some(view) => append_candidates(store, view, targeted, &eligible)?,
                     None => {
@@ -238,6 +277,48 @@ impl AdaptiveDriver {
                 };
                 let view = CorpusView::fetch_with_temporal(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
                 self.hybrid_view = view;
+                // H6: a completely empty hybrid fetch must never strand
+                // targeted-only grounded evidence — when neither retriever
+                // surfaces the passages the graph knows answer the query,
+                // the hybrid view is BUILT from that evidence so strict
+                // acceptance remains free to abstain on the real text.
+                if self.hybrid_view.is_none() {
+                    let mut targeted_pids: Vec<String> = Vec::new();
+                    if let Some(lex) = self.lexical_view.as_ref() {
+                        for c in &lex.candidates {
+                            if self.l1_targeted_pids.contains(&c.passage_id) && !targeted_pids.contains(&c.passage_id) {
+                                targeted_pids.push(c.passage_id.clone());
+                            }
+                        }
+                    }
+                    for p in &self.pending_targeted {
+                        if !targeted_pids.contains(p) {
+                            targeted_pids.push(p.clone());
+                        }
+                    }
+                    if targeted_pids.is_empty() && self.top_k > 3 {
+                        // Wide reads skipped L1 up front: run the bounded
+                        // targeted entity lookup now as a zero-cost fallback
+                        // (empty on ordinary queries where hybrid fetch is
+                        // non-empty and this whole branch never runs).
+                        let seeds = graph_read::resolve_query_entities_indexed(store, &self.query, projects, 8)?;
+                        if !seeds.is_empty() {
+                            let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+                            for p in &targeted {
+                                self.l1_targeted_pids.insert(p.clone());
+                            }
+                            self.l1_targeted_evidence = graph_read::targeted_evidence_for(&facts);
+                            targeted_pids = targeted;
+                        }
+                    }
+                    if !targeted_pids.is_empty() {
+                        let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+                        let built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan)?;
+                        if !built.candidates.is_empty() {
+                            self.hybrid_view = Some(built);
+                        }
+                    }
+                }
                 // L1 targeted hits join the hybrid pool (spec 2.3), even
                 // when the lexical pool was empty and they never merged.
                 if !self.pending_targeted.is_empty() {
@@ -391,7 +472,14 @@ impl AdaptiveDriver {
         // K1: L1 never certifies an unchanged ambiguous lexical pool. Real
         // corroboration — an in-window temporal hit or an effective entity-
         // grounded fact confirming the selected passage — is mandatory.
-        let corroboration = l1_corroboration(view, &resp, temporal_window.as_ref(), &self.l1_targeted_pids);
+        let corroboration = l1_corroboration(
+            view,
+            &resp,
+            temporal_window.as_ref(),
+            &self.l1_targeted_pids,
+            &self.l1_targeted_evidence,
+            &self.l1_non_entity_terms,
+        );
         let satisfied = corroboration.is_ok()
             && strong_hit
             && resp.status != "conflicting_evidence"
@@ -444,9 +532,32 @@ impl AdaptiveDriver {
             self.finish(ExecutionTier::L2, resp);
             return false;
         }
-        // BM25+dense consensus: the fused #1 sits in the top-2 of BOTH
-        // retrievers. bm_rank/dense_rank are 0-indexed; top-2 means <= 1.
-        let consensus = view.candidates.first().is_some_and(|c| c.bm_rank <= 1 && c.dense_rank.is_some_and(|r| r <= 1));
+        // BM25+dense consensus, evaluated against the ACTUALLY SELECTED
+        // top-1 passage — never blindly against the first pool row, which
+        // fusion ordering may not even surface.
+        let selected = resp
+            .passages
+            .first()
+            .and_then(|p| view.candidates.iter().find(|c| c.passage_id == p.passage_id));
+        let consensus = if self.top_k > 3 {
+            // Wide reads: the acceptance gate already constrains what may
+            // certify; both-retriever top-2 agreement on the selected
+            // passage is the consensus bar.
+            selected.is_some_and(|c| c.bm_rank <= 1 && c.dense_rank.is_some_and(|r| r <= 1))
+        } else {
+            // Narrow reads demand STRICT #1 agreement in both retrievers
+            // AND genuine margin separation — either a singleton pool or
+            // the same lexical dominance bar L0 uses — so a competitive
+            // two-candidate pool (the "Node.js guide" vs "Ryan Dahl created
+            // Node.js" shape) always escalates to the L3 cross-encoder
+            // instead of being certified by ordinal agreement alone.
+            let strict_top = selected.is_some_and(|c| c.bm_rank == 0 && c.dense_rank == Some(0));
+            strict_top && {
+                let mut lexical: Vec<&crate::search::CandidateRow> = view.candidates.iter().filter(|c| c.lexically_matched).collect();
+                lexical.sort_by_key(|r| r.bm_rank);
+                lexical.len() <= 1 || lexical[0].score <= lexical[1].score / 0.70
+            }
+        };
         let strict_ok = resp.status == "ok";
         let satisfied = consensus
             && debug.idf_union_coverage >= 0.85

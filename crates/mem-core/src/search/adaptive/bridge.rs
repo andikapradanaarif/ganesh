@@ -211,23 +211,25 @@ pub(crate) fn build_corpus_view_from_passages(
 /// Batched passage→revision lookup (M4): one `WHERE id IN (...)` query per
 /// chunk instead of a per-passage SQL loop — the same bounded batching the
 /// rest of the module already uses for hydration.
-fn batch_revisions(store: &Store, pids: &[String]) -> std::collections::HashMap<String, String> {
+fn batch_revisions(store: &Store, pids: &[String]) -> Result<std::collections::HashMap<String, String>, StoreError> {
     let mut out = std::collections::HashMap::new();
     for chunk in pids.chunks(300) {
         let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!("SELECT id, revision FROM passages WHERE id IN ({marks})");
-        if let Ok(mut stmt) = store.conn.prepare(&sql) {
-            let params: Vec<&dyn rusqlite::types::ToSql> = chunk.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
-            if let Ok(rows) = stmt.query_map(params.as_slice(), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    out.insert(row.0, row.1);
-                }
-            }
+        // Constant SQL over the fixed schema — a prepare or execution
+        // failure here is genuine storage corruption, never caller shape:
+        // propagate it rather than silently degrading bridge priority.
+        let mut stmt = store.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::types::ToSql> = chunk.iter().map(|p| p as &dyn rusqlite::types::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let row = row?;
+            out.insert(row.0, row.1);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Bridge A (structured entity/fact/edge expansion through
@@ -298,7 +300,7 @@ pub(crate) fn bridge_passages(
             }
             v
         };
-        let revmap = batch_revisions(store, &all_fpids);
+        let revmap = batch_revisions(store, &all_fpids)?;
         let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
         let top3_set: HashSet<&str> = top3_ids.iter().map(String::as_str).collect();
         let top3_rev_set: &HashSet<String> = &top3_revs;
@@ -348,34 +350,36 @@ pub(crate) fn bridge_passages(
         let entq = entity_terms.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
         let unq = uncovered.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
         let q = format!("({entq}) AND ({unq})");
-        if let Ok(mut stmt) = store.conn.prepare(
+        // Terms arrive pre-quoted with embedded quotes stripped, so the
+        // MATCH expression is well-formed by construction — any failure
+        // here is real storage corruption, propagated, never swallowed.
+        let mut stmt = store.conn.prepare(
             "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
              JOIN passages p ON p.id = f.passage_id
              WHERE passages_fts MATCH ?1
              ORDER BY score ASC, f.passage_id ASC
              LIMIT 40",
-        ) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![q], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, String>(2)?))
-            }) {
-                let mut cross: Vec<String> = Vec::new();
-                let mut same: Vec<String> = Vec::new();
-                for row in rows.flatten() {
-                    if !eligible.contains_key(&row.2) {
-                        continue;
-                    }
-                    if top3_revs.contains(&row.2) {
-                        same.push(row.0);
-                    } else {
-                        cross.push(row.0);
-                    }
-                }
-                // Cross-session bridges outrank same-session reinforcement.
-                for pid in cross.into_iter().chain(same) {
-                    if !tagged.iter().any(|(p, _)| p == &pid) {
-                        tagged.push((pid, 0));
-                    }
-                }
+        )?;
+        let rows = stmt.query_map(rusqlite::params![q], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut cross: Vec<String> = Vec::new();
+        let mut same: Vec<String> = Vec::new();
+        for row in rows {
+            let row = row?;
+            if !eligible.contains_key(&row.2) {
+                continue;
+            }
+            if top3_revs.contains(&row.2) {
+                same.push(row.0);
+            } else {
+                cross.push(row.0);
+            }
+        }
+        // Cross-session bridges outrank same-session reinforcement.
+        for pid in cross.into_iter().chain(same) {
+            if !tagged.iter().any(|(p, _)| p == &pid) {
+                tagged.push((pid, 0));
             }
         }
     }
@@ -388,19 +392,18 @@ pub(crate) fn bridge_passages(
              WHERE pe.entity IN ({marks}) GROUP BY pe.passage_id
              HAVING shared >= 2 ORDER BY shared DESC, pe.passage_id ASC LIMIT 40"
         );
-        if let Ok(mut stmt) = store.conn.prepare(&sql) {
-            let params: Vec<&dyn rusqlite::types::ToSql> = entity_terms.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
-            if let Ok(rows) = stmt.query_map(params.as_slice(), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(2)?))
-            }) {
-                for row in rows.flatten() {
-                    if !eligible.contains_key(&row.1) || top3_revs.contains(&row.1) {
-                        continue;
-                    }
-                    if !tagged.iter().any(|(p, _)| p == &row.0) {
-                        tagged.push((row.0, 0));
-                    }
-                }
+        let mut stmt = store.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::types::ToSql> = entity_terms.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            let row = row?;
+            if !eligible.contains_key(&row.1) || top3_revs.contains(&row.1) {
+                continue;
+            }
+            if !tagged.iter().any(|(p, _)| p == &row.0) {
+                tagged.push((row.0, 0));
             }
         }
     }
@@ -411,7 +414,7 @@ pub(crate) fn bridge_passages(
         .map(|v| v.candidates.iter().map(|c| c.passage_id.clone()).collect())
         .unwrap_or_default();
     let tagged_pids: Vec<String> = tagged.iter().map(|(p, _)| p.clone()).collect();
-    let final_revs = batch_revisions(store, &tagged_pids);
+    let final_revs = batch_revisions(store, &tagged_pids)?;
     let mut out: Vec<String> = Vec::new();
     for (pid, _) in tagged {
         if out.len() >= 12 {

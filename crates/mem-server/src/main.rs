@@ -472,6 +472,11 @@ async fn search_handler(
             let mut restarts = 0usize;
             let mut cache_checked = false;
             let mut fetch_scope = scope.clone();
+            // Generation-independent query preparation (embedding + semantic
+            // plan) is computed OFF the store lock at most ONCE per request
+            // and reused by both the driver's hybrid fetch and the rare
+            // restart-exhaustion fallback — never recomputed per round.
+            let mut prep: Option<(Option<Vec<f32>>, mem_core::search::plan::QueryPlan)> = None;
             loop {
                 if driver.need() == AdaptiveNeed::Done {
                     break;
@@ -480,25 +485,18 @@ async fn search_handler(
                 // OFF the store lock, exactly like the legacy fetch path:
                 // plan_query_with_embedding may initialize cold exemplar
                 // centroids (ONNX inference over 30 exemplars) and must never
-                // serialize against the store.
-                if driver.needs_query_embedding() {
+                // serialize against the store. Computed at most once per
+                // request: the mutation-pressure fallback reuses the same
+                // generation-independent inputs.
+                if prep.is_none() && (driver.needs_query_embedding() || restarts >= 1) {
                     let qvec = mem_core::embed::embed_query(&query);
                     let plan = mem_core::search::plan::plan_query_with_embedding(&query, driver.top_k(), qvec.as_deref());
-                    driver.set_query_embedding_and_plan(qvec, plan);
+                    prep = Some((qvec, plan));
                 }
-                // Mutation-pressure fallback inputs are computed OFF-LOCK:
-                // the embedding is generation-independent, so precomputing
-                // it before the acquisition keeps zero ONNX under lock even
-                // on the rare restart-exhaustion path.
-                let pressure_qvec = if restarts >= 1 { mem_core::embed::embed_query(&query) } else { None };
-                // The fallback plan is generation-independent too: compute
-                // it OFF-LOCK so cold centroid initialization can never run
-                // under the store lock even on the exhaustion path.
-                let pressure_plan = if restarts >= 1 {
-                    Some(mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), pressure_qvec.as_deref()))
-                } else {
-                    None
-                };
+                if driver.needs_query_embedding() {
+                    let (qvec, plan) = prep.as_ref().expect("prep computed when the driver needs it");
+                    driver.set_query_embedding_and_plan(qvec.clone(), *plan);
+                }
                 {
                     let guard = lock_store(&state2)?;
                     let live_token = guard.storage_version_token();
@@ -515,6 +513,15 @@ async fn search_handler(
                         // authoritative cache check: exactly one counted
                         // lookup per generation actually recomputed.
                         cache_checked = false;
+                        // If the restart reset the driver to a state that
+                        // still needs off-lock preparation (the embedding was
+                        // never computed, e.g. a narrow query restarted before
+                        // reaching the hybrid tier), go back to the off-lock
+                        // prep step instead of fetching without it. The lock
+                        // guard drops here, so no work happens under it.
+                        if driver.needs_query_embedding() {
+                            continue;
+                        }
                     }
                     if live_token != token && restarts >= 3 {
                         // Restart exhaustion (K5): NEVER evaluate over a
@@ -532,8 +539,8 @@ async fn search_handler(
                         if let Some(cached) = state2.qcache.get(&cache_key) {
                             return Ok(cached);
                         }
-                        let qvec = pressure_qvec.or_else(|| mem_core::embed::embed_query(&query));
-                        let plan = pressure_plan.unwrap_or_else(|| {
+                        let qvec = prep.as_ref().and_then(|(q, _)| q.clone()).or_else(|| mem_core::embed::embed_query(&query));
+                        let plan = prep.map(|(_, p)| p).unwrap_or_else(|| {
                             mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), qvec.as_deref())
                         });
                         // Honor the caller's max_tier cap (M3): a cap below
@@ -576,11 +583,11 @@ async fn search_handler(
                                 resp
                             }
                         };
-                        if let Ok(g2) = lock_store(&state2) {
-                            if g2.storage_version_token() == token {
-                                state2.qcache.insert(cache_key, out.clone());
-                            }
-                        }
+                        // H10: the degraded fallback response is NEVER
+                        // inserted into qcache — caching a
+                        // concurrent_mutation_fallback would poison normal
+                        // adaptive serving for every later calm reader of
+                        // this generation.
                         return Ok(out);
                     }
                     if !cache_checked {

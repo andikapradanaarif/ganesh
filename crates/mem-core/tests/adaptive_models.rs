@@ -12,13 +12,22 @@ use mem_core::types::{ExecutionTier, ManifestEntry};
 
 fn configure_local_models() -> bool {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
-    std::env::set_var("MEM_EMBEDDER_MODEL_DIR", format!("{root}/embedder-model"));
-    std::env::set_var("MEM_RERANKER_MODEL_DIR", format!("{root}/reranker-model"));
-    std::env::set_var("MEM_QA_VERIFIER_MODEL_DIR", format!("{root}/qa-verifier-model"));
-    std::path::Path::new(&format!("{root}/embedder-model/model-int8.onnx")).exists()
-        && std::path::Path::new(&format!("{root}/reranker-model/model-int8.onnx")).exists()
-        && mem_core::embed::available()
-        && mem_core::rerank::available()
+    // H15: honor explicitly configured env dirs — when the operator points
+    // a model dir at /nonexistent the scenario must skip cleanly instead
+    // of overriding the operator's configuration with the fixture default.
+    let configured = |suffix: &str, dir: &str| -> bool {
+        match mem_brand::env_var(suffix) {
+            Ok(v) if !v.is_empty() => std::path::Path::new(&v).join("model-int8.onnx").exists(),
+            _ => {
+                std::env::set_var(format!("MEM_{suffix}"), format!("{root}/{dir}"));
+                std::path::Path::new(&format!("{root}/{dir}/model-int8.onnx")).exists()
+            }
+        }
+    };
+    let weights = configured("EMBEDDER_MODEL_DIR", "embedder-model")
+        && configured("RERANKER_MODEL_DIR", "reranker-model")
+        && configured("QA_VERIFIER_MODEL_DIR", "qa-verifier-model");
+    weights && mem_core::embed::available() && mem_core::rerank::available()
 }
 
 fn entry(revision: &str, article: &str, text: &str) -> ManifestEntry {
@@ -206,4 +215,188 @@ fn adversarial_lexical_decoy_never_certifies_at_l1() {
         );
     }
     let _ = trace2;
+}
+// -------------------------------------------------------------------
+// H16: 7-case narrow strict-query adversarial suite. Every fixture pairs
+// the correct answer passage with a competitive distractor so the fused
+// pool is a genuine two-candidate race — ordinal retriever agreement
+// alone must never certify these at L2. Adaptive must escalate to the L3
+// cross-encoder and return exactly what the legacy L3 pipeline returns.
+// -------------------------------------------------------------------
+fn assert_adaptive_matches_legacy_l3(
+    store: &Store,
+    label: &str,
+    query: &str,
+    cfg: &RetrievalConfig,
+    as_of: &str,
+) {
+    let legacy = mem_core::search::search_full(store, query, &projects(), as_of, 3, "", cfg).expect("legacy search");
+    let (adaptive, trace) = search_adaptive(store, query, &projects(), as_of, 3, "", cfg, ExecutionTier::L4).expect("adaptive search");
+    let pids = |r: &mem_core::types::SearchResponse| {
+        r.passages.iter().map(|p| p.passage_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        adaptive.status, legacy.status,
+        "{label}: adaptive status matches legacy L3 (legacy {:?} vs adaptive {:?})",
+        legacy.status, adaptive.status
+    );
+    assert_eq!(
+        pids(&adaptive), pids(&legacy),
+        "{label}: adaptive passages match legacy L3 exactly (legacy {:?} vs adaptive {:?}; trace {:?})",
+        pids(&legacy), pids(&adaptive), trace.steps
+    );
+}
+
+#[test]
+fn narrow_adversarial_seven_of_seven_match_legacy_l3() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let cfg = RetrievalConfig::default();
+
+    // Case 1: "Where does Alice live?" — correct answer vs flatmate guide.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("c1.db")).unwrap();
+        imp(&mut store, "c1-correct", "alice", "Alice lives in London. She moved there for work in 2021.");
+        imp(&mut store, "c1-decoy", "alice-guide", "Alice's flatmate wrote a guide about the places Alice likes to visit.");
+        store.rebuild_index().unwrap();
+        assert_adaptive_matches_legacy_l3(&store, "case1 alice-lives", "Where does Alice live?", &cfg, "2026-06-01");
+    }
+
+    // Case 2: historical distractor — Berlin superseded by London.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("c2.db")).unwrap();
+        let mut e1 = entry("c2-old", "alice-hist", "Alice lives in Berlin. She has been there since 2015.");
+        e1.effective_from = Some("2020-01-01".into());
+        e1.effective_until = Some("2022-01-01".into());
+        store.import_snapshot(&e1, "Alice lives in Berlin. She has been there since 2015.".as_bytes()).expect("import old");
+        let mut e2 = entry("c2-new", "alice-now", "Alice lives in London. She relocated from Berlin in 2022.");
+        e2.effective_from = Some("2022-01-01".into());
+        e2.supersedes = Some("c2-old".into());
+        store.import_snapshot(&e2, "Alice lives in London. She relocated from Berlin in 2022.".as_bytes()).expect("import new");
+        store.rebuild_index().unwrap();
+        assert_adaptive_matches_legacy_l3(&store, "case2 historical-distractor", "Where does Alice live?", &cfg, "2026-06-01");
+    }
+
+    // Case 3: "What is Alice's favorite color?" — teal vs color chatter.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("c3.db")).unwrap();
+        imp(&mut store, "c3-correct", "alice", "Alice's favorite color is teal. She picked it for her bike frame.");
+        imp(&mut store, "c3-decoy", "colors", "Alice talked about colors with her favorite aunt over the weekend.");
+        store.rebuild_index().unwrap();
+        assert_adaptive_matches_legacy_l3(&store, "case3 favorite-color", "What is Alice's favorite color?", &cfg, "2026-06-01");
+    }
+
+    // Case 4: "Who founded Acme?" — founder vs founding-team chatter.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("c4.db")).unwrap();
+        imp(&mut store, "c4-correct", "acme", "Priya Raman founded Acme in 2015. The company started in a small workshop.");
+        imp(&mut store, "c4-decoy", "acme-team", "The Acme founding team included early investors and the person who founded the original idea workshop.");
+        store.rebuild_index().unwrap();
+        assert_adaptive_matches_legacy_l3(&store, "case4 founded-acme", "Who founded Acme?", &cfg, "2026-06-01");
+    }
+
+    // Case 5: "Where was Alice born?" — Lisbon vs travel chatter.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("c5.db")).unwrap();
+        imp(&mut store, "c5-correct", "alice", "Alice was born in Lisbon. Her family moved away when she was six.");
+        imp(&mut store, "c5-decoy", "alice-travel", "Alice was born into a traveling family and keeps a journal of cities she visits.");
+        store.rebuild_index().unwrap();
+        assert_adaptive_matches_legacy_l3(&store, "case5 born", "Where was Alice born?", &cfg, "2026-06-01");
+    }
+
+    // Case 6: "Who created Node.js?" — the canonical competitive pair.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("c6.db")).unwrap();
+        imp(&mut store, "c6-correct", "node", "Ryan Dahl created Node.js in 2009. Node.js is a JavaScript runtime built on the V8 engine.");
+        imp(&mut store, "c6-decoy", "node-guide", "Node.js guide. Node.js is a JavaScript runtime. This guide explains Node.js modules.");
+        store.rebuild_index().unwrap();
+        assert_adaptive_matches_legacy_l3(&store, "case6 nodejs", "Who created Node.js?", &cfg, "2026-06-01");
+    }
+
+    // Case 7: "When did Alice graduate?" — year vs ceremony chatter.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("c7.db")).unwrap();
+        imp(&mut store, "c7-correct", "alice", "Alice graduated in 2018. Her degree ceremony was held in the main hall.");
+        imp(&mut store, "c7-decoy", "alice-ceremony", "Alice attended the graduate ceremony where students celebrate after they graduate.");
+        store.rebuild_index().unwrap();
+        assert_adaptive_matches_legacy_l3(&store, "case7 graduate", "When did Alice graduate?", &cfg, "2026-06-01");
+    }
+}
+// -------------------------------------------------------------------
+// H7: late-window scoring parity — the adaptive parallel-small path and
+// the legacy scoring path produce identical scores on pools of every
+// shape, including a >300-word passage whose answer sits in the trailing
+// window. End-to-end, adaptive L3 and legacy L3 rank identically.
+// -------------------------------------------------------------------
+fn long_trailing_answer_passage() -> String {
+    let filler = (0..310).map(|i| format!("fillerword{i}")).collect::<Vec<_>>().join(" ");
+    format!("{filler} The cathedral of Chartres was completed in 1220 according to the parish ledger.")
+}
+
+#[test]
+fn late_window_scoring_parity_pool_shapes() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let question = "When was the cathedral of Chartres completed?";
+    let long_passage = long_trailing_answer_passage();
+    assert!(long_passage.split_whitespace().count() > 300, "fixture passage exceeds the front window");
+    let short: Vec<String> = (0..8).map(|i| format!("Short unrelated passage number {i} about gardening and weather.")).collect();
+    for pool_size in [1usize, 2, 8, 9] {
+        // Pool: the long passage plus (pool_size - 1) short distractors.
+        let mut pool: Vec<String> = vec![long_passage.clone()];
+        for s in short.iter().take(pool_size - 1) {
+            pool.push(s.clone());
+        }
+        let legacy = mem_core::rerank::score_batch(question, &pool).expect("legacy scoring available with models");
+        let adaptive = mem_core::rerank::score_batch_parallel_small(question, &pool).expect("adaptive scoring available with models");
+        assert_eq!(legacy.len(), adaptive.len(), "pool {pool_size}: same shape");
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
+        assert_eq!(
+            argmax(&adaptive), argmax(&legacy),
+            "pool {pool_size}: identical top-1 ranking parity (legacy {:?} vs adaptive {:?})",
+            legacy, adaptive
+        );
+        assert_eq!(
+            argmax(&legacy), Some(0),
+            "pool {pool_size}: the late-window rescue surfaces the trailing answer as top-1: {legacy:?}"
+        );
+        // Ranking-level parity is the contract: batch padding composition
+        // differs inherently between single-session and distributed worker
+        // scoring (pre-existing exact-parallel behavior), so individual
+        // logits may wobble in the 1e-2 range while rankings stay exact.
+        for (l, a) in legacy.iter().zip(adaptive.iter()) {
+            assert!((l - a).abs() < 0.05, "pool {pool_size}: scores track closely (legacy {l} vs adaptive {a})");
+        }
+    }
+}
+
+#[test]
+fn late_window_end_to_end_l3_parity() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("late.db")).unwrap();
+    imp(&mut store, "r-long", "cathedral", &long_trailing_answer_passage());
+    imp(&mut store, "r-distract", "garden", "Gardening in spring requires patience. The weather determines planting schedules for most vegetables.");
+    store.rebuild_index().unwrap();
+    let cfg = RetrievalConfig::default();
+    let query = "When was the cathedral of Chartres completed?";
+    let legacy = mem_core::search::search_full(&store, query, &projects(), "2026-06-01", 3, "", &cfg).expect("legacy");
+    let (adaptive, _trace) = search_adaptive(&store, query, &projects(), "2026-06-01", 3, "", &cfg, ExecutionTier::L4).expect("adaptive");
+    let pids = |r: &mem_core::types::SearchResponse| r.passages.iter().map(|p| p.passage_id.clone()).collect::<Vec<_>>();
+    assert_eq!(pids(&adaptive), pids(&legacy), "adaptive L3 matches legacy L3 on trailing-window evidence");
+    assert_eq!(adaptive.status, legacy.status);
 }

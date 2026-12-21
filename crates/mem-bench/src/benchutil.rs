@@ -1912,12 +1912,20 @@ mod tests {
                 let adap_ms = t.elapsed().as_secs_f64() * 1000.0;
                 if adap["status"].as_str() == Some("error") { errors += 1; }
 
+                // ---- adaptive arm capped at L3 (H17): the cross-encoder
+                // ceiling without L4 graph bridging — the comparison that
+                // isolates what L4 incrementally rescues. ----
+                let t = std::time::Instant::now();
+                let adap3 = search_soft_m2(&server.rest, "owner-key", question, top_k, as_of, true, true, Some("L3"));
+                let adap3_ms = t.elapsed().as_secs_f64() * 1000.0;
+                if adap3["status"].as_str() == Some("error") { errors += 1; }
+
                 // 100% citation verification on BOTH responses through one
                 // per-question cache — overlapping passages cost zero extra
                 // physical opens, exactly the production accounting.
                 let unique = std::cell::Cell::new(0usize);
                 let mut cache = CitationCache::new(&server.rest, "owner-key", &unique);
-                for resp in [&base, &adap] {
+                for resp in [&base, &adap, &adap3] {
                     let v = verify_citations(&mut cache, resp);
                     assert!(v.is_valid(), "citation verification failure for {question:?}: {v:?}");
                     cite_checked += v.references_checked;
@@ -1939,8 +1947,10 @@ mod tests {
                 };
                 let (base_recall, base_all) = recall(&base, top_k);
                 let (adap_recall, adap_all) = recall(&adap, top_k);
+                let (adap3_recall, adap3_all) = recall(&adap3, top_k);
 
                 let exec = &adap["execution"];
+                let exec3 = &adap3["execution"];
                 rows.push(json!({
                     "conv": conv_id,
                     "category": category,
@@ -1954,6 +1964,10 @@ mod tests {
                         "dense_used": exec["dense_used"].as_bool().unwrap_or(false),
                         "rerank_used": exec["rerank_used"].as_bool().unwrap_or(false),
                         "steps": exec["steps"].as_array().map(|s| s.len()).unwrap_or(0),
+                    },
+                    "adaptive_l3": {
+                        "recall": adap3_recall, "all": adap3_all, "ms": adap3_ms,
+                        "tier": exec3["tier_executed"].as_str().unwrap_or("?"),
                     },
                 }));
             }
@@ -1982,6 +1996,8 @@ mod tests {
         let mut tier_lat: std::collections::BTreeMap<String, Vec<f64>> = std::collections::BTreeMap::new();
         let mut all_base_lat: Vec<f64> = Vec::new();
         let mut all_adap_lat: Vec<f64> = Vec::new();
+        let mut all_capped_lat: Vec<f64> = Vec::new();
+        let mut capped_tier_counts = std::collections::BTreeMap::<String, usize>::new();
         let mut l4_found_total = 0u64;
         let mut l4_selected_total = 0u64;
         let mut l4_questions = 0usize;
@@ -1994,11 +2010,20 @@ mod tests {
             let ba = cat_rows.iter().filter(|r| r["baseline"]["all"].as_bool() == Some(true)).count();
             let am: f64 = cat_rows.iter().map(|r| r["adaptive"]["recall"].as_f64().unwrap_or(0.0)).sum::<f64>() / total as f64;
             let aa = cat_rows.iter().filter(|r| r["adaptive"]["all"].as_bool() == Some(true)).count();
-            println!("{cat:<6} {total:>4} | {bm:>15.3} {ba:>8} | {am:>15.3} {aa:>8} | {:+.1}", (am - bm) * 100.0);
+            let cm: f64 = cat_rows.iter().map(|r| r["adaptive_l3"]["recall"].as_f64().unwrap_or(0.0)).sum::<f64>() / total as f64;
+            let ca = cat_rows.iter().filter(|r| r["adaptive_l3"]["all"].as_bool() == Some(true)).count();
+            // H17: questions where full L4 recall strictly beats the capped
+            // L3 arm — the incremental bridging rescue count.
+            let rescued = cat_rows.iter().filter(|r| {
+                r["adaptive"]["recall"].as_f64().unwrap_or(0.0) > r["adaptive_l3"]["recall"].as_f64().unwrap_or(0.0)
+            }).count();
+            println!("{cat:<6} {total:>4} | {bm:>15.3} {ba:>8} | {am:>15.3} {aa:>8} | {:+.1} | cappedL3 {cm:.3}/{ca} rescues {rescued}", (am - bm) * 100.0);
             report["categories"][cat] = json!({
                 "total": total,
                 "baseline": { "mean_evidence_recall": bm, "all_evidence_recalled": ba },
                 "adaptive": { "mean_evidence_recall": am, "all_evidence_recalled": aa },
+                "adaptive_l3_capped": { "mean_evidence_recall": cm, "all_evidence_recalled": ca },
+                "l4_rescues_over_capped": rescued,
                 "delta_pp": (am - bm) * 100.0,
             });
             for r in cat_rows {
@@ -2007,6 +2032,8 @@ mod tests {
                 tier_lat.entry(tier).or_default().push(r["adaptive"]["ms"].as_f64().unwrap_or(0.0));
                 all_base_lat.push(r["baseline"]["ms"].as_f64().unwrap_or(0.0));
                 all_adap_lat.push(r["adaptive"]["ms"].as_f64().unwrap_or(0.0));
+                all_capped_lat.push(r["adaptive_l3"]["ms"].as_f64().unwrap_or(0.0));
+                *capped_tier_counts.entry(r["adaptive_l3"]["tier"].as_str().unwrap_or("?").to_string()).or_default() += 1;
                 let found = r["adaptive"]["l4_found"].as_u64().unwrap_or(0);
                 l4_found_total += found;
                 l4_selected_total += r["adaptive"]["l4_selected"].as_u64().unwrap_or(0);
@@ -2032,8 +2059,15 @@ mod tests {
         let ap50 = pct(&mut all_adap_lat.clone(), 0.50);
         let ap95 = pct(&mut all_adap_lat.clone(), 0.95);
         println!("\n--- passage search latency ---");
-        println!("baseline: p50 {bp50:.1} ms, p95 {bp95:.1} ms");
-        println!("adaptive: p50 {ap50:.1} ms, p95 {ap95:.1} ms");
+        let cp50 = pct(&mut all_capped_lat.clone(), 0.50);
+        let cp95 = pct(&mut all_capped_lat.clone(), 0.95);
+        let bmean = all_base_lat.iter().sum::<f64>() / all_base_lat.len().max(1) as f64;
+        let amean = all_adap_lat.iter().sum::<f64>() / all_adap_lat.len().max(1) as f64;
+        let cmean = all_capped_lat.iter().sum::<f64>() / all_capped_lat.len().max(1) as f64;
+        println!("baseline: mean {bmean:.1} ms, p50 {bp50:.1} ms, p95 {bp95:.1} ms");
+        println!("adaptive-L4: mean {amean:.1} ms, p50 {ap50:.1} ms, p95 {ap95:.1} ms");
+        println!("adaptive-capped-L3: mean {cmean:.1} ms, p50 {cp50:.1} ms, p95 {cp95:.1} ms");
+        println!("capped-L3 tiers: {capped_tier_counts:?}");
         let mut tier_lat_json = json!({});
         for (tier, lats) in tier_lat.iter_mut() {
             let p50 = pct(lats, 0.50);
@@ -2043,10 +2077,12 @@ mod tests {
         }
         println!("\nL4 bridging: candidates total {l4_found_total}, selected total {l4_selected_total}, questions with bridge candidates {l4_questions}");
         report["latency"] = json!({
-            "baseline": {"p50_ms": bp50, "p95_ms": bp95},
-            "adaptive": {"p50_ms": ap50, "p95_ms": ap95},
+            "baseline": {"mean_ms": bmean, "p50_ms": bp50, "p95_ms": bp95},
+            "adaptive": {"mean_ms": amean, "p50_ms": ap50, "p95_ms": ap95},
+            "adaptive_l3_capped": {"mean_ms": cmean, "p50_ms": cp50, "p95_ms": cp95},
             "by_tier": tier_lat_json,
         });
+        report["capped_l3_tiers"] = json!(capped_tier_counts);
         report["tiers"] = json!(tier_counts);
         report["l4"] = json!({"candidates_total": l4_found_total, "selected_total": l4_selected_total, "questions_with_candidates": l4_questions});
 

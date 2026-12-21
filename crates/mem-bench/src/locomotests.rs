@@ -582,3 +582,82 @@ else: print(json.dumps({'answer':'red bicycle','abstained':False}))
         // conv-a had zero invocations: every logged call belongs to conv-b.
         assert!((6..=9).contains(&retried), "conv-b's 3 questions x 2-3 arm evals retried, got {retried}");
     }
+// -------------------------------------------------------------------
+// H13/H14: retrieval-only adaptive execution — a `--search-mode adaptive
+// --max-tier L1` run with no reader genuinely executes adaptive retrieval
+// in Mode 1, and the report proves it with arm-separated counts.
+// -------------------------------------------------------------------
+fn minimal_h13_dataset(dir: &std::path::Path) -> std::path::PathBuf {
+    let data = serde_json::json!([{
+        "sample_id": "h13-conv",
+        "conversation": {
+            "speaker_a": "Alice",
+            "speaker_b": "Bob",
+            "session_1": [
+                {"dia_id": "d1", "speaker": "Alice", "text": "I created a small project called Zephyr last month. It is a tiny build tool."},
+                {"dia_id": "d2", "speaker": "Bob", "text": "Nice — tell me more about Zephyr some time."}
+            ],
+            "session_1_date_time": "2026-01-15"
+        },
+        "qa": [{
+            "question": "What project did Alice create?",
+            "answer": "Zephyr",
+            "category": 1,
+            "evidence": ["d1"]
+        }]
+    }]);
+    let path = dir.join("h13-locomo.json");
+    std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn retrieval_only_adaptive_executes_and_reports_arms() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = minimal_h13_dataset(dir.path());
+    let out = dir.path().join("report.json");
+    let cache = dir.path().join("cache");
+    let m2 = crate::mode2::Mode2Runtime {
+        search_adaptive: true,
+        max_tier: Some("L1".to_string()),
+        ..Default::default()
+    };
+    let rc = run_locomo(data.to_str().unwrap(), 10, 1, out.to_str().unwrap(), cache.to_str().unwrap(), &m2);
+    assert!(rc == 0 || rc == 1, "run completes (rc {rc}) — the scoring verdict is irrelevant here");
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("report json");
+    let agg = &report["aggregate"];
+    assert_eq!(agg["requested_search_mode"].as_str(), Some("adaptive"), "requested mode recorded: {agg}");
+    assert_eq!(agg["executed_search_mode"].as_str(), Some("adaptive"), "adaptive genuinely executed: {agg}");
+    let pass1 = agg["pass1_tier_counts"].as_object().expect("pass1_tier_counts present in the report");
+    assert!(
+        pass1.values().map(|v| v.as_u64().unwrap_or(0)).sum::<u64>() > 0,
+        "pass-1 tier counts populated — adaptive executed in Mode 1: {agg}"
+    );
+    assert!(
+        pass1.contains_key("L0") || pass1.contains_key("L1"),
+        "--max-tier L1 caps the ladder at L1 or earlier: {pass1:?}"
+    );
+    assert!(
+        !pass1.contains_key("L2") && !pass1.contains_key("L3") && !pass1.contains_key("L4"),
+        "no tier beyond the cap ever executes: {pass1:?}"
+    );
+}
+
+#[test]
+fn retrieval_only_legacy_never_claims_adaptive() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = minimal_h13_dataset(dir.path());
+    let out = dir.path().join("report.json");
+    let cache = dir.path().join("cache");
+    let m2 = crate::mode2::Mode2Runtime::default();
+    let rc = run_locomo(data.to_str().unwrap(), 10, 1, out.to_str().unwrap(), cache.to_str().unwrap(), &m2);
+    assert!(rc == 0 || rc == 1, "run completes (rc {rc})");
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("report json");
+    let agg = &report["aggregate"];
+    assert_eq!(agg["requested_search_mode"].as_str(), Some("legacy"));
+    assert_eq!(agg["executed_search_mode"].as_str(), Some("legacy"), "legacy never masquerades as adaptive: {agg}");
+    assert!(
+        agg.get("pass1_tier_counts").is_none() || agg["pass1_tier_counts"].as_object().map(|m| m.is_empty()).unwrap_or(true),
+        "legacy carries no adaptive tier evidence: {agg}"
+    );
+}

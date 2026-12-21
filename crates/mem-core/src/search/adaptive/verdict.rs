@@ -69,11 +69,44 @@ pub(crate) fn escalate_reason(resp: &SearchResponse, coverage: f64, floor: f64) 
 /// only certify what real corroboration supports — never an unchanged
 /// ambiguous lexical pool. Returns the satisfaction reason when the exit is
 /// legitimate, or the escalation reason otherwise.
+/// H4 claim relevance: the fact's stemmed predicate words (split on
+/// `_`/`-`/non-alphanumeric) or its stemmed object text overlaps at least
+/// one non-entity content term of the query. Domain-general — no predicate
+/// tables, purely lexical-claim overlap.
+pub(crate) fn claim_relevant(
+    evidence: &crate::facts::graph_read::TargetedEvidence,
+    non_entity_terms: &std::collections::HashSet<String>,
+) -> bool {
+    if non_entity_terms.is_empty() {
+        // No claim content beyond the entity mention itself — there is
+        // nothing to discriminate with, so any grounding corroborates.
+        return true;
+    }
+    let pred_text: String = evidence
+        .predicate
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    for t in crate::search::tokenize::stemmed_tokens(&pred_text) {
+        if non_entity_terms.contains(&t) {
+            return true;
+        }
+    }
+    for t in crate::search::tokenize::stemmed_tokens(&evidence.object_text) {
+        if non_entity_terms.contains(&t) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn l1_corroboration(
     view: &CorpusView,
     resp: &SearchResponse,
     temporal_window: Option<&crate::temporal::TemporalWindow>,
     l1_targeted_pids: &std::collections::HashSet<String>,
+    l1_targeted_evidence: &[crate::facts::graph_read::TargetedEvidence],
+    l1_non_entity_terms: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
     let Some(top1) = resp.passages.first() else {
         return Err("no_targeted_corroboration".to_string());
@@ -109,15 +142,25 @@ pub(crate) fn l1_corroboration(
     if !l1_targeted_pids.contains(&top1.passage_id) {
         return Err("no_targeted_corroboration".to_string());
     }
+    // H4: corroboration must be claim-relevant. A fact grounding the top-1
+    // only corroborates when its predicate/object wording overlaps the
+    // query's non-entity content terms — (Alice, likes, Paris) can never
+    // authorize answering "Where does Alice live?".
+    let relevant_on = |pid: &str| {
+        l1_targeted_evidence.iter().any(|e| e.passage_id == pid && claim_relevant(e, l1_non_entity_terms))
+    };
+    if !relevant_on(&top1.passage_id) {
+        return Err("no_targeted_corroboration".to_string());
+    }
     let head: Vec<&crate::search::CandidateRow> = view
         .candidates
         .iter()
         .filter(|c| c.lexically_matched && c.bm_rank <= 1)
         .collect();
-    let head_targeted = head.iter().filter(|c| l1_targeted_pids.contains(&c.passage_id)).count();
-    if head_targeted > 1 {
-        // Targeting does not disambiguate: multiple competitive hits are
-        // equally grounded — escalate rather than pick a winner.
+    let head_relevant = head.iter().filter(|c| relevant_on(&c.passage_id)).count();
+    if head_relevant > 1 {
+        // Targeting does not disambiguate: multiple competitive hits carry
+        // claim-relevant grounding — escalate rather than pick a winner.
         return Err("ambiguous_margin".to_string());
     }
     // L0's prior lexical ambiguity is exactly what the corroboration

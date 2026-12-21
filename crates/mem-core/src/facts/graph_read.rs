@@ -39,6 +39,36 @@ pub struct EffectiveFact {
     pub passage_ids: Vec<String>,
 }
 
+/// One grounding link between a targeted passage and the effective fact
+/// whose support touches it — the typed claim evidence L1 corroboration
+/// reasons over (H4): the predicate/object wording decides whether the fact
+/// is even relevant to the asked claim.
+#[derive(Clone, Debug)]
+pub struct TargetedEvidence {
+    pub passage_id: String,
+    pub fact_id: String,
+    pub subject_entity_id: String,
+    pub predicate: String,
+    pub object_text: String,
+}
+
+/// Flatten effective facts into per-(passage, fact) targeted evidence.
+pub fn targeted_evidence_for(facts: &[EffectiveFact]) -> Vec<TargetedEvidence> {
+    let mut out = Vec::new();
+    for fact in facts {
+        for pid in &fact.passage_ids {
+            out.push(TargetedEvidence {
+                passage_id: pid.clone(),
+                fact_id: fact.fact_id.clone(),
+                subject_entity_id: fact.subject_entity_id.clone(),
+                predicate: fact.predicate.clone(),
+                object_text: fact.object_text.clone(),
+            });
+        }
+    }
+    out
+}
+
 /// Contiguous 1-, 2- and 3-word lowercase phrases of the query, preserving
 /// Unicode alphanumerics AND short 2-char tokens (`"jo"`, `"al"`, `"ny"`) —
 /// the exact-match candidate set for indexed alias/entity lookup.
@@ -76,6 +106,25 @@ pub fn resolve_query_entities_indexed(
     projects: &[String],
     cap: usize,
 ) -> Result<Vec<String>, StoreError> {
+    let detailed = resolve_query_entities_detailed(store, query, projects, cap)?;
+    let mut out: Vec<String> = Vec::new();
+    for (eid, _) in detailed {
+        if !out.contains(&eid) {
+            out.push(eid);
+        }
+    }
+    Ok(out)
+}
+
+/// Entity resolution retaining WHICH normalized query phrase matched each
+/// entity — corroboration logic subtracts those mention tokens from the
+/// query's content terms so claim relevance is judged on what remains.
+pub fn resolve_query_entities_detailed(
+    store: &Store,
+    query: &str,
+    projects: &[String],
+    cap: usize,
+) -> Result<Vec<(String, String)>, StoreError> {
     if projects.is_empty() || cap == 0 {
         return Ok(Vec::new());
     }
@@ -84,38 +133,15 @@ pub fn resolve_query_entities_indexed(
         return Ok(Vec::new());
     }
     let pmarks = projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let mut matched: Vec<String> = Vec::new();
+    let mut matched: Vec<(String, String)> = Vec::new();
     // Phrase IN lists are bounded by the query length (1/2/3-word windows of
     // a search query), far below the SQLite parameter limit in practice;
     // chunk defensively at 300 for pathological inputs.
     for chunk in phrases.chunks(300) {
         let amarks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT DISTINCT entity_id FROM entity_aliases
+            "SELECT DISTINCT entity_id, alias_norm FROM entity_aliases
              WHERE project IN ({pmarks}) AND alias_norm IN ({amarks})
-             ORDER BY entity_id"
-        );
-        let mut stmt = store.conn.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::types::ToSql> = projects
-            .iter()
-            .map(|p| p as &dyn rusqlite::types::ToSql)
-            .chain(chunk.iter().map(|p| p as &dyn rusqlite::types::ToSql))
-            .collect();
-        let rows = stmt.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let eid = row?;
-            if !matched.contains(&eid) {
-                matched.push(eid);
-            }
-        }
-    }
-    // Canonical-name fallback for fixtures written without alias rows.
-    let phrase_set: HashSet<String> = phrases.iter().map(|p| super::normalize_entity_key(p)).collect();
-    for chunk in phrases.chunks(300) {
-        let amarks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT entity_id, canonical_name FROM entities
-             WHERE project IN ({pmarks}) AND LOWER(canonical_name) IN ({amarks})
              ORDER BY entity_id"
         );
         let mut stmt = store.conn.prepare(&sql)?;
@@ -128,12 +154,63 @@ pub fn resolve_query_entities_indexed(
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         for row in rows {
-            let (eid, name) = row?;
-            // SQLite LOWER() is ASCII-only, exactly like the write-side
-            // normalization — but whitespace collapsing is not, so confirm
-            // the exact normalized equality in Rust.
-            if phrase_set.contains(&super::normalize_entity_key(&name)) && !matched.contains(&eid) {
-                matched.push(eid);
+            let (eid, alias_norm) = row?;
+            if !matched.contains(&(eid.clone(), alias_norm.clone())) {
+                matched.push((eid, alias_norm));
+            }
+        }
+    }
+    // Canonical-name fallback for entities whose alias rows are absent:
+    // canonical writes always use entity_id_for(project, &canonical_norm),
+    // so the deterministic primary key is computable in Rust and the lookup
+    // is an O(log n) indexed PK probe — never a full-project
+    // LOWER(canonical_name) scan.
+    let mut pk_candidates: Vec<(String, String)> = Vec::new();
+    for project in projects {
+        for phrase in &phrases {
+            let norm = super::normalize_entity_key(phrase);
+            if !norm.is_empty() {
+                let id = super::entity_id_for(project, &norm);
+                if !pk_candidates.iter().any(|(i, _)| *i == id) {
+                    pk_candidates.push((id, norm));
+                }
+            }
+        }
+    }
+    // The entity primary key is entity_id_for(project, canonical_norm) — the
+    // project is already mixed into the hash input, so a computed candidate
+    // id can only collide with the wrong project through a hash collision.
+    // That makes the SQL project clause semantically redundant — and worse,
+    // its presence lures SQLite's planner into probing idx_entities_project
+    // (project=?) instead, a scan of the ENTIRE same-project partition that
+    // degrades linearly at scale once the IN list is wide. Probe the bare
+    // primary key (true O(log n) point seeks) and enforce project membership
+    // in Rust, keeping exact semantics at flat cost.
+    let project_set: std::collections::HashSet<&str> = projects.iter().map(|p| p.as_str()).collect();
+    for chunk in pk_candidates.chunks(300) {
+        let imarks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT entity_id, project FROM entities
+             WHERE entity_id IN ({imarks})
+             ORDER BY entity_id"
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::types::ToSql> = chunk
+            .iter()
+            .map(|(id, _)| id as &dyn rusqlite::types::ToSql)
+            .collect();
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (eid, eproject) = row?;
+            if !project_set.contains(eproject.as_str()) {
+                continue;
+            }
+            if let Some((_, norm)) = chunk.iter().find(|(id, _)| *id == eid) {
+                if !matched.iter().any(|(m, n)| *m == eid && n == norm) {
+                    matched.push((eid, norm.clone()));
+                }
             }
         }
     }
@@ -171,21 +248,25 @@ fn discover_candidate_slots(
     store: &Store,
     read: &BridgeRead<'_>,
     as_of_epoch: i64,
-) -> Result<HashSet<FactSlot>, StoreError> {
-    let mut slots: HashSet<FactSlot> = HashSet::new();
-    let mut ordered: Vec<FactSlot> = Vec::new();
-    let push = |slot: FactSlot, slots: &mut HashSet<FactSlot>, ordered: &mut Vec<FactSlot>| {
-        if slots.insert(slot.clone()) {
-            ordered.push(slot);
-        }
-    };
+) -> Result<Vec<(FactSlot, u8)>, StoreError> {
+    let mut seen: HashSet<FactSlot> = HashSet::new();
+    let mut ordered: Vec<(FactSlot, u8)> = Vec::new();
     if read.seeds.is_empty() {
-        return Ok(slots);
+        return Ok(ordered);
     }
     let smarks = read.seeds.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let pmarks = read.projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let collect = |sql: String, params: Vec<Box<dyn rusqlite::types::ToSql>>,
-                       slots: &mut HashSet<FactSlot>, ordered: &mut Vec<FactSlot>|
+    // H5: every priority scans ONLY plausibly-active rows — in scope, valid
+    // at or before as_of, never retracted — so rows the truth pipeline
+    // would certainly discard cannot crowd the scan windows. Once a slot
+    // key is selected, resolution still materializes the COMPLETE logical
+    // slot (every row including future/scoped/retracted) so supersession,
+    // dominance and correction semantics stay intact. Scan windows
+    // overfetch 4x so the refill loop has candidates in reserve.
+    let plausible = "AND f.valid_from_epoch <= ? AND (f.scope = '' OR f.scope = ?)
+               AND NOT EXISTS (SELECT 1 FROM fact_retractions fr WHERE fr.fact_id = f.fact_id)";
+    let collect = |sql: String, params: Vec<Box<dyn rusqlite::types::ToSql>>, priority: u8,
+                   seen: &mut HashSet<FactSlot>, ordered: &mut Vec<(FactSlot, u8)>|
      -> Result<(), StoreError> {
         let mut stmt = store.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
@@ -193,27 +274,32 @@ fn discover_candidate_slots(
         })?;
         for row in rows {
             let slot = row?;
-            push(slot, slots, ordered);
+            if seen.insert(slot.clone()) {
+                ordered.push((slot, priority));
+            }
         }
         Ok(())
     };
 
-    // Priority 1 — seed-to-seed connectors, cap 16.
+    // Priority 1 — seed-to-seed connectors, scan window 64.
     {
         let sql = format!(
-            "SELECT DISTINCT project, subject_entity_id, predicate FROM facts
-             WHERE project IN ({pmarks})
-               AND subject_entity_id IN ({smarks}) AND object_entity_id IN ({smarks})
-             ORDER BY subject_entity_id, predicate LIMIT 16"
+            "SELECT DISTINCT f.project, f.subject_entity_id, f.predicate FROM facts f
+             WHERE f.project IN ({pmarks})
+               AND f.subject_entity_id IN ({smarks}) AND f.object_entity_id IN ({smarks})
+               {plausible}
+             ORDER BY f.subject_entity_id, f.predicate LIMIT 64"
         );
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         for p in read.projects { params.push(Box::new(p.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
-        collect(sql, params, &mut slots, &mut ordered)?;
+        params.push(Box::new(as_of_epoch));
+        params.push(Box::new(read.scope.to_string()));
+        collect(sql, params, 1, &mut seen, &mut ordered)?;
     }
 
-    // Priority 2 — facts_fts uncovered-term matches touching seeds, cap 24.
+    // Priority 2 — facts_fts uncovered-term matches touching seeds, scan window 96.
     if !read.uncovered_terms.is_empty() {
         let needles: Vec<String> = read.uncovered_terms.iter().take(8).cloned().collect();
         let fts_q = needles.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
@@ -223,59 +309,49 @@ fn discover_candidate_slots(
              WHERE facts_fts MATCH ?1
                AND f.project IN ({pmarks})
                AND (f.subject_entity_id IN ({smarks}) OR f.object_entity_id IN ({smarks}))
-             LIMIT 24"
+               {plausible}
+             LIMIT 96"
         );
-        if let Ok(mut stmt) = store.conn.prepare(&sql) {
-            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(fts_q)];
-            for p in read.projects { params.push(Box::new(p.clone())); }
-            for s in read.seeds { params.push(Box::new(s.clone())); }
-            for s in read.seeds { params.push(Box::new(s.clone())); }
-            if let Ok(rows) = stmt.query_map(params_from_iter(params.iter()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            }) {
-                for row in rows.flatten() {
-                    push(row, &mut slots, &mut ordered);
-                }
+        // Terms are pre-quoted with embedded quotes stripped, so the MATCH
+        // expression is well-formed by construction — any failure is real
+        // storage corruption and propagates rather than silently degrading
+        // discovery recall.
+        let mut stmt = store.conn.prepare(&sql)?;
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(fts_q)];
+        for p in read.projects { params.push(Box::new(p.clone())); }
+        for s in read.seeds { params.push(Box::new(s.clone())); }
+        for s in read.seeds { params.push(Box::new(s.clone())); }
+        params.push(Box::new(as_of_epoch));
+        params.push(Box::new(read.scope.to_string()));
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            let row = row?;
+            if seen.insert(row.clone()) {
+                ordered.push((row, 2));
             }
         }
     }
 
-    // Priority 3 — recent facts touching seeds, newest first, cap 24 slots.
+    // Priority 3 — recent facts touching seeds, newest first, scan window 256.
     {
         let sql = format!(
-            "SELECT project, subject_entity_id, predicate FROM facts
-             WHERE project IN ({pmarks})
-               AND (subject_entity_id IN ({smarks}) OR object_entity_id IN ({smarks}))
-             ORDER BY valid_from_epoch DESC, fact_id ASC LIMIT 64"
+            "SELECT f.project, f.subject_entity_id, f.predicate FROM facts f
+             WHERE f.project IN ({pmarks})
+               AND (f.subject_entity_id IN ({smarks}) OR f.object_entity_id IN ({smarks}))
+               {plausible}
+             ORDER BY f.valid_from_epoch DESC, f.fact_id ASC LIMIT 256"
         );
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         for p in read.projects { params.push(Box::new(p.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
         for s in read.seeds { params.push(Box::new(s.clone())); }
-        let mut stmt = store.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        })?;
-        let mut fresh = 0usize;
-        for row in rows {
-            let slot = row?;
-            if slots.insert(slot.clone()) {
-                ordered.push(slot);
-                fresh += 1;
-                if fresh >= 24 {
-                    break;
-                }
-            }
-        }
+        params.push(Box::new(as_of_epoch));
+        params.push(Box::new(read.scope.to_string()));
+        collect(sql, params, 3, &mut seen, &mut ordered)?;
     }
-    let _ = as_of_epoch;
-    // Hard bound: slot resolution cost is linear in slots — cap the union
-    // before closure expansion so graph_read never scans the full table.
-    let mut bounded: HashSet<FactSlot> = HashSet::new();
-    for slot in ordered.into_iter().take(48) {
-        bounded.insert(slot);
-    }
-    Ok(bounded)
+    Ok(ordered)
 }
 
 /// Resolve the bounded effective-truth bridge graph for the seed entities:
@@ -289,11 +365,67 @@ pub fn effective_bridge_graph(store: &Store, read: &BridgeRead<'_>) -> Result<Ve
     }
     let as_of_epoch = unix_seconds_from_iso(read.as_of).unwrap_or(0);
     let eligible = eligible_revisions(store, read.projects, read.as_of, read.scope)?;
-    let slots = discover_candidate_slots(store, read, as_of_epoch)?;
-    if slots.is_empty() {
+    let candidates = discover_candidate_slots(store, read, as_of_epoch)?;
+    if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    resolve_effective_facts(store, slots, read.scope, as_of_epoch, &eligible)
+    // H5 refill: the per-priority budgets apply to slots that SURVIVE truth
+    // resolution — slots discarded because their support revisions are all
+    // ineligible, their joint groups are broken, or a cross-slot corrects
+    // suppresses them must never crowd valid slots out of the budget.
+    // Discovery order is priority order, so refilling strictly prefers
+    // higher-priority candidates. Resolution always runs over the complete
+    // selected slot set, so re-resolution after refilling stays exact.
+    let budget = |priority: u8| match priority {
+        1 => 16usize,
+        2 => 24,
+        _ => 24,
+    };
+    let mut selected: Vec<(FactSlot, u8)> = Vec::new();
+    let mut selected_keys: HashSet<FactSlot> = HashSet::new();
+    let mut cursor = 0usize;
+    let mut facts = Vec::new();
+    for _pass in 0..4 {
+        // Count currently surviving slots per priority.
+        let surviving: HashSet<FactSlot> = facts
+            .iter()
+            .map(|f: &EffectiveFact| (f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone()))
+            .collect();
+        let mut surv_count: HashMap<u8, usize> = HashMap::new();
+        for (slot, priority) in &selected {
+            if surviving.contains(slot) {
+                *surv_count.entry(*priority).or_insert(0) += 1;
+            }
+        }
+        // Refill deficient priorities in candidate order.
+        let mut added = 0usize;
+        while cursor < candidates.len() && selected.len() + added < 96 {
+            let (slot, priority) = &candidates[cursor];
+            cursor += 1;
+            if selected_keys.contains(slot) {
+                continue;
+            }
+            let surviving_now = *surv_count.get(priority).unwrap_or(&0);
+            // A priority refills while its SURVIVING count is below budget
+            // — dead slots (discarded by resolution) count for nothing.
+            // The optimistic increment assumes each newly selected slot
+            // survives; the next pass corrects any that resolution still
+            // discards, so invalid slots can never crowd out valid ones.
+            if surviving_now >= budget(*priority) {
+                continue;
+            }
+            selected_keys.insert(slot.clone());
+            selected.push((slot.clone(), *priority));
+            *surv_count.entry(*priority).or_insert(0) += 1;
+            added += 1;
+        }
+        let slot_set: HashSet<FactSlot> = selected.iter().map(|(s, _)| s.clone()).collect();
+        facts = resolve_effective_facts(store, slot_set, read.scope, as_of_epoch, &eligible)?;
+        if added == 0 || cursor >= candidates.len() {
+            break;
+        }
+    }
+    Ok(facts)
 }
 
 /// The exact M3.6-C truth pipeline over a complete set of candidate logical
@@ -405,40 +537,76 @@ pub fn entities_grounded_in_passages(
     let pidmarks = passage_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let pmarks = projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     // Distinct candidate logical slots referenced by supports in these
-    // passages — discovery only, deliberately unfiltered: truth resolution
-    // must see COMPLETE slots (including retracted, superseded, scoped and
-    // future rows) or dominance and suppression cannot be computed.
+    // passages. H5: discovery scans ONLY plausibly-active rows — valid at
+    // or before as_of, in scope, never retracted — so ineligible rows can
+    // never crowd valid slots out of the budget. Once a slot key is
+    // selected, resolution still materializes the COMPLETE slot (all rows
+    // including future/scoped/retracted) or dominance and suppression
+    // could not be computed. The window overfetches 4x so the refill loop
+    // below can replace slots resolution still discards.
+    let as_of_epoch_early = unix_seconds_from_iso(as_of).unwrap_or(0);
     let sql = format!(
         "SELECT DISTINCT f.project, f.subject_entity_id, f.predicate FROM facts f
          JOIN fact_supports fs ON fs.fact_id = f.fact_id
          WHERE fs.passage_id IN ({pidmarks}) AND f.project IN ({pmarks})
-         ORDER BY f.project, f.subject_entity_id, f.predicate"
+           AND f.valid_from_epoch <= ? AND (f.scope = '' OR f.scope = ?)
+           AND NOT EXISTS (SELECT 1 FROM fact_retractions fr WHERE fr.fact_id = f.fact_id)
+         ORDER BY f.project, f.subject_entity_id, f.predicate
+         LIMIT 256"
     );
     let mut stmt = store.conn.prepare(&sql)?;
-    let mut params: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     for p in passage_ids {
-        params.push(p as &dyn rusqlite::types::ToSql);
+        params.push(Box::new(p.clone()));
     }
     for p in projects {
-        params.push(p as &dyn rusqlite::types::ToSql);
+        params.push(Box::new(p.clone()));
     }
-    let rows = stmt.query_map(params.as_slice(), |row| {
+    params.push(Box::new(as_of_epoch_early));
+    params.push(Box::new(scope.to_string()));
+    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?;
-    let mut slots: HashSet<FactSlot> = HashSet::new();
+    let mut candidates: Vec<FactSlot> = Vec::new();
     for row in rows {
-        slots.insert(row?);
-        if slots.len() >= 64 {
-            break;
+        let slot = row?;
+        if !candidates.contains(&slot) {
+            candidates.push(slot);
         }
     }
-    if slots.is_empty() {
+    if candidates.is_empty() {
         return Ok(Vec::new());
     }
+    // Budget 64 SURVIVING slots, refilled in deterministic scan order.
     let as_of_epoch = unix_seconds_from_iso(as_of).unwrap_or(0);
     let eligible = eligible_revisions(store, projects, as_of, scope)?;
-    let effective = resolve_effective_facts(store, slots, scope, as_of_epoch, &eligible)?;
-    // Emit (subject, object) pairs ONLY for surviving effective facts whose
+    let mut selected: Vec<FactSlot> = Vec::new();
+    let mut cursor = 0usize;
+    let mut effective = Vec::new();
+    for _pass in 0..4 {
+        let surviving: HashSet<FactSlot> = effective
+            .iter()
+            .map(|f: &EffectiveFact| (f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone()))
+            .collect();
+        let surv_count = selected.iter().filter(|s| surviving.contains(*s)).count();
+        let mut want = 64usize.saturating_sub(surv_count);
+        let mut added = 0usize;
+        while want > 0 && cursor < candidates.len() && selected.len() < 192 {
+            let slot = candidates[cursor].clone();
+            cursor += 1;
+            if selected.contains(&slot) {
+                continue;
+            }
+            selected.push(slot);
+            want -= 1;
+            added += 1;
+        }
+        let slot_set: HashSet<FactSlot> = selected.iter().cloned().collect();
+        effective = resolve_effective_facts(store, slot_set, scope, as_of_epoch, &eligible)?;
+        if added == 0 || cursor >= candidates.len() {
+            break;
+        }
+    }    // Emit (subject, object) pairs ONLY for surviving effective facts whose
     // surviving backing support still touches the input passages — the
     // truth readout backing already reflects complete conjunctive groups,
     // so a broken joint group or a revoked revision can never reach here.
