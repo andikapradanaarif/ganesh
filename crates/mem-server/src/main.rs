@@ -551,13 +551,20 @@ async fn search_handler(
                         // fallback never even computes the embedding — the
                         // fetch is lexical-only and the plan is pure grammar
                         // (zero ONNX).
+                        // U4: prep is reused VERBATIM — including
+                        // Some((None, plan)) when the embedder is absent.
+                        // embed_query must NEVER run here: this block holds
+                        // the store lock, and ONNX inference under the
+                        // Mutex<Store> serializes every other reader behind
+                        // a mutation-storm fallback. Any gap degrades to a
+                        // pure-grammar plan instead.
                         let qvec = if lexical_only_cap {
                             None
                         } else {
-                            prep.as_ref().and_then(|(q, _)| q.clone()).or_else(|| mem_core::embed::embed_query(&query))
+                            prep.as_ref().and_then(|(q, _)| q.clone())
                         };
                         let plan = prep.map(|(_, p)| p).unwrap_or_else(|| {
-                            mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), qvec.as_deref())
+                            mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), None)
                         });
                         let fetch_qvec = if lexical_only_cap { None } else { qvec.as_deref() };
                         let view = mem_core::search::fetch_phase_with_plan(&guard, &query, fetch_qvec, &projects, &as_of2, top_k, &fetch_scope, &cfg, plan)

@@ -649,24 +649,26 @@ fn retrieval_only_adaptive_executes_and_reports_arms() {
 #[test]
 fn retrieval_only_width_is_equal_across_search_modes() {
     for adaptive in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let data = minimal_h13_dataset(dir.path());
-        let out = dir.path().join("report.json");
-        let cache = dir.path().join("cache");
-        let m2 = crate::mode2::Mode2Runtime {
-            search_adaptive: adaptive,
-            ..Default::default()
-        };
-        let rc = run_locomo(data.to_str().unwrap(), 4, 1, out.to_str().unwrap(), cache.to_str().unwrap(), &m2);
-        assert!(rc == 0 || rc == 1, "run completes (rc {rc})");
-        let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("report json");
-        let agg = &report["aggregate"];
-        assert_eq!(agg["requested_top_k"].as_u64(), Some(4), "requested width recorded verbatim: {agg}");
-        assert_eq!(
-            agg["executed_top_k"].as_u64(), Some(10),
-            "executed Mode-1 width is exactly top_k.max(10) in the {} arm: {agg}",
-            if adaptive { "adaptive" } else { "legacy" }
-        );
+        for (requested, executed) in [(4usize, 10u64), (40, 24)] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = minimal_h13_dataset(dir.path());
+            let out = dir.path().join("report.json");
+            let cache = dir.path().join("cache");
+            let m2 = crate::mode2::Mode2Runtime {
+                search_adaptive: adaptive,
+                ..Default::default()
+            };
+            let rc = run_locomo(data.to_str().unwrap(), requested, 1, out.to_str().unwrap(), cache.to_str().unwrap(), &m2);
+            assert!(rc == 0 || rc == 1, "run completes (rc {rc})");
+            let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("report json");
+            let agg = &report["aggregate"];
+            assert_eq!(agg["requested_top_k"].as_u64(), Some(requested as u64), "requested width recorded verbatim: {agg}");
+            assert_eq!(
+                agg["executed_top_k"].as_u64(), Some(executed),
+                "executed Mode-1 width is requested.max(10) clamped to the server ceiling 24 in the {} arm: {agg}",
+                if adaptive { "adaptive" } else { "legacy" }
+            );
+        }
     }
 }
 

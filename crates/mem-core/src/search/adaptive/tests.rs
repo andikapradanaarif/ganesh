@@ -152,26 +152,58 @@ fn l0_exact_lexical_hit_terminates_at_l0() {
 #[test]
 fn l1_entity_targeted_hit_terminates_at_l1() {
     let (_dir, mut store) = test_store();
-    // Two near-equal-strength lexical competitors: either one alone
-    // covers the query completely, but neither dominates the other by
-    // the required margin — L0 cannot settle the ambiguity and must
-    // escalate. The entity-anchored L1 tier evaluates the merged pool
-    // and exits on acceptance strength, which its exit criteria allow.
-    imp(&mut store, "r-paris", "parislog", "alpha", "Alice lives in Paris. She moved there in early spring.");
-    imp(&mut store, "r-paris2", "parislog2", "alpha", "Alice lives in Paris. She moved there in late spring.");
+    // U1: the authentic non-competing L1 exit. "Where does Alice currently
+    // live?" is a CurrentState lookup — L0 skips intent_requires_escalation
+    // (narrow Single-only tier), L1 evaluates. Exactly ONE passage matches
+    // the query lexically, so there is no competition to override; the
+    // (Alice, lives_in, Paris) grounding is claim-aligned AND subject-role
+    // correct, so L1 certifies with zero dense scan and zero reranking.
+    imp(&mut store, "r-paris", "parislog", "alpha", "Alice currently lives in Paris. She moved there in early spring.");
     imp(&mut store, "r-node", "nodelog", "alpha", "Node.js is a JavaScript runtime built on the V8 engine.");
     store.rebuild_index().expect("rebuild");
     let (pa, ta) = passage_of(&store, "r-paris");
     write_fact(&mut store, "fact-lives", "alpha", "Alice", "lives_in", "Paris", Some("Paris"), "2025-01-01",
-        vec![support(&pa, &ta, "Alice lives in Paris")]);
+        vec![support(&pa, &ta, "Alice currently lives in Paris")]);
     store.rebuild_index().expect("rebuild");
     let cfg = cfg_soft_wide();
-    let (resp, trace) = run(&store, "Where does Alice live?", 3, &cfg, ExecutionTier::L4);
+    let (resp, trace) = run(&store, "Where does Alice currently live?", 3, &cfg, ExecutionTier::L4);
     assert_eq!(trace.tier_executed, ExecutionTier::L1, "entity-anchored hit terminates at L1: {:?}", trace.steps);
     assert!(!trace.dense_used, "L1 pays zero dense scan");
     assert!(!trace.rerank_used, "L1 pays zero reranking");
     assert!(trace.steps.iter().any(|s| s.tier == ExecutionTier::L1 && s.outcome == crate::types::ExecutionOutcome::Satisfied && s.reason == "entity_temporal_direct_hit"), "steps: {:?}", trace.steps);
-    assert!(resp.passages.iter().any(|p| p.text.contains("Alice lives in Paris")), "targeted passage returned: {:?}", resp.passages.iter().map(|p| &p.passage_id).collect::<Vec<_>>());
+    assert!(resp.passages.iter().any(|p| p.text.contains("lives in Paris")), "targeted passage returned: {:?}", resp.passages.iter().map(|p| &p.passage_id).collect::<Vec<_>>());
+}
+
+// U1(a): the SAME singleton corpus certifies at L1, but adding a second
+// lexically competitive passage — even one the entity evidence clearly
+// prefers against — must ALWAYS escalate: directional rivalries belong to
+// the cross-encoder, never to the entity early-exit.
+#[test]
+fn l1_never_overrides_multipassage_lexical_competition() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-paris", "parislog", "alpha", "Alice currently lives in Paris. She moved there in early spring.");
+    imp(&mut store, "r-paris2", "parislog2", "alpha", "Alice currently lives in Lyon part-time. She commutes every week.");
+    imp(&mut store, "r-node", "nodelog", "alpha", "Node.js is a JavaScript runtime built on the V8 engine.");
+    store.rebuild_index().expect("rebuild");
+    let (pa, ta) = passage_of(&store, "r-paris");
+    write_fact(&mut store, "fact-lives", "alpha", "Alice", "lives_in", "Paris", Some("Paris"), "2025-01-01",
+        vec![support(&pa, &ta, "Alice currently lives in Paris")]);
+    store.rebuild_index().expect("rebuild");
+    let cfg = cfg_soft_wide();
+    let (_resp, trace) = run(&store, "Where does Alice currently live?", 3, &cfg, ExecutionTier::L4);
+    let l1 = trace.steps.iter().find(|s| s.tier == ExecutionTier::L1);
+    if let Some(step) = l1 {
+        assert!(
+            !(step.outcome == crate::types::ExecutionOutcome::Satisfied),
+            "two lexically competitive passages must NEVER certify at L1: {:?}",
+            trace.steps
+        );
+    }
+    assert!(
+        trace.steps.iter().any(|s| matches!(s.tier, ExecutionTier::L2 | ExecutionTier::L3)),
+        "competitive pool escalates to the neural tiers: {:?}",
+        trace.steps
+    );
 }
 
 // ---------------------------------------------------------------
@@ -943,7 +975,7 @@ fn temporal_window_never_certifies_ambiguous_lexical_tie() {
         "alpha beta",
     );
     let resp = resp_with_top1("r1#p1");
-    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets, &[], &std::collections::HashSet::new());
+    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets, &[], &std::collections::HashSet::new(), "q", &[], &std::collections::HashSet::new());
     assert_eq!(verdict, Err("ambiguous_margin".to_string()), "in-window tie escalates: {verdict:?}");
     // Positive control: the rival falls OUTSIDE the window — the in-window
     // top-1 is uniquely preferred and temporal corroboration certifies.
@@ -951,11 +983,11 @@ fn temporal_window_never_certifies_ambiguous_lexical_tie() {
         vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2024-11-02")],
         "alpha beta",
     );
-    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets, &[], &std::collections::HashSet::new());
+    let verdict = super::verdict::l1_corroboration(&view, &resp, Some(&window), &no_targets, &[], &std::collections::HashSet::new(), "q", &[], &std::collections::HashSet::new());
     assert_eq!(verdict, Ok(()), "unique in-window top-1 certifies: {verdict:?}");
     // And the top-1 outside the window never corroborates at all.
     let resp_out = resp_with_top1("r1#p2");
-    let verdict = super::verdict::l1_corroboration(&view, &resp_out, Some(&window), &no_targets, &[], &std::collections::HashSet::new());
+    let verdict = super::verdict::l1_corroboration(&view, &resp_out, Some(&window), &no_targets, &[], &std::collections::HashSet::new(), "q", &[], &std::collections::HashSet::new());
     assert_eq!(verdict, Err("no_targeted_corroboration".to_string()), "out-of-window top-1 never corroborates: {verdict:?}");
 }
 // ---------------------------------------------------------------
@@ -1067,38 +1099,52 @@ fn claim_relevant_grounding_positively_corroborates() {
     // evaluated with claim-relevant vs claim-irrelevant grounding — only
     // the relevant fact certifies.
     let ev = |pred: &str, obj: &str, pid: &str| crate::facts::graph_read::TargetedEvidence {
-        passage_id: pid.into(), fact_id: "f".into(), subject_entity_id: "e".into(),
+        passage_id: pid.into(), fact_id: "f".into(), subject_entity_id: "e".into(), object_entity_id: None,
         predicate: pred.into(), object_text: obj.into(),
     };
     // Non-entity terms of "Where does Alice live?" minus the Alice mention.
     let non_entity: std::collections::HashSet<String> = ["live".to_string()].into_iter().collect();
     let targeted: std::collections::HashSet<String> = ["r1#p1".to_string()].into_iter().collect();
-    let view = temporal_test_view(vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2024-11-02")], "alpha beta");
+    let query = "Where does Alice live?";
+    let mentions: Vec<String> = vec!["alice".to_string()];
+    let matched: std::collections::HashSet<String> = ["e".to_string()].into_iter().collect();
+    // U1(a): entity certification requires a NON-competitive lexical pool —
+    // exactly one lexically matched candidate. The rival row is present in
+    // the pool but not lexically matched, so lexical_count == 1.
+    let mut view = temporal_test_view(vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2024-11-02")], "alpha beta");
+    view.candidates[1].lexically_matched = false;
     let resp = resp_with_top1("r1#p1");
     // Positive control: (Alice, lives_in, London) — predicate stems overlap
-    // the asked claim — corroborates.
-    let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted, &[ev("lives_in", "London", "r1#p1")], &non_entity);
+    // the asked claim AND the subject role matches — corroborates.
+    let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted, &[ev("lives_in", "London", "r1#p1")], &non_entity, query, &mentions, &matched);
     assert_eq!(verdict, Ok(()), "claim-relevant grounding corroborates: {verdict:?}");
     // Negative controls: irrelevant predicates NEVER corroborate, even
     // though the fact physically grounds the selected passage.
     for (pred, obj) in [("asked_about", "Ben"), ("likes", "Paris"), ("visited", "Paris")] {
-        let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted, &[ev(pred, obj, "r1#p1")], &non_entity);
+        let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted, &[ev(pred, obj, "r1#p1")], &non_entity, query, &mentions, &matched);
         assert_eq!(
             verdict,
             Err("no_targeted_corroboration".to_string()),
             "({pred}, {obj}) never corroborates a lives-in question: {verdict:?}"
         );
     }
-    // Ambiguity: claim-relevant grounding on BOTH competitive head hits —
-    // escalate rather than pick a winner.
-    let targeted2: std::collections::HashSet<String> = ["r1#p1".to_string(), "r1#p2".to_string()].into_iter().collect();
-    let both = vec![ev("lives_in", "London", "r1#p1"), ev("lives_in", "Leeds", "r1#p2")];
-    let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted2, &both, &non_entity);
-    assert_eq!(verdict, Err("ambiguous_margin".to_string()), "two claim-relevant head hits escalate: {verdict:?}");
-    // But relevance disambiguates: only top1 relevant — certifies.
-    let mixed = vec![ev("lives_in", "London", "r1#p1"), ev("likes", "Paris", "r1#p2")];
-    let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted2, &mixed, &non_entity);
-    assert_eq!(verdict, Ok(()), "irrelevant rival grounding does not disambiguate against top1: {verdict:?}");
+    // U1(a): as soon as BOTH rows are lexically matched the pool is a
+    // competition — L1 never overrides it regardless of grounding.
+    let view2 = temporal_test_view(vec![("r1#p1", 0, "2025-03-10"), ("r1#p2", 1, "2024-11-02")], "alpha beta");
+    let verdict = super::verdict::l1_corroboration(&view2, &resp, None, &targeted, &[ev("lives_in", "London", "r1#p1")], &non_entity, query, &mentions, &matched);
+    assert_eq!(verdict, Err("ambiguous_margin".to_string()), "multi-passage lexical competition always escalates: {verdict:?}");
+    // U1(b): the SAME claim-aligned fact with the query entity in the
+    // WRONG grammatical role never corroborates a subject-role question.
+    let wrong_role = crate::facts::graph_read::TargetedEvidence {
+        passage_id: "r1#p1".into(), fact_id: "f".into(), subject_entity_id: "someone-else".into(),
+        object_entity_id: Some("e".into()), predicate: "lives_in".into(), object_text: "London".into(),
+    };
+    let verdict = super::verdict::l1_corroboration(&view, &resp, None, &targeted, &[wrong_role], &non_entity, query, &mentions, &matched);
+    assert_eq!(
+        verdict,
+        Err("no_targeted_corroboration".to_string()),
+        "object-role evidence never corroborates a subject-role question: {verdict:?}"
+    );
 }
 
 #[test]
@@ -1188,24 +1234,140 @@ fn edge_closure_neighbor_fact_never_leaks_into_targeted_evidence() {
 fn claim_relevance_unit() {
     use crate::facts::graph_read::TargetedEvidence;
     let ev = |pred: &str, obj: &str| TargetedEvidence {
-        passage_id: "p".into(), fact_id: "f".into(), subject_entity_id: "e".into(),
+        passage_id: "p".into(), fact_id: "f".into(), subject_entity_id: "e".into(), object_entity_id: None,
         predicate: pred.into(), object_text: obj.into(),
     };
     let terms: std::collections::HashSet<String> = crate::search::tokenize::stemmed_tokens("Where does Alice live?")
         .into_iter().filter(|t| t != "alic").collect();
-    assert!(super::verdict::claim_relevant(&ev("lives_in", "London"), &terms), "lives_in overlaps live");
-    assert!(!super::verdict::claim_relevant(&ev("likes", "Paris"), &terms), "likes is irrelevant");
-    assert!(!super::verdict::claim_relevant(&ev("visited", "Paris"), &terms), "visited is irrelevant");
-    assert!(!super::verdict::claim_relevant(&ev("asked_about", "Ben"), &terms), "asked_about is irrelevant");
+    let query = "Where does Alice live?";
+    let mentions: Vec<String> = vec!["alice".to_string()];
+    let matched: std::collections::HashSet<String> = ["e".to_string()].into_iter().collect();
+    let cr = |e: &TargetedEvidence, t: &std::collections::HashSet<String>| super::verdict::claim_relevant(e, t, query, &mentions, &matched);
+    assert!(cr(&ev("lives_in", "London"), &terms), "lives_in overlaps live");
+    assert!(!cr(&ev("likes", "Paris"), &terms), "likes is irrelevant");
+    assert!(!cr(&ev("visited", "Paris"), &terms), "visited is irrelevant");
+    assert!(!cr(&ev("asked_about", "Ben"), &terms), "asked_about is irrelevant");
     // S1: object-text overlap NEVER certifies — "where Ben lives" shares
     // the stemmed content term "live" with the query, yet the fact asserts
     // nothing about where Alice lives. Only predicate alignment counts.
-    assert!(!super::verdict::claim_relevant(&ev("asked_about", "where Ben lives"), &terms),
+    assert!(!cr(&ev("asked_about", "where Ben lives"), &terms),
         "object overlap with the claim term never substitutes for predicate alignment");
     // T3: empty non-entity terms fail CLOSED — open-ended entity queries
     // carry no claim content to discriminate with, so no fact corroborates
     // and the ladder escalates to L2/L3 instead of certifying a decoy.
-    assert!(!super::verdict::claim_relevant(&ev("likes", "Paris"), &std::collections::HashSet::new()));
+    assert!(!cr(&ev("likes", "Paris"), &std::collections::HashSet::new()));
+    // U1: directional role constraint — "Where does Alice live?" assigns
+    // the SUBJECT role to Alice; evidence with Alice only in the object
+    // never corroborates, and vice versa for "Who hired Alice?".
+    let obj_ev = TargetedEvidence {
+        passage_id: "p".into(), fact_id: "f".into(), subject_entity_id: "x".into(), object_entity_id: Some("e".into()),
+        predicate: "lives_in".into(), object_text: "London".into(),
+    };
+    assert!(!cr(&obj_ev, &terms), "object-role evidence fails a subject-role question");
+    let obj_query = "Who hired Alice?";
+    let cro = |e: &TargetedEvidence| super::verdict::claim_relevant(e, &terms, obj_query, &mentions, &matched);
+    assert!(cro(&obj_ev), "object-role evidence corroborates an object-role question");
+    assert!(!cro(&ev("lives_in", "London")), "subject-only evidence fails an object-role question");
+    // Passive/copula shapes fail closed regardless of alignment.
+    for q in ["Who was hired by Alice?", "Who was Alice hired by?", "Who is Alice?"] {
+        assert!(
+            !super::verdict::claim_relevant(&ev("lives_in", "London"), &terms, q, &mentions, &matched),
+            "{q} fails closed"
+        );
+    }
+}
+
+// U1: mirrored directional corroboration — for every directional shape,
+// claim-aligned evidence in the WRONG grammatical role never corroborates,
+// while the same predicate in the RIGHT role does. Runs without models.
+#[test]
+fn mirrored_directional_corroboration_roles() {
+    use crate::facts::graph_read::TargetedEvidence;
+    // (query, mention, evidence subject/object for ANSWER role, inverted)
+    // qe = the query entity id; xe = some other entity id.
+    // (query, mention, predicate) — the predicate's stemmed tokens overlap
+    // the query's claim term in BOTH roles, so only the role discriminates.
+    let shapes: Vec<(&str, &str, &str)> = vec![
+        ("Who did Alice hire?", "alice", "hired"),
+        ("Who hired Alice?", "alice", "hired"),
+        ("Who does Alice manage?", "alice", "manages"),
+        ("Who manages Alice?", "alice", "manages"),
+        ("Who does Alice report to?", "alice", "reports_to"),
+        ("Who reports to Alice?", "alice", "reports_to"),
+        ("Where does Alice live?", "alice", "lives_in"),
+        ("Who founded Acme?", "acme", "founded"),
+    ];
+    let matched: std::collections::HashSet<String> = ["qe".to_string()].into_iter().collect();
+    for (query, mention, predicate) in &shapes {
+        // Production construction: stemmed query tokens minus the stemmed
+        // tokens of the matched entity mentions.
+        let mention_stems: std::collections::HashSet<String> = crate::search::tokenize::stemmed_tokens(mention).into_iter().collect();
+        let terms: std::collections::HashSet<String> = crate::search::tokenize::stemmed_tokens(query)
+            .into_iter().filter(|t| !mention_stems.contains(t)).collect();
+        let pred_stems: Vec<String> = crate::search::tokenize::stemmed_tokens(&predicate.replace('_', " "));
+        assert!(
+            pred_stems.iter().any(|t| terms.contains(t)),
+            "fixture soundness: {predicate} stemmed {pred_stems:?} overlaps query terms {terms:?}"
+        );
+        let mentions: Vec<String> = vec![mention.to_string()];
+        let role = super::verdict::directional_role_constraint(query, &mentions);
+        // The fact placing the query entity in its correct grammatical role.
+        let (right, wrong) = match role {
+            super::verdict::RoleConstraint::RequireSubject => (
+                TargetedEvidence {
+                    passage_id: "p".into(), fact_id: "f".into(), subject_entity_id: "qe".into(), object_entity_id: Some("xe".into()),
+                    predicate: predicate.to_string(), object_text: "o".into(),
+                },
+                TargetedEvidence {
+                    passage_id: "p".into(), fact_id: "f".into(), subject_entity_id: "xe".into(), object_entity_id: Some("qe".into()),
+                    predicate: predicate.to_string(), object_text: "o".into(),
+                },
+            ),
+            super::verdict::RoleConstraint::RequireObject => (
+                TargetedEvidence {
+                    passage_id: "p".into(), fact_id: "f".into(), subject_entity_id: "xe".into(), object_entity_id: Some("qe".into()),
+                    predicate: predicate.to_string(), object_text: "o".into(),
+                },
+                TargetedEvidence {
+                    passage_id: "p".into(), fact_id: "f".into(), subject_entity_id: "qe".into(), object_entity_id: Some("xe".into()),
+                    predicate: predicate.to_string(), object_text: "o".into(),
+                },
+            ),
+            other => panic!("{query}: expected a clear directional role, got {other:?}"),
+        };
+        let cr = |e: &TargetedEvidence| super::verdict::claim_relevant(e, &terms, query, &mentions, &matched);
+        // The predicate stems overlap the claim term in BOTH cases — only
+        // the role discriminates them.
+        assert!(cr(&right), "{query}: correct-role claim-aligned evidence corroborates");
+        assert!(!cr(&wrong), "{query}: inverted-role claim-aligned evidence NEVER corroborates");
+    }
+}
+
+// U1: the directional role detector itself — structural shapes only.
+#[test]
+fn directional_role_constraint_shapes() {
+    use super::verdict::{directional_role_constraint, RoleConstraint};
+    let m = vec!["alice".to_string()];
+    let acme = vec!["acme".to_string()];
+    // Active wh-object/adjunct — inversion auxiliary before the mention.
+    for q in ["Where does Alice live?", "Who did Alice hire?", "What has Alice built?", "When did Alice graduate?"] {
+        assert_eq!(directional_role_constraint(q, &m), RoleConstraint::RequireSubject, "{q}");
+    }
+    // Determiner-what with inversion still inverts — the aux before the
+    // mention decides, not the token after the wh-word.
+    assert_eq!(directional_role_constraint("What activities did Alice do?", &m), RoleConstraint::RequireSubject);
+    // Active wh-subject — predicate verb directly after the wh-word.
+    assert_eq!(directional_role_constraint("Who hired Alice?", &m), RoleConstraint::RequireObject);
+    assert_eq!(directional_role_constraint("Who manages Alice?", &m), RoleConstraint::RequireObject);
+    assert_eq!(directional_role_constraint("Who reports to Alice?", &m), RoleConstraint::RequireObject);
+    assert_eq!(directional_role_constraint("Who founded Acme?", &acme), RoleConstraint::RequireObject);
+    // Passive and copula shapes fail closed.
+    assert_eq!(directional_role_constraint("Who was hired by Alice?", &m), RoleConstraint::FailClosed);
+    assert_eq!(directional_role_constraint("Where was Alice born?", &m), RoleConstraint::FailClosed);
+    assert_eq!(directional_role_constraint("Who is Alice?", &m), RoleConstraint::FailClosed);
+    // Non-directional questions carry no constraint.
+    assert_eq!(directional_role_constraint("Compare Alice and Zoe on music awards.", &m), RoleConstraint::None);
+    assert_eq!(directional_role_constraint("How do Alice's rehearsals compare?", &m), RoleConstraint::None);
 }
 // ---------------------------------------------------------------
 // R4/H5: eligible-slot discovery vs complete-slot materialization —
@@ -1364,6 +1526,56 @@ fn scope_visibility_parity_across_discovery_channels() {
         );
     }
     drop(store); drop(dir);
+}
+
+// U2: L4 candidate discovery is insertion-order independent — reversing
+// the physical write order of 110 FTS-matching facts plus 24 newer recency
+// facts must produce the byte-identical effective bridge graph.
+fn invariance_fixture(reverse: bool) -> (tempfile::TempDir, Store, Vec<String>) {
+    let (dir, mut store) = test_store();
+    imp(&mut store, "r-base", "baseart", "alpha", "Alice and Zoe compared their music award collections over lunch.");
+    store.rebuild_index().expect("rebuild");
+    let (pb, tb) = passage_of(&store, "r-base");
+    let mut keys: Vec<(String, String, String, String)> = Vec::new(); // (key, subject, predicate, valid_from)
+    for i in 0..110 {
+        let subject = if i % 2 == 0 { "Alice" } else { "Zoe" };
+        keys.push((format!("match-{i}"), subject.to_string(), format!("musicawardrel{i}"), format!("2025-{:02}-15", (i % 12) + 1)));
+    }
+    for i in 0..24 {
+        let subject = if i % 2 == 0 { "Zoe" } else { "Alice" };
+        keys.push((format!("recent-{i}"), subject.to_string(), format!("recentrel{i}"), "2026-03-01".to_string()));
+    }
+    if reverse {
+        keys.reverse();
+    }
+    for (key, subject, predicate, valid_from) in &keys {
+        write_fact_slotted(&mut store, key, "alpha", "", subject, predicate, "music award collection", None,
+            valid_from, "multi", vec![support(&pb, &tb, "music award collections")]);
+    }
+    let alice = crate::facts::graph_read::resolve_query_entities_indexed(&store, "Compare Alice and Zoe on music awards.", &projects(), 8).expect("resolve seeds");
+    (dir, store, alice)
+}
+
+#[test]
+fn l4_discovery_is_insertion_order_independent() {
+    let (_da, store_fwd, seeds_fwd) = invariance_fixture(false);
+    let (_db, store_rev, seeds_rev) = invariance_fixture(true);
+    assert_eq!(seeds_fwd, seeds_rev, "seed resolution itself is order-independent");
+    let terms: Vec<String> = vec!["music".to_string(), "award".to_string()];
+    let graph = |store: &Store, seeds: &[String]| {
+        let read = crate::facts::graph_read::BridgeRead {
+            seeds, uncovered_terms: &terms, projects: &projects(), as_of: "2026-06-01", scope: "",
+        };
+        crate::facts::graph_read::effective_bridge_graph(store, &read)
+            .expect("bridge graph")
+            .iter()
+            .map(|f| (f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone(), f.passage_ids.clone(), f.status.clone()))
+            .collect::<Vec<_>>()
+    };
+    let fwd = graph(&store_fwd, &seeds_fwd);
+    let rev = graph(&store_rev, &seeds_rev);
+    assert!(!fwd.is_empty(), "fixture non-vacuous: the graph discovers slots");
+    assert_eq!(fwd, rev, "effective bridge graph is byte-identical across reversed insertion order");
 }
 
 // T2: one high-churn slot counts once in the priority-3 scan window —

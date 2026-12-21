@@ -235,6 +235,14 @@ pub(crate) fn post_json(rest: &str, key: &str, path: &str, body: Value) -> Resul
 /// adaptive` the request carries the ladder opt-in and execution trace, and
 /// an optional tier cap — legacy callers pass `false`/`None` and produce the
 /// byte-identical historical request shape.
+/// U3: the honest Mode-1 retrieval width — the server's execution width is
+/// always `top_k.clamp(1, 24)`, so a request above 24 silently narrows at
+/// the server and a report claiming width 40 would be fiction. Both arms
+/// request AND report this exact effective width.
+pub(crate) fn mode1_effective_top_k(requested: usize) -> usize {
+    requested.max(10).clamp(1, 24)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn search_soft_m2(rest: &str, key: &str, question: &str, top_k: usize, as_of: Option<&str>, include_abstained: bool, adaptive: bool, max_tier: Option<&str>) -> Value {
     let mut body = json!({"query": question, "key": key, "top_k": top_k, "include_abstained_passages": include_abstained});

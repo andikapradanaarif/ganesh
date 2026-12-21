@@ -653,7 +653,7 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
     // S4: identical effective width in both retrieval-only arms — see
     // locomo.rs. Legacy stays bit-identical; adaptive answers the same
     // width request.
-    let mode1_k = top_k.max(10);
+    let mode1_k = benchutil::mode1_effective_top_k(top_k);
     let resp = if retrieval_only_adaptive {
         benchutil::search_soft_m2(&server.rest, "owner-key", question, mode1_k, Some(&qdate), false, true, m2.max_tier.as_deref())
     } else {
@@ -1289,7 +1289,7 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
     report["aggregate"]["requested_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
     report["aggregate"]["executed_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
     report["aggregate"]["requested_top_k"] = json!(top_k);
-    report["aggregate"]["executed_top_k"] = json!(top_k.max(10));
+    report["aggregate"]["executed_top_k"] = json!(benchutil::mode1_effective_top_k(top_k));
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }
@@ -1475,27 +1475,29 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
     #[test]
     fn longmemeval_retrieval_only_width_is_equal_across_search_modes() {
         for adaptive in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let fixture = json!([{
-                "question_id":"q1","question_type":"single-session-user","question":"What tea does the user like?",
-                "answer":"mint tea","question_date":"2023/05/08 (Mon) 10:00","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
-                "answer_session_ids":["s1"],
-                "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
-            }]);
-            let data = dir.path().join("lme.json");
-            std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
-            let m2rt = Mode2Runtime { search_adaptive: adaptive, reader: None, judge: None, consolidator: None, ..Default::default() };
-            let out = dir.path().join("report.json");
-            let rc = run_longmemeval(data.to_str().unwrap(), 4, 0, out.to_str().unwrap(), "", &m2rt);
-            assert!(rc == 0 || rc == 1, "run completes (rc {rc})");
-            let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("report json");
-            let agg = &report["aggregate"];
-            assert_eq!(agg["requested_top_k"].as_u64(), Some(4), "requested width recorded verbatim: {agg}");
-            assert_eq!(
-                agg["executed_top_k"].as_u64(), Some(10),
-                "executed Mode-1 width is exactly top_k.max(10) in the {} arm: {agg}",
-                if adaptive { "adaptive" } else { "legacy" }
-            );
+            for (requested, executed) in [(4usize, 10u64), (40, 24)] {
+                let dir = tempfile::tempdir().unwrap();
+                let fixture = json!([{
+                    "question_id":"q1","question_type":"single-session-user","question":"What tea does the user like?",
+                    "answer":"mint tea","question_date":"2023/05/08 (Mon) 10:00","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                    "answer_session_ids":["s1"],
+                    "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+                }]);
+                let data = dir.path().join("lme.json");
+                std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+                let m2rt = Mode2Runtime { search_adaptive: adaptive, reader: None, judge: None, consolidator: None, ..Default::default() };
+                let out = dir.path().join("report.json");
+                let rc = run_longmemeval(data.to_str().unwrap(), requested, 0, out.to_str().unwrap(), "", &m2rt);
+                assert!(rc == 0 || rc == 1, "run completes (rc {rc})");
+                let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("report json");
+                let agg = &report["aggregate"];
+                assert_eq!(agg["requested_top_k"].as_u64(), Some(requested as u64), "requested width recorded verbatim: {agg}");
+                assert_eq!(
+                    agg["executed_top_k"].as_u64(), Some(executed),
+                    "executed Mode-1 width is requested.max(10) clamped to the server ceiling 24 in the {} arm: {agg}",
+                    if adaptive { "adaptive" } else { "legacy" }
+                );
+            }
         }
     }
 

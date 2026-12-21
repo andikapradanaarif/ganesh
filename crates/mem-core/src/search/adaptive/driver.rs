@@ -46,6 +46,9 @@ pub struct AdaptiveDriver {
     /// `strict_abstention_escalate`) — L1 must resolve, not inherit.
     /// Entities the indexed resolver matched in the query.
     l1_matched_entities: Vec<String>,
+    /// Normalized surface forms of the matched entity mentions — the
+    /// grammatical role check locates the mention span in the raw query.
+    l1_matched_mentions: Vec<String>,
     /// Eligible passages grounded by effective entity facts at L1.
     l1_targeted_pids: HashSet<String>,
     /// H4: typed claim evidence behind every targeted hit — corroboration
@@ -85,6 +88,7 @@ impl AdaptiveDriver {
             l3_resp: None,
             pending_targeted: Vec::new(),
             l1_matched_entities: Vec::new(),
+            l1_matched_mentions: Vec::new(),
             l1_targeted_pids: HashSet::new(),
             l1_targeted_evidence: Vec::new(),
             l1_non_entity_terms: std::collections::HashSet::new(),
@@ -220,6 +224,7 @@ impl AdaptiveDriver {
                     v
                 };
                 self.l1_matched_entities = seeds.clone();
+                self.l1_matched_mentions = detailed.iter().map(|(_, norm)| norm.clone()).collect();
                 // H4: the query's non-entity stemmed content terms — the
                 // claim being asked ABOUT the entities. Stemmed tokens of
                 // every matched entity mention are subtracted, so "Where
@@ -479,6 +484,9 @@ impl AdaptiveDriver {
             &self.l1_targeted_pids,
             &self.l1_targeted_evidence,
             &self.l1_non_entity_terms,
+            &self.query,
+            &self.l1_matched_mentions,
+            &self.l1_matched_entities.iter().cloned().collect(),
         );
         let satisfied = corroboration.is_ok()
             && strong_hit

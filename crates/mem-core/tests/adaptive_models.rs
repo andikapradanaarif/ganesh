@@ -323,6 +323,180 @@ fn object_overlap_grounded_decoy_escalates_and_selects_truth() {
 }
 
 // -------------------------------------------------------------------
+// U2: end-to-end insertion-order invariance with real models — two stores
+// with identical logical content written in reverse physical order must
+// produce byte-identical adaptive responses and L4 trace counters.
+// -------------------------------------------------------------------
+fn invariance_store(dir: &std::path::Path, reverse: bool) -> Store {
+    let mut store = Store::open(dir).unwrap();
+    imp(&mut store, "r-base", "baseart", "Alice and Zoe compared their music award collections over lunch at the festival.");
+    imp(&mut store, "r-details", "detailart", "The registry records every medal certificate and trophy engraving in the archive.");
+    store.rebuild_index().expect("rebuild");
+    let pb = mem_core::store::first_passage_id(&store, "r-details").expect("pid details");
+    let base_text = "The registry records every medal certificate and trophy engraving in the archive.";
+    let mut keys: Vec<(String, String, String, String)> = Vec::new();
+    for i in 0..110 {
+        let subject = if i % 2 == 0 { "Alice" } else { "Zoe" };
+        keys.push((format!("match-{i}"), subject.to_string(), format!("musicawardrel{i}"), format!("2025-{:02}-15", (i % 12) + 1)));
+    }
+    for i in 0..24 {
+        let subject = if i % 2 == 0 { "Zoe" } else { "Alice" };
+        keys.push((format!("recent-{i}"), subject.to_string(), format!("recentrel{i}"), "2026-03-01".to_string()));
+    }
+    if reverse {
+        keys.reverse();
+    }
+    for (key, subject, predicate, valid_from) in &keys {
+        let spec = mem_core::facts::FactWriteSpec {
+            idempotency_key: key.clone(), project: "alpha".into(), scope: String::new(),
+            subject: subject.clone(), subject_aliases: vec![], entity_kind: "person".into(),
+            predicate: predicate.clone(), object_text: "music award collection".into(),
+            object_entity: None, object_entity_aliases: vec![],
+            slot_cardinality: "multi".into(), valid_from: Some(valid_from.clone()),
+            authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+            supports: vec![support_json(&pb, base_text, "medal certificate")],
+            support_groups: vec![],
+        };
+        mem_core::facts::write::upsert_fact(&mut store, &spec).expect("write fact");
+    }
+    store.rebuild_index().expect("rebuild");
+    store
+}
+
+#[test]
+fn l4_end_to_end_is_insertion_order_independent() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store_fwd = invariance_store(&dir.path().join("fwd.db"), false);
+    let store_rev = invariance_store(&dir.path().join("rev.db"), true);
+    let query = "Compare Alice and Zoe on music awards.";
+    let cfg = RetrievalConfig::default();
+    // Graph-level invariance
+    let graph = |store: &Store| {
+        let seeds = mem_core::facts::graph_read::resolve_query_entities_indexed(store, query, &projects(), 8).expect("seeds");
+        let terms: Vec<String> = vec!["music".to_string(), "award".to_string()];
+        let read = mem_core::facts::graph_read::BridgeRead {
+            seeds: &seeds, uncovered_terms: &terms, projects: &projects(), as_of: "2026-06-01", scope: "",
+        };
+        mem_core::facts::graph_read::effective_bridge_graph(store, &read)
+            .expect("graph")
+            .iter()
+            .map(|f| (f.subject_entity_id.clone(), f.predicate.clone(), f.passage_ids.clone()))
+            .collect::<Vec<_>>()
+    };
+    let (g_fwd, g_rev) = (graph(&store_fwd), graph(&store_rev));
+    assert!(!g_fwd.is_empty(), "fixture non-vacuous");
+    assert_eq!(g_fwd, g_rev, "effective bridge graph byte-identical across insertion orders");
+    // End-to-end invariance
+    let (resp_fwd, trace_fwd) = search_adaptive(&store_fwd, query, &projects(), "2026-06-01", 6, "", &cfg, ExecutionTier::L4).expect("fwd search");
+    let (resp_rev, trace_rev) = search_adaptive(&store_rev, query, &projects(), "2026-06-01", 6, "", &cfg, ExecutionTier::L4).expect("rev search");
+    // Parity invariance, end to end. (On this minimal corpus every passage
+    // lands in the dense-recall pool, so bridge counters are structurally
+    // zero — the non-vacuous ordering invariant is the graph assertion
+    // above, which carries real crowd slots through the scan windows.)
+    assert_eq!(trace_fwd.l4_candidates_found, trace_rev.l4_candidates_found, "l4_candidates_found identical");
+    assert_eq!(trace_fwd.l4_passages_selected, trace_rev.l4_passages_selected, "l4_passages_selected identical");
+    let pids = |r: &mem_core::types::SearchResponse| r.passages.iter().map(|p| p.passage_id.clone()).collect::<Vec<_>>();
+    assert_eq!(resp_fwd.status, resp_rev.status, "status identical");
+    assert_eq!(pids(&resp_fwd), pids(&resp_rev), "returned passage IDs byte-identical across insertion orders");
+}
+
+// -------------------------------------------------------------------
+// U1: mirrored directional regression — 8 directional shapes x 4 fact
+// coverage states (neither / decoy-only / answer-only / both). The decoy
+// is always the ROLE-INVERTED claim-aligned fact: identical predicate
+// alignment, wrong grammatical role. Adaptive must match legacy L3 in
+// every cell of the matrix — the L1 early-exit may never certify a
+// directional rivalry or an inverted-role decoy.
+// -------------------------------------------------------------------
+struct RoleFact<'a> {
+    key: &'a str,
+    subject: &'a str,
+    predicate: &'a str,
+    object: &'a str,
+    passage_id: &'a str,
+    passage_text: &'a str,
+    needle: &'a str,
+}
+
+fn write_role_fact(store: &mut Store, f: &RoleFact<'_>) {
+    let spec = mem_core::facts::FactWriteSpec {
+        idempotency_key: f.key.into(), project: "alpha".into(), scope: String::new(),
+        subject: f.subject.into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: f.predicate.into(), object_text: f.object.into(),
+        object_entity: Some(f.object.to_string()), object_entity_aliases: vec![],
+        slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+        authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+        supports: vec![support_json(f.passage_id, f.passage_text, f.needle)],
+        support_groups: vec![],
+    };
+    mem_core::facts::write::upsert_fact(store, &spec).expect("write fact");
+}
+
+#[test]
+fn mirrored_directional_shapes_match_legacy_l3() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let cfg = RetrievalConfig::default();
+    // (shape label, query, answer (subject, predicate, object), decoy-inverted (subject, predicate, object), answer sentence, decoy sentence)
+    type FactTriple = (&'static str, &'static str, &'static str);
+    type ShapeRow = (&'static str, &'static str, FactTriple, FactTriple, &'static str, &'static str);
+    let shapes: Vec<ShapeRow> = vec![
+        ("hire-subj", "Who did Alice hire?",
+            ("Alice", "hired", "Ben"), ("Ben", "hired", "Alice"),
+            "Alice hired Ben as the studio engineer in March.", "Ben hired Alice as the studio engineer in March."),
+        ("hire-obj", "Who hired Alice?",
+            ("Ben", "hired", "Alice"), ("Alice", "hired", "Ben"),
+            "Ben hired Alice as the studio engineer in March.", "Alice hired Ben as the studio engineer in March."),
+        ("manage-subj", "Who does Alice manage?",
+            ("Alice", "manages", "Carol"), ("Carol", "manages", "Alice"),
+            "Alice manages Carol on the platform team.", "Carol manages Alice on the platform team."),
+        ("manage-obj", "Who manages Alice?",
+            ("Carol", "manages", "Alice"), ("Alice", "manages", "Carol"),
+            "Carol manages Alice on the platform team.", "Alice manages Carol on the platform team."),
+        ("report-subj", "Who does Alice report to?",
+            ("Alice", "reports_to", "Dan"), ("Dan", "reports_to", "Alice"),
+            "Alice reports to Dan since the reorg.", "Dan reports to Alice since the reorg."),
+        ("report-obj", "Who reports to Alice?",
+            ("Dan", "reports_to", "Alice"), ("Alice", "reports_to", "Dan"),
+            "Dan reports to Alice since the reorg.", "Alice reports to Dan since the reorg."),
+        ("location-subj", "Where does Alice live?",
+            ("Alice", "lives_in", "London"), ("Ben", "lives_with", "Alice"),
+            "Alice lives in London near the river.", "Ben lives with Alice in a shared flat."),
+        ("founding-obj", "Who founded Acme?",
+            ("Priya", "founded", "Acme"), ("Acme", "founded_by", "Priya"),
+            "Priya Raman founded Acme in a small workshop.", "Acme was founded by Priya in a small workshop."),
+    ];
+    for coverage in ["neither", "decoy-only", "answer-only", "both"] {
+        for (label, query, answer, decoy, answer_text, decoy_text) in &shapes {
+            let dir = tempfile::tempdir().unwrap();
+            let dbname = format!("dir-{}-{}.db", label.replace('-', ""), coverage.replace('-', ""));
+            let mut store = Store::open(&dir.path().join(dbname)).unwrap();
+            imp(&mut store, "r-answer", "ansart", answer_text);
+            imp(&mut store, "r-decoy", "decoyart", decoy_text);
+            imp(&mut store, "r-fill", "filler", "The weekly newsletter covers office plants and cafeteria menus.");
+            store.rebuild_index().expect("rebuild");
+            let pa = mem_core::store::first_passage_id(&store, "r-answer").expect("pid answer");
+            let pd = mem_core::store::first_passage_id(&store, "r-decoy").expect("pid decoy");
+            if matches!(coverage, "answer-only" | "both") {
+                write_role_fact(&mut store, &RoleFact { key: &format!("fact-answer-{label}"), subject: answer.0, predicate: answer.1, object: answer.2, passage_id: &pa, passage_text: answer_text, needle: answer_text });
+            }
+            if matches!(coverage, "decoy-only" | "both") {
+                write_role_fact(&mut store, &RoleFact { key: &format!("fact-decoy-{label}"), subject: decoy.0, predicate: decoy.1, object: decoy.2, passage_id: &pd, passage_text: decoy_text, needle: decoy_text });
+            }
+            store.rebuild_index().expect("rebuild");
+            let cell = format!("{label}/{coverage}");
+            assert_adaptive_matches_legacy_l3(&store, &cell, query, &cfg, "2026-06-01");
+        }
+    }
+}
+
+// -------------------------------------------------------------------
 // H16: 7-case narrow strict-query adversarial suite. Every fixture pairs
 // the correct answer passage with a competitive distractor so the fused
 // pool is a genuine two-candidate race — ordinal retriever agreement

@@ -769,7 +769,7 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
         // and adaptive answers the identical width request (its internal
         // expanded-recall pool widening is unaffected). Without this the
         // adaptive arm silently enjoyed a wider response budget.
-        let mode1_k = top_k.max(10);
+        let mode1_k = benchutil::mode1_effective_top_k(top_k);
         let resp = if retrieval_only_adaptive {
             benchutil::search_soft_m2(&server.rest, "owner-key", question, mode1_k, Some(&max_date), false, true, m2.max_tier.as_deref())
         } else {
@@ -1267,7 +1267,7 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
     // S4: Mode-1 retrieval width transparency — both arms execute the same
     // effective width so recall comparisons are width-honest.
     report["aggregate"]["requested_top_k"] = json!(top_k);
-    report["aggregate"]["executed_top_k"] = json!(top_k.max(10));
+    report["aggregate"]["executed_top_k"] = json!(benchutil::mode1_effective_top_k(top_k));
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }

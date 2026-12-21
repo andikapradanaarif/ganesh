@@ -78,9 +78,89 @@ pub(crate) fn escalate_reason(resp: &SearchResponse, coverage: f64, floor: f64) 
 /// candidates stay in the pool so L2/L3 still evaluate them; only the L1
 /// early exit demands predicate alignment. Domain-general — no predicate
 /// tables, purely lexical-claim overlap.
+/// U1: the grammatical role a clear directional wh-question assigns to the
+/// matched entity. Purely structural detection over closed-class function
+/// words (auxiliaries/copulas) — zero content-verb dictionaries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RoleConstraint {
+    /// Not a clear directional question — predicate alignment only.
+    None,
+    /// Active wh-object/adjunct ("Where does Alice live?", "Who did Alice
+    /// hire?"): the query entity is the grammatical SUBJECT — only facts
+    /// whose subject is a query entity may corroborate.
+    RequireSubject,
+    /// Active wh-subject ("Who hired Alice?", "Who founded Acme?"): the
+    /// query entity is the grammatical OBJECT — only facts whose object is
+    /// a query entity may corroborate.
+    RequireObject,
+    /// Passive or otherwise unclassifiable directional shape — fail closed
+    /// so the ladder escalates to L2/L3 neural disambiguation.
+    FailClosed,
+}
+
+/// Detect the directional role constraint from the raw query and the
+/// matched entity mention surface forms (normalized). Structural scan of
+/// the token span between the wh-word and the first entity mention:
+/// - any `was`/`were` in the query → passive ambiguity → fail closed;
+/// - any copula (`is`/`are`/`am`) before the mention → copular, direction
+///   undecidable → fail closed;
+/// - any auxiliary (`did`/`does`/`do`/`has`/`have`/`had`/`will`/`would`/
+///   `can`/`could`) before the mention → inversion: the entity is the
+///   subject of the clause → RequireSubject;
+/// - otherwise the predicate verb precedes the entity mention with no
+///   inversion → the entity is the object/adjunct → RequireObject.
+pub(crate) fn directional_role_constraint(query: &str, mention_norms: &[String]) -> RoleConstraint {
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if tokens.len() < 2 || !matches!(tokens[0].as_str(), "who" | "whom" | "what" | "where" | "when") {
+        return RoleConstraint::None;
+    }
+    if tokens.iter().any(|t| t == "was" || t == "were") {
+        return RoleConstraint::FailClosed;
+    }
+    // Earliest entity mention start position (token index) and its width.
+    let mut mention_span: Option<(usize, usize)> = None;
+    for norm in mention_norms {
+        let words: Vec<&str> = norm.split_whitespace().collect();
+        if words.is_empty() || words.len() > tokens.len() {
+            continue;
+        }
+        for start in 0..=(tokens.len() - words.len()) {
+            if tokens[start..start + words.len()].iter().map(String::as_str).eq(words.iter().copied()) {
+                let better = mention_span.is_none_or(|(pos, _)| start < pos);
+                if better {
+                    mention_span = Some((start, words.len()));
+                }
+                break;
+            }
+        }
+    }
+    let Some((mention_start, _width)) = mention_span else {
+        return RoleConstraint::None;
+    };
+    const AUX: [&str; 10] = ["did", "does", "do", "has", "have", "had", "will", "would", "can", "could"];
+    let pre: &[String] = &tokens[1..mention_start.min(tokens.len())];
+    if pre.iter().any(|t| t == "is" || t == "are" || t == "am") {
+        return RoleConstraint::FailClosed;
+    }
+    if pre.iter().any(|t| AUX.contains(&t.as_str())) {
+        return RoleConstraint::RequireSubject;
+    }
+    if !pre.is_empty() {
+        return RoleConstraint::RequireObject;
+    }
+    RoleConstraint::FailClosed
+}
+
 pub(crate) fn claim_relevant(
     evidence: &crate::facts::graph_read::TargetedEvidence,
     non_entity_terms: &std::collections::HashSet<String>,
+    query: &str,
+    mention_norms: &[String],
+    matched_entities: &std::collections::HashSet<String>,
 ) -> bool {
     if non_entity_terms.is_empty() {
         // T3: fail CLOSED. No claim content beyond the entity mention
@@ -89,6 +169,25 @@ pub(crate) fn claim_relevant(
         // otherwise corroborate, letting an arbitrary decoy certify an
         // ambiguous pool at L1. Escalate to L2/L3 instead.
         return false;
+    }
+    // U1: directional role safety — for clear directional questions the
+    // corroborating fact must place the query entity in the grammatically
+    // correct role. "Who hired Alice?" is answered by (X, hired, Alice) —
+    // never by (Alice, hired, Ben), however well the predicate aligns.
+    match directional_role_constraint(query, mention_norms) {
+        RoleConstraint::FailClosed => return false,
+        RoleConstraint::RequireSubject => {
+            if !matched_entities.contains(&evidence.subject_entity_id) {
+                return false;
+            }
+        }
+        RoleConstraint::RequireObject => {
+            let Some(object) = evidence.object_entity_id.as_deref() else { return false };
+            if !matched_entities.contains(object) {
+                return false;
+            }
+        }
+        RoleConstraint::None => {}
     }
     let pred_text: String = evidence
         .predicate
@@ -103,6 +202,10 @@ pub(crate) fn claim_relevant(
     false
 }
 
+// The query/mention/entity-id triple is passed flat rather than bundled
+// because every caller already holds them as separate locals; same
+// precedent as the retrieval-wide helpers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn l1_corroboration(
     view: &CorpusView,
     resp: &SearchResponse,
@@ -110,6 +213,9 @@ pub(crate) fn l1_corroboration(
     l1_targeted_pids: &std::collections::HashSet<String>,
     l1_targeted_evidence: &[crate::facts::graph_read::TargetedEvidence],
     l1_non_entity_terms: &std::collections::HashSet<String>,
+    query: &str,
+    l1_matched_mentions: &[String],
+    l1_matched_entities: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
     let Some(top1) = resp.passages.first() else {
         return Err("no_targeted_corroboration".to_string());
@@ -139,6 +245,15 @@ pub(crate) fn l1_corroboration(
     if l1_targeted_pids.is_empty() {
         return Err("no_targeted_corroboration".to_string());
     }
+    // U1(a): L1 NEVER overrides a multi-passage lexical competition.
+    // Directional or partial-graph rivalries ("Alice hired Ben" vs "Carol
+    // hired Alice") are exactly what the neural cross-encoder exists to
+    // disambiguate — the entity early-exit is reserved for unambiguous
+    // singleton lookups and zero-lexical targeted rescues.
+    let lexical_count = view.candidates.iter().filter(|c| c.lexically_matched).count();
+    if lexical_count > 1 {
+        return Err("ambiguous_margin".to_string());
+    }
     // Entity corroboration: the selected top-1 is itself grounded by an
     // effective entity fact, AND targeting uniquely prefers it over every
     // rival in the competitive lexical head.
@@ -150,7 +265,9 @@ pub(crate) fn l1_corroboration(
     // the query's non-entity content terms — (Alice, likes, Paris) can
     // never authorize answering "Where does Alice live?".
     let relevant_on = |pid: &str| {
-        l1_targeted_evidence.iter().any(|e| e.passage_id == pid && claim_relevant(e, l1_non_entity_terms))
+        l1_targeted_evidence
+            .iter()
+            .any(|e| e.passage_id == pid && claim_relevant(e, l1_non_entity_terms, query, l1_matched_mentions, l1_matched_entities))
     };
     if !relevant_on(&top1.passage_id) {
         return Err("no_targeted_corroboration".to_string());

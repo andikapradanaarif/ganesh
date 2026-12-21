@@ -48,6 +48,7 @@ pub struct TargetedEvidence {
     pub passage_id: String,
     pub fact_id: String,
     pub subject_entity_id: String,
+    pub object_entity_id: Option<String>,
     pub predicate: String,
     pub object_text: String,
 }
@@ -61,6 +62,7 @@ pub fn targeted_evidence_for(facts: &[EffectiveFact]) -> Vec<TargetedEvidence> {
                 passage_id: pid.clone(),
                 fact_id: fact.fact_id.clone(),
                 subject_entity_id: fact.subject_entity_id.clone(),
+                object_entity_id: fact.object_entity_id.clone(),
                 predicate: fact.predicate.clone(),
                 object_text: fact.object_text.clone(),
             });
@@ -287,7 +289,7 @@ fn discover_candidate_slots(
              WHERE f.project IN ({pmarks})
                AND f.subject_entity_id IN ({smarks}) AND f.object_entity_id IN ({smarks})
                {plausible}
-             ORDER BY f.subject_entity_id, f.predicate LIMIT 64"
+             ORDER BY f.project ASC, f.subject_entity_id ASC, f.predicate ASC LIMIT 64"
         );
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         for p in read.projects { params.push(Box::new(p.clone())); }
@@ -301,13 +303,29 @@ fn discover_candidate_slots(
     if !read.uncovered_terms.is_empty() {
         let needles: Vec<String> = read.uncovered_terms.iter().take(8).cloned().collect();
         let fts_q = needles.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
+        // U2: deterministic, insertion-order-independent scan — dedupe
+        // logical slots in SQL and order by best FTS rank, recency, then
+        // the slot key, so physical row order can never influence which
+        // slots survive the scan window. SQLite forbids bm25() in aggregate
+        // context outright ("unable to use function bm25 in the requested
+        // context"), so the rank is computed per-row in an inner scan and
+        // aggregated outside; the LIMIT -1 defeats subquery flattening so
+        // bm25 is never hoisted into the aggregate level. Semantics are
+        // exactly MIN(bm25) per slot.
         let sql = format!(
-            "SELECT DISTINCT f.project, f.subject_entity_id, f.predicate FROM facts_fts
-             JOIN facts f ON f.fact_id = facts_fts.fact_id
-             WHERE facts_fts MATCH ?1
-               AND f.project IN ({pmarks})
-               AND (f.subject_entity_id IN ({smarks}) OR f.object_entity_id IN ({smarks}))
-               {plausible}
+            "SELECT project, subject_entity_id, predicate FROM (
+               SELECT f.project AS project, f.subject_entity_id AS subject_entity_id, f.predicate AS predicate,
+                      bm25(facts_fts) AS rank, f.valid_from_epoch AS valid_from_epoch
+               FROM facts_fts
+               JOIN facts f ON f.fact_id = facts_fts.fact_id
+               WHERE facts_fts MATCH ?1
+                 AND f.project IN ({pmarks})
+                 AND (f.subject_entity_id IN ({smarks}) OR f.object_entity_id IN ({smarks}))
+                 {plausible}
+               LIMIT -1
+             )
+             GROUP BY project, subject_entity_id, predicate
+             ORDER BY MIN(rank) ASC, MAX(valid_from_epoch) DESC, project ASC, subject_entity_id ASC, predicate ASC
              LIMIT 96"
         );
         // Terms are pre-quoted with embedded quotes stripped, so the MATCH
@@ -344,7 +362,7 @@ fn discover_candidate_slots(
                AND (f.subject_entity_id IN ({smarks}) OR f.object_entity_id IN ({smarks}))
                {plausible}
              GROUP BY f.project, f.subject_entity_id, f.predicate
-             ORDER BY MAX(f.valid_from_epoch) DESC, MIN(f.fact_id) ASC LIMIT 256"
+             ORDER BY MAX(f.valid_from_epoch) DESC, f.project ASC, f.subject_entity_id ASC, f.predicate ASC LIMIT 256"
         );
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         for p in read.projects { params.push(Box::new(p.clone())); }
