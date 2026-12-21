@@ -705,6 +705,57 @@ mod header_tests {
     }
 
     #[test]
+    fn search_mode_flags_parse_validate_and_key_provenance() {
+        // Parsing: both flags are Mode-2 flags.
+        let mut c = cfg();
+        let args = vec!["--search-mode".to_string(), "adaptive".to_string(), "--max-tier".to_string(), "L3".to_string()];
+        assert_eq!(parse_flag(&mut c, &args, 0).unwrap(), Some(2));
+        assert_eq!(parse_flag(&mut c, &args, 2).unwrap(), Some(2));
+        assert_eq!(c.search_mode, "adaptive");
+        assert_eq!(c.max_tier, "L3");
+        let rt = validate_config(&c, "").unwrap();
+        assert!(rt.search_adaptive);
+        assert_eq!(rt.max_tier.as_deref(), Some("L3"));
+
+        // Validation: max-tier without adaptive is a usage error, bad values fail closed.
+        let mut bad = cfg();
+        bad.max_tier = "L0".into();
+        let err = validate_config(&bad, "").unwrap_err();
+        assert!(err.contains("--max-tier requires"), "{err}");
+        let mut bad2 = cfg();
+        bad2.search_mode = "adaptive".into();
+        bad2.max_tier = "L99".into();
+        assert!(validate_config(&bad2, "").is_err());
+        let mut bad3 = cfg();
+        bad3.search_mode = "turbo".into();
+        assert!(validate_config(&bad3, "").is_err());
+        // Legacy default: no adaptive, no tier.
+        let legacy = validate_config(&cfg(), "").unwrap();
+        assert!(!legacy.search_adaptive);
+        assert_eq!(legacy.max_tier, None);
+    }
+
+    #[test]
+    fn provenance_fingerprint_reacts_to_search_mode_and_max_tier() {
+        let base_rt = validate_config(&cfg(), "some-cache").unwrap();
+        let base = crate::checkpoint::fingerprint("locomo", 3, &base_rt, "data");
+        // Adaptive mode: disjoint checkpoint namespace.
+        let mut ca = cfg();
+        ca.search_mode = "adaptive".into();
+        let rta = validate_config(&ca, "some-cache").unwrap();
+        assert_ne!(base, crate::checkpoint::fingerprint("locomo", 3, &rta, "data"), "checkpoints must never alias across retrieval modes");
+        // Tier cap change inside adaptive: disjoint again.
+        let mut cb = cfg();
+        cb.search_mode = "adaptive".into();
+        cb.max_tier = "L2".into();
+        let rtb = validate_config(&cb, "some-cache").unwrap();
+        assert_ne!(crate::checkpoint::fingerprint("locomo", 3, &rta, "data"), crate::checkpoint::fingerprint("locomo", 3, &rtb, "data"), "checkpoints must never alias across tier caps");
+        // Stability: identical config, identical fingerprint.
+        let rta2 = validate_config(&ca, "some-cache").unwrap();
+        assert_eq!(crate::checkpoint::fingerprint("locomo", 3, &rta, "data"), crate::checkpoint::fingerprint("locomo", 3, &rta2, "data"));
+    }
+
+    #[test]
     fn provenance_fingerprint_reacts_to_budget_and_packing_mode() {
         let rt = validate_config(&cfg(), "some-cache").unwrap();
         let base = crate::checkpoint::fingerprint("locomo", 3, &rt, "data");

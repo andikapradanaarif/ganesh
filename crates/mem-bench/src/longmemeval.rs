@@ -222,6 +222,11 @@ struct QDelta {
     consolidated_cache_hit: bool,
     ingest_ms: f64,
     peak_rss_kb: u64,
+    tier_counts: std::collections::HashMap<String, usize>,
+    pass1_tier_counts: std::collections::HashMap<String, usize>,
+    consolidated_tier_counts: std::collections::HashMap<String, usize>,
+    l4_candidates_total: usize,
+    l4_passages_selected_total: usize,
 }
 
 impl QDelta {
@@ -641,20 +646,39 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
     let qdate = normalize_date(q["question_date"].as_str().unwrap_or(""));
     let t = Instant::now();
     d.attempted = 1;
-    let resp = benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
-        .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": qdate}))
-        .ok()
-        .and_then(|r| r.into_json::<Value>().ok())
-        .unwrap_or(json!({"status": "error"}));
+    // H13: retrieval-only runs with an explicit --search-mode adaptive
+    // genuinely execute adaptive retrieval as the Mode-1 measurement; the
+    // strict legacy default stays bit-identical.
+    let retrieval_only_adaptive = m2.reader.is_none() && m2.search_adaptive;
+    // S4: identical effective width in both retrieval-only arms — see
+    // locomo.rs. Legacy stays bit-identical; adaptive answers the same
+    // width request.
+    let mode1_k = benchutil::mode1_effective_top_k(top_k);
+    let resp = if retrieval_only_adaptive {
+        benchutil::search_soft_m2(&server.rest, "owner-key", question, mode1_k, Some(&qdate), false, true, m2.max_tier.as_deref())
+    } else {
+        benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
+            .send_json(json!({"query": question, "key": "owner-key", "top_k": mode1_k, "as_of": qdate}))
+            .ok()
+            .and_then(|r| r.into_json::<Value>().ok())
+            .unwrap_or(json!({"status": "error"}))
+    };
     d.lat.push(t.elapsed().as_secs_f64() * 1000.0);
 
     // Keep the measured Mode-1 retrieval strict; the reader arm alone
     // opts into soft abstention through a separate request.
     let reader_resp = if m2.reader.is_some() {
-        benchutil::search_soft(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true)
+        benchutil::search_soft_m2(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&qdate), true, m2.search_adaptive, m2.max_tier.as_deref())
     } else {
         resp.clone()
     };
+    if let Some(exec) = reader_resp.get("execution") {
+        let tier = exec["tier_executed"].as_str().unwrap_or("?");
+        *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+        *d.pass1_tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+        d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
+        d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
+    }
 
     let status = resp["status"].as_str().unwrap_or("error");
     let valid_response = matches!(status, "ok" | "insufficient_context" | "conflicting_evidence");
@@ -802,8 +826,16 @@ fn stage_a_question(ctx: &LmeCtx<'_>, qi: usize) -> Result<(QDelta, LmeWork), ()
             // each component is timed separately.
             let retr = benchutil::consolidated_retrieval(
                 &server.rest, &mut citations, m2.consolidate_profile == "facts", question, top_k, Some(&qdate), &mut d.profile_compaction,
-                &m2.profile_packing, m2.profile_token_budget,
+                &m2.profile_packing, m2.profile_token_budget, m2.search_adaptive, m2.max_tier.as_deref(),
             );
+            if let Some(exec) = retr.resp["execution"].as_object() {
+                if let Some(tier) = exec["tier_executed"].as_str() {
+                    *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+                    *d.consolidated_tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+                    d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
+                    d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
+                }
+            }
             d.consolidated_passage_lat.push(retr.passage_ms);
             if let Some(ms) = retr.fact_ms { d.fact_lat.push(ms); }
             if let Some(ms) = retr.profile_ms { d.profile_lat.push(ms); }
@@ -1127,8 +1159,24 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
 
     // ---- Deterministic ordered reduction: strict selection order.
     let mut qrows: Vec<Value> = Vec::new();
+    let mut tier_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut pass1_tier_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut consolidated_tier_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut l4_candidates_total = 0usize;
+    let mut l4_passages_selected_total = 0usize;
     for (qi, &di) in selection.iter().enumerate() {
         let d = results.remove(&qi).expect("every selected question produced a delta");
+        for (tier, n) in d.tier_counts.iter() {
+            *tier_counts.entry(tier.clone()).or_insert(0) += n;
+        }
+        for (tier, n) in d.pass1_tier_counts.iter() {
+            *pass1_tier_counts.entry(tier.clone()).or_insert(0) += n;
+        }
+        for (tier, n) in d.consolidated_tier_counts.iter() {
+            *consolidated_tier_counts.entry(tier.clone()).or_insert(0) += n;
+        }
+        l4_candidates_total += d.l4_candidates_total;
+        l4_passages_selected_total += d.l4_passages_selected_total;
         acct.merge(&d.acct);
         arm_a.merge(&d.arm_a);
         arm_b.merge(&d.arm_b);
@@ -1229,6 +1277,19 @@ pub fn run_longmemeval(data_path: &str, top_k: usize, max_questions: usize, out_
             "citations_ok": cites_ok,
         },
     });
+    if m2.search_adaptive {
+        report["aggregate"]["search_mode"] = json!("adaptive");
+        report["aggregate"]["max_tier"] = json!(m2.max_tier);
+        report["aggregate"]["tier_counts"] = json!(tier_counts);
+        report["aggregate"]["pass1_tier_counts"] = json!(pass1_tier_counts);
+        report["aggregate"]["consolidated_tier_counts"] = json!(consolidated_tier_counts);
+        report["aggregate"]["l4_candidates_total"] = json!(l4_candidates_total);
+        report["aggregate"]["l4_passages_selected_total"] = json!(l4_passages_selected_total);
+    }
+    report["aggregate"]["requested_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
+    report["aggregate"]["executed_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
+    report["aggregate"]["requested_top_k"] = json!(top_k);
+    report["aggregate"]["executed_top_k"] = json!(benchutil::mode1_effective_top_k(top_k));
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }
@@ -1409,6 +1470,37 @@ else: print(json.dumps({'answer':'mint tea','abstained':False}))
         assert!(r2["mode2"]["arms"]["strict-verbatim"].is_object(), "strict control arm reported");
         assert!(r2["mode2"]["arms"]["full-context-control"].is_object(), "full-context control arm reported");
     }
+    // S4: longmemeval retrieval-only Mode 1 records requested/executed width
+    // and both search modes execute the identical effective width.
+    #[test]
+    fn longmemeval_retrieval_only_width_is_equal_across_search_modes() {
+        for adaptive in [false, true] {
+            for (requested, executed) in [(4usize, 10u64), (40, 24)] {
+                let dir = tempfile::tempdir().unwrap();
+                let fixture = json!([{
+                    "question_id":"q1","question_type":"single-session-user","question":"What tea does the user like?",
+                    "answer":"mint tea","question_date":"2023/05/08 (Mon) 10:00","haystack_session_ids":["s1"],"haystack_dates":["2023-05-08"],
+                    "answer_session_ids":["s1"],
+                    "haystack_sessions":[[{"role":"user","content":"I like mint tea every morning."},{"role":"assistant","content":"Noted."}]]
+                }]);
+                let data = dir.path().join("lme.json");
+                std::fs::write(&data, serde_json::to_string(&fixture).unwrap()).unwrap();
+                let m2rt = Mode2Runtime { search_adaptive: adaptive, reader: None, judge: None, consolidator: None, ..Default::default() };
+                let out = dir.path().join("report.json");
+                let rc = run_longmemeval(data.to_str().unwrap(), requested, 0, out.to_str().unwrap(), "", &m2rt);
+                assert!(rc == 0 || rc == 1, "run completes (rc {rc})");
+                let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("report json");
+                let agg = &report["aggregate"];
+                assert_eq!(agg["requested_top_k"].as_u64(), Some(requested as u64), "requested width recorded verbatim: {agg}");
+                assert_eq!(
+                    agg["executed_top_k"].as_u64(), Some(executed),
+                    "executed Mode-1 width is requested.max(10) clamped to the server ceiling 24 in the {} arm: {agg}",
+                    if adaptive { "adaptive" } else { "legacy" }
+                );
+            }
+        }
+    }
+
     #[test]
     fn longmemeval_consolidation_failure_exits_incomplete() {
         let dir = tempfile::tempdir().unwrap();

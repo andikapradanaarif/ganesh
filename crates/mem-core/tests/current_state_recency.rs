@@ -32,6 +32,7 @@ fn cand(pid: &str, occurred_at: &str, text: &str) -> CandidateRow {
         authority: 0,
         ancestors: Default::default(),
         lexically_matched: true,
+        bm_rank: usize::MAX,
         scope: String::new(),
         effective_from: String::new(),
         effective_until: String::new(),

@@ -11,7 +11,7 @@ mod search_tests {
             revision: rev.into(), section: String::new(), text: String::new(), title: String::new(),
             dense_rank: None, occurred_at: String::new(), source_type: "rfc".into(), author: "t".into(),
             claim_key: claim.into(), authority: auth, ancestors: anc.iter().map(|s| s.to_string()).collect(),
-            lexically_matched: lex, scope: String::new(),
+            lexically_matched: lex, bm_rank: usize::MAX, scope: String::new(),
             effective_from: String::new(), effective_until: String::new(),
         }
     }

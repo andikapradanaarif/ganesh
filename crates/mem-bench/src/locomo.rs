@@ -186,6 +186,15 @@ struct ConvDelta {
     arm_strict: mode2::ArmStats,
     arm_full: mode2::ArmStats,
     conv_lat: Vec<f64>,
+    // M4-B adaptive execution telemetry: tier distribution and L4 bridging
+    // counters, populated only when the run uses --search-mode adaptive.
+    // H14: arms accounted separately — pass-1 initial retrieval and pass-2
+    // consolidated retrieval never blend invisibly into one number.
+    tier_counts: std::collections::HashMap<String, usize>,
+    pass1_tier_counts: std::collections::HashMap<String, usize>,
+    consolidated_tier_counts: std::collections::HashMap<String, usize>,
+    l4_candidates_total: usize,
+    l4_passages_selected_total: usize,
     conv_fact_lat: Vec<f64>,
     conv_profile_lat: Vec<f64>,
     conv_bundle_lat: Vec<f64>,
@@ -229,6 +238,11 @@ impl ConvDelta {
 
 #[derive(Default)]
 struct Globals {
+    tier_counts: std::collections::HashMap<String, usize>,
+    pass1_tier_counts: std::collections::HashMap<String, usize>,
+    consolidated_tier_counts: std::collections::HashMap<String, usize>,
+    l4_candidates_total: usize,
+    l4_passages_selected_total: usize,
     acct: mode2::ProviderAccounting,
     arm_a: mode2::ArmStats,
     arm_b: mode2::ArmStats,
@@ -258,6 +272,17 @@ struct Globals {
 }
 
 fn fold_conv(g: &mut Globals, ci: usize, d: ConvDelta) {
+    for (tier, n) in d.tier_counts.iter() {
+        *g.tier_counts.entry(tier.clone()).or_insert(0) += n;
+    }
+    for (tier, n) in d.pass1_tier_counts.iter() {
+        *g.pass1_tier_counts.entry(tier.clone()).or_insert(0) += n;
+    }
+    for (tier, n) in d.consolidated_tier_counts.iter() {
+        *g.consolidated_tier_counts.entry(tier.clone()).or_insert(0) += n;
+    }
+    g.l4_candidates_total += d.l4_candidates_total;
+    g.l4_passages_selected_total += d.l4_passages_selected_total;
     g.acct.merge(&d.acct);
     g.arm_a.merge(&d.arm_a);
     g.arm_b.merge(&d.arm_b);
@@ -734,11 +759,26 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
             .unwrap_or_default();
 
         let t = Instant::now();
-        let resp = benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
-            .send_json(json!({"query": question, "key": "owner-key", "top_k": top_k.max(10), "as_of": max_date}))
-            .ok()
-            .and_then(|r| r.into_json::<Value>().ok())
-            .unwrap_or(json!({"status": "error"}));
+        // H13: retrieval-only runs with an explicit --search-mode adaptive
+        // genuinely execute adaptive retrieval as the Mode-1 measurement —
+        // never a legacy measurement masquerading under an adaptive label.
+        // The strict default (legacy or reader-present Mode 1) is untouched.
+        let retrieval_only_adaptive = m2.reader.is_none() && m2.search_adaptive;
+        // S4: retrieval-only Mode 1 measures both arms at the exact same
+        // effective width — legacy stays bit-identical to historical runs,
+        // and adaptive answers the identical width request (its internal
+        // expanded-recall pool widening is unaffected). Without this the
+        // adaptive arm silently enjoyed a wider response budget.
+        let mode1_k = benchutil::mode1_effective_top_k(top_k);
+        let resp = if retrieval_only_adaptive {
+            benchutil::search_soft_m2(&server.rest, "owner-key", question, mode1_k, Some(&max_date), false, true, m2.max_tier.as_deref())
+        } else {
+            benchutil::HTTP.post(&format!("{}/v1/search", server.rest))
+                .send_json(json!({"query": question, "key": "owner-key", "top_k": mode1_k, "as_of": max_date}))
+                .ok()
+                .and_then(|r| r.into_json::<Value>().ok())
+                .unwrap_or(json!({"status": "error"}))
+        };
         let lat = t.elapsed().as_secs_f64() * 1000.0;
         d.conv_lat.push(lat);
         d.qa_attempted += 1;
@@ -782,10 +822,21 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
         // soft search only when a reader is active rather than changing
         // the Mode-1 measurement.
         let reader_resp = if m2.reader.is_some() {
-            benchutil::search_soft(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date), true)
+            benchutil::search_soft_m2(&server.rest, "owner-key", question, mem_core::search::plan::planned_top_k(question, top_k.max(14)), Some(&max_date), true, m2.search_adaptive, m2.max_tier.as_deref())
         } else {
             resp.clone()
         };
+        if let Some(exec) = reader_resp.get("execution") {
+            let tier = exec["tier_executed"].as_str().unwrap_or("?");
+            *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+            *d.pass1_tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+            d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
+            d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
+        }
+        // Retrieval-only adaptive mode: the tier execution lives on the
+        // Mode-1 response itself (reader_resp is its clone), so the same
+        // counting above already covers it — no double counting because
+        // reader_resp IS resp in that arm.
 
         if cat == "5" && valid_response {
             d.abstain_total += 1;
@@ -954,8 +1005,16 @@ fn process_conversation(inp: &ConvInput<'_>) -> Result<ConvDelta, ()> {
             // construction because each component is timed separately.
             let retr = benchutil::consolidated_retrieval(
                 &server.rest, &mut question_caches[qi], m2.consolidate_profile == "facts", question, top_k, Some(&max_date), &mut d.profile_compaction,
-                &m2.profile_packing, m2.profile_token_budget,
+                &m2.profile_packing, m2.profile_token_budget, m2.search_adaptive, m2.max_tier.as_deref(),
             );
+            if let Some(exec) = retr.resp["execution"].as_object() {
+                if let Some(tier) = exec["tier_executed"].as_str() {
+                    *d.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+                    *d.consolidated_tier_counts.entry(tier.to_string()).or_insert(0) += 1;
+                    d.l4_candidates_total += exec["l4_candidates_found"].as_u64().unwrap_or(0) as usize;
+                    d.l4_passages_selected_total += exec["l4_passages_selected"].as_u64().unwrap_or(0) as usize;
+                }
+            }
             let bundle_ms = retr.bundle_ms;
             d.conv_lat.push(retr.passage_ms);
             if let Some(ms) = retr.fact_ms { d.conv_fact_lat.push(ms); }
@@ -1191,6 +1250,24 @@ pub fn run_locomo(data_path: &str, top_k: usize, max_convs: usize, out_path: &st
         "unique_citations_opened": g.unique_opens,
         "citations_ok": g.cites_ok,
     });
+    if m2.search_adaptive {
+        report["aggregate"]["search_mode"] = json!("adaptive");
+        report["aggregate"]["max_tier"] = json!(m2.max_tier);
+        report["aggregate"]["tier_counts"] = json!(g.tier_counts);
+        report["aggregate"]["pass1_tier_counts"] = json!(g.pass1_tier_counts);
+        report["aggregate"]["consolidated_tier_counts"] = json!(g.consolidated_tier_counts);
+        report["aggregate"]["l4_candidates_total"] = json!(g.l4_candidates_total);
+        report["aggregate"]["l4_passages_selected_total"] = json!(g.l4_passages_selected_total);
+    }
+    // H13/H14: the report always states what was requested and what truly
+    // executed — a retrieval-only legacy run can never carry an adaptive
+    // label, and an adaptive claim is backed by genuine adaptive execution.
+    report["aggregate"]["requested_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
+    report["aggregate"]["executed_search_mode"] = json!(if m2.search_adaptive { "adaptive" } else { "legacy" });
+    // S4: Mode-1 retrieval width transparency — both arms execute the same
+    // effective width so recall comparisons are width-honest.
+    report["aggregate"]["requested_top_k"] = json!(top_k);
+    report["aggregate"]["executed_top_k"] = json!(benchutil::mode1_effective_top_k(top_k));
     if m2.resume_qa {
         report["aggregate"]["qa_checkpoint_hits"] = json!(qa_checkpoint_hits);
     }

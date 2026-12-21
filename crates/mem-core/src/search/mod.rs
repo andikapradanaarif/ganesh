@@ -2,6 +2,7 @@ use crate::accept::AcceptanceTrace;
 use crate::store::{permitted, Store, StoreError};
 use crate::types::SearchResponse;
 
+pub mod adaptive;
 pub mod tokenize;
 pub mod plan;
 pub mod recall;
@@ -65,6 +66,11 @@ pub struct RetrievalConfig {
     pub action_check: bool,
     /// Opt-in soft abstention; strict default false keeps frozen gates identical.
     pub include_abstained_passages: bool,
+    /// Pool floor for wide-intent expanded recall (ListOrCount / MultiHop /
+    /// PreferenceInference at top_k > 3). Default 64 reproduces the frozen
+    /// pipeline exactly; test fixtures can pin it down to keep tiny pools
+    /// observable. Read once from MEM_EXPANDED_POOL_FLOOR at construction.
+    pub expanded_pool_floor: usize,
 }
 
 
@@ -119,11 +125,31 @@ pub fn fetch_phase(
     query_scope: &str,
     cfg: &RetrievalConfig,
 ) -> Result<(Option<CorpusView>, RetrievalConfig), StoreError> {
+    let query_plan = plan::plan_query_with_embedding(query, top_k.clamp(1, 24), qvec);
+    fetch_phase_with_plan(store, query, qvec, projects, as_of, top_k, query_scope, cfg, query_plan)
+}
+
+/// Fetch phase with a caller-precomputed query plan (M3/K9): the plan —
+/// including any cold 30-exemplar centroid initialization — is computed
+/// OFF the store lock by the caller alongside the query embedding, so no
+/// ONNX inference ever runs under `Mutex<Store>`. The caller must plan
+/// against the same clamped width (`top_k.clamp(1, 24)`) this fetch uses.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_phase_with_plan(
+    store: &Store,
+    query: &str,
+    qvec: Option<&[f32]>,
+    projects: &[String],
+    as_of: &str,
+    top_k: usize,
+    query_scope: &str,
+    cfg: &RetrievalConfig,
+    query_plan: plan::QueryPlan,
+) -> Result<(Option<CorpusView>, RetrievalConfig), StoreError> {
     let mut cfg2 = cfg.clone();
     cfg2.top_k = top_k.clamp(1, 24);
-    let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec);
-    if cfg2.top_k > 3 {
-        cfg2.candidate_limit = plan::planned_candidate_limit_with_plan(&query_plan, cfg2.candidate_limit);
+    if cfg2.top_k > 3 && query_plan.expanded_recall {
+        cfg2.candidate_limit = cfg2.candidate_limit.max(cfg2.expanded_pool_floor);
     }
     let terms = query_terms(query);
     if terms.is_empty() {
@@ -150,6 +176,54 @@ pub fn evaluate_phase(view: &CorpusView, query: &str, as_of: &str, cfg: &Retriev
     let (mut resp, _dbg) = evaluate(view, query, "", cfg, as_of);
     resp.effective_time = as_of.to_string();
     resp
+}
+
+/// Restart-exhaustion fallback evaluation (M3/K5): evaluate ONE consistent
+/// snapshot while honoring the caller's `max_tier` cap — never executing
+/// model work the cap forbids — and shape the honest
+/// `concurrent_mutation_fallback` trace:
+///
+/// - `cap <= L1`: lexical-only evaluation, no dense, no rerank,
+///   `tier_executed: cap`;
+/// - `cap == L2`: hybrid evaluation without the cross-encoder,
+///   `tier_executed: L2`, `rerank_used: false`;
+/// - `cap >= L3`: the full legacy evaluation, `tier_executed: L3`.
+///
+/// `dense_used` is reported exactly as the caller computed it from the
+/// fetch inputs (a lexical-only fallback fetch passes no embedding, so it
+/// is naturally false there).
+pub fn capped_snapshot_evaluation(
+    view: &CorpusView,
+    query: &str,
+    as_of: &str,
+    cfg: &RetrievalConfig,
+    cap: crate::types::ExecutionTier,
+    dense_used: bool,
+) -> (SearchResponse, crate::types::ExecutionTrace) {
+    use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier};
+    let execute_l3 = cap >= ExecutionTier::L3;
+    let tier = if execute_l3 { ExecutionTier::L3 } else { cap };
+    let resp = if execute_l3 {
+        evaluate_phase(view, query, as_of, cfg)
+    } else {
+        let (mut resp, _dbg) = evaluate_inner(view, query, "", cfg, as_of, true, None);
+        resp.effective_time = as_of.to_string();
+        resp
+    };
+    let trace = crate::types::ExecutionTrace {
+        tier_executed: tier,
+        max_tier: Some(cap),
+        steps: vec![ExecutionStep {
+            tier,
+            outcome: ExecutionOutcome::Satisfied,
+            reason: "concurrent_mutation_fallback".to_string(),
+        }],
+        l4_candidates_found: 0,
+        l4_passages_selected: 0,
+        dense_used,
+        rerank_used: execute_l3 && !view.candidates.is_empty() && crate::rerank::available(),
+    };
+    (resp, trace)
 }
 
 
@@ -179,6 +253,7 @@ pub fn search_full(
             idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: vec![],
+            execution: None,
         });
     }
     // One query embedding serves dense recall and semantic intent planning;
@@ -186,8 +261,8 @@ pub fn search_full(
     // CorpusView so evaluation can never observe a different routing decision.
     let qvec = crate::embed::embed_query(query);
     let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec.as_deref());
-    if cfg2.top_k > 3 {
-        cfg2.candidate_limit = plan::planned_candidate_limit_with_plan(&query_plan, cfg2.candidate_limit);
+    if cfg2.top_k > 3 && query_plan.expanded_recall {
+        cfg2.candidate_limit = cfg2.candidate_limit.max(cfg2.expanded_pool_floor);
     }
     let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, as_of) } else { None };
     match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)? {
@@ -203,6 +278,7 @@ pub fn search_full(
             idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: vec![],
+            execution: None,
         }),
     }
 }
@@ -239,6 +315,7 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         idf_union_coverage: None,
             qa_passages: None,
             abstention_reasons: vec![],
+            execution: None,
     };
     if terms.is_empty() || !permitted(caller, "public") {
         return Ok((empty, empty_debug(&terms)));
@@ -249,8 +326,8 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
     cfg2.top_k = cfg2.top_k.clamp(1, 24);
     let qvec = crate::embed::embed_query(query);
     let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec.as_deref());
-    if cfg2.top_k > 3 {
-        cfg2.candidate_limit = plan::planned_candidate_limit_with_plan(&query_plan, cfg2.candidate_limit);
+    if cfg2.top_k > 3 && query_plan.expanded_recall {
+        cfg2.candidate_limit = cfg2.candidate_limit.max(cfg2.expanded_pool_floor);
     }
     let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, &now) } else { None };
     match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, &projects, &now, "", temporal_window.as_ref(), query_plan)? {
@@ -278,6 +355,7 @@ impl Default for RetrievalConfig {
             context_chain: mem_brand::env_var("CONTEXT_CHAIN").map(|v| v != "0").unwrap_or(true),
             action_check: mem_brand::env_var("ACTION_CHECK").map(|v| v != "0").unwrap_or(true),
             include_abstained_passages: false,
+            expanded_pool_floor: mem_brand::env_var("EXPANDED_POOL_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
         }
     }
 }

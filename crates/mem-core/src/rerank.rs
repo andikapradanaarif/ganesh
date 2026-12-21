@@ -85,7 +85,7 @@ impl ParallelLocalReranker {
         if passages.is_empty() {
             return Some(Vec::new());
         }
-        if passages.len() <= 8 || self.workers.len() == 1 {
+        if passages.len() < 2 || self.workers.len() == 1 {
             return crate::models::Reranker::score_batch(self.workers.first()?.as_ref(), question, passages);
         }
         let worker_count = self.workers.len().min(passages.len()).max(1);
@@ -447,6 +447,47 @@ pub fn score_batch_wide(question: &str, passages: &[String]) -> Option<Vec<f32>>
         }
     }
     score_batch(question, passages)
+}
+
+/// Small-batch exact parallel scoring for adaptive bridge rescoring: fans
+/// out across the prewarmed wide workers whenever they exist (2-8 passages
+/// would otherwise serialize on one session at ~150ms each), falling back
+/// to the single-session exact scorer. Never used by any frozen path —
+/// narrow and legacy reads keep their exact historical batch composition.
+pub fn score_batch_parallel_small(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    if passages.is_empty() {
+        return Some(Vec::new());
+    }
+    // H7: the adaptive path must preserve the exact same late-window rescue
+    // semantics as the legacy pipeline — a long passage whose answer sits
+    // in the trailing window receives the identical merged score in both,
+    // or adaptive and legacy rankings diverge on the same evidence.
+    if let Some(backend) = crate::models::reranker_override() {
+        return merge_late_window_scores(backend.as_ref(), question, passages);
+    }
+    if passages.len() >= 2 {
+        if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
+            return merge_late_window_scores(&ExactParallelAdapter(backend), question, passages);
+        }
+    }
+    merge_late_window_scores(MODEL.get_or_init(load).as_ref()?, question, passages)
+}
+
+/// H7 adapter: `merge_late_window_scores` drives its backend through the
+/// `models::Reranker` trait, but this callsite needs EXACT parallel scoring
+/// (`score_batch_exact`) rather than the wide-cascade `Reranker for
+/// ParallelLocalReranker` implementation. The tiny wrapper delegates the
+/// trait method to the exact scorer so late-window merging composes.
+struct ExactParallelAdapter<'a>(&'a ParallelLocalReranker);
+
+impl crate::models::Reranker for ExactParallelAdapter<'_> {
+    fn score_batch(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+        self.0.score_batch_exact(question, passages)
+    }
+
+    fn identity(&self) -> String {
+        crate::models::Reranker::identity(self.0)
+    }
 }
 
 /// Exact fact-reranking entry point. Fact strings are already short, so this
