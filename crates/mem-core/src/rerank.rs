@@ -266,6 +266,20 @@ fn load_from_dir(dir: &str) -> Option<LocalReranker> {
     )
 }
 
+/// Artifact identity of one reranker directory: exactly the weights digest
+/// when no mem_model.json exists (bit-identical certification of the legacy
+/// artifact); the manifest bytes join the identity when present because
+/// score extraction and sequence budgets change scoring behavior.
+fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::RerankerManifest) -> String {
+    if std::path::Path::new(&format!("{dir}/mem_model.json")).exists() {
+        let weights_digest = sha256_prefix(&format!("{dir}/{}", manifest.weights_file));
+        let manifest_digest = sha256_prefix(&format!("{dir}/mem_model.json"));
+        format!("{weights_digest}+manifest-{manifest_digest}")
+    } else {
+        sha256_prefix(&format!("{dir}/{}", manifest.weights_file))
+    }
+}
+
 fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker> {
     let dir = dir.to_string();
     let manifest = match crate::model_manifest::load_reranker_manifest(&dir) {
@@ -312,13 +326,7 @@ fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker
     // exists (bit-identical certification of the legacy artifact); the
     // manifest bytes join the identity when present because score extraction
     // and sequence budgets change scoring behavior.
-    let artifact_hash = if std::path::Path::new(&format!("{dir}/mem_model.json")).exists() {
-        let weights_digest = sha256_prefix(&format!("{dir}/{}", manifest.weights_file));
-        let manifest_digest = sha256_prefix(&format!("{dir}/mem_model.json"));
-        format!("{weights_digest}+manifest-{manifest_digest}")
-    } else {
-        sha256_prefix(&format!("{dir}/{}", manifest.weights_file))
-    };
+    let artifact_hash = artifact_hash_for_dir(&dir, &manifest);
     let score_index = manifest.score_index;
     Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash, output_tensor, score_index, manifest })
 }
@@ -688,13 +696,43 @@ pub fn status_summary() -> String {
     if let Some(backend) = crate::models::reranker_override() {
         return format!("reranker: active (override backend, identity {})", backend.identity());
     }
-    let dir = model_dir();
-    let weights = format!("{dir}/model-int8.onnx");
-    if std::path::Path::new(&weights).exists() && available() {
-        let digest = sha256_prefix(&weights);
-        format!("reranker: active (model {dir}/model-int8.onnx int8-onnx, sha256 {digest})")
+    status_summary_for_dir(&model_dir())
+}
+
+/// Manifest-aware status line for one reranker directory. When mem_model.json
+/// is ABSENT the exact legacy string is byte-preserved — frozen reports embed
+/// it verbatim. When PRESENT and the reranker loads, certification switches
+/// to the artifact identity (weights + manifest digests) plus the effective
+/// manifest parameters, so custom weights filenames and manifest edits are
+/// visible in reports and qcache model_identities. Exposed for isolated-dir
+/// integration tests; production certification uses the process directory.
+pub fn status_summary_for_dir(dir: &str) -> String {
+    let manifest = crate::model_manifest::load_reranker_manifest(dir).ok().flatten();
+    let weights_file = manifest.as_ref().map(|m| m.weights_file.clone()).unwrap_or_else(|| "model-int8.onnx".to_string());
+    let weights = format!("{dir}/{weights_file}");
+    if !std::path::Path::new(&weights).exists() {
+        return "reranker: absent".to_string();
+    }
+    let loaded = if dir == model_dir() {
+        available()
     } else {
-        "reranker: absent".to_string()
+        load_from_dir_with_threads(dir, 1).is_some()
+    };
+    if !loaded {
+        return "reranker: absent".to_string();
+    }
+    match manifest {
+        Some(m) => {
+            let artifact = artifact_hash_for_dir(dir, &m);
+            format!(
+                "reranker: active (model {weights} int8-onnx, artifact {artifact}, mem_model.json(max_seq_len={:?}, passage_tokens={}, score_index={:?}))",
+                m.max_seq_len, m.passage_tokens, m.score_index
+            )
+        }
+        None => {
+            let digest = sha256_prefix(&weights);
+            format!("reranker: active (model {dir}/model-int8.onnx int8-onnx, sha256 {digest})")
+        }
     }
 }
 

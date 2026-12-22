@@ -167,15 +167,30 @@ impl Default for RerankerManifest {
 /// no path separators, no parent traversal. The model directory is the
 /// security boundary; a manifest must never reach outside it.
 fn validate_weights_file(name: &str) -> Result<String, String> {
+    // A weights file is exactly one normal path component: no separators,
+    // no "." / ".." navigation, no drive prefixes, no whitespace padding.
+    // The component decomposition is the idiomatic host-aware check — it
+    // rejects platform separators and prefix forms by construction rather
+    // than by hand-maintained character denialists.
     if name.is_empty() {
         return Err("weights_file must not be empty".to_string());
     }
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
-        return Err(format!(
-            "weights_file {name:?} must be a single file name inside the model directory (no path separators or '..')"
-        ));
+    if name.trim() != name {
+        return Err(format!("weights_file {name:?} must not carry leading or trailing whitespace"));
     }
-    Ok(name.to_string())
+    // Backslash is a legal Unix filename character but a separator on
+    // Windows — a manifest must never mean two different paths on two
+    // platforms, so it is rejected explicitly beyond the component check.
+    if name.contains('\\') {
+        return Err(format!("weights_file {name:?} must be a single file name inside the model directory (no path separators)"));
+    }
+    let mut components = std::path::Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name.to_string()),
+        _ => Err(format!(
+            "weights_file {name:?} must be a single file name inside the model directory (no path separators, '.', '..' or prefixes)"
+        )),
+    }
 }
 
 fn validate_calibration(raw: Option<RawCalibration>) -> Result<EmbedderCalibration, String> {
@@ -341,8 +356,13 @@ pub fn load_reranker_manifest(dir: &str) -> Result<Option<RerankerManifest>, Str
 /// - `score_index = Some(i)`: column `i`; out-of-bounds is a clean `None`,
 ///   never a panic or a silently wrong column.
 pub fn extract_scores(data: &[f32], batch: usize, width: usize, score_index: Option<usize>) -> Option<Vec<f32>> {
-    if width == 0 || batch == 0 {
+    if batch == 0 {
+        // An empty batch is a vacuous success regardless of tensor width.
         return Some(Vec::new());
+    }
+    if width == 0 {
+        // A non-empty batch against a zero-width tensor is malformed output.
+        return None;
     }
     if data.len() < batch * width {
         return None;
@@ -515,5 +535,28 @@ mod tests {
         assert_eq!(extract_scores(&two, 2, 2, Some(2)), None);
         // Truncated tensor data is a clean None
         assert_eq!(extract_scores(&two[..3], 2, 2, None), None);
+        // batch == 0 is a vacuous success regardless of width
+        assert_eq!(extract_scores(&[], 0, 0, None), Some(Vec::new()));
+        assert_eq!(extract_scores(&[], 0, 2, None), Some(Vec::new()));
+        // batch > 0 against a zero-width tensor is malformed — never vacuous
+        assert_eq!(extract_scores(&[], 2, 0, None), None);
+    }
+
+    #[test]
+    fn weights_file_validation_single_component_idioms() {
+        // Plain file names pass through unchanged.
+        assert_eq!(validate_weights_file("model-int8.onnx").as_deref(), Ok("model-int8.onnx"));
+        assert_eq!(validate_weights_file("a b.onnx").as_deref(), Ok("a b.onnx"), "interior spaces are legal in file names");
+        // "." and ".." are navigation, not file names.
+        assert!(validate_weights_file(".").is_err());
+        assert!(validate_weights_file("..").is_err());
+        // Path separators in either direction.
+        assert!(validate_weights_file("a/b").is_err());
+        assert!(validate_weights_file("../a").is_err());
+        assert!(validate_weights_file("sub/a.onnx").is_err());
+        // Empty and whitespace-padded names.
+        assert!(validate_weights_file("").is_err());
+        assert!(validate_weights_file(" model.onnx").is_err(), "leading whitespace");
+        assert!(validate_weights_file("model.onnx ").is_err(), "trailing whitespace");
     }
 }

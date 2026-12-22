@@ -33,6 +33,12 @@ pub struct LocalEmbedder {
     /// Resolved portability manifest — the exact legacy defaults when the
     /// model directory carries no mem_model.json.
     manifest: crate::model_manifest::EmbedderManifest,
+    /// Bundle identity of the directory this instance actually loaded from.
+    /// LocalEmbedder instances are not necessarily the process-default model —
+    /// load_from_dir builds isolated instances whose identity must certify
+    /// THEIR OWN directory (matching LocalReranker::artifact_hash), never
+    /// the process default's.
+    bundle_hash: String,
 }
 
 static MODEL: OnceLock<Option<LocalEmbedder>> = OnceLock::new();
@@ -91,7 +97,8 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
     // vector before normalization, so store watermarks must key on the
     // truncated width or the rows and the watermark never agree.
     let dim = manifest.truncate_dim.unwrap_or(hidden);
-    Some(LocalEmbedder { session: Mutex::new(session), tokenizer, has_types, dim, output_tensor, manifest })
+    let bundle_hash = local_model_hash_for_dir(dir);
+    Some(LocalEmbedder { session: Mutex::new(session), tokenizer, has_types, dim, output_tensor, manifest, bundle_hash })
 }
 
 /// Truncate encoded sequences to `cap`, preserving the template's terminal
@@ -179,8 +186,14 @@ pub fn pool_embeddings(
         Some(v)
     }
     let raw_dim = *shape.last()?;
-    if raw_dim == 0 || n == 0 {
+    if n == 0 {
+        // An empty batch is a vacuous success regardless of tensor shape.
         return Some(Vec::new());
+    }
+    if raw_dim == 0 || shape.first().copied() != Some(n) {
+        // A non-empty batch against a zero-width or row-mismatched tensor is
+        // malformed output — fail cleanly rather than fabricate rows.
+        return None;
     }
     let mut out: Vec<Vec<f32>> = Vec::with_capacity(n);
     if shape.len() == 2 {
@@ -194,7 +207,7 @@ pub fn pool_embeddings(
     if shape.len() != 3 {
         return None;
     }
-    if maxlen == 0 {
+    if maxlen == 0 || shape[1] != maxlen {
         return None;
     }
     for row in 0..n {
@@ -364,8 +377,12 @@ impl crate::models::Embedder for LocalEmbedder {
         self.dim
     }
 
+    fn calibration(&self) -> crate::model_manifest::EmbedderCalibration {
+        self.manifest.calibration
+    }
+
     fn identity(&self) -> String {
-        local_model_hash()
+        self.bundle_hash.clone()
     }
 
     fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
@@ -468,12 +485,16 @@ fn local_model_hash() -> String {
 ///   [config.json, model-int8.onnx, tokenizer.json] — bit-identical to the
 ///   frozen baseline, so existing stores keep their watermarks.
 /// - mem_model.json PRESENT: [config.json, <manifest weights_file>,
-///   tokenizer.json, mem_model.json] plus the MEM_EMBED_QUERY_PREFIX
-///   override when non-empty — pooling, prefixes, truncation or calibration
-///   edits all change embedding inputs or the vector space, so they must
-///   invalidate stored embeddings, dense matrices, intent centroids and
-///   query caches rather than silently compare across vector spaces.
-pub(crate) fn local_model_hash_for_dir(dir: &str) -> String {
+///   tokenizer.json, mem_model.json] — pooling, prefixes, truncation or
+///   calibration edits all change embedding inputs or the vector space, so
+///   they must invalidate stored embeddings, dense matrices, intent
+///   centroids and query caches rather than silently compare across vector
+///   spaces.
+/// - MEM_EMBED_QUERY_PREFIX, when explicitly set non-empty, joins the hash
+///   in EITHER configuration because it overrides the active query prefix
+///   input; unset or empty leaves both hashes bit-identical to the file-only
+///   computation.
+pub fn local_model_hash_for_dir(dir: &str) -> String {
     use sha2::Digest;
     let manifest_path = format!("{dir}/mem_model.json");
     let manifest_present = std::path::Path::new(&manifest_path).exists();
@@ -510,12 +531,14 @@ pub(crate) fn local_model_hash_for_dir(dir: &str) -> String {
             }
         }
     }
-    if manifest_present {
-        if let Ok(prefix) = mem_brand::env_var("EMBED_QUERY_PREFIX") {
-            if !prefix.is_empty() {
-                h.update(b"MEM_EMBED_QUERY_PREFIX".as_slice());
-                h.update(prefix.as_bytes());
-            }
+    // The explicit env prefix overrides ANY manifest/default prefix, so it
+    // is an input-affecting bundle component whenever it is non-empty —
+    // regardless of whether a manifest exists. Unset or empty preserves the
+    // exact legacy hash bit-for-bit.
+    if let Ok(prefix) = mem_brand::env_var("EMBED_QUERY_PREFIX") {
+        if !prefix.is_empty() {
+            h.update(b"MEM_EMBED_QUERY_PREFIX".as_slice());
+            h.update(prefix.as_bytes());
         }
     }
     if !any {
@@ -529,8 +552,11 @@ pub(crate) fn local_model_hash_for_dir(dir: &str) -> String {
 /// when the model is unavailable, or when an override backend drives
 /// embedding (an override carries no manifest contract).
 pub fn active_calibration() -> crate::model_manifest::EmbedderCalibration {
-    if crate::models::embedder_override().is_some() {
-        return crate::model_manifest::EmbedderCalibration::default();
+    // The active backend IS the calibration authority: a LocalEmbedder
+    // override carries its own directory's manifest, a foreign backend
+    // falls back to the frozen defaults through the trait method.
+    if let Some(backend) = crate::models::embedder_override() {
+        return backend.calibration();
     }
     MODEL
         .get_or_init(load)
@@ -631,9 +657,11 @@ pub fn active_manifest_params() -> serde_json::Value {
     };
     let m = &e.manifest;
     let present = std::path::Path::new(&format!("{}/mem_model.json", model_dir())).exists();
+    let effective_query_prefix = mem_brand::env_var("EMBED_QUERY_PREFIX").unwrap_or_else(|_| m.query_prefix.clone());
     serde_json::json!({
         "present": present,
         "pooling": m.pooling.as_str(),
+        "effective_query_prefix": effective_query_prefix,
         "normalize": m.normalize,
         "query_prefix": m.query_prefix,
         "doc_prefix": m.doc_prefix,
@@ -766,6 +794,27 @@ mod tests {
         assert!(super::pool_embeddings(&shape, &data, &[1, 1, 1], 1, 3, PoolingMode::Cls, Some(99), false).is_none());
         // empty batch is a clean empty result, not an error
         assert_eq!(super::pool_embeddings(&shape, &data, &[], 0, 3, PoolingMode::Cls, None, true), Some(Vec::new()));
+    }
+
+    #[test]
+    fn pool_strict_shape_guards_reject_malformed_tensors() {
+        let (shape, data) = token_fixture(1, 3, 2);
+        // n > 0 against a zero-width tensor: malformed, never vacuous success
+        assert!(super::pool_embeddings(&[1, 3, 0], &[], &[1, 1, 1], 1, 3, PoolingMode::Cls, None, false).is_none());
+        assert!(super::pool_embeddings(&[1, 0], &[], &[], 1, 3, PoolingMode::Pooled, None, false).is_none());
+        // declared batch rows must match shape[0] — both directions
+        assert!(super::pool_embeddings(&shape, &data, &[1, 1, 1], 2, 3, PoolingMode::Cls, None, false).is_none());
+        let (shape2, data2) = token_fixture(2, 3, 2);
+        assert!(super::pool_embeddings(&shape2, &data2, &[1, 1, 1, 1, 1, 1], 1, 3, PoolingMode::Cls, None, false).is_none());
+        // 3D token dimension must match the encoded maxlen
+        assert!(super::pool_embeddings(&shape, &data, &[1, 1, 1], 1, 4, PoolingMode::Cls, None, false).is_none());
+        assert!(super::pool_embeddings(&shape, &data, &[1, 1, 1], 1, 2, PoolingMode::Cls, None, false).is_none());
+        // 2D pooled rows likewise keyed on shape[0]
+        let pooled2d = vec![0.1f32, 0.2, 0.3, 0.4];
+        assert!(super::pool_embeddings(&[2, 2], &pooled2d, &[], 1, 3, PoolingMode::Pooled, None, false).is_none());
+        assert!(super::pool_embeddings(&[2, 2], &pooled2d, &[], 2, 3, PoolingMode::Pooled, None, false).is_some());
+        // n == 0 stays a vacuous success even with zero-width tensors
+        assert_eq!(super::pool_embeddings(&[0, 0], &[], &[], 0, 3, PoolingMode::Pooled, None, false), Some(Vec::new()));
     }
 
     #[test]

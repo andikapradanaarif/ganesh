@@ -113,7 +113,16 @@ fn custom_manifest_drives_portable_geometry_and_end_to_end_dense_search() {
     assert!(qd_dot < 0.9999, "asymmetric prefixes separate query/doc spaces (dot {qd_dot})");
 
     // End-to-end: install as the process backend and drive a real store.
+    let calibration = mem_core::models::Embedder::calibration(&embedder);
     mem_core::models::install_embedder(Arc::new(embedder));
+    // P4: the active calibration now delegates through the installed override
+    // backend — the custom manifest's exact values, not the frozen defaults.
+    let active = mem_core::embed::active_calibration();
+    assert_eq!(active.profile_dense_floor_strict, 0.60, "override calibration strict floor");
+    assert_eq!(active.profile_dense_floor_broad, 0.50, "override calibration broad floor");
+    assert_eq!(active.intent_margin_scale, 0.08, "override calibration margin scale");
+    assert_eq!(active.intent_min_separation, 0.02, "override calibration min separation");
+    assert_eq!(calibration.profile_dense_floor_strict, 0.60, "instance calibration agrees");
     let store_dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&store_dir.path().join("port.db")).unwrap();
     let e = entry("r-one", "article-one", "Alice resides in the French capital. Her apartment overlooks the river.");
@@ -142,4 +151,116 @@ fn custom_manifest_drives_portable_geometry_and_end_to_end_dense_search() {
         &mem_core::search::RetrievalConfig::default(),
     );
     assert!(resp.is_ok(), "end-to-end search on 128-dim embeddings succeeds");
+}
+
+
+fn fixture_reranker_dir() -> Option<String> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    if let Ok(v) = mem_brand::env_var("RERANKER_MODEL_DIR") {
+        if !v.is_empty() {
+            return std::path::Path::new(&v).join("model-int8.onnx").exists().then_some(v);
+        }
+    }
+    let default = format!("{root}/reranker-model");
+    std::path::Path::new(&format!("{default}/model-int8.onnx")).exists().then_some(default)
+}
+
+fn assemble_model_copy(model_dir: &str, files: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("model");
+    std::fs::create_dir_all(&target).unwrap();
+    for file in files {
+        let src = format!("{model_dir}/{file}");
+        let dst = target.join(file);
+        if std::os::unix::fs::symlink(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst).expect("copy model file");
+        }
+    }
+    (dir, target)
+}
+
+/// P1 regression: two isolated load_from_dir instances certify THEIR OWN
+/// directories — distinct manifests yield distinct identities, each exactly
+/// the bundle hash of its own directory, never the process-default dir.
+#[test]
+fn isolated_instances_certify_their_own_directory_identity() {
+    let Some(model_dir) = fixture_model_dir() else {
+        eprintln!("embedder fixture weights unavailable — skipping");
+        return;
+    };
+    let (_ga, dir_a) = assemble_model_copy(&model_dir, &["model-int8.onnx", "tokenizer.json", "config.json"]);
+    std::fs::write(dir_a.join("mem_model.json"), r#"{"pooling":"mean","truncate_dim":128}"#).unwrap();
+    let (_gb, dir_b) = assemble_model_copy(&model_dir, &["model-int8.onnx", "tokenizer.json", "config.json"]);
+    std::fs::write(dir_b.join("mem_model.json"), r#"{"pooling":"cls"}"#).unwrap();
+
+    let a = mem_core::embed::load_from_dir(dir_a.to_str().unwrap()).expect("instance A loads");
+    let b = mem_core::embed::load_from_dir(dir_b.to_str().unwrap()).expect("instance B loads");
+    use mem_core::models::Embedder as _;
+    let id_a = a.identity();
+    let id_b = b.identity();
+    assert_ne!(id_a, id_b, "different manifests must certify different identities");
+    assert_eq!(
+        id_a,
+        mem_core::embed::local_model_hash_for_dir(dir_a.to_str().unwrap()),
+        "instance A identity is its own directory's bundle hash"
+    );
+    assert_eq!(
+        id_b,
+        mem_core::embed::local_model_hash_for_dir(dir_b.to_str().unwrap()),
+        "instance B identity is its own directory's bundle hash"
+    );
+    // Never the process-default directory's identity (unless it coincidentally
+    // matches, which the custom manifests preclude by construction).
+    let default_hash = mem_core::embed::local_model_hash_for_dir(&model_dir);
+    assert_ne!(id_a, default_hash, "isolated instance must not report the process-default hash");
+    assert_ne!(id_b, default_hash, "isolated instance must not report the process-default hash");
+}
+
+/// P3 regression: a reranker directory whose weights live under a manifest
+/// custom weights_file is certified active with the artifact identity —
+/// never "reranker: absent" — and editing mem_model.json changes the
+/// reported identity. The absent-manifest control preserves the exact
+/// legacy status bytes.
+#[test]
+fn reranker_status_reflects_manifest_weights_file_and_edits() {
+    let Some(model_dir) = fixture_reranker_dir() else {
+        eprintln!("reranker fixture weights unavailable — skipping");
+        return;
+    };
+    // Custom weights filename: NO model-int8.onnx exists in this directory.
+    let (_g, custom) = assemble_model_copy(&model_dir, &["tokenizer.json", "config.json"]);
+    let src_weights = format!("{model_dir}/model-int8.onnx");
+    let dst_weights = custom.join("xenc-v2.onnx");
+    if std::os::unix::fs::symlink(&src_weights, &dst_weights).is_err() {
+        std::fs::copy(&src_weights, &dst_weights).expect("copy weights");
+    }
+    std::fs::write(
+        custom.join("mem_model.json"),
+        r#"{"weights_file":"xenc-v2.onnx","passage_tokens":256}"#,
+    )
+    .unwrap();
+    let status = mem_core::rerank::status_summary_for_dir(custom.to_str().unwrap());
+    assert!(!status.contains("absent"), "custom weights_file must not certify absent: {status}");
+    assert!(status.contains("xenc-v2.onnx"), "status names the actual weights file: {status}");
+    assert!(status.contains("passage_tokens=256"), "status carries manifest params: {status}");
+    assert!(status.contains("+manifest-"), "artifact identity includes the manifest digest: {status}");
+
+    // Editing the manifest changes the certification string.
+    std::fs::write(
+        custom.join("mem_model.json"),
+        r#"{"weights_file":"xenc-v2.onnx","passage_tokens":384}"#,
+    )
+    .unwrap();
+    let edited = mem_core::rerank::status_summary_for_dir(custom.to_str().unwrap());
+    assert_ne!(status, edited, "manifest edits must change the reported identity");
+
+    // Absent-manifest control: exact legacy byte format preserved.
+    let (_g2, legacy) = assemble_model_copy(&model_dir, &["model-int8.onnx", "tokenizer.json", "config.json"]);
+    let legacy_status = mem_core::rerank::status_summary_for_dir(legacy.to_str().unwrap());
+    let legacy_dir = legacy.to_str().unwrap();
+    assert!(
+        legacy_status.starts_with(&format!("reranker: active (model {legacy_dir}/model-int8.onnx int8-onnx, sha256 ")),
+        "legacy byte format preserved: {legacy_status}"
+    );
+    assert!(!legacy_status.contains("mem_model.json"), "no manifest suffix without a manifest");
 }

@@ -37,6 +37,13 @@ pub trait Embedder: Send + Sync {
     /// tokenizer); a remote backend must supply an identity that changes
     /// whenever its vector space changes (model version, endpoint build).
     fn identity(&self) -> String;
+    /// Retrieval calibration constants of this backend. Local backends carry
+    /// their manifest's calibration; foreign backends default to the frozen
+    /// bge-small constants (the only calibration a foreign vector space can
+    /// be held to without its own probe pass).
+    fn calibration(&self) -> crate::model_manifest::EmbedderCalibration {
+        crate::model_manifest::EmbedderCalibration::default()
+    }
 }
 
 /// Cross-encoder reranker: one relevance score per (query, passage) pair.

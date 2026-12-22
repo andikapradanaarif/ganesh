@@ -64,6 +64,94 @@ fn cosines(pairs: &[(&str, &str)], queries: &[Vec<f32>], docs: &[Vec<f32>], qi: 
     out
 }
 
+
+/// Leave-one-out intent-prototype evaluation, mirroring plan.rs semantics:
+/// production compares a QUERY vector against full-family centroids, so the
+/// honest probe scores each exemplar against its own family with itself
+/// removed (including it would inflate self-similarity), against the single
+/// centroid, and against the runner-up non-single family centroid.
+struct LooFamilyMetrics {
+    mean_self_cosine: f64,
+    mean_margin_vs_single: f64,
+    mean_separation_vs_runner_up: f64,
+    top1_accuracy: f64,
+}
+
+struct LooProbe {
+    families: Vec<LooFamilyMetrics>,
+    overall_accuracy: f64,
+    median_positive_margin: Option<f64>,
+    min_positive_separation: Option<f64>,
+}
+
+fn loo_intent_probe(families: &[Vec<Vec<f32>>]) -> Option<LooProbe> {
+    if families.len() < 2 || families.iter().any(|f| f.len() < 2) {
+        return None;
+    }
+    let centroids: Vec<Vec<f32>> = families.iter().map(|f| mean_normalized(f)).collect::<Option<Vec<_>>>()?;
+    let mut per_family = Vec::new();
+    let mut margins_all = Vec::new();
+    let mut separations_all = Vec::new();
+    let mut correct = 0usize;
+    let mut total = 0usize;
+    for (idx, family) in families.iter().enumerate().skip(1) {
+        let mut self_sims = Vec::new();
+        let mut margins = Vec::new();
+        let mut seps = Vec::new();
+        let mut hits = 0usize;
+        for (k, q) in family.iter().enumerate() {
+            let rest: Vec<Vec<f32>> = family.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, v)| v.clone()).collect();
+            let own_loo = mean_normalized(&rest)?;
+            let self_sim = mem_core::embed::dot(q, &own_loo) as f64;
+            let single_sim = mem_core::embed::dot(q, &centroids[0]) as f64;
+            let mut runner_up = f64::NEG_INFINITY;
+            for (j, c) in centroids.iter().enumerate().skip(1) {
+                if j != idx {
+                    runner_up = runner_up.max(mem_core::embed::dot(q, c) as f64);
+                }
+            }
+            let margin = self_sim - single_sim;
+            let separation = self_sim - runner_up;
+            if self_sim > single_sim && self_sim > runner_up {
+                hits += 1;
+            }
+            self_sims.push(self_sim);
+            margins.push(margin);
+            seps.push(separation);
+            margins_all.push(margin);
+            separations_all.push(separation);
+        }
+        correct += hits;
+        total += family.len();
+        let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
+        per_family.push(LooFamilyMetrics {
+            mean_self_cosine: mean(&self_sims),
+            mean_margin_vs_single: mean(&margins),
+            mean_separation_vs_runner_up: mean(&seps),
+            top1_accuracy: hits as f64 / family.len() as f64,
+        });
+    }
+    let mut positive_margins: Vec<f64> = margins_all.iter().cloned().filter(|m| *m > 0.0).collect();
+    positive_margins.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_positive_margin = if positive_margins.is_empty() {
+        None
+    } else {
+        let mid = positive_margins.len() / 2;
+        Some(if positive_margins.len() % 2 == 1 {
+            positive_margins[mid]
+        } else {
+            (positive_margins[mid - 1] + positive_margins[mid]) / 2.0
+        })
+    };
+    let min_positive_separation = separations_all.iter().cloned().filter(|s| *s > 0.0).fold(None, |acc, s| Some(acc.map_or(s, |a: f64| a.min(s))));
+    Some(LooProbe {
+        families: per_family,
+        overall_accuracy: if total == 0 { 0.0 } else { correct as f64 / total as f64 },
+        median_positive_margin,
+        min_positive_separation,
+    })
+}
+
 pub fn run_model_probe() -> i32 {
     let embedder_status = mem_core::embed::status_summary();
     let reranker_status = mem_core::rerank::status_summary();
@@ -117,49 +205,36 @@ pub fn run_model_probe() -> i32 {
     }
     let embedded = mem_core::embed::embed_query_batch(&texts);
     let mut intent_json = json!({"available": false});
-    let mut measured_min_separation = f64::NAN;
-    let mut measured_max_margin = f64::NAN;
+    let mut median_positive_margin: Option<f64> = None;
+    let mut min_positive_separation: Option<f64> = None;
     if let Some(vectors) = embedded {
         if vectors.len() == 30 {
-            let mut centroids: Vec<Vec<f32>> = Vec::new();
-            for family_idx in 0..6 {
-                let group: Vec<Vec<f32>> = vectors[family_idx * 5..family_idx * 5 + 5].to_vec();
-                if let Some(c) = mean_normalized(&group) {
-                    centroids.push(c);
-                }
-            }
-            if centroids.len() == 6 {
+            let families: Vec<Vec<Vec<f32>>> = (0..6).map(|f| vectors[f * 5..f * 5 + 5].to_vec()).collect();
+            if let Some(probe) = loo_intent_probe(&families) {
                 let names = ["single", "list_or_count", "multi_hop", "temporal", "current_state", "preference_inference"];
-                let single = &centroids[0];
-                let mut margins = Vec::new();
-                let mut separations = Vec::new();
-                let mut per_family = Vec::new();
-                for (idx, name) in names.iter().enumerate().skip(1) {
-                    let sim = mem_core::embed::dot(&centroids[idx], single) as f64;
-                    // Runner-up among non-single families for separation.
-                    let mut runner = f64::NEG_INFINITY;
-                    for (j, c) in centroids.iter().enumerate().skip(1) {
-                        if j != idx {
-                            runner = runner.max(mem_core::embed::dot(&centroids[idx], c) as f64);
-                        }
-                    }
-                    let margin = sim - mem_core::embed::dot(single, single) as f64;
-                    let separation = sim - runner;
-                    margins.push(margin);
-                    separations.push(separation);
-                    per_family.push(json!({
-                        "intent": name,
-                        "centroid_cosine_to_self": sim,
-                        "margin_vs_single_family_mean": margin,
-                        "min_separation_vs_other_non_single": separation,
-                    }));
-                }
-                measured_min_separation = separations.iter().cloned().fold(f64::INFINITY, f64::min);
-                measured_max_margin = margins.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let per_family: Vec<Value> = probe
+                    .families
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        json!({
+                            "intent": names[i + 1],
+                            "mean_self_cosine": m.mean_self_cosine,
+                            "mean_margin_vs_single": m.mean_margin_vs_single,
+                            "mean_separation_vs_runner_up": m.mean_separation_vs_runner_up,
+                            "top1_accuracy": m.top1_accuracy,
+                        })
+                    })
+                    .collect();
+                median_positive_margin = probe.median_positive_margin;
+                min_positive_separation = probe.min_positive_separation;
                 intent_json = json!({
                     "available": true,
+                    "evaluation": "leave-one-out exemplar scoring against family centroids (production plan.rs semantics)",
                     "families": per_family,
-                    "min_separation": measured_min_separation,
+                    "overall_accuracy": probe.overall_accuracy,
+                    "median_positive_margin": probe.median_positive_margin,
+                    "min_positive_separation": probe.min_positive_separation,
                 });
             }
         }
@@ -194,12 +269,18 @@ pub fn run_model_probe() -> i32 {
     }
     let suggested_broad = (suggested_strict - 0.05).max(0.0);
     let separation_band = pos_min.partial_cmp(&triv_max) == Some(std::cmp::Ordering::Greater);
-    let suggested_margin_scale = if measured_min_separation.is_finite() && measured_min_separation > 0.0 {
-        // Scale so that half the measured minimum separation maps to a
-        // mid-range routing weight — a starting point, not a guarantee.
-        (measured_min_separation / 2.0).max(0.005)
-    } else {
-        0.05
+    // Intent routing calibration derives from the leave-one-out margins:
+    // the margin scale maps the median positive margin to a mid-range
+    // routing weight (0.65), the minimum separation floor guards at half
+    // the weakest positive runner-up separation. Both clamp into the legal
+    // manifest ranges; absent positive evidence keeps the frozen defaults.
+    let suggested_margin_scale = match median_positive_margin {
+        Some(median) if median > 0.0 => (median / 0.65).clamp(0.01, 0.25),
+        _ => 0.05,
+    };
+    let suggested_min_separation = match min_positive_separation {
+        Some(minsep) if minsep > 0.0 => (minsep / 2.0).clamp(0.005, 0.10),
+        _ => 0.01,
     };
 
     let dim = mem_core::embed::model_dim();
@@ -231,7 +312,6 @@ pub fn run_model_probe() -> i32 {
             "clean_separation": separation_band,
         },
         "intent_prototypes": intent_json,
-        "measured_max_intent_margin_vs_single": measured_max_margin,
         "latency": {
             "single_query_ms": single_ms,
             "batch16_ms": batch16_ms,
@@ -240,6 +320,7 @@ pub fn run_model_probe() -> i32 {
             "profile_dense_floor_strict": (suggested_strict * 1000.0).round() / 1000.0,
             "profile_dense_floor_broad": (suggested_broad * 1000.0).round() / 1000.0,
             "intent_margin_scale": (suggested_margin_scale * 1000.0).round() / 1000.0,
+            "intent_min_separation": (suggested_min_separation * 1000.0).round() / 1000.0,
             "note": "starting point from the synthetic probe — validate with the offline A/B workflow (v6-core, v4, LoCoMo-2 dev-slice) before trusting retrieval quality",
         },
     });
@@ -249,6 +330,63 @@ pub fn run_model_probe() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::loo_intent_probe;
+
+    /// Well-separated synthetic families must score strictly positive
+    /// leave-one-out margins and perfect accuracy — a permanent sign/label
+    /// regression catch for the probe math (the pre-fix centroid-to-self
+    /// formulation produced negative margins on healthy models).
+    #[test]
+    fn loo_intent_probe_positive_on_well_separated_families() {
+        // Six orthogonal-ish family directions in 12 dimensions; each
+        // exemplar is its family direction plus a small unique orthogonal
+        // jitter, L2-normalized — tightly clustered families, wide apart.
+        let dim = 12;
+        let mut families: Vec<Vec<Vec<f32>>> = Vec::new();
+        for f in 0..6 {
+            let mut family = Vec::new();
+            for e in 0..5 {
+                let mut v = vec![0.0f32; dim];
+                v[f] = 1.0;
+                v[6 + e] = 0.05; // small exemplar-specific jitter, shared across families
+                v[(f + e) % 6] += 0.02;
+                let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                for x in v.iter_mut() {
+                    *x /= norm;
+                }
+                family.push(v);
+            }
+            families.push(family);
+        }
+        let probe = loo_intent_probe(&families).expect("well-formed families probe");
+        assert_eq!(probe.families.len(), 5, "five non-single families");
+        for (i, fam) in probe.families.iter().enumerate() {
+            assert!(
+                fam.mean_margin_vs_single > 0.0,
+                "family {i} mean margin vs single strictly positive: {}",
+                fam.mean_margin_vs_single
+            );
+            assert!(
+                fam.mean_separation_vs_runner_up > 0.0,
+                "family {i} mean separation vs runner-up strictly positive: {}",
+                fam.mean_separation_vs_runner_up
+            );
+            assert_eq!(fam.top1_accuracy, 1.0, "family {i} perfect leave-one-out accuracy");
+        }
+        assert_eq!(probe.overall_accuracy, 1.0);
+        assert!(probe.median_positive_margin.unwrap_or(0.0) > 0.0);
+        assert!(probe.min_positive_separation.unwrap_or(0.0) > 0.0);
+    }
+
+    /// Degenerate inputs fail cleanly rather than fabricate metrics.
+    #[test]
+    fn loo_intent_probe_rejects_malformed_families() {
+        assert!(loo_intent_probe(&[]).is_none());
+        assert!(loo_intent_probe(&[vec![vec![1.0, 0.0]]]).is_none(), "single family has no non-single probe");
+        let singleton = vec![vec![vec![1.0, 0.0], vec![0.0, 1.0]], vec![vec![1.0, 1.0]]];
+        assert!(loo_intent_probe(&singleton).is_none(), "one-exemplar family cannot leave one out");
+    }
+
     /// Spec test 7: the probe CLI exits 0 and emits valid model-probe.v1
     /// JSON against the real fixture models. Skips cleanly when the weights
     /// or the sibling binary are absent (model-less CI / disabled paths).
