@@ -275,17 +275,20 @@ pub fn load_embedder_manifest(dir: &str) -> Result<Option<EmbedderManifest>, Str
     if let Some(p) = raw.doc_prefix {
         out.doc_prefix = p;
     }
-    if let Some(seq) = raw.max_seq_len {
-        if seq == 0 {
-            return Err(format!("{path}: max_seq_len must be >= 1"));
-        }
-        // Never present the model positions beyond its own embedding table.
-        out.max_seq_len = max_positions.map(|cap| seq.min(cap)).unwrap_or(seq);
+    // Never present the model positions beyond its own embedding table —
+    // unconditionally, whether the budget is the manifest's explicit value
+    // or the 512 default: a config.json declaring a smaller positional table
+    // is authoritative either way.
+    let raw_seq = match raw.max_seq_len {
+        Some(0) => return Err(format!("{path}: max_seq_len must be >= 1")),
+        Some(seq) => seq,
+        None => 512,
+    };
+    out.max_seq_len = max_positions.map(|cap| raw_seq.min(cap)).unwrap_or(raw_seq);
+    if raw.max_seq_len.is_some() && raw.max_words.is_none() {
         // A manifest that sizes the token budget explicitly opts the model
         // out of the 384-word bge pre-clip unless it also opts back in.
-        if raw.max_words.is_none() {
-            out.max_words = None;
-        }
+        out.max_words = None;
     }
     if let Some(words) = raw.max_words {
         if words == 0 {
@@ -540,6 +543,19 @@ mod tests {
         assert_eq!(extract_scores(&[], 0, 2, None), Some(Vec::new()));
         // batch > 0 against a zero-width tensor is malformed — never vacuous
         assert_eq!(extract_scores(&[], 2, 0, None), None);
+    }
+
+    #[test]
+    fn max_seq_len_always_capped_by_position_embeddings() {
+        // Manifest without explicit max_seq_len: the 512 default is still
+        // capped by a smaller positional table — unconditionally.
+        let dir = write_dir(Some(r#"{"pooling":"mean"}"#), Some(r#"{"hidden_size":384,"max_position_embeddings":128}"#));
+        let m = load_embedder_manifest(dir.path().to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(m.max_seq_len, 128, "config.json positional table caps even the default budget");
+        // And an explicit larger manifest value caps down as before.
+        let dir2 = write_dir(Some(r#"{"max_seq_len":8192}"#), Some(r#"{"max_position_embeddings":128}"#));
+        let m2 = load_embedder_manifest(dir2.path().to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(m2.max_seq_len, 128);
     }
 
     #[test]

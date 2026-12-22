@@ -20,6 +20,8 @@ use tokenizers::Tokenizer;
 pub struct LocalQaVerifier {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
+    /// Whether the ONNX graph takes token_type_ids as a third input.
+    has_types: bool,
 }
 
 static MODEL: OnceLock<Option<LocalQaVerifier>> = OnceLock::new();
@@ -66,7 +68,8 @@ pub(crate) fn load_from(dir: &str) -> Option<LocalQaVerifier> {
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(mem_brand::env_var("ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
         .commit_from_file(weights).ok()?;
-    Some(LocalQaVerifier { session: Mutex::new(session), tokenizer })
+    let has_types = crate::embed::validate_onnx_inputs(&session, "qa-verifier")?;
+    Some(LocalQaVerifier { session: Mutex::new(session), tokenizer, has_types })
 }
 
 pub struct QaVerdict {
@@ -199,7 +202,11 @@ fn score_window(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Resu
     let mask_t = Tensor::from_array((shape, mask))?;
     let (start, end) = {
         let mut session = m.session.lock().map_err(|e| ort::Error::new(format!("lock: {e}")))?;
-        let outputs = session.run(ort::inputs![ids_t, mask_t, types_t])?;
+        let outputs = if m.has_types {
+            session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t, "token_type_ids" => types_t])?
+        } else {
+            session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t])?
+        };
         let (s_shape, s_data) = outputs[0].try_extract_tensor::<f32>()?;
         let (_e_shape, e_data) = outputs[1].try_extract_tensor::<f32>()?;
         let seq_len = s_shape[1] as usize;

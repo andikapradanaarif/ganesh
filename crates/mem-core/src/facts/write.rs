@@ -536,7 +536,13 @@ fn duplicate_match(
     if let Some(newv) = vectors.first() {
         for row in rows {
             let oldv = &vectors[indices[row.object_text.as_str()]];
+            // Defense in depth: cosine-threshold dedup is only meaningful on
+            // validated unit geometry. An invalid vector on either side —
+            // however it slipped past ingestion — must never merge distinct
+            // facts (dot of raw states can exceed the threshold spuriously).
             if compatible(row)
+                && crate::embed::is_valid_unit_vector(newv)
+                && crate::embed::is_valid_unit_vector(oldv)
                 && crate::embed::dot(newv, oldv) >= 0.92
                 && !numeric_identity_differs(&row.object_text, &spec.object_text)
             {

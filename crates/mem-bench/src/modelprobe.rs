@@ -184,6 +184,15 @@ pub fn run_model_probe() -> i32 {
         eprintln!("model-probe: document embedding failed");
         return 1;
     };
+    // Geometry validation: every embedding must be a finite unit vector or
+    // the cosines below are meaningless — never emit a calibration report
+    // from broken geometry.
+    for v in qvecs.iter().chain(dvecs.iter()) {
+        if !mem_core::embed::is_valid_unit_vector(v) {
+            eprintln!("model-probe: embedding failed unit-vector validation — model or manifest is broken");
+            return 1;
+        }
+    }
     let n = POSITIVE_PAIRS.len();
     let qi: Vec<usize> = (0..n).collect();
     let pi: Vec<usize> = (0..n).collect();
@@ -196,6 +205,12 @@ pub fn run_model_probe() -> i32 {
     let triv_max = triv_cos.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let pos_mean = pos_cos.iter().sum::<f64>() / n as f64;
     let triv_mean = triv_cos.iter().sum::<f64>() / n as f64;
+    for c in pos_cos.iter().chain(triv_cos.iter()) {
+        if !c.is_finite() || !(-1.001..=1.001).contains(c) {
+            eprintln!("model-probe: cosine {c} outside [-1, 1] — geometry is broken, refusing to emit calibration");
+            return 1;
+        }
+    }
 
     // ---- Probe 2: intent-prototype separation margins ----
     let exemplars = mem_core::search::plan::intent_exemplars();

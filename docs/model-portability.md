@@ -52,7 +52,7 @@ exit 2 under `MEM_REQUIRE_EMBEDDER=1` / `MEM_REQUIRE_RERANKER=1`.
 | --- | --- | --- |
 | `weights_file` | `model-int8.onnx` | single filename only |
 | `pooling` | `cls` | `cls` \| `mean` \| `last_token` \| `pooled` |
-| `normalize` | `true` | L2 after pooling/truncation |
+| `normalize` | `true` | L2 after pooling/truncation. **`false` asserts the ONNX graph itself already emits L2-normalized vectors** — this is verified at load time by a 2-row inference smoke test (and at every pooling call), so setting it on a raw unnormalized model (e.g. stock BGE token states, norm ~8) fails model loading loudly instead of silently corrupting dense geometry |
 | `query_prefix` | `""` | overridden by `MEM_EMBED_QUERY_PREFIX` when explicitly set |
 | `doc_prefix` | `""` | applied to passages/facts |
 | `max_seq_len` | `512` | capped by `max_position_embeddings`; setting it without `max_words` drops the 384-word pre-clip |

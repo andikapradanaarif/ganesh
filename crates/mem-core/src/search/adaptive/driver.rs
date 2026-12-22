@@ -599,10 +599,12 @@ impl AdaptiveDriver {
             self.finish(ExecutionTier::L3, resp);
             return false;
         };
-        self.rerank_used = crate::rerank::available();
         let mut memo = std::mem::take(&mut self.rerank_memo);
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
         self.rerank_memo = memo;
+        // Honest trace: rerank_used means the cross-encoder actually produced
+        // scores — an available-but-failing reranker never certifies usage.
+        self.rerank_used = !debug.rerank_scores.is_empty();
         // Capture L4 seed material: the final selected passages with text.
         self.l3_top = resp
             .passages

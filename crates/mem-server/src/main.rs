@@ -682,9 +682,12 @@ async fn search_handler(
             };
             let had_candidates = view.0.as_ref().is_some_and(|v| !v.candidates.is_empty());
             let view_present = view.0.is_some();
-            let mut out = match view.0 {
-                Some(v) => mem_core::search::evaluate_phase(&v, &query, &as_of2, &view.1),
-                None => insufficient(&query, &as_of2),
+            let (mut out, rerank_scored) = match view.0 {
+                Some(v) => {
+                    let (resp, debug) = mem_core::search::evaluate_with_debug(&v, &query, &as_of2, &view.1);
+                    (resp, !debug.rerank_scores.is_empty())
+                }
+                None => (insufficient(&query, &as_of2), false),
             };
             if include_trace {
                 // Non-adaptive observability: the legacy pipeline is the L3
@@ -698,8 +701,10 @@ async fn search_handler(
                     "abstained"
                 } else if out.status == "conflicting_evidence" {
                     "conflicting_evidence"
-                } else {
+                } else if rerank_scored {
                     "reranked_sufficient"
+                } else {
+                    "sufficient"
                 };
                 out.execution = Some(mem_core::types::ExecutionTrace {
                     tier_executed: mem_core::types::ExecutionTier::L3,
@@ -712,7 +717,10 @@ async fn search_handler(
                     l4_candidates_found: 0,
                     l4_passages_selected: 0,
                     dense_used: view_present && qvec.is_some(),
-                    rerank_used: view_present && mem_core::rerank::available(),
+                    // Honest trace: the cross-encoder only counts as used
+                    // when it actually produced scores — an available but
+                    // failing reranker never reports reranked usage.
+                    rerank_used: view_present && rerank_scored,
                 });
             }
             out

@@ -18,7 +18,7 @@ pub(crate) const SCHEMA_VERSION: u64 = 1;
 pub(crate) fn fingerprint(kind: &str, top_k: usize, runtime: &mode2::Mode2Runtime, data_sha256: &str) -> String {
     let prov = benchutil::artifact_provenance();
     let mut material = Vec::new();
-    material.extend_from_slice(b"qa-checkpoint-v1\0");
+    material.extend_from_slice(b"qa-checkpoint-v2\0");
     material.extend_from_slice(kind.as_bytes());
     material.push(0);
     material.extend_from_slice(top_k.to_string().as_bytes());
@@ -60,27 +60,71 @@ pub(crate) fn fingerprint(kind: &str, top_k: usize, runtime: &mode2::Mode2Runtim
         material.extend_from_slice(v.as_bytes());
         material.push(0);
     }
-    // ONNX model weights: digests of the exact files retrieval will load.
+    // ONNX model bundles: digests of the exact files retrieval will load —
+    // manifest-aware, so an in-place mem_model.json edit, a config.json or
+    // tokenizer change, or a custom weights_file swap always yields a
+    // strictly disjoint checkpoint namespace.
     for (var, rel) in [
-        ("MEM_EMBEDDER_MODEL_DIR", "fixtures/embedder-model"),
-        ("MEM_RERANKER_MODEL_DIR", "fixtures/reranker-model"),
-        ("MEM_QA_VERIFIER_MODEL_DIR", "fixtures/qa-verifier-model"),
+        ("EMBEDDER_MODEL_DIR", "fixtures/embedder-model"),
+        ("RERANKER_MODEL_DIR", "fixtures/reranker-model"),
+        ("QA_VERIFIER_MODEL_DIR", "fixtures/qa-verifier-model"),
     ] {
-        let dir = std::env::var(var).unwrap_or_else(|_| rel.into());
-        for file in ["model-int8.onnx", "tokenizer.json"] {
-            let path = std::path::Path::new(&dir).join(file);
-            material.extend_from_slice(file.as_bytes());
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    material.extend_from_slice(bytes.len().to_le_bytes().as_slice());
-                    material.extend_from_slice(mem_core::citation::sha256_hex(&bytes).as_bytes());
-                }
-                Err(_) => material.extend_from_slice(b"missing"),
-            }
-            material.push(0);
-        }
+        let dir = mem_brand::env_var(var).unwrap_or_else(|_| rel.into());
+        model_dir_material(&mut material, &dir);
     }
     mem_core::citation::sha256_hex(&material)
+}
+
+/// Feed one model directory's complete input-affecting bundle into the
+/// fingerprint material: mem_model.json (exact bytes, or "absent"), the
+/// resolved effective weights file (the manifest's weights_file when a valid
+/// manifest declares one), config.json, tokenizer.json, and the resolved
+/// effective runtime parameters (env prefix/passage-token overrides included).
+/// Pure in the directory argument so tests can drive it with tempdirs.
+pub(crate) fn model_dir_material(material: &mut Vec<u8>, dir: &str) {
+    let base = std::path::Path::new(dir);
+    // mem_model.json raw bytes first — any in-place edit is captured even
+    // before semantic resolution.
+    let manifest_bytes = std::fs::read(base.join("mem_model.json")).ok();
+    material.extend_from_slice(b"mem_model.json");
+    match &manifest_bytes {
+        Some(bytes) => {
+            material.extend_from_slice(bytes.len().to_le_bytes().as_slice());
+            material.extend_from_slice(mem_core::citation::sha256_hex(bytes).as_bytes());
+        }
+        None => material.extend_from_slice(b"absent"),
+    }
+    material.push(0);
+    // Resolved effective weights file: a valid manifest's weights_file wins,
+    // otherwise the legacy default.
+    let weights_file = manifest_bytes
+        .as_deref()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+        .and_then(|v| v["weights_file"].as_str().map(|s| s.to_string()))
+        .filter(|w| !w.is_empty() && !w.contains('/') && !w.contains(".."))
+        .unwrap_or_else(|| "model-int8.onnx".to_string());
+    for file in [weights_file.as_str(), "config.json", "tokenizer.json"] {
+        let path = base.join(file);
+        material.extend_from_slice(file.as_bytes());
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                material.extend_from_slice(bytes.len().to_le_bytes().as_slice());
+                material.extend_from_slice(mem_core::citation::sha256_hex(&bytes).as_bytes());
+            }
+            Err(_) => material.extend_from_slice(b"missing"),
+        }
+        material.push(0);
+    }
+    // Resolved effective runtime parameters: pooling/prefixes/truncation/
+    // calibration/passage budgets as the loader would resolve them, plus the
+    // env overrides that win over manifest values at load time.
+    let params = serde_json::json!({
+        "embed_query_prefix_env": mem_brand::env_var("EMBED_QUERY_PREFIX").ok(),
+        "rerank_passage_tokens_env": mem_brand::env_var("RERANK_PASSAGE_TOKENS").ok(),
+        "manifest": manifest_bytes.as_deref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()),
+    });
+    material.extend_from_slice(serde_json::to_string(&params).unwrap_or_default().as_bytes());
+    material.push(0);
 }
 
 /// Every command line backing a Command transport of the runtime config
@@ -301,4 +345,54 @@ pub(crate) fn read_unit(dir: &std::path::Path, unit_id: &str, fingerprint: &str)
     let mut payload = v["payload"].clone();
     decode_floats(&mut payload);
     Some(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Manifest edits, weights_file swaps, and config changes must each yield
+    /// a strictly disjoint checkpoint namespace; unchanged inputs must be
+    /// byte-identical.
+    #[test]
+    fn model_dir_material_manifest_mutations_change_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap().to_string();
+        std::fs::write(dir.path().join("model-int8.onnx"), b"weights-v1").unwrap();
+        std::fs::write(dir.path().join("config.json"), br#"{"hidden_size":384}"#).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), b"tok").unwrap();
+
+        let hash_of = |d: &str| {
+            let mut material = Vec::new();
+            super::model_dir_material(&mut material, d);
+            mem_core::citation::sha256_hex(&material)
+        };
+
+        // Baseline: no manifest. Deterministic when unchanged.
+        let base = hash_of(&d);
+        assert_eq!(base, hash_of(&d), "unchanged inputs must be byte-identical");
+
+        // Adding a manifest changes the namespace.
+        std::fs::write(dir.path().join("mem_model.json"), br#"{"pooling":"cls","truncate_dim":384}"#).unwrap();
+        let cls384 = hash_of(&d);
+        assert_ne!(cls384, base, "adding mem_model.json must change the fingerprint");
+
+        // Mutating it in place (cls/384 -> mean/128 + query_prefix) changes it again.
+        std::fs::write(
+            dir.path().join("mem_model.json"),
+            br#"{"pooling":"mean","truncate_dim":128,"query_prefix":"query: "}"#,
+        )
+        .unwrap();
+        let mean128 = hash_of(&d);
+        assert_ne!(mean128, cls384, "in-place manifest mutation must change the fingerprint");
+        assert_eq!(mean128, hash_of(&d), "unchanged manifest stays identical");
+
+        // Switching weights_file (with the referenced file present) changes it.
+        std::fs::write(dir.path().join("custom-v2.onnx"), b"weights-v2").unwrap();
+        std::fs::write(dir.path().join("mem_model.json"), br#"{"weights_file":"custom-v2.onnx"}"#).unwrap();
+        let custom = hash_of(&d);
+        assert_ne!(custom, mean128, "weights_file switch must change the fingerprint");
+
+        // And the weights content itself feeds the hash.
+        std::fs::write(dir.path().join("custom-v2.onnx"), b"weights-v2-edited").unwrap();
+        assert_ne!(hash_of(&d), custom, "in-place weights edit must change the fingerprint");
+    }
 }
