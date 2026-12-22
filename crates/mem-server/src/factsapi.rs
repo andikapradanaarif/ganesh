@@ -63,6 +63,10 @@ pub struct FactSearchHttpRequest {
     pub include_archived: bool,
     #[serde(default)]
     pub top_k: Option<usize>,
+    /// M4-C opt-in advisory aggregations. Default false keeps the response
+    /// byte-identical to pre-M4-C behavior.
+    #[serde(default)]
+    pub include_aggregations: bool,
     #[serde(default)]
     pub key: Option<String>,
 }
@@ -95,7 +99,7 @@ pub async fn search_facts_handler(
             facts::fact_search_snapshot(&guard, &projects, &req.query, &as_of, &req.scope, req.include_archived)
                 .map_err(fact_error)?
         };
-        snapshot.rank(req.top_k.unwrap_or(10)).map(Json).map_err(fact_error)
+        snapshot.rank_with_options(req.top_k.unwrap_or(10), req.include_aggregations).map(Json).map_err(fact_error)
     }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "fact search worker failed"}))))?
 }
 

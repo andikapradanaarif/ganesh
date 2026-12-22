@@ -227,6 +227,7 @@ fn status_of(store: &Store, query: &str, object: &str, as_of: &str) -> Option<St
 }
 
 
+mod aggregations;
 mod assertions;
 mod explain_resolution;
 mod feedback_explain;

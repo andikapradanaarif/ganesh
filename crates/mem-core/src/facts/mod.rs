@@ -17,6 +17,7 @@ pub mod lifecycle;
 pub mod profile;
 pub mod query;
 pub mod alerts;
+pub mod aggregate;
 pub mod truth;
 pub mod graph_read;
 pub(crate) mod timeline;
@@ -283,6 +284,13 @@ pub struct FactSearchResponse {
     /// so existing API consumers see a wire-identical response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_premise_alerts: Vec<StalePremiseAlert>,
+    /// M4-C advisory structured aggregations over the query-matched surviving
+    /// effective facts. Populated only when the request opted in with
+    /// `include_aggregations`; omitted otherwise so default callers keep
+    /// byte-identical wire responses. Always advisory — never a closed-world
+    /// claim, never read-time inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregations: Option<aggregate::AdvisoryAggregationReport>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

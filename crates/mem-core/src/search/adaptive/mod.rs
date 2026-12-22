@@ -55,6 +55,7 @@ pub(crate) fn insufficient(query: &str, as_of: &str) -> SearchResponse {
         qa_passages: None,
         abstention_reasons: vec![],
         execution: None,
+        completeness: None,
     }
 }
 

@@ -44,6 +44,7 @@ pub(crate) struct QueryKey {
     adaptive: bool,
     max_tier: String,
     include_execution_trace: bool,
+    include_completeness: bool,
     models: String,
 }
 
@@ -60,6 +61,7 @@ impl QueryKey {
         adaptive: bool,
         max_tier: Option<mem_core::types::ExecutionTier>,
         include_execution_trace: bool,
+        include_completeness: bool,
         models: &str,
     ) -> Self {
         let mut sorted: Vec<String> = projects.to_vec();
@@ -85,6 +87,10 @@ impl QueryKey {
             // across modes/caps/trace shapes must never alias.
             max_tier: max_tier.map(|t| t.as_str().to_string()).unwrap_or_default(),
             include_execution_trace,
+            // M4-C isolation: a certified response must never serve an
+            // uncertified caller nor vice versa — the field presence IS the
+            // wire contract difference.
+            include_completeness,
             models: models.to_string(),
         }
     }
@@ -225,23 +231,25 @@ mod tests {
     use super::*;
 
     fn key(gen: u64, dv: i64) -> QueryKey {
-        QueryKey::new((gen, dv), "q", &["p".to_string()], "2026-01-02", "", 3, false, false, None, false, "m")
+        QueryKey::new((gen, dv), "q", &["p".to_string()], "2026-01-02", "", 3, false, false, None, false, false, "m")
     }
 
     #[test]
     fn include_abstained_passages_separates_keys() {
         let base = key(7, 8);
-        let soft = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, true, false, None, false, "m");
+        let soft = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, true, false, None, false, false, "m");
         assert!(base != soft, "hard and soft abstention responses must never share a cache entry");
     }
 
     #[test]
     fn adaptive_mode_cap_and_trace_separate_keys() {
         let base = key(7, 8);
-        let adaptive = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, None, false, "m");
-        let capped = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, Some(mem_core::types::ExecutionTier::L2), false, "m");
-        let capped_other = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, Some(mem_core::types::ExecutionTier::L3), false, "m");
-        let traced = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, false, None, true, "m");
+        let adaptive = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, None, false, false, "m");
+        let capped = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, Some(mem_core::types::ExecutionTier::L2), false, false, "m");
+        let capped_other = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, true, Some(mem_core::types::ExecutionTier::L3), false, false, "m");
+        let traced = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, false, None, true, false, "m");
+        let certified = QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, false, None, false, true, "m");
+        assert!(certified != QueryKey::new((7, 8), "q", &["p".to_string()], "2026-01-02", "", 3, false, false, None, false, false, "m"), "include_completeness isolates cache entries");
         assert!(base != adaptive, "adaptive responses are computed by a different pipeline — never alias");
         assert!(adaptive != capped, "tier caps change semantics — never alias");
         assert!(capped != capped_other, "distinct caps never alias");
@@ -261,6 +269,7 @@ mod tests {
             qa_passages: None,
             abstention_reasons: vec![],
             execution: None,
+            completeness: None,
         }
     }
 

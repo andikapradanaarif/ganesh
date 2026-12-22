@@ -960,7 +960,7 @@ fn resp_with_top1(pid: &str) -> SearchResponse {
     SearchResponse {
         status: "ok".into(), query: "q".into(), passages: vec![passage], confidence: "supported".into(),
         top_margin: None, effective_time: "2026-06-01".into(), qa_margin: None, idf_union_coverage: None,
-        qa_passages: None, abstention_reasons: Vec::new(), execution: None,
+        qa_passages: None, abstention_reasons: Vec::new(), execution: None, completeness: None,
     }
 }
 

@@ -73,7 +73,8 @@ fn main() {
                                         "active_project": { "type": "string", "description": "The project you are acting for — telemetry-only, never affects visibility. Required for correct cross-project attribution when your credential holds multiple projects." },
                                         "adaptive": { "type": "boolean", "description": "Opt-in adaptive execution ladder (L0 exact lexical to L4 deterministic multi-hop). Default false: the unchanged legacy pipeline." },
                                         "max_tier": { "type": "string", "enum": ["L0", "L1", "L2", "L3", "L4"], "description": "Optional cap on the adaptive ladder. Requires adaptive: true." },
-                                        "include_execution_trace": { "type": "boolean", "description": "Attach the typed ExecutionTrace observability object to the response." }
+                                        "include_execution_trace": { "type": "boolean", "description": "Attach the typed ExecutionTrace observability object to the response." },
+                                        "include_completeness": { "type": "boolean", "description": "Attach the M4-C evidence-obligation completeness certificate to the response." }
                                     },
                                     "required": ["query"]
                                 }
@@ -88,7 +89,8 @@ fn main() {
                                         "as_of": { "type": "string", "description": "ISO date (YYYY-MM-DD) for the factual valid-time read." },
                                         "scope": { "type": "string" },
                                         "include_archived": { "type": "boolean" },
-                                        "top_k": { "type": "integer" }
+                                        "top_k": { "type": "integer" },
+                                        "include_aggregations": { "type": "boolean", "description": "Attach M4-C advisory structured aggregations over the matched surviving effective facts." }
                                     },
                                     "required": ["query"]
                                 }
@@ -288,25 +290,21 @@ fn search_body(args: &Value) -> Value {
     forward_body(args, &[
         "query", "as_of", "scope", "top_k", "include_abstained_passages",
         "active_project", "adaptive", "max_tier", "include_execution_trace",
+        "include_completeness",
     ])
 }
 
 /// Pure fact-search request construction. The service owns validation,
 /// visibility and temporal semantics; MCP only copies the supported fields.
 fn facts_search_body(args: &Value) -> Value {
-    let mut body = json!({ "query": args.get("query").and_then(Value::as_str).unwrap_or("") });
-    for f in ["as_of", "scope"] {
-        if let Some(v) = args.get(f).and_then(Value::as_str) {
-            body[f] = json!(v);
-        }
-    }
-    if let Some(v) = args.get("include_archived").and_then(Value::as_bool) {
-        body["include_archived"] = json!(v);
-    }
-    if let Some(v) = args.get("top_k").and_then(Value::as_u64) {
-        body["top_k"] = json!(v);
-    }
-    body
+    // Exact allowlist forwarding, symmetric with search_context: valid input
+    // is byte-identical to the historical typed extraction, while malformed
+    // input (`include_aggregations: "yes"`, `top_k: -1`) reaches REST
+    // validation and surfaces as a tool error instead of being silently
+    // dropped. `key`/`project` can never be smuggled through tool arguments.
+    forward_body(args, &[
+        "query", "as_of", "scope", "include_archived", "top_k", "include_aggregations",
+    ])
 }
 
 /// Pure entity-profile request construction — an exact allowlist forwarder.

@@ -364,7 +364,13 @@ impl FactSearchSnapshot {
     /// dense embeddings and MiniLM reranking. Performs no store access, so it
     /// is safe to run outside the store mutex (or off the async executor
     /// entirely).
-    pub fn rank(mut self, top_k: usize) -> Result<FactSearchResponse, StoreError> {
+    pub fn rank(self, top_k: usize) -> Result<FactSearchResponse, StoreError> {
+        self.rank_with_options(top_k, false)
+    }
+
+    /// Ranking with the M4-C opt-in aggregation surface. Default callers use
+    /// `rank` — zero aggregation work, byte-identical response.
+    pub fn rank_with_options(mut self, top_k: usize, include_aggregations: bool) -> Result<FactSearchResponse, StoreError> {
     // Off-lock truth resolution over the pre-acquired SQL snapshot — pure
     // in-memory computation, bit-identical to the historical under-lock
     // pipeline, followed by the same admissibility and lexical scoring the
@@ -376,6 +382,7 @@ impl FactSearchSnapshot {
         &self.sql, &mut self.facts, &self.eligible, as_of_epoch, &self.scope, &edge_view,
         &super::truth::ClosureArtifacts::complete(), self.scans_after_sql,
     )?;
+    let truth_completeness = truth.completeness;
     let assertion_readout = truth.readout;
     let alert_pairs = truth.alert_pairs;
     let belief_rows = truth.beliefs;
@@ -768,6 +775,31 @@ impl FactSearchSnapshot {
             .then(a.0.fact_id.cmp(&b.0.fact_id))
     });
 
+    // M4-C pre-display-cap operand capture: the aggregation surface describes
+    // every query-matched surviving effective fact — NEVER the raw facts table,
+    // and never only the top_k display slice. Citations come from the visible
+    // projection exactly as displayed; ungrounded rows drop out in assembly.
+    let aggregations = if include_aggregations {
+        let names = &self.names;
+        let candidates: Vec<super::aggregate::OperandCandidate> = visible
+            .iter()
+            .map(|(fact, _, row)| super::aggregate::OperandCandidate {
+                fact_id: fact.fact_id.clone(),
+                subject: names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
+                predicate: fact.predicate.clone(),
+                object_text: fact.object_text.clone(),
+                fact_semantics: fact.semantics().to_string(),
+                status: fact.status.clone(),
+                valid_from: fact.valid_from.clone(),
+                scope: fact.scope.clone(),
+                citations: row.citations.clone(),
+            })
+            .collect();
+        Some(super::aggregate::build_aggregation_report(candidates, truth_completeness))
+    } else {
+        None
+    };
+
     let limit = top_k.clamp(1, 50);
     visible.truncate(limit);
     let names = &self.names;
@@ -813,6 +845,7 @@ impl FactSearchSnapshot {
         facts: hits,
         effective_time: self.as_of.clone(),
         stale_premise_alerts: alerts,
+        aggregations,
     })
     }
 }

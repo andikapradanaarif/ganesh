@@ -1,0 +1,473 @@
+//! M4-C integration contract tests: opt-in completeness certificates and
+//! advisory aggregations over HTTP and MCP — byte-identical default
+//! behavior, query-cache isolation, REST=MCP parity, malformed-input
+//! surfacing, key/project stripping, citation-open verification and
+//! oracle-free cross-project invisibility.
+
+use mem_core::citation::sha256_hex;
+use mem_core::facts::sha256_span_prefix;
+use mem_core::store::Store;
+use mem_core::types::ManifestEntry;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+}
+
+fn entry(revision: &str, article: &str, project: &str) -> ManifestEntry {
+    ManifestEntry {
+        article_id: article.into(), title: article.into(), pageid: 0,
+        revision: revision.into(), revision_url: String::new(), publisher: "t".into(), url: String::new(),
+        license: "CC0".into(), license_url: String::new(), permission: "t".into(), retrieved: String::new(),
+        bytes: 0, sha256: String::new(), file: String::new(), family: String::new(),
+        effective_from: None, effective_until: None, occurred_at: Some("2025-03-01".into()),
+        author: "seed".into(), source_type: "log".into(), project: project.into(), scope: String::new(),
+        authority: 0, supersedes: None, supersede_mode: String::new(), claim_key: String::new(),
+        audience: String::new(), supports: vec![],
+    }
+}
+
+fn imp(store: &mut Store, revision: &str, article: &str, project: &str, text: &str) {
+    let mut e = entry(revision, article, project);
+    e.sha256 = sha256_hex(text.as_bytes());
+    e.bytes = text.len() as u64;
+    store.import_snapshot(&e, text.as_bytes()).unwrap();
+}
+
+struct Server {
+    child: Child,
+    rest: String,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn post(rest: &str, path: &str, key: &str, body: Value) -> (u16, Value) {
+    let mut req = ureq::post(&format!("{rest}{path}"));
+    if !key.is_empty() {
+        req = req.set(mem_brand::AUTH_HEADER, key);
+    }
+    match req.send_json(body) {
+        Ok(r) => (r.status(), r.into_json::<Value>().unwrap_or(json!({}))),
+        Err(ureq::Error::Status(code, r)) => (code, r.into_json::<Value>().unwrap_or(json!({}))),
+        Err(e) => (599, json!({"error": format!("{e}")})),
+    }
+}
+
+fn get(rest: &str, path: &str, key: &str) -> (u16, Value) {
+    let mut req = ureq::get(&format!("{rest}{path}"));
+    if !key.is_empty() {
+        req = req.set(mem_brand::AUTH_HEADER, key);
+    }
+    match req.call() {
+        Ok(r) => (r.status(), r.into_json::<Value>().unwrap_or(json!({}))),
+        Err(ureq::Error::Status(code, r)) => (code, r.into_json::<Value>().unwrap_or(json!({}))),
+        Err(e) => (599, json!({"error": format!("{e}")})),
+    }
+}
+
+fn spawn(db: &std::path::Path, policy: &std::path::Path) -> Server {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mem-server"));
+    cmd.arg("--db").arg(db).arg("--bind").arg("127.0.0.1:0").arg("--policy").arg(policy)
+        .current_dir(workspace_root()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let addr = line.trim().strip_prefix("listening ").unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        loop {
+            sink.clear();
+            match stdout.read_line(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    Server { child, rest: format!("http://{addr}") }
+}
+
+fn policy_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let policy = dir.join("policy.json");
+    std::fs::write(&policy, json!({"keys":{
+        "key-alpha":{"installation":"alpha-owner","projects":["alpha"],"owner":true},
+        "key-beta":{"installation":"beta-owner","projects":["beta"],"owner":true}
+    }}).to_string()).unwrap();
+    policy
+}
+
+fn sibling_binary(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        if dir.file_name().is_some_and(|n| n == "target") {
+            break;
+        }
+    }
+    panic!("sibling binary {name} not found beside {}", exe.display());
+}
+
+fn mcp_session(rest: &str, key: &str) -> (Child, std::process::ChildStdin, std::io::Lines<BufReader<std::process::ChildStdout>>) {
+    let mut child = Command::new(sibling_binary("mem-mcp"))
+        .env("MEM_REST_URL", rest)
+        .env("MEM_API_KEY", key)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    (child, stdin, BufReader::new(stdout).lines())
+}
+
+fn mcp_call(
+    stdin: &mut std::process::ChildStdin,
+    lines: &mut std::io::Lines<BufReader<std::process::ChildStdout>>,
+    id: u64, name: &str, args: Value,
+) -> Value {
+    use std::io::Write;
+    let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+    writeln!(stdin, "{}", msg).unwrap();
+    stdin.flush().unwrap();
+    for line in lines.by_ref() {
+        let line = line.unwrap();
+        if line.trim().is_empty() { continue; }
+        let v: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+        if v["id"] == json!(id) { return v; }
+    }
+    json!({"error":"no response"})
+}
+
+fn mcp_payload(resp: &Value) -> Value {
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+    serde_json::from_str(text).unwrap_or(json!({}))
+}
+
+fn revision_passage(rest: &str, revision: &str) -> (String, String) {
+    let (st, detail) = get(rest, &format!("/v1/revisions/{revision}"), "key-alpha");
+    assert_eq!(st, 200, "{detail}");
+    let p = detail["passages"].as_array().unwrap().first().unwrap().clone();
+    (p["passage_id"].as_str().unwrap().to_string(), p["text"].as_str().unwrap().to_string())
+}
+
+fn support_json(passage_id: &str, text: &str, needle: &str) -> Value {
+    let start = text.find(needle).unwrap();
+    let end = start + needle.len();
+    json!({"passage_id": passage_id, "span_start": start, "span_end": end,
+        "span_digest": sha256_span_prefix(&text.as_bytes()[start..end])})
+}
+
+fn write_fact(rest: &str, key: &str, spec: Value) -> (u16, Value) {
+    post(rest, "/v1/facts", key, spec)
+}
+
+fn training_spec(key: &str, object: &str, valid_from: &str, supports: Vec<Value>) -> Value {
+    json!({
+        "idempotency_key": key, "project": "alpha", "scope": "",
+        "subject": "Alice", "subject_aliases": [], "entity_kind": "person",
+        "predicate": "trained_for", "object_text": object, "object_entity": null,
+        "object_entity_aliases": [], "slot_cardinality": "multi",
+        "valid_from": valid_from, "authority": 0, "extractor_id": "test",
+        "tags": [], "fact_semantics": "episode", "supports": supports, "support_groups": []
+    })
+}
+
+/// Boot the shared fixture: three alpha revisions with training evidence
+/// plus one beta revision, and two training episode facts in alpha.
+fn boot() -> (Server, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m4c.db");
+    let mut store = Store::open(&db).unwrap();
+    imp(&mut store, "r-train-1", "training-log", "alpha", "Alice trained for 3 hours on Saturday morning. The session covered intervals and endurance.");
+    imp(&mut store, "r-train-2", "training-log-2", "alpha", "Alice trained for 1.5 hrs on Tuesday evening with the club.");
+    imp(&mut store, "r-violin", "violin", "alpha", "Alice enjoys playing violin in Paris. She practices every weekend.");
+    imp(&mut store, "r-beta", "beta-notes", "beta", "Alice trained for 99 hours in the foreign beta project.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    let server = spawn(&db, &policy);
+
+    // Two training episodes in alpha, grounded in the alpha passages.
+    let (pid1, text1) = revision_passage(&server.rest, "r-train-1");
+    let (pid2, text2) = revision_passage(&server.rest, "r-train-2");
+    let (st, body) = write_fact(&server.rest, "key-alpha", training_spec("ep-3h", "3 hours", "2025-03-01", vec![support_json(&pid1, &text1, "3 hours")]));
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = write_fact(&server.rest, "key-alpha", training_spec("ep-15h", "1.5 hrs", "2025-04-15", vec![support_json(&pid2, &text2, "1.5 hrs")]));
+    assert_eq!(st, 200, "{body}");
+    // Foreign-project measurement fact, invisible to alpha reads.
+    let foreign = json!({
+        "idempotency_key": "ep-foreign", "project": "beta", "scope": "",
+        "subject": "Alice", "subject_aliases": [], "entity_kind": "person",
+        "predicate": "trained_for", "object_text": "99 hours", "object_entity": null,
+        "object_entity_aliases": [], "slot_cardinality": "multi",
+        "valid_from": "2025-03-05", "authority": 0, "extractor_id": "test",
+        "tags": [], "fact_semantics": "episode",
+        "supports": [], "support_groups": []
+    });
+    // beta write needs beta support — use the beta revision passage.
+    let beta_key = "key-beta";
+    let beta_rev = get(&server.rest, "/v1/revisions/r-beta", beta_key);
+    if beta_rev.0 == 200 {
+        let p = beta_rev.1["passages"].as_array().unwrap().first().unwrap().clone();
+        let bpid = p["passage_id"].as_str().unwrap().to_string();
+        let btext = p["text"].as_str().unwrap().to_string();
+        let mut f = foreign.clone();
+        f["supports"] = json!([support_json(&bpid, &btext, "99 hours")]);
+        let (st, body) = write_fact(&server.rest, beta_key, f);
+        assert_eq!(st, 200, "{body}");
+    }
+    (server, dir)
+}
+
+// -------------------------------------------------------------------
+// T13: default requests omit both fields byte-identically
+// -------------------------------------------------------------------
+
+#[test]
+fn default_requests_omit_completeness_and_aggregations() {
+    let (server, _dir) = boot();
+    // Passage search default: no completeness key at all.
+    let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "Where does Alice play violin?", "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3
+    }));
+    assert_eq!(st, 200, "{body}");
+    assert!(body.get("completeness").is_none(), "default search has no completeness field: {body}");
+    // Opt-in: present and structurally sound.
+    let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "Where does Alice play violin?", "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3,
+        "include_completeness": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    let cert = body.get("completeness").expect("opt-in certificate present");
+    assert!(cert.get("status").is_some() && cert.get("obligations").is_some(), "{cert}");
+    assert_eq!(cert["dimensions"]["completeness"], cert["status"], "dimensions mirror the roll-up");
+
+    // Fact search default: no aggregations key at all.
+    let (st, body) = post(&server.rest, "/v1/facts/search", "key-alpha", json!({
+        "query": "Alice trained_for", "key": "key-alpha", "as_of": "2026-01-15"
+    }));
+    assert_eq!(st, 200, "{body}");
+    assert!(body.get("aggregations").is_none(), "default fact search has no aggregations field: {body}");
+    // Opt-in: present, advisory, never closed-world.
+    let (st, body) = post(&server.rest, "/v1/facts/search", "key-alpha", json!({
+        "query": "Alice trained_for", "key": "key-alpha", "as_of": "2026-01-15",
+        "include_aggregations": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    let aggs = body.get("aggregations").expect("opt-in aggregations present");
+    assert_eq!(aggs["advisory"], json!(true));
+    let groups = aggs["groups"].as_array().unwrap();
+    let training = groups.iter().find(|g| g["predicate"] == json!("trained_for")).expect("training group");
+    assert_eq!(training["advisory"], json!(true));
+    assert_eq!(training["operand_count"], json!(2), "foreign 99-hour fact invisible: {training}");
+    assert_eq!(training["completeness"], json!("complete_within_known_memory"));
+    // Strict numeric summary across normalized units.
+    let summary = training["numeric_summary"].clone();
+    assert!(summary.is_object(), "same-unit episodes summarize: {training}");
+    assert_eq!(summary["unit"], json!("hour"));
+    assert!((summary["sum"].as_f64().unwrap() - 4.5).abs() < 1e-9, "{summary}");
+}
+
+// -------------------------------------------------------------------
+// T14: qcache isolation — certified and uncertified never cross-contaminate
+// -------------------------------------------------------------------
+
+#[test]
+fn qcache_isolates_certified_and_uncached_entries() {
+    let (server, _dir) = boot();
+    let query = json!({"query": "Where does Alice play violin?", "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3});
+    let cache_stats = || {
+        let (st, health) = get(&server.rest, "/v1/health", "");
+        assert_eq!(st, 200);
+        (health["search_cache"]["hits"].as_u64().unwrap(), health["search_cache"]["misses"].as_u64().unwrap())
+    };
+    let (h0, m0) = cache_stats();
+    // First default query: miss. Second identical: hit.
+    let (st, default_body) = post(&server.rest, "/v1/search", "key-alpha", query.clone());
+    assert_eq!(st, 200);
+    let (h, m) = cache_stats();
+    assert_eq!((h - h0, m - m0), (0, 1), "first default query is exactly one miss");
+    let (st, repeat) = post(&server.rest, "/v1/search", "key-alpha", query.clone());
+    assert_eq!(st, 200);
+    assert_eq!(repeat, default_body, "cache hit is bit-identical");
+    let (h, m) = cache_stats();
+    assert_eq!((h - h0, m - m0), (1, 1), "second default query is exactly one hit");
+    // Same query WITH the opt-in: a distinct cache entry — miss, never
+    // contaminated by the uncertified entry.
+    let mut certified_query = query.clone();
+    certified_query["include_completeness"] = json!(true);
+    let (st, certified) = post(&server.rest, "/v1/search", "key-alpha", certified_query.clone());
+    assert_eq!(st, 200);
+    assert!(certified.get("completeness").is_some(), "certified response carries the certificate");
+    let (h, m) = cache_stats();
+    assert_eq!((h - h0, m - m0), (1, 2), "certified variant is a fresh miss — zero cross-contamination");
+    // And its exact repeat hits with the certificate intact.
+    let (st, certified_repeat) = post(&server.rest, "/v1/search", "key-alpha", certified_query.clone());
+    assert_eq!(st, 200);
+    assert_eq!(certified_repeat, certified, "certified cache hit is bit-identical");
+    let (h, m) = cache_stats();
+    assert_eq!((h - h0, m - m0), (2, 2), "certified repeat is exactly one hit");
+    // The uncertified entry is uncontaminated in the other direction too.
+    let (st, default_again) = post(&server.rest, "/v1/search", "key-alpha", query.clone());
+    assert_eq!(st, 200);
+    assert!(default_again.get("completeness").is_none(), "default entry never gains the certificate");
+    assert_eq!(default_again, default_body);
+}
+
+// -------------------------------------------------------------------
+// T15: REST = MCP parity, malformed surfacing, key/project stripping
+// -------------------------------------------------------------------
+
+#[test]
+fn rest_mcp_parity_and_malformed_surfacing() {
+    let (server, _dir) = boot();
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&server.rest, "key-alpha");
+
+    // search_context with include_completeness in BOTH legacy and adaptive.
+    for adaptive in [false, true] {
+        let args = json!({
+            "query": "Where does Alice play violin?", "as_of": "2026-01-15", "top_k": 3,
+            "include_completeness": true, "adaptive": adaptive
+        });
+        let (st, rest_body) = post(&server.rest, "/v1/search", "key-alpha", {
+            let mut b = args.clone();
+            b["key"] = json!("key-alpha");
+            b
+        });
+        assert_eq!(st, 200, "{rest_body}");
+        let wire = mcp_call(&mut stdin, &mut lines, if adaptive { 2 } else { 1 }, "search_context", args.clone());
+        let mcp_body = mcp_payload(&wire);
+        assert_eq!(mcp_body, rest_body, "REST=MCP byte parity (adaptive={adaptive})");
+        assert!(mcp_body.get("completeness").is_some());
+    }
+
+    // search_facts with include_aggregations parity.
+    let args = json!({"query": "Alice trained_for", "as_of": "2026-01-15", "include_aggregations": true});
+    let (st, rest_body) = post(&server.rest, "/v1/facts/search", "key-alpha", {
+        let mut b = args.clone();
+        b["key"] = json!("key-alpha");
+        b
+    });
+    assert_eq!(st, 200, "{rest_body}");
+    let wire = mcp_call(&mut stdin, &mut lines, 3, "search_facts", args.clone());
+    let mcp_body = mcp_payload(&wire);
+    assert_eq!(mcp_body, rest_body, "REST=MCP byte parity for search_facts");
+    assert!(mcp_body.get("aggregations").is_some());
+
+    // Malformed types surface as MCP tool errors carrying the REST 4xx —
+    // never silently coerced or dropped.
+    let bad = json!({"query": "q", "as_of": "2026-01-15", "include_completeness": "yes"});
+    let wire = mcp_call(&mut stdin, &mut lines, 4, "search_context", bad);
+    let text = wire["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+    let is_error = wire["result"]["isError"].as_bool().unwrap_or(false);
+    assert!(is_error || text.contains("400") || wire.get("error").is_some(), "malformed include_completeness surfaces as a tool error: {wire}");
+
+    let bad = json!({"query": "q", "as_of": "2026-01-15", "include_aggregations": "yes"});
+    let wire = mcp_call(&mut stdin, &mut lines, 5, "search_facts", bad);
+    let text = wire["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+    let is_error = wire["result"]["isError"].as_bool().unwrap_or(false);
+    assert!(is_error || text.contains("400") || wire.get("error").is_some(), "malformed include_aggregations surfaces as a tool error: {wire}");
+
+    // key/project smuggling is stripped: a foreign project argument never
+    // widens visibility — response identical to the clean call.
+    let smuggled = json!({
+        "query": "Alice trained_for", "as_of": "2026-01-15", "include_aggregations": true,
+        "project": "beta", "key": "key-beta"
+    });
+    let wire = mcp_call(&mut stdin, &mut lines, 6, "search_facts", smuggled);
+    let smuggled_body = mcp_payload(&wire);
+    assert_eq!(smuggled_body, mcp_body, "key/project stripping: smuggled fields change nothing");
+    let _ = mcp.kill();
+}
+
+// -------------------------------------------------------------------
+// T16: every certificate/aggregation citation opens via REST and MCP
+// -------------------------------------------------------------------
+
+#[test]
+fn every_certificate_and_operand_citation_opens_via_rest_and_mcp() {
+    let (server, _dir) = boot();
+    let (st, search) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "Where does Alice play violin?", "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3,
+        "include_completeness": true
+    }));
+    assert_eq!(st, 200, "{search}");
+    let cert = search["completeness"].clone();
+    // Every obligation citation is a subset of the returned passages' own
+    // citations — and every one opens.
+    let returned: std::collections::HashSet<String> = search["passages"].as_array().unwrap().iter().map(|p| p["citation"].as_str().unwrap().to_string()).collect();
+    let mut tokens: Vec<String> = Vec::new();
+    for ob in cert["obligations"].as_array().unwrap() {
+        for c in ob["supporting_citations"].as_array().unwrap() {
+            let c = c.as_str().unwrap().to_string();
+            assert!(returned.contains(&c), "phantom citation {c} — subset invariant violated");
+            tokens.push(c);
+        }
+    }
+    let (st, facts) = post(&server.rest, "/v1/facts/search", "key-alpha", json!({
+        "query": "Alice trained_for", "key": "key-alpha", "as_of": "2026-01-15", "include_aggregations": true
+    }));
+    assert_eq!(st, 200, "{facts}");
+    for g in facts["aggregations"]["groups"].as_array().unwrap() {
+        for op in g["operands"].as_array().unwrap() {
+            for c in op["citations"].as_array().unwrap() {
+                tokens.push(c.as_str().unwrap().to_string());
+            }
+        }
+    }
+    assert!(!tokens.is_empty(), "fixture must produce citations to verify");
+    tokens.sort();
+    tokens.dedup();
+
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&server.rest, "key-alpha");
+    for (i, token) in tokens.iter().enumerate() {
+        let (st, rest_open) = get(&server.rest, &format!("/v1/citations/{token}"), "key-alpha");
+        assert_eq!(st, 200, "citation {token} opens via REST: {rest_open}");
+        let wire = mcp_call(&mut stdin, &mut lines, 100 + i as u64, "open_citation", json!({"citation": token}));
+        let mcp_open = mcp_payload(&wire);
+        assert_eq!(
+            mcp_open["passage_id"], rest_open["passage_id"],
+            "REST=MCP passage identity parity for {token}"
+        );
+        assert_eq!(mcp_open["text"], rest_open["text"], "REST=MCP text parity for {token}");
+    }
+    let _ = mcp.kill();
+}
+
+// -------------------------------------------------------------------
+// T16b: foreign-project facts are completely invisible (oracle-free)
+// -------------------------------------------------------------------
+
+#[test]
+fn foreign_project_facts_invisible_oracle_free() {
+    let (server, _dir) = boot();
+    // beta reads its own fact fine (control: the foreign fact exists).
+    let (st, beta_view) = post(&server.rest, "/v1/facts/search", "key-beta", json!({
+        "query": "Alice trained_for", "key": "key-beta", "as_of": "2026-01-15", "include_aggregations": true
+    }));
+    assert_eq!(st, 200, "{beta_view}");
+    let beta_objects: Vec<String> = beta_view["aggregations"]["groups"].as_array().unwrap().iter()
+        .flat_map(|g| g["operands"].as_array().unwrap().iter().map(|o| o["object_text"].as_str().unwrap().to_string()))
+        .collect();
+    assert!(beta_objects.iter().any(|o| o == "99 hours"), "control: beta sees its own fact: {beta_objects:?}");
+
+    // alpha's aggregation never mentions it — object text, operand count
+    // and numeric summary exactly as if the fact had never been written.
+    let (st, alpha_view) = post(&server.rest, "/v1/facts/search", "key-alpha", json!({
+        "query": "Alice trained_for", "key": "key-alpha", "as_of": "2026-01-15", "include_aggregations": true
+    }));
+    assert_eq!(st, 200);
+    let training = alpha_view["aggregations"]["groups"].as_array().unwrap().iter()
+        .find(|g| g["predicate"] == json!("trained_for")).expect("group");
+    assert_eq!(training["operand_count"], json!(2));
+    assert!((training["numeric_summary"]["sum"].as_f64().unwrap() - 4.5).abs() < 1e-9, "foreign fact never changes the sum: {training}");
+    let objects: Vec<&str> = training["operands"].as_array().unwrap().iter().map(|o| o["object_text"].as_str().unwrap()).collect();
+    assert!(!objects.contains(&"99 hours"), "foreign fact invisible: {objects:?}");
+}
