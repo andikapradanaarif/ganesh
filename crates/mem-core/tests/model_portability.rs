@@ -654,3 +654,98 @@ fn rerank_passage_tokens_env_changes_identity_and_budget() {
     assert!(override_hash.contains("+pt1"), "the override is visible in the identity: {override_hash}");
     assert_eq!(overridden.effective_passage_tokens, 1, "explicit env wins over the manifest default");
 }
+
+
+/// Q1 regression 1: a long doc_prefix must never consume the content word
+/// budget. With max_words 5 and a 7-word prefix, pre-fix encoding clipped
+/// prefix+content together — the prefix ate the entire budget, all inputs
+/// collapsed onto identical embeddings, and distinct durable facts merged
+/// into one. Post-fix, content keeps its own 5 words and three genuinely
+/// distinct Alice facts stay three separate canonical facts.
+#[test]
+fn doc_prefix_never_consumes_content_word_budget() {
+    let _lock = test_lock();
+    let Some(model_dir) = fixture_model_dir() else {
+        eprintln!("embedder fixture weights unavailable — skipping");
+        return;
+    };
+    let (_g, dir) = assemble_model_copy(&model_dir, &["model-int8.onnx", "tokenizer.json", "config.json"]);
+    std::fs::write(
+        dir.join("mem_model.json"),
+        r#"{"doc_prefix":"Represent this document for retrieval: ","max_words":5}"#,
+    )
+    .unwrap();
+    let instance = mem_core::embed::load_from_dir(dir.to_str().unwrap()).expect("custom-manifest embedder loads");
+    mem_core::models::install_embedder(std::sync::Arc::new(instance));
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut store = mem_core::store::Store::open(&store_dir.path().join("prefix.db")).unwrap();
+    let text = "Alice lives in Paris. She fills her days with many hobbies.";
+    let mut e = mem_core::types::ManifestEntry {
+        article_id: "pfx-r".into(), title: "t".into(), pageid: 0, revision: "pfx-r".into(),
+        revision_url: String::new(), publisher: "t".into(), url: String::new(), license: "CC0".into(),
+        license_url: String::new(), permission: "t".into(), retrieved: String::new(),
+        bytes: text.len() as u64, sha256: mem_core::citation::sha256_hex(text.as_bytes()), file: String::new(),
+        family: String::new(), effective_from: None, effective_until: None,
+        occurred_at: Some("2026-01-01".into()), author: "a".into(), source_type: "log".into(),
+        project: "alpha".into(), scope: String::new(), authority: 0, supersedes: None,
+        supersede_mode: String::new(), claim_key: String::new(), audience: String::new(), supports: vec![],
+    };
+    store.import_snapshot(&e, text.as_bytes()).unwrap();
+    e.revision = "unused".into();
+    store.rebuild_index().unwrap();
+    let passages = mem_core::store::revision_passages(&store, "pfx-r");
+    let pid = passages[0].0.clone();
+    let ptext = passages[0].2.clone();
+    let needle = "Alice lives in Paris";
+    let start = ptext.find(needle).unwrap();
+    let mk_spec = |key: &str, object: &str| mem_core::facts::FactWriteSpec {
+        idempotency_key: key.into(), project: "alpha".into(), scope: String::new(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "enjoys".into(), object_text: object.into(), object_entity: None,
+        object_entity_aliases: vec![], slot_cardinality: "multi".into(),
+        valid_from: Some("2026-01-01".into()), authority: 0, extractor_id: "test".into(),
+        tags: vec![], fact_semantics: String::new(),
+        supports: vec![mem_core::facts::FactSupportInput {
+            passage_id: pid.clone(),
+            span_start: start,
+            span_end: start + needle.len(),
+            span_digest: mem_core::facts::sha256_span_prefix(&ptext.as_bytes()[start..start + needle.len()]),
+        }],
+        support_groups: vec![],
+    };
+    let mut inserted = 0usize;
+    for (key, object) in [
+        ("fact-violin", "playing violin"),
+        ("fact-climbing", "mountain climbing"),
+        ("fact-cake", "baking chocolate cake"),
+    ] {
+        let status = mem_core::facts::upsert_fact(&mut store, &mk_spec(key, object)).unwrap().status;
+        assert_eq!(status, "inserted", "{object} must insert as its own canonical fact, never merge");
+        inserted += 1;
+    }
+    assert_eq!(inserted, 3, "three distinct hobbies survive as three separate facts");
+}
+
+/// Q1 regression 3: a doc_prefix huge enough to swallow the token budget
+/// fails the load-time smoke test loudly instead of collapsing every input
+/// onto the prefix's own embedding at runtime.
+#[test]
+fn budget_swallowing_doc_prefix_fails_load() {
+    let _lock = test_lock();
+    let Some(model_dir) = fixture_model_dir() else {
+        eprintln!("embedder fixture weights unavailable — skipping");
+        return;
+    };
+    let (_g, dir) = assemble_model_copy(&model_dir, &["model-int8.onnx", "tokenizer.json", "config.json"]);
+    // ~600+ WordPiece tokens of prefix against the 512-token positional
+    // budget (5 unigram words per repetition, well over 504): nothing would
+    // remain for content.
+    let huge = "represent this document for retrieval ".repeat(130);
+    let manifest = format!(r#"{{"doc_prefix":{}}}"#, serde_json::to_string(&huge).unwrap());
+    std::fs::write(dir.join("mem_model.json"), manifest).unwrap();
+    assert!(
+        mem_core::embed::load_from_dir(dir.to_str().unwrap()).is_none(),
+        "a prefix swallowing the token budget must refuse to load"
+    );
+}

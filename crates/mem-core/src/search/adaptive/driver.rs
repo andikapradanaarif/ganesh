@@ -662,7 +662,12 @@ impl AdaptiveDriver {
             self.need = AdaptiveNeed::BridgeL4;
             false
         } else {
-            self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: "reranked_sufficient".to_string() });
+            // Honest terminal reason: the cross-encoder only earns the
+            // "reranked" qualifier when it actually produced scores — a
+            // disabled or failing reranker reports plain "sufficient",
+            // exactly matching the legacy path's vocabulary.
+            let reason = if self.rerank_used { "reranked_sufficient" } else { "sufficient" };
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: reason.to_string() });
             self.finish(ExecutionTier::L3, resp);
             false
         }

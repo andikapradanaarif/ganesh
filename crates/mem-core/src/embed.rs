@@ -93,6 +93,17 @@ pub struct LocalEmbedder {
     /// environment edits after startup cannot drift behavior away from the
     /// certified bundle identity.
     effective_query_prefix: String,
+    /// Whether the directory carried a mem_model.json AT LOAD TIME. Captured
+    /// immutably so status certification never re-reads the disk — moving or
+    /// editing files after startup cannot drift the reported identity.
+    manifest_present: bool,
+    /// Resolved weights path at load time — status material only, captured
+    /// once so post-load filesystem changes cannot drift the status line.
+    weights_path: String,
+    /// sha256 prefix of the weights file measured ONCE at load time. Status
+    /// certification performs zero post-load disk reads (and zero repeated
+    /// 34 MB hashing) — this digest IS the load-time measurement.
+    weights_digest: String,
 }
 
 static MODEL: OnceLock<Option<LocalEmbedder>> = OnceLock::new();
@@ -140,7 +151,7 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
     let session = Session::builder().ok()?
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(mem_brand::env_var("ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
-        .commit_from_file(weights).ok()?;
+        .commit_from_file(&weights).ok()?;
     let has_types = validate_onnx_inputs(&session, "embedder")?;
     let output_tensor = match &manifest.output_name {
         Some(name) => {
@@ -158,6 +169,12 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
     // behavior away from the certified bundle identity.
     let effective_query_prefix = mem_brand::env_var("EMBED_QUERY_PREFIX").unwrap_or_else(|_| manifest.query_prefix.clone());
     let bundle_hash = local_model_hash_for_dir(dir);
+    // Immutable status certification material — measured once here so the
+    // status line can never drift when files are moved or edited post-load
+    // (and never re-hashes 34 MB of weights per report).
+    let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
+    let weights_path = weights.clone();
+    let weights_digest = sha256_prefix(&weights);
     let mut instance = LocalEmbedder {
         session: Mutex::new(session),
         tokenizer,
@@ -167,17 +184,43 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
         manifest,
         bundle_hash,
         effective_query_prefix,
+        manifest_present,
+        weights_path,
+        weights_digest,
     };
-    // Load-time compatibility proof: a two-row inference smoke test over
-    // distinct-length inputs (exercising padding) must succeed, the output
-    // rank must match the declared pooling contract, truncation must fit the
-    // raw width, and every emitted vector must be finite and unit-length —
-    // which is also what makes a normalize:false manifest against a raw
-    // unnormalized model a load-time refusal rather than a recall-corrupting
-    // runtime surprise. Failure is loud on stderr and fails the load.
-    let probe_texts = ["calibration probe".to_string(), "a second longer probe sentence".to_string()];
-    let smoke = instance.run_batch(&probe_texts);
-    let emitted = match smoke {
+    // Prefix headroom proof: a doc/query prefix that swallows the token
+    // budget leaves no room for real content — every input would collapse
+    // onto the prefix's own embedding. Refuse loudly at startup.
+    for (label, prefix) in [("doc_prefix", instance.manifest.doc_prefix.as_str()), ("query_prefix", instance.effective_query_prefix.as_str())] {
+        if prefix.is_empty() {
+            continue;
+        }
+        let prefix_tokens = instance
+            .tokenizer
+            .encode(prefix, true)
+            .map(|e| e.get_ids().len())
+            .unwrap_or(usize::MAX);
+        if prefix_tokens + 8 > instance.manifest.max_seq_len {
+            eprintln!(
+                "embedder {label} consumes {prefix_tokens} of {} token budget — content would be truncated away, refusing to load",
+                instance.manifest.max_seq_len
+            );
+            return None;
+        }
+    }
+    // Load-time compatibility proof through the REAL preprocessing paths:
+    // distinct-length unrelated inputs (exercising padding AND the actual
+    // doc/query prefix pipelines) must emit finite unit vectors of identical
+    // non-zero width, the output rank must match the declared pooling
+    // contract, truncation must fit the raw width — and the unrelated inputs
+    // must NOT collapse onto near-identical vectors. The non-collapse check
+    // is what makes degenerate geometry (a truncate_dim of a handful of
+    // dimensions, or truncation erasing all distinguishing content) a
+    // load-time refusal rather than a durable-fact-corrupting runtime
+    // surprise. Failure is loud on stderr and fails the load.
+    let doc_probe = ["Alice enjoys playing violin in Paris.".to_string(), "Bob repaired the wooden sailboat engine.".to_string()];
+    let query_probe = ["Where does Alice live?".to_string(), "How does a sailboat engine work?".to_string()];
+    let doc_emitted = match crate::models::Embedder::embed_batch(&instance, &doc_probe) {
         Some(v) if v.len() == 2 => v,
         other => {
             eprintln!(
@@ -187,15 +230,35 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
             return None;
         }
     };
-    if emitted.iter().any(|v| !is_valid_unit_vector(v)) {
-        eprintln!("embedder smoke test emitted non-unit or non-finite vectors — refusing to load");
+    let query_emitted = match instance.embed_queries(&query_probe) {
+        Some(v) if v.len() == 2 => v,
+        other => {
+            eprintln!(
+                "embedder query smoke test failed ({} rows emitted, expected 2) — query preprocessing does not match the model graph",
+                other.as_ref().map(|v| v.len()).unwrap_or(0)
+            );
+            return None;
+        }
+    };
+    for v in doc_emitted.iter().chain(query_emitted.iter()) {
+        if !is_valid_unit_vector(v) {
+            eprintln!("embedder smoke test emitted non-unit or non-finite vectors — refusing to load");
+            return None;
+        }
+    }
+    if doc_emitted[0].len() != query_emitted[0].len() {
+        eprintln!("embedder smoke test doc/query widths differ — refusing to load");
+        return None;
+    }
+    if dot(&doc_emitted[0], &doc_emitted[1]) >= 0.99 || dot(&query_emitted[0], &query_emitted[1]) >= 0.99 {
+        eprintln!("embedder smoke test: unrelated inputs collapse onto near-identical vectors — degenerate geometry, refusing to load");
         return None;
     }
     // dim() reports the EMITTED width measured from the real graph output —
     // never a stale config.json hidden_size. Matryoshka truncation narrows
     // the vector before normalization, so store watermarks key on the
     // truncated width or the rows and the watermark never agree.
-    instance.dim = emitted[0].len();
+    instance.dim = doc_emitted[0].len();
     if instance.dim == 0 {
         eprintln!("embedder smoke test emitted zero-width vectors — refusing to load");
         return None;
@@ -223,17 +286,27 @@ pub(crate) fn truncate_keep_terminator(ids: &mut Vec<i64>, types: &mut Vec<i64>,
     }
 }
 
-fn encode_text(tok: &Tokenizer, text: &str, max_words: Option<usize>, max_seq_len: usize) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+fn encode_text(tok: &Tokenizer, prefix: &str, content: &str, max_words: Option<usize>, max_seq_len: usize) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     // The 384-whitespace-word pre-clip is a bge-small legacy budget. Manifests
     // that size the token budget explicitly (max_seq_len) drop the artificial
-    // pre-clip unless they opt back in with max_words.
-    let owned: String;
-    let input: &str = match max_words {
+    // pre-clip unless they opt back in with max_words. The clip applies to
+    // CONTENT ONLY — the prefix is prepended afterward, so a doc/query prefix
+    // can never consume the content word budget (a long prefix would otherwise
+    // eat the very words that distinguish one fact from another).
+    let clipped: String;
+    let input_content: &str = match max_words {
         Some(cap) => {
-            owned = text.split_whitespace().take(cap).collect::<Vec<_>>().join(" ");
-            &owned
+            clipped = content.split_whitespace().take(cap).collect::<Vec<_>>().join(" ");
+            &clipped
         }
-        None => text,
+        None => content,
+    };
+    let owned: String;
+    let input: &str = if prefix.is_empty() {
+        input_content
+    } else {
+        owned = format!("{prefix}{input_content}");
+        &owned
     };
     let encoding = match tok.encode(input, true) {
         Ok(e) => e,
@@ -442,6 +515,49 @@ const CHUNK_MAX_ROWS: usize = 32;
 /// CHUNK_MAX_ROWS and rows * chunk_maxlen <= token_budget, where chunk_maxlen
 /// is the longest row IN the chunk (padding is uniform). A single row larger
 /// than the budget always forms its own chunk — never dropped.
+/// The single chunk-fit predicate shared by the precomputed planner and the
+/// streaming encoder: a row candidate fits its chunk iff the row count stays
+/// within CHUNK_MAX_ROWS AND the padded token volume (rows x chunk maxlen)
+/// stays within CHUNK_TOKEN_BUDGET. Both callers special-case the first row
+/// of a chunk (always accepted, however large) before consulting this.
+fn chunk_would_exceed(candidate_rows: usize, candidate_maxlen: usize, token_budget: usize) -> bool {
+    candidate_rows > CHUNK_MAX_ROWS || candidate_rows * candidate_maxlen > token_budget
+}
+
+/// Incremental chunk boundary tracker — the pure, testable core of the
+/// streaming encoder. `push` returns the number of buffered rows to flush
+/// BEFORE the current row when the row would exceed either chunk bound.
+/// Uses the exact same predicate and greedy control flow as `plan_chunks`,
+/// so streaming boundaries are bit-identical to precomputed planning (the
+/// parity test pins this over adversarial length sequences).
+struct Chunker {
+    rows: usize,
+    maxlen: usize,
+}
+
+impl Chunker {
+    fn new() -> Self {
+        Chunker { rows: 0, maxlen: 0 }
+    }
+
+    /// Register one row of `len` tokens. Returns `Some(rows_to_flush)` when
+    /// the buffer must flush first, `None` when the row joins the buffer.
+    fn push(&mut self, len: usize) -> Option<usize> {
+        let candidate_rows = self.rows + 1;
+        let candidate_maxlen = self.maxlen.max(len);
+        if self.rows > 0 && chunk_would_exceed(candidate_rows, candidate_maxlen, CHUNK_TOKEN_BUDGET) {
+            let flush = self.rows;
+            self.rows = 1;
+            self.maxlen = len;
+            return Some(flush);
+        }
+        self.rows = candidate_rows;
+        self.maxlen = candidate_maxlen;
+        None
+    }
+}
+
+#[cfg(test)]
 fn plan_chunks(lengths: &[usize], token_budget: usize) -> Vec<(usize, usize)> {
     let mut chunks = Vec::new();
     let mut start = 0usize;
@@ -451,7 +567,7 @@ fn plan_chunks(lengths: &[usize], token_budget: usize) -> Vec<(usize, usize)> {
         while end < lengths.len() {
             let candidate_maxlen = maxlen.max(lengths[end]);
             let candidate_rows = end - start + 1;
-            if candidate_rows > CHUNK_MAX_ROWS || (candidate_rows * candidate_maxlen > token_budget && end > start) {
+            if end > start && chunk_would_exceed(candidate_rows, candidate_maxlen, token_budget) {
                 break;
             }
             maxlen = candidate_maxlen;
@@ -464,19 +580,32 @@ fn plan_chunks(lengths: &[usize], token_budget: usize) -> Vec<(usize, usize)> {
 }
 
 impl LocalEmbedder {
-    /// Raw batched inference over already-final input strings — the one
-    /// place the ONNX session is driven. Prefix policy lives in the callers
-    /// (`embed_batch` documents vs `embed_query_batch` queries).
-    fn run_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    /// Streaming batched inference: rows are encoded lazily one at a time
+    /// (prefix prepended AFTER max_words clips the raw content) into a small
+    /// working buffer, flushing a chunk as soon as the next row would exceed
+    /// either bound — never materializing every encoding for a corpus-scale
+    /// batch nor a full-slice prefixed Vec<String>. Peak memory is one
+    /// chunk's worth of token ids plus the output vectors. The flush policy
+    /// is exactly `plan_chunks`' greedy logic over the same shared predicate,
+    /// so chunk boundaries are bit-identical to the precomputed planner
+    /// (pinned by a parity test).
+    fn run_batch_prefixed(&self, texts: &[String], prefix: &str) -> Option<Vec<Vec<f32>>> {
     if texts.is_empty() {
         return Some(vec![]);
     }
-    let encoded: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> =
-        texts.iter().map(|t| encode_text(&self.tokenizer, t, self.manifest.max_words, self.manifest.max_seq_len)).collect();
-    let lengths: Vec<usize> = encoded.iter().map(|(i, _, _)| i.len()).collect();
     let mut out = Vec::with_capacity(texts.len());
-    for (start, end) in plan_chunks(&lengths, CHUNK_TOKEN_BUDGET) {
-        out.extend(self.run_encoded_chunk(&encoded[start..end])?);
+    let mut buf: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = Vec::new();
+    let mut chunker = Chunker::new();
+    for text in texts {
+        let row = encode_text(&self.tokenizer, prefix, text, self.manifest.max_words, self.manifest.max_seq_len);
+        if chunker.push(row.0.len()).is_some() {
+            out.extend(self.run_encoded_chunk(&buf)?);
+            buf.clear();
+        }
+        buf.push(row);
+    }
+    if !buf.is_empty() {
+        out.extend(self.run_encoded_chunk(&buf)?);
     }
     Some(out)
     }
@@ -534,12 +663,10 @@ impl LocalEmbedder {
         // engine's heavily formatted conversational passages, so it is OFF by
         // default for bge-small; set MEM_EMBED_QUERY_PREFIX to force a value
         // (including empty) or declare query_prefix in mem_model.json.
-        let prefix = &self.effective_query_prefix;
-        if prefix.is_empty() {
-            return self.run_batch(queries);
-        }
-        let texts: Vec<String> = queries.iter().map(|q| format!("{prefix}{q}")).collect();
-        self.run_batch(&texts)
+        // Streaming encode: the prefix is applied INSIDE the encoder after
+        // max_words clips raw content, never consuming the content budget.
+        let prefix = self.effective_query_prefix.clone();
+        self.run_batch_prefixed(queries, &prefix)
     }
 }
 
@@ -559,13 +686,10 @@ impl crate::models::Embedder for LocalEmbedder {
     fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
         // Document/passage/fact embedding under the manifest's doc_prefix
         // (empty for the legacy bge-small configuration — bit-identical).
-        if self.manifest.doc_prefix.is_empty() {
-            // Zero-alloc fast path: the legacy configuration copies nothing.
-            return self.run_batch(texts);
-        }
-        let prefix = &self.manifest.doc_prefix;
-        let owned: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
-        self.run_batch(&owned)
+        // Streaming encode with the zero-alloc empty-prefix fast path inside
+        // the encoder: no full-slice Vec<String> copy in any configuration.
+        let prefix = self.manifest.doc_prefix.clone();
+        self.run_batch_prefixed(texts, &prefix)
     }
 
     fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
@@ -621,6 +745,26 @@ pub fn embed_query_batch(queries: &[String]) -> Option<Vec<Vec<f32>>> {
     MODEL.get_or_init(load).as_ref()?.embed_queries(queries)
 }
 
+/// Write-side truncation-erasure guard: would encoding `a` and `b` through
+/// the active document preprocessor produce identical token ID sequences?
+/// Returns `false` (NOT distinct) only when a local embedder is active and
+/// the two encodings collide exactly — the signature durable-merge hazard of
+/// long objects that differ only beyond the truncation horizon. Override
+/// backends (opaque preprocessing) and absent models conservatively report
+/// distinct — they never exhibit THIS failure mode in a way we can inspect.
+pub fn doc_inputs_distinct_after_encoding(a: &str, b: &str) -> bool {
+    if crate::models::embedder_override().is_some() {
+        return true;
+    }
+    let Some(e) = MODEL.get_or_init(load).as_ref() else {
+        return true;
+    };
+    let prefix = e.manifest.doc_prefix.clone();
+    let ea = encode_text(&e.tokenizer, &prefix, a, e.manifest.max_words, e.manifest.max_seq_len);
+    let eb = encode_text(&e.tokenizer, &prefix, b, e.manifest.max_words, e.manifest.max_seq_len);
+    ea.0 != eb.0
+}
+
 /// Cosine similarity of L2-normalized vectors = dot product.
 /// Mismatched lengths return 0.0 rather than silently computing a truncated
 /// dot: a truncated comparison of different-width vectors is not a cosine
@@ -656,10 +800,6 @@ pub fn model_dim() -> usize {
 /// swap; the hash can. "missing"/empty when unavailable.
 /// sha256 bundle identity of the LOCAL model — the fallback when no override
 /// is installed, and the identity implementation of LocalEmbedder itself.
-fn local_model_hash() -> String {
-    local_model_hash_for_dir(&model_dir())
-}
-
 /// Bundle identity for one model directory. Model identity is the
 /// input-affecting BUNDLE, not the weights alone: a tokenizer or config
 /// change alters embedding inputs just as surely as a weights swap, so the
@@ -778,7 +918,12 @@ pub fn model_hash() -> String {
     if let Some(e) = MODEL.get_or_init(load).as_ref() {
         return e.bundle_hash.clone();
     }
-    local_model_hash()
+    // The local model is a OnceLock — a rejected/missing model stays rejected
+    // for the process lifetime, so re-hashing 34 MB of weights from disk on
+    // every call (the dense matrix cache reads this per query!) is pure
+    // waste. Memoize the unavailable token once.
+    static UNAVAILABLE_HASH: OnceLock<String> = OnceLock::new();
+    UNAVAILABLE_HASH.get_or_init(|| "unavailable".to_string()).clone()
 }
 
 pub fn available() -> bool {
@@ -798,16 +943,17 @@ pub fn status_summary() -> String {
     }
     let dir = model_dir();
     // Read certification material from the LOADED instance — the status line
-    // must describe the model actually driving retrieval, and re-reading the
-    // manifest from disk after startup would drift if the file is edited.
-    let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
+    // must describe the model actually driving retrieval. Everything is
+    // captured immutably at load time: ZERO disk reads happen here, so
+    // moving or editing model files after startup can never drift the
+    // certified status away from the model actually in memory.
     if let Some(e) = MODEL.get_or_init(load).as_ref() {
-        let weights = format!("{dir}/{}", e.manifest.weights_file);
-        let digest = sha256_prefix(&weights);
+        let weights = &e.weights_path;
+        let digest = &e.weights_digest;
         // The legacy status line is byte-preserved when no mem_model.json
         // exists — frozen reports embed it verbatim. Manifest details append
         // only in the manifest-present configuration they describe.
-        let suffix = if manifest_present {
+        let suffix = if e.manifest_present {
             let m = &e.manifest;
             format!(
                 ", mem_model.json(pooling={}, dim={}, max_seq_len={}, query_prefix={:?}, doc_prefix={:?})",
@@ -862,7 +1008,7 @@ pub fn active_manifest_params() -> serde_json::Value {
         return serde_json::json!({"present": false, "backend": "unavailable"});
     };
     let m = &e.manifest;
-    let present = std::path::Path::new(&format!("{}/mem_model.json", model_dir())).exists();
+    let present = e.manifest_present;
     serde_json::json!({
         "present": present,
         "pooling": m.pooling.as_str(),
@@ -1019,6 +1165,42 @@ mod tests {
         assert!(super::pool_embeddings(&shape, &data, &[1, 1, 1], 1, 3, PoolingMode::Cls, Some(99), false).is_none());
         // empty batch is a clean empty result, not an error
         assert_eq!(super::pool_embeddings(&shape, &data, &[], 0, 3, PoolingMode::Cls, None, true), Some(Vec::new()));
+    }
+
+    #[test]
+    fn streaming_chunker_matches_precomputed_planner_exactly() {
+        // Drive both boundary algorithms over adversarial length sequences —
+        // mixed short/long rows, budget-breaking singletons, exact-boundary
+        // rows — and assert the streaming Chunker produces byte-identical
+        // chunk boundaries to the precomputed plan_chunks planner.
+        let cases: Vec<Vec<usize>> = vec![
+            vec![512; 100],
+            vec![2048; 20],
+            vec![8192; 5],
+            vec![20_000, 10, 10],
+            vec![100, 500, 100, 100],
+            vec![1, 8192, 1, 1, 8192, 512, 512, 1],
+            vec![16_384, 1, 1],
+            vec![600, 600, 600, 100, 600],
+            vec![1],
+            vec![32, 512, 32, 512, 32, 512],
+        ];
+        for lengths in cases {
+            // Planner boundaries.
+            let planned = super::plan_chunks(&lengths, super::CHUNK_TOKEN_BUDGET);
+            // Streaming boundaries: reconstruct (start, end) pairs from flush events.
+            let mut chunker = super::Chunker::new();
+            let mut streamed = Vec::new();
+            let mut start = 0usize;
+            for (i, &len) in lengths.iter().enumerate() {
+                if let Some(rows) = chunker.push(len) {
+                    streamed.push((start, start + rows));
+                    start = i;
+                }
+            }
+            streamed.push((start, lengths.len()));
+            assert_eq!(planned, streamed, "streaming boundaries must match the planner for lengths {lengths:?}");
+        }
     }
 
     #[test]

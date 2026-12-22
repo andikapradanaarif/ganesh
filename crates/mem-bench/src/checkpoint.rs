@@ -16,9 +16,22 @@ pub(crate) const SCHEMA_VERSION: u64 = 1;
 /// the dataset digest. Any change to any of these yields a disjoint
 /// checkpoint namespace, so cross-commit mixing is impossible by construction.
 pub(crate) fn fingerprint(kind: &str, top_k: usize, runtime: &mode2::Mode2Runtime, data_sha256: &str) -> String {
+    // Race-free seam: the fast-cascade directory is a parameter here so tests
+    // can drive disjoint namespaces without mutating process-wide env.
+    let fast_dir = mem_brand::env_var("RERANK_FAST_MODEL_DIR").ok().filter(|d| !d.is_empty());
+    fingerprint_with_fast_dir(kind, top_k, runtime, data_sha256, fast_dir.as_deref())
+}
+
+fn fingerprint_with_fast_dir(
+    kind: &str,
+    top_k: usize,
+    runtime: &mode2::Mode2Runtime,
+    data_sha256: &str,
+    fast_dir: Option<&str>,
+) -> String {
     let prov = benchutil::artifact_provenance();
     let mut material = Vec::new();
-    material.extend_from_slice(b"qa-checkpoint-v2\0");
+    material.extend_from_slice(b"qa-checkpoint-v3\0");
     material.extend_from_slice(kind.as_bytes());
     material.push(0);
     material.extend_from_slice(top_k.to_string().as_bytes());
@@ -71,6 +84,31 @@ pub(crate) fn fingerprint(kind: &str, top_k: usize, runtime: &mode2::Mode2Runtim
     ] {
         let dir = mem_brand::env_var(var).unwrap_or_else(|_| rel.into());
         model_dir_material(&mut material, &dir);
+    }
+    // Cascade fast-stage provenance: when a fast reranker is configured, its
+    // full bundle material AND the cascade depth join the fingerprint — an
+    // in-place mem_model.json edit inside the fast directory (or a cascade
+    // knob turn) must yield a strictly disjoint checkpoint namespace, exactly
+    // like a primary-model edit.
+    if let Some(fast_dir) = fast_dir {
+        material.extend_from_slice(b"rerank-fast\0");
+        model_dir_material(&mut material, fast_dir);
+    }
+    material.extend_from_slice(b"cascade-top-n\0");
+    material.extend_from_slice(mem_brand::env_var("RERANK_CASCADE_TOP_N").unwrap_or_default().as_bytes());
+    material.push(0);
+    // Installed override backends: their identities ARE the model provenance
+    // when they drive retrieval — a bench harness swapping backends must
+    // never resume checkpoints scored by a different backend.
+    for (label, identity) in [
+        ("embedder-override", mem_core::models::embedder_override().map(|b| b.identity())),
+        ("reranker-override", mem_core::models::reranker_override().map(|b| b.identity())),
+        ("verifier-override", mem_core::models::verifier_override().map(|b| b.identity())),
+    ] {
+        material.extend_from_slice(label.as_bytes());
+        material.push(0);
+        material.extend_from_slice(identity.unwrap_or_else(|| "none".to_string()).as_bytes());
+        material.push(0);
     }
     mem_core::citation::sha256_hex(&material)
 }
@@ -394,5 +432,30 @@ mod tests {
         // And the weights content itself feeds the hash.
         std::fs::write(dir.path().join("custom-v2.onnx"), b"weights-v2-edited").unwrap();
         assert_ne!(hash_of(&d), custom, "in-place weights edit must change the fingerprint");
+    }
+    /// Q3: an in-place mem_model.json edit inside the cascade FAST reranker
+    /// directory must strictly change the checkpoint fingerprint — cascade
+    /// stages score retrieval exactly like the primary reranker, so their
+    /// provenance is equally load-bearing. Driven through the fast-dir seam
+    /// so no process-wide env mutation can race parallel tests.
+    #[test]
+    fn fast_cascade_manifest_edit_changes_fingerprint() {
+        let fast = tempfile::tempdir().unwrap();
+        std::fs::write(fast.path().join("model-int8.onnx"), b"fast-weights").unwrap();
+        std::fs::write(fast.path().join("config.json"), br#"{"hidden_size":384}"#).unwrap();
+        std::fs::write(fast.path().join("tokenizer.json"), b"tok").unwrap();
+        std::fs::write(fast.path().join("mem_model.json"), br#"{"passage_tokens":384}"#).unwrap();
+        let runtime = crate::mode2::Mode2Runtime::default();
+        let fast_str = fast.path().to_str().unwrap().to_string();
+        let fp = |fast_dir: Option<&str>| super::fingerprint_with_fast_dir("qa", 3, &runtime, "data-sha", fast_dir);
+        let without = fp(None);
+        let with1 = fp(Some(&fast_str));
+        // In-place edit: passage_tokens 384 -> 1.
+        std::fs::write(fast.path().join("mem_model.json"), br#"{"passage_tokens":1}"#).unwrap();
+        let with2 = fp(Some(&fast_str));
+        let with2again = fp(Some(&fast_str));
+        assert_ne!(without, with1, "configuring a fast cascade stage must yield a disjoint namespace");
+        assert_ne!(with1, with2, "editing the fast-stage manifest must yield a disjoint checkpoint namespace");
+        assert_eq!(with2, with2again, "unchanged input must be byte-identical");
     }
 }

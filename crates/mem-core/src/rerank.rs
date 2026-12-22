@@ -43,6 +43,10 @@ pub struct LocalReranker {
     /// Passage token budget resolved once at load time (env override wins
     /// over the manifest value). Exposed for certification tests.
     pub effective_passage_tokens: usize,
+    /// Whether the directory carried a mem_model.json AT LOAD TIME — captured
+    /// immutably so status certification performs zero post-load disk reads
+    /// and never drifts when files are moved or edited after startup.
+    manifest_present: bool,
 }
 
 static PARALLEL_MODEL: OnceLock<Option<ParallelLocalReranker>> = OnceLock::new();
@@ -361,7 +365,8 @@ fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(manifest.passage_tokens);
-    let instance = LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash, output_tensor, score_index, manifest, effective_passage_tokens };
+    let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
+    let instance = LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash, output_tensor, score_index, manifest, effective_passage_tokens, manifest_present };
     // Load-time compatibility proof: a two-row inference smoke test over
     // distinct-length passages must yield a rank-1 or rank-2 score tensor
     // (rank >= 3 is a token-level encoder masquerading as a cross-encoder),
@@ -375,12 +380,24 @@ fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker
 }
 
 impl LocalReranker {
-    /// Two-row inference smoke test over distinct-length passages: proves at
-    /// load time that the graph is a cross-encoder producing one finite score
-    /// per row — never a token-level encoder (rank >= 3) masquerading as a
-    /// reranker, never a width/score_index mismatch discovered mid-query.
+    /// Multi-batch-size inference smoke test: proves at load time that the
+    /// graph is a cross-encoder producing one finite score per row for BOTH
+    /// a 1-row and a 2-row batch — never a token-level encoder (rank >= 3)
+    /// masquerading as a reranker, never a fixed-shape static export (a
+    /// hard-coded `[1, 2]` output batch dimension fails the 2-row cardinality
+    /// check instantly), never a width/score_index mismatch discovered
+    /// mid-query. Both batches decode through the one strict decoder.
     fn smoke_test(&self) -> Result<(), String> {
-        let passages = ["short".to_string(), "a slightly longer second probe passage".to_string()];
+        self.probe_batch(&["short".to_string()]).map_err(|e| format!("1-row: {e}"))?;
+        self.probe_batch(&["short".to_string(), "a slightly longer second probe passage".to_string()]).map_err(|e| format!("2-row: {e}"))?;
+        Ok(())
+    }
+
+    /// One inference probe over `passages`, asserting the strict output
+    /// contract: rank 1 or 2, exact batch cardinality, exact payload length,
+    /// in-bounds score_index, finite scores — all enforced inside
+    /// `decode_reranker_output`.
+    fn probe_batch(&self, passages: &[String]) -> Result<Vec<f32>, String> {
         let items: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = passages
             .iter()
             .map(|p| encode_pair(&self.tokenizer, self.max_positions, "probe", p, self.effective_passage_tokens))
@@ -411,30 +428,9 @@ impl LocalReranker {
         };
         let output = outputs.get(self.output_tensor.as_str()).ok_or_else(|| format!("output tensor {:?} missing", self.output_tensor))?;
         let (shape, data) = output.try_extract_tensor::<f32>().map_err(|e| format!("extract: {e}"))?;
-        if shape.len() >= 3 {
-            return Err(format!(
-                "output rank {} is token-level, not a cross-encoder score tensor — a bi-encoder cannot serve as a reranker",
-                shape.len()
-            ));
-        }
-        if shape.is_empty() {
-            return Err("output tensor is rank-0".to_string());
-        }
-        let width = if shape.len() >= 2 { shape.last().map(|d| *d as usize).unwrap_or(1) } else { 1 };
-        if let Some(idx) = self.score_index {
-            if idx >= width {
-                return Err(format!("score_index {idx} out of bounds for output width {width}"));
-            }
-        }
-        let scores = crate::model_manifest::extract_scores(data, batch, width, self.score_index)
-            .ok_or_else(|| "score extraction failed cardinality".to_string())?;
-        if scores.len() != 2 {
-            return Err(format!("expected 2 scores, got {}", scores.len()));
-        }
-        if scores.iter().any(|s| !s.is_finite()) {
-            return Err("non-finite scores".to_string());
-        }
-        Ok(())
+        let shape_usize: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+        crate::model_manifest::decode_reranker_output(&shape_usize, data, batch, self.score_index)
+            .ok_or_else(|| format!("output shape {shape_usize:?} violates the cross-encoder contract for batch {batch} (rank/static-shape/cardinality/payload/score_index/finiteness)"))
     }
 }
 
@@ -720,23 +716,16 @@ impl crate::models::Reranker for LocalReranker {
                 session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t]).ok()?
             };
             let (shape, data) = outputs.get(enc.output_tensor.as_str())?.try_extract_tensor::<f32>().ok()?;
-            // Width is the per-row logit count: 2-D [batch, w] yields w,
-            // a 1-D [batch] tensor is the single-logit layout (width 1) —
-            // never the batch dimension itself.
-            let width = if shape.len() >= 2 { shape.last().map(|d| *d as usize).unwrap_or(1) } else { 1 };
+            // The ONE strict decoder: exact batch cardinality, exact payload
+            // length, rank 1/2 only, in-bounds score column, finite scores —
+            // no unwrap_or(0.0) shortcut can ever fabricate a missing row.
+            // For the well-formed legacy model this is bit-identical to the
+            // old positional read (the payload always satisfies the contract).
             let row_count = end - start;
-            // Single-logit extraction is the exact legacy path; multi-logit
-            // cross-encoders follow the manifest score_index / last-column
-            // convention, always panic-free.
-            if width == 1 && enc.score_index.is_none() {
-                for pos in 0..row_count {
-                    out[start + pos] = data.get(pos).cloned().unwrap_or(0.0);
-                }
-            } else {
-                let scores = crate::model_manifest::extract_scores(data, row_count, width, enc.score_index)?;
-                for (pos, score) in scores.into_iter().enumerate() {
-                    out[start + pos] = score;
-                }
+            let shape_usize: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+            let scores = crate::model_manifest::decode_reranker_output(&shape_usize, data, row_count, enc.score_index)?;
+            for (pos, score) in scores.into_iter().enumerate() {
+                out[start + pos] = score;
             }
             start = end;
         }
@@ -771,17 +760,14 @@ impl crate::models::Reranker for LocalReranker {
         session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t]).ok()?
     };
     let (shape, data) = outputs.get(enc.output_tensor.as_str())?.try_extract_tensor::<f32>().ok()?;
-    let width = if shape.len() >= 2 { shape.last().map(|d| *d as usize).unwrap_or(1) } else { 1 };
+    // The ONE strict decoder — bit-identical to the legacy positional read
+    // for the well-formed frozen model, and incapable of fabricating rows
+    // from missing or malformed payloads.
+    let shape_usize: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+    let scores = crate::model_manifest::decode_reranker_output(&shape_usize, data, batch, enc.score_index)?;
     let mut out = vec![0f32; batch];
-    if width == 1 && enc.score_index.is_none() {
-        for (pos, &orig) in order.iter().enumerate() {
-            out[orig] = data.get(pos).cloned().unwrap_or(0.0);
-        }
-    } else {
-        let scores = crate::model_manifest::extract_scores(data, batch, width, enc.score_index)?;
-        for (&orig, score) in order.iter().zip(scores) {
-            out[orig] = score;
-        }
+    for (&orig, score) in order.iter().zip(scores) {
+        out[orig] = score;
     }
     Some(out)
     }
@@ -808,12 +794,14 @@ pub fn status_summary() -> String {
     // directory after startup would drift if mem_model.json is edited on
     // disk, and re-hashing the weights wastes disk IO on every report.
     let dir = model_dir();
-    let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
     let Some(r) = MODEL.get_or_init(load).as_ref() else {
         return "reranker: absent".to_string();
     };
+    // Zero post-load disk reads: manifest presence was captured immutably at
+    // load time, so moving/editing files after startup cannot drift the
+    // certified status away from the model actually in memory.
     let weights = format!("{dir}/{}", r.manifest.weights_file);
-    if manifest_present {
+    if r.manifest_present {
         let m = &r.manifest;
         format!(
             "reranker: active (model {weights} int8-onnx, artifact {}, mem_model.json(max_seq_len={:?}, passage_tokens={}, score_index={:?}))",

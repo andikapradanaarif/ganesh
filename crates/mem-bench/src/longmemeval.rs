@@ -102,20 +102,34 @@ fn ingestion_cache_digest(question: &Value) -> u64 {
     let mut mix = |bytes: &[u8]| {
         for b in bytes { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
     };
-    mix(b"lme-ingest-v2\0");
+    mix(b"lme-ingest-v3\0");
     mix(&serde_json::to_vec(question).unwrap_or_default());
-    for var in ["MEM_LME_WIN_WORDS", "MEM_EMBEDDER_MODEL_DIR", "MEM_RERANKER_MODEL_DIR", "MEM_QA_VERIFIER_MODEL_DIR"] {
+    for var in ["LME_WIN_WORDS", "EMBEDDER_MODEL_DIR", "RERANKER_MODEL_DIR", "QA_VERIFIER_MODEL_DIR", "RERANK_CASCADE_TOP_N"] {
         mix(var.as_bytes());
-        mix(std::env::var(var).unwrap_or_default().as_bytes());
+        mix(mem_brand::env_var(var).unwrap_or_default().as_bytes());
     }
-    for (var, rel) in [("MEM_EMBEDDER_MODEL_DIR", "fixtures/embedder-model"), ("MEM_RERANKER_MODEL_DIR", "fixtures/reranker-model"), ("MEM_QA_VERIFIER_MODEL_DIR", "fixtures/qa-verifier-model")] {
-        let dir = std::env::var(var).unwrap_or_else(|_| rel.into());
-        for file in ["model-int8.onnx", "tokenizer.json"] {
-            let path = std::path::Path::new(&dir).join(file);
-            mix(file.as_bytes());
-            mix(&std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0).to_le_bytes());
+    // Manifest- and cascade-aware bundle material, shared with the QA
+    // checkpoint provenance: in-place mem_model.json edits, custom weights,
+    // config/tokenizer changes, and the optional fast cascade stage all
+    // invalidate ingestion caches exactly like retrieval checkpoints. The
+    // material is question-invariant and model files never change mid-run in
+    // any supported workflow, so the ~100 MB of weights hashing is computed
+    // once per process rather than once per question.
+    static MODEL_MATERIAL: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let material = MODEL_MATERIAL.get_or_init(|| {
+        let mut material = Vec::new();
+        for (var, rel) in [("EMBEDDER_MODEL_DIR", "fixtures/embedder-model"), ("RERANKER_MODEL_DIR", "fixtures/reranker-model"), ("QA_VERIFIER_MODEL_DIR", "fixtures/qa-verifier-model")] {
+            let dir = mem_brand::env_var(var).unwrap_or_else(|_| rel.into());
+            crate::checkpoint::model_dir_material(&mut material, &dir);
         }
-    }
+        if let Ok(fast_dir) = mem_brand::env_var("RERANK_FAST_MODEL_DIR") {
+            if !fast_dir.is_empty() {
+                crate::checkpoint::model_dir_material(&mut material, &fast_dir);
+            }
+        }
+        material
+    });
+    mix(material);
     h
 }
 

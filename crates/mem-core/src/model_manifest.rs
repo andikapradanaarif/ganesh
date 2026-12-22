@@ -56,6 +56,11 @@ pub struct EmbedderCalibration {
     /// Minimum winner/runner-up separation for semantic-only routing.
     /// Default 0.01.
     pub intent_min_separation: f32,
+    /// Cosine threshold for durable write-side fact merging — deliberately
+    /// separate from the retrieval floors: a false retrieval hit is noise,
+    /// a false merge is permanent data loss. Default the exact legacy 0.92
+    /// (f32, matching the historical comparison bit-for-bit).
+    pub fact_merge_threshold: f32,
 }
 
 impl Default for EmbedderCalibration {
@@ -65,6 +70,7 @@ impl Default for EmbedderCalibration {
             profile_dense_floor_broad: 0.65,
             intent_margin_scale: 0.05,
             intent_min_separation: 0.01,
+            fact_merge_threshold: 0.92,
         }
     }
 }
@@ -76,6 +82,7 @@ struct RawCalibration {
     profile_dense_floor_broad: Option<f64>,
     intent_margin_scale: Option<f32>,
     intent_min_separation: Option<f32>,
+    fact_merge_threshold: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +227,14 @@ fn validate_calibration(raw: Option<RawCalibration>) -> Result<EmbedderCalibrati
             }
             out.intent_min_separation = v;
         }
+        if let Some(v) = raw.fact_merge_threshold {
+            // Durable merging is write-side data loss when wrong — tighter
+            // than any retrieval floor: never below 0.50, never above 1.0.
+            if !v.is_finite() || !(0.50..=1.0).contains(&v) {
+                return Err(format!("fact_merge_threshold {v} must be a finite cosine in 0.50..=1.0"));
+            }
+            out.fact_merge_threshold = v;
+        }
     }
     if out.profile_dense_floor_broad > out.profile_dense_floor_strict {
         return Err(format!(
@@ -285,6 +300,12 @@ pub fn load_embedder_manifest(dir: &str) -> Result<Option<EmbedderManifest>, Str
         None => 512,
     };
     out.max_seq_len = max_positions.map(|cap| raw_seq.min(cap)).unwrap_or(raw_seq);
+    if out.max_seq_len < 16 {
+        // Degenerate budget: max_seq_len 2 fits only [CLS][SEP] — every
+        // input would collapse onto identical embeddings, silently merging
+        // distinct durable facts. Refuse loudly at manifest load.
+        return Err(format!("{path}: max_seq_len {} is degenerate (< 16) — no real content fits", out.max_seq_len));
+    }
     if raw.max_seq_len.is_some() && raw.max_words.is_none() {
         // A manifest that sizes the token budget explicitly opts the model
         // out of the 384-word bge pre-clip unless it also opts back in.
@@ -297,8 +318,12 @@ pub fn load_embedder_manifest(dir: &str) -> Result<Option<EmbedderManifest>, Str
         out.max_words = Some(words);
     }
     if let Some(td) = raw.truncate_dim {
-        if td == 0 {
-            return Err(format!("{path}: truncate_dim must be >= 1"));
+        if td < 32 {
+            // Degenerate width: at a handful of dimensions unrelated texts
+            // collapse onto near-identical vectors — half of all distinct
+            // facts would spuriously merge. MRL widths below 32 are never
+            // a legitimate retrieval configuration.
+            return Err(format!("{path}: truncate_dim {td} is degenerate (< 32) — vectors cannot separate distinct inputs"));
         }
         if let Some(hidden) = hidden_size {
             if td > hidden {
@@ -358,16 +383,38 @@ pub fn load_reranker_manifest(dir: &str) -> Result<Option<RerankerManifest>, Str
 ///   convention of `[neg, pos]` cross-encoders).
 /// - `score_index = Some(i)`: column `i`; out-of-bounds is a clean `None`,
 ///   never a panic or a silently wrong column.
-pub fn extract_scores(data: &[f32], batch: usize, width: usize, score_index: Option<usize>) -> Option<Vec<f32>> {
+///
+/// The ONE strict reranker output decoder, enforcing the full cross-encoder
+/// output contract on every call — startup smoke tests, unchunked scoring,
+/// and chunked scoring all decode through here so a malformed or static
+/// output tensor can never be silently misread as scores:
+/// 1. `batch == 0` is a vacuous `Some(Vec::new())`.
+/// 2. Rank is strictly 1 (`[batch]`) or 2 (`[batch, width]`) — rank 0 and
+///    rank >= 3 (token-level bi-encoder output) are rejected.
+/// 3. `shape[0] == batch` exactly — never accept a `[2]` tensor for batch 1
+///    or 4, nor `[3]` for batch 2: batch cardinality is part of the contract.
+/// 4. `width >= 1` AND the payload length is EXACTLY `batch * width` — extra
+///    trailing rows or truncated payloads are malformed output, never
+///    partially readable.
+/// 5. `score_index` (when set) is strictly `< width`; the default column is
+///    `width - 1` (the positive logit of `[neg, pos]` cross-encoders, the
+///    only logit of single-width outputs).
+/// 6. Every extracted score is finite — NaN/Inf logits reject the batch.
+pub fn decode_reranker_output(shape: &[usize], data: &[f32], batch: usize, score_index: Option<usize>) -> Option<Vec<f32>> {
     if batch == 0 {
-        // An empty batch is a vacuous success regardless of tensor width.
         return Some(Vec::new());
     }
-    if width == 0 {
-        // A non-empty batch against a zero-width tensor is malformed output.
+    if !(shape.len() == 1 || shape.len() == 2) {
         return None;
     }
-    if data.len() < batch * width {
+    if shape[0] != batch {
+        return None;
+    }
+    let width = if shape.len() == 2 { *shape.get(1)? } else { 1 };
+    if width == 0 {
+        return None;
+    }
+    if data.len() != batch.checked_mul(width)? {
         return None;
     }
     let col = match score_index {
@@ -377,7 +424,11 @@ pub fn extract_scores(data: &[f32], batch: usize, width: usize, score_index: Opt
     };
     let mut out = Vec::with_capacity(batch);
     for row in 0..batch {
-        out.push(*data.get(row * width + col)?);
+        let s = data[row * width + col];
+        if !s.is_finite() {
+            return None;
+        }
+        out.push(s);
     }
     Some(out)
 }
@@ -525,24 +576,43 @@ mod tests {
     }
 
     #[test]
-    fn extract_scores_single_logit_last_column_and_indexed() {
-        // 1-logit rows: legacy extraction
+    fn decode_reranker_output_strict_contract() {
+        // 1-logit rows: legacy extraction, exact parity with the old path.
         let one = vec![0.5f32, -1.0, 2.0];
-        assert_eq!(extract_scores(&one, 3, 1, None), Some(vec![0.5, -1.0, 2.0]));
-        // 2-logit [neg, pos] rows: default is the last column
+        assert_eq!(decode_reranker_output(&[3], &one, 3, None), Some(vec![0.5, -1.0, 2.0]));
+        // 2-logit [neg, pos] rows: default is the last column.
         let two = vec![-3.0f32, 1.5, -2.0, 0.25];
-        assert_eq!(extract_scores(&two, 2, 2, None), Some(vec![1.5, 0.25]));
-        // Explicit score_index 0 picks the negative column
-        assert_eq!(extract_scores(&two, 2, 2, Some(0)), Some(vec![-3.0, -2.0]));
-        // Out-of-bounds index is a clean None, never a panic
-        assert_eq!(extract_scores(&two, 2, 2, Some(2)), None);
-        // Truncated tensor data is a clean None
-        assert_eq!(extract_scores(&two[..3], 2, 2, None), None);
-        // batch == 0 is a vacuous success regardless of width
-        assert_eq!(extract_scores(&[], 0, 0, None), Some(Vec::new()));
-        assert_eq!(extract_scores(&[], 0, 2, None), Some(Vec::new()));
-        // batch > 0 against a zero-width tensor is malformed — never vacuous
-        assert_eq!(extract_scores(&[], 2, 0, None), None);
+        assert_eq!(decode_reranker_output(&[2, 2], &two, 2, None), Some(vec![1.5, 0.25]));
+        // Explicit score_index 0 picks the negative column.
+        assert_eq!(decode_reranker_output(&[2, 2], &two, 2, Some(0)), Some(vec![-3.0, -2.0]));
+        // Out-of-bounds index is a clean None, never a panic.
+        assert_eq!(decode_reranker_output(&[2, 2], &two, 2, Some(2)), None);
+        // batch == 0 is a vacuous success regardless of shape.
+        assert_eq!(decode_reranker_output(&[0], &[], 0, None), Some(Vec::new()));
+        assert_eq!(decode_reranker_output(&[0, 2], &[], 0, None), Some(Vec::new()));
+
+        // ── Q2 rejection table ──
+        // [2] tensor against batch 1, 2, AND 4: batch cardinality is exact.
+        assert_eq!(decode_reranker_output(&[2], &[0.5, -1.0], 1, None), None, "[2] must not serve batch 1");
+        assert_eq!(decode_reranker_output(&[2], &[0.5, -1.0], 4, None), None, "[2] must not serve batch 4");
+        assert_eq!(decode_reranker_output(&[2], &[0.5, -1.0], 2, None), Some(vec![0.5, -1.0]), "[2] IS batch 2");
+        // [3] against batch 2 — never misread cardinality.
+        assert_eq!(decode_reranker_output(&[3], &[0.5, -1.0, 2.0], 2, None), None);
+        // Rank-3 token-level output is not a cross-encoder tensor.
+        assert_eq!(decode_reranker_output(&[2, 4, 1], &[0.0; 8], 2, None), None);
+        // Rank-0 scalar likewise.
+        assert_eq!(decode_reranker_output(&[], &[0.5], 1, None), None);
+        // Truncated payload: fewer elements than batch*width.
+        assert_eq!(decode_reranker_output(&[2, 2], &two[..3], 2, None), None);
+        // Extra trailing elements: payload length is EXACT.
+        let mut extra = two.clone();
+        extra.push(9.0);
+        assert_eq!(decode_reranker_output(&[2, 2], &extra, 2, None), None, "trailing garbage is malformed");
+        // Zero width is malformed for a non-empty batch.
+        assert_eq!(decode_reranker_output(&[2, 0], &[], 2, None), None);
+        // NaN/Inf logits reject the whole batch.
+        assert_eq!(decode_reranker_output(&[2], &[f32::NAN, 1.0], 2, None), None);
+        assert_eq!(decode_reranker_output(&[2], &[1.0, f32::INFINITY], 2, None), None);
     }
 
     #[test]
@@ -556,6 +626,37 @@ mod tests {
         let dir2 = write_dir(Some(r#"{"max_seq_len":8192}"#), Some(r#"{"max_position_embeddings":128}"#));
         let m2 = load_embedder_manifest(dir2.path().to_str().unwrap()).unwrap().unwrap();
         assert_eq!(m2.max_seq_len, 128);
+    }
+
+    #[test]
+    fn degenerate_geometry_rejected_loudly() {
+        // max_seq_len 2 fits only [CLS][SEP] — every input would collapse.
+        let dir = write_dir(Some(r#"{"max_seq_len":2}"#), Some(r#"{"hidden_size":384,"max_position_embeddings":512}"#));
+        let err = load_embedder_manifest(dir.path().to_str().unwrap());
+        assert!(err.is_err(), "max_seq_len 2 must be rejected: {err:?}");
+        assert!(err.unwrap_err().contains("degenerate"), "the rejection says why");
+        // Below-16 values are all degenerate; 16 itself is the floor.
+        let dir = write_dir(Some(r#"{"max_seq_len":15}"#), Some(r#"{"hidden_size":384,"max_position_embeddings":512}"#));
+        assert!(load_embedder_manifest(dir.path().to_str().unwrap()).is_err());
+        let dir = write_dir(Some(r#"{"max_seq_len":16}"#), Some(r#"{"hidden_size":384,"max_position_embeddings":512}"#));
+        assert!(load_embedder_manifest(dir.path().to_str().unwrap()).is_ok(), "16 is the accepted floor");
+        // truncate_dim 1 collapses half of unrelated texts onto identical ±1 vectors.
+        let dir = write_dir(Some(r#"{"truncate_dim":1}"#), Some(r#"{"hidden_size":384,"max_position_embeddings":512}"#));
+        let err = load_embedder_manifest(dir.path().to_str().unwrap());
+        assert!(err.is_err(), "truncate_dim 1 must be rejected: {err:?}");
+        assert!(err.unwrap_err().contains("degenerate"), "the rejection says why");
+        let dir = write_dir(Some(r#"{"truncate_dim":31}"#), Some(r#"{"hidden_size":384,"max_position_embeddings":512}"#));
+        assert!(load_embedder_manifest(dir.path().to_str().unwrap()).is_err());
+        let dir = write_dir(Some(r#"{"truncate_dim":32}"#), Some(r#"{"hidden_size":384,"max_position_embeddings":512}"#));
+        assert!(load_embedder_manifest(dir.path().to_str().unwrap()).is_ok(), "32 is the accepted floor");
+        // fact_merge_threshold validation: range 0.50..=1.0, finite.
+        let dir = write_dir(Some(r#"{"calibration":{"fact_merge_threshold":0.3}}"#), None);
+        assert!(load_embedder_manifest(dir.path().to_str().unwrap()).is_err(), "0.3 is too lossy for durable writes");
+        let dir = write_dir(Some(r#"{"calibration":{"fact_merge_threshold":0.95}}"#), None);
+        let m = load_embedder_manifest(dir.path().to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(m.calibration.fact_merge_threshold, 0.95);
+        // The default is the exact legacy constant.
+        assert_eq!(EmbedderCalibration::default().fact_merge_threshold, 0.92);
     }
 
     #[test]
