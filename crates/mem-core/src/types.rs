@@ -302,10 +302,13 @@ pub enum ObligationStatus {
     Unknown,
 }
 
-/// Roll-up completeness verdict. `Complete` requires every generated
-/// obligation strictly satisfied on an accepted response; `Partial` covers
-/// partial coverage, open-world honesty and soft-abstained evidence;
-/// `Insufficient` covers empty or strictly abstained responses.
+/// Roll-up completeness verdict. `Complete` requires an accepted (`ok`)
+/// response with every generated obligation strictly satisfied. `Partial`
+/// covers accepted responses with missing or unknown obligations,
+/// `conflicting_evidence` responses bearing passages, and soft-abstained
+/// responses with at least one satisfied content obligation. `Insufficient`
+/// covers empty responses and abstained responses with zero satisfied
+/// content obligations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletenessStatus {

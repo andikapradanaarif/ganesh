@@ -37,6 +37,32 @@ fn stemmed_tokens(text: &str) -> std::collections::HashSet<String> {
     crate::search::query_terms(text).into_iter().collect()
 }
 
+/// Deterministic lexical coverage dimension. The debug-only
+/// `idf_union_coverage` is honored verbatim when present; in normal
+/// production (where it is always `None`) coverage is recomputed exactly
+/// from the pipeline's own tokenizer: the fraction of deduplicated stemmed
+/// query terms covered by the union of stemmed passage tokens. Pure,
+/// in-memory, zero drift with recall tokenization — never a silent 0.0 for
+/// an accepted, passage-bearing response.
+fn lexical_coverage(resp: &SearchResponse, query: &str) -> f64 {
+    if let Some(v) = resp.idf_union_coverage {
+        return v.clamp(0.0, 1.0);
+    }
+    if resp.passages.is_empty() {
+        return 0.0;
+    }
+    let query_terms: std::collections::HashSet<String> = crate::search::query_terms(query).into_iter().collect();
+    if query_terms.is_empty() {
+        return 0.0;
+    }
+    let mut passage_union: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &resp.passages {
+        passage_union.extend(stemmed_tokens(&p.text));
+    }
+    let covered = query_terms.iter().filter(|t| passage_union.contains(*t)).count();
+    (covered as f64 / query_terms.len() as f64).clamp(0.0, 1.0)
+}
+
 /// Build the deterministic completeness certificate for one already-authorized
 /// response. Pure over `(resp, query, as_of, plan)`: same inputs always yield
 /// the identical certificate regardless of which retrieval path produced them.
@@ -260,7 +286,7 @@ pub fn build_completeness_certificate(
         missing_count,
         unknown_count,
         dimensions: ConfidenceDimensions {
-            lexical_coverage: resp.idf_union_coverage.unwrap_or(0.0).clamp(0.0, 1.0),
+            lexical_coverage: lexical_coverage(resp, query),
             grounding_ok: !resp.passages.is_empty() && resp.passages.iter().all(|p| !p.citation.is_empty() && !p.revision.is_empty()),
             temporal_aligned,
             consistency: consistency.to_string(),
@@ -434,4 +460,32 @@ mod tests {
         cert.satisfied_count += 1;
         assert!(!cert.is_consistent(&r));
     }
+    #[test]
+    fn lexical_coverage_falls_back_to_stemmed_union_when_debug_field_absent() {
+        // Production shape: idf_union_coverage is None. Full coverage of a
+        // single-term query yields exactly 1.0 — never the silent 0.0.
+        let r = resp("ok", vec![hit(1, "r1", "Alice plays violin in Paris", "")]);
+        let cert = build_completeness_certificate(&r, "violin", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        assert_eq!(cert.dimensions.lexical_coverage, 1.0, "single covered term: exact 1.0");
+
+        // Half coverage: one of two distinct query terms appears.
+        let cert = build_completeness_certificate(&r, "violin piano", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        assert!((cert.dimensions.lexical_coverage - 0.5).abs() < 1e-9, "one of two terms: exact 0.5, got {}", cert.dimensions.lexical_coverage);
+
+        // Zero coverage: no overlap at all.
+        let cert = build_completeness_certificate(&r, "quantum chromodynamics", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        assert_eq!(cert.dimensions.lexical_coverage, 0.0, "no overlap: 0.0");
+
+        // Empty passages short-circuit to 0.0 regardless of the query.
+        let empty = resp("insufficient_context", vec![]);
+        let cert = build_completeness_certificate(&empty, "violin", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        assert_eq!(cert.dimensions.lexical_coverage, 0.0);
+
+        // Explicit debug value is honored verbatim (clamped).
+        let mut with_debug = resp("ok", vec![hit(1, "r1", "Alice plays violin in Paris", "")]);
+        with_debug.idf_union_coverage = Some(0.42);
+        let cert = build_completeness_certificate(&with_debug, "violin piano", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        assert!((cert.dimensions.lexical_coverage - 0.42).abs() < 1e-9, "debug value honored: {}", cert.dimensions.lexical_coverage);
+    }
+
 }

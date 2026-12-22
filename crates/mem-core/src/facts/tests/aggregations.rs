@@ -218,3 +218,83 @@ fn default_rank_carries_no_aggregations() {
     assert!(out.aggregations.is_none(), "default responses are byte-identical: no aggregations field");
     assert!(out.facts.iter().all(|f| !f.citations.is_empty()));
 }
+
+// -------------------------------------------------------------------
+// V2: cross-project, cross-entity and cross-scope grouping isolation
+// -------------------------------------------------------------------
+
+fn training_spec_in(project: &str, key: &str, object: &str, valid_from: &str, supports: Vec<FactSupportInput>) -> FactWriteSpec {
+    let mut s = training_spec(key, object, valid_from, supports);
+    s.project = project.into();
+    s
+}
+
+fn state_spec_scoped(key: &str, object: &str, valid_from: &str, scope: &str, supports: Vec<FactSupportInput>) -> FactWriteSpec {
+    FactWriteSpec {
+        idempotency_key: key.into(), project: "alpha".into(), scope: scope.into(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "training_duration".into(), object_text: object.into(), object_entity: None,
+        object_entity_aliases: vec![], slot_cardinality: "single".into(),
+        valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(), tags: Vec::new(),
+        fact_semantics: "state".into(), supports, support_groups: vec![],
+    }
+}
+
+#[test]
+fn multi_project_alices_never_merge_into_one_group() {
+    let (_d, mut store) = test_store();
+    // alpha Alice trained 3 hours; a DISTINCT public-project Alice trained
+    // 5 hours. Entity identities are project-local, so these are two
+    // different people who happen to share a display name.
+    imp(&mut store, entry("ra", "a", "alpha", "2025-03-01"), "Alice trained for 3 hours on Saturday.");
+    let (pa, ta) = passage(&store, "ra");
+    upsert_fact(&mut store, &training_spec_in("alpha", "ep-alpha", "3 hours", "2025-03-01", vec![support(&pa, &ta, "3 hours")])).unwrap();
+    imp(&mut store, entry("rp", "a", "public", "2025-03-01"), "Alice trained for 5 hours on Sunday.");
+    let (pp, tp) = passage(&store, "rp");
+    upsert_fact(&mut store, &training_spec_in("public", "ep-public", "5 hours", "2025-03-02", vec![support(&pp, &tp, "5 hours")])).unwrap();
+
+    // Multi-project caller sees both — as TWO groups, never summed.
+    let projects = vec!["alpha".to_string(), "public".to_string()];
+    let report = fact_search_snapshot(&store, &projects, "Alice trained_for", "2026-01-15", "", false)
+        .unwrap()
+        .rank_with_options(10, true)
+        .unwrap()
+        .aggregations
+        .expect("aggregations present");
+    let groups: Vec<_> = report.groups.iter().filter(|g| g.predicate == "trained_for").collect();
+    assert_eq!(groups.len(), 2, "two project-local Alices stay two groups: {report:?}");
+    assert_ne!(groups[0].group_key, groups[1].group_key, "collision-free keys");
+    assert!(groups.iter().all(|g| g.operand_count == 1), "never merged nor summed: {groups:?}");
+    let sums: Vec<f64> = groups.iter().map(|g| g.numeric_summary.as_ref().map(|s| s.sum).unwrap_or(0.0)).collect();
+    assert!(!sums.iter().any(|s| (s - 8.0).abs() < 1e-9), "3 + 5 never sums across projects: {sums:?}");
+    let objects: Vec<&str> = groups.iter().map(|g| g.operands[0].object_text.as_str()).collect();
+    assert!(objects.contains(&"3 hours") && objects.contains(&"5 hours"), "{objects:?}");
+}
+
+#[test]
+fn unscoped_read_never_sums_across_environments() {
+    let (_d, mut store) = test_store();
+    // Alice's training_duration is 3 hours in prod and 5 hours in staging —
+    // single-cardinality state in two separate environments. An unscoped
+    // read keeps them in separate scope lanes exactly like slot identity.
+    imp(&mut store, entry("rprod", "a", "alpha", "2025-03-01"), "Alice trains 3 hours in prod.");
+    let (pp1, tp1) = passage(&store, "rprod");
+    upsert_fact(&mut store, &state_spec_scoped("st-prod", "3 hours", "2025-03-01", "prod", vec![support(&pp1, &tp1, "3 hours")])).unwrap();
+    imp(&mut store, entry("rstag", "a", "alpha", "2025-03-01"), "Alice trains 5 hours in staging.");
+    let (pp2, tp2) = passage(&store, "rstag");
+    upsert_fact(&mut store, &state_spec_scoped("st-staging", "5 hours", "2025-03-01", "staging", vec![support(&pp2, &tp2, "5 hours")])).unwrap();
+
+    let report = fact_search_snapshot(&store, &projects(), "Alice training_duration", "2026-01-15", "", false)
+        .unwrap()
+        .rank_with_options(10, true)
+        .unwrap()
+        .aggregations
+        .expect("aggregations present");
+    let groups: Vec<_> = report.groups.iter().filter(|g| g.predicate == "training_duration").collect();
+    assert_eq!(groups.len(), 2, "prod and staging stay separate groups on unscoped reads: {report:?}");
+    assert_ne!(groups[0].group_key, groups[1].group_key);
+    assert!(groups.iter().all(|g| g.operand_count == 1), "never summed 3 + 5 across environments");
+    assert!(groups.iter().all(|g| g.numeric_summary.is_none()), "single operands never summarize");
+    let lanes: Vec<&str> = groups.iter().map(|g| g.operands[0].scope.as_str()).collect();
+    assert!(lanes.contains(&"prod") && lanes.contains(&"staging"), "{lanes:?}");
+}

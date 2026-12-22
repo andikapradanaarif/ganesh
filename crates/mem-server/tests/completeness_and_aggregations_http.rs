@@ -471,3 +471,57 @@ fn foreign_project_facts_invisible_oracle_free() {
     let objects: Vec<&str> = training["operands"].as_array().unwrap().iter().map(|o| o["object_text"].as_str().unwrap()).collect();
     assert!(!objects.contains(&"99 hours"), "foreign fact invisible: {objects:?}");
 }
+
+// -------------------------------------------------------------------
+// V1: production lexical coverage, open-world breadth, abstention honesty
+// -------------------------------------------------------------------
+
+#[test]
+fn production_lexical_coverage_and_intent_honesty() {
+    let (server, _dir) = boot();
+    // Accepted production response WITHOUT MEM_DEBUG_RESPONSE: the stemmed
+    // union fallback must produce real coverage, never the silent 0.0.
+    let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "Where does Alice play violin?", "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3,
+        "include_completeness": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["status"], json!("ok"));
+    assert!(body["idf_union_coverage"].is_null(), "debug field absent in production: {body}");
+    let coverage = body["completeness"]["dimensions"]["lexical_coverage"].as_f64().expect("numeric coverage");
+    assert!(coverage > 0.0, "accepted response with matching passages never reports silent 0.0 coverage: {coverage}");
+
+    // ListOrCount: open-world enumeration can never certify complete, even
+    // with passages returned and everything else satisfied.
+    let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "How many hours did Alice train?", "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3,
+        "include_completeness": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    let cert = &body["completeness"];
+    assert_ne!(cert["status"], json!("complete"), "open-world ListOrCount never falsely complete: {cert}");
+    // Non-vacuous by construction: the fixture MUST produce an accepted
+    // passage-bearing list/count response for these assertions to mean
+    // anything at all.
+    assert_eq!(body["status"], json!("ok"), "list/count query must be accepted in this fixture: {body}");
+    assert!(!body["passages"].as_array().unwrap().is_empty(), "passages required for the breadth verdict to exist");
+    let breadth = cert["obligations"].as_array().unwrap().iter().find(|o| o["kind"] == json!("multi_source_breadth"))
+        .expect("breadth obligation generated for list/count intent");
+    assert_eq!(breadth["status"], json!("unknown"), "open-world honesty: {breadth}");
+    assert!(breadth["detail"].as_str().unwrap().contains("open_world_enumeration"), "{breadth}");
+
+    // Abstention honesty: a query with zero corpus overlap abstains, and
+    // the certificate is insufficient with acceptance_verified missing.
+    let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "quantum chromodynamics lagrangian field", "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3,
+        "include_completeness": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["status"], json!("insufficient_context"), "{body}");
+    let cert = &body["completeness"];
+    assert_eq!(cert["status"], json!("insufficient"), "strict abstention is always insufficient: {cert}");
+    let acceptance = cert["obligations"].as_array().unwrap().iter().find(|o| o["kind"] == json!("acceptance_verified")).unwrap();
+    assert_eq!(acceptance["status"], json!("missing"), "{acceptance}");
+    assert_eq!(cert["dimensions"]["lexical_coverage"].as_f64().unwrap(), 0.0, "empty passages mean zero coverage");
+    assert_eq!(cert["dimensions"]["consistency"], json!("abstained"));
+}

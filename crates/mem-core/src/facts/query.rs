@@ -783,19 +783,38 @@ impl FactSearchSnapshot {
         let names = &self.names;
         let candidates: Vec<super::aggregate::OperandCandidate> = visible
             .iter()
-            .map(|(fact, _, row)| super::aggregate::OperandCandidate {
-                fact_id: fact.fact_id.clone(),
-                subject: names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
-                predicate: fact.predicate.clone(),
-                object_text: fact.object_text.clone(),
-                fact_semantics: fact.semantics().to_string(),
-                status: fact.status.clone(),
-                valid_from: fact.valid_from.clone(),
-                scope: fact.scope.clone(),
-                citations: row.citations.clone(),
+            .map(|(fact, _, row)| {
+                // A single-cardinality fact whose slot holds distinct object
+                // values fails closed in aggregations exactly like the
+                // response-level conflicting_evidence status — even when the
+                // conflicting mate itself was not recalled by this query.
+                let slot_conflicted = if fact.slot_cardinality == "single" {
+                    let key = if scope.is_empty() {
+                        (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), fact.scope.as_str())
+                    } else {
+                        (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), "")
+                    };
+                    slots.get(&key).is_some_and(|s| s.distinct)
+                } else {
+                    false
+                };
+                super::aggregate::OperandCandidate {
+                    fact_id: fact.fact_id.clone(),
+                    project: fact.project.clone(),
+                    subject_entity_id: fact.subject_entity_id.clone(),
+                    subject: names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
+                    predicate: fact.predicate.clone(),
+                    object_text: fact.object_text.clone(),
+                    fact_semantics: fact.semantics().to_string(),
+                    status: fact.status.clone(),
+                    valid_from: fact.valid_from.clone(),
+                    scope: fact.scope.clone(),
+                    slot_conflicted,
+                    citations: row.citations.clone(),
+                }
             })
             .collect();
-        Some(super::aggregate::build_aggregation_report(candidates, truth_completeness))
+        Some(super::aggregate::build_aggregation_report(candidates, truth_completeness, scope))
     } else {
         None
     };
