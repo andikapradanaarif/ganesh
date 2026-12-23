@@ -352,6 +352,18 @@ const INTENT_EXEMPLARS: [[&str; 5]; 6] = [
     ],
 ];
 
+/// The domain-neutral intent prototype bank, exposed for the offline
+/// `mem-bench model-probe` calibration tool — measuring per-model prototype
+/// separation requires the exact exemplar texts the router uses.
+pub fn intent_exemplars() -> &'static [[&'static str; 5]; 6] {
+    &INTENT_EXEMPLARS
+}
+
+/// The router's intent ordering, parallel to `intent_exemplars()` rows.
+pub fn intent_order() -> &'static [QueryIntent; 6] {
+    &INTENTS
+}
+
 struct IntentCentroids {
     dim: usize,
     vectors: [Vec<f32>; 6],
@@ -385,7 +397,12 @@ fn compute_centroids() -> Option<IntentCentroids> {
     for exemplars in &INTENT_EXEMPLARS {
         texts.extend(exemplars.iter().map(|s| s.to_string()));
     }
-    let embedded = crate::embed::embed_batch(&texts)?;
+    // INTENT EXEMPLARS ARE QUERIES: they must embed in query space. For
+    // asymmetric models (query_prefix != doc_prefix) embedding them as
+    // documents would compare query vectors against document-space
+    // centroids — a systematic routing error. Bit-identical when both
+    // prefixes are empty (the legacy bge-small configuration).
+    let embedded = crate::embed::embed_query_batch(&texts)?;
     if embedded.len() != texts.len() {
         return None;
     }
@@ -429,16 +446,16 @@ fn centroids_for(dim: usize) -> Option<Arc<IntentCentroids>> {
 }
 
 // Measured margins of bge-small intent prototypes are small even when their
-// ordering is unambiguous; 0.05 maps a clear 2.25-point cosine margin to the
-// routing threshold 0.45 without letting sub-noise ties dominate. This is a
-// soft routing weight, not a probability calibration.
-const SEMANTIC_MARGIN_SCALE: f32 = 0.05;
+// ordering is unambiguous; the default calibration margin scale 0.05 (now
+// carried by EmbedderCalibration::default) maps a clear 2.25-point cosine
+// margin to the routing threshold 0.45 without letting sub-noise ties
+// dominate. This is a soft routing weight, not a probability calibration.
 const SEMANTIC_ACTIVATION_WEIGHT: f32 = 0.45;
-/// Runner-up separation required for semantic-only routing. Prototype families
-/// are deliberately close in embedding space (all six are questions), so a
-/// winner barely ahead of another non-Single family is treated as topical
-/// similarity noise rather than an intent signal.
-const SEMANTIC_MIN_SEPARATION: f32 = 0.01;
+// Runner-up separation required for semantic-only routing (default 0.01, now
+// carried by EmbedderCalibration::default). Prototype families are
+// deliberately close in embedding space (all six are questions), so a winner
+// barely ahead of another non-Single family is treated as topical similarity
+// noise rather than an intent signal.
 
 struct SemanticScorecard {
     weights: IntentWeights,
@@ -447,21 +464,13 @@ struct SemanticScorecard {
     best_separation: f32,
 }
 
-fn semantic_scorecard(qvec: &[f32]) -> SemanticScorecard {
+/// Pure scorecard arithmetic over precomputed cosine similarities, factored
+/// out of the embedding-dependent driver so the calibration wiring is
+/// unit-testable without ONNX weights. `margin_scale` replaces the frozen
+/// SEMANTIC_MARGIN_SCALE constant 1:1 — with the default calibration
+/// (0.05, same f32 bit pattern) the arithmetic is bit-identical.
+fn scorecard_from_sims(sims: &[f32], margin_scale: f32) -> SemanticScorecard {
     let mut out = IntentWeights::default();
-    let empty = SemanticScorecard {
-        weights: out,
-        best_non_single: QueryIntent::Single,
-        best_margin: 0.0,
-        best_separation: 0.0,
-    };
-    let Some(centroids) = centroids_for(qvec.len()) else {
-        return empty;
-    };
-    if centroids.dim != qvec.len() {
-        return empty;
-    }
-    let sims: Vec<f32> = centroids.vectors.iter().map(|c| crate::embed::dot(qvec, c)).collect();
     let single_sim = sims[0];
     let mut best_non_single_sim = f32::MIN;
     let mut runner_up_sim = f32::MIN;
@@ -477,10 +486,10 @@ fn semantic_scorecard(qvec: &[f32]) -> SemanticScorecard {
         } else {
             runner_up_sim = runner_up_sim.max(sims[idx]);
         }
-        let margin = ((sims[idx] - single_sim) / SEMANTIC_MARGIN_SCALE).clamp(0.0, 1.0);
+        let margin = ((sims[idx] - single_sim) / margin_scale).clamp(0.0, 1.0);
         intent.set_weight(&mut out, margin);
     }
-    out.single = ((single_sim - best_non_single_sim) / SEMANTIC_MARGIN_SCALE).clamp(0.0, 1.0);
+    out.single = ((single_sim - best_non_single_sim) / margin_scale).clamp(0.0, 1.0);
     out.semantic_used = true;
     SemanticScorecard {
         weights: out,
@@ -488,6 +497,26 @@ fn semantic_scorecard(qvec: &[f32]) -> SemanticScorecard {
         best_margin: best_non_single_sim - single_sim,
         best_separation: best_non_single_sim - runner_up_sim,
     }
+}
+
+fn semantic_scorecard(qvec: &[f32]) -> SemanticScorecard {
+    let empty = SemanticScorecard {
+        weights: IntentWeights::default(),
+        best_non_single: QueryIntent::Single,
+        best_margin: 0.0,
+        best_separation: 0.0,
+    };
+    let Some(centroids) = centroids_for(qvec.len()) else {
+        return empty;
+    };
+    if centroids.dim != qvec.len() {
+        return empty;
+    }
+    let sims: Vec<f32> = centroids.vectors.iter().map(|c| crate::embed::dot(qvec, c)).collect();
+    // Intent-routing calibration follows the active embedder manifest; the
+    // default calibration constants are the exact frozen values, so an
+    // absent mem_model.json is bit-identical to the constant-driven path.
+    scorecard_from_sims(&sims, crate::embed::active_calibration().intent_margin_scale)
 }
 
 /// Plan with an optional already-computed query embedding. The embedding is
@@ -504,7 +533,7 @@ pub fn plan_query_with_embedding(query: &str, top_k: usize, qvec: Option<&[f32]>
         let best_weight = card.best_non_single.weight(&weights);
         if best_weight >= SEMANTIC_ACTIVATION_WEIGHT
             && card.best_margin > 0.0
-            && card.best_separation >= SEMANTIC_MIN_SEPARATION
+            && card.best_separation >= crate::embed::active_calibration().intent_min_separation
         {
             intent = card.best_non_single;
         }
@@ -673,5 +702,29 @@ mod tests {
         ] {
             assert!(!should_attach_entity_profile(negative), "expected no attach for {negative:?}");
         }
+    }
+
+    #[test]
+    fn semantic_calibration_defaults_exact_and_custom_flows() {
+        // Default calibration constants are bit-identical to the frozen
+        // hardcoded routing constants they replaced.
+        let cal = crate::model_manifest::EmbedderCalibration::default();
+        assert_eq!(cal.intent_margin_scale, 0.05f32);
+        assert_eq!(cal.intent_min_separation, 0.01f32);
+        assert_eq!(cal.intent_margin_scale.to_bits(), 0.05f32.to_bits());
+        // The active calibration in a manifest-less test process IS the default.
+        let active = crate::embed::active_calibration();
+        assert_eq!(active.intent_margin_scale, 0.05f32);
+        assert_eq!(active.intent_min_separation, 0.01f32);
+        // Custom margin scale flows through the pure scorecard arithmetic:
+        // a margin of 0.025 saturates to weight 0.5 at the default scale
+        // (0.025/0.05) but only 0.25 at a doubled scale — the wiring is real.
+        let sims = [0.5f32, 0.525, 0.4, 0.4, 0.4, 0.4];
+        let default_card = super::scorecard_from_sims(&sims, 0.05);
+        let custom_card = super::scorecard_from_sims(&sims, 0.10);
+        let w_default = crate::search::plan::QueryIntent::ListOrCount.weight(&default_card.weights);
+        let w_custom = crate::search::plan::QueryIntent::ListOrCount.weight(&custom_card.weights);
+        assert!((w_default - 0.5).abs() < 1e-6, "default scale: margin 0.025/0.05 -> 0.5, got {w_default}");
+        assert!((w_custom - 0.25).abs() < 1e-6, "doubled scale halves the weight, got {w_custom}");
     }
 }

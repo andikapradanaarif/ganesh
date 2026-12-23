@@ -179,6 +179,15 @@ pub fn evaluate_phase(view: &CorpusView, query: &str, as_of: &str, cfg: &Retriev
     resp
 }
 
+/// evaluate_phase plus the scoring debug channel — observability callers
+/// (execution traces) need the actual rerank score production to report
+/// honest usage rather than mere backend availability.
+pub fn evaluate_with_debug(view: &CorpusView, query: &str, as_of: &str, cfg: &RetrievalConfig) -> (SearchResponse, crate::search::SearchDebug) {
+    let (mut resp, debug) = evaluate(view, query, "", cfg, as_of);
+    resp.effective_time = as_of.to_string();
+    (resp, debug)
+}
+
 /// Restart-exhaustion fallback evaluation (M3/K5): evaluate ONE consistent
 /// snapshot while honoring the caller's `max_tier` cap — never executing
 /// model work the cap forbids — and shape the honest
@@ -204,12 +213,13 @@ pub fn capped_snapshot_evaluation(
     use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier};
     let execute_l3 = cap >= ExecutionTier::L3;
     let tier = if execute_l3 { ExecutionTier::L3 } else { cap };
-    let resp = if execute_l3 {
-        evaluate_phase(view, query, as_of, cfg)
+    let (resp, rerank_scored) = if execute_l3 {
+        let (resp, debug) = evaluate_with_debug(view, query, as_of, cfg);
+        (resp, !debug.rerank_scores.is_empty())
     } else {
         let (mut resp, _dbg) = evaluate_inner(view, query, "", cfg, as_of, true, None);
         resp.effective_time = as_of.to_string();
-        resp
+        (resp, false)
     };
     let trace = crate::types::ExecutionTrace {
         tier_executed: tier,
@@ -222,7 +232,9 @@ pub fn capped_snapshot_evaluation(
         l4_candidates_found: 0,
         l4_passages_selected: 0,
         dense_used,
-        rerank_used: execute_l3 && !view.candidates.is_empty() && crate::rerank::available(),
+        // Honest trace: usage means scores were actually produced, never
+        // mere availability of the backend.
+        rerank_used: execute_l3 && rerank_scored,
     };
     (resp, trace)
 }

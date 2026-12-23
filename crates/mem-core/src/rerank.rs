@@ -29,6 +29,24 @@ pub struct LocalReranker {
     /// review): hashing the process-default directory instead certifies the
     /// wrong weights for cascade stages loaded via load_reranker_from.
     artifact_hash: String,
+    /// Output tensor name resolved at load time (first output unless the
+    /// manifest names a tensor).
+    output_tensor: String,
+    /// Multi-logit score column (None = single-logit / last-column default).
+    score_index: Option<usize>,
+    /// Resolved portability manifest — exact legacy defaults when absent.
+    manifest: crate::model_manifest::RerankerManifest,
+    /// Passage token budget resolved ONCE at load time (explicit env override
+    /// wins over the manifest default). Frozen into the instance so later
+    /// environment edits cannot drift behavior away from the certified
+    /// artifact identity.
+    /// Passage token budget resolved once at load time (env override wins
+    /// over the manifest value). Exposed for certification tests.
+    pub effective_passage_tokens: usize,
+    /// Whether the directory carried a mem_model.json AT LOAD TIME — captured
+    /// immutably so status certification performs zero post-load disk reads
+    /// and never drifts when files are moved or edited after startup.
+    manifest_present: bool,
 }
 
 static PARALLEL_MODEL: OnceLock<Option<ParallelLocalReranker>> = OnceLock::new();
@@ -161,9 +179,10 @@ impl crate::models::Reranker for ParallelLocalReranker {
                 let end = (start + chunk_size).min(score_n);
                 let tokenizer = &first.tokenizer;
                 let max_positions = first.max_positions;
+                let pt = first.effective_passage_tokens;
                 handles.push(scope.spawn(move || {
                     (start..end)
-                        .map(|i| (i, encode_pair(tokenizer, max_positions, question, &passages[i]).0.len()))
+                        .map(|i| (i, encode_pair(tokenizer, max_positions, question, &passages[i], pt).0.len()))
                         .collect::<Vec<_>>()
                 }));
             }
@@ -258,10 +277,48 @@ fn load_from_dir(dir: &str) -> Option<LocalReranker> {
     )
 }
 
+/// Artifact identity of one reranker directory: exactly the weights digest
+/// when no mem_model.json exists (bit-identical certification of the legacy
+/// artifact); the manifest bytes join the identity when present because
+/// score extraction and sequence budgets change scoring behavior.
+pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::RerankerManifest) -> String {
+    let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
+    let base = if manifest_present {
+        let weights_digest = sha256_prefix(&format!("{dir}/{}", manifest.weights_file));
+        let manifest_digest = sha256_prefix(&format!("{dir}/mem_model.json"));
+        format!("{weights_digest}+manifest-{manifest_digest}")
+    } else {
+        sha256_prefix(&format!("{dir}/{}", manifest.weights_file))
+    };
+    // The passage-token budget changes scoring inputs, so an explicit env
+    // override must change the certified identity even without a manifest;
+    // when the manifest is present the effective budget is part of the
+    // behavioral contract either way. Absent-manifest + unset-env adds
+    // nothing — bit-identical legacy artifact identity.
+    let env_set = mem_brand::env_var("RERANK_PASSAGE_TOKENS").is_ok();
+    if manifest_present || env_set {
+        let effective = mem_brand::env_var("RERANK_PASSAGE_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(manifest.passage_tokens);
+        format!("{base}+pt{effective}")
+    } else {
+        base
+    }
+}
+
 fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker> {
     let dir = dir.to_string();
+    let manifest = match crate::model_manifest::load_reranker_manifest(&dir) {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("reranker manifest invalid — refusing to load model: {e}");
+            return None;
+        }
+    };
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
-    let weights = format!("{dir}/model-int8.onnx");
+    let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
         return None;
     }
@@ -269,30 +326,124 @@ fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(threads).ok()?
         .commit_from_file(weights).ok()?;
-    let has_types = session.inputs.iter().any(|i| i.name == "token_type_ids");
+    let has_types = crate::embed::validate_onnx_inputs(&session, "reranker")?;
     // Model positional capacity: ms-marco MiniLM families cap at 512 while
     // long-context rerankers (jina-turbo, 8192) accept far longer sequences.
     // The sequence cap honors the model ceiling so raising the passage-token
-    // budget cannot silently push positions beyond the embedding table.
-    let max_positions: usize = std::fs::read_to_string(format!("{dir}/config.json"))
+    // budget cannot silently push positions beyond the embedding table. A
+    // manifest max_seq_len tightens the ceiling further (never widens beyond
+    // the positional table — the loader already caps it there).
+    let config_positions: usize = std::fs::read_to_string(format!("{dir}/config.json"))
         .ok()
         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
         .and_then(|v| v["max_position_embeddings"].as_u64())
         .map(|n| n as usize)
         .unwrap_or(512);
-    let artifact_hash = sha256_prefix(&format!("{dir}/model-int8.onnx"));
-    Some(LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash })
+    let max_positions = manifest.max_seq_len.map(|cap| cap.min(config_positions)).unwrap_or(config_positions);
+    let output_tensor = match &manifest.output_name {
+        Some(name) => {
+            if !session.outputs.iter().any(|o| &o.name == name) {
+                eprintln!("reranker manifest output_name {name:?} not present in model outputs — refusing to load");
+                return None;
+            }
+            name.clone()
+        }
+        None => session.outputs.first().map(|o| o.name.clone())?,
+    };
+    // Artifact identity: exactly the weights digest when no mem_model.json
+    // exists (bit-identical certification of the legacy artifact); the
+    // manifest bytes join the identity when present because score extraction
+    // and sequence budgets change scoring behavior.
+    let artifact_hash = artifact_hash_for_dir(&dir, &manifest);
+    let score_index = manifest.score_index;
+    // The passage-token budget is resolved ONCE here: an explicit positive
+    // env override wins over the manifest, and the result is frozen into
+    // the instance so later environment edits cannot drift scoring behavior
+    // away from the certified artifact identity.
+    let effective_passage_tokens = mem_brand::env_var("RERANK_PASSAGE_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(manifest.passage_tokens);
+    let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
+    let instance = LocalReranker { session: Mutex::new(session), tokenizer, has_types, max_positions, artifact_hash, output_tensor, score_index, manifest, effective_passage_tokens, manifest_present };
+    // Load-time compatibility proof: a two-row inference smoke test over
+    // distinct-length passages must yield a rank-1 or rank-2 score tensor
+    // (rank >= 3 is a token-level encoder masquerading as a cross-encoder),
+    // exact cardinality, in-bounds score_index, and finite scores. Failure
+    // is loud on stderr and fails the load.
+    if let Err(reason) = instance.smoke_test() {
+        eprintln!("reranker smoke test failed — refusing to load: {reason}");
+        return None;
+    }
+    Some(instance)
 }
 
-fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+impl LocalReranker {
+    /// Multi-batch-size inference smoke test: proves at load time that the
+    /// graph is a cross-encoder producing one finite score per row for BOTH
+    /// a 1-row and a 2-row batch — never a token-level encoder (rank >= 3)
+    /// masquerading as a reranker, never a fixed-shape static export (a
+    /// hard-coded `[1, 2]` output batch dimension fails the 2-row cardinality
+    /// check instantly), never a width/score_index mismatch discovered
+    /// mid-query. Both batches decode through the one strict decoder.
+    fn smoke_test(&self) -> Result<(), String> {
+        self.probe_batch(&["short".to_string()]).map_err(|e| format!("1-row: {e}"))?;
+        self.probe_batch(&["short".to_string(), "a slightly longer second probe passage".to_string()]).map_err(|e| format!("2-row: {e}"))?;
+        Ok(())
+    }
+
+    /// One inference probe over `passages`, asserting the strict output
+    /// contract: rank 1 or 2, exact batch cardinality, exact payload length,
+    /// in-bounds score_index, finite scores — all enforced inside
+    /// `decode_reranker_output`.
+    fn probe_batch(&self, passages: &[String]) -> Result<Vec<f32>, String> {
+        let items: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = passages
+            .iter()
+            .map(|p| encode_pair(&self.tokenizer, self.max_positions, "probe", p, self.effective_passage_tokens))
+            .collect();
+        if items.iter().any(|(ids, _, _)| ids.is_empty()) {
+            return Err("tokenizer produced empty encoding".to_string());
+        }
+        let batch = items.len();
+        let maxlen = items.iter().map(|(ids, _, _)| ids.len()).max().unwrap_or(1);
+        let mut ids_flat: Vec<i64> = Vec::with_capacity(batch * maxlen);
+        let mut types_flat: Vec<i64> = Vec::with_capacity(batch * maxlen);
+        let mut mask_flat: Vec<i64> = Vec::with_capacity(batch * maxlen);
+        for (ids, types, mask) in items.iter() {
+            let pad = maxlen - ids.len();
+            ids_flat.extend(ids.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+            types_flat.extend(types.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+            mask_flat.extend(mask.iter().cloned().chain(std::iter::repeat_n(0, pad)));
+        }
+        let shape = vec![batch, maxlen];
+        let ids_t = Tensor::from_array((shape.clone(), ids_flat)).map_err(|e| format!("tensor: {e}"))?;
+        let types_t = Tensor::from_array((shape.clone(), types_flat)).map_err(|e| format!("tensor: {e}"))?;
+        let mask_t = Tensor::from_array((shape, mask_flat)).map_err(|e| format!("tensor: {e}"))?;
+        let mut session = self.session.lock().map_err(|e| format!("lock: {e}"))?;
+        let outputs = if self.has_types {
+            session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t, "token_type_ids" => types_t]).map_err(|e| format!("inference: {e}"))?
+        } else {
+            session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t]).map_err(|e| format!("inference: {e}"))?
+        };
+        let output = outputs.get(self.output_tensor.as_str()).ok_or_else(|| format!("output tensor {:?} missing", self.output_tensor))?;
+        let (shape, data) = output.try_extract_tensor::<f32>().map_err(|e| format!("extract: {e}"))?;
+        let shape_usize: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+        crate::model_manifest::decode_reranker_output(&shape_usize, data, batch, self.score_index)
+            .ok_or_else(|| format!("output shape {shape_usize:?} violates the cross-encoder contract for batch {batch} (rank/static-shape/cardinality/payload/score_index/finiteness)"))
+    }
+}
+
+fn encode_pair(tok: &Tokenizer, max_positions: usize, question: &str, passage: &str, manifest_pt: usize) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     let q_trunc: String = question.split_whitespace().take(64).collect::<Vec<_>>().join(" ");
     // Passage truncation is env-parameterized: longer-context rerankers
     // (jina-reranker-v1-turbo-en handles 1024+ tokens) can ingest whole
-    // passages instead of clipping at 384 words.
-    let p_take: usize = mem_brand::env_var("RERANK_PASSAGE_TOKENS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(384);
+    // passages instead of clipping at 384 words. The env override wins over
+    // the manifest default; neither present means the legacy 384.
+    // The budget arrives already resolved at load time (env override applied
+    // there exactly once) — per-call env reads would let mid-process edits
+    // drift scoring away from the certified artifact identity.
+    let p_take: usize = manifest_pt;
     let p_trunc: String = passage.split_whitespace().take(p_take).collect::<Vec<_>>().join(" ");
     let encoding = match tok.encode((q_trunc.as_str(), p_trunc.as_str()), true) {
         Ok(e) => e,
@@ -519,7 +670,7 @@ impl crate::models::Reranker for LocalReranker {
     }
     let mut items: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = passages
         .iter()
-        .map(|p| encode_pair(&enc.tokenizer, enc.max_positions, question, p))
+        .map(|p| encode_pair(&enc.tokenizer, enc.max_positions, question, p, enc.effective_passage_tokens))
         .collect();
     if items.iter().any(|(ids, _, _)| ids.is_empty()) {
         return None;
@@ -560,13 +711,21 @@ impl crate::models::Reranker for LocalReranker {
             let mask_t = Tensor::from_array((shape, mask_flat)).ok()?;
             let mut session = enc.session.lock().ok()?;
             let outputs = if enc.has_types {
-                session.run(ort::inputs![ids_t, mask_t, types_t]).ok()?
+                session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t, "token_type_ids" => types_t]).ok()?
             } else {
-                session.run(ort::inputs![ids_t, mask_t]).ok()?
+                session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t]).ok()?
             };
-            let (_shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
-            for pos in 0..(end - start) {
-                out[start + pos] = data.get(pos).cloned().unwrap_or(0.0);
+            let (shape, data) = outputs.get(enc.output_tensor.as_str())?.try_extract_tensor::<f32>().ok()?;
+            // The ONE strict decoder: exact batch cardinality, exact payload
+            // length, rank 1/2 only, in-bounds score column, finite scores —
+            // no unwrap_or(0.0) shortcut can ever fabricate a missing row.
+            // For the well-formed legacy model this is bit-identical to the
+            // old positional read (the payload always satisfies the contract).
+            let row_count = end - start;
+            let shape_usize: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+            let scores = crate::model_manifest::decode_reranker_output(&shape_usize, data, row_count, enc.score_index)?;
+            for (pos, score) in scores.into_iter().enumerate() {
+                out[start + pos] = score;
             }
             start = end;
         }
@@ -596,14 +755,19 @@ impl crate::models::Reranker for LocalReranker {
     // token_type_ids input and fail inference if one is passed.
     let mut session = enc.session.lock().ok()?;
     let outputs = if enc.has_types {
-        session.run(ort::inputs![ids_t, mask_t, types_t]).ok()?
+        session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t, "token_type_ids" => types_t]).ok()?
     } else {
-        session.run(ort::inputs![ids_t, mask_t]).ok()?
+        session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t]).ok()?
     };
-    let (_shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+    let (shape, data) = outputs.get(enc.output_tensor.as_str())?.try_extract_tensor::<f32>().ok()?;
+    // The ONE strict decoder — bit-identical to the legacy positional read
+    // for the well-formed frozen model, and incapable of fabricating rows
+    // from missing or malformed payloads.
+    let shape_usize: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+    let scores = crate::model_manifest::decode_reranker_output(&shape_usize, data, batch, enc.score_index)?;
     let mut out = vec![0f32; batch];
-    for (pos, &orig) in order.iter().enumerate() {
-        out[orig] = data.get(pos).cloned().unwrap_or(0.0);
+    for (&orig, score) in order.iter().zip(scores) {
+        out[orig] = score;
     }
     Some(out)
     }
@@ -625,13 +789,66 @@ pub fn status_summary() -> String {
     if let Some(backend) = crate::models::reranker_override() {
         return format!("reranker: active (override backend, identity {})", backend.identity());
     }
+    // Single source of truth: the loaded instance carries the artifact
+    // identity and resolved manifest captured at load time — re-reading the
+    // directory after startup would drift if mem_model.json is edited on
+    // disk, and re-hashing the weights wastes disk IO on every report.
     let dir = model_dir();
-    let weights = format!("{dir}/model-int8.onnx");
-    if std::path::Path::new(&weights).exists() && available() {
-        let digest = sha256_prefix(&weights);
-        format!("reranker: active (model {dir}/model-int8.onnx int8-onnx, sha256 {digest})")
+    let Some(r) = MODEL.get_or_init(load).as_ref() else {
+        return "reranker: absent".to_string();
+    };
+    // Zero post-load disk reads: manifest presence was captured immutably at
+    // load time, so moving/editing files after startup cannot drift the
+    // certified status away from the model actually in memory.
+    let weights = format!("{dir}/{}", r.manifest.weights_file);
+    if r.manifest_present {
+        let m = &r.manifest;
+        format!(
+            "reranker: active (model {weights} int8-onnx, artifact {}, mem_model.json(max_seq_len={:?}, passage_tokens={}, score_index={:?}))",
+            r.artifact_hash, m.max_seq_len, r.effective_passage_tokens, m.score_index
+        )
     } else {
-        "reranker: absent".to_string()
+        // Legacy byte format preserved exactly — frozen reports embed it
+        // verbatim. The artifact hash IS the weights sha256 in this
+        // configuration by construction.
+        format!("reranker: active (model {dir}/model-int8.onnx int8-onnx, sha256 {})", r.artifact_hash)
+    }
+}
+
+/// Manifest-aware status line for one reranker directory. When mem_model.json
+/// is ABSENT the exact legacy string is byte-preserved — frozen reports embed
+/// it verbatim. When PRESENT and the reranker loads, certification switches
+/// to the artifact identity (weights + manifest digests) plus the effective
+/// manifest parameters, so custom weights filenames and manifest edits are
+/// visible in reports and qcache model_identities. Exposed for isolated-dir
+/// integration tests; production certification uses the process directory.
+pub fn status_summary_for_dir(dir: &str) -> String {
+    let manifest = crate::model_manifest::load_reranker_manifest(dir).ok().flatten();
+    let weights_file = manifest.as_ref().map(|m| m.weights_file.clone()).unwrap_or_else(|| "model-int8.onnx".to_string());
+    let weights = format!("{dir}/{weights_file}");
+    if !std::path::Path::new(&weights).exists() {
+        return "reranker: absent".to_string();
+    }
+    let loaded = if dir == model_dir() {
+        available()
+    } else {
+        load_from_dir_with_threads(dir, 1).is_some()
+    };
+    if !loaded {
+        return "reranker: absent".to_string();
+    }
+    match manifest {
+        Some(m) => {
+            let artifact = artifact_hash_for_dir(dir, &m);
+            format!(
+                "reranker: active (model {weights} int8-onnx, artifact {artifact}, mem_model.json(max_seq_len={:?}, passage_tokens={}, score_index={:?}))",
+                m.max_seq_len, m.passage_tokens, m.score_index
+            )
+        }
+        None => {
+            let digest = sha256_prefix(&weights);
+            format!("reranker: active (model {dir}/model-int8.onnx int8-onnx, sha256 {digest})")
+        }
     }
 }
 

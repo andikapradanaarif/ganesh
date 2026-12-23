@@ -11,10 +11,10 @@ impl mem_core::models::Embedder for MockEmbedder {
         3
     }
     fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
-        Some(texts.iter().map(|_| vec![9.0, 9.0, 9.0]).collect())
+        Some(texts.iter().map(|_| vec![0.6, 0.48, 0.64]).collect())
     }
     fn embed_query(&self, _query: &str) -> Option<Vec<f32>> {
-        Some(vec![7.0, 7.0, 7.0])
+        Some(vec![0.6, 0.48, 0.64])
     }
     fn identity(&self) -> String {
         "mock-embedder-v1".to_string()
@@ -51,10 +51,10 @@ impl mem_core::models::QaVerifier for MockVerifier {
 #[test]
 fn installed_embedder_drives_production_embedding_paths() {
     mem_core::models::install_embedder(Arc::new(MockEmbedder));
-    assert_eq!(mem_core::embed::embed_query("anything"), Some(vec![7.0, 7.0, 7.0]), "query embedding must route through the installed backend");
+    assert_eq!(mem_core::embed::embed_query("anything"), Some(vec![0.6, 0.48, 0.64]), "query embedding must route through the installed backend");
     assert_eq!(
         mem_core::embed::embed_batch(&["a".to_string(), "b".to_string()]),
-        Some(vec![vec![9.0, 9.0, 9.0], vec![9.0, 9.0, 9.0]]),
+        Some(vec![vec![0.6, 0.48, 0.64], vec![0.6, 0.48, 0.64]]),
         "batch embedding must route through the installed backend"
     );
 }

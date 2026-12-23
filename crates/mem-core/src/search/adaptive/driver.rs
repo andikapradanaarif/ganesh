@@ -623,10 +623,12 @@ impl AdaptiveDriver {
             self.finish(ExecutionTier::L3, resp);
             return false;
         };
-        self.rerank_used = crate::rerank::available();
         let mut memo = std::mem::take(&mut self.rerank_memo);
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
         self.rerank_memo = memo;
+        // Honest trace: rerank_used means the cross-encoder actually produced
+        // scores — an available-but-failing reranker never certifies usage.
+        self.rerank_used = !debug.rerank_scores.is_empty();
         // Capture L4 seed material: the final selected passages with text.
         self.l3_top = resp
             .passages
@@ -684,7 +686,12 @@ impl AdaptiveDriver {
             self.need = AdaptiveNeed::BridgeL4;
             false
         } else {
-            self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: "reranked_sufficient".to_string() });
+            // Honest terminal reason: the cross-encoder only earns the
+            // "reranked" qualifier when it actually produced scores — a
+            // disabled or failing reranker reports plain "sufficient",
+            // exactly matching the legacy path's vocabulary.
+            let reason = if self.rerank_used { "reranked_sufficient" } else { "sufficient" };
+            self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: reason.to_string() });
             self.finish(ExecutionTier::L3, resp);
             false
         }

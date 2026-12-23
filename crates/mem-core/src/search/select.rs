@@ -361,14 +361,23 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                 scores.insert(*i, v);
             }
         }
-        for (i, _) in &contexts {
-            scored.push((*i, scores.get(i).cloned().unwrap_or(f32::MIN)));
+        // Honest failure semantics: when inference fails wholesale (and no
+        // memoized genuine scores survive), the scores map is empty — there
+        // IS no cross-encoder ordering. Emit nothing and fall back to the
+        // documented no-reranker selection instead of sorting meaningless
+        // f32::MIN noise and certifying it as reranking in the trace. With a
+        // healthy model the map is always populated, so the frozen path is
+        // bit-identical.
+        if !scores.is_empty() {
+            for (i, _) in &contexts {
+                scored.push((*i, scores.get(i).cloned().unwrap_or(f32::MIN)));
+            }
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            for (i, s) in &scored {
+                debug.rerank_scores.push((rows[*i].passage_id.clone(), *s));
+            }
+            rerank_order = Some(scored.into_iter().map(|(i, _)| i).collect());
         }
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        for (i, s) in &scored {
-            debug.rerank_scores.push((rows[*i].passage_id.clone(), *s));
-        }
-        rerank_order = Some(scored.into_iter().map(|(i, _)| i).collect());
     }
 
     let multipart = if cfg.top_k >= 2 { crate::search::multipart::detect(query) } else { None };

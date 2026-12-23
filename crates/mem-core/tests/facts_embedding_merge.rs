@@ -27,7 +27,7 @@ impl Embedder for RecordingEmbedder {
         Some(texts.iter().map(|text| {
             if text.contains("Sony") { vec![1., 0., 0.] }
             else if text.contains("snack") { vec![0., 1., 0.] }
-            else { vec![1.0, 2.0, 3.0] }
+            else { vec![0.2672612, 0.5345225, 0.8017837] } // [1,2,3]/sqrt(14): unit-length, distinct from both basis vectors
         }).collect())
     }
 
@@ -76,7 +76,7 @@ fn write_spec(key: &str, tags: &[&str], passage_id: &str, text: &str) -> FactWri
 
 #[test]
 fn tag_merge_embeds_post_merge_text_and_unavailable_inference_nulls_vector() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(RecordingEmbedder { available: AtomicBool::new(true), texts: Mutex::new(Vec::new()) });
     mem_core::models::install_embedder(backend.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -99,7 +99,7 @@ fn tag_merge_embeds_post_merge_text_and_unavailable_inference_nulls_vector() {
             "post-merge embedding input must contain the union of old and new tags; saw {texts:?}"
         );
     }
-    assert_eq!(test_single_fact_embedding(&store).as_deref(), Some(&[0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64][..]));
+    assert_eq!(test_single_fact_embedding(&store).as_deref(), Some(&[118, 214, 136, 62, 119, 214, 8, 63, 178, 65, 77, 63][..]), "stored bytes are the unit-normalized [1,2,3]/sqrt(14) vector");
 
     let food_merge = write_spec("merge-food", &["food"], passage_id, passage_text);
     assert_eq!(upsert_fact(&mut store, &food_merge).unwrap().status, "merged");
@@ -167,7 +167,7 @@ fn tag_merge_embeds_post_merge_text_and_unavailable_inference_nulls_vector() {
 
 #[test]
 fn legacy_duplicate_cannot_certify_an_untouched_vector() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(RecordingEmbedder { available: AtomicBool::new(true), texts: Mutex::default() });
     mem_core::models::install_embedder(backend.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -192,7 +192,7 @@ fn legacy_duplicate_cannot_certify_an_untouched_vector() {
 
 #[test]
 fn domain_tools_survive_preference_crowding() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     mem_core::models::install_embedder(Arc::new(RecordingEmbedder { available: AtomicBool::new(true), texts: Mutex::default() }));
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("tools.db")).unwrap();
@@ -226,7 +226,7 @@ fn domain_tools_survive_preference_crowding() {
 
 #[test]
 fn cold_episode_embeds_only_canonical_text_after_500_occurrences() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(RecordingEmbedder { available: AtomicBool::new(true), texts: Mutex::default() });
     mem_core::models::install_embedder(backend.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -286,7 +286,7 @@ impl Embedder for RevocationEmbedder {
 
 #[test]
 fn revoked_tag_never_pulls_fact_through_stale_dense_union_vector() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(RevocationEmbedder { texts: Mutex::default() });
     mem_core::models::install_embedder(backend.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -380,7 +380,7 @@ fn projected_fixture(store: &mut Store, tag_a: &str, tag_b: &str, key_prefix: &s
 
 #[test]
 fn projected_visible_embedding_is_computed_once_then_cached_across_queries() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(ProjectedCacheEmbedder {
         identity: "projected-cache-v1".into(),
         available: AtomicBool::new(true),
@@ -419,7 +419,7 @@ fn projected_visible_embedding_is_computed_once_then_cached_across_queries() {
 
 #[test]
 fn projected_cache_never_reuses_vectors_across_projections_or_model_identities() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(ProjectedCacheEmbedder {
         identity: "projected-identity-a".into(),
         available: AtomicBool::new(true),
@@ -465,7 +465,7 @@ fn projected_cache_never_reuses_vectors_across_projections_or_model_identities()
 
 #[test]
 fn failed_projected_inference_never_falls_back_to_union_vector() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(ProjectedCacheEmbedder {
         identity: "projected-failing-v1".into(),
         available: AtomicBool::new(true),
@@ -490,7 +490,7 @@ fn failed_projected_inference_never_falls_back_to_union_vector() {
 
 #[test]
 fn profile_ranking_without_withdrawn_tags_makes_zero_projected_embed_calls() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(ProjectedCacheEmbedder {
         identity: "profile-zero-v1".into(),
         available: AtomicBool::new(true),
@@ -549,7 +549,7 @@ impl Embedder for ZebraEmbedder {
 
 #[test]
 fn revoked_object_enrichment_never_recalls_through_stale_union_vector() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(ZebraEmbedder { texts: Mutex::new(Vec::new()), identity: "zebra-embedder-search-v1" });
     mem_core::models::install_embedder(backend.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -635,7 +635,7 @@ fn revoked_object_enrichment_never_recalls_through_stale_union_vector() {
 /// reused) and that text must never carry the revoked entity.
 #[test]
 fn revoked_object_enrichment_never_recalled_through_profile_dense() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Arc::new(ZebraEmbedder { texts: Mutex::new(Vec::new()), identity: "zebra-embedder-profile-v1" });
     mem_core::models::install_embedder(backend.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -728,7 +728,7 @@ impl Embedder for NoDenseEmbedder {
 /// abstention is provably the FTS bypass plus visible-content scoring.
 #[test]
 fn multiword_object_enrichment_withdrawal_never_leaks_through_bm25() {
-    let _guard = MODEL_LOCK.lock().unwrap();
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     mem_core::models::install_embedder(Arc::new(NoDenseEmbedder));
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("facts.db")).unwrap();
@@ -819,4 +819,71 @@ fn multiword_object_enrichment_withdrawal_never_leaks_through_bm25() {
     assert_eq!(after.status, "insufficient_context", "zero BM25 leak of revoked enrichment: {after:?}");
     let surviving = mem_core::facts::search_facts(&store, &projects, "Alice Paris", "2026-02-01", "", false, 10).unwrap();
     assert!(surviving.facts.iter().any(|h| h.object == "Paris"), "literal fact still discoverable");
+}
+
+
+/// P1 regression: an override backend emitting invalid (non-unit) geometry
+/// must never cause distinct facts to merge. The invalid backend degrades to
+/// unavailable under output validation, so semantic dedup has no vectors to
+/// compare — and even the defense-in-depth guard would reject them — leaving
+/// exact-text matching only: violin, mountain climbing, and chocolate cake
+/// can never collapse into one fact.
+struct InvalidGeometryEmbedder;
+impl Embedder for InvalidGeometryEmbedder {
+    fn dim(&self) -> usize {
+        3
+    }
+    fn embed_batch(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        // Raw unnormalized states — the exact geometry P1 defends against.
+        Some(texts.iter().map(|_| vec![9.0, 9.0, 9.0]).collect())
+    }
+    fn embed_query(&self, _query: &str) -> Option<Vec<f32>> {
+        Some(vec![9.0, 9.0, 9.0])
+    }
+    fn identity(&self) -> String {
+        "invalid-geometry-v1".to_string()
+    }
+}
+
+#[test]
+fn distinct_facts_never_merge_under_invalid_geometry_override() {
+    // Require-mode makes inference failure a hard write failure BY DESIGN —
+    // the graceful degradation this test proves is unreachable there, so the
+    // scenario is only meaningful in the default (degrading) configuration.
+    if std::env::var("MEM_REQUIRE_EMBEDDER").ok().as_deref() == Some("1")
+        || std::env::var("GANESH_REQUIRE_EMBEDDER").ok().as_deref() == Some("1")
+    {
+        eprintln!("REQUIRE mode active — invalid geometry is a hard failure by design, skipping graceful-degradation proof");
+        return;
+    }
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mem_core::models::install_embedder(Arc::new(InvalidGeometryEmbedder));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("inv.db")).unwrap();
+    let text = "Alice lives in Paris.";
+    let mut e = entry("inv-r");
+    e.sha256 = mem_core::citation::sha256_hex(text.as_bytes());
+    e.bytes = text.len() as u64;
+    store.import_snapshot(&e, text.as_bytes()).unwrap();
+    let passages = mem_core::store::revision_passages(&store, "inv-r");
+
+    let mut inserted = 0usize;
+    for (key, predicate, object) in [
+        ("fact-violin", "plays_instrument", "violin"),
+        ("fact-climbing", "enjoys_hobby", "mountain climbing"),
+        ("fact-cake", "likes_food", "chocolate cake"),
+    ] {
+        let mut spec = write_spec(key, &[], &passages[0].0, &passages[0].2);
+        spec.predicate = predicate.into();
+        spec.object_text = object.into();
+        let status = upsert_fact(&mut store, &spec).unwrap().status;
+        assert_eq!(status, "inserted", "{predicate}/{object} must insert as its own fact, never merge");
+        inserted += 1;
+    }
+    assert_eq!(inserted, 3);
+    // And exact-duplicate writes still merge — the fallback path itself is intact.
+    let mut dup = write_spec("fact-violin-dup", &[], &passages[0].0, &passages[0].2);
+    dup.predicate = "plays_instrument".into();
+    dup.object_text = "violin".into();
+    assert_eq!(upsert_fact(&mut store, &dup).unwrap().status, "merged", "exact duplicates still merge without vectors");
 }
