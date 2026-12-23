@@ -570,10 +570,10 @@ fn f2_enumerating_queries_never_certify_complete_over_http() {
     ] {
         let cert = f2_cert(&server, query);
         assert_ne!(cert["status"], json!("complete"), "{query} never falsely complete: {cert}");
-        let breadth = obligation(&cert, "multi_source_breadth").unwrap_or_else(|| panic!("{query}: enumeration obligation present: {cert}"));
+        let enumeration = obligation(&cert, "open_world_enumeration").unwrap_or_else(|| panic!("{query}: enumeration obligation present: {cert}"));
         assert!(
-            matches!(breadth["status"].as_str().unwrap(), "unknown" | "missing"),
-            "{query}: enumeration honestly unsatisfied: {breadth}"
+            matches!(enumeration["status"].as_str().unwrap(), "unknown" | "missing"),
+            "{query}: enumeration honestly unsatisfied: {enumeration}"
         );
     }
 
@@ -606,4 +606,49 @@ fn f2_enumerating_queries_never_certify_complete_over_http() {
     assert_ne!(cert["status"], json!("complete"), "{cert}");
     assert!(obligation(&cert, "temporal_window").is_some(), "temporal_window present: {cert}");
     assert!(obligation(&cert, "open_world_enumeration").is_some(), "open-world enumeration present: {cert}");
+}
+
+// -------------------------------------------------------------------
+// T18: R3 polite & imperative enumeration over HTTP
+// -------------------------------------------------------------------
+
+fn boot_r3() -> (Server, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("r3.db");
+    let mut store = Store::open(&db).unwrap();
+    imp(&mut store, "r-hobby", "hobbies", "alpha", "Alice enjoys playing violin in Paris. She practices every weekend.");
+    imp(&mut store, "r-list", "shopping-list", "alpha", "Alice left the shopping list on the kitchen counter before leaving.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    (spawn(&db, &policy), dir)
+}
+
+#[test]
+fn r3_polite_and_imperative_enumeration_never_complete_over_http() {
+    let (server, _dir) = boot_r3();
+    // Every polite/imperative framing of the enumeration request carries
+    // the open-world enumeration obligation end-to-end and never certifies
+    // Complete — regardless of which single intent the router picks.
+    for query in [
+        "Please list Alice's favorite hobbies",
+        "Could you list Alice's hobbies?",
+        "Can you please list all hobbies of Alice?",
+        "Give me a list of Alice's favorite hobbies",
+        "Please enumerate Alice's hobbies",
+    ] {
+        let cert = f2_cert(&server, query);
+        assert_ne!(cert["status"], json!("complete"), "{query} never falsely complete: {cert}");
+        let enumeration = obligation(&cert, "open_world_enumeration")
+            .unwrap_or_else(|| panic!("{query}: open-world enumeration obligation present end-to-end: {cert}"));
+        assert!(
+            matches!(enumeration["status"].as_str().unwrap(), "unknown" | "missing"),
+            "{query}: enumeration honestly unsatisfied: {enumeration}"
+        );
+    }
+    // Negative control: the bare noun "list" in a plain lookup carries no
+    // enumeration obligation at all through the real HTTP stack.
+    let cert = f2_cert(&server, "Where did Alice leave the shopping list?");
+    assert!(obligation(&cert, "open_world_enumeration").is_none(), "no enumeration obligation for a plain lookup: {cert}");
+    assert!(obligation(&cert, "multi_source_breadth").is_none(), "no breadth obligation either: {cert}");
 }

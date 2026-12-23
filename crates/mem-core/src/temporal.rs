@@ -284,6 +284,14 @@ pub struct TemporalWindow {
     pub kind: &'static str,
 }
 
+/// Month names exposed for the completeness certificate's temporal topic
+/// filter — stemming them with the pipeline stemmer yields exact month
+/// stems without hand-maintained guesses.
+pub(crate) const MONTH_NAMES_FOR_STEM_FILTER: [&str; 12] = [
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+];
+
 const MONTHS: [(&str, u32); 12] = [
     ("january", 1), ("february", 2), ("march", 3), ("april", 4),
     ("may", 5), ("june", 6), ("july", 7), ("august", 8),
@@ -560,6 +568,142 @@ pub fn parse_temporal_query_as_of(query: &str, as_of: &str) -> Option<TemporalWi
         return mk(start, end, "relative_months");
     }
     None
+}
+
+/// Strict exact-bounds variant of `parse_temporal_query_as_of` for
+/// certification use: the padded windows above exist for soft retrieval
+/// ranking (recall must not miss near-boundary evidence), but a completeness
+/// certificate that asserts "evidence inside the asked window" must evaluate
+/// against the exact window the user meant — never the padded recall window.
+/// Explicit constraints resolve verbatim; relative expressions resolve to
+/// their exact calendar/day bounds at `as_of`.
+pub fn parse_temporal_query_exact_as_of(query: &str, as_of: &str) -> Option<TemporalWindow> {
+    if let Some(w) = parse_temporal_query(query) {
+        return Some(w);
+    }
+    let (ry, rm, rd) = parse_iso(as_of.get(..10).unwrap_or(as_of))?;
+    let rdays = days_from_civil(ry, rm, rd);
+    let lower = query.to_ascii_lowercase();
+    let mk = |start_days: i64, end_days: i64, kind: &'static str| {
+        let (sy, sm, sd) = civil_from_days(start_days);
+        let (ey, em, ed) = civil_from_days(end_days);
+        Some(TemporalWindow { start: fmt_iso(sy, sm, sd), end: fmt_iso(ey, em, ed), kind })
+    };
+    if contains_bounded_phrase(&lower, "yesterday") {
+        return mk(rdays - 1, rdays - 1, "relative_day");
+    }
+    if contains_bounded_phrase(&lower, "today") {
+        return mk(rdays, rdays, "relative_day");
+    }
+    if contains_bounded_phrase(&lower, "last week") {
+        return mk(rdays - 7, rdays - 1, "relative_week");
+    }
+    if contains_bounded_phrase(&lower, "last month") {
+        let (py, pm, _) = add_months(ry, rm, 1, -1);
+        let start = days_from_civil(py, pm, 1);
+        let end = days_from_civil(py, pm, days_in_month(py, pm));
+        return mk(start, end, "relative_month");
+    }
+    if contains_bounded_phrase(&lower, "last year") {
+        let start = days_from_civil(ry - 1, 1, 1);
+        let end = days_from_civil(ry - 1, 12, 31);
+        return mk(start, end, "relative_year");
+    }
+    let toks: Vec<String> = lower.split_whitespace().map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()).collect();
+    if toks.len() >= 3 {
+        for w in toks.windows(3) {
+            if w[2] == "ago" {
+                let Some(n) = w[0].parse().ok().or_else(|| NUMWORDS.iter().find(|(x, _)| *x == w[0]).map(|(_, v)| *v)) else { continue };
+                match w[1].trim_end_matches('s') {
+                    // Exact single day — no ±4 day spillover.
+                    "day" => return mk(rdays - n, rdays - n, "relative_ago"),
+                    // Exact 7-day window ending on the target day.
+                    "week" => return mk(rdays - 7 * n - 6, rdays - 7 * n, "relative_ago"),
+                    "month" => {
+                        let (y, m, _) = add_months(ry, rm, 1, -n);
+                        let start = days_from_civil(y, m, 1);
+                        let end = days_from_civil(y, m, days_in_month(y, m));
+                        return mk(start, end, "relative_ago");
+                    }
+                    "year" => {
+                        let start = days_from_civil(ry - n, 1, 1);
+                        let end = days_from_civil(ry - n, 12, 31);
+                        return mk(start, end, "relative_ago");
+                    }
+                    _ => continue,
+                }
+            }
+        }
+    }
+    // Bare calendar months resolve exactly as in the padded variant — they
+    // were already exact there.
+    let mut months: Vec<(i64, i64)> = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        let Some((_, mon)) = MONTHS.iter().find(|(name, _)| *name == tok) else { continue };
+        if matches!(tok.as_str(), "may" | "march" | "august") {
+            let temporal_connector = i > 0 && match toks[i - 1].as_str() {
+                "and" => !months.is_empty(),
+                "in" | "during" | "before" | "after" | "since" | "until" | "from" | "between" | "of" => true,
+                _ => false,
+            };
+            if !temporal_connector { continue; }
+        }
+        let mon = i64::from(*mon);
+        let year = if mon > rm { ry - 1 } else { ry };
+        if !months.iter().any(|(y, m)| *y == year && *m == mon) {
+            months.push((year, mon));
+        }
+    }
+    if !months.is_empty() {
+        let mut spans: Vec<(i64, i64)> = months.iter().map(|(y, m)| {
+            (days_from_civil(*y, *m, 1), days_from_civil(*y, *m, days_in_month(*y, *m)))
+        }).collect();
+        spans.sort_unstable();
+        let start = spans.first().map(|x| x.0).unwrap();
+        let end = spans.last().map(|x| x.1).unwrap();
+        return mk(start, end, "relative_months");
+    }
+    None
+}
+
+#[cfg(test)]
+mod exact_window_tests {
+    use super::*;
+
+    #[test]
+    fn exact_relative_windows_have_no_padding() {
+        // yesterday is exactly the prior day — never the as_of day, never
+        // the day before that.
+        let w = parse_temporal_query_exact_as_of("what happened yesterday?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2026-01-09", "2026-01-09"));
+        assert!(!crate::search::temporal_in_window("2026-01-10", &w), "as_of day is outside the exact yesterday");
+        assert!(!crate::search::temporal_in_window("2026-01-08", &w), "two days back is outside the exact yesterday");
+        assert!(crate::search::temporal_in_window("2026-01-09", &w));
+        let w = parse_temporal_query_exact_as_of("what happened today?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2026-01-10", "2026-01-10"));
+        // N days ago is the exact single day.
+        let w = parse_temporal_query_exact_as_of("what happened 2 days ago?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2026-01-08", "2026-01-08"));
+        // N weeks ago is the exact 7-day window ending on the target day.
+        let w = parse_temporal_query_exact_as_of("what happened two weeks ago?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-12-21", "2025-12-27"), "{w:?}");
+        // last week is the exact preceding 7 days.
+        let w = parse_temporal_query_exact_as_of("what did I do last week?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2026-01-03", "2026-01-09"));
+        // last month / last year are exact calendar spans.
+        let w = parse_temporal_query_exact_as_of("what happened last month?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-12-01", "2025-12-31"));
+        let w = parse_temporal_query_exact_as_of("what happened last year?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-01-01", "2025-12-31"));
+        // N months / years ago are exact calendar spans.
+        let w = parse_temporal_query_exact_as_of("what happened 2 months ago?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-11-01", "2025-11-30"));
+        let w = parse_temporal_query_exact_as_of("what happened 2 years ago?", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2024-01-01", "2024-12-31"));
+        // Padded retrieval windows are deliberately UNCHANGED.
+        let padded = parse_temporal_query_as_of("what happened yesterday?", "2026-01-10").unwrap();
+        assert_ne!((padded.start.as_str(), padded.end.as_str()), ("2026-01-09", "2026-01-09"), "retrieval window stays padded");
+    }
 }
 
 #[cfg(test)]

@@ -48,71 +48,93 @@ fn stemmed_tokens(text: &str) -> std::collections::HashSet<String> {
 /// every term of a single-term query, at least two terms AND half the terms,
 /// a genuinely complementary hop (a term no strictly higher-coverage
 /// passage covers), or one side of a two-term split hop.
-fn qualifying_supporting_passages<'p>(resp: &'p SearchResponse, query: &str) -> Vec<&'p crate::types::PassageHit> {
-    // Multipart clause support: covering any clause is genuine support.
+/// Per-passage stemmed query-term coverage shared by every substantive-
+/// support decision in this module (R1): multi-hop corroboration, multipart
+/// clause satisfaction and single-token clause citation filtering all use
+/// the SAME definition of substantive evidence, so an isolated actor mention
+/// can never bypass one path after being rejected by another.
+struct SupportCoverage {
+    coverage: Vec<std::collections::HashSet<String>>,
+    counts: Vec<usize>,
+    q_len: usize,
+}
+
+impl SupportCoverage {
+    fn compute(resp: &SearchResponse, query: &str) -> SupportCoverage {
+        let q_terms: std::collections::HashSet<String> = crate::search::query_terms(query).into_iter().collect();
+        let passage_tokens: Vec<std::collections::HashSet<String>> = resp.passages.iter().map(|p| stemmed_tokens(&p.text)).collect();
+        let coverage: Vec<std::collections::HashSet<String>> = resp
+            .passages
+            .iter()
+            .enumerate()
+            .map(|(i, _)| q_terms.iter().filter(|t| passage_tokens[i].contains(*t)).cloned().collect())
+            .collect();
+        let counts: Vec<usize> = coverage.iter().map(|c| c.len()).collect();
+        SupportCoverage { coverage, counts, q_len: q_terms.len() }
+    }
+
+    /// Substantive support: the passage genuinely speaks to the query —
+    /// never zero-overlap backfill or isolated single-token noise. Exact
+    /// rules: non-empty coverage AND either the query is single-term, or
+    /// majority coverage (>= 2 terms covering at least half the query), or
+    /// a genuine complementary hop (>= 2 terms with one no strictly
+    /// higher-coverage passage covers), or unique-term coverage (a term NO
+    /// other passage covers at all — legitimate unique-clause hops, while
+    /// an isolated actor mention already covered by a comprehensive passage
+    /// is rejected).
+    fn is_substantive(&self, i: usize) -> bool {
+        let covered = &self.coverage[i];
+        if covered.is_empty() {
+            return false;
+        }
+        if self.q_len <= 1 {
+            return true;
+        }
+        if covered.len() >= 2 && covered.len() * 2 >= self.q_len {
+            return true;
+        }
+        if covered.len() >= 2 {
+            let has_complementary = covered.iter().any(|t| {
+                !self.coverage.iter().enumerate().any(|(j, other)| {
+                    self.counts[j] > self.counts[i] && other.contains(t)
+                })
+            });
+            if has_complementary {
+                return true;
+            }
+        }
+        covered.iter().any(|t| {
+            !self.coverage.iter().enumerate().any(|(j, other)| j != i && other.contains(t))
+        })
+    }
+}
+
+fn qualifying_supporting_passages<'p>(resp: &'p SearchResponse, query: &str, cov: &SupportCoverage) -> Vec<&'p crate::types::PassageHit> {
+    // Multipart clause support: covering every term of a multi-term clause
+    // is genuine support; a ONE-TOKEN clause (typically the shared actor
+    // the decomposition could not subtract) must additionally clear the
+    // same substantive-evidence bar as every other path — an isolated
+    // actor mention like "Alice transferred 6 Mb" never corroborates.
     if let Some(mp) = crate::search::multipart::detect(query) {
         if mp.clauses.len() >= 2 {
             return resp
                 .passages
                 .iter()
-                .filter(|p| {
+                .enumerate()
+                .filter(|(i, p)| {
                     let tokens = stemmed_tokens(&p.text);
-                    mp.clauses.iter().any(|clause| clause.iter().all(|t| tokens.contains(t)))
+                    mp.clauses.iter().any(|clause| {
+                        clause.iter().all(|t| tokens.contains(t)) && (clause.len() >= 2 || cov.is_substantive(*i))
+                    })
                 })
+                .map(|(_, p)| p)
                 .collect();
         }
     }
-    let q_terms: std::collections::HashSet<String> = crate::search::query_terms(query).into_iter().collect();
-    if q_terms.is_empty() {
-        return vec![];
-    }
-    let passage_tokens: Vec<std::collections::HashSet<String>> = resp.passages.iter().map(|p| stemmed_tokens(&p.text)).collect();
-    let coverage: Vec<std::collections::HashSet<String>> = resp
-        .passages
-        .iter()
-        .enumerate()
-        .map(|(i, _)| q_terms.iter().filter(|t| passage_tokens[i].contains(*t)).cloned().collect())
-        .collect();
-    let counts: Vec<usize> = coverage.iter().map(|c| c.len()).collect();
     resp.passages
         .iter()
         .enumerate()
-        .filter(|(i, _)| {
-            let covered = &coverage[*i];
-            if covered.is_empty() {
-                return false;
-            }
-            if q_terms.len() <= 1 {
-                return true;
-            }
-            // Majority coverage: at least two terms and at least half the query.
-            if covered.len() >= 2 && covered.len() * 2 >= q_terms.len() {
-                return true;
-            }
-            // Genuine complementary hop: covers a term no strictly
-            // higher-coverage passage covers.
-            if covered.len() >= 2 {
-                let has_unique_term = covered.iter().any(|t| {
-                    !coverage.iter().enumerate().any(|(j, other)| {
-                        counts[j] > counts[*i] && other.contains(t)
-                    })
-                });
-                if has_unique_term {
-                    return true;
-                }
-            }
-            // Two-term split hop: covers one side of a two-term query that
-            // no other passage covers at all.
-            if q_terms.len() == 2 {
-                let split_term = covered.iter().any(|t| {
-                    !coverage.iter().enumerate().any(|(j, other)| j != *i && other.contains(t))
-                });
-                if split_term {
-                    return true;
-                }
-            }
-            false
-        })
+        .filter(|(i, _)| cov.is_substantive(*i))
         .map(|(_, p)| p)
         .collect()
 }
@@ -146,6 +168,45 @@ fn lexical_coverage(resp: &SearchResponse, query: &str) -> f64 {
 /// Build the deterministic completeness certificate for one already-authorized
 /// response. Pure over `(resp, query, as_of, plan)`: same inputs always yield
 /// the identical certificate regardless of which retrieval path produced them.
+/// Non-temporal topic terms of a query for temporal-evidence relevance
+/// (R2): stemmed query terms minus pure temporal vocabulary (relative time
+/// words, calendar stems, years, number words) and generic event verbs.
+/// What remains is the subject matter the evidence must actually talk
+/// about — "What did Alice finish yesterday?" yields {alic, finish}, so a
+/// zero-overlap passage can never pose as temporal evidence.
+fn temporal_topic_terms(query: &str) -> std::collections::HashSet<String> {
+    const TEMPORAL: &[&str] = &[
+        "yesterday", "today", "tomorrow", "last", "week", "month", "year", "day", "ago", "before", "after",
+        "since", "during", "recent", "recently", "now", "tonight", "morning", "evening", "afternoon", "night",
+    ];
+    const EVENT_VERBS: &[&str] = &["happen", "occur", "did", "done", "do", "take", "took"];
+    // Month stems come from the pipeline's own stemmer — never hand-guessed.
+    let month_stems: std::collections::HashSet<String> = crate::temporal::MONTH_NAMES_FOR_STEM_FILTER
+        .iter()
+        .map(|name| crate::search::stem_token(name))
+        .collect();
+    crate::search::query_terms(query)
+        .into_iter()
+        .filter(|t| {
+            if TEMPORAL.contains(&t.as_str()) || EVENT_VERBS.contains(&t.as_str()) || month_stems.contains(t.as_str()) {
+                return false;
+            }
+            // 4-digit years and pure number words/digits are temporal, not topic.
+            if t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            if t.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            const NUMWORD_STEMS: &[&str] = &[
+                "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                "first", "second", "third",
+            ];
+            !NUMWORD_STEMS.contains(&t.as_str())
+        })
+        .collect()
+}
+
 pub fn build_completeness_certificate(
     resp: &SearchResponse,
     query: &str,
@@ -155,6 +216,10 @@ pub fn build_completeness_certificate(
     let passage_citations: Vec<String> = resp.passages.iter().map(|p| p.citation.clone()).collect();
     let mut obligations = Vec::new();
     let mut temporal_aligned: Option<bool> = None;
+    // Shared substantive-support coverage (R1): one computation backing the
+    // multi-hop corroboration filter, the multipart clause satisfaction
+    // filter and the single-token clause citation filter.
+    let cov = SupportCoverage::compute(resp, query);
 
     // 1. acceptance_verified — always generated. An accepted response is
     // verified by the acceptance pipeline itself; anything else quotes the
@@ -207,8 +272,12 @@ pub fn build_completeness_certificate(
             for (idx, clause_terms) in mp.clauses.iter().enumerate() {
                 let label = format!("clause_{}", idx + 1);
                 let mut covering: Vec<String> = Vec::new();
-                for (p, tokens) in resp.passages.iter().zip(passage_tokens.iter()) {
-                    if clause_terms.iter().all(|t| tokens.contains(t)) {
+                for (i, (p, tokens)) in resp.passages.iter().zip(passage_tokens.iter()).enumerate() {
+                    // R1: a one-token clause (typically the shared actor the
+                    // decomposition could not subtract) is only covered by
+                    // SUBSTANTIVE passages — an isolated actor mention like
+                    // "Alice transferred 6 Mb" is never cited as covering it.
+                    if clause_terms.iter().all(|t| tokens.contains(t)) && (clause_terms.len() >= 2 || cov.is_substantive(i)) {
                         covering.push(p.citation.clone());
                     }
                 }
@@ -229,11 +298,26 @@ pub fn build_completeness_certificate(
     }
 
     // 4. temporal_window — when the query resolves to an explicit or
-    // as_of-relative window. In-window occurred_at evidence satisfies;
-    // exclusively undated evidence is honestly Unknown; anything else Missing.
-    if let Some(window) = crate::temporal::parse_temporal_query_as_of(query, as_of) {
-        let in_window: Vec<String> = resp
+    // as_of-relative window, certified against the EXACT window (R2): the
+    // padded recall window exists for soft ranking, but a certificate
+    // asserting in-window evidence must never count near-boundary padding.
+    // Evidence must also be TOPIC-RELEVANT: a zero-overlap passage ("The
+    // train was delayed.") inside the window is not evidence about the
+    // asked subject and never satisfies — nor crowds out — the obligation.
+    if let Some(window) = crate::temporal::parse_temporal_query_exact_as_of(query, as_of) {
+        let topic_terms = temporal_topic_terms(query);
+        let relevant: Vec<&crate::types::PassageHit> = resp
             .passages
+            .iter()
+            .filter(|p| {
+                if topic_terms.is_empty() {
+                    return true;
+                }
+                let tokens = stemmed_tokens(&p.text);
+                topic_terms.iter().any(|t| tokens.contains(t))
+            })
+            .collect();
+        let in_window: Vec<String> = relevant
             .iter()
             .filter(|p| crate::search::temporal_in_window(&p.occurred_at, &window))
             .map(|p| p.citation.clone())
@@ -245,16 +329,16 @@ pub fn build_completeness_certificate(
                 "temporal_window",
                 ObligationStatus::Satisfied,
                 in_window,
-                format!("passage occurred_at inside window {}..={}", window.start, window.end),
+                format!("relevant passage occurred_at inside exact window {}..={}", window.start, window.end),
             ));
-        } else if !resp.passages.is_empty() && resp.passages.iter().all(|p| p.occurred_at.trim().is_empty()) {
+        } else if !relevant.is_empty() && relevant.iter().all(|p| p.occurred_at.trim().is_empty()) {
             temporal_aligned = None;
             obligations.push(obligation(
                 ObligationKind::TemporalWindow,
                 "temporal_window",
                 ObligationStatus::Unknown,
                 vec![],
-                "returned passages carry no occurred_at date".to_string(),
+                "relevant returned passages carry no occurred_at date".to_string(),
             ));
         } else {
             temporal_aligned = Some(false);
@@ -263,7 +347,7 @@ pub fn build_completeness_certificate(
                 "temporal_window",
                 ObligationStatus::Missing,
                 vec![],
-                format!("no returned passage occurred_at falls inside window {}..={}", window.start, window.end),
+                format!("no relevant passage occurred_at falls inside exact window {}..={}", window.start, window.end),
             ));
         }
     }
@@ -279,7 +363,7 @@ pub fn build_completeness_certificate(
     // independent sources are article-level identities so two revisions of
     // the same document count as one source.
     if req.multi_hop {
-        let qualifying = qualifying_supporting_passages(resp, query);
+        let qualifying = qualifying_supporting_passages(resp, query, &cov);
         let mut sources: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for p in &qualifying {
             let identity = if !p.article_id.is_empty() { p.article_id.as_str() } else { p.revision.as_str() };
@@ -316,12 +400,14 @@ pub fn build_completeness_certificate(
     }
 
     // Open-world enumeration honesty: passage recall can never certify an
-    // exhaustive census. When the query ALSO multi-hops, this is a separate
-    // explicitly-labeled obligation; otherwise it IS the breadth obligation
-    // (backward-compatible label and semantics for pure ListOrCount and
-    // preference+enumeration questions).
+    // exhaustive census. Whenever the query enumerates this obligation is
+    // explicitly labeled `open_world_enumeration` — including pure
+    // ListOrCount and preference+enumeration questions, since the open-world
+    // census honesty (not source breadth) is exactly what it certifies.
+    // `multi_source_breadth` remains the label for multi-hop corroboration
+    // without enumeration.
     if req.enumeration {
-        let label = if req.multi_hop { "open_world_enumeration" } else { "multi_source_breadth" };
+        let label = "open_world_enumeration";
         if resp.passages.is_empty() {
             obligations.push(obligation(
                 ObligationKind::MultiSourceBreadth,
@@ -526,7 +612,7 @@ mod tests {
             hit(2, "r2", "Alice enjoys climbing.", ""),
         ]);
         let cert = build_completeness_certificate(&r, "what activities does Alice enjoy", "2026-01-10", &plan(crate::search::plan::QueryIntent::ListOrCount));
-        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "open_world_enumeration");
         assert_eq!(ob.status, ObligationStatus::Unknown);
         assert!(ob.detail.contains("open_world_enumeration"), "{:?}", ob.detail);
         assert_ne!(cert.status, CompletenessStatus::Complete, "open-world list/count never certifies complete");
@@ -674,9 +760,134 @@ mod tests {
             hit(2, "r2", "Alice enjoys climbing.", ""),
         ]);
         let cert = build_completeness_certificate(&r, "What are Alice's favorite hobbies?", "2026-01-10", &plan(crate::search::plan::QueryIntent::PreferenceInference));
-        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "open_world_enumeration");
         assert_eq!(ob.status, ObligationStatus::Unknown, "open-world enumeration honesty: {ob:?}");
         assert_ne!(cert.status, CompletenessStatus::Complete);
+    }
+
+    #[test]
+    fn r1_isolated_actor_backfill_never_satisfies_one_token_clause() {
+        // Exact R1 reproduction: multipart decomposition of "What do both
+        // Alice and Bob enjoy?" yields a 1-token actor clause. The isolated
+        // actor mention in Article B must bypass NOTHING — never cited in
+        // clause_1, never corroborating multi_source_breadth.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice and Bob both enjoy painting and poetry.", ""),
+            hit_article(2, "r2", "a2", "Alice transferred 6 Mb while testing the planned rollout.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "What do both Alice and Bob enjoy?", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let breadth = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(breadth.status, ObligationStatus::Unknown, "backfill never corroborates: {breadth:?}");
+        assert!(!breadth.supporting_citations.iter().any(|c| c.contains("r2")), "article B never in breadth citations: {:?}", breadth.supporting_citations);
+        for ob in cert.obligations.iter().filter(|o| o.kind == ObligationKind::ClauseCoverage) {
+            assert!(!ob.supporting_citations.iter().any(|c| c.contains("r2")), "article B never cited in {}: {:?}", ob.label, ob.supporting_citations);
+        }
+        assert_eq!(cert.status, CompletenessStatus::Partial, "never complete: {cert:?}");
+
+        // Control: a genuine two-article split where each side carries real
+        // query content corroborates and completes.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice enjoys painting.", ""),
+            hit_article(2, "r2", "a2", "Bob enjoys painting.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "What do both Alice and Bob enjoy?", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let breadth = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(breadth.status, ObligationStatus::Satisfied, "genuine split corroborates: {breadth:?}");
+        assert_eq!(cert.status, CompletenessStatus::Complete, "{cert:?}");
+
+        // Control: the two-hop adoption/settlement split stays satisfied.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice adopted the dog in March.", ""),
+            hit_article(2, "r2", "a2", "The dog settled into the apartment.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "Who adopted the dog and where did it settle?", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let breadth = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(breadth.status, ObligationStatus::Satisfied, "{breadth:?}");
+        assert_eq!(cert.status, CompletenessStatus::Complete, "{cert:?}");
+    }
+
+    #[test]
+    fn r2_exact_window_and_topic_relevance() {
+        // Exact R2 reproduction: the in-window but zero-overlap train
+        // passage is not evidence about Alice finishing anything, and the
+        // relevant Alice passage is OUTSIDE the exact yesterday window —
+        // Missing, never Complete.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice finished the database migration yesterday.", "2025-06-15"),
+            hit_article(2, "r2", "a2", "The train was delayed.", "2026-01-10"),
+        ]);
+        let cert = build_completeness_certificate(&r, "What did Alice finish yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Missing, "out-of-window relevant evidence is Missing: {temporal:?}");
+        assert_ne!(cert.status, CompletenessStatus::Complete);
+
+        // The train passage dated exactly inside the window STILL does not
+        // satisfy — zero topic overlap with {alic, finish}.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice finished the database migration yesterday.", "2025-06-15"),
+            hit_article(2, "r2", "a2", "The train was delayed.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, "What did Alice finish yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Missing, "irrelevant in-window passage never satisfies: {temporal:?}");
+
+        // Both passages inside the exact window: only the RELEVANT one is
+        // cited — the train never rides the certificate.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice finished the database migration.", "2026-01-09"),
+            hit_article(2, "r2", "a2", "The train was delayed.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, "What did Alice finish yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Satisfied, "{temporal:?}");
+        assert!(temporal.supporting_citations.iter().any(|c| c.contains("r1")), "relevant passage cited: {:?}", temporal.supporting_citations);
+        assert!(!temporal.supporting_citations.iter().any(|c| c.contains("r2")), "irrelevant passage never cited: {:?}", temporal.supporting_citations);
+        assert_eq!(cert.dimensions.temporal_aligned, Some(true));
+
+        // Padded-window regression guard: BEFORE R2 the Alice passage dated
+        // 2026-01-10 (inside padding, outside exact) would falsely satisfy.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice finished the database migration.", "2026-01-10"),
+        ]);
+        let cert = build_completeness_certificate(&r, "What did Alice finish yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Missing, "padded-boundary evidence never satisfies the exact window: {temporal:?}");
+
+        // Topic-free control: "what happened yesterday" has no topic terms,
+        // so any in-window passage satisfies exactly as before.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "The train was delayed.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, "what happened yesterday", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Satisfied, "topic-free temporal query unaffected: {temporal:?}");
+    }
+
+    #[test]
+    fn r3_polite_and_imperative_enumeration_never_complete() {
+        for query in [
+            "Please list Alice's favorite hobbies",
+            "Could you list Alice's hobbies?",
+            "Can you please list all hobbies of Alice?",
+            "Give me a list of Alice's favorite hobbies",
+            "Please enumerate Alice's hobbies",
+        ] {
+            let r = resp("ok", vec![
+                hit(1, "r1", "Alice enjoys violin and painting.", "2025-06-15"),
+            ]);
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::PreferenceInference));
+            assert_ne!(cert.status, CompletenessStatus::Complete, "{query} never complete: {cert:?}");
+            let has_open_world = cert.obligations.iter().any(|o| o.detail.contains("open_world_enumeration") && matches!(o.status, ObligationStatus::Unknown | ObligationStatus::Missing));
+            assert!(has_open_world, "{query} carries open-world enumeration honesty: {cert:?}");
+        }
+        // Negative control: the noun "list" in a plain lookup is no
+        // enumeration — complete when everything else is satisfied.
+        let r = resp("ok", vec![
+            hit(1, "r1", "Alice left the shopping list on the kitchen counter.", "2025-06-15"),
+        ]);
+        let cert = build_completeness_certificate(&r, "Where did Alice leave the shopping list?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let has_enum_obligation = cert.obligations.iter().any(|o| o.kind == ObligationKind::MultiSourceBreadth);
+        assert!(!has_enum_obligation, "plain lookup carries no enumeration obligation: {cert:?}");
     }
 
     #[test]
@@ -707,7 +918,7 @@ mod tests {
                 hit(1, "r1", "Alice enjoys violin and painting.", "2025-06-15"),
             ]);
             let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::ListOrCount));
-            let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+            let ob = find(&cert, ObligationKind::MultiSourceBreadth, "open_world_enumeration");
             assert_eq!(ob.status, ObligationStatus::Unknown, "{query}: {ob:?}");
             assert!(ob.detail.contains("open_world_enumeration"), "{query}: {ob:?}");
             assert_ne!(cert.status, CompletenessStatus::Complete, "{query} never complete: {cert:?}");

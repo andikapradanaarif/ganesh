@@ -130,10 +130,6 @@ fn normalize_unit(unit: &str) -> String {
     }
 }
 
-/// 2^53 — the largest exactly representable consecutive integer in f64.
-/// Sums at or beyond this magnitude silently round integer operands.
-const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
-
 /// Parse a strict finite numeric measurement: either `<number> <unit>` with
 /// exactly one whitespace-separated alphabetic unit token, or a currency
 /// symbol directly attached to the number (`$5`, `€1.5`, `£10`). Explicitly
@@ -142,25 +138,28 @@ const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
 /// (`v1.2.3` is not numeric; `1.2.3` is not a finite single-decimal number),
 /// unitless bare numbers, and non-finite parses. Returns `(value, normalized
 /// unit)`.
-pub(crate) fn parse_measurement(text: &str) -> Option<(f64, String)> {
+/// Strict decimal structure shared by the f64 and exact-i128 paths: the
+/// validated digit body (sign stripped, at most one decimal point, at least
+/// one digit — nothing else). Rejects scientific notation, hex, inf/nan
+/// spellings, multiple dots and date dashes structurally.
+fn strict_digit_body(token: &str) -> Option<&str> {
+    let body = token.strip_prefix('-').unwrap_or(token);
+    if body.is_empty() || body.matches('.').count() > 1 {
+        return None;
+    }
+    if !body.chars().all(|c| c.is_ascii_digit() || c == '.') || !body.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(body)
+}
+
+/// The decomposed strict measurement: sign, digit body and normalized unit.
+/// Shared by the f64 path (`parse_measurement`) and the exact fixed-point
+/// accumulation path so the two can never disagree on what even IS a number.
+fn measurement_parts(text: &str) -> Option<(bool, String, String)> {
     let t = text.trim();
     if t.is_empty() {
         return None;
-    }
-    // Strict numeric token: optional sign, digits with at most one decimal
-    // point, at least one digit — nothing else. This rejects scientific
-    // notation, hex, "inf"/"nan" spellings, multiple dots and date dashes
-    // structurally.
-    fn strict_number(token: &str) -> Option<f64> {
-        let body = token.strip_prefix('-').unwrap_or(token);
-        if body.is_empty() || body.matches('.').count() > 1 {
-            return None;
-        }
-        if !body.chars().all(|c| c.is_ascii_digit() || c == '.') || !body.chars().any(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let v: f64 = token.parse().ok()?;
-        if v.is_finite() { Some(v) } else { None }
     }
     // Attached currency symbol form: <$|€|£><number>, with one optional
     // leading minus BEFORE the symbol (`-$5`). The number after the symbol
@@ -172,10 +171,8 @@ pub(crate) fn parse_measurement(text: &str) -> Option<(f64, String)> {
     };
     for symbol in ["$", "€", "£"] {
         if let Some(rest) = unsigned.strip_prefix(symbol) {
-            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                if let Some(v) = strict_number(rest) {
-                    return Some((if negative { -v } else { v }, normalize_unit(symbol)));
-                }
+            if strict_digit_body(rest).is_some() {
+                return Some((negative, rest.to_string(), normalize_unit(symbol)));
             }
             return None;
         }
@@ -187,12 +184,101 @@ pub(crate) fn parse_measurement(text: &str) -> Option<(f64, String)> {
     if parts.len() != 2 {
         return None;
     }
-    let v = strict_number(parts[0])?;
+    strict_digit_body(parts[0])?;
     let unit = parts[1];
     if unit.is_empty() || !unit.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    Some((v, normalize_unit(unit)))
+    let negative = parts[0].starts_with('-');
+    let body = strict_digit_body(parts[0])?.to_string();
+    Some((negative, body, normalize_unit(unit)))
+}
+
+pub(crate) fn parse_measurement(text: &str) -> Option<(f64, String)> {
+    let (negative, body, unit) = measurement_parts(text)?;
+    let signed = if negative { format!("-{body}") } else { body };
+    let v: f64 = signed.parse().ok()?;
+    if v.is_finite() { Some((v, unit)) } else { None }
+}
+
+/// Exact fixed-point decimal: `mantissa / 10^scale` with the sign folded
+/// into the mantissa. i128 holds every decimal a strict f64 measurement can
+/// carry in practice; anything wider fails closed as precision loss rather
+/// than rounding silently.
+#[derive(Debug, Clone, Copy)]
+struct ExactDecimal {
+    mantissa: i128,
+    scale: u32,
+}
+
+fn parse_exact_decimal(negative: bool, body: &str) -> Option<ExactDecimal> {
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (body, ""),
+    };
+    let digits = format!("{int_part}{frac_part}");
+    let mantissa: i128 = digits.parse().ok()?;
+    Some(ExactDecimal {
+        mantissa: if negative { -mantissa } else { mantissa },
+        scale: frac_part.len() as u32,
+    })
+}
+
+/// Outcome of exact fixed-point accumulation: either exact f64-emittable
+/// values or an honest precision-loss failure — never a silently rounded
+/// total.
+enum ExactOutcome {
+    Exact { sum: f64, min: f64, max: f64 },
+    PrecisionLoss,
+}
+
+/// Exact i128 fixed-point accumulation over strict-decimal measurement
+/// operands (R4). Aligns every operand to the maximum fractional scale,
+/// accumulates with checked arithmetic, and verifies the FINAL emitted
+/// values are exactly representable in f64 — so cancellation across the
+/// 2^53 boundary (2^53-1 + 2 - (2^53-2)) yields exactly 3.0 instead of the
+/// rounded f64 accumulation 2.0, while a genuinely unrepresentable final
+/// total fails closed instead of pretending precision.
+fn exact_decimal_summary(parsed: &[(bool, String, String)]) -> ExactOutcome {
+    let mut exacts = Vec::with_capacity(parsed.len());
+    for (negative, body, _) in parsed {
+        match parse_exact_decimal(*negative, body) {
+            Some(d) => exacts.push(d),
+            None => return ExactOutcome::PrecisionLoss,
+        }
+    }
+    let max_scale = exacts.iter().map(|d| d.scale).max().unwrap_or(0);
+    let mut aligned = Vec::with_capacity(exacts.len());
+    for d in &exacts {
+        let diff = max_scale - d.scale;
+        let Some(pow) = 10i128.checked_pow(diff) else { return ExactOutcome::PrecisionLoss };
+        let Some(m) = d.mantissa.checked_mul(pow) else { return ExactOutcome::PrecisionLoss };
+        aligned.push(m);
+    }
+    let mut sum_i128: i128 = 0;
+    for m in &aligned {
+        let Some(s) = sum_i128.checked_add(*m) else { return ExactOutcome::PrecisionLoss };
+        sum_i128 = s;
+    }
+    let min_i128 = *aligned.iter().min().expect("non-empty operands");
+    let max_i128 = *aligned.iter().max().expect("non-empty operands");
+    // f64 exactness of the final emitted values: at or beyond 2^53 integer
+    // values round silently, and a non-finite conversion is worse than no
+    // number at all.
+    let limit = 1u128 << 53;
+    let divisor = 10f64.powi(max_scale as i32);
+    if max_scale == 0 {
+        if sum_i128.unsigned_abs() >= limit || min_i128.unsigned_abs() >= limit || max_i128.unsigned_abs() >= limit {
+            return ExactOutcome::PrecisionLoss;
+        }
+    } else if sum_i128.unsigned_abs() >= limit || !(sum_i128 as f64 / divisor).is_finite() {
+        return ExactOutcome::PrecisionLoss;
+    }
+    ExactOutcome::Exact {
+        sum: sum_i128 as f64 / divisor,
+        min: min_i128 as f64 / divisor,
+        max: max_i128 as f64 / divisor,
+    }
 }
 
 /// THE shared scope-lane rule for logical fact identity, used identically
@@ -205,19 +291,16 @@ pub(crate) fn read_scope_lane<'a>(read_scope: &str, fact_scope: &'a str) -> &'a 
     if read_scope.is_empty() { fact_scope } else { "" }
 }
 
-/// Owned form of the logical group identity, for cross-call-site key sets.
-pub(crate) type GroupIdentity = (String, String, String, String, String);
+/// Borrowed logical group identity `(project, subject_entity_id,
+/// scope_lane, predicate, fact_semantics)` — zero-allocation key shared by
+/// the grouping map, the dense-overflow set and the degraded-group set.
+pub(crate) type GroupKey<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 
-/// Compute the logical group identity of one fact row under a read scope:
-/// `(project, subject_entity_id, scope_lane, predicate, fact_semantics)`.
-pub(crate) fn group_identity(project: &str, subject_entity_id: &str, read_scope: &str, fact_scope: &str, predicate: &str, semantics: &str) -> GroupIdentity {
-    (
-        project.to_string(),
-        subject_entity_id.to_string(),
-        read_scope_lane(read_scope, fact_scope).to_string(),
-        predicate.to_string(),
-        semantics.to_string(),
-    )
+/// Compute the borrowed logical group identity of one fact row under a
+/// read scope. Pure borrowing — the lane either aliases the fact's scope
+/// or is the empty static string.
+pub(crate) fn group_key<'a>(project: &'a str, subject_entity_id: &'a str, read_scope: &str, fact_scope: &'a str, predicate: &'a str, semantics: &'a str) -> GroupKey<'a> {
+    (project, subject_entity_id, read_scope_lane(read_scope, fact_scope), predicate, semantics)
 }
 
 /// One borrowed already-resolved operand: zero-copy view over the caller-
@@ -256,8 +339,8 @@ pub(crate) fn build_aggregation_report<'a>(
     candidates: Vec<OperandRef<'a>>,
     resolution_completeness: ResolutionCompleteness,
     read_scope: &str,
-    recall_overflow_groups: &std::collections::HashSet<GroupIdentity>,
-    degraded_groups: &std::collections::HashSet<GroupIdentity>,
+    recall_overflow_groups: &std::collections::HashSet<GroupKey<'a>>,
+    degraded_groups: &std::collections::HashSet<GroupKey<'a>>,
 ) -> AdvisoryAggregationReport {
     let resolution_incomplete = resolution_completeness != ResolutionCompleteness::Complete;
     // Exact deduplication by fact_id — one operand per surviving effective
@@ -315,13 +398,7 @@ pub(crate) fn build_aggregation_report<'a>(
         // row is degraded OR the truth pass marked this logical group as
         // degraded through rows that did not match this query (a degrading
         // dependency chain touching the slot at all fails it closed).
-        let identity: GroupIdentity = (
-            project.to_string(),
-            subject_entity_id.to_string(),
-            scope_lane.to_string(),
-            predicate.to_string(),
-            semantics.to_string(),
-        );
+        let identity: GroupKey = (project, subject_entity_id, scope_lane, predicate, semantics);
         let degraded_present = members_degraded || degraded_groups.contains(&identity);
         let conflicts_present = members_conflicted;
         // Dense-recall overflow: the lexical/entity/scored membership is
@@ -359,39 +436,51 @@ pub(crate) fn build_aggregation_report<'a>(
                 caveats.push("non_additive_semantics".to_string());
                 None
             } else {
-                let parsed: Vec<Option<(f64, String)>> = members.iter().map(|c| parse_measurement(c.object_text)).collect();
+                let parsed: Vec<Option<(bool, String, String)>> = members.iter().map(|c| measurement_parts(c.object_text)).collect();
                 if parsed.iter().any(|p| p.is_none()) {
                     caveats.push("non_numeric_operands".to_string());
                     None
                 } else {
-                    let parsed: Vec<(f64, String)> = parsed.into_iter().map(|p| p.expect("checked")).collect();
-                    let unit = parsed[0].1.clone();
-                    if parsed.iter().any(|(_, u)| u != &unit) {
+                    let parsed: Vec<(bool, String, String)> = parsed.into_iter().map(|p| p.expect("checked")).collect();
+                    let unit = parsed[0].2.clone();
+                    if parsed.iter().any(|(_, _, u)| u != &unit) {
                         caveats.push("mixed_units".to_string());
                         None
                     } else {
-                        let values: Vec<f64> = parsed.iter().map(|(v, _)| *v).collect();
-                        let sum: f64 = values.iter().sum();
-                        if !sum.is_finite() {
-                            // Never emit f64::INFINITY into JSON: finite operands
-                            // can still overflow in sum, and an infinite advisory
-                            // number is worse than no number at all.
+                        // f64 first ONLY to detect true overflow — finite
+                        // operands can still sum to infinity, and an infinite
+                        // advisory number must never reach JSON.
+                        // measurement_parts already validated structure for
+                        // every operand, so parse_measurement can only fail
+                        // on a non-finite magnitude — which IS infinite for
+                        // the overflow detection it feeds.
+                        let values: Vec<f64> = members
+                            .iter()
+                            .map(|c| parse_measurement(c.object_text).map(|(v, _)| v).unwrap_or(f64::INFINITY))
+                            .collect();
+                        let f64_sum: f64 = values.iter().sum();
+                        if !f64_sum.is_finite() {
                             caveats.push("numeric_overflow".to_string());
                             None
-                        } else if values.iter().any(|v| v.abs() >= MAX_EXACT_F64_INT) || sum.abs() >= MAX_EXACT_F64_INT {
-                            // At or beyond 2^53 integer addition silently rounds
-                            // (2^53 + 1 == 2^53 in f64) — never emit a total at
-                            // the rounding boundary.
-                            caveats.push("numeric_precision_loss".to_string());
-                            None
                         } else {
-                            Some(NumericSummary {
-                                unit,
-                                count: values.len(),
-                                sum,
-                                min: values.iter().cloned().fold(f64::INFINITY, f64::min),
-                                max: values.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                            })
+                            // R4 exact fixed-point accumulation: integer
+                            // cancellation at the 2^53 boundary is exact in
+                            // i128 (2^53-1 + 2 - (2^53-2) == 3, never the
+                            // rounded f64 2.0); anything that overflows the
+                            // exact path fails closed as precision loss.
+                            match exact_decimal_summary(&parsed) {
+                                ExactOutcome::Exact { sum, min, max } => Some(NumericSummary {
+                                    unit,
+                                    count: values.len(),
+                                    sum,
+                                    min,
+                                    max,
+                                }),
+                                ExactOutcome::PrecisionLoss => {
+                                    caveats.push("numeric_precision_loss".to_string());
+                                    None
+                                }
+                            }
                         }
                     }
                 }
@@ -519,7 +608,7 @@ mod tests {
 
     fn report_of(owned: &[Owned]) -> AdvisoryAggregationReport {
         let refs: Vec<OperandRef> = owned.iter().map(oref).collect();
-        let empty: std::collections::HashSet<GroupIdentity> = std::collections::HashSet::new();
+        let empty: std::collections::HashSet<GroupKey> = std::collections::HashSet::new();
         build_aggregation_report(refs, ResolutionCompleteness::Complete, "", &empty, &empty)
     }
 
@@ -637,6 +726,45 @@ mod tests {
     }
 
     #[test]
+    fn exact_decimal_cancellation_across_precision_boundary() {
+        // R4 exact reproduction: integer cancellation straddling the 2^53
+        // boundary must yield the exact total — f64 accumulation rounds
+        // (2^53-1 + 2 - (2^53-2)) to 2.0, exact i128 arithmetic yields 3.0.
+        let owned = vec![
+            mk("f1", "9007199254740991 hours", "2025-03-01", "active", vec!["c1"]),
+            mk("f2", "2 hours", "2025-04-01", "active", vec!["c2"]),
+            mk("f3", "-9007199254740990 hours", "2025-05-01", "active", vec!["c3"]),
+        ];
+        let report = report_of(&owned);
+        let g = &report.groups[0];
+        let summary = g.numeric_summary.clone().expect("exact cancellation summarizes: {g:?}");
+        assert!((summary.sum - 3.0).abs() < 1e-12, "exact sum 3.0, never the rounded 2.0: {summary:?}");
+        assert!((summary.min - (-9007199254740990.0)).abs() < 1e-3, "{summary:?}");
+        assert!((summary.max - 9007199254740991.0).abs() < 1e-3, "{summary:?}");
+        assert!(!g.caveats.iter().any(|c| c == "numeric_precision_loss"), "{:?}", g.caveats);
+
+        // Decimal cancellation control: fractional scale alignment is exact.
+        let owned = vec![
+            mk("f1", "9007199254740990 hours", "2025-03-01", "active", vec!["c1"]),
+            mk("f2", "0.25 hours", "2025-04-01", "active", vec!["c2"]),
+            mk("f3", "-9007199254740990 hours", "2025-05-01", "active", vec!["c3"]),
+        ];
+        let summary = report_of(&owned).groups[0].numeric_summary.clone().expect("decimal cancellation summarizes");
+        assert!((summary.sum - 0.25).abs() < 1e-12, "exact 0.25: {summary:?}");
+
+        // Final precision-loss control: the final total 2^53+1 is genuinely
+        // unrepresentable — fail closed, never emit the rounded value.
+        let owned = vec![
+            mk("f1", "9007199254740991 hours", "2025-03-01", "active", vec!["c1"]),
+            mk("f2", "2 hours", "2025-04-01", "active", vec!["c2"]),
+        ];
+        let report = report_of(&owned);
+        let g = &report.groups[0];
+        assert!(g.numeric_summary.is_none(), "2^53+1 final total must never emit");
+        assert!(g.caveats.iter().any(|c| c == "numeric_precision_loss"), "{:?}", g.caveats);
+    }
+
+    #[test]
     fn numeric_sum_overflow_is_honest() {
         // Each operand is finite (f64::MAX prints as a 309-digit integer, a
         // strict decimal), yet their sum is infinite — never emit
@@ -748,7 +876,7 @@ mod tests {
             mk("f2", "2 hours", "2025-04-01", "active", vec!["c2"]),
         ];
         let refs: Vec<OperandRef> = owned.iter().map(oref).collect();
-        let empty: std::collections::HashSet<GroupIdentity> = std::collections::HashSet::new();
+        let empty: std::collections::HashSet<GroupKey> = std::collections::HashSet::new();
         let report = build_aggregation_report(refs, ResolutionCompleteness::DepthExceeded, "", &empty, &empty);
         assert_eq!(report.resolution_completeness, "depth_exceeded");
         assert!(report.caveats.iter().any(|c| c == "resolution_incomplete"));
@@ -762,7 +890,7 @@ mod tests {
         // fails closed even with zero degraded MEMBERS.
         let refs: Vec<OperandRef> = owned.iter().map(oref).collect();
         let mut degraded = std::collections::HashSet::new();
-        degraded.insert(group_identity("alpha", "ent-alice", "", "", "trained_for", "episode"));
+        degraded.insert(group_key("alpha", "ent-alice", "", "", "trained_for", "episode"));
         let report = build_aggregation_report(refs, ResolutionCompleteness::DepthExceeded, "", &empty, &degraded);
         let g = &report.groups[0];
         assert!(g.degraded_present);
@@ -780,9 +908,9 @@ mod tests {
             mk("f2", "1 hr", "2025-04-01", "active", vec!["c2"]),
         ];
         let refs: Vec<OperandRef> = owned.iter().map(oref).collect();
-        let empty: std::collections::HashSet<GroupIdentity> = std::collections::HashSet::new();
+        let empty: std::collections::HashSet<GroupKey> = std::collections::HashSet::new();
         let mut overflow = std::collections::HashSet::new();
-        overflow.insert(group_identity("alpha", "ent-alice", "", "", "trained_for", "episode"));
+        overflow.insert(group_key("alpha", "ent-alice", "", "", "trained_for", "episode"));
         let report = build_aggregation_report(refs, ResolutionCompleteness::Complete, "", &overflow, &empty);
         let g = &report.groups[0];
         assert!(g.truncated, "recall overflow truncates the group");
@@ -827,7 +955,7 @@ mod tests {
         let mut r1 = oref(&conflicted);
         r1.slot_conflicted = true;
         let refs = vec![r1, oref(&owned2)];
-        let empty: std::collections::HashSet<GroupIdentity> = std::collections::HashSet::new();
+        let empty: std::collections::HashSet<GroupKey> = std::collections::HashSet::new();
         let report = build_aggregation_report(refs, ResolutionCompleteness::Complete, "", &empty, &empty);
         let g = &report.groups[0];
         assert!(g.conflicts_present, "slot conflict surfaces even on active rows");
@@ -929,7 +1057,7 @@ mod tests {
         prod.predicate = "training_duration".into();
         let owned = [staging, prod];
         let refs: Vec<OperandRef> = owned.iter().map(oref).collect();
-        let empty: std::collections::HashSet<GroupIdentity> = std::collections::HashSet::new();
+        let empty: std::collections::HashSet<GroupKey> = std::collections::HashSet::new();
         let report = build_aggregation_report(refs, ResolutionCompleteness::Complete, "prod", &empty, &empty);
         assert_eq!(report.groups.len(), 1, "scoped read merges lanes like slot identity");
     }

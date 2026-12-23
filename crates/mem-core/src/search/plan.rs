@@ -165,6 +165,26 @@ fn structural_enumeration(query: &str, lower: &str) -> bool {
     if multi_quantifier {
         return true;
     }
+    // R3 polite & imperative enumeration: "enumerate" anywhere, or "list"
+    // in an imperative/polite frame — leading position, directly after a
+    // polite/modal/imperative cue ("Please list", "Could you list", "Can
+    // you please list", "I'd like you to list"), or directly before "of"
+    // ("Give me a list of", "Show the list of"). The negative space stays
+    // exact: the noun "list" in "Where did Alice leave the shopping list?"
+    // is preceded by "shopping" and followed by nothing — no cue fires.
+    if toks.iter().any(|t| t == "enumerate") {
+        return true;
+    }
+    for (i, tok) in toks.iter().enumerate() {
+        if tok != "list" {
+            continue;
+        }
+        let imperative_cue = i > 0 && matches!(toks[i - 1].as_str(), "please" | "kindly" | "you" | "to" | "just" | "also" | "and");
+        let of_frame = toks.get(i + 1).is_some_and(|t| t == "of");
+        if imperative_cue || of_frame {
+            return true;
+        }
+    }
     // Present-perfect aggregation: "where has X camped" / "what has X painted".
     if toks.len() >= 4 && matches!(toks[0].as_str(), "where" | "what") && matches!(toks[1].as_str(), "has" | "have") {
         return true;
@@ -669,6 +689,35 @@ mod tests {
         assert!(req.enumeration, "{req:?}");
         let req = evidence_requirements("What are Alice's hobbies?", &plan_query("What are Alice's hobbies?", 10));
         assert!(req.enumeration, "wh + plural noun enumerates: {req:?}");
+    }
+
+    #[test]
+    fn polite_and_imperative_enumeration_cues() {
+        for positive in [
+            "Please list Alice's favorite hobbies",
+            "Could you list Alice's hobbies?",
+            "Can you please list all hobbies of Alice?",
+            "Give me a list of Alice's favorite hobbies",
+            "Please enumerate Alice's hobbies",
+            "I'd like you to list Alice's hobbies",
+            "List Alice's hobbies",
+        ] {
+            let req = evidence_requirements(positive, &plan_query(positive, 10));
+            assert!(req.enumeration, "expected enumeration for {positive:?}");
+        }
+        // Negative space: the bare noun "list" without a polite/modal/
+        // imperative cue or an of-frame is never an enumeration cue. ("Did
+        // you list ...?" DOES fire the "you" cue by design — a conservative
+        // advisory-only false positive the spec accepts for recall.)
+        for negative in [
+            "Where did Alice leave the shopping list?",
+            "What is the list price of the violin?",
+        ] {
+            let req = evidence_requirements(negative, &plan_query(negative, 10));
+            assert!(!req.enumeration, "no enumeration for {negative:?}: {req:?}");
+        }
+        // Routing is untouched: structural_intent never sees these cues.
+        assert_eq!(plan_query("Please list Alice's favorite hobbies", 10).intent, structural_intent("Please list Alice's favorite hobbies"));
     }
 
     #[test]

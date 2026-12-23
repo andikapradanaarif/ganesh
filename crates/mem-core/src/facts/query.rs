@@ -806,7 +806,6 @@ impl FactSearchSnapshot {
             matched_ids.insert(fact_id.as_str());
         }
         let mut candidates: Vec<super::aggregate::OperandRef> = Vec::new();
-        let mut present_groups: std::collections::HashSet<super::aggregate::GroupIdentity> = std::collections::HashSet::new();
         for row in &rows {
             let fact = &facts[row.fact_idx];
             if !matched_ids.contains(fact.fact_id.as_str()) {
@@ -827,9 +826,6 @@ impl FactSearchSnapshot {
             } else {
                 false
             };
-            present_groups.insert(super::aggregate::group_identity(
-                &fact.project, &fact.subject_entity_id, scope, &fact.scope, &fact.predicate, fact.semantics(),
-            ));
             candidates.push(super::aggregate::OperandRef {
                 fact_id: fact.fact_id.as_str(),
                 project: fact.project.as_str(),
@@ -850,23 +846,31 @@ impl FactSearchSnapshot {
         // ONLY beyond the cap proves recall cut inside that logical group,
         // so its operand set may be incomplete and the group fails closed.
         // Unrelated dense neighbors in groups of their own are correctly
-        // ignored (DENSE_RECALL_MIN_SIM pulls loosely related rows).
-        let mut recall_overflow_groups: std::collections::HashSet<super::aggregate::GroupIdentity> = std::collections::HashSet::new();
-        let fact_by_id: std::collections::HashMap<&str, &crate::facts::FactRow> =
-            facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
-        for (fact_id, _) in dense.iter().skip(24) {
-            if matched_ids.contains(fact_id.as_str()) {
-                continue;
-            }
-            if !admissible.contains(fact_id) {
-                continue;
-            }
-            if let Some(fact) = fact_by_id.get(fact_id.as_str()) {
-                let identity = super::aggregate::group_identity(
-                    &fact.project, &fact.subject_entity_id, scope, &fact.scope, &fact.predicate, fact.semantics(),
-                );
-                if present_groups.contains(&identity) {
-                    recall_overflow_groups.insert(identity);
+        // ignored (DENSE_RECALL_MIN_SIM pulls loosely related rows). The
+        // present-group and id-index sets are built ONLY when overflow
+        // rows can exist at all — zero allocation on lexical-only reads.
+        let mut recall_overflow_groups: std::collections::HashSet<super::aggregate::GroupKey> = std::collections::HashSet::new();
+        if dense.len() > 24 {
+            let present_groups: std::collections::HashSet<super::aggregate::GroupKey> = candidates
+                .iter()
+                .map(|c| (c.project, c.subject_entity_id, super::aggregate::read_scope_lane(scope, c.scope), c.predicate, c.fact_semantics))
+                .collect();
+            let fact_by_id: std::collections::HashMap<&str, &crate::facts::FactRow> =
+                facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
+            for (fact_id, _) in dense.iter().skip(24) {
+                if matched_ids.contains(fact_id.as_str()) {
+                    continue;
+                }
+                if !admissible.contains(fact_id) {
+                    continue;
+                }
+                if let Some(fact) = fact_by_id.get(fact_id.as_str()) {
+                    let identity = super::aggregate::group_key(
+                        &fact.project, &fact.subject_entity_id, scope, &fact.scope, &fact.predicate, fact.semantics(),
+                    );
+                    if present_groups.contains(&identity) {
+                        recall_overflow_groups.insert(identity);
+                    }
                 }
             }
         }
@@ -875,11 +879,11 @@ impl FactSearchSnapshot {
         // query — fail closed, while healthy disconnected groups keep their
         // exact summaries even when an unrelated subgraph exhausted the
         // truth-resolution budget.
-        let mut degraded_groups: std::collections::HashSet<super::aggregate::GroupIdentity> = std::collections::HashSet::new();
+        let mut degraded_groups: std::collections::HashSet<super::aggregate::GroupKey> = std::collections::HashSet::new();
         for row in &rows {
             let fact = &facts[row.fact_idx];
             if matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency") || recheck_causes.contains_key(&fact.fact_id) {
-                degraded_groups.insert(super::aggregate::group_identity(
+                degraded_groups.insert(super::aggregate::group_key(
                     &fact.project, &fact.subject_entity_id, scope, &fact.scope, &fact.predicate, fact.semantics(),
                 ));
             }
