@@ -314,6 +314,67 @@ fn t2_write_heals_legacy_merged_row_onto_surviving_measurement() {
     assert_eq!(durable, "1 MW", "durable row healed inside the write transaction");
 }
 
+fn power_spec_single(key: &str, object: &str, valid_from: &str, supports: Vec<FactSupportInput>) -> FactWriteSpec {
+    let mut spec = power_spec(key, object, valid_from, supports);
+    spec.slot_cardinality = "single".into();
+    spec.fact_semantics = "state".into();
+    spec
+}
+
+#[test]
+fn t2_legacy_singleton_healing_conflicts_with_live_milliwatt_row() {
+    // Legacy merged singleton (write-time text "1 mW", assertions P1
+    // "1 mW" + P2 "1 MW"), P1 revoked AFTER a separate live "1 mW" row was
+    // inserted. The surviving evidence projects "1 MW" unambiguously — so
+    // at read time the legacy row must conflict with the same-date live
+    // "1 mW" row, never falsely agree with it through its stale write-time
+    // text. The write-time merge shield (open conflict never mergeable) is
+    // what makes the two-row construction possible at all.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2025-01-01"), "The device drew 1 mW during the morning test.");
+    let (pid1, text1) = passage(&store, "r1");
+    let r1_receipt = upsert_fact(&mut store, &power_spec_single("p1", "1 mW", "2025-01-01", vec![support(&pid1, &text1, "1 mW")])).unwrap();
+    imp(&mut store, entry("r2", "a", "alpha", "2025-01-01"), "The device drew 1 MW during the morning test.");
+    let (pid2, text2) = passage(&store, "r2");
+    let r2_receipt = upsert_fact(&mut store, &power_spec_single("p2", "1 MW", "2025-01-01", vec![support(&pid2, &text2, "1 MW")])).unwrap();
+
+    // Legacy surgery: fold the megawatt assertion onto the milliwatt row.
+    let a2 = crate::facts::write::assertion_id_for("alpha", "p2");
+    store.conn.execute(
+        "UPDATE fact_assertions SET fact_id = ?1 WHERE assertion_id = ?2",
+        rusqlite::params![r1_receipt.fact_id, a2],
+    ).unwrap();
+    for table in ["fact_supports", "fact_idempotency_keys"] {
+        store.conn.execute(
+            &format!("UPDATE {table} SET fact_id = ?1 WHERE fact_id = ?2"),
+            rusqlite::params![r1_receipt.fact_id, r2_receipt.fact_id],
+        ).unwrap();
+    }
+    store.conn.execute("DELETE FROM facts_fts WHERE fact_id = ?1", rusqlite::params![r2_receipt.fact_id]).unwrap();
+    store.conn.execute("DELETE FROM facts WHERE fact_id = ?1", rusqlite::params![r2_receipt.fact_id]).unwrap();
+
+    // While BOTH assertions live, the row is an open measurement conflict —
+    // a fresh "1 mW" write can never merge into it and inserts row M.
+    imp(&mut store, entry("r3", "a", "alpha", "2025-01-01"), "Independent probe: the device drew 1 mW.");
+    let (pid3, text3) = passage(&store, "r3");
+    let m_receipt = upsert_fact(&mut store, &power_spec_single("p3", "1 mW", "2025-01-01", vec![support(&pid3, &text3, "1 mW")])).unwrap();
+    assert_eq!(m_receipt.status, "inserted", "open-conflict row is never a merge target: {m_receipt:?}");
+    assert_ne!(m_receipt.fact_id, r1_receipt.fact_id);
+
+    // Revoke P1: the legacy row's surviving evidence is unambiguously "1 MW".
+    revoke(&store, "r1", "alpha").unwrap();
+
+    let out = fact_search_snapshot(&store, &projects(), "Alice drew_power", "2026-01-15", "", false)
+        .unwrap()
+        .rank_with_options(10, true)
+        .unwrap();
+    assert_eq!(out.status, "conflicting_evidence", "surviving 1 MW vs live 1 mW must conflict: {}", out.status);
+    let legacy = out.facts.iter().find(|f| f.object == "1 MW").unwrap_or_else(|| panic!("legacy row projects 1 MW: {:?}", out.facts.iter().map(|f| &f.object).collect::<Vec<_>>()));
+    assert_eq!(legacy.status, "conflicted", "legacy singleton row is conflicted, never silently agreeing: {legacy:?}");
+    let live = out.facts.iter().find(|f| f.object == "1 mW").expect("live milliwatt row present");
+    assert_eq!(live.status, "conflicted", "live milliwatt row is conflicted: {live:?}");
+}
+
 #[test]
 fn t2_open_measurement_conflict_blocks_merging() {
     // T2 negative control: a legacy row whose surviving assertions STILL

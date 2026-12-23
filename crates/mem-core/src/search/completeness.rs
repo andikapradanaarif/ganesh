@@ -1262,7 +1262,11 @@ mod tests {
             "Please briefly list Alice's favorite hobbies",
         ] {
             let r = resp("ok", vec![hit(1, "r1", "Alice enjoys painting.", "2025-06-15")]);
-            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::ListOrCount));
+            // PreferenceInference intent: the enumeration obligation must
+            // arise from `structural_enumeration` end-to-end — a ListOrCount
+            // router intent would short-circuit the detection this test
+            // exists to pin.
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::PreferenceInference));
             let enumeration = find(&cert, ObligationKind::MultiSourceBreadth, "open_world_enumeration");
             assert!(matches!(enumeration.status, ObligationStatus::Unknown | ObligationStatus::Missing), "T6 enumeration obligation surfaces for {query:?}: {cert:?}");
             assert_ne!(cert.status, CompletenessStatus::Complete, "T6 {query:?} never complete: {cert:?}");
@@ -1282,6 +1286,9 @@ mod tests {
             "Between June 2025 and last weekend",
             "February 31 2025 to March 10 2025",
             "what changed on 2025-02-31",
+            "from 2025-02-32 to 2025-03-10",
+            "from 2025-13-01 to 2025-03-10",
+            "What happened June 30 2025 to June 1 2025?",
         ] {
             let r = resp("ok", vec![hit(1, "r1", "Alice painted the fence.", "2025-06-15")]);
             let cert = build_completeness_certificate(&r, query, "2026-01-10", &p);

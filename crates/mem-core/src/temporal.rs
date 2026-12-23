@@ -59,6 +59,17 @@ fn parse_iso(s: &str) -> Option<(i64, i64, i64)> {
     ))
 }
 
+/// Strict calendar validation for ISO candidates: real month, real day
+/// within the month's actual length, year inside the supported range.
+/// `parse_iso` alone only proves digit shape — "2025-13-01" and
+/// "2025-02-31" parse fine but are not calendar dates.
+fn valid_calendar_iso(cand: &str) -> bool {
+    let Some((y, m, d)) = parse_iso(cand) else { return false };
+    (1900..=2100).contains(&y)
+        && (1..=12).contains(&m)
+        && (1..=i64::from(last_day_of_month(y, m as u32))).contains(&d)
+}
+
 fn fmt_iso(y: i64, m: i64, d: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -874,7 +885,7 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
         if cand.len() == 10
             && cand.as_bytes()[4] == b'-' && cand.as_bytes()[7] == b'-'
             && cand.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() })
-            && parse_iso(cand).is_some()
+            && valid_calendar_iso(cand)
         {
             return Some((cand.to_string(), cand.to_string(), 10, false));
         }
@@ -1057,7 +1068,7 @@ fn starts_with_explicit_date(s: &str) -> bool {
         if cand.len() == 10
             && cand.as_bytes()[4] == b'-' && cand.as_bytes()[7] == b'-'
             && cand.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() })
-            && parse_iso(cand).is_some()
+            && valid_calendar_iso(cand)
         {
             return true;
         }
@@ -1111,14 +1122,16 @@ pub(crate) fn has_invalid_calendar_date(lower: &str) -> bool {
                         let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
                         let after_ok = i + 10 >= bytes.len() || !bytes[i + 10].is_ascii_digit();
                         if before_ok && after_ok {
-                            if let Some((y, m, d)) = parse_iso(cand) {
-                                if (1..=12).contains(&m) && (1..=31).contains(&d) && d > i64::from(last_day_of_month(y, m as u32)) {
+                            // Any in-range-year digit-shaped ISO token that
+                            // fails strict calendar validation is an invalid
+                            // DATE EXPRESSION — "2025-02-32", "2025-13-01",
+                            // "2025-00-10" and "2025-02-31" alike. Years
+                            // outside the supported range are not dates at
+                            // all (version strings), so no opinion.
+                            if let Some((y, _, _)) = parse_iso(cand) {
+                                if (1900..=2100).contains(&y) && !valid_calendar_iso(cand) {
                                     return true;
                                 }
-                            } else {
-                                // Digit-shaped but unparseable as a calendar
-                                // month/day at all (e.g. month 00 or 13) is
-                                // not a date — no opinion.
                             }
                         }
                     }
@@ -1138,24 +1151,23 @@ pub(crate) fn has_invalid_calendar_date(lower: &str) -> bool {
             let daystr: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !daystr.is_empty() && daystr.len() <= 2 {
                 if let Ok(d) = daystr.parse::<u32>() {
-                    if (1..=31).contains(&d) {
-                        let rest = tail.get(daystr.len()..).unwrap_or("").trim_start_matches([',', ' ']);
-                        let yearstr: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                        if yearstr.len() == 4 {
-                            if let Ok(y) = yearstr.parse::<i64>() {
-                                if (1900..=2100).contains(&y) && d > last_day_of_month(y, mm) {
-                                    return true;
-                                }
-                            }
-                        } else {
-                            // Yearless month-day: invalid only when the day
-                            // cannot exist in ANY year — February 29 survives
-                            // (leap years), everything above the month's
-                            // maximum does not.
-                            let max_possible = if mm == 2 { 29 } else { last_day_of_month(2021, mm) };
-                            if d > max_possible {
+                    let rest = tail.get(daystr.len()..).unwrap_or("").trim_start_matches([',', ' ']);
+                    let yearstr: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if yearstr.len() == 4 {
+                        if let Ok(y) = yearstr.parse::<i64>() {
+                            // Day zero is never a real calendar day either.
+                            if (1900..=2100).contains(&y) && (d == 0 || d > last_day_of_month(y, mm)) {
                                 return true;
                             }
+                        }
+                    } else {
+                        // Yearless month-day: invalid only when the day
+                        // cannot exist in ANY year — February 29 survives
+                        // (leap years), everything above the month's
+                        // maximum does not. Day zero never exists.
+                        let max_possible = if mm == 2 { 29 } else { last_day_of_month(2021, mm) };
+                        if d == 0 || d > max_possible {
+                            return true;
                         }
                     }
                 }
@@ -1219,12 +1231,30 @@ fn closed_range_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> ClosedRangePars
     }
     if resolved.is_none() && !half_resolved {
         // Bare "<A> to <B>" — only when <A> is an explicit calendar date.
-        let head = lower.trim_start();
-        if starts_with_explicit_date(head) {
+        // The date need not be sentence-initial: scan for the FIRST
+        // explicit date position so "what happened june 30 2025 to june 1
+        // 2025?" is recognized as a range (an inverted one —
+        // UnresolvedRange) instead of falling back to the first date
+        // alone.
+        let mut bare_start: Option<usize> = None;
+        let mut scan = 0usize;
+        while scan < lower.len() {
+            if starts_with_explicit_date(lower.get(scan..).unwrap_or("")) {
+                bare_start = Some(scan);
+                break;
+            }
+            scan += lower.get(scan..).and_then(|t| t.chars().next()).map_or(1, |c| c.len_utf8());
+        }
+        if let Some(at) = bare_start {
+            let head = lower.get(at..).unwrap_or("");
             if let Some(r) = try_split(head, &["to ", "through "]) {
-                if r.2 == "UNRESOLVED" {
-                    half_resolved = true;
-                } else {
+                // Bare "to" is ordinary language unless BOTH sides are
+                // temporal — unlike the "between"/"from" frames, nothing
+                // else signals range intent. A right side that fails to
+                // parse ("what did alice do on 2025-06-15 to prepare?") is
+                // NotARange and falls through to single-date extraction,
+                // never a false UnresolvedRange.
+                if r.2 != "UNRESOLVED" {
                     resolved = Some(r);
                 }
             }
@@ -1360,6 +1390,36 @@ mod t1_t5_exact_tests {
         assert!(parse("what changed on 2025-02-31").is_none());
         assert!(parse("what happened on February 29 2025").is_none(), "explicit non-leap year");
         assert!(parse("what happened on April 31").is_none(), "invalid in every year");
+    }
+
+    #[test]
+    fn t5_strict_iso_validation_rejects_impossible_months_and_days() {
+        // Strict ISO calendar validation: digit-shaped but impossible
+        // ISO tokens are invalid date expressions — never parsed, never
+        // silently one-sided.
+        assert!(parse("from 2025-02-32 to 2025-03-10").is_none(), "day 32");
+        assert!(parse("from 2025-13-01 to 2025-03-10").is_none(), "month 13");
+        assert!(parse("what changed on 2025-00-10").is_none(), "month 00");
+        assert!(parse("what changed on 2025-02-00").is_none(), "day 00");
+        // Valid ISO dates are unaffected.
+        let w = parse("what changed on 2025-06-15").expect("valid ISO control");
+        assert_eq!(w.start, "2025-06-15");
+        assert_eq!(w.end, "2025-06-15");
+    }
+
+    #[test]
+    fn t5_mid_sentence_inverted_bare_range_is_unresolved() {
+        // The explicit date need not be sentence-initial: the inverted
+        // bare range is UnresolvedRange — never the first date alone.
+        assert!(parse("What happened June 30 2025 to June 1 2025?").is_none());
+        // Bare "to" with a non-temporal right side is ordinary language —
+        // the single date still resolves.
+        let w = parse("what did alice do on 2025-06-15 to prepare").expect("non-temporal right side is not a range");
+        assert_eq!(w.start, "2025-06-15");
+        // Mid-sentence VALID bare ranges resolve end to end.
+        let w2 = parse("what happened June 1 2025 to June 30 2025?").expect("valid mid-sentence bare range");
+        assert_eq!(w2.start, "2025-06-01");
+        assert_eq!(w2.end, "2025-06-30");
     }
 
     #[test]

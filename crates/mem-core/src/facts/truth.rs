@@ -1328,6 +1328,32 @@ fn projection_from_snapshot(
     }
     let mut slot_order: Vec<super::ClaimSlotKey> = singleton_slots.keys().cloned().collect();
     slot_order.sort_unstable();
+    // T2 singleton pre-heal: a legacy merged singleton row whose surviving
+    // assertions (at <= as_of) unambiguously project a different object
+    // text must enter the slot timeline under its SURVIVING measurement
+    // identity. Without this the stale write-time text keys the row — a
+    // revoked-"1 mW" legacy row surviving as "1 MW" would falsely agree
+    // with a live same-date "1 mW" row instead of conflicting with it.
+    // (The full projection loop below re-applies the same healing with
+    // interval refinement; both writes are deterministic and agree.)
+    for slot in &slot_order {
+        for &member in &singleton_slots[slot] {
+            let Some(list) = eligible_map.get(&facts[member].fact_id) else { continue };
+            let mut surviving: Vec<&str> = Vec::new();
+            for (assertion, _) in list {
+                if assertion.valid_from_epoch <= as_of_epoch {
+                    surviving.push(assertion.object_text.as_str());
+                }
+            }
+            let Some(first) = surviving.first() else { continue };
+            let ambiguous = surviving[1..]
+                .iter()
+                .any(|other| super::aggregate::measurement_identity_differs(first, other));
+            if !ambiguous && facts[member].object_text != *first {
+                facts[member].object_text = (*first).to_string();
+            }
+        }
+    }
     // Every fact participating in a recomputed singleton slot is governed
     // by the slot timeline: the recomputation can reopen intervals that
     // write-time supersession closed, so tier reconciliation below must
