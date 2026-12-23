@@ -583,7 +583,17 @@ fn f2_enumerating_queries_never_certify_complete_over_http() {
     assert_ne!(cert["status"], json!("complete"), "{cert}");
     assert!(obligation(&cert, "multi_source_breadth").is_some(), "breadth present: {cert}");
     let enumeration = obligation(&cert, "open_world_enumeration").unwrap_or_else(|| panic!("open-world enumeration obligation present: {cert}"));
-    assert!(enumeration["detail"].as_str().unwrap().contains("open_world_enumeration"), "{enumeration}");
+    // Honestly non-satisfied in every environment: Unknown when passages
+    // return (open-world detail wording, pinned non-vacuously in the unit
+    // tests), Missing when the environment's retrieval abstains entirely —
+    // model-less CI can abstain where a full local pipeline accepts.
+    assert!(
+        matches!(enumeration["status"].as_str().unwrap(), "unknown" | "missing"),
+        "enumeration honestly unsatisfied: {enumeration}"
+    );
+    if enumeration["status"] == json!("unknown") {
+        assert!(enumeration["detail"].as_str().unwrap().contains("open_world_enumeration"), "{enumeration}");
+    }
 
     // Temporal + enumeration + multi-hop: temporal_window AND the explicitly
     // labeled open_world_enumeration obligation. The structural "both" cue
