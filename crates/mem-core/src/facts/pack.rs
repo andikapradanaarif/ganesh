@@ -225,11 +225,36 @@ fn broad_trait_summary_query(query: &str) -> bool {
 /// broad-trait exception, which applies only when no embedder exists, the
 /// query is an explicit trait/summary ask, and NO candidate has any content
 /// overlap at all.
-pub(crate) fn dense_threshold(intent: QueryIntent) -> f64 {
-    match intent {
-        QueryIntent::Single | QueryIntent::Temporal | QueryIntent::CurrentState => 4.2,
-        QueryIntent::ListOrCount | QueryIntent::MultiHop | QueryIntent::PreferenceInference => 3.9,
+/// Scale a raw cosine floor into the dense-score domain (cosine x 6.0).
+/// Bit-exactness note: IEEE multiplication rounds the two frozen defaults
+/// one ulp off the historical literals (0.70*6.0 != 4.2 in f64), so the
+/// calibrated defaults are pinned to the exact constants — any other value
+/// (a foreign model's calibration) scales by multiplication, where the
+/// one-ulp rounding is immaterial because no frozen comparison depends on it.
+fn scaled_floor(cosine: f64) -> f64 {
+    if cosine == 0.70 {
+        return 4.2;
     }
+    if cosine == 0.65 {
+        return 3.9;
+    }
+    cosine * 6.0
+}
+
+/// Pure calibration-driven floor, factored for model-free testing: strict
+/// intents use floor_strict, broad intents floor_broad.
+pub(crate) fn dense_threshold_calibrated(intent: QueryIntent, cal: &crate::model_manifest::EmbedderCalibration) -> f64 {
+    match intent {
+        QueryIntent::Single | QueryIntent::Temporal | QueryIntent::CurrentState => scaled_floor(cal.profile_dense_floor_strict),
+        QueryIntent::ListOrCount | QueryIntent::MultiHop | QueryIntent::PreferenceInference => scaled_floor(cal.profile_dense_floor_broad),
+    }
+}
+
+pub(crate) fn dense_threshold(intent: QueryIntent) -> f64 {
+    // The active embedder manifest carries the floors; the default
+    // calibration reproduces the exact frozen 4.2/3.9 constants, so an
+    // absent mem_model.json is bit-identical to the hardcoded tier table.
+    dense_threshold_calibrated(intent, &crate::embed::active_calibration())
 }
 
 fn floor_passes(
@@ -1159,6 +1184,38 @@ mod tests {
         assert!(out.entity_profiles.is_empty(), "zero filler trivia emitted: {:?}", out.entity_profiles);
         assert_eq!(out.status, "insufficient_context");
         assert!(matches!(packing.gate_decision.as_str(), "gated_out_no_evidence_gap" | "gated_out_empty"), "{}", packing.gate_decision);
+    }
+
+    #[test]
+    fn calibration_wiring_defaults_exact_and_custom_effective() {
+        use crate::model_manifest::EmbedderCalibration;
+        use crate::search::plan::QueryIntent;
+        // Defaults reproduce the exact frozen constants — bit-for-bit, not
+        // the 1-ulp-off multiplication result.
+        let cal = EmbedderCalibration::default();
+        assert_eq!(super::dense_threshold_calibrated(QueryIntent::Single, &cal), 4.2f64);
+        assert_eq!(super::dense_threshold_calibrated(QueryIntent::Temporal, &cal), 4.2f64);
+        assert_eq!(super::dense_threshold_calibrated(QueryIntent::CurrentState, &cal), 4.2f64);
+        assert_eq!(super::dense_threshold_calibrated(QueryIntent::MultiHop, &cal), 3.9f64);
+        assert_eq!(super::dense_threshold_calibrated(QueryIntent::ListOrCount, &cal), 3.9f64);
+        assert_eq!(super::dense_threshold_calibrated(QueryIntent::PreferenceInference, &cal), 3.9f64);
+        assert_eq!(4.2f64.to_bits(), super::dense_threshold_calibrated(QueryIntent::Single, &cal).to_bits(), "exact bit pattern");
+        // The global wiring path agrees with the pure function under the
+        // default (no-manifest) calibration active in tests.
+        assert_eq!(super::dense_threshold(QueryIntent::Single), 4.2f64);
+        assert_eq!(super::dense_threshold(QueryIntent::MultiHop), 3.9f64);
+        // Custom calibration takes effect cleanly — a foreign model's
+        // measured floors rescale both tiers.
+        let custom = EmbedderCalibration {
+            profile_dense_floor_strict: 0.55,
+            profile_dense_floor_broad: 0.40,
+            ..Default::default()
+        };
+        assert!((super::dense_threshold_calibrated(QueryIntent::Single, &custom) - 3.3).abs() < 1e-12);
+        assert!((super::dense_threshold_calibrated(QueryIntent::MultiHop, &custom) - 2.4).abs() < 1e-12);
+        // The scaled comparison boundary behaves correctly at the floor.
+        let strict = super::dense_threshold_calibrated(QueryIntent::Single, &custom);
+        assert!(3.31f64 >= strict && 3.29f64 < strict, "custom floor gates at its own value");
     }
 
     #[test]

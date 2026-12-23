@@ -536,8 +536,22 @@ fn duplicate_match(
     if let Some(newv) = vectors.first() {
         for row in rows {
             let oldv = &vectors[indices[row.object_text.as_str()]];
+            // Defense in depth: cosine-threshold dedup is only meaningful on
+            // validated unit geometry. An invalid vector on either side —
+            // however it slipped past ingestion — must never merge distinct
+            // facts (dot of raw states can exceed the threshold spuriously).
+            // Merge calibration is write-side and deliberately separate from
+            // retrieval floors (default the exact legacy 0.92). The
+            // truncation-erasure guard makes durable collapse impossible:
+            // two lexically different objects whose encodings collide
+            // exactly (they differ only beyond the truncation horizon) can
+            // never merge — their embeddings are identical BY ARTIFACT, not
+            // by meaning. Lexically equal objects still exact-match above.
             if compatible(row)
-                && crate::embed::dot(newv, oldv) >= 0.92
+                && crate::embed::is_valid_unit_vector(newv)
+                && crate::embed::is_valid_unit_vector(oldv)
+                && crate::embed::dot(newv, oldv) >= crate::embed::active_calibration().fact_merge_threshold
+                && crate::embed::doc_inputs_distinct_after_encoding(&row.object_text, &spec.object_text)
                 && !numeric_identity_differs(&row.object_text, &spec.object_text)
             {
                 return Some(row.clone());
@@ -930,10 +944,15 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
             index_of.insert(row.object_text.as_str(), all_texts.len());
             all_texts.push(row.object_text.clone());
         }
-        if let Some(vectors) = cached_object_embeddings(
-            &OBJECT_CACHE, crate::embed::model_hash(), &all_texts, crate::embed::embed_batch,
-        ) {
-            duplicate_target = find_duplicate(&vectors, &index_of);
+        // Short-circuit entirely when no embedder is active: no cache key
+        // computation, no model_hash call, no embedding attempt — semantic
+        // dedup is impossible without vectors, so the work is pure waste.
+        if crate::embed::available() {
+            if let Some(vectors) = cached_object_embeddings(
+                &OBJECT_CACHE, crate::embed::model_hash(), &all_texts, crate::embed::embed_batch,
+            ) {
+                duplicate_target = find_duplicate(&vectors, &index_of);
+            }
         }
     }
     if let Some(existing) = duplicate_target {

@@ -31,6 +31,15 @@ impl Embedder for Mock {
             for (i, b) in h.bytes().take(96).enumerate() {
                 v[i] = (b as f32) / 255.0;
             }
+            // Unit-normalize: production geometry validation only accepts
+            // finite unit vectors; determinism and per-text distinctness are
+            // preserved exactly.
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in v.iter_mut() {
+                    *x /= norm;
+                }
+            }
             v
         }).collect())
     }
