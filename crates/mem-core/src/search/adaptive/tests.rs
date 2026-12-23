@@ -960,7 +960,7 @@ fn resp_with_top1(pid: &str) -> SearchResponse {
     SearchResponse {
         status: "ok".into(), query: "q".into(), passages: vec![passage], confidence: "supported".into(),
         top_margin: None, effective_time: "2026-06-01".into(), qa_margin: None, idf_union_coverage: None,
-        qa_passages: None, abstention_reasons: Vec::new(), execution: None,
+        qa_passages: None, abstention_reasons: Vec::new(), execution: None, completeness: None,
     }
 }
 
@@ -1050,6 +1050,63 @@ fn restart_preserves_generation_independent_prep() {
     probe.set_query_embedding_and_plan(Some(fake_vec.clone()), plan);
     assert!(!probe.needs_query_embedding(), "control: injected prep means no further embedding need");
     assert!(!driver.needs_query_embedding(), "restart preserved the embedding — no redundant off-lock recompute: {:?}", driver.need());
+}
+// ---------------------------------------------------------------
+// F6: the evaluated plan is recorded at finish time — a generation restart
+// that preserves the injected semantic preparation can never leak the
+// stale pre-restart plan into certification when the restarted driver
+// terminates at a lexical tier.
+// ---------------------------------------------------------------
+#[test]
+fn restarted_l0_certifies_structural_plan_not_stale_prep() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-node", "node", "alpha", "Ryan Dahl created Node.js in 2009. Node.js is a JavaScript runtime built on the V8 engine.");
+    imp(&mut store, "r-deno", "deno", "alpha", "Deno is a modern runtime for JavaScript and TypeScript built in Rust.");
+    imp(&mut store, "r-bun", "bun", "alpha", "Bun is a fast all-in-one JavaScript runtime with a bundler and test runner.");
+    store.rebuild_index().expect("rebuild");
+    let cfg = cfg_soft_wide();
+    let query = "Who created Node.js?";
+    let mut driver = AdaptiveDriver::new(query, "2026-06-01", 3, &cfg, ExecutionTier::L4);
+    // Inject a semantic MultiHop preparation plan — the stale-prep trap:
+    // prep survives restart() by design, but certification must follow the
+    // plan the TERMINATING tier evaluated with, not the preparation.
+    let injected = plan::QueryPlan {
+        intent: QueryIntent::MultiHop,
+        expanded_recall: false,
+        intent_weights: plan::IntentWeights::default(),
+    };
+    driver.set_query_embedding_and_plan(None, injected);
+    driver.restart();
+    loop {
+        match driver.need() {
+            AdaptiveNeed::Done => break,
+            _ => {
+                driver.fetch_round(&store, &projects(), "2026-06-01", "").expect("fetch");
+                driver.evaluate_round();
+            }
+        }
+    }
+    let (_resp, trace, evaluated) = driver.take_result_with_plan().expect("driver result with evaluated plan");
+    assert_eq!(trace.tier_executed, ExecutionTier::L0, "fixture terminates at L0: {trace:?}");
+    let structural = plan::plan_query_with_embedding(query, 3, None);
+    assert_eq!(evaluated.intent, structural.intent, "restarted L0 certifies the structural plan, never the stale injected MultiHop prep");
+    assert_ne!(evaluated.intent, QueryIntent::MultiHop, "non-vacuous: the injected plan genuinely differs");
+
+    // A fresh non-restarted L0 run certifies the identical structural plan.
+    let mut fresh = AdaptiveDriver::new(query, "2026-06-01", 3, &cfg, ExecutionTier::L4);
+    loop {
+        match fresh.need() {
+            AdaptiveNeed::Done => break,
+            _ => {
+                fresh.fetch_round(&store, &projects(), "2026-06-01", "").expect("fetch");
+                fresh.evaluate_round();
+            }
+        }
+    }
+    let (_resp2, trace2, evaluated2) = fresh.take_result_with_plan().expect("fresh result with evaluated plan");
+    assert_eq!(trace2.tier_executed, ExecutionTier::L0);
+    assert_eq!(evaluated2.intent, evaluated.intent, "restarted and fresh L0 certify identically");
+    assert_eq!(evaluated2.expanded_recall, evaluated.expanded_recall);
 }
 // ---------------------------------------------------------------
 // R3/H4: claim-relevant L1 corroboration — a grounding fact only

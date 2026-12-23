@@ -404,6 +404,7 @@ async fn search_handler(
     let adaptive = req.adaptive;
     let max_tier = req.max_tier;
     let include_trace = req.include_execution_trace;
+    let include_completeness = req.include_completeness;
     let mut cfg = state.config.clone();
     cfg.include_abstained_passages = req.include_abstained_passages;
     let state2 = Arc::clone(&state);
@@ -432,6 +433,7 @@ async fn search_handler(
             qa_passages: None,
             abstention_reasons: vec![],
             execution: None,
+            completeness: None,
         };
         // Scope resolution and the cache validity token share one short
         // lock: the token must describe exactly the store state the scope
@@ -453,14 +455,14 @@ async fn search_handler(
         // version, query, sorted resolved projects, as_of, scope, top_k and
         // active model identities. Delivery telemetry is outside this
         // boundary (the handler records it identically for hits and misses).
-        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
+        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
         // Optimistic probe only: a miss here is not final (the post-lock
         // recheck below still runs) and must not increment misses — the
         // recheck is the single authoritative counting point per query.
         if let Some(cached) = state2.qcache.get_if_present(&cache_key) {
             return Ok(cached);
         }
-        let out = if adaptive {
+        let (mut out, certify_plan) = if adaptive {
             // M4-B: the adaptive ladder runs in rounds — SQL fetch rounds
             // under the lock, neural evaluation rounds lock-free, with a
             // generation revalidation at every acquisition. A write that
@@ -515,7 +517,7 @@ async fn search_handler(
                         };
                         driver.restart();
                         restarts += 1;
-                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
+                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
                         // A generation-scoped recompute needs its own
                         // authoritative cache check: exactly one counted
                         // lookup per generation actually recomputed.
@@ -542,7 +544,7 @@ async fn search_handler(
                             Some(s) => s.clone(),
                             None => query_scope_of(&query, &mem_core::store::distinct_scopes(&guard)),
                         };
-                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
+                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
                         if let Some(cached) = state2.qcache.get(&cache_key) {
                             return Ok(cached);
                         }
@@ -601,6 +603,14 @@ async fn search_handler(
                                 resp
                             }
                         };
+                        // M4-C: even the degraded fallback is certified when
+                        // the caller opted in — the certificate is a pure
+                        // function of the response and the exact plan the
+                        // fallback itself used.
+                        let mut out = out;
+                        if include_completeness {
+                            out.completeness = Some(mem_core::search::completeness::build_completeness_certificate(&out, &query, &as_of2, &plan));
+                        }
                         // H10: the degraded fallback response is NEVER
                         // inserted into qcache — caching a
                         // concurrent_mutation_fallback would poison normal
@@ -626,9 +636,9 @@ async fn search_handler(
             }
             // Key the cache entry on the generation the response was actually
             // computed from — restarts may have advanced the token.
-            cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
-            let (mut resp, trace) = match driver.take_result() {
-                Some(pair) => pair,
+            cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
+            let (mut resp, trace, certify_plan) = match driver.take_result_with_plan() {
+                Some((resp, trace, plan)) => (resp, trace, Some(plan)),
                 None => (insufficient(&query, &as_of2), mem_core::types::ExecutionTrace {
                     tier_executed: mem_core::types::ExecutionTier::L0,
                     max_tier: Some(cap),
@@ -637,10 +647,14 @@ async fn search_handler(
                     l4_passages_selected: 0,
                     dense_used: false,
                     rerank_used: false,
-                }),
+                }, None),
             };
             resp.execution = Some(trace);
-            resp
+            // The exact plan the terminating tier evaluated with — recorded
+            // inside the driver at finish time, so a generation restart can
+            // never leak the stale pre-restart preparation plan into the
+            // certificate.
+            (resp, certify_plan)
         } else {
             // Embed OUTSIDE the store lock: ONNX inference is the expensive part
             // of the fetch phase and must not serialize against other readers.
@@ -668,7 +682,7 @@ async fn search_handler(
                     (fs, live_token)
                 };
                 token = fetch_token;
-                cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, &state2.model_identities);
+                cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
                 // A concurrent request may already have computed this generation:
                 // a hit here is exact, and costs one hash lookup.
                 if let Some(cached) = state2.qcache.get(&cache_key) {
@@ -723,8 +737,23 @@ async fn search_handler(
                     rerank_used: view_present && rerank_scored,
                 });
             }
-            out
+            (out, Some(query_plan))
         };
+        // M4-C: certify BEFORE the cache boundary so a stored entry is
+        // exactly the certified response its key promises — a hit is then
+        // bit-identical to recomputation including the certificate. Pure
+        // in-memory computation over the already-authorized response: zero
+        // SQLite, zero lock hold. The plan is the one retrieval itself used
+        // whenever it exists; a never-hybrid adaptive narrow query falls
+        // back to the same pure-grammar plan the ladder effectively assumed
+        // (zero inference cost — lexical-capped requests never pay embedding
+        // or centroid costs, S5).
+        if include_completeness {
+            let plan = certify_plan.unwrap_or_else(|| {
+                mem_core::search::plan::plan_query_with_embedding(&query, top_k.clamp(1, 24), None)
+            });
+            out.completeness = Some(mem_core::search::completeness::build_completeness_certificate(&out, &query, &as_of2, &plan));
+        }
         // Cache only when the store did not mutate across the unlocked
         // compute: a response assembled over a mutation boundary belongs to
         // no single generation and must not be cached under either one.

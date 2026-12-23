@@ -39,6 +39,7 @@ pub(crate) fn finish_response(query: &str, hits: Vec<PassageHit>, conflicted: bo
         idf_union_coverage: if dbg_on { Some(idf_dbg) } else { None },
         abstention_reasons: vec![],
         execution: None,
+        completeness: None,
         qa_passages: if dbg_on && !debug.trace.qa_verdicts.is_empty() {
             Some(debug.trace.qa_verdicts.iter().map(|(pid, m, n, bs, span)| serde_json::json!({
                 "passage_id": pid, "margin": m, "null_score": n, "span_score": bs, "span": span,

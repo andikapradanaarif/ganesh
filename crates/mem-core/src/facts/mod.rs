@@ -17,6 +17,7 @@ pub mod lifecycle;
 pub mod profile;
 pub mod query;
 pub mod alerts;
+pub mod aggregate;
 pub mod truth;
 pub mod graph_read;
 pub(crate) mod timeline;
@@ -78,9 +79,16 @@ pub fn normalize_object_text(text: &str) -> String {
 /// into one memory. Unresolved rows fall back to normalized lexical identity,
 /// and only the write path may enrich unresolved rows into resolved ones.
 pub(crate) fn object_identity_key(object_entity_id: Option<&str>, object_text: &str) -> String {
+    // T3 precedence: a resolved entity wins; otherwise a measurement-shaped
+    // object carries its exact canonical measurement identity (so "1 mW"
+    // and "1 MW" are NEVER the same fact while "1.0 mW" and "1 mW" are);
+    // everything else falls back to the normalized literal.
     match object_entity_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => format!("ent:{id}"),
-        None => format!("lit:{}", normalize_object_text(object_text)),
+        None => match aggregate::canonical_measurement_identity(object_text) {
+            Some(mk) => format!("meas:{mk}"),
+            None => format!("lit:{}", normalize_object_text(object_text)),
+        },
     }
 }
 
@@ -283,6 +291,13 @@ pub struct FactSearchResponse {
     /// so existing API consumers see a wire-identical response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_premise_alerts: Vec<StalePremiseAlert>,
+    /// M4-C advisory structured aggregations over the query-matched surviving
+    /// effective facts. Populated only when the request opted in with
+    /// `include_aggregations`; omitted otherwise so default callers keep
+    /// byte-identical wire responses. Always advisory — never a closed-world
+    /// claim, never read-time inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregations: Option<aggregate::AdvisoryAggregationReport>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -315,6 +330,9 @@ pub(crate) struct AssertionRow {
     pub valid_from_epoch: i64,
     pub authority: i64,
     pub tags: Vec<String>,
+    /// The exact object text this assertion's write asserted — immutable
+    /// evidence atoms never rewrite it even when the fact row merges.
+    pub object_text: String,
 }
 
 pub(crate) fn assertion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssertionRow> {
@@ -326,10 +344,11 @@ pub(crate) fn assertion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<As
         valid_from_epoch: row.get(4)?,
         authority: row.get(5)?,
         tags: parse_tags(&row.get::<_, String>(6)?),
+        object_text: row.get(7)?,
     })
 }
 
-pub(crate) const ASSERTION_COLUMNS: &str = "assertion_id, fact_id, object_entity_id, valid_from, valid_from_epoch, authority, tags";
+pub(crate) const ASSERTION_COLUMNS: &str = "assertion_id, fact_id, object_entity_id, valid_from, valid_from_epoch, authority, tags, object_text";
 
 /// Canonical fact row used internally by write, query and lifecycle code.
 /// Keeping the projection in one place prevents SQL column drift without

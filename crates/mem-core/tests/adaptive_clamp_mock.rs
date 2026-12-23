@@ -57,6 +57,27 @@ impl mem_core::models::Reranker for CascadeMockReranker {
     }
 }
 
+/// Dense-disabled embedder: installed strictly AFTER the final rebuild so
+/// dense recall can never short-circuit graph bridge isolation when real
+/// ONNX weights are present on the machine, while import/rebuild keep
+/// genuine embeddings even under MEM_REQUIRE_EMBEDDER=1.
+struct NoDenseEmbedder;
+
+impl mem_core::models::Embedder for NoDenseEmbedder {
+    fn dim(&self) -> usize {
+        0
+    }
+    fn embed_batch(&self, _texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        None
+    }
+    fn embed_query(&self, _query: &str) -> Option<Vec<f32>> {
+        None
+    }
+    fn identity(&self) -> String {
+        "no-dense-embedder-v1".to_string()
+    }
+}
+
 fn entry(revision: &str, article: &str, text: &str) -> ManifestEntry {
     ManifestEntry {
         article_id: article.into(), title: article.into(), pageid: 0, revision: revision.into(),
@@ -161,6 +182,12 @@ fn wide_cascade_weak_bridge_clamped_strong_bridge_enters_head() {
     write_fact(&mut store, FactSpec { key: "f-strong", subject: "Harbor Quartet", predicate: "won_award", object: "Pacific Chamber Prize", object_entity: Some("Pacific Chamber Prize"), pid: &ps, text: &ts, needle: "won the 2025 Pacific Chamber Prize" });
     write_fact(&mut store, FactSpec { key: "f-weak", subject: "Harbor Quartet", predicate: "noted_weather", object: "mild drizzle", object_entity: None, pid: &pw, text: &tw, needle: "mild drizzle near the valley" });
     store.rebuild_index().expect("rebuild");
+    // F12: dense recall must not short-circuit graph bridge isolation — the
+    // bridge passages carry zero query tokens, so with real ONNX weights a
+    // dense scan could pool them independent of the fact graph and the test
+    // would stop proving what it claims to prove. Installed strictly after
+    // the final rebuild so embeddings still write cleanly.
+    mem_core::models::install_embedder(Arc::new(NoDenseEmbedder));
 
     let cfg = RetrievalConfig { include_abstained_passages: true, ..Default::default() };
     let projects = vec!["alpha".to_string(), "public".to_string()];

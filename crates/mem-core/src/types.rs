@@ -201,6 +201,11 @@ pub struct SearchRequest {
     /// shape byte-identical for all existing callers.
     #[serde(default)]
     pub include_execution_trace: bool,
+    /// Opt-in M4-C evidence-obligation certificate: when false the response
+    /// carries no `completeness` field and the wire shape is byte-identical
+    /// to pre-M4-C behavior.
+    #[serde(default)]
+    pub include_completeness: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -269,6 +274,110 @@ pub struct SearchResponse {
     /// so default callers keep byte-identical wire responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionTrace>,
+    /// M4-C evidence-obligation completeness certificate. Populated only
+    /// when the request opted in with `include_completeness`; omitted
+    /// otherwise so default callers keep byte-identical wire responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness: Option<CompletenessCertificate>,
+}
+
+/// M4-C obligation kinds. Every generated obligation is exactly one of
+/// these; the wire renders snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObligationKind {
+    AcceptanceVerified,
+    ConflictFree,
+    ClauseCoverage,
+    TemporalWindow,
+    MultiSourceBreadth,
+}
+
+/// Whether one evidence obligation is met by the returned passages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObligationStatus {
+    Satisfied,
+    Missing,
+    Unknown,
+}
+
+/// Roll-up completeness verdict. `Complete` requires an accepted (`ok`)
+/// response with every generated obligation strictly satisfied. `Partial`
+/// covers accepted responses with missing or unknown obligations,
+/// `conflicting_evidence` responses bearing passages, and soft-abstained
+/// responses with at least one satisfied content obligation. `Insufficient`
+/// covers empty responses and abstained responses with zero satisfied
+/// content obligations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletenessStatus {
+    Complete,
+    Partial,
+    Insufficient,
+}
+
+/// One deterministic evidence obligation with the citations that satisfy
+/// it. `supporting_citations` is always a subset of the response's own
+/// passage citations — the certificate can never point at evidence the
+/// caller did not receive.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceObligation {
+    pub kind: ObligationKind,
+    pub label: String,
+    pub status: ObligationStatus,
+    pub supporting_citations: Vec<String>,
+    pub detail: String,
+}
+
+/// Orthogonal confidence dimensions backing the roll-up verdict.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfidenceDimensions {
+    pub lexical_coverage: f64,
+    pub grounding_ok: bool,
+    /// Some(true/false) when a temporal-window obligation decided alignment
+    /// either way; None when temporal alignment could not be determined
+    /// (undated passages) or no temporal obligation was generated.
+    pub temporal_aligned: Option<bool>,
+    /// "conflicting_evidence" | "abstained" | "consistent".
+    pub consistency: String,
+    pub completeness: CompletenessStatus,
+}
+
+/// The M4-C completeness certificate: a deterministic, purely in-memory
+/// accounting of which evidence obligations the returned passages satisfy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompletenessCertificate {
+    pub status: CompletenessStatus,
+    pub intent: String,
+    pub obligations: Vec<EvidenceObligation>,
+    pub satisfied_count: usize,
+    pub missing_count: usize,
+    pub unknown_count: usize,
+    pub dimensions: ConfidenceDimensions,
+}
+
+impl CompletenessCertificate {
+    /// Structural self-consistency invariant: the counts partition the
+    /// obligation list exactly, per-status counts match the obligations
+    /// themselves, and every supporting citation points at a passage the
+    /// caller actually received (never phantom evidence).
+    pub fn is_consistent(&self, resp: &SearchResponse) -> bool {
+        if self.satisfied_count + self.missing_count + self.unknown_count != self.obligations.len() {
+            return false;
+        }
+        let count = |status: ObligationStatus| self.obligations.iter().filter(|o| o.status == status).count();
+        if count(ObligationStatus::Satisfied) != self.satisfied_count
+            || count(ObligationStatus::Missing) != self.missing_count
+            || count(ObligationStatus::Unknown) != self.unknown_count
+        {
+            return false;
+        }
+        let returned: std::collections::HashSet<&str> = resp.passages.iter().map(|p| p.citation.as_str()).collect();
+        self.obligations
+            .iter()
+            .all(|o| o.supporting_citations.iter().all(|c| returned.contains(c.as_str())))
+    }
 }
 
 /// Current UTC date in ISO YYYY-MM-DD form, computed without external crates.

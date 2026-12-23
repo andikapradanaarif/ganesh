@@ -8,6 +8,7 @@ pub mod plan;
 pub mod recall;
 pub mod select;
 pub(crate) mod multipart;
+pub mod completeness;
 mod select_date;
 mod select_finish;
 mod select_hits;
@@ -266,6 +267,7 @@ pub fn search_full(
             qa_passages: None,
             abstention_reasons: vec![],
             execution: None,
+            completeness: None,
         });
     }
     // One query embedding serves dense recall and semantic intent planning;
@@ -291,6 +293,7 @@ pub fn search_full(
             qa_passages: None,
             abstention_reasons: vec![],
             execution: None,
+            completeness: None,
         }),
     }
 }
@@ -328,6 +331,7 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
             qa_passages: None,
             abstention_reasons: vec![],
             execution: None,
+            completeness: None,
     };
     if terms.is_empty() || !permitted(caller, "public") {
         return Ok((empty, empty_debug(&terms)));

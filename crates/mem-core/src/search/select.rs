@@ -67,6 +67,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             qa_passages: None,
             abstention_reasons: vec![],
             execution: None,
+            completeness: None,
     };
 
     let terms = query_terms(query);
@@ -827,6 +828,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             qa_passages: None,
             abstention_reasons: debug.trace.reasons.clone(),
             execution: None,
+            completeness: None,
         }, debug);
     }
 
