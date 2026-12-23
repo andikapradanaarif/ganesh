@@ -637,8 +637,8 @@ async fn search_handler(
             // Key the cache entry on the generation the response was actually
             // computed from — restarts may have advanced the token.
             cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
-            let (mut resp, trace) = match driver.take_result() {
-                Some(pair) => pair,
+            let (mut resp, trace, certify_plan) = match driver.take_result_with_plan() {
+                Some((resp, trace, plan)) => (resp, trace, Some(plan)),
                 None => (insufficient(&query, &as_of2), mem_core::types::ExecutionTrace {
                     tier_executed: mem_core::types::ExecutionTier::L0,
                     max_tier: Some(cap),
@@ -647,13 +647,13 @@ async fn search_handler(
                     l4_passages_selected: 0,
                     dense_used: false,
                     rerank_used: false,
-                }),
+                }, None),
             };
             resp.execution = Some(trace);
-            // The plan retrieval actually used, when the ladder reached the
-            // hybrid tier — the certificate certifies against the same intent
-            // understanding retrieval had, never a second opinion.
-            let certify_plan = prep.map(|(_, p)| p);
+            // The exact plan the terminating tier evaluated with — recorded
+            // inside the driver at finish time, so a generation restart can
+            // never leak the stale pre-restart preparation plan into the
+            // certificate.
             (resp, certify_plan)
         } else {
             // Embed OUTSIDE the store lock: ONNX inference is the expensive part

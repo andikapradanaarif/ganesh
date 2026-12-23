@@ -344,7 +344,7 @@ fn rest_mcp_parity_and_malformed_surfacing() {
         assert_eq!(st, 200, "{rest_body}");
         let wire = mcp_call(&mut stdin, &mut lines, if adaptive { 2 } else { 1 }, "search_context", args.clone());
         let mcp_body = mcp_payload(&wire);
-        assert_eq!(mcp_body, rest_body, "REST=MCP byte parity (adaptive={adaptive})");
+        assert_eq!(mcp_body, rest_body, "REST=MCP semantic JSON parity — parsed serde_json::Value equality, not raw-byte field order (adaptive={adaptive})");
         assert!(mcp_body.get("completeness").is_some());
     }
 
@@ -358,7 +358,7 @@ fn rest_mcp_parity_and_malformed_surfacing() {
     assert_eq!(st, 200, "{rest_body}");
     let wire = mcp_call(&mut stdin, &mut lines, 3, "search_facts", args.clone());
     let mcp_body = mcp_payload(&wire);
-    assert_eq!(mcp_body, rest_body, "REST=MCP byte parity for search_facts");
+    assert_eq!(mcp_body, rest_body, "REST=MCP semantic JSON parity for search_facts (parsed Value equality)");
     assert!(mcp_body.get("aggregations").is_some());
 
     // Malformed types surface as MCP tool errors carrying the REST 4xx —
@@ -524,4 +524,76 @@ fn production_lexical_coverage_and_intent_honesty() {
     assert_eq!(acceptance["status"], json!("missing"), "{acceptance}");
     assert_eq!(cert["dimensions"]["lexical_coverage"].as_f64().unwrap(), 0.0, "empty passages mean zero coverage");
     assert_eq!(cert["dimensions"]["consistency"], json!("abstained"));
+}
+
+// -------------------------------------------------------------------
+// F2: orthogonal evidence requirements over HTTP — enumerating queries
+// never certify Complete regardless of the primary intent routing.
+// -------------------------------------------------------------------
+
+fn boot_f2() -> (Server, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("f2.db");
+    let mut store = Store::open(&db).unwrap();
+    imp(&mut store, "r-hob-1", "hobbies-1", "alpha", "Alice's favorite hobbies include violin and painting. She practices every weekend in Paris.");
+    imp(&mut store, "r-hob-2", "hobbies-2", "alpha", "Bob enjoys painting and gardening at the community studio.");
+    imp(&mut store, "r-rest-1", "restaurants", "alpha", "Alice and Bob visited their favorite restaurants last year, including Chez Panisse in Berkeley.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    (spawn(&db, &policy), dir)
+}
+
+fn f2_cert(server: &Server, query: &str) -> Value {
+    let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": query, "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3,
+        "include_completeness": true
+    }));
+    assert_eq!(st, 200, "{query}: {body}");
+    body["completeness"].clone()
+}
+
+fn obligation<'c>(cert: &'c Value, label: &str) -> Option<&'c Value> {
+    cert["obligations"].as_array().unwrap().iter().find(|o| o["label"] == json!(label))
+}
+
+#[test]
+fn f2_enumerating_queries_never_certify_complete_over_http() {
+    let (server, _dir) = boot_f2();
+    // Every probe: never complete, and the enumeration obligation exists
+    // with an honest non-satisfied verdict.
+    for query in [
+        "List Alice hobbies",
+        "What are Alice's hobbies?",
+        "List the favorite hobbies of Alice",
+        "What are Alice's favorite hobbies?",
+    ] {
+        let cert = f2_cert(&server, query);
+        assert_ne!(cert["status"], json!("complete"), "{query} never falsely complete: {cert}");
+        let breadth = obligation(&cert, "multi_source_breadth").unwrap_or_else(|| panic!("{query}: enumeration obligation present: {cert}"));
+        assert!(
+            matches!(breadth["status"].as_str().unwrap(), "unknown" | "missing"),
+            "{query}: enumeration honestly unsatisfied: {breadth}"
+        );
+    }
+
+    // Multi-hop + enumeration: BOTH the support-gated breadth obligation and
+    // the explicitly labeled open-world enumeration obligation are carried.
+    let cert = f2_cert(&server, "List hobbies both Alice and Bob enjoy");
+    assert_ne!(cert["status"], json!("complete"), "{cert}");
+    assert!(obligation(&cert, "multi_source_breadth").is_some(), "breadth present: {cert}");
+    let enumeration = obligation(&cert, "open_world_enumeration").unwrap_or_else(|| panic!("open-world enumeration obligation present: {cert}"));
+    assert!(enumeration["detail"].as_str().unwrap().contains("open_world_enumeration"), "{enumeration}");
+
+    // Temporal + enumeration + multi-hop: temporal_window AND the explicitly
+    // labeled open_world_enumeration obligation. The structural "both" cue
+    // makes multi-hop fire orthogonally regardless of which single intent
+    // the router picks — the exact-label path is routing-independent.
+    // (The spec's exact "favorite restaurants" string is covered in the
+    // mem-core unit test with a MultiHop plan; over HTTP its semantic
+    // routing legitimately varies with the classifier.)
+    let cert = f2_cert(&server, "List all the restaurants both Alice and Bob visited last year");
+    assert_ne!(cert["status"], json!("complete"), "{cert}");
+    assert!(obligation(&cert, "temporal_window").is_some(), "temporal_window present: {cert}");
+    assert!(obligation(&cert, "open_world_enumeration").is_some(), "open-world enumeration present: {cert}");
 }

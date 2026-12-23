@@ -145,6 +145,53 @@ fn structural_list_or_count(query: &str, lower: &str) -> bool {
     false
 }
 
+/// Explicit enumeration cues for evidence requirements — the same grammar
+/// as `structural_list_or_count` EXCEPT the bare-`both` quantifier window:
+/// "both Alice and Bob" without a list/plural/all/every/how-many cue is a
+/// comparison (multi-hop), not an enumeration. Orthogonal to intent routing:
+/// a preference or multi-hop question can still enumerate.
+fn structural_enumeration(query: &str, lower: &str) -> bool {
+    if has_any(lower, &[
+        "how many", "in what ways", "list all", "list every", "all of the", "what kinds", "which kinds",
+        "tell me everything", "everything she", "everything he", "everything they",
+    ]) {
+        return true;
+    }
+    let toks = lexical_tokens(query);
+    let multi_quantifier = toks.windows(2).any(|w| {
+        (w[0] == "the" && matches!(w[1].as_str(), "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten"))
+            || (w[0] == "all" && w[1] == "the")
+    }) || toks.first().is_some_and(|t| t == "list") || toks.iter().any(|t| t == "every");
+    if multi_quantifier {
+        return true;
+    }
+    // Present-perfect aggregation: "where has X camped" / "what has X painted".
+    if toks.len() >= 4 && matches!(toks[0].as_str(), "where" | "what") && matches!(toks[1].as_str(), "has" | "have") {
+        return true;
+    }
+    for (i, tok) in toks.iter().enumerate() {
+        if !matches!(tok.as_str(), "what" | "which") || i > 2 {
+            continue;
+        }
+        if toks.get(i + 1).is_some_and(|t| t == "kinds") && toks.get(i + 2).is_some_and(|t| t == "of") {
+            return true;
+        }
+        let plural_copula = toks.get(i + 1).is_some_and(|t| matches!(t.as_str(), "are" | "were"));
+        let scan_start = if plural_copula { i + 2 } else { i + 1 };
+        for (j, tok) in toks.iter().enumerate().skip(scan_start).take(5) {
+            if auxiliary(tok) {
+                break;
+            }
+            let dual_allowed = plural_copula
+                || toks.get(j + 1).is_some_and(|t| matches!(t.as_str(), "did" | "does" | "has" | "have" | "had" | "do" | "can" | "could" | "would" | "will" | "should" | "are" | "were"));
+            if pluralish(tok) && (!DUAL_NOUN_VERB_PLURALS.contains(&tok.as_str()) || dual_allowed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn structural_preference_inference(query: &str, lower: &str) -> bool {
     if has_any(lower, &[
         "favorite", "favourite", "prefer", "preference", "personality", "political leaning",
@@ -181,16 +228,28 @@ fn structural_preference_inference(query: &str, lower: &str) -> bool {
     false
 }
 
-fn structural_intent(query: &str) -> QueryIntent {
-    let l = query.to_ascii_lowercase();
-    let list = structural_list_or_count(query, &l);
-    let multihop = has_any(&l, &[" both ", " in common", "compare", "compared to", "same as", "difference between"]);
-    let temporal = has_any(&l, &["yesterday", "last week", "last month", "last year", " ago", "before ", "after ", "since "]);
+fn structural_multihop(lower: &str) -> bool {
+    has_any(lower, &[" both ", " in common", "compare", "compared to", "same as", "difference between"])
+}
+
+fn structural_temporal(lower: &str) -> bool {
+    has_any(lower, &["yesterday", "last week", "last month", "last year", " ago", "before ", "after ", "since "])
+}
+
+fn structural_current_state(query: &str, lower: &str) -> bool {
     // "status" is a genuine state-of-affairs noun: asking for the status of a
     // relationship, job or project is asking for its current state even when
     // no explicit time marker is present.
     let status_state = lexical_tokens(query).iter().any(|t| t == "status" || t == "statuses");
-    let current = status_state || has_any(&l, &["current", "currently", " now", "latest", "still ", "most recent", "these days", "nowadays", "at present"]);
+    status_state || has_any(lower, &["current", "currently", " now", "latest", "still ", "most recent", "these days", "nowadays", "at present"])
+}
+
+fn structural_intent(query: &str) -> QueryIntent {
+    let l = query.to_ascii_lowercase();
+    let list = structural_list_or_count(query, &l);
+    let multihop = structural_multihop(&l);
+    let temporal = structural_temporal(&l);
+    let current = structural_current_state(query, &l);
     let preference = structural_preference_inference(query, &l);
     if multihop {
         QueryIntent::MultiHop
@@ -204,6 +263,35 @@ fn structural_intent(query: &str) -> QueryIntent {
         QueryIntent::CurrentState
     } else {
         QueryIntent::Single
+    }
+}
+
+/// Orthogonal evidence requirements of a query — independent of which
+/// single intent the router picked. A question can enumerate AND multi-hop
+/// AND be temporal at once; the router collapses to one intent for ranking,
+/// but evidence obligations must never drop the secondary signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidenceRequirements {
+    pub enumeration: bool,
+    pub multi_hop: bool,
+    pub temporal: bool,
+    pub current_state: bool,
+    pub preference_inference: bool,
+    pub multipart: bool,
+}
+
+/// Compute the orthogonal evidence requirements of a query: each signal is
+/// the routed intent OR the structural cue, so secondary intents are never
+/// dropped. Purely lexical/structural — deterministic, zero model calls.
+pub fn evidence_requirements(query: &str, plan: &QueryPlan) -> EvidenceRequirements {
+    let lower = query.to_ascii_lowercase();
+    EvidenceRequirements {
+        enumeration: plan.intent == QueryIntent::ListOrCount || structural_enumeration(query, &lower),
+        multi_hop: plan.intent == QueryIntent::MultiHop || structural_multihop(&lower),
+        temporal: plan.intent == QueryIntent::Temporal || structural_temporal(&lower),
+        current_state: plan.intent == QueryIntent::CurrentState || structural_current_state(query, &lower),
+        preference_inference: plan.intent == QueryIntent::PreferenceInference || structural_preference_inference(query, &lower),
+        multipart: crate::search::multipart::detect(query).is_some_and(|mp| mp.clauses.len() >= 2),
     }
 }
 
@@ -533,6 +621,37 @@ mod tests {
         assert_eq!(plan.intent, QueryIntent::CurrentState);
         assert!(!plan.intent_weights.semantic_used);
         assert_eq!(plan.intent_weights.current_state, 1.0);
+    }
+
+    #[test]
+    fn evidence_requirements_are_orthogonal_to_primary_intent() {
+        // Secondary intents never get dropped: enumeration fires alongside
+        // multi-hop, temporal alongside enumeration, preference alongside
+        // enumeration.
+        let req = evidence_requirements("List hobbies both Alice and Bob enjoy", &plan_query("List hobbies both Alice and Bob enjoy", 10));
+        assert!(req.multi_hop && req.enumeration, "both at once: {req:?}");
+        let req = evidence_requirements("List all the favorite restaurants Alice and Bob visited last year", &plan_query("List all the favorite restaurants Alice and Bob visited last year", 10));
+        assert!(req.enumeration && req.temporal, "enumeration + temporal: {req:?}");
+        let req = evidence_requirements("What are Alice's favorite hobbies?", &plan_query("What are Alice's favorite hobbies?", 10));
+        assert!(req.enumeration && req.preference_inference, "preference + enumeration: {req:?}");
+        let req = evidence_requirements("List the favorite hobbies of Alice", &plan_query("List the favorite hobbies of Alice", 10));
+        assert!(req.enumeration, "leading list enumerates: {req:?}");
+        let req = evidence_requirements("List Alice hobbies", &plan_query("List Alice hobbies", 10));
+        assert!(req.enumeration, "{req:?}");
+        let req = evidence_requirements("What are Alice's hobbies?", &plan_query("What are Alice's hobbies?", 10));
+        assert!(req.enumeration, "wh + plural noun enumerates: {req:?}");
+    }
+
+    #[test]
+    fn bare_both_is_comparison_not_enumeration() {
+        // "both" without a list/plural/all/every/how-many cue is a
+        // comparison/multi-hop shape — never an enumeration requirement.
+        let req = evidence_requirements("What do both Alice and Bob enjoy?", &plan_query("What do both Alice and Bob enjoy?", 10));
+        assert!(req.multi_hop, "{req:?}");
+        assert!(!req.enumeration, "bare both never enumerates: {req:?}");
+        // A plain single-intent question carries no secondary requirements.
+        let req = evidence_requirements("Where does Alice live?", &plan_query("Where does Alice live?", 10));
+        assert_eq!(req, EvidenceRequirements { enumeration: false, multi_hop: false, temporal: false, current_state: false, preference_inference: false, multipart: false });
     }
 
     #[test]

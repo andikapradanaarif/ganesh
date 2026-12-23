@@ -298,3 +298,250 @@ fn unscoped_read_never_sums_across_environments() {
     let lanes: Vec<&str> = groups.iter().map(|g| g.operands[0].scope.as_str()).collect();
     assert!(lanes.contains(&"prod") && lanes.contains(&"staging"), "{lanes:?}");
 }
+
+// ---------------------------------------------------------------------------
+// F1 — exact aggregation membership independent of the BM25(64)/dense(24)
+// ranking caps. Lexical completeness is proven at 63/64/65/128 matching
+// episodes and across interleaved multi-group workloads exceeding 64 total.
+// ---------------------------------------------------------------------------
+
+fn episode_spec(key: &str, subject: &str, hours: u32, valid_from: &str, supports: Vec<FactSupportInput>) -> FactWriteSpec {
+    FactWriteSpec {
+        idempotency_key: key.into(), project: "alpha".into(), scope: String::new(),
+        subject: subject.into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "trained_for".into(), object_text: format!("{hours} hours"), object_entity: None,
+        object_entity_aliases: vec![], slot_cardinality: "multi".into(),
+        valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(),
+        tags: vec!["logged".into()],
+        fact_semantics: "episode".into(), supports, support_groups: vec![],
+    }
+}
+
+/// Write `count` uniform training episodes for one subject, all sharing one
+/// backing passage (scale fixtures cannot afford one revision per fact).
+/// Distinct valid_from dates keep every episode a distinct fact.
+fn seed_episode_batch(store: &mut Store, rev: &str, key_prefix: &str, subject: &str, count: usize, hours: u32) {
+    imp(store, entry(rev, "a", "alpha", "2025-01-01"), "Training episodes logged in the batch evidence record.");
+    let (pid, text) = passage(store, rev);
+    for i in 0..count {
+        let valid_from = format!("2025-{:02}-{:02}", 1 + i / 28, 1 + i % 28);
+        let sp = support(&pid, &text, "episodes logged");
+        upsert_fact(store, &episode_spec(&format!("{key_prefix}-{i}"), subject, hours, &valid_from, vec![sp])).unwrap();
+    }
+}
+
+fn query_logged_aggregations(store: &Store, query: &str, as_of: &str) -> crate::facts::aggregate::AdvisoryAggregationReport {
+    fact_search_snapshot(store, &projects(), query, as_of, "", false)
+        .unwrap()
+        .rank_with_options(10, true)
+        .unwrap()
+        .aggregations
+        .expect("opt-in aggregations present")
+}
+
+fn trained_group<'a>(report: &'a crate::facts::aggregate::AdvisoryAggregationReport, subject: &str) -> &'a crate::facts::aggregate::AdvisoryAggregationGroup {
+    report.groups.iter().find(|g| g.subject == subject && g.predicate == "trained_for")
+        .unwrap_or_else(|| panic!("{subject} trained_for group missing: {:?}", report.groups.iter().map(|g| (g.subject.clone(), g.predicate.clone())).collect::<Vec<_>>()))
+}
+
+#[test]
+fn f1_lexical_membership_exact_at_63_and_64_episodes() {
+    for (count, expected) in [(63usize, 2016.0f64), (64, 2048.0)] {
+        let (_d, mut store) = test_store();
+        seed_episode_batch(&mut store, &format!("rb{count}"), "ep", "Eve", count, 32);
+        let report = query_logged_aggregations(&store, "logged", "2026-01-15");
+        let g = trained_group(&report, "Eve");
+        assert_eq!(g.operand_count, count, "exact membership at {count} — the BM25 rank cap never limits aggregation membership");
+        assert!(!g.truncated, "{count} <= 64 operands fit the per-group cap: {g:?}");
+        assert_eq!(g.completeness, "complete_within_known_memory");
+        let summary = g.numeric_summary.clone().expect("exact sum present");
+        assert!((summary.sum - expected).abs() < 1e-9, "{count} episodes of 32 hours sum to {expected}: {summary:?}");
+    }
+}
+
+#[test]
+fn f1_beyond_64_episodes_fail_closed_never_silently_sum() {
+    for count in [65usize, 128] {
+        let (_d, mut store) = test_store();
+        seed_episode_batch(&mut store, &format!("rb{count}"), "ep", "Eve", count, 32);
+        for query in ["logged", "Eve logged"] {
+            let report = query_logged_aggregations(&store, query, "2026-01-15");
+            let g = trained_group(&report, "Eve");
+            assert_eq!(g.operand_count, 64, "the operand display cap retains exactly 64 of the {count} exact members: query {query}");
+            assert!(g.truncated, "{count} > 64 operand cap: query {query}");
+            assert_eq!(g.completeness, "partial", "query {query}");
+            assert!(g.numeric_summary.is_none(), "never silently emit a truncated sum: query {query}");
+            assert!(g.caveats.iter().any(|c| c == "truncated"), "query {query}: {:?}", g.caveats);
+        }
+    }
+}
+
+#[test]
+fn f1_interleaved_groups_both_exact_beyond_64_total() {
+    // 40 Alice + 40 Bob = 80 lexical matches across two groups: BOTH groups
+    // are complete with exact sums — the rank cap never starves either one.
+    let (_d, mut store) = test_store();
+    seed_episode_batch(&mut store, "rab", "ep-a", "Alice", 40, 20);
+    seed_episode_batch(&mut store, "rbb", "ep-b", "Bob", 40, 5);
+    let report = query_logged_aggregations(&store, "logged", "2026-01-15");
+    let alice = trained_group(&report, "Alice");
+    let bob = trained_group(&report, "Bob");
+    assert_eq!(alice.operand_count, 40);
+    assert_eq!(bob.operand_count, 40);
+    assert_eq!(alice.completeness, "complete_within_known_memory");
+    assert_eq!(bob.completeness, "complete_within_known_memory");
+    assert!((alice.numeric_summary.clone().expect("alice sum").sum - 800.0).abs() < 1e-9);
+    assert!((bob.numeric_summary.clone().expect("bob sum").sum - 200.0).abs() < 1e-9);
+    assert!(!report.truncated, "no cap bit anywhere: {:?}", report.caveats);
+
+    // 65 Alice + 10 Bob = 75 total: Alice exceeds the per-group operand cap
+    // and fails closed; Bob stays complete with his exact sum.
+    let (_d2, mut store2) = test_store();
+    seed_episode_batch(&mut store2, "rac", "ep-a", "Alice", 65, 20);
+    seed_episode_batch(&mut store2, "rbc", "ep-b", "Bob", 10, 5);
+    let report2 = query_logged_aggregations(&store2, "logged", "2026-01-15");
+    let alice2 = trained_group(&report2, "Alice");
+    let bob2 = trained_group(&report2, "Bob");
+    assert_eq!(alice2.operand_count, 64, "Alice's display is capped — truncation is the honest signal that membership exceeded it");
+    assert!(alice2.truncated);
+    assert_eq!(alice2.completeness, "partial");
+    assert!(alice2.numeric_summary.is_none());
+    assert_eq!(bob2.operand_count, 10);
+    assert_eq!(bob2.completeness, "complete_within_known_memory", "Bob's intact group never inherits Alice's truncation");
+    assert!((bob2.numeric_summary.clone().expect("bob exact sum").sum - 50.0).abs() < 1e-9);
+    assert!(!bob2.truncated);
+    assert!(report2.truncated, "report-level rollup reflects Alice's operand truncation");
+}
+
+// ---------------------------------------------------------------------------
+// F4 — scope-lane identity is case-exact and numeric summaries are restricted
+// to additive episode semantics.
+// ---------------------------------------------------------------------------
+
+fn quota_spec(key: &str, object: &str, cardinality: &str, scope: &str, semantics: &str, valid_from: &str, supports: Vec<FactSupportInput>) -> FactWriteSpec {
+    let mut s = training_spec(key, object, valid_from, supports);
+    s.predicate = "quota".into();
+    s.slot_cardinality = cardinality.into();
+    s.scope = scope.into();
+    s.fact_semantics = semantics.into();
+    s
+}
+
+#[test]
+fn f4_unscoped_read_separates_case_exact_scope_lanes() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rq1", "a", "alpha", "2025-01-01"), "Alice quota evidence PROD prod.");
+    let (pid, text) = passage(&store, "rq1");
+    upsert_fact(&mut store, &quota_spec("q-prod-upper", "3 hours", "single", "PROD", "state", "2025-01-01", vec![support(&pid, &text, "PROD")])).unwrap();
+    upsert_fact(&mut store, &quota_spec("q-prod-lower", "7 hours", "single", "prod", "state", "2025-01-02", vec![support(&pid, &text, "prod")])).unwrap();
+
+    // Unscoped read: PROD and prod are exact separate lanes — two groups of
+    // one operand each, never merged into 10 hours.
+    let report = fact_search_snapshot(&store, &projects(), "Alice quota", "2026-01-15", "", false)
+        .unwrap().rank_with_options(10, true).unwrap().aggregations.expect("aggregations");
+    let groups: Vec<_> = report.groups.iter().filter(|g| g.predicate == "quota").collect();
+    assert_eq!(groups.len(), 2, "case-distinct scope lanes never merge: {:?}", groups.iter().map(|g| g.operands[0].scope.clone()).collect::<Vec<_>>());
+    for g in &groups {
+        assert_eq!(g.operand_count, 1, "{g:?}");
+    }
+    let lanes: Vec<&str> = groups.iter().map(|g| g.operands[0].scope.as_str()).collect();
+    assert!(lanes.contains(&"PROD") && lanes.contains(&"prod"), "{lanes:?}");
+
+    // Scoped read "prod": only the prod-scoped 7-hour fact is visible.
+    let scoped = fact_search_snapshot(&store, &projects(), "Alice quota", "2026-01-15", "prod", false)
+        .unwrap().rank_with_options(10, true).unwrap().aggregations.expect("aggregations");
+    let sgroups: Vec<_> = scoped.groups.iter().filter(|g| g.predicate == "quota").collect();
+    assert_eq!(sgroups.len(), 1, "scoped read resolves one winner: {:?}", sgroups.len());
+    assert_eq!(sgroups[0].operand_count, 1);
+    assert_eq!(sgroups[0].operands[0].object_text, "7 hours");
+}
+
+#[test]
+fn f4_state_semantics_never_blindly_sum() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rq2", "a", "alpha", "2025-01-01"), "Alice quota measurements recorded.");
+    let (pid, text) = passage(&store, "rq2");
+    upsert_fact(&mut store, &quota_spec("q-m1", "3 hours", "multi", "", "membership", "2025-01-01", vec![support(&pid, &text, "quota")])).unwrap();
+    upsert_fact(&mut store, &quota_spec("q-m2", "7 hours", "multi", "", "membership", "2025-01-02", vec![support(&pid, &text, "quota")])).unwrap();
+    let report = fact_search_snapshot(&store, &projects(), "Alice quota", "2026-01-15", "", false)
+        .unwrap().rank_with_options(10, true).unwrap().aggregations.expect("aggregations");
+    let g = report.groups.iter().find(|g| g.predicate == "quota").expect("quota group");
+    assert_eq!(g.operand_count, 2);
+    assert!(g.numeric_summary.is_none(), "state measurements are never blindly summed: {g:?}");
+    assert!(g.caveats.iter().any(|c| c == "non_additive_semantics"), "{:?}", g.caveats);
+
+    // Control: identical shape but episode semantics DOES summarize.
+    let (_d2, mut store2) = test_store();
+    imp(&mut store2, entry("rq3", "a", "alpha", "2025-01-01"), "Alice quota measurements recorded.");
+    let (pid2, text2) = passage(&store2, "rq3");
+    upsert_fact(&mut store2, &quota_spec("q-e1", "3 hours", "multi", "", "episode", "2025-01-01", vec![support(&pid2, &text2, "quota")])).unwrap();
+    upsert_fact(&mut store2, &quota_spec("q-e2", "7 hours", "multi", "", "episode", "2025-01-02", vec![support(&pid2, &text2, "quota")])).unwrap();
+    let report2 = fact_search_snapshot(&store2, &projects(), "Alice quota", "2026-01-15", "", false)
+        .unwrap().rank_with_options(10, true).unwrap().aggregations.expect("aggregations");
+    let g2 = report2.groups.iter().find(|g| g.predicate == "quota").expect("episode quota group");
+    assert!((g2.numeric_summary.clone().expect("episode sum").sum - 10.0).abs() < 1e-9);
+    assert!(!g2.caveats.iter().any(|c| c == "non_additive_semantics"));
+}
+
+// ---------------------------------------------------------------------------
+// F8 — component-local degradation: a disconnected over-depth chain degrades
+// report-level resolution honesty but never touches healthy groups, while a
+// connected chain degrades exactly the group it touches.
+// ---------------------------------------------------------------------------
+
+fn seed_depth_chain(store: &mut Store, pid: &str, text: &str, prefix: &str, subject_prefix: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let sp = support(pid, text, "evidence");
+        let f = spec_full(&format!("{prefix}-{i}"), &format!("{subject_prefix}{i}"), "needs", &format!("stage{i}"), "multi", "2025-01-01", vec![sp]);
+        ids.push(upsert_fact(store, &f).unwrap().fact_id);
+    }
+    for w in ids.windows(2) {
+        edge(store, &w[0], &w[1], "depends_on");
+    }
+    ids
+}
+
+#[test]
+fn f8_disconnected_chain_leaves_healthy_group_exact() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rd1", "a", "alpha", "2025-01-01"), "Chain evidence and training evidence.");
+    let (pid, text) = passage(&store, "rd1");
+    // Alice's two healthy training episodes.
+    upsert_fact(&mut store, &training_spec("ep1", "1 hours", "2025-03-01", vec![support(&pid, &text, "training")])).unwrap();
+    upsert_fact(&mut store, &training_spec("ep2", "2 hours", "2025-04-01", vec![support(&pid, &text, "training")])).unwrap();
+    // Bob's disconnected 12-node depends_on chain blows the depth budget.
+    seed_depth_chain(&mut store, &pid, &text, "dc", "BobChain");
+
+    let report = query_aggregations(&store, "2026-01-15");
+    assert_eq!(report.resolution_completeness, "depth_exceeded", "report-level observability stays honest: {:?}", report.resolution_completeness);
+    assert!(report.caveats.iter().any(|c| c == "resolution_incomplete"), "{:?}", report.caveats);
+    let g = trained_group(&report, "Alice");
+    assert!(!g.degraded_present, "Alice's group is disconnected from the chain: {g:?}");
+    assert!(!g.truncated, "a healthy disconnected group is never force-truncated: {g:?}");
+    assert_eq!(g.completeness, "complete_within_known_memory");
+    let summary = g.numeric_summary.clone().expect("exact summary survives unrelated degradation");
+    assert!((summary.sum - 3.0).abs() < 1e-9, "{summary:?}");
+}
+
+#[test]
+fn f8_connected_chain_degrades_exactly_the_touched_group() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rd2", "a", "alpha", "2025-01-01"), "Chain evidence and training evidence.");
+    let (pid, text) = passage(&store, "rd2");
+    upsert_fact(&mut store, &training_spec("ep1", "1 hours", "2025-03-01", vec![support(&pid, &text, "training")])).unwrap();
+    upsert_fact(&mut store, &training_spec("ep2", "2 hours", "2025-04-01", vec![support(&pid, &text, "training")])).unwrap();
+    let ep3 = upsert_fact(&mut store, &training_spec("ep3", "4 hours", "2025-05-01", vec![support(&pid, &text, "training")])).unwrap().fact_id;
+    // ep3 depends on a 12-node chain — resolution depth budget blows up
+    // exactly inside Alice's logical group.
+    let chain = seed_depth_chain(&mut store, &pid, &text, "dc", "ChainNode");
+    edge(&mut store, &ep3, &chain[0], "depends_on");
+
+    let report = fact_search_snapshot(&store, &projects(), "Alice trained_for", "2026-01-15", "", false)
+        .unwrap().rank_with_options(10, true).unwrap().aggregations.expect("aggregations");
+    let g = trained_group(&report, "Alice");
+    assert!(g.degraded_present, "the connected chain degrades Alice's group: {g:?}");
+    assert_eq!(g.completeness, "partial");
+    assert!(g.numeric_summary.is_none(), "degraded groups never emit exact-looking sums: {g:?}");
+    assert!(g.caveats.iter().any(|c| c == "degraded_present"), "{:?}", g.caveats);
+}

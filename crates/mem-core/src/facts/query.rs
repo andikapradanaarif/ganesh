@@ -386,6 +386,7 @@ impl FactSearchSnapshot {
     let assertion_readout = truth.readout;
     let alert_pairs = truth.alert_pairs;
     let belief_rows = truth.beliefs;
+    let recheck_causes = truth.recheck_causes;
     let include_archived = self.include_archived;
     let query_terms: HashSet<String> = self.query_terms.iter().cloned().collect();
     let facts_owned = std::mem::take(&mut self.facts);
@@ -692,11 +693,12 @@ impl FactSearchSnapshot {
         if fact.slot_cardinality != "single" || !matches!(fact.status.as_str(), "active" | "conflicted") {
             continue;
         }
-        let key = if scope.is_empty() {
-            (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), fact.scope.as_str())
-        } else {
-            (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), "")
-        };
+        let key = (
+            fact.project.as_str(),
+            fact.subject_entity_id.as_str(),
+            fact.predicate.as_str(),
+            super::aggregate::read_scope_lane(scope, &fact.scope),
+        );
         let slot = slots.entry(key).or_default();
         let identity = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
         slot.recalled |= score.is_some();
@@ -777,44 +779,112 @@ impl FactSearchSnapshot {
 
     // M4-C pre-display-cap operand capture: the aggregation surface describes
     // every query-matched surviving effective fact — NEVER the raw facts table,
-    // and never only the top_k display slice. Citations come from the visible
+    // and never only the top_k display slice. Membership is EXACT with respect
+    // to lexical recall: the BM25 ranking cap (rank == 64) limits score
+    // contributions only, never aggregation membership — every admissible,
+    // non-withdrawn FTS hit enters the candidate set, so 65 or 128 matching
+    // episodes aggregate (and honestly truncate) instead of silently dropping
+    // episodes beyond the ranking cap. Citations come from the visible
     // projection exactly as displayed; ungrounded rows drop out in assembly.
     let aggregations = if include_aggregations {
         let names = &self.names;
-        let candidates: Vec<super::aggregate::OperandCandidate> = visible
-            .iter()
-            .map(|(fact, _, row)| {
-                // A single-cardinality fact whose slot holds distinct object
-                // values fails closed in aggregations exactly like the
-                // response-level conflicting_evidence status — even when the
-                // conflicting mate itself was not recalled by this query.
-                let slot_conflicted = if fact.slot_cardinality == "single" {
-                    let key = if scope.is_empty() {
-                        (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), fact.scope.as_str())
-                    } else {
-                        (fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str(), "")
-                    };
-                    slots.get(&key).is_some_and(|s| s.distinct)
-                } else {
-                    false
-                };
-                super::aggregate::OperandCandidate {
-                    fact_id: fact.fact_id.clone(),
-                    project: fact.project.clone(),
-                    subject_entity_id: fact.subject_entity_id.clone(),
-                    subject: names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
-                    predicate: fact.predicate.clone(),
-                    object_text: fact.object_text.clone(),
-                    fact_semantics: fact.semantics().to_string(),
-                    status: fact.status.clone(),
-                    valid_from: fact.valid_from.clone(),
-                    scope: fact.scope.clone(),
-                    slot_conflicted,
-                    citations: row.citations.clone(),
+        // Exact lexical membership independent of the ranking caps: every
+        // admissible non-withdrawn fts_rows hit is query-matched, whether or
+        // not its rank survived the score-capped loop above.
+        let mut matched_ids: std::collections::HashSet<&str> = scores.keys().map(String::as_str).collect();
+        for (fact_id, _) in &self.fts_rows {
+            if !admissible.contains(fact_id) {
+                continue;
+            }
+            if assertion_readout
+                .facts
+                .get(fact_id)
+                .is_some_and(|projection| projection.object_enrichment_withdrawn)
+            {
+                continue;
+            }
+            matched_ids.insert(fact_id.as_str());
+        }
+        let mut candidates: Vec<super::aggregate::OperandRef> = Vec::new();
+        let mut present_groups: std::collections::HashSet<super::aggregate::GroupIdentity> = std::collections::HashSet::new();
+        for row in &rows {
+            let fact = &facts[row.fact_idx];
+            if !matched_ids.contains(fact.fact_id.as_str()) {
+                continue;
+            }
+            // A single-cardinality fact whose slot holds distinct object
+            // values fails closed in aggregations exactly like the
+            // response-level conflicting_evidence status — even when the
+            // conflicting mate itself was not recalled by this query.
+            let slot_conflicted = if fact.slot_cardinality == "single" {
+                let key = (
+                    fact.project.as_str(),
+                    fact.subject_entity_id.as_str(),
+                    fact.predicate.as_str(),
+                    super::aggregate::read_scope_lane(scope, &fact.scope),
+                );
+                slots.get(&key).is_some_and(|s| s.distinct)
+            } else {
+                false
+            };
+            present_groups.insert(super::aggregate::group_identity(
+                &fact.project, &fact.subject_entity_id, scope, &fact.scope, &fact.predicate, fact.semantics(),
+            ));
+            candidates.push(super::aggregate::OperandRef {
+                fact_id: fact.fact_id.as_str(),
+                project: fact.project.as_str(),
+                subject_entity_id: fact.subject_entity_id.as_str(),
+                subject: names.get(&fact.subject_entity_id).map(String::as_str).unwrap_or(""),
+                predicate: fact.predicate.as_str(),
+                object_text: fact.object_text.as_str(),
+                fact_semantics: fact.semantics(),
+                status: fact.status.as_str(),
+                valid_from: fact.valid_from.as_str(),
+                scope: fact.scope.as_str(),
+                slot_conflicted,
+                citations: &row.citations,
+            });
+        }
+        // Dense-recall overflow, group-scoped: the dense ranking cap (24)
+        // never limits membership directly — but a same-group row visible
+        // ONLY beyond the cap proves recall cut inside that logical group,
+        // so its operand set may be incomplete and the group fails closed.
+        // Unrelated dense neighbors in groups of their own are correctly
+        // ignored (DENSE_RECALL_MIN_SIM pulls loosely related rows).
+        let mut recall_overflow_groups: std::collections::HashSet<super::aggregate::GroupIdentity> = std::collections::HashSet::new();
+        let fact_by_id: std::collections::HashMap<&str, &crate::facts::FactRow> =
+            facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
+        for (fact_id, _) in dense.iter().skip(24) {
+            if matched_ids.contains(fact_id.as_str()) {
+                continue;
+            }
+            if !admissible.contains(fact_id) {
+                continue;
+            }
+            if let Some(fact) = fact_by_id.get(fact_id.as_str()) {
+                let identity = super::aggregate::group_identity(
+                    &fact.project, &fact.subject_entity_id, scope, &fact.scope, &fact.predicate, fact.semantics(),
+                );
+                if present_groups.contains(&identity) {
+                    recall_overflow_groups.insert(identity);
                 }
-            })
-            .collect();
-        Some(super::aggregate::build_aggregation_report(candidates, truth_completeness, scope))
+            }
+        }
+        // Component-local degradation accounting: logical groups touched by
+        // ANY degraded belief row — whether or not that row matched this
+        // query — fail closed, while healthy disconnected groups keep their
+        // exact summaries even when an unrelated subgraph exhausted the
+        // truth-resolution budget.
+        let mut degraded_groups: std::collections::HashSet<super::aggregate::GroupIdentity> = std::collections::HashSet::new();
+        for row in &rows {
+            let fact = &facts[row.fact_idx];
+            if matches!(fact.status.as_str(), "needs_recheck" | "stale_dependency") || recheck_causes.contains_key(&fact.fact_id) {
+                degraded_groups.insert(super::aggregate::group_identity(
+                    &fact.project, &fact.subject_entity_id, scope, &fact.scope, &fact.predicate, fact.semantics(),
+                ));
+            }
+        }
+        Some(super::aggregate::build_aggregation_report(candidates, truth_completeness, scope, &recall_overflow_groups, &degraded_groups))
     } else {
         None
     };

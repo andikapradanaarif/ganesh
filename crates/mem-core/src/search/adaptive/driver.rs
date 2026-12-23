@@ -36,6 +36,11 @@ pub struct AdaptiveDriver {
     pub(crate) l4_passages_selected: usize,
     pub(crate) l4_bridge_ids: Vec<String>,
     result: Option<(SearchResponse, ExecutionTrace)>,
+    /// The exact query plan the terminating tier evaluated with — set inside
+    /// `finish` so a certificate can never be computed from a stale pre-
+    /// restart preparation plan. `None` until termination, reset to `None`
+    /// by the full-state reconstruction in `restart()`.
+    evaluated_plan: Option<QueryPlan>,
     pub(crate) l3_top: Vec<(String, String)>,
     pub(crate) l3_idf_union: f64,
     pub(crate) l3_evaluated: bool,
@@ -82,6 +87,7 @@ impl AdaptiveDriver {
             l4_passages_selected: 0,
             l4_bridge_ids: Vec::new(),
             result: None,
+            evaluated_plan: None,
             l3_top: Vec::new(),
             l3_idf_union: 0.0,
             l3_evaluated: false,
@@ -153,6 +159,15 @@ impl AdaptiveDriver {
         self.result
     }
 
+    /// Result plus the exact plan the terminating tier evaluated with —
+    /// always present together because `finish` records both atomically.
+    pub fn take_result_with_plan(self) -> Option<(SearchResponse, ExecutionTrace, QueryPlan)> {
+        match (self.result, self.evaluated_plan) {
+            (Some((resp, trace)), Some(plan)) => Some((resp, trace, plan)),
+            _ => None,
+        }
+    }
+
     fn trace(&self, tier_executed: ExecutionTier) -> ExecutionTrace {
         ExecutionTrace {
             tier_executed,
@@ -166,6 +181,15 @@ impl AdaptiveDriver {
     }
 
     fn finish(&mut self, tier: ExecutionTier, resp: SearchResponse) {
+        // Certify the exact plan THIS terminating tier evaluated with:
+        // lexical-only tiers (L0/L1) plan structurally without embedding
+        // inference; hybrid tiers (L2-L4) evaluate the full hybrid plan.
+        // Recorded here — never reconstructed by the caller — so a restart
+        // can never leak a stale preparation plan into the certificate.
+        self.evaluated_plan = Some(match tier {
+            ExecutionTier::L0 | ExecutionTier::L1 => plan::plan_query_with_embedding(&self.query, self.top_k, None),
+            _ => self.hybrid_plan(),
+        });
         let trace = self.trace(tier);
         self.result = Some((resp, trace));
         self.need = AdaptiveNeed::Done;

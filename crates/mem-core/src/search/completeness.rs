@@ -37,6 +37,86 @@ fn stemmed_tokens(text: &str) -> std::collections::HashSet<String> {
     crate::search::query_terms(text).into_iter().collect()
 }
 
+/// F5 qualifying supporting passages for multi-hop corroboration: a passage
+/// only counts as corroborating evidence when it genuinely speaks to the
+/// query — never zero-overlap backfill or single-token subset noise that the
+/// retrieval pipeline legitimately returns as complementary fill.
+///
+/// Multipart queries: a passage qualifies iff it covers at least one
+/// detected clause. Otherwise coverage is stemmed query-term overlap and a
+/// passage qualifies when it covers enough of the query to be evidence:
+/// every term of a single-term query, at least two terms AND half the terms,
+/// a genuinely complementary hop (a term no strictly higher-coverage
+/// passage covers), or one side of a two-term split hop.
+fn qualifying_supporting_passages<'p>(resp: &'p SearchResponse, query: &str) -> Vec<&'p crate::types::PassageHit> {
+    // Multipart clause support: covering any clause is genuine support.
+    if let Some(mp) = crate::search::multipart::detect(query) {
+        if mp.clauses.len() >= 2 {
+            return resp
+                .passages
+                .iter()
+                .filter(|p| {
+                    let tokens = stemmed_tokens(&p.text);
+                    mp.clauses.iter().any(|clause| clause.iter().all(|t| tokens.contains(t)))
+                })
+                .collect();
+        }
+    }
+    let q_terms: std::collections::HashSet<String> = crate::search::query_terms(query).into_iter().collect();
+    if q_terms.is_empty() {
+        return vec![];
+    }
+    let passage_tokens: Vec<std::collections::HashSet<String>> = resp.passages.iter().map(|p| stemmed_tokens(&p.text)).collect();
+    let coverage: Vec<std::collections::HashSet<String>> = resp
+        .passages
+        .iter()
+        .enumerate()
+        .map(|(i, _)| q_terms.iter().filter(|t| passage_tokens[i].contains(*t)).cloned().collect())
+        .collect();
+    let counts: Vec<usize> = coverage.iter().map(|c| c.len()).collect();
+    resp.passages
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            let covered = &coverage[*i];
+            if covered.is_empty() {
+                return false;
+            }
+            if q_terms.len() <= 1 {
+                return true;
+            }
+            // Majority coverage: at least two terms and at least half the query.
+            if covered.len() >= 2 && covered.len() * 2 >= q_terms.len() {
+                return true;
+            }
+            // Genuine complementary hop: covers a term no strictly
+            // higher-coverage passage covers.
+            if covered.len() >= 2 {
+                let has_unique_term = covered.iter().any(|t| {
+                    !coverage.iter().enumerate().any(|(j, other)| {
+                        counts[j] > counts[*i] && other.contains(t)
+                    })
+                });
+                if has_unique_term {
+                    return true;
+                }
+            }
+            // Two-term split hop: covers one side of a two-term query that
+            // no other passage covers at all.
+            if q_terms.len() == 2 {
+                let split_term = covered.iter().any(|t| {
+                    !coverage.iter().enumerate().any(|(j, other)| j != *i && other.contains(t))
+                });
+                if split_term {
+                    return true;
+                }
+            }
+            false
+        })
+        .map(|(_, p)| p)
+        .collect()
+}
+
 /// Deterministic lexical coverage dimension. The debug-only
 /// `idf_union_coverage` is honored verbatim when present; in normal
 /// production (where it is always `None`) coverage is recomputed exactly
@@ -188,69 +268,81 @@ pub fn build_completeness_certificate(
         }
     }
 
-    // 5. multi_source_breadth — multi-hop synthesis needs corroborating
-    // revisions; open-world enumeration can never be closed-world certified
-    // from passage recall alone, so ListOrCount caps at Unknown forever.
-    use crate::search::plan::QueryIntent;
-    match plan.intent {
-        QueryIntent::MultiHop => {
+    // 5. Evidence-requirement breadth obligations (F2): multi-hop synthesis
+    // needs corroborating independent sources; open-world enumeration can
+    // never be closed-world certified from passage recall alone. The two
+    // signals are orthogonal — a query can be both at once.
+    let req = crate::search::plan::evidence_requirements(query, plan);
+
+    // F5 support-gated corroboration for multi-hop requirements: not every
+    // returned revision counts — only qualifying SUPPORTING passages, and
+    // independent sources are article-level identities so two revisions of
+    // the same document count as one source.
+    if req.multi_hop {
+        let qualifying = qualifying_supporting_passages(resp, query);
+        let mut sources: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for p in &qualifying {
+            let identity = if !p.article_id.is_empty() { p.article_id.as_str() } else { p.revision.as_str() };
+            sources.insert(identity);
+        }
+        match sources.len() {
+            0 => obligations.push(obligation(
+                ObligationKind::MultiSourceBreadth,
+                "multi_source_breadth",
+                ObligationStatus::Missing,
+                vec![],
+                "no qualifying supporting passage returned for multi-hop intent".to_string(),
+            )),
+            1 => obligations.push(obligation(
+                ObligationKind::MultiSourceBreadth,
+                "multi_source_breadth",
+                ObligationStatus::Unknown,
+                vec![],
+                "single independent source corroborates the multi-hop answer".to_string(),
+            )),
+            _ => {
+                let mut cites: Vec<String> = qualifying.iter().map(|p| p.citation.clone()).collect();
+                cites.sort();
+                cites.dedup();
+                obligations.push(obligation(
+                    ObligationKind::MultiSourceBreadth,
+                    "multi_source_breadth",
+                    ObligationStatus::Satisfied,
+                    cites,
+                    format!("{} independent sources corroborate the multi-hop answer", sources.len()),
+                ))
+            }
+        }
+    }
+
+    // Open-world enumeration honesty: passage recall can never certify an
+    // exhaustive census. When the query ALSO multi-hops, this is a separate
+    // explicitly-labeled obligation; otherwise it IS the breadth obligation
+    // (backward-compatible label and semantics for pure ListOrCount and
+    // preference+enumeration questions).
+    if req.enumeration {
+        let label = if req.multi_hop { "open_world_enumeration" } else { "multi_source_breadth" };
+        if resp.passages.is_empty() {
+            obligations.push(obligation(
+                ObligationKind::MultiSourceBreadth,
+                label,
+                ObligationStatus::Missing,
+                vec![],
+                "no passages returned for enumeration requirement".to_string(),
+            ));
+        } else {
             let revisions: std::collections::BTreeSet<&str> = resp.passages.iter().map(|p| p.revision.as_str()).collect();
-            let citations_for = |rev: &str| {
-                resp.passages.iter().filter(|p| p.revision == rev).map(|p| p.citation.clone()).collect::<Vec<_>>()
-            };
-            match revisions.len() {
-                0 => obligations.push(obligation(
-                    ObligationKind::MultiSourceBreadth,
-                    "multi_source_breadth",
-                    ObligationStatus::Missing,
-                    vec![],
-                    "no passages returned for multi-hop intent".to_string(),
-                )),
-                1 => obligations.push(obligation(
-                    ObligationKind::MultiSourceBreadth,
-                    "multi_source_breadth",
-                    ObligationStatus::Unknown,
-                    vec![],
-                    "single source revision returned for multi-hop intent".to_string(),
-                )),
-                _ => {
-                    let mut cites: Vec<String> = revisions.iter().flat_map(|rev| citations_for(rev)).collect();
-                    cites.sort();
-                    cites.dedup();
-                    obligations.push(obligation(
-                        ObligationKind::MultiSourceBreadth,
-                        "multi_source_breadth",
-                        ObligationStatus::Satisfied,
-                        cites,
-                        format!("{} distinct source revisions corroborate the multi-hop answer", revisions.len()),
-                    ));
-                }
-            }
+            obligations.push(obligation(
+                ObligationKind::MultiSourceBreadth,
+                label,
+                ObligationStatus::Unknown,
+                vec![],
+                format!(
+                    "open_world_enumeration: {} distinct source revisions returned; exhaustive count cannot be closed-world certified from passage recall alone",
+                    revisions.len()
+                ),
+            ));
         }
-        QueryIntent::ListOrCount => {
-            if resp.passages.is_empty() {
-                obligations.push(obligation(
-                    ObligationKind::MultiSourceBreadth,
-                    "multi_source_breadth",
-                    ObligationStatus::Missing,
-                    vec![],
-                    "no passages returned for list/count intent".to_string(),
-                ));
-            } else {
-                let revisions: std::collections::BTreeSet<&str> = resp.passages.iter().map(|p| p.revision.as_str()).collect();
-                obligations.push(obligation(
-                    ObligationKind::MultiSourceBreadth,
-                    "multi_source_breadth",
-                    ObligationStatus::Unknown,
-                    vec![],
-                    format!(
-                        "open_world_enumeration: {} distinct source revisions returned; exhaustive count cannot be closed-world certified from passage recall alone",
-                        revisions.len()
-                    ),
-                ));
-            }
-        }
-        _ => {}
     }
 
     let satisfied_count = obligations.iter().filter(|o| o.status == ObligationStatus::Satisfied).count();
@@ -302,11 +394,15 @@ mod tests {
     use crate::types::{PassageHit, SearchResponse};
 
     fn hit(rank: u32, revision: &str, text: &str, occurred_at: &str) -> PassageHit {
+        hit_article(rank, revision, &format!("article-{revision}"), text, occurred_at)
+    }
+
+    fn hit_article(rank: u32, revision: &str, article_id: &str, text: &str, occurred_at: &str) -> PassageHit {
         PassageHit {
             rank,
             passage_id: format!("{revision}#p1"),
             revision: revision.to_string(),
-            article_id: "a".into(),
+            article_id: article_id.into(),
             section: "s".into(),
             text: text.to_string(),
             citation: format!("cite-{revision}-p1"),
@@ -486,6 +582,136 @@ mod tests {
         with_debug.idf_union_coverage = Some(0.42);
         let cert = build_completeness_certificate(&with_debug, "violin piano", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
         assert!((cert.dimensions.lexical_coverage - 0.42).abs() < 1e-9, "debug value honored: {}", cert.dimensions.lexical_coverage);
+    }
+
+    #[test]
+    fn f5_backfill_never_counts_as_corroboration() {
+        // The reviewer's exact reproduction: a comprehensive single-source
+        // passage plus irrelevant single-token-subset backfill. The backfill
+        // must never count as an independent corroborating source, never
+        // appear in supporting citations, and the verdict must never be
+        // Complete.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice and Bob both enjoy painting and poetry", ""),
+            hit_article(2, "r2", "a2", "Bob transferred 6 Mb while testing the planned rollout", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "What do both Alice and Bob enjoy?", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(ob.status, ObligationStatus::Unknown, "backfill is not corroboration: {ob:?}");
+        assert!(!ob.supporting_citations.iter().any(|c| c == "cite-r2-p1"), "backfill citation never cited: {:?}", ob.supporting_citations);
+        assert_ne!(cert.status, CompletenessStatus::Complete, "never falsely complete");
+        assert_eq!(cert.status, CompletenessStatus::Partial);
+    }
+
+    #[test]
+    fn f5_same_article_two_revisions_is_one_source() {
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "same-doc", "Alice adopted the dog in March.", ""),
+            hit_article(2, "r2", "same-doc", "The dog settled into the apartment.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "who adopted the dog and where did it settle", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(ob.status, ObligationStatus::Unknown, "two revisions of one article are one source: {ob:?}");
+        assert_eq!(cert.status, CompletenessStatus::Partial);
+    }
+
+    #[test]
+    fn f5_genuine_split_hop_is_satisfied_citing_only_support() {
+        // Two distinct articles each covering a genuine share of the query,
+        // plus a third irrelevant backfill passage that must be excluded
+        // from the corroboration citations.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice adopted the dog in March.", ""),
+            hit_article(2, "r2", "a2", "The dog settled into the apartment.", ""),
+            hit_article(3, "r3", "a3", "Zebra migrations cross the savannah.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "who adopted the dog and where did it settle", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(ob.status, ObligationStatus::Satisfied, "genuine two-hop corroboration: {ob:?}");
+        assert!(ob.supporting_citations.iter().any(|c| c == "cite-r1-p1"));
+        assert!(ob.supporting_citations.iter().any(|c| c == "cite-r2-p1"));
+        assert!(!ob.supporting_citations.iter().any(|c| c == "cite-r3-p1"), "irrelevant backfill never cited: {:?}", ob.supporting_citations);
+    }
+
+    #[test]
+    fn f5_multipart_single_source_is_unknown() {
+        // Multipart query: one passage covering BOTH clauses plus one
+        // irrelevant passage covering neither — one independent source only.
+        let query = "Who adopted the dog and where did it settle?";
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice adopted the dog in March. The dog settled into the apartment.", ""),
+            hit_article(2, "r2", "a2", "Zebra migrations cross the savannah.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(ob.status, ObligationStatus::Unknown, "single source covering both clauses is still one source: {ob:?}");
+    }
+
+    #[test]
+    fn f2_enumeration_plus_multihop_carries_both_obligations() {
+        // Orthogonal requirements: an enumerating multi-hop query carries
+        // the support-gated breadth obligation AND the open-world
+        // enumeration obligation — never collapsed into one.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice and Bob both enjoy painting.", ""),
+            hit_article(2, "r2", "a2", "Bob enjoys gardening.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "List hobbies both Alice and Bob enjoy", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let breadth = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        let enumeration = find(&cert, ObligationKind::MultiSourceBreadth, "open_world_enumeration");
+        assert_eq!(enumeration.status, ObligationStatus::Unknown, "{enumeration:?}");
+        assert!(enumeration.detail.contains("open_world_enumeration"));
+        assert_ne!(cert.status, CompletenessStatus::Complete, "enumeration + multihop never falsely complete: {cert:?}");
+        let _ = breadth;
+    }
+
+    #[test]
+    fn f2_preference_enumeration_never_complete() {
+        // A preference inference that enumerates is still open-world: never
+        // Complete even when acceptance is fine.
+        let r = resp("ok", vec![
+            hit(1, "r1", "Alice enjoys violin.", ""),
+            hit(2, "r2", "Alice enjoys climbing.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "What are Alice's favorite hobbies?", "2026-01-10", &plan(crate::search::plan::QueryIntent::PreferenceInference));
+        let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(ob.status, ObligationStatus::Unknown, "open-world enumeration honesty: {ob:?}");
+        assert_ne!(cert.status, CompletenessStatus::Complete);
+    }
+
+    #[test]
+    fn f2_temporal_plus_enumeration_carries_both_obligations() {
+        // "List all the favorite restaurants Alice and Bob visited last
+        // year" is temporal AND enumerating AND multi-hop at once — the
+        // certificate carries BOTH the temporal_window obligation and the
+        // open-world enumeration obligation, and is never Complete.
+        let query = "List all the favorite restaurants Alice and Bob visited last year";
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice and Bob visited Chez Panisse.", "2025-06-15"),
+            hit_article(2, "r2", "a2", "Bob loved the tasting menu at Alinea.", "2025-09-02"),
+        ]);
+        let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Satisfied, "in-window occurred_at evidence: {temporal:?}");
+        let enumeration = find(&cert, ObligationKind::MultiSourceBreadth, "open_world_enumeration");
+        assert_eq!(enumeration.status, ObligationStatus::Unknown, "{enumeration:?}");
+        assert_ne!(cert.status, CompletenessStatus::Complete, "temporal + enumeration never falsely complete: {cert:?}");
+    }
+
+    #[test]
+    fn f2_plain_list_queries_never_complete() {
+        // The reviewer's exact probes: plain list-shaped questions are
+        // open-world Partial even with perfectly good accepted passages.
+        for query in ["List Alice hobbies", "What are Alice's hobbies?"] {
+            let r = resp("ok", vec![
+                hit(1, "r1", "Alice enjoys violin and painting.", "2025-06-15"),
+            ]);
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::ListOrCount));
+            let ob = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+            assert_eq!(ob.status, ObligationStatus::Unknown, "{query}: {ob:?}");
+            assert!(ob.detail.contains("open_world_enumeration"), "{query}: {ob:?}");
+            assert_ne!(cert.status, CompletenessStatus::Complete, "{query} never complete: {cert:?}");
+        }
     }
 
 }
