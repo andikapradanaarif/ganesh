@@ -212,6 +212,144 @@ fn legacy_merged_row_ambiguity_and_projection() {
 }
 
 #[test]
+fn t3_case_distinct_units_conflict_like_distinct_values() {
+    // T3 regression: equal-authority, same-date, single-valued state facts
+    // "1 mW" and "1 MW" must conflict EXACTLY like "1 mW" vs "2 mW" — the
+    // canonical measurement identity makes milliwatts and megawatts strictly
+    // distinct objects competing for the one singleton slot.
+    for (left, right) in [("1 mW", "1 MW"), ("1 mW", "2 mW")] {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "The device drew power during the morning test.");
+        let (pid, text) = passage(&store, "r1");
+        let mut lspec = power_spec("left", left, "2026-01-01", vec![support(&pid, &text, "drew power")]);
+        lspec.slot_cardinality = "single".into();
+        lspec.fact_semantics = "state".into();
+        upsert_fact(&mut store, &lspec).unwrap();
+        let mut rspec = power_spec("right", right, "2026-01-01", vec![support(&pid, &text, "drew power")]);
+        rspec.slot_cardinality = "single".into();
+        rspec.fact_semantics = "state".into();
+        upsert_fact(&mut store, &rspec).unwrap();
+
+        let out = fact_search_snapshot(&store, &projects(), "Alice drew_power", "2026-01-15", "", false)
+            .unwrap()
+            .rank_with_options(10, true)
+            .unwrap();
+        assert_eq!(out.status, "conflicting_evidence", "{left} vs {right} must conflict: {}", out.status);
+        let g = out.aggregations.as_ref().and_then(|a| a.groups.iter().find(|g| g.predicate == "drew_power")).expect("aggregation group");
+        assert!(g.conflicts_present, "conflicts_present for {left} vs {right}");
+        assert!(g.numeric_summary.is_none(), "conflicted measurements never summarize");
+    }
+}
+
+#[test]
+fn t2_write_heals_legacy_merged_row_onto_surviving_measurement() {
+    // T2 exact reproduction: legacy pre-fix merged row (write-time text
+    // "1 mW", assertions P1 "1 mW" + P2 "1 MW"), P1 revoked, then P4
+    // confirms "1 MW" on the same date — the write must MERGE (never insert
+    // a competing row), and every read surface projects exactly "1 MW".
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2025-01-01"), "The device drew 1 mW during the morning test.");
+    let (pid1, text1) = passage(&store, "r1");
+    let r1_receipt = upsert_fact(&mut store, &power_spec("p1", "1 mW", "2025-01-01", vec![support(&pid1, &text1, "1 mW")])).unwrap();
+    imp(&mut store, entry("r2", "a", "alpha", "2025-01-01"), "The device drew 1 MW during the morning test.");
+    let (pid2, text2) = passage(&store, "r2");
+    let r2_receipt = upsert_fact(&mut store, &power_spec("p2", "1 MW", "2025-01-01", vec![support(&pid2, &text2, "1 MW")])).unwrap();
+
+    // Pre-fix legacy surgery: fold the megawatt assertion onto the
+    // milliwatt row and drop the megawatt row.
+    let a2 = crate::facts::write::assertion_id_for("alpha", "p2");
+    store.conn.execute(
+        "UPDATE fact_assertions SET fact_id = ?1 WHERE assertion_id = ?2",
+        rusqlite::params![r1_receipt.fact_id, a2],
+    ).unwrap();
+    for table in ["fact_supports", "fact_idempotency_keys"] {
+        store.conn.execute(
+            &format!("UPDATE {table} SET fact_id = ?1 WHERE fact_id = ?2"),
+            rusqlite::params![r1_receipt.fact_id, r2_receipt.fact_id],
+        ).unwrap();
+    }
+    store.conn.execute("DELETE FROM facts_fts WHERE fact_id = ?1", rusqlite::params![r2_receipt.fact_id]).unwrap();
+    store.conn.execute("DELETE FROM facts WHERE fact_id = ?1", rusqlite::params![r2_receipt.fact_id]).unwrap();
+    revoke(&store, "r1", "alpha").unwrap();
+
+    // P4 confirms the surviving megawatt measurement on the same date.
+    imp(&mut store, entry("r4", "a", "alpha", "2025-01-01"), "Confirmed: the device drew 1 MW during the morning test.");
+    let (pid4, text4) = passage(&store, "r4");
+    let receipt = upsert_fact(&mut store, &power_spec("p4", "1 MW", "2025-01-01", vec![support(&pid4, &text4, "1 MW")])).unwrap();
+    assert_eq!(receipt.status, "merged", "P4 merges into the healed row, never a competing insert: {receipt:?}");
+    assert_eq!(receipt.fact_id, r1_receipt.fact_id, "the merge target is the legacy row itself");
+
+    // Control: never-written-P1 baseline — P2 then P4 — merges identically.
+    let (_d2, mut control) = test_store();
+    imp(&mut control, entry("r2", "a", "alpha", "2025-01-01"), "The device drew 1 MW during the morning test.");
+    let (cpid2, ctext2) = passage(&control, "r2");
+    upsert_fact(&mut control, &power_spec("p2", "1 MW", "2025-01-01", vec![support(&cpid2, &ctext2, "1 MW")])).unwrap();
+    imp(&mut control, entry("r4", "a", "alpha", "2025-01-01"), "Confirmed: the device drew 1 MW during the morning test.");
+    let (cpid4, ctext4) = passage(&control, "r4");
+    let control_receipt = upsert_fact(&mut control, &power_spec("p4", "1 MW", "2025-01-01", vec![support(&cpid4, &ctext4, "1 MW")])).unwrap();
+    assert_eq!(control_receipt.status, "merged", "control merge parity");
+
+    // Read surfaces: exactly ONE hit, object exactly "1 MW" — never "1 mW".
+    let out = fact_search_snapshot(&store, &projects(), "Alice drew_power", "2026-01-15", "", false)
+        .unwrap()
+        .rank_with_options(10, true)
+        .unwrap();
+    assert_eq!(out.facts.len(), 1, "one consolidated hit: {:?}", out.facts.iter().map(|f| &f.object).collect::<Vec<_>>());
+    assert_eq!(out.facts[0].object, "1 MW", "surviving measurement projects everywhere: {:?}", out.facts[0].object);
+
+    let report = query_power_aggregations(&store, "2026-01-15");
+    let g = group_of(&report, "drew_power").expect("power group");
+    assert_eq!(g.operand_count, 1, "one operand: {g:?}");
+    let operand = &g.operands[0];
+    assert_eq!(operand.object_text, "1 MW", "the one operand is the surviving measurement");
+    assert!(operand.citations.len() >= 2, "P2 AND P4 citations ride the operand: {:?}", operand.citations);
+    assert!(g.numeric_summary.is_none(), "never a phantom 2 MW sum: {:?}", g.numeric_summary);
+
+    // Durable healing: the facts row itself now carries the surviving text.
+    let durable: String = store.conn.query_row(
+        "SELECT object_text FROM facts WHERE fact_id = ?1",
+        rusqlite::params![r1_receipt.fact_id],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(durable, "1 MW", "durable row healed inside the write transaction");
+}
+
+#[test]
+fn t2_open_measurement_conflict_blocks_merging() {
+    // T2 negative control: a legacy row whose surviving assertions STILL
+    // disagree on measurements ("1 mW" + "1 MW" both live) must never absorb
+    // a new write — agreeing with one side of an open conflict inserts a new
+    // row instead of reinforcing the conflict forever.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2025-01-01"), "The device drew 1 mW during the morning test.");
+    let (pid1, text1) = passage(&store, "r1");
+    let r1_receipt = upsert_fact(&mut store, &power_spec("p1", "1 mW", "2025-01-01", vec![support(&pid1, &text1, "1 mW")])).unwrap();
+    imp(&mut store, entry("r2", "a", "alpha", "2025-01-01"), "The device drew 1 MW during the morning test.");
+    let (pid2, text2) = passage(&store, "r2");
+    let r2_receipt = upsert_fact(&mut store, &power_spec("p2", "1 MW", "2025-01-01", vec![support(&pid2, &text2, "1 MW")])).unwrap();
+    let a2 = crate::facts::write::assertion_id_for("alpha", "p2");
+    store.conn.execute(
+        "UPDATE fact_assertions SET fact_id = ?1 WHERE assertion_id = ?2",
+        rusqlite::params![r1_receipt.fact_id, a2],
+    ).unwrap();
+    for table in ["fact_supports", "fact_idempotency_keys"] {
+        store.conn.execute(
+            &format!("UPDATE {table} SET fact_id = ?1 WHERE fact_id = ?2"),
+            rusqlite::params![r1_receipt.fact_id, r2_receipt.fact_id],
+        ).unwrap();
+    }
+    store.conn.execute("DELETE FROM facts_fts WHERE fact_id = ?1", rusqlite::params![r2_receipt.fact_id]).unwrap();
+    store.conn.execute("DELETE FROM facts WHERE fact_id = ?1", rusqlite::params![r2_receipt.fact_id]).unwrap();
+    // NO revocation — both assertions survive with disagreeing measurements.
+
+    imp(&mut store, entry("r4", "a", "alpha", "2025-01-01"), "Confirmed: the device drew 1 MW during the morning test.");
+    let (pid4, text4) = passage(&store, "r4");
+    let receipt = upsert_fact(&mut store, &power_spec("p4", "1 MW", "2025-01-01", vec![support(&pid4, &text4, "1 MW")])).unwrap();
+    assert_eq!(receipt.status, "inserted", "open measurement conflict is never mergeable: {receipt:?}");
+    assert_ne!(receipt.fact_id, r1_receipt.fact_id);
+}
+
+#[test]
 fn foreign_project_fact_is_invisible_with_oracle_free_parity() {
     // Baseline: clean store, alpha facts only.
     let (_d1, mut base) = test_store();

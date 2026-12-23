@@ -79,9 +79,16 @@ pub fn normalize_object_text(text: &str) -> String {
 /// into one memory. Unresolved rows fall back to normalized lexical identity,
 /// and only the write path may enrich unresolved rows into resolved ones.
 pub(crate) fn object_identity_key(object_entity_id: Option<&str>, object_text: &str) -> String {
+    // T3 precedence: a resolved entity wins; otherwise a measurement-shaped
+    // object carries its exact canonical measurement identity (so "1 mW"
+    // and "1 MW" are NEVER the same fact while "1.0 mW" and "1 mW" are);
+    // everything else falls back to the normalized literal.
     match object_entity_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => format!("ent:{id}"),
-        None => format!("lit:{}", normalize_object_text(object_text)),
+        None => match aggregate::canonical_measurement_identity(object_text) {
+            Some(mk) => format!("meas:{mk}"),
+            None => format!("lit:{}", normalize_object_text(object_text)),
+        },
     }
 }
 

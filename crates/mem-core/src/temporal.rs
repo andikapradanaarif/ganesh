@@ -338,7 +338,7 @@ pub fn parse_temporal_query(query: &str) -> Option<TemporalWindow> {
                     }
                 }
             }
-            search_from = pos + 1;
+            search_from = lower.get(pos..).and_then(|t| t.chars().next()).map_or(lower.len(), |c| pos + c.len_utf8());
         }
     }
     let bytes = lower.as_bytes();
@@ -440,9 +440,10 @@ fn find_textual_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
     for (name, mm) in MONTHS {
         let mut search_from = 0usize;
         while search_from < lower.len() {
-            let Some(rel) = lower[search_from..].find(&format!("{name} ")) else { break };
+            let Some(rel) = lower.get(search_from..).and_then(|t| t.find(&format!("{name} "))) else { break };
             let pos = search_from + rel;
-            let tail = lower[pos + name.len() + 1..].trim_start_matches(' ');
+            let Some(raw_tail) = lower.get(pos + name.len() + 1..) else { break };
+            let tail = raw_tail.trim_start_matches(' ');
             let daystr: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !daystr.is_empty() {
                 if let Ok(d) = daystr.parse::<u32>() {
@@ -459,7 +460,7 @@ fn find_textual_date(lower: &str) -> Option<(i64, u32, u32, usize)> {
                     }
                 }
             }
-            search_from = pos + 1;
+            search_from = lower.get(pos..).and_then(|t| t.chars().next()).map_or(lower.len(), |c| pos + c.len_utf8());
         }
     }
     None
@@ -585,8 +586,19 @@ pub fn parse_temporal_query_exact_as_of(query: &str, as_of: &str) -> Option<Temp
     // differ (before/after are ALWAYS strictly exclusive here, including
     // exact dates), while the legacy padded/inexact behavior stays frozen
     // for retrieval.
-    if let Some(w) = closed_range_exact(&lower, ry, rm, rd) {
-        return Some(w);
+    // T5: a date-shaped expression naming a day that does not exist in the
+    // real calendar vetoes the entire parse IMMEDIATELY — never silently
+    // degrading to a bare month or a one-sided endpoint.
+    if has_invalid_calendar_date(&lower) {
+        return None;
+    }
+    match closed_range_exact(&lower, ry, rm, rd) {
+        ClosedRangeParse::Resolved(w) => return Some(w),
+        // T5: half-parsed or inverted ranges never fall through to the
+        // single-anchor or bare-month paths — the certificate must surface
+        // `temporal_window = Unknown`.
+        ClosedRangeParse::UnresolvedRange => return None,
+        ClosedRangeParse::NotARange => {}
     }
     if let Some((start, end, pos)) = extract_anchor_exact(&lower, ry, rm, rd) {
         return Some(range_wrap_exact(&lower, pos, &start, &end));
@@ -646,7 +658,7 @@ fn head_ends_with_word(head: &str, word: &str) -> bool {
 /// dates are NOT exempt from the strictly-exclusive boundary shift:
 /// "before 2026-01-09" excludes the 9th itself.
 fn range_wrap_exact(lower: &str, pos: usize, start: &str, end: &str) -> TemporalWindow {
-    let head = lower[..pos].trim_end();
+    let head = lower.get(..pos).unwrap_or("").trim_end();
     if head_ends_with_word(head, "before") {
         return TemporalWindow { start: String::new(), end: shift_iso(start, -1), kind: "before" };
     }
@@ -668,7 +680,7 @@ fn find_bounded(lower: &str, phrase: &str) -> Option<usize> {
     let bytes = lower.as_bytes();
     let mut start = 0usize;
     while start <= bytes.len() {
-        let off = lower[start..].find(phrase)?;
+        let off = lower.get(start..)?.find(phrase)?;
         let i = start + off;
         let end = i + phrase.len();
         let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
@@ -676,7 +688,10 @@ fn find_bounded(lower: &str, phrase: &str) -> Option<usize> {
         if before_ok && after_ok {
             return Some(i);
         }
-        start = i + 1;
+        // Advance by the full UTF-8 width of the character at `i` — a raw
+        // byte step can land inside a multi-byte character and the next
+        // slice would panic.
+        start = lower.get(i..).and_then(|t| t.chars().next()).map_or(bytes.len(), |c| i + c.len_utf8());
     }
     None
 }
@@ -762,9 +777,9 @@ fn extract_anchor_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<(Strin
     for (name, mm) in MONTHS {
         let mut search_from = 0usize;
         while search_from < lower.len() {
-            let Some(rel) = lower[search_from..].find(&format!("{name} ")) else { break };
+            let Some(rel) = lower.get(search_from..).and_then(|t| t.find(&format!("{name} "))) else { break };
             let pos = search_from + rel;
-            let tail = &lower[pos + name.len() + 1..];
+            let Some(tail) = lower.get(pos + name.len() + 1..) else { break };
             let year: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
             if year.len() == 4 {
                 if let Ok(y) = year.parse::<i64>() {
@@ -775,7 +790,7 @@ fn extract_anchor_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<(Strin
                     }
                 }
             }
-            search_from = pos + 1;
+            search_from = lower.get(pos..).and_then(|t| t.chars().next()).map_or(lower.len(), |c| pos + c.len_utf8());
         }
     }
     if let Some(span) = relative_anchor_span(lower, ry, rm, rd) {
@@ -785,27 +800,40 @@ fn extract_anchor_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<(Strin
     for (name, mm) in MONTHS {
         let mut search_from = 0usize;
         while search_from < lower.len() {
-            let Some(rel) = lower[search_from..].find(&format!("{name} ")) else { break };
+            let Some(rel) = lower.get(search_from..).and_then(|t| t.find(&format!("{name} "))) else { break };
             let pos = search_from + rel;
-            let tail = lower[pos + name.len() + 1..].trim_start_matches(' ');
+            let Some(raw_tail) = lower.get(pos + name.len() + 1..) else { break };
+            let tail = raw_tail.trim_start_matches(' ');
             let daystr: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !daystr.is_empty() && daystr.len() <= 2 {
                 if let Ok(d) = daystr.parse::<u32>() {
                     if (1..=31).contains(&d) {
-                        let after = tail[daystr.len()..].trim_start();
+                        let after = tail.get(daystr.len()..).unwrap_or("").trim_start();
                         // Not a yearful textual date (handled above) and not
                         // a month-year expression.
                         if !after.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().len().eq(&4) {
                             let y0 = if (mm as i64) < rm || ((mm as i64) == rm && (d as i64) <= rd) { ry } else { ry - 1 };
-                            if d <= last_day_of_month(y0, mm) {
-                                let iso = format!("{y0:04}-{mm:02}-{d:02}");
-                                return Some((iso.clone(), iso, pos));
+                            // T5: February 29 searches backward up to 8 years
+                            // for the most recent leap year — never falling
+                            // through to a whole non-leap February.
+                            let resolved = if mm == 2 && d == 29 {
+                                ((y0 - 8)..=y0).rev().find(|y| is_leap(*y))
+                            } else if d <= last_day_of_month(y0, mm) {
+                                Some(y0)
+                            } else {
+                                None
+                            };
+                            if let Some(y) = resolved {
+                                if d <= last_day_of_month(y, mm) {
+                                    let iso = format!("{y:04}-{mm:02}-{d:02}");
+                                    return Some((iso.clone(), iso, pos));
+                                }
                             }
                         }
                     }
                 }
             }
-            search_from = pos + 1;
+            search_from = lower.get(pos..).and_then(|t| t.chars().next()).map_or(lower.len(), |c| pos + c.len_utf8());
         }
     }
     // Bare 4-digit year.
@@ -816,14 +844,14 @@ fn extract_anchor_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<(Strin
             let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
             let after_ok = i + 4 >= bytes.len() || !bytes[i + 4].is_ascii_digit();
             if before_ok && after_ok {
-                if let Ok(y) = lower[i..i + 4].parse::<i64>() {
+                if let Some(y) = lower.get(i..i + 4).and_then(|t| t.parse::<i64>().ok()) {
                     if (1900..=2100).contains(&y) {
                         return Some((format!("{y:04}-01-01"), format!("{y:04}-12-31"), i));
                     }
                 }
             }
         }
-        i += 1;
+        i += lower.get(i..).and_then(|t| t.chars().next()).map_or(1, |c| c.len_utf8());
     }
     None
 }
@@ -832,7 +860,7 @@ fn extract_anchor_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<(Strin
 /// whitespace trimmed). Returns (start_iso, end_iso, consumed_len) where
 /// the span covers the whole named period (a day is its own start and end,
 /// a month spans first..last, relative anchors use their exact spans).
-fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, String, usize)> {
+fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, String, usize, bool)> {
     let s = s.trim_start();
     let rdays = days_from_civil(ry, rm, rd);
     let span = |start_days: i64, end_days: i64| {
@@ -840,14 +868,15 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
         let (ey, em, ed) = civil_from_days(end_days);
         (fmt_iso(sy, sm, sd), fmt_iso(ey, em, ed))
     };
-    // ISO date.
-    if s.len() >= 10 {
-        let cand = &s[..10];
-        if cand.as_bytes()[4] == b'-' && cand.as_bytes()[7] == b'-'
+    // ISO date. `s.get` never panics when a multi-byte UTF-8 character
+    // straddles byte 10 — the shape simply is not an ISO date then.
+    if let Some(cand) = s.get(..10) {
+        if cand.len() == 10
+            && cand.as_bytes()[4] == b'-' && cand.as_bytes()[7] == b'-'
             && cand.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() })
             && parse_iso(cand).is_some()
         {
-            return Some((cand.to_string(), cand.to_string(), 10));
+            return Some((cand.to_string(), cand.to_string(), 10, false));
         }
     }
     // Relative anchors at the start of the endpoint string.
@@ -855,7 +884,7 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
         if s.starts_with(phrase) && s[phrase.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric()) {
             let d = rdays - days_back;
             let (a, b) = span(d, d);
-            return Some((a, b, phrase.len()));
+            return Some((a, b, phrase.len(), false));
         }
     }
     for (phrase, calc) in [
@@ -872,7 +901,7 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
                 }
                 _ => span(days_from_civil(ry - 1, 1, 1), days_from_civil(ry - 1, 12, 31)),
             };
-            return Some((a, b, phrase.len()));
+            return Some((a, b, phrase.len(), false));
         }
     }
     // "N units ago" at the string start.
@@ -882,24 +911,41 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
             let numstr = toks[0];
             if let Some(n) = numstr.parse().ok().or_else(|| NUMWORDS.iter().find(|(x, _)| *x == numstr).map(|(_, v)| *v)) {
                 let unit = toks[1].trim_end_matches('s');
-                let consumed = numstr.len() + 1 + toks[1].len() + 1 + 3;
+                // Byte-exact end of "ago": walk the whitespace-separated
+                // token boundaries instead of assuming single spaces —
+                // "2  days  ago" consumes exactly through the 'o'.
+                let mut offsets: Vec<(usize, usize)> = Vec::new();
+                let mut start: Option<usize> = None;
+                for (i, c) in s.char_indices() {
+                    if c.is_whitespace() {
+                        if let Some(st) = start.take() {
+                            offsets.push((st, i));
+                        }
+                    } else if start.is_none() {
+                        start = Some(i);
+                    }
+                }
+                if let Some(st) = start {
+                    offsets.push((st, s.len()));
+                }
+                let consumed = offsets.get(2).map(|(st, _)| st + 3).unwrap_or(s.len());
                 match unit {
                     "day" => {
                         let (a, b) = span(rdays - n, rdays - n);
-                        return Some((a, b, consumed));
+                        return Some((a, b, consumed, false));
                     }
                     "week" => {
                         let (a, b) = span(rdays - 7 * n - 6, rdays - 7 * n);
-                        return Some((a, b, consumed));
+                        return Some((a, b, consumed, false));
                     }
                     "month" => {
                         let (y, m, _) = add_months(ry, rm, 1, -n);
                         let (a, b) = span(days_from_civil(y, m, 1), days_from_civil(y, m, days_in_month(y, m)));
-                        return Some((a, b, consumed));
+                        return Some((a, b, consumed, false));
                     }
                     "year" => {
                         let (a, b) = span(days_from_civil(ry - n, 1, 1), days_from_civil(ry - n, 12, 31));
-                        return Some((a, b, consumed));
+                        return Some((a, b, consumed, false));
                     }
                     _ => {}
                 }
@@ -924,28 +970,45 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
                 if (1900..=2100).contains(&y) {
                     let start = format!("{y:04}-{mm:02}-01");
                     let end = format!("{y:04}-{mm:02}-{:02}", last_day_of_month(y, mm));
-                    return Some((start, end, name.len() + leading_ws + 4));
+                    return Some((start, end, name.len() + leading_ws + 4, false));
                 }
             }
         } else if !digits.is_empty() && digits.len() <= 2 {
             if let Ok(d) = digits.parse::<u32>() {
                 if (1..=31).contains(&d) {
-                    let rest = tail[digits.len()..].trim_start_matches([',', ' ']);
+                    let rest = tail.get(digits.len()..).unwrap_or("").trim_start_matches([',', ' ']);
                     let yearstr: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                     if yearstr.len() == 4 {
                         if let Ok(y) = yearstr.parse::<i64>() {
+                            // Strict calendar validation (T5): a yearful date
+                            // that does not exist is never an endpoint — the
+                            // invalid-date pre-scan has already vetoed the
+                            // whole query, so this only confirms validity.
                             if (1900..=2100).contains(&y) && d <= last_day_of_month(y, mm) {
                                 let iso = format!("{y:04}-{mm:02}-{d:02}");
-                                let consumed = name.len() + leading_ws + digits.len() + (tail[digits.len()..].len() - rest.len()) + 4;
-                                return Some((iso.clone(), iso, consumed));
+                                let consumed = name.len() + leading_ws + digits.len() + (tail.get(digits.len()..).map_or(0, |t| t.len() - rest.len())) + 4;
+                                return Some((iso.clone(), iso, consumed, false));
                             }
                         }
-                    }
-                    // Yearless month-day: most recent occurrence <= as_of.
-                    let y0 = if (mm as i64) < rm || ((mm as i64) == rm && (d as i64) <= rd) { ry } else { ry - 1 };
-                    if d <= last_day_of_month(y0, mm) {
-                        let iso = format!("{y0:04}-{mm:02}-{d:02}");
-                        return Some((iso.clone(), iso, name.len() + leading_ws + digits.len()));
+                    } else {
+                        // Yearless month-day: most recent occurrence <= as_of.
+                        // February 29 searches backward up to 8 years for the
+                        // most recent leap year — never falling through to a
+                        // whole non-leap February.
+                        let y0 = if (mm as i64) < rm || ((mm as i64) == rm && (d as i64) <= rd) { ry } else { ry - 1 };
+                        let resolved = if mm == 2 && d == 29 {
+                            ((y0 - 8)..=y0).rev().find(|y| is_leap(*y))
+                        } else if d <= last_day_of_month(y0, mm) {
+                            Some(y0)
+                        } else {
+                            None
+                        };
+                        if let Some(y) = resolved {
+                            if d <= last_day_of_month(y, mm) {
+                                let iso = format!("{y:04}-{mm:02}-{d:02}");
+                                return Some((iso.clone(), iso, name.len() + leading_ws + digits.len(), true));
+                            }
+                        }
                     }
                 }
             }
@@ -954,7 +1017,7 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
             let y0 = if (mm as i64) <= rm { ry } else { ry - 1 };
             let start = format!("{y0:04}-{mm:02}-01");
             let end = format!("{y0:04}-{mm:02}-{:02}", last_day_of_month(y0, mm));
-            return Some((start, end, name.len()));
+            return Some((start, end, name.len(), true));
         }
     }
     // Bare year.
@@ -963,9 +1026,9 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
         if digits.len() == 4 {
             if let Ok(y) = digits.parse::<i64>() {
                 if (1900..=2100).contains(&y) {
-                    let after = s[4..].chars().next();
+                    let after = s.get(4..).and_then(|t| t.chars().next());
                     if after.is_none_or(|c| !c.is_ascii_digit()) {
-                        return Some((format!("{y:04}-01-01"), format!("{y:04}-12-31"), 4));
+                        return Some((format!("{y:04}-01-01"), format!("{y:04}-12-31"), 4, false));
                     }
                 }
             }
@@ -974,47 +1037,356 @@ fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, S
     None
 }
 
-/// Closed ranges (S4): "between <A> and <B>" and "from <A> to/through <B>"
-/// resolve to [start_of_A, end_of_B]. Yearless endpoints resolve to their
-/// most recent occurrence <= as_of, wrapping the end forward one year when
-/// the raw resolution would invert the range.
-fn closed_range_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<TemporalWindow> {
-    let try_split = |tail: &str, seps: &[&str]| -> Option<(String, String, String, String)> {
-        let (a_start, a_end, consumed) = parse_exact_endpoint(tail, ry, rm, rd)?;
-        let rest = tail[consumed..].trim_start();
+/// T5 range-parse outcome. `UnresolvedRange` means the query is shaped like
+/// a temporal range but cannot resolve to a coherent exact window — the
+/// certificate must surface `temporal_window = Unknown`, never a silent
+/// one-sided fallback. `NotARange` means neither side looks temporal at all
+/// (ordinary comparison text like "difference between Alice and Bob").
+pub(crate) enum ClosedRangeParse {
+    Resolved(TemporalWindow),
+    UnresolvedRange,
+    NotARange,
+}
+
+/// T5: does `s` BEGIN with an explicit (yearful) calendar date — ISO
+/// "2025-06-30" or textual "june 30 2025"? Bare "A to B" ranges are only
+/// recognized when the left side is explicit, so ordinary "to" phrasing
+/// never misfires.
+fn starts_with_explicit_date(s: &str) -> bool {
+    if let Some(cand) = s.get(..10) {
+        if cand.len() == 10
+            && cand.as_bytes()[4] == b'-' && cand.as_bytes()[7] == b'-'
+            && cand.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() })
+            && parse_iso(cand).is_some()
+        {
+            return true;
+        }
+    }
+    for (name, _) in MONTHS {
+        if !s.starts_with(name) {
+            continue;
+        }
+        let after_name = &s[name.len()..];
+        if after_name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let tail = after_name.trim_start();
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && digits.len() <= 2 {
+            if let Ok(d) = digits.parse::<u32>() {
+                if (1..=31).contains(&d) {
+                    let rest = tail.get(digits.len()..).unwrap_or("").trim_start_matches([',', ' ']);
+                    let yearstr: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if yearstr.len() == 4 {
+                        if let Ok(y) = yearstr.parse::<i64>() {
+                            if (1900..=2100).contains(&y) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// T5: scan the WHOLE query for date-shaped expressions that name a day
+/// which does not exist in the real calendar — ISO "2025-02-31", textual
+/// "february 31 2025"/"february 29 2025" (non-leap explicit year), and
+/// yearless "april 31" (invalid in every year). Yearless "february 29" is
+/// VALID (leap-year backward search resolves it) and is not flagged.
+/// Returns true when at least one such invalid date shape is present.
+pub(crate) fn has_invalid_calendar_date(lower: &str) -> bool {
+    // ISO shapes — same recognition as find_iso_date.
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 10 <= bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            if let Some(cand) = lower.get(i..i + 10) {
+                let b = cand.as_bytes();
+                if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+                    let digit_shape = cand.chars().enumerate().all(|(k, c)| if k == 4 || k == 7 { c == '-' } else { c.is_ascii_digit() });
+                    if digit_shape {
+                        let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+                        let after_ok = i + 10 >= bytes.len() || !bytes[i + 10].is_ascii_digit();
+                        if before_ok && after_ok {
+                            if let Some((y, m, d)) = parse_iso(cand) {
+                                if (1..=12).contains(&m) && (1..=31).contains(&d) && d > i64::from(last_day_of_month(y, m as u32)) {
+                                    return true;
+                                }
+                            } else {
+                                // Digit-shaped but unparseable as a calendar
+                                // month/day at all (e.g. month 00 or 13) is
+                                // not a date — no opinion.
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += lower.get(i..).and_then(|t| t.chars().next()).map_or(1, |c| c.len_utf8());
+    }
+    // Textual shapes — "month D[,] YYYY" (explicit year) and yearless "month D".
+    for (name, mm) in MONTHS {
+        let mut search_from = 0usize;
+        while search_from < lower.len() {
+            let Some(rel) = lower.get(search_from..).and_then(|t| t.find(&format!("{name} "))) else { break };
+            let pos = search_from + rel;
+            let Some(raw_tail) = lower.get(pos + name.len() + 1..) else { break };
+            let tail = raw_tail.trim_start_matches(' ');
+            let daystr: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !daystr.is_empty() && daystr.len() <= 2 {
+                if let Ok(d) = daystr.parse::<u32>() {
+                    if (1..=31).contains(&d) {
+                        let rest = tail.get(daystr.len()..).unwrap_or("").trim_start_matches([',', ' ']);
+                        let yearstr: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if yearstr.len() == 4 {
+                            if let Ok(y) = yearstr.parse::<i64>() {
+                                if (1900..=2100).contains(&y) && d > last_day_of_month(y, mm) {
+                                    return true;
+                                }
+                            }
+                        } else {
+                            // Yearless month-day: invalid only when the day
+                            // cannot exist in ANY year — February 29 survives
+                            // (leap years), everything above the month's
+                            // maximum does not.
+                            let max_possible = if mm == 2 { 29 } else { last_day_of_month(2021, mm) };
+                            if d > max_possible {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            search_from = lower.get(pos..).and_then(|t| t.chars().next()).map_or(lower.len(), |c| pos + c.len_utf8());
+        }
+    }
+    false
+}
+
+/// Closed ranges (S4/T5): "between <A> and <B>", "from <A> to/through <B>",
+/// and bare "<A> to <B>" when <A> is an explicit date. Resolves to
+/// [start_of_A, end_of_B]. Yearless endpoints resolve to their most recent
+/// occurrence <= as_of. The year-wrap correction applies ONLY when a
+/// yearless endpoint is involved: explicit inversions ("from 2025-06-30 to
+/// 2025-06-01") are `UnresolvedRange`, never rewritten into another year.
+fn closed_range_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> ClosedRangeParse {
+    // Returns (a_start, a_end, b_start, b_end, a_yearless, b_yearless,
+    // a_parsed, b_attempted_and_failed). When the first endpoint parses and
+    // a separator follows but the second endpoint does not, the range is
+    // half-temporal: UnresolvedRange, never a silent one-sided window.
+    let try_split = |tail: &str, seps: &[&str]| -> Option<(String, String, String, bool, bool)> {
+        let (a_start, a_end, consumed, a_yearless) = parse_exact_endpoint(tail, ry, rm, rd)?;
+        let rest = tail.get(consumed..).unwrap_or("").trim_start();
         for sep in seps {
             if let Some(stripped) = rest.strip_prefix(sep) {
                 let b_tail = stripped.trim_start();
-                let (b_start, b_end, _) = parse_exact_endpoint(b_tail, ry, rm, rd)?;
-                return Some((a_start, a_end, b_start, b_end));
+                let Some((_b_start, b_end, _, b_yearless)) = parse_exact_endpoint(b_tail, ry, rm, rd) else {
+                    return Some((String::new(), String::new(), "UNRESOLVED".to_string(), false, false));
+                };
+                return Some((a_start, a_end, b_end, a_yearless, b_yearless));
             }
         }
         None
     };
-    let mut resolved: Option<(String, String, String, String)> = None;
+    // One-sided-resolution detector: did EITHER side of a recognized range
+    // frame fail while the other parsed?
+    let mut half_resolved = false;
+    let mut resolved: Option<(String, String, String, bool, bool)> = None;
     if let Some(pos) = find_bounded(lower, "between") {
-        let tail = lower[pos + "between".len()..].trim_start();
-        resolved = try_split(tail, &["and "]);
-    }
-    if resolved.is_none() {
-        if let Some(pos) = find_bounded(lower, "from") {
-            let tail = lower[pos + "from".len()..].trim_start();
-            resolved = try_split(tail, &["to ", "through "]);
+        let tail = lower.get(pos + "between".len()..).unwrap_or("").trim_start();
+        if let Some(r) = try_split(tail, &["and "]) {
+            if r.2 == "UNRESOLVED" {
+                half_resolved = true;
+            } else {
+                resolved = Some(r);
+            }
         }
     }
-    let (a_start, _a_end, _b_start, mut b_end) = resolved?;
-    // Year wrap: both endpoints resolved independently to their most recent
-    // occurrence <= as_of, so when the end still precedes the start the
-    // range crosses a year boundary — bump the end forward one year (one
-    // bump always suffices: independently-resolved endpoints can be
-    // inverted by at most one year).
-    if !b_end.is_empty() && b_end < a_start {
-        let y: i64 = b_end[0..4].parse().unwrap_or(0);
-        b_end = format!("{:04}{}", y + 1, &b_end[4..]);
+    if resolved.is_none() && !half_resolved {
+        if let Some(pos) = find_bounded(lower, "from") {
+            let tail = lower.get(pos + "from".len()..).unwrap_or("").trim_start();
+            if let Some(r) = try_split(tail, &["to ", "through "]) {
+                if r.2 == "UNRESOLVED" {
+                    half_resolved = true;
+                } else {
+                    resolved = Some(r);
+                }
+            }
+        }
     }
-    Some(TemporalWindow { start: a_start, end: b_end, kind: "range" })
+    if resolved.is_none() && !half_resolved {
+        // Bare "<A> to <B>" — only when <A> is an explicit calendar date.
+        let head = lower.trim_start();
+        if starts_with_explicit_date(head) {
+            if let Some(r) = try_split(head, &["to ", "through "]) {
+                if r.2 == "UNRESOLVED" {
+                    half_resolved = true;
+                } else {
+                    resolved = Some(r);
+                }
+            }
+        }
+    }
+    if resolved.is_none() && !half_resolved {
+        // Symmetric one-sided detection (T5): the LEFT side failing to parse
+        // must not make a right-sided temporal endpoint disappear either.
+        // Scan each frame's tail for the separator and test what follows.
+        for (frame, seps) in [("between", &["and "][..]), ("from", &["to ", "through "][..])] {
+            if half_resolved {
+                break;
+            }
+            let Some(pos) = find_bounded(lower, frame) else { continue };
+            let tail = lower.get(pos + frame.len()..).unwrap_or("").trim_start();
+            for sep in seps {
+                let mut scan = 0usize;
+                while scan < tail.len() {
+                    let Some(rel) = tail.get(scan..).and_then(|t| t.find(sep)) else { break };
+                    let at = scan + rel;
+                    let before_ok = at == 0 || tail.as_bytes().get(at.wrapping_sub(1)).is_some_and(|b| !b.is_ascii_alphanumeric());
+                    if before_ok {
+                        let b_tail = tail.get(at + sep.len()..).unwrap_or("").trim_start();
+                        if parse_exact_endpoint(b_tail, ry, rm, rd).is_some() {
+                            // The right side is temporal while the left side
+                            // (everything before the separator) is not — and
+                            // the left side is non-empty.
+                            if !tail.get(..at).unwrap_or("").trim().is_empty() {
+                                half_resolved = true;
+                            }
+                            break;
+                        }
+                    }
+                    scan = tail.get(at..).and_then(|t| t.chars().next()).map_or(tail.len(), |c| at + c.len_utf8());
+                }
+            }
+        }
+    }
+    if half_resolved {
+        return ClosedRangeParse::UnresolvedRange;
+    }
+    let Some((a_start, _a_end, mut b_end, a_yearless, b_yearless)) = resolved else {
+        return ClosedRangeParse::NotARange;
+    };
+    // Year wrap (T5): ONLY when a yearless endpoint participates. Explicit
+    // inversions are unresolved — never rewritten across years.
+    if !b_end.is_empty() && b_end < a_start {
+        if !a_yearless && !b_yearless {
+            return ClosedRangeParse::UnresolvedRange;
+        }
+        if a_yearless && !b_yearless {
+            // The yearless left side resolved too late — pull it back one year.
+            let y: i64 = a_start.get(..4).and_then(|t| t.parse().ok()).unwrap_or(0);
+            let shifted = format!("{:04}{}", y - 1, a_start.get(4..).unwrap_or(""));
+            return ClosedRangeParse::Resolved(TemporalWindow { start: shifted, end: b_end, kind: "range" });
+        }
+        // b is yearless (with or without a yearless): wrap the end forward
+        // one year — one bump suffices because independently-resolved
+        // endpoints invert by at most one year.
+        let y: i64 = b_end.get(..4).and_then(|t| t.parse().ok()).unwrap_or(0);
+        b_end = format!("{:04}{}", y + 1, b_end.get(4..).unwrap_or(""));
+    }
+    ClosedRangeParse::Resolved(TemporalWindow { start: a_start, end: b_end, kind: "range" })
 }
 
+
+#[cfg(test)]
+mod t1_t5_exact_tests {
+    use super::*;
+
+    fn parse(q: &str) -> Option<TemporalWindow> {
+        parse_temporal_query_exact_as_of(q, "2026-01-10")
+    }
+
+    // ---------- T1: UTF-8 panic elimination ----------
+
+    #[test]
+    fn t1_utf8_multibyte_queries_never_panic() {
+        // Every one of these previously risked a byte-index panic inside the
+        // strict endpoint/range machinery; the parse outcome may legitimately
+        // be None — the requirement is that it RETURNS.
+        for q in [
+            "What did Alice order from Caf\u{e9} Ren\u{e9}?",
+            "Between Caf\u{e9} and R\u{e9}sum\u{e9}",
+            "From \u{6771}\u{4eac} to \u{5927}\u{962a}",
+            "From 2025-06-01 to Caf\u{e9}",
+            "from 2  days  ago to yesterday",
+        ] {
+            let _ = parse(q);
+        }
+    }
+
+    #[test]
+    fn t1_multibyte_before_iso_window_does_not_panic() {
+        // Multi-byte characters ahead of the ISO scan window must not panic.
+        let _ = parse("Caf\u{e9} Ren\u{e9} before 2025-06-01");
+        let _ = parse("\u{6771}\u{4eac}\u{5927}\u{962a}\u{6771}\u{4eac}\u{5927}\u{962a} 2025-06-01");
+    }
+
+    #[test]
+    fn t1_multi_space_days_ago_range_resolves_exactly() {
+        // "from 2  days  ago to yesterday" at as_of 2026-01-10:
+        // A = 2026-01-08 (2 days ago), B = yesterday = 2026-01-09.
+        let w = parse("from 2  days  ago to yesterday").expect("range must resolve");
+        assert_eq!(w.start, "2026-01-08", "multi-space ago endpoint");
+        assert_eq!(w.end, "2026-01-09", "yesterday endpoint");
+        assert_eq!(w.kind, "range");
+    }
+
+    // ---------- T5: strict calendar / range resolution ----------
+
+    #[test]
+    fn t5_inverted_explicit_range_is_unresolved() {
+        assert!(parse("from 2025-06-30 to 2025-06-01").is_none(), "explicit inversion never rewrites the year");
+        assert!(parse("June 30 2025 to June 1 2025").is_none(), "bare explicit inversion");
+    }
+
+    #[test]
+    fn t5_half_temporal_range_is_unresolved() {
+        assert!(parse("Between June 2025 and last weekend").is_none(), "never silently June 2025 alone");
+    }
+
+    #[test]
+    fn t5_yearless_february_29_leap_search() {
+        let w = parse("What happened on February 29?").expect("leap-day must resolve");
+        assert_eq!(w.start, "2024-02-29");
+        assert_eq!(w.end, "2024-02-29");
+    }
+
+    #[test]
+    fn t5_invalid_calendar_dates_veto_immediately() {
+        assert!(parse("February 31 2025 to March 10 2025").is_none());
+        assert!(parse("what changed on 2025-02-31").is_none());
+        assert!(parse("what happened on February 29 2025").is_none(), "explicit non-leap year");
+        assert!(parse("what happened on April 31").is_none(), "invalid in every year");
+    }
+
+    #[test]
+    fn t5_yearless_cross_year_control() {
+        let w = parse("Between December 20 and January 5").expect("yearless cross-year control");
+        assert_eq!(w.start, "2025-12-20");
+        assert_eq!(w.end, "2026-01-05");
+    }
+
+    #[test]
+    fn t5_valid_ranges_still_resolve() {
+        let w = parse("from 2025-06-01 to 2025-06-30").expect("valid explicit range");
+        assert_eq!(w.start, "2025-06-01");
+        assert_eq!(w.end, "2025-06-30");
+        let w2 = parse("Between June 2025 and July 2025").expect("valid month range");
+        assert_eq!(w2.start, "2025-06-01");
+        assert_eq!(w2.end, "2025-07-31");
+    }
+
+    #[test]
+    fn t5_non_temporal_comparison_is_not_a_range() {
+        // Neither side temporal — must NOT be treated as an unresolved
+        // temporal range (falls through to other anchors, here none).
+        assert!(parse("difference between Alice and Bob").is_none());
+        assert!(parse("What did Alice order from Caf\u{e9} Ren\u{e9}?").is_none());
+    }
+}
 
 #[cfg(test)]
 mod exact_window_tests {

@@ -117,27 +117,85 @@ impl SupportCoverage {
     }
 }
 
+/// Certification-grade clause term sets (T4). Starts from the frozen
+/// retrieval-safe multipart decomposition, strips pure temporal stems (a
+/// decomposed "yesterday" riding one conjunct is never clause content), and
+/// repairs the asymmetric "both <actor> and <actor> <predicate>" shape: the
+/// shared predicate/pivots of the longer conjunct bind onto BOTH clauses,
+/// so a passage must genuinely speak to each actor doing the asked thing —
+/// "Alice transferred 6 Mb" covers neither "alic+finish" nor "bob+finish"
+/// and can never pose as evidence for what both Alice and Bob finished.
+fn certification_clauses(query: &str) -> Option<Vec<Vec<String>>> {
+    let mp = crate::search::multipart::detect(query)?;
+    if mp.clauses.len() < 2 {
+        return None;
+    }
+    let temporal_stems = temporal_exclusion_stems();
+    let strip = |terms: &[String]| -> Vec<String> {
+        let filtered: Vec<String> = terms.iter().filter(|t| !temporal_stems.contains(t.as_str())).cloned().collect();
+        if filtered.is_empty() { terms.to_vec() } else { filtered }
+    };
+    let mut clauses: Vec<Vec<String>> = mp.clauses.iter().map(|c| strip(c)).collect();
+    if clauses.len() == 2 {
+        let left = clauses[0].clone();
+        let right = clauses[1].clone();
+        // Non-temporal topic terms of the whole query that appear in
+        // NEITHER conjunct — pivots sitting outside the pair frame, like
+        // "hobbies" in "What hobbies do both Alice and Bob enjoy?".
+        let topic = temporal_topic_terms(query);
+        let mut outside: Vec<String> = topic
+            .iter()
+            .filter(|t| !left.contains(*t) && !right.contains(*t))
+            .cloned()
+            .collect();
+        outside.sort();
+        // Detect the "both <left> and <right>" frame before rebinding.
+        let lower = query.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        if lower.contains("both ") && lower.contains(" and ") {
+            let merge = |base: &[String], extra: &[String]| -> Vec<String> {
+                let mut out: Vec<String> = base.to_vec();
+                for t in extra {
+                    if !out.contains(t) {
+                        out.push(t.clone());
+                    }
+                }
+                out
+            };
+            if left.len() == 1 && right.len() >= 2 {
+                // The right conjunct carries actor + shared predicate tail:
+                // everything after its first (actor) token binds onto both.
+                let shared: Vec<String> = right[1..].iter().chain(outside.iter()).cloned().collect();
+                clauses[0] = merge(&left, &shared);
+                clauses[1] = merge(&right, &outside);
+            } else if right.len() == 1 && left.len() >= 2 {
+                let shared: Vec<String> = left[1..].iter().chain(outside.iter()).cloned().collect();
+                clauses[1] = merge(&right, &shared);
+                clauses[0] = merge(&left, &outside);
+            }
+        }
+    }
+    Some(clauses)
+}
+
 fn qualifying_supporting_passages<'p>(resp: &'p SearchResponse, query: &str, cov: &SupportCoverage) -> Vec<&'p crate::types::PassageHit> {
     // Multipart clause support: covering every term of a multi-term clause
     // is genuine support; a ONE-TOKEN clause (typically the shared actor
     // the decomposition could not subtract) must additionally clear the
     // same substantive-evidence bar as every other path — an isolated
     // actor mention like "Alice transferred 6 Mb" never corroborates.
-    if let Some(mp) = crate::search::multipart::detect(query) {
-        if mp.clauses.len() >= 2 {
-            return resp
-                .passages
-                .iter()
-                .enumerate()
-                .filter(|(i, p)| {
-                    let tokens = stemmed_tokens(&p.text);
-                    mp.clauses.iter().any(|clause| {
-                        clause.iter().all(|t| tokens.contains(t)) && (clause.len() >= 2 || cov.is_substantive(*i))
-                    })
+    if let Some(clauses) = certification_clauses(query) {
+        return resp
+            .passages
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                let tokens = stemmed_tokens(&p.text);
+                clauses.iter().any(|clause| {
+                    clause.iter().all(|t| tokens.contains(t)) && (clause.len() >= 2 || cov.is_substantive(*i))
                 })
-                .map(|(_, p)| p)
-                .collect();
-        }
+            })
+            .map(|(_, p)| p)
+            .collect();
     }
     resp.passages
         .iter()
@@ -231,22 +289,51 @@ fn temporal_topic_terms(query: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Strict temporal topic relevance (S3): a passage must genuinely speak to
-/// the asked subject matter, not merely share one incidental token.
-/// topic_terms.len() <= 2 requires ALL of them (the actor AND the action —
-/// "Alice transferred 6 Mb" shares the actor but not the action, "Bob
-/// finished the marathon" the action but not the actor; neither poses as
-/// evidence about what Alice finished). Longer topic sets require majority
-/// coverage with a floor of two terms.
-fn is_temporally_relevant(tokens: &std::collections::HashSet<String>, topic_terms: &std::collections::HashSet<String>) -> bool {
+/// Non-sentence-initial capitalized proper-noun stems of the query,
+/// filtered against the topic-term set (T4): the named actors the question
+/// is actually ABOUT. Sentence-initial capitals are excluded — capitalization
+/// there is ordinary orthography, not a proper-noun signal.
+fn proper_noun_actor_stems(query: &str, topic_terms: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, word) in query.split_whitespace().enumerate() {
+        if i == 0 {
+            continue;
+        }
+        let clean: String = word.chars().filter(|c| c.is_alphabetic()).collect();
+        if clean.len() < 2 || !clean.chars().next().is_some_and(|c| c.is_uppercase()) {
+            continue;
+        }
+        let stem = crate::search::stem_token(&clean.to_ascii_lowercase());
+        if topic_terms.contains(&stem) && !out.contains(&stem) {
+            out.push(stem);
+        }
+    }
+    out
+}
+
+/// Strict temporal topic relevance (S3+T4): a passage must genuinely speak
+/// to the asked subject matter, not merely share one incidental token.
+/// topic_terms.len() <= 3 requires ALL of them — the actor AND the action
+/// AND the object ("Bob finished the audit" shares finish+audit with "Did
+/// Alice finish the audit?" but never the asked actor, so it is not
+/// evidence about what ALICE finished). Longer topic sets are actor-bound:
+/// EVERY named proper-noun actor stem must be present, at least one
+/// non-actor term must match, and total coverage needs majority with a
+/// floor of two.
+fn is_temporally_relevant(tokens: &std::collections::HashSet<String>, query: &str, topic_terms: &std::collections::HashSet<String>) -> bool {
     if topic_terms.is_empty() {
         return true;
     }
-    if topic_terms.len() <= 2 {
+    if topic_terms.len() <= 3 {
         return topic_terms.iter().all(|t| tokens.contains(t));
     }
-    let m = topic_terms.iter().filter(|t| tokens.contains(*t)).count();
-    m >= 2 && m * 2 >= topic_terms.len()
+    let actors = proper_noun_actor_stems(query, topic_terms);
+    if !actors.iter().all(|a| tokens.contains(a)) {
+        return false;
+    }
+    let matched = topic_terms.iter().filter(|t| tokens.contains(*t)).count();
+    let matched_non_actor = topic_terms.iter().filter(|t| tokens.contains(*t) && !actors.contains(*t)).count();
+    matched_non_actor >= 1 && matched >= 2 && matched * 2 >= topic_terms.len()
 }
 
 pub fn build_completeness_certificate(
@@ -308,46 +395,40 @@ pub fn build_completeness_certificate(
     // sets are already intersection-free by multipart construction, so a
     // single-term clause reduces to that one distinctive term being present).
     let mut clause_covering_indices: Vec<Vec<usize>> = Vec::new();
-    if let Some(mp) = crate::search::multipart::detect(query) {
-        if mp.clauses.len() >= 2 {
-            let passage_tokens: Vec<std::collections::HashSet<String>> =
-                resp.passages.iter().map(|p| stemmed_tokens(&p.text)).collect();
-            let temporal_stems = temporal_exclusion_stems();
-            for (idx, clause_terms) in mp.clauses.iter().enumerate() {
-                let label = format!("clause_{}", idx + 1);
-                // Temporal alignment is the temporal_window obligation's
-                // job, never lexical clause coverage: a clause carrying a
-                // decomposed temporal term ("yesterday" riding the right
-                // conjunct) must not demand the passage literally repeat it.
-                let content_terms: Vec<String> = {
-                    let filtered: Vec<String> = clause_terms.iter().filter(|t| !temporal_stems.contains(t.as_str())).cloned().collect();
-                    if filtered.is_empty() { clause_terms.clone() } else { filtered }
-                };
-                let mut covering: Vec<String> = Vec::new();
-                let mut indices: Vec<usize> = Vec::new();
-                for (i, (p, tokens)) in resp.passages.iter().zip(passage_tokens.iter()).enumerate() {
-                    // R1: a one-token clause (typically the shared actor the
-                    // decomposition could not subtract) is only covered by
-                    // SUBSTANTIVE passages — an isolated actor mention like
-                    // "Alice transferred 6 Mb" is never cited as covering it.
-                    if content_terms.iter().all(|t| tokens.contains(t)) && (content_terms.len() >= 2 || cov.is_substantive(i)) {
-                        covering.push(p.citation.clone());
-                        indices.push(i);
-                    }
+    if let Some(clauses) = certification_clauses(query) {
+        let passage_tokens: Vec<std::collections::HashSet<String>> =
+            resp.passages.iter().map(|p| stemmed_tokens(&p.text)).collect();
+        for (idx, content_terms) in clauses.iter().enumerate() {
+            let label = format!("clause_{}", idx + 1);
+            // T4: the certification clause term sets are already
+            // temporal-stripped and predicate-bound — a passage covers the
+            // clause only when it speaks to EVERY term, so the transferred-
+            // megabytes passage can never pose as evidence for what both
+            // actors finished or enjoyed.
+            let mut covering: Vec<String> = Vec::new();
+            let mut indices: Vec<usize> = Vec::new();
+            for (i, (p, tokens)) in resp.passages.iter().zip(passage_tokens.iter()).enumerate() {
+                // R1: a one-token clause (typically the shared actor the
+                // decomposition could not subtract) is only covered by
+                // SUBSTANTIVE passages — an isolated actor mention like
+                // "Alice transferred 6 Mb" is never cited as covering it.
+                if content_terms.iter().all(|t| tokens.contains(t)) && (content_terms.len() >= 2 || cov.is_substantive(i)) {
+                    covering.push(p.citation.clone());
+                    indices.push(i);
                 }
-                clause_covering_indices.push(indices);
-                if covering.is_empty() {
-                    obligations.push(obligation(
-                        ObligationKind::ClauseCoverage,
-                        &label,
-                        ObligationStatus::Missing,
-                        vec![],
-                        format!("no returned passage covers every distinctive term of {label} ({})", clause_terms.join(", ")),
-                    ));
-                } else {
-                    let detail = format!("{} passage(s) cover every distinctive term of {label}", covering.len());
-                    obligations.push(obligation(ObligationKind::ClauseCoverage, &label, ObligationStatus::Satisfied, covering, detail));
-                }
+            }
+            clause_covering_indices.push(indices);
+            if covering.is_empty() {
+                obligations.push(obligation(
+                    ObligationKind::ClauseCoverage,
+                    &label,
+                    ObligationStatus::Missing,
+                    vec![],
+                    format!("no returned passage covers every distinctive term of {label} ({})", content_terms.join(", ")),
+                ));
+            } else {
+                let detail = format!("{} passage(s) cover every distinctive term of {label}", covering.len());
+                obligations.push(obligation(ObligationKind::ClauseCoverage, &label, ObligationStatus::Satisfied, covering, detail));
             }
         }
     }
@@ -369,7 +450,7 @@ pub fn build_completeness_certificate(
         let relevant: Vec<&crate::types::PassageHit> = resp
             .passages
             .iter()
-            .filter(|p| is_temporally_relevant(&stemmed_tokens(&p.text), &topic_terms))
+            .filter(|p| is_temporally_relevant(&stemmed_tokens(&p.text), query, &topic_terms))
             .collect();
         // S5 per-clause temporal alignment: a multipart question asks about
         // EVERY clause's slice of the window — one in-window clause can
@@ -1168,6 +1249,138 @@ mod tests {
         let cert = build_completeness_certificate(&r, "What did Alice do last weekend?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
         let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
         assert_eq!(temporal.status, ObligationStatus::Missing, "{temporal:?}");
+    }
+
+    #[test]
+    fn t6_softener_cued_list_queries_carry_enumeration_obligation() {
+        // T6 certificate level: "kindly"/"just"-cued enumeration requests
+        // must surface the open-world enumeration obligation — never a
+        // silent Complete.
+        for query in [
+            "Kindly list Alice's favorite hobbies",
+            "Just list Alice's favorite hobbies",
+            "Please briefly list Alice's favorite hobbies",
+        ] {
+            let r = resp("ok", vec![hit(1, "r1", "Alice enjoys painting.", "2025-06-15")]);
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::ListOrCount));
+            let enumeration = find(&cert, ObligationKind::MultiSourceBreadth, "open_world_enumeration");
+            assert!(matches!(enumeration.status, ObligationStatus::Unknown | ObligationStatus::Missing), "T6 enumeration obligation surfaces for {query:?}: {cert:?}");
+            assert_ne!(cert.status, CompletenessStatus::Complete, "T6 {query:?} never complete: {cert:?}");
+        }
+    }
+
+    #[test]
+    fn t5_invalid_and_unresolved_ranges_surface_unknown_never_complete() {
+        // T5: inverted explicit ranges, half-temporal ranges and invalid
+        // calendar dates all veto the strict parse — the certificate must
+        // carry temporal_window = Unknown (or Missing on empty responses)
+        // and NEVER reach Complete.
+        let p = plan(crate::search::plan::QueryIntent::Single);
+        for query in [
+            "from 2025-06-30 to 2025-06-01",
+            "June 30 2025 to June 1 2025",
+            "Between June 2025 and last weekend",
+            "February 31 2025 to March 10 2025",
+            "what changed on 2025-02-31",
+        ] {
+            let r = resp("ok", vec![hit(1, "r1", "Alice painted the fence.", "2025-06-15")]);
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &p);
+            let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+            assert!(matches!(temporal.status, ObligationStatus::Unknown | ObligationStatus::Missing), "T5 {query:?} surfaces unresolved: {temporal:?}");
+            assert_ne!(cert.status, CompletenessStatus::Complete, "T5 {query:?} never complete: {cert:?}");
+        }
+    }
+
+    #[test]
+    fn t4a_predicate_bound_clauses_transfer_never_corroborates() {
+        // 4A: "What do both Alice and Bob enjoy?" — the transfer passage
+        // shares both actors but neither augmented clause's predicate, so
+        // it covers NOTHING and never corroborates.
+        let query = "What do both Alice and Bob enjoy?";
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice and Bob transferred 6 Mb.", "2025-06-15"),
+        ]);
+        let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        assert_ne!(cert.status, CompletenessStatus::Complete, "transfer-only is never complete: {cert:?}");
+        for label in ["clause_1", "clause_2"] {
+            let c = find(&cert, ObligationKind::ClauseCoverage, label);
+            assert_eq!(c.status, ObligationStatus::Missing, "transfer covers neither augmented clause: {c:?}");
+            assert!(!c.supporting_citations.iter().any(|x| x.contains("r1")), "transfer citation never rides clause coverage");
+        }
+        // Alongside a genuine enjoy-painting passage the transfer passage
+        // STILL never corroborates anything.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice and Bob transferred 6 Mb.", "2025-06-15"),
+            hit_article(2, "r2", "a2", "Alice and Bob both enjoy painting.", "2025-06-16"),
+        ]);
+        let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        assert_ne!(cert.status, CompletenessStatus::Complete, "never complete: {cert:?}");
+        for o in &cert.obligations {
+            // Acceptance/conflict bookkeeping cites the whole response by
+            // construction; corroboration means the evidence-bearing
+            // obligations — clause coverage, temporal alignment, breadth.
+            if matches!(o.kind, ObligationKind::ClauseCoverage | ObligationKind::TemporalWindow | ObligationKind::MultiSourceBreadth) {
+                assert!(!o.supporting_citations.iter().any(|x| x.contains("r1")), "transfer citation never corroborates evidence obligations: {o:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn t4b_actor_bound_temporal_relevance_requires_alice() {
+        // 4B: "Did Alice finish the audit yesterday?" — the Bob-audit
+        // passage shares finish+audit but never the asked actor, and the
+        // three-term topic set requires ALL terms present.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Bob finished the audit yesterday.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, "Did Alice finish the audit yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Missing, "Bob's audit is not evidence about Alice: {temporal:?}");
+        assert_ne!(cert.status, CompletenessStatus::Complete, "{cert:?}");
+        assert_eq!(cert.status, CompletenessStatus::Partial, "partial, never complete: {cert:?}");
+    }
+
+    #[test]
+    fn t4c_shared_predicate_binding_and_per_clause_temporal() {
+        // 4C: swimming-together + Bob's audit — clause_1 (alic+finish) is
+        // uncovered, temporal alignment fails, breadth stays Unknown.
+        let query = "What did both Alice and Bob finish yesterday?";
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice and Bob went swimming yesterday.", "2026-01-09"),
+            hit_article(2, "r2", "a2", "Bob finished the audit yesterday.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let c1 = find(&cert, ObligationKind::ClauseCoverage, "clause_1");
+        assert_eq!(c1.status, ObligationStatus::Missing, "no passage has alic+finish: {c1:?}");
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Missing, "{temporal:?}");
+        let breadth = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(breadth.status, ObligationStatus::Unknown, "only one qualifying source: {breadth:?}");
+        assert_ne!(cert.status, CompletenessStatus::Complete, "{cert:?}");
+
+        // Positive control: genuine two-article split, both in-window.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice finished the audit.", "2026-01-09"),
+            hit_article(2, "r2", "a2", "Bob finished the audit.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        assert_eq!(cert.status, CompletenessStatus::Complete, "genuine split completes: {cert:?}");
+    }
+
+    #[test]
+    fn t4a_positive_control_enjoy_split_completes() {
+        // Positive control: "Alice enjoys painting" + "Bob enjoys painting"
+        // cover both augmented clauses independently.
+        let query = "What do both Alice and Bob enjoy?";
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice enjoys painting.", "2025-06-15"),
+            hit_article(2, "r2", "a2", "Bob enjoys painting.", "2025-06-16"),
+        ]);
+        let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let c1 = find(&cert, ObligationKind::ClauseCoverage, "clause_1");
+        let c2 = find(&cert, ObligationKind::ClauseCoverage, "clause_2");
+        assert_eq!(c1.status, ObligationStatus::Satisfied, "alic+enjoy covered: {c1:?}");
+        assert_eq!(c2.status, ObligationStatus::Satisfied, "bob+enjoy covered: {c2:?}");
     }
 
     #[test]

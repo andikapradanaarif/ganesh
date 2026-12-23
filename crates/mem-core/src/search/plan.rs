@@ -201,6 +201,12 @@ fn structural_enumeration(query: &str, lower: &str) -> bool {
         let mut skipped = 0;
         while j > 0 && skipped < 2 {
             let prev = &toks[j - 1];
+            // T6: the cue check comes FIRST — "kindly" ends in `ly` and
+            // "just" is a softener, so testing the skip conditions before
+            // the cue would consume the very cue the scan is looking for.
+            if LIST_CUES.contains(&prev.as_str()) {
+                return true;
+            }
             if SKIPPABLE.contains(&prev.as_str()) || prev.ends_with("ly") {
                 j -= 1;
                 skipped += 1;
@@ -329,8 +335,62 @@ fn structural_temporal_requirement(query: &str, lower: &str) -> bool {
             return true;
         }
     }
-    // Explicit-date shapes are temporal requirements even without cue words.
+    // T5: invalid calendar dates veto the exact parse entirely — the
+    // obligation must surface as `temporal_window = Unknown`, never silently
+    // dropping to Complete.
+    if crate::temporal::has_invalid_calendar_date(lower) {
+        return true;
+    }
+    // T5: explicit-date shapes (ISO `YYYY-MM-DD` or month+day expressions)
+    // and range frames built on them are temporal requirements even without
+    // cue words — including inverted ranges the strict resolver rejects.
+    if iso_date_shape_present(lower) || month_day_shape_present(lower) {
+        return true;
+    }
     let _ = query;
+    false
+}
+
+/// T5: any `\d{4}-\d{2}-\d{2}`-shaped token — valid or not.
+fn iso_date_shape_present(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 10 <= bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            if let Some(cand) = lower.get(i..i + 10) {
+                let b = cand.as_bytes();
+                if b.len() == 10
+                    && b[4] == b'-' && b[7] == b'-'
+                    && cand.chars().enumerate().all(|(k, c)| if k == 4 || k == 7 { c == '-' } else { c.is_ascii_digit() })
+                {
+                    return true;
+                }
+            }
+        }
+        i += lower.get(i..).and_then(|t| t.chars().next()).map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
+/// T5: any month name immediately followed by a 1–2 digit day — valid or not.
+fn month_day_shape_present(lower: &str) -> bool {
+    for name in MONTH_NAME_TOKENS.iter().filter(|m| !m.contains(' ')) {
+        let mut scan = 0usize;
+        while scan < lower.len() {
+            let Some(rel) = lower.get(scan..).and_then(|t| t.find(&format!("{name} "))) else { break };
+            let pos = scan + rel;
+            let before_ok = pos == 0 || lower.as_bytes().get(pos - 1).is_some_and(|b| !b.is_ascii_alphanumeric());
+            if before_ok {
+                if let Some(tail) = lower.get(pos + name.len() + 1..) {
+                    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !digits.is_empty() && digits.len() <= 2 {
+                        return true;
+                    }
+                }
+            }
+            scan = lower.get(pos..).and_then(|t| t.chars().next()).map_or(lower.len(), |c| pos + c.len_utf8());
+        }
+    }
     false
 }
 
@@ -846,6 +906,27 @@ mod tests {
         let mut list_plan = plan_query("Which items did they mention?", 10);
         list_plan.intent = QueryIntent::ListOrCount;
         assert!(evidence_requirements("Which items did they mention?", &list_plan).enumeration);
+    }
+
+    #[test]
+    fn t6_cue_scan_checks_cues_before_softeners() {
+        // "kindly" ends in `ly` and "just" is a softener — either would be
+        // consumed by the skip logic unless the cue check fires first.
+        for positive in [
+            "Kindly list Alice's favorite hobbies",
+            "Just list Alice's favorite hobbies",
+            "Please briefly list Alice's favorite hobbies",
+        ] {
+            let req = evidence_requirements(positive, &plan_query(positive, 10));
+            assert!(req.enumeration, "T6 enumeration for {positive:?}: {req:?}");
+        }
+        for negative in [
+            "Where did Alice leave the shopping list?",
+            "Where is Alice's monthly list stored?",
+        ] {
+            let req = evidence_requirements(negative, &plan_query(negative, 10));
+            assert!(!req.enumeration, "T6 no enumeration for {negative:?}: {req:?}");
+        }
     }
 
     #[test]

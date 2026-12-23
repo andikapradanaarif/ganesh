@@ -481,6 +481,117 @@ fn numeric_identity_differs(a: &str, b: &str) -> bool {
     digit_signature(a) != digit_signature(b)
 }
 
+/// Write-side surviving-assertion object projection (T2). A legacy pre-fix
+/// merged row can carry write-time `facts.object_text` that no longer
+/// matches what its surviving evidence actually says — the write path must
+/// compare and heal against the EVIDENCE, never the stale durable text.
+/// Surviving mirrors the read-side support contract exactly: an assertion
+/// survives when at least one of its support groups is complete — every
+/// span of the group present, every backing passage existent, and no
+/// backing revision revoked in the fact's project.
+pub(crate) enum SurvivingObjectProjection {
+    /// All surviving assertions agree under the measurement-identity rule;
+    /// the earliest surviving assertion's text is the effective object.
+    Unambiguous(String),
+    /// Two or more surviving assertions carry disagreeing measurements —
+    /// the row is an open conflict and nothing may merge into it.
+    Ambiguous,
+}
+
+/// Compute the surviving projection for one fact row inside the caller's
+/// transaction. `None` means the row has no surviving assertions at all —
+/// a dead row, which imposes no constraint on merging.
+pub(crate) fn surviving_object_projection_tx(
+    conn: &Connection,
+    fact_id: &str,
+    project: &str,
+) -> Result<Option<SurvivingObjectProjection>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT assertion_id, object_text FROM fact_assertions WHERE fact_id = ?1 ORDER BY valid_from_epoch, assertion_id",
+    )?;
+    let rows = stmt.query_map(params![fact_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let assertions: Vec<(String, String)> = rows.collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if assertions.is_empty() {
+        return Ok(None);
+    }
+    let mut surviving: Vec<&str> = Vec::new();
+    for (assertion_id, object_text) in &assertions {
+        // Aggregate the assertion's support rows by group in Rust: a group
+        // is complete when every expected span row is present and every
+        // backing passage exists with a revision unrevoked in this project.
+        let mut gstmt = conn.prepare(
+            "SELECT group_id, passage_id, group_size FROM fact_support_groups WHERE assertion_id = ?1 ORDER BY group_id",
+        )?;
+        let rows = gstmt.query_map(params![assertion_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        let mut per_group: Vec<(String, Vec<(String, i64)>)> = Vec::new();
+        for row in rows {
+            let (group_id, passage_id, group_size) = row?;
+            match per_group.iter_mut().find(|(g, _)| *g == group_id) {
+                Some((_, spans)) => spans.push((passage_id, group_size)),
+                None => per_group.push((group_id, vec![(passage_id, group_size)])),
+            }
+        }
+        drop(gstmt);
+        let mut any_complete = false;
+        'groups: for (_, spans) in &per_group {
+            let expected = spans.first().map(|(_, s)| (*s).max(1) as usize).unwrap_or(1);
+            if spans.len() != expected {
+                continue;
+            }
+            for (passage_id, _) in spans {
+                let exists: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM passages WHERE id = ?1",
+                    params![passage_id],
+                    |r| r.get(0),
+                )?;
+                if exists == 0 {
+                    continue 'groups;
+                }
+                let revoked: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM passages p JOIN revocations rv ON rv.revision = p.revision AND rv.project = ?2 WHERE p.id = ?1",
+                    params![passage_id, project],
+                    |r| r.get(0),
+                )?;
+                if revoked > 0 {
+                    continue 'groups;
+                }
+            }
+            any_complete = true;
+            break;
+        }
+        if any_complete {
+            surviving.push(object_text.as_str());
+        }
+    }
+    if surviving.is_empty() {
+        return Ok(None);
+    }
+    let first = surviving[0];
+    for other in &surviving[1..] {
+        if super::aggregate::measurement_identity_differs(first, other) {
+            return Ok(Some(SurvivingObjectProjection::Ambiguous));
+        }
+    }
+    Ok(Some(SurvivingObjectProjection::Unambiguous(first.to_string())))
+}
+
+/// The object text a candidate row is effectively evidence-grounded to:
+/// the unambiguous surviving projection when one exists, else the durable
+/// write-time text. `Ambiguous` rows yield None — nothing may merge.
+fn effective_merge_text<'a>(
+    row: &'a super::FactRow,
+    projections: &std::collections::HashMap<String, SurvivingObjectProjection>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    match projections.get(&row.fact_id) {
+        Some(SurvivingObjectProjection::Ambiguous) => None,
+        Some(SurvivingObjectProjection::Unambiguous(text)) => Some(std::borrow::Cow::Owned(text.clone())),
+        None => Some(std::borrow::Cow::Borrowed(row.object_text.as_str())),
+    }
+}
+
 fn duplicate_match(
     rows: &[FactRow],
     spec: &FactWriteSpec,
@@ -488,6 +599,7 @@ fn duplicate_match(
     valid_from_epoch: i64,
     vectors: &[Vec<f32>],
     indices: &HashMap<&str, usize>,
+    projections: &std::collections::HashMap<String, SurvivingObjectProjection>,
 ) -> Option<FactRow> {
     let normalized = normalize_object_text(&spec.object_text);
     let semantics = normalize_fact_semantics(&spec.fact_semantics, &spec.slot_cardinality);
@@ -532,8 +644,14 @@ fn duplicate_match(
         // Exact normalized-text folding is still measurement-sensitive:
         // case-insensitive normalization collapses "1 mW" and "1 MW" to the
         // same string, but milliwatts and megawatts are different physical
-        // quantities and must never share one memory.
-        if compatible(row) && normalize_object_text(&row.object_text) == normalized && !super::aggregate::measurement_identity_differs(&row.object_text, &spec.object_text) {
+        // quantities and must never share one memory. T2: the comparison
+        // runs against the row's EFFECTIVE surviving-assertion text — a
+        // legacy merged row whose revoked assertion left stale write-time
+        // text is exactly what its surviving evidence says — and a row
+        // whose surviving assertions still disagree on measurements is an
+        // open conflict nothing may merge into.
+        let Some(effective) = effective_merge_text(row, projections) else { continue };
+        if compatible(row) && normalize_object_text(&effective) == normalized && !super::aggregate::measurement_identity_differs(&effective, &spec.object_text) {
             return Some(row.clone());
         }
     }
@@ -551,13 +669,14 @@ fn duplicate_match(
             // exactly (they differ only beyond the truncation horizon) can
             // never merge — their embeddings are identical BY ARTIFACT, not
             // by meaning. Lexically equal objects still exact-match above.
+            let Some(effective) = effective_merge_text(row, projections) else { continue };
             if compatible(row)
                 && crate::embed::is_valid_unit_vector(newv)
                 && crate::embed::is_valid_unit_vector(oldv)
                 && crate::embed::dot(newv, oldv) >= crate::embed::active_calibration().fact_merge_threshold
-                && crate::embed::doc_inputs_distinct_after_encoding(&row.object_text, &spec.object_text)
-                && !numeric_identity_differs(&row.object_text, &spec.object_text)
-                && !super::aggregate::measurement_identity_differs(&row.object_text, &spec.object_text)
+                && crate::embed::doc_inputs_distinct_after_encoding(&effective, &spec.object_text)
+                && !numeric_identity_differs(&effective, &spec.object_text)
+                && !super::aggregate::measurement_identity_differs(&effective, &spec.object_text)
             {
                 return Some(row.clone());
             }
@@ -929,9 +1048,23 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
     // inference at all. Dense object vectors are computed only when the
     // lexical pass fails, and only over the deduplicated candidate texts not
     // already cached from earlier writes.
+    // T2: surviving-assertion projections for every merge candidate. A
+    // legacy pre-fix merged row's durable text can be stale (the assertion
+    // it was written for has since been revoked) — duplicate detection must
+    // compare against what the surviving evidence actually says, and an
+    // unresolved measurement conflict must block merging entirely.
+    let mut surviving_projections: std::collections::HashMap<String, SurvivingObjectProjection> = std::collections::HashMap::new();
+    for row in same_time.iter().chain(current.iter()) {
+        if surviving_projections.contains_key(&row.fact_id) {
+            continue;
+        }
+        if let Some(projection) = surviving_object_projection_tx(tx, &row.fact_id, &spec.project)? {
+            surviving_projections.insert(row.fact_id.clone(), projection);
+        }
+    }
     let find_duplicate = |vectors: &[Vec<f32>], indices: &HashMap<&str, usize>| {
         [&same_time, &current].into_iter().find_map(|rows| {
-            duplicate_match(rows, &normalized_spec, object_id.as_deref(), valid_from_epoch, vectors, indices)
+            duplicate_match(rows, &normalized_spec, object_id.as_deref(), valid_from_epoch, vectors, indices, &surviving_projections)
         })
     };
     let mut duplicate_target = find_duplicate(&[], &HashMap::new());
@@ -960,7 +1093,44 @@ pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &
             }
         }
     }
-    if let Some(existing) = duplicate_target {
+    if let Some(mut existing) = duplicate_target {
+        // T2 durable healing: merging into a legacy row whose surviving
+        // evidence projects a different object text than the stale
+        // write-time column updates the durable row inside the same
+        // transaction — the database converges onto its evidence.
+        if let Some(SurvivingObjectProjection::Unambiguous(effective)) = surviving_projections.get(&existing.fact_id) {
+            if existing.object_text != *effective {
+                tx.execute(
+                    "UPDATE facts SET object_text = ?1 WHERE fact_id = ?2",
+                    params![effective, existing.fact_id],
+                )?;
+                existing.object_text = effective.clone();
+                // The object literal participates in BOTH the lexical FTS
+                // row and the dense semantic string — a healed row must
+                // never keep serving the stale measurement through either
+                // retrieval surface. The FTS row is rebuilt from the
+                // canonical healed row inside the same transaction; the
+                // embedding is regenerated the same way or dropped to NULL
+                // (the watermark repair path refills it) rather than left
+                // encoding the revoked measurement.
+                refresh_fact_index_tx(tx, &existing.fact_id)?;
+                let (_, healed_semantic) = fact_text_tx(tx, &existing.fact_id)?;
+                let replacement = crate::embed::embed_batch(&[healed_semantic]).and_then(|mut vectors| {
+                    if vectors.len() == 1 { vectors.pop() } else { None }
+                });
+                if let Some(vector) = replacement {
+                    tx.execute(
+                        "UPDATE facts SET embedding = ?2 WHERE fact_id = ?1",
+                        params![existing.fact_id, encode_vector(&vector)],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE facts SET embedding = NULL WHERE fact_id = ?1",
+                        params![existing.fact_id],
+                    )?;
+                }
+            }
+        }
         let (merged_object_id, regenerated) = merge_duplicate_into_fact_tx(
             tx,
             &existing,

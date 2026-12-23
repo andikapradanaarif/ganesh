@@ -942,3 +942,189 @@ fn s5_per_clause_temporal_alignment_over_http() {
     assert_eq!(temporal["status"], json!("satisfied"), "both clauses inside the exact window: {temporal}");
     assert_eq!(temporal["supporting_citations"].as_array().unwrap().len(), 2, "both in-window slices cited: {temporal}");
 }
+
+
+// -------------------------------------------------------------------
+// T1: multi-byte UTF-8 temporal queries never panic end-to-end
+// -------------------------------------------------------------------
+
+#[test]
+fn t1_utf8_cafe_query_never_panics_over_http() {
+    let (server, _dir) = boot_r3();
+    // Exact T1 reproduction: multi-byte characters in a query carrying a
+    // temporal-ish "from" frame must never panic the strict certification
+    // parser — HTTP 200 in BOTH legacy and adaptive modes.
+    for adaptive in [false, true] {
+        let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+            "query": "What did Alice order from Caf\u{e9} Ren\u{e9}?",
+            "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3,
+            "include_completeness": true, "adaptive": adaptive
+        }));
+        assert_eq!(st, 200, "adaptive={adaptive}: caf\u{e9} query never a 500/panic: {body}");
+    }
+    // Further multi-byte probes ride the same guarantee.
+    for query in [
+        "Between Caf\u{e9} and R\u{e9}sum\u{e9}",
+        "From \u{6771}\u{4eac} to \u{5927}\u{962a}",
+        "From 2025-06-01 to Caf\u{e9}",
+    ] {
+        let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+            "query": query, "key": "key-alpha", "as_of": "2026-01-15", "top_k": 3,
+            "include_completeness": true
+        }));
+        assert_eq!(st, 200, "{query} never panics: {body}");
+    }
+}
+
+// -------------------------------------------------------------------
+// T2: legacy merged-row write healing end-to-end over HTTP
+// -------------------------------------------------------------------
+
+fn boot_t2() -> (Server, tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t2.db");
+    let mut store = Store::open(&db).unwrap();
+    imp(&mut store, "r1", "power-log", "alpha", "The device drew 1 mW during the morning test.");
+    imp(&mut store, "r2", "power-log-2", "alpha", "The device drew 1 MW during the morning test.");
+    imp(&mut store, "r4", "power-log-4", "alpha", "Confirmed: the device drew 1 MW during the morning test.");
+    store.rebuild_index().unwrap();
+
+    // Pre-spawn fixture construction through the real write path: P1 "1 mW"
+    // and P2 "1 MW" land as distinct rows (write-time measurement
+    // sensitivity), then surgery folds them into the legacy pre-fix merged
+    // shape — one row, write-time text "1 mW", both assertions.
+    use mem_core::facts::{upsert_fact, FactSupportInput, FactWriteSpec};
+    let power_write = |store: &mut Store, key: &str, object: &str, pid: &str, text: &str| {
+        let start = text.find(object).unwrap();
+        let spec = FactWriteSpec {
+            idempotency_key: key.into(), project: "alpha".into(), scope: String::new(),
+            subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+            predicate: "drew_power".into(), object_text: object.into(), object_entity: None,
+            object_entity_aliases: vec![], slot_cardinality: "multi".into(),
+            valid_from: Some("2025-01-01".into()), authority: 0, extractor_id: "test".into(), tags: vec![],
+            fact_semantics: "episode".into(),
+            supports: vec![FactSupportInput {
+                passage_id: pid.to_string(), span_start: start, span_end: start + object.len(),
+                span_digest: mem_core::facts::sha256_span_prefix(&text.as_bytes()[start..start + object.len()]),
+            }],
+            support_groups: vec![],
+        };
+        upsert_fact(store, &spec).unwrap()
+    };
+    let pid1 = mem_core::store::first_passage_id(&store, "r1").unwrap();
+    let r1_receipt = power_write(&mut store, "p1", "1 mW", &pid1, "The device drew 1 mW during the morning test.");
+    let pid2 = mem_core::store::first_passage_id(&store, "r2").unwrap();
+    let r2_receipt = power_write(&mut store, "p2", "1 MW", &pid2, "The device drew 1 MW during the morning test.");
+    mem_core::store::revoke(&store, "r1", "alpha").unwrap();
+    let legacy_fact_id = r1_receipt.fact_id.clone();
+    let r2_fact_id = r2_receipt.fact_id.clone();
+    drop(store);
+    // Legacy surgery through a standalone connection (the write path's rows
+    // are already durable): fold the megawatt assertion onto the milliwatt
+    // row and drop the megawatt row — exactly the pre-fix merged shape.
+    // `assertion_id_for` is crate-private; its frozen v1 derivation is
+    // replicated verbatim here.
+    let a2 = format!("asrt-{}", &sha256_hex(b"ganesh-assertion-v1|alpha|p2")[..24]);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE fact_assertions SET fact_id = ?1 WHERE assertion_id = ?2",
+        rusqlite::params![legacy_fact_id, a2],
+    ).unwrap();
+    for table in ["fact_supports", "fact_idempotency_keys"] {
+        conn.execute(
+            &format!("UPDATE {table} SET fact_id = ?1 WHERE fact_id = ?2"),
+            rusqlite::params![legacy_fact_id, r2_fact_id],
+        ).unwrap();
+    }
+    conn.execute("DELETE FROM facts_fts WHERE fact_id = ?1", rusqlite::params![r2_fact_id]).unwrap();
+    conn.execute("DELETE FROM facts WHERE fact_id = ?1", rusqlite::params![r2_fact_id]).unwrap();
+    drop(conn);
+    let policy = policy_file(dir.path());
+    (spawn(&db, &policy), dir, legacy_fact_id)
+}
+
+#[test]
+fn t2_write_heals_legacy_row_and_projects_megawatt_over_http() {
+    let (server, _dir, legacy_fact_id) = boot_t2();
+    // P4 confirms the surviving megawatt measurement on the same date —
+    // over real HTTP the write must MERGE into the healed legacy row.
+    write_power_fact(&server.rest, "r4", "p4", "1 MW", "2025-01-01");
+    // One hit, object exactly "1 MW", never the revoked milliwatt text.
+    let (st, body) = post(&server.rest, "/v1/facts/search", "key-alpha", json!({
+        "query": "Alice drew_power", "key": "key-alpha", "as_of": "2026-01-15", "include_aggregations": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    let facts = body["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 1, "one consolidated hit: {body}");
+    assert_eq!(facts[0]["object"], json!("1 MW"), "surviving measurement over HTTP: {body}");
+    let aggs = body["aggregations"].clone();
+    let group = aggs["groups"].as_array().unwrap().iter().find(|g| g["predicate"] == json!("drew_power")).expect("power group");
+    assert_eq!(group["operand_count"], json!(1), "one operand: {group}");
+    let operand = &group["operands"].as_array().unwrap()[0];
+    assert_eq!(operand["object_text"], json!("1 MW"), "{operand}");
+    assert!(operand["citations"].as_array().unwrap().len() >= 2, "P2 AND P4 citations ride the operand: {operand}");
+    assert!(group["numeric_summary"].is_null(), "never a phantom 2 MW sum: {group}");
+    // The merged target is the legacy row — durable healing included.
+    assert_eq!(facts[0]["fact_id"], json!(legacy_fact_id), "merge healed the legacy row itself: {body}");
+}
+
+// -------------------------------------------------------------------
+// T4: predicate-bound clauses + actor-bound temporal relevance over HTTP
+// -------------------------------------------------------------------
+
+#[test]
+fn t4b_actor_bound_temporal_relevance_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t4b.db");
+    let mut store = Store::open(&db).unwrap();
+    // Bob's audit completion shares finish+audit but never the asked actor.
+    imp(&mut store, "r-bob-audit", "bob-audit", "alpha", "Bob finished the audit yesterday. Alice was mentioned as the audit owner in passing.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    let server = spawn(&db, &policy);
+
+    let body = cert_at(&server, "Did Alice finish the audit yesterday?", "2026-01-10");
+    let cert = body["completeness"].clone();
+    let temporal = obligation(&cert, "temporal_window").expect("temporal obligation present end-to-end");
+    assert_ne!(temporal["status"], json!("satisfied"), "Bob's audit never satisfies Alice's temporal window: {temporal}");
+    assert_ne!(cert["status"], json!("complete"), "never complete: {cert}");
+}
+
+#[test]
+fn t4c_shared_predicate_binding_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t4c.db");
+    let mut store = Store::open(&db).unwrap();
+    imp(&mut store, "r-swim", "swim-log", "alpha", "Alice and Bob went swimming yesterday. They finished the lake loop together.");
+    imp(&mut store, "r-bob-audit", "bob-audit", "alpha", "Bob finished the audit yesterday. Alice reviewed the swimming photos meanwhile.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    let server = spawn(&db, &policy);
+
+    let body = cert_at(&server, "What did both Alice and Bob finish yesterday?", "2026-01-10");
+    let cert = body["completeness"].clone();
+    let clause1 = obligation(&cert, "clause_1").expect("clause_1 present end-to-end");
+    assert_ne!(clause1["status"], json!("satisfied"), "no passage has alic+finish in one slice: {clause1}");
+    let temporal = obligation(&cert, "temporal_window").expect("temporal present");
+    assert_ne!(temporal["status"], json!("satisfied"), "per-clause temporal alignment fails: {temporal}");
+    assert_ne!(cert["status"], json!("complete"), "never complete: {cert}");
+
+    // Positive control end-to-end: genuine in-window two-article split.
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("t4cc.db");
+    let mut store2 = Store::open(&db2).unwrap();
+    imp(&mut store2, "r-alice-audit", "alice-audit", "alpha", "Alice finished the audit yesterday. Both auditors finished their sections.");
+    imp(&mut store2, "r-bob-audit", "bob-audit", "alpha", "Bob finished the audit yesterday. Both auditors finished their sections.");
+    store2.rebuild_index().unwrap();
+    drop(store2);
+    let policy2 = policy_file(dir2.path());
+    let server2 = spawn(&db2, &policy2);
+    let body = cert_at(&server2, "What did both Alice and Bob finish yesterday?", "2026-01-10");
+    let cert = body["completeness"].clone();
+    let clause1 = obligation(&cert, "clause_1").expect("clause_1");
+    let clause2 = obligation(&cert, "clause_2").expect("clause_2");
+    assert_eq!(clause1["status"], json!("satisfied"), "genuine split covers alice+finish: {clause1}");
+    assert_eq!(clause2["status"], json!("satisfied"), "genuine split covers bob+finish: {clause2}");
+}

@@ -1395,6 +1395,7 @@ fn projection_from_snapshot(
         .enumerate()
         .map(|(i, f)| (f.fact_id.as_str(), i))
         .collect();
+    let mut object_text_heals: Vec<(usize, String)> = Vec::new();
     for (fact_id, assertions) in assertions_map.iter() {
         let mut backing: Vec<(String, String)> = Vec::new();
         let mut backing_seen: HashSet<(String, String)> = HashSet::new();
@@ -1459,6 +1460,21 @@ fn projection_from_snapshot(
             .and_then(|&i| facts[i].object_entity_id.clone());
         let withdrawn = durable_enrichment.get(fact_id).cloned().unwrap_or(None) != projected_enrichment;
         let _ = assertions;
+        // T2: an unambiguous surviving projection that disagrees with the
+        // durable write-time text heals the in-memory row — a legacy merged
+        // row whose revoked assertion left stale text projects exactly the
+        // surviving measurement everywhere downstream. Ambiguous rows keep
+        // their write-time text untouched (aggregation fails closed on
+        // `measurement_ambiguous` either way).
+        if !measurement_ambiguous {
+            if let Some(projected) = projected_object_text.as_ref() {
+                if let Some(&i) = by_fact_id.get(fact_id.as_str()) {
+                    if facts[i].object_text != *projected {
+                        object_text_heals.push((i, projected.clone()));
+                    }
+                }
+            }
+        }
         readout.facts.insert(
             fact_id.clone(),
             FactAssertionProjection {
@@ -1469,6 +1485,9 @@ fn projection_from_snapshot(
                 measurement_ambiguous,
             },
         );
+    }
+    for (i, healed) in object_text_heals {
+        facts[i].object_text = healed;
     }
 
     // Reconcile staleness tiers with the recomputed interval structure:

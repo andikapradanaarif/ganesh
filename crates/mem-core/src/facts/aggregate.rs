@@ -234,6 +234,49 @@ fn parse_exact_decimal(negative: bool, body: &str) -> Option<ExactDecimal> {
     })
 }
 
+/// Canonical measurement identity key (T3): one exact, case-sensitive-unit
+/// identity for every measurement-shaped object text, shared by write-time
+/// duplicate detection, truth projection, timeline keys and aggregation.
+/// `parse_exact_decimal` already yields the canonical value form — trailing
+/// fractional zeros stripped, sign folded into the mantissa, i128 arithmetic
+/// exact — so equal values ("1.0 mW" vs "1 mW", "$5" vs "5 USD") share one
+/// identity while distinct units ("1 mW" vs "1 MW") NEVER do. Emitted as
+/// `{mantissa}e-{scale}|{unit}` (or `{mantissa}|{unit}` at scale zero) with
+/// signed zero normalized to `0`. When the digits overflow i128 the exact
+/// digit string itself becomes the identity — a huge measurement in mW is
+/// never the same fact as one in MW.
+pub(crate) fn canonical_measurement_identity(text: &str) -> Option<String> {
+    let (negative, body, unit) = measurement_parts(text)?;
+    if let Some(d) = parse_exact_decimal(negative, &body) {
+        if d.mantissa == 0 {
+            // Signed zero carries no distinct identity.
+            return Some(format!("0|{unit}"));
+        }
+        if d.scale == 0 {
+            return Some(format!("{}|{unit}", d.mantissa));
+        }
+        return Some(format!("{}e-{}|{unit}", d.mantissa, d.scale));
+    }
+    // i128-overflow fallback: normalized sign + concatenated
+    // trailing-zero-trimmed digits + unit. The digit string IS the exact
+    // decimal value, and the unit stays case-sensitively distinct.
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (body.as_str(), ""),
+    };
+    let frac_trimmed = frac_part.trim_end_matches('0');
+    let concatenated = format!("{int_part}{frac_trimmed}");
+    let stripped = concatenated.trim_start_matches('0');
+    let digits = if stripped.is_empty() { "0" } else { stripped };
+    let nonzero = digits != "0";
+    let sign = if negative && nonzero { "-" } else { "" };
+    if frac_trimmed.is_empty() || !nonzero {
+        Some(format!("{sign}{digits}|{unit}"))
+    } else {
+        Some(format!("{sign}{digits}e-{}|{unit}", frac_trimmed.len()))
+    }
+}
+
 /// Exact fixed-point to f64 emission check (S7): reduce trailing zeros,
 /// then require the mantissa exactly representable as an integer-valued
 /// f64 (< 2^53) and the scaled division finite. Shared by sum, min AND max
@@ -246,8 +289,19 @@ fn exact_decimal_to_f64(mut mantissa: i128, mut scale: u32) -> Option<f64> {
     if mantissa.unsigned_abs() >= (1u128 << 53) {
         return None;
     }
-    let v = mantissa as f64 / 10f64.powi(scale as i32);
-    if v.is_finite() { Some(v) } else { None }
+    // T7: the divisor itself can overflow to infinity (scale > 308), which
+    // would silently collapse any nonzero mantissa to exactly 0.0 — a
+    // misleading zero summary. Both that and a genuine subnormal underflow
+    // to zero are precision loss, never a number.
+    let divisor = 10f64.powi(scale as i32);
+    if !divisor.is_finite() {
+        return None;
+    }
+    let v = mantissa as f64 / divisor;
+    if !v.is_finite() || (mantissa != 0 && v == 0.0) {
+        return None;
+    }
+    Some(v)
 }
 
 /// Outcome of exact fixed-point accumulation: either exact f64-emittable
@@ -1205,6 +1259,65 @@ mod tests {
         let report = report_of(&owned);
         assert_eq!(report.groups[0].operand_count, 1, "citationless rows drop out");
         assert_eq!(report.groups[0].operands[0].fact_id, "f2");
+    }
+
+    #[test]
+    fn t7_powi_overflow_and_underflow_never_emit_zero() {
+        // 1e-309 hours: scale 309 overflows 10f64.powi — the nonzero
+        // mantissa must NEVER silently collapse into a zero summary.
+        let tiny1 = format!("0.{}1 hours", "0".repeat(308));
+        let tiny2 = format!("0.{}2 hours", "0".repeat(308));
+        let owned = vec![
+            mk("f1", &tiny1, "2025-03-01", "active", vec!["c1"]),
+            mk("f2", &tiny2, "2025-03-02", "active", vec!["c2"]),
+        ];
+        let report = report_of(&owned);
+        assert_eq!(report.groups.len(), 1);
+        let g = &report.groups[0];
+        assert!(g.numeric_summary.is_none(), "never a misleading zero summary: {:?}", g.numeric_summary);
+        assert!(g.caveats.iter().any(|c| c == "numeric_precision_loss"), "precision-loss caveat required: {:?}", g.caveats);
+        // Control: genuine zero operands keep their exact zero summary.
+        let zeros = vec![
+            mk("f1", "0.0 hours", "2025-03-01", "active", vec!["c1"]),
+            mk("f2", "0.0 hours", "2025-03-02", "active", vec!["c2"]),
+        ];
+        let report = report_of(&zeros);
+        let g = &report.groups[0];
+        let n = g.numeric_summary.as_ref().expect("zero control keeps a summary");
+        assert_eq!(n.sum, 0.0);
+        assert_eq!(n.min, 0.0);
+        assert_eq!(n.max, 0.0);
+    }
+
+    #[test]
+    fn t3_canonical_measurement_identity_exactness() {
+        // Strictly unit-distinct.
+        assert_eq!(canonical_measurement_identity("1 mW").as_deref(), Some("1|mW"));
+        assert_eq!(canonical_measurement_identity("1 MW").as_deref(), Some("1|MW"));
+        assert_ne!(canonical_measurement_identity("1 mW"), canonical_measurement_identity("1 MW"));
+        // Trailing fractional zeros are insignificant.
+        assert_eq!(canonical_measurement_identity("1.0 mW"), canonical_measurement_identity("1 mW"));
+        assert_eq!(canonical_measurement_identity("1.50 hours").as_deref(), Some("15e-1|hour"));
+        // Unit alias canonicalization.
+        assert_eq!(canonical_measurement_identity("3 hours"), canonical_measurement_identity("3 hrs"));
+        assert_eq!(canonical_measurement_identity("3 hours").as_deref(), Some("3|hour"));
+        // Currency symbol == ISO alias.
+        assert_eq!(canonical_measurement_identity("$5"), canonical_measurement_identity("5 USD"));
+        assert_eq!(canonical_measurement_identity("$5").as_deref(), Some("5|usd"));
+        // Sign and zero normalization.
+        assert_eq!(canonical_measurement_identity("-$5").as_deref(), Some("-5|usd"));
+        assert_eq!(canonical_measurement_identity("-0 hours").as_deref(), Some("0|hour"));
+        assert_eq!(canonical_measurement_identity("0.0 hours").as_deref(), Some("0|hour"));
+        // i128-overflow fallback: still exact, still unit-distinct.
+        let huge = format!("{} mW", "9".repeat(60));
+        let huge_mw = format!("{} MW", "9".repeat(60));
+        let id = canonical_measurement_identity(&huge).expect("huge measurement still carries identity");
+        assert!(id.ends_with("|mW"), "unit preserved exactly: {id}");
+        assert!(id.contains(&"9".repeat(60)), "exact digits preserved: {id}");
+        assert_ne!(canonical_measurement_identity(&huge), canonical_measurement_identity(&huge_mw));
+        // Non-measurements yield no identity.
+        assert!(canonical_measurement_identity("painting").is_none());
+        assert!(canonical_measurement_identity("5").is_none(), "bare numbers are not measurements");
     }
 
     #[test]
