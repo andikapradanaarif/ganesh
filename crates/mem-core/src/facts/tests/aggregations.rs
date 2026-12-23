@@ -86,6 +86,131 @@ fn fact_with_three_supports_is_one_operand_carrying_all_citations() {
     assert!(ep1.citations.len() >= 2, "all surviving eligible citations ride the one operand: {:?}", ep1.citations);
 }
 
+fn power_spec(key: &str, object: &str, valid_from: &str, supports: Vec<FactSupportInput>) -> FactWriteSpec {
+    FactWriteSpec {
+        idempotency_key: key.into(), project: "alpha".into(), scope: String::new(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "drew_power".into(), object_text: object.into(), object_entity: None,
+        object_entity_aliases: vec![], slot_cardinality: "multi".into(),
+        valid_from: Some(valid_from.into()), authority: 0, extractor_id: "test".into(), tags: Vec::new(),
+        fact_semantics: "episode".into(), supports, support_groups: vec![],
+    }
+}
+
+fn seed_power_p2_p3(store: &mut Store) {
+    imp(store, entry("r2", "a", "alpha", "2025-01-01"), "The device drew 1 MW during the morning test.");
+    let (pid2, text2) = passage(store, "r2");
+    upsert_fact(store, &power_spec("p2", "1 MW", "2025-01-01", vec![support(&pid2, &text2, "1 MW")])).unwrap();
+    imp(store, entry("r3", "a", "alpha", "2025-01-02"), "The device drew 2 mW during the overnight test.");
+    let (pid3, text3) = passage(store, "r3");
+    upsert_fact(store, &power_spec("p3", "2 mW", "2025-01-02", vec![support(&pid3, &text3, "2 mW")])).unwrap();
+}
+
+fn query_power_aggregations(store: &Store, as_of: &str) -> crate::facts::aggregate::AdvisoryAggregationReport {
+    fact_search_snapshot(store, &projects(), "Alice drew_power", as_of, "", false)
+        .unwrap()
+        .rank_with_options(10, true)
+        .unwrap()
+        .aggregations
+        .expect("opt-in aggregations present")
+}
+
+#[test]
+fn measurement_sensitive_folding_and_surviving_projection_parity() {
+    // S1 exact reproduction, oracle-free: the poisoned store (P1 written
+    // then revoked) must produce the byte-identical report of the baseline
+    // where P1 was never written — "1 MW" + "2 mW", mixed_units, never a
+    // phantom milliwatt sum.
+    let (_d1, mut base) = test_store();
+    seed_power_p2_p3(&mut base);
+    let baseline = query_power_aggregations(&base, "2026-01-15");
+
+    let (_d2, mut poisoned) = test_store();
+    imp(&mut poisoned, entry("r1", "a", "alpha", "2025-01-01"), "The device drew 1 mW during the morning test.");
+    let (pid1, text1) = passage(&poisoned, "r1");
+    let r1_receipt = upsert_fact(&mut poisoned, &power_spec("p1", "1 mW", "2025-01-01", vec![support(&pid1, &text1, "1 mW")])).unwrap();
+    imp(&mut poisoned, entry("r2", "a", "alpha", "2025-01-01"), "The device drew 1 MW during the morning test.");
+    let (pid2, text2) = passage(&poisoned, "r2");
+    let r2_receipt = upsert_fact(&mut poisoned, &power_spec("p2", "1 MW", "2025-01-01", vec![support(&pid2, &text2, "1 MW")])).unwrap();
+    // Write-time measurement sensitivity: milliwatts and megawatts never
+    // fold into one memory even though case-insensitive normalization makes
+    // their object texts identical.
+    assert_ne!(r1_receipt.fact_id, r2_receipt.fact_id, "mW and MW are distinct memories: {r1_receipt:?} {r2_receipt:?}");
+    assert_eq!(r2_receipt.status, "inserted", "no fold across measurement identity: {r2_receipt:?}");
+    imp(&mut poisoned, entry("r3", "a", "alpha", "2025-01-02"), "The device drew 2 mW during the overnight test.");
+    let (pid3, text3) = passage(&poisoned, "r3");
+    upsert_fact(&mut poisoned, &power_spec("p3", "2 mW", "2025-01-02", vec![support(&pid3, &text3, "2 mW")])).unwrap();
+    revoke(&poisoned, "r1", "alpha").unwrap();
+
+    let report = query_power_aggregations(&poisoned, "2026-01-15");
+    assert_eq!(
+        serde_json::to_string(&report).unwrap(),
+        serde_json::to_string(&baseline).unwrap(),
+        "revoked-P1 store is byte-identical to never-written-P1: {report:?}"
+    );
+    let g = group_of(&report, "drew_power").expect("power group");
+    let objects: Vec<&str> = g.operands.iter().map(|o| o.object_text.as_str()).collect();
+    assert!(objects.contains(&"1 MW") && objects.contains(&"2 mW"), "exactly the surviving measurements: {objects:?}");
+    assert!(!objects.iter().any(|o| o.contains("3 mW") || *o == "1 mW"), "phantom milliwatt never appears: {objects:?}");
+    assert!(g.numeric_summary.is_none(), "mixed units never sum: {g:?}");
+    assert!(g.caveats.iter().any(|c| c == "mixed_units"), "{:?}", g.caveats);
+}
+
+#[test]
+fn legacy_merged_row_ambiguity_and_projection() {
+    // Pre-fix legacy shape, constructed by pointer surgery: one facts row
+    // (write-time object "1 mW") backed by TWO assertions whose measurement
+    // identities disagree.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("r1", "a", "alpha", "2025-01-01"), "The device drew 1 mW during the morning test.");
+    let (pid1, text1) = passage(&store, "r1");
+    let r1_receipt = upsert_fact(&mut store, &power_spec("p1", "1 mW", "2025-01-01", vec![support(&pid1, &text1, "1 mW")])).unwrap();
+    imp(&mut store, entry("r2", "a", "alpha", "2025-01-01"), "The device drew 1 MW during the morning test.");
+    let (pid2, text2) = passage(&store, "r2");
+    let r2_receipt = upsert_fact(&mut store, &power_spec("p2", "1 MW", "2025-01-01", vec![support(&pid2, &text2, "1 MW")])).unwrap();
+    imp(&mut store, entry("r3", "a", "alpha", "2025-01-02"), "The device drew 2 mW during the overnight test.");
+    let (pid3, text3) = passage(&store, "r3");
+    upsert_fact(&mut store, &power_spec("p3", "2 mW", "2025-01-02", vec![support(&pid3, &text3, "2 mW")])).unwrap();
+
+    // Surgery: point the megawatt assertion at the milliwatt fact row and
+    // drop the megawatt row — exactly the pre-fix merged shape.
+    let a2 = crate::facts::write::assertion_id_for("alpha", "p2");
+    store.conn.execute(
+        "UPDATE fact_assertions SET fact_id = ?1 WHERE assertion_id = ?2",
+        rusqlite::params![r1_receipt.fact_id, a2],
+    ).unwrap();
+    // Every FK-dependent row of the folded-away megawatt fact moves onto the
+    // surviving milliwatt row — exactly what the pre-fix merge left behind.
+    for table in ["fact_supports", "fact_idempotency_keys"] {
+        store.conn.execute(
+            &format!("UPDATE {table} SET fact_id = ?1 WHERE fact_id = ?2"),
+            rusqlite::params![r1_receipt.fact_id, r2_receipt.fact_id],
+        ).unwrap();
+    }
+    store.conn.execute("DELETE FROM facts_fts WHERE fact_id = ?1", rusqlite::params![r2_receipt.fact_id]).unwrap();
+    store.conn.execute("DELETE FROM facts WHERE fact_id = ?1", rusqlite::params![r2_receipt.fact_id]).unwrap();
+
+    // (a) Both assertions active: the merged row is ambiguous evidence and
+    // fails the group closed — never a confident mixed-quantity answer.
+    let report = query_power_aggregations(&store, "2026-01-15");
+    let g = group_of(&report, "drew_power").expect("power group");
+    assert_eq!(g.completeness, "partial", "ambiguous row fails closed: {g:?}");
+    assert!(g.numeric_summary.is_none(), "{g:?}");
+    assert!(g.caveats.iter().any(|c| c == "ambiguous_measurement"), "{:?}", g.caveats);
+
+    // (b) Revoke the milliwatt assertion's revision: the row projects
+    // exactly what the surviving evidence grounds — "1 MW", matching the
+    // cited passage — and the group degrades to honest mixed units.
+    revoke(&store, "r1", "alpha").unwrap();
+    let report = query_power_aggregations(&store, "2026-01-15");
+    let g = group_of(&report, "drew_power").expect("power group");
+    let objects: Vec<&str> = g.operands.iter().map(|o| o.object_text.as_str()).collect();
+    assert!(objects.contains(&"1 MW"), "surviving assertion projects megawatts: {objects:?}");
+    assert!(!objects.contains(&"1 mW"), "revoked milliwatt never projects: {objects:?}");
+    assert!(!g.caveats.iter().any(|c| c == "ambiguous_measurement"), "single surviving measurement is unambiguous: {:?}", g.caveats);
+    assert!(g.caveats.iter().any(|c| c == "mixed_units"), "mixed units against 2 mW: {:?}", g.caveats);
+}
+
 #[test]
 fn foreign_project_fact_is_invisible_with_oracle_free_parity() {
     // Baseline: clean store, alpha facts only.

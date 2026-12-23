@@ -350,8 +350,14 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
                 }
             }
             match req.send_json(body) {
-                Ok(resp) => match resp.into_json::<Value>() {
-                    Ok(v) => tool_text(&serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string())),
+                Ok(resp) => match resp.into_string() {
+                    // Exact raw-byte forwarding (S9): validate JSON syntax,
+                    // pass the wire text verbatim — no re-serialization
+                    // drift, no field reordering.
+                    Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                        Ok(_) => tool_text(&raw),
+                        Err(e) => tool_error(&format!("decode: {e}")),
+                    },
                     Err(e) => tool_error(&format!("decode: {e}")),
                 },
                 Err(e) => tool_error(&format!("rest: {e}")),
@@ -387,8 +393,11 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
                 }
             }
             match req.call() {
-                Ok(resp) => match resp.into_json::<Value>() {
-                    Ok(v) => tool_text(&serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string())),
+                Ok(resp) => match resp.into_string() {
+                    Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                        Ok(_) => tool_text(&raw),
+                        Err(e) => tool_error(&format!("decode: {e}")),
+                    },
                     Err(e) => tool_error(&format!("decode: {e}")),
                 },
                 Err(ureq::Error::Status(404, _)) => tool_error("citation not found or not permitted"),
@@ -448,8 +457,15 @@ fn post_json(base: &str, path: &str, body: Value) -> Value {
         }
     }
     match req.send_json(body) {
-        Ok(resp) => match resp.into_json::<Value>() {
-            Ok(v) => tool_text(&serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string())),
+        Ok(resp) => match resp.into_string() {
+            // Forward the exact raw bytes the REST adapter emitted (S9):
+            // re-serializing through Value reorders nothing semantically but
+            // can drift f64 rendering by 1 ULP and loses byte parity, so the
+            // wire text is validated for JSON syntax and passed verbatim.
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(_) => tool_text(&raw),
+                Err(e) => tool_error(&format!("decode: {e}")),
+            },
             Err(e) => tool_error(&format!("decode: {e}")),
         },
         Err(ureq::Error::Status(code, resp)) => {

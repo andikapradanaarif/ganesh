@@ -142,15 +142,18 @@ fn normalize_unit(unit: &str) -> String {
 /// validated digit body (sign stripped, at most one decimal point, at least
 /// one digit — nothing else). Rejects scientific notation, hex, inf/nan
 /// spellings, multiple dots and date dashes structurally.
-fn strict_digit_body(token: &str) -> Option<&str> {
-    let body = token.strip_prefix('-').unwrap_or(token);
-    if body.is_empty() || body.matches('.').count() > 1 {
+fn strict_unsigned_digits(token: &str) -> Option<&str> {
+    // NEVER strips a sign: ASCII digits with at most one decimal point and
+    // at least one digit — nothing else. A sign is handled exactly once by
+    // the caller, so "-$-5", "$-5" and "--5 hours" are rejected
+    // structurally instead of laundering a double negative.
+    if token.is_empty() || token.matches('.').count() > 1 {
         return None;
     }
-    if !body.chars().all(|c| c.is_ascii_digit() || c == '.') || !body.chars().any(|c| c.is_ascii_digit()) {
+    if !token.chars().all(|c| c.is_ascii_digit() || c == '.') || !token.chars().any(|c| c.is_ascii_digit()) {
         return None;
     }
-    Some(body)
+    Some(token)
 }
 
 /// The decomposed strict measurement: sign, digit body and normalized unit.
@@ -171,7 +174,7 @@ fn measurement_parts(text: &str) -> Option<(bool, String, String)> {
     };
     for symbol in ["$", "€", "£"] {
         if let Some(rest) = unsigned.strip_prefix(symbol) {
-            if strict_digit_body(rest).is_some() {
+            if strict_unsigned_digits(rest).is_some() {
                 return Some((negative, rest.to_string(), normalize_unit(symbol)));
             }
             return None;
@@ -184,13 +187,17 @@ fn measurement_parts(text: &str) -> Option<(bool, String, String)> {
     if parts.len() != 2 {
         return None;
     }
-    strict_digit_body(parts[0])?;
     let unit = parts[1];
     if unit.is_empty() || !unit.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    let negative = parts[0].starts_with('-');
-    let body = strict_digit_body(parts[0])?.to_string();
+    // At most one leading minus, stripped exactly once — what remains must
+    // be strictly unsigned digits.
+    let (negative, unsigned_body) = match parts[0].strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, parts[0]),
+    };
+    let body = strict_unsigned_digits(unsigned_body)?.to_string();
     Some((negative, body, normalize_unit(unit)))
 }
 
@@ -216,12 +223,31 @@ fn parse_exact_decimal(negative: bool, body: &str) -> Option<ExactDecimal> {
         Some((i, f)) => (i, f),
         None => (body, ""),
     };
+    // Insignificant trailing fractional zeros carry no information —
+    // "1.0000000000000000" IS 1 — so they never inflate the scale.
+    let frac_part = frac_part.trim_end_matches('0');
     let digits = format!("{int_part}{frac_part}");
     let mantissa: i128 = digits.parse().ok()?;
     Some(ExactDecimal {
         mantissa: if negative { -mantissa } else { mantissa },
         scale: frac_part.len() as u32,
     })
+}
+
+/// Exact fixed-point to f64 emission check (S7): reduce trailing zeros,
+/// then require the mantissa exactly representable as an integer-valued
+/// f64 (< 2^53) and the scaled division finite. Shared by sum, min AND max
+/// so no emitted advisory number is ever silently rounded.
+fn exact_decimal_to_f64(mut mantissa: i128, mut scale: u32) -> Option<f64> {
+    while scale > 0 && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    if mantissa.unsigned_abs() >= (1u128 << 53) {
+        return None;
+    }
+    let v = mantissa as f64 / 10f64.powi(scale as i32);
+    if v.is_finite() { Some(v) } else { None }
 }
 
 /// Outcome of exact fixed-point accumulation: either exact f64-emittable
@@ -262,22 +288,54 @@ fn exact_decimal_summary(parsed: &[(bool, String, String)]) -> ExactOutcome {
     }
     let min_i128 = *aligned.iter().min().expect("non-empty operands");
     let max_i128 = *aligned.iter().max().expect("non-empty operands");
-    // f64 exactness of the final emitted values: at or beyond 2^53 integer
-    // values round silently, and a non-finite conversion is worse than no
-    // number at all.
-    let limit = 1u128 << 53;
-    let divisor = 10f64.powi(max_scale as i32);
-    if max_scale == 0 {
-        if sum_i128.unsigned_abs() >= limit || min_i128.unsigned_abs() >= limit || max_i128.unsigned_abs() >= limit {
-            return ExactOutcome::PrecisionLoss;
-        }
-    } else if sum_i128.unsigned_abs() >= limit || !(sum_i128 as f64 / divisor).is_finite() {
+    // f64 exactness of ALL THREE final emitted values through one shared
+    // check (S7): an unrepresentable or non-finite sum, min OR max fails
+    // the whole summary closed — a rounded max is as much a lie as a
+    // rounded sum.
+    let (Some(sum), Some(min), Some(max)) = (
+        exact_decimal_to_f64(sum_i128, max_scale),
+        exact_decimal_to_f64(min_i128, max_scale),
+        exact_decimal_to_f64(max_i128, max_scale),
+    ) else {
         return ExactOutcome::PrecisionLoss;
+    };
+    ExactOutcome::Exact { sum, min, max }
+}
+
+/// Exact-decimal equality with scale alignment: "1.5" IS "1.50". Overflow
+/// in alignment means equality cannot be proven — treated as UNEQUAL so a
+/// doubtful pair never merges.
+fn exact_decimals_equal(a: ExactDecimal, b: ExactDecimal) -> bool {
+    let scale = a.scale.max(b.scale);
+    let align = |d: ExactDecimal| -> Option<i128> {
+        10i128.checked_pow(scale - d.scale).and_then(|pow| d.mantissa.checked_mul(pow))
+    };
+    match (align(a), align(b)) {
+        (Some(ma), Some(mb)) => ma == mb,
+        _ => false,
     }
-    ExactOutcome::Exact {
-        sum: sum_i128 as f64 / divisor,
-        min: min_i128 as f64 / divisor,
-        max: max_i128 as f64 / divisor,
+}
+
+/// Measurement-sensitive identity rule for duplicate folding (S1): two
+/// object texts DIFFER whenever one is a strict measurement and the other
+/// is not, or when both are measurements whose normalized units or exact
+/// numeric values disagree ("1 mW" is never "1 MW", "1 hour" never "2
+/// hours"). Two non-measurements NEVER differ under this rule — ordinary
+/// case-insensitive and paraphrase folding is preserved exactly.
+pub(crate) fn measurement_identity_differs(a: &str, b: &str) -> bool {
+    match (measurement_parts(a), measurement_parts(b)) {
+        (Some((nega, bodya, unita)), Some((negb, bodyb, unitb))) => {
+            if unita != unitb {
+                return true;
+            }
+            match (parse_exact_decimal(nega, &bodya), parse_exact_decimal(negb, &bodyb)) {
+                (Some(da), Some(db)) => !exact_decimals_equal(da, db),
+                // Unparseable magnitude cannot prove equality — never merge.
+                _ => true,
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
     }
 }
 
@@ -320,6 +378,10 @@ pub(crate) struct OperandRef<'a> {
     pub valid_from: &'a str,
     pub scope: &'a str,
     pub slot_conflicted: bool,
+    /// The surviving assertions backing this row disagree in measurement
+    /// identity — a pre-fix legacy merge of physically different quantities
+    /// onto one row. Aggregations over such rows fail closed.
+    pub ambiguous_measurement: bool,
     pub citations: &'a [String],
 }
 
@@ -393,6 +455,7 @@ pub(crate) fn build_aggregation_report<'a>(
         // cap still fails the group closed — truncation can never launder a
         // conflict into a clean numeric summary.
         let members_conflicted = members.iter().any(|c| c.status == "conflicted" || c.slot_conflicted);
+        let members_ambiguous = members.iter().any(|c| c.ambiguous_measurement);
         let members_degraded = members.iter().any(|c| matches!(c.status, "stale_dependency" | "needs_recheck"));
         // Component-local degradation: the group is degraded when any member
         // row is degraded OR the truth pass marked this logical group as
@@ -416,6 +479,9 @@ pub(crate) fn build_aggregation_report<'a>(
         if conflicts_present {
             caveats.push("conflicts_present".to_string());
         }
+        if members_ambiguous {
+            caveats.push("ambiguous_measurement".to_string());
+        }
         if degraded_present {
             caveats.push("degraded_present".to_string());
         }
@@ -431,7 +497,7 @@ pub(crate) fn build_aggregation_report<'a>(
         // are never blindly summed. Fail-closed on any conflict, degradation
         // or truncation; otherwise every operand must parse cleanly AND
         // share exactly one normalized unit.
-        let numeric_summary = if members.len() >= 2 && !conflicts_present && !degraded_present && !truncated {
+        let numeric_summary = if members.len() >= 2 && !conflicts_present && !degraded_present && !truncated && !members_ambiguous {
             if semantics != "episode" {
                 caveats.push("non_additive_semantics".to_string());
                 None
@@ -489,7 +555,7 @@ pub(crate) fn build_aggregation_report<'a>(
             None
         };
 
-        let completeness = if truncated || conflicts_present || degraded_present {
+        let completeness = if truncated || conflicts_present || degraded_present || members_ambiguous {
             "partial"
         } else {
             "complete_within_known_memory"
@@ -602,6 +668,7 @@ mod tests {
             valid_from: &o.valid_from,
             scope: &o.scope,
             slot_conflicted: false,
+            ambiguous_measurement: false,
             citations: &o.citations,
         }
     }
@@ -762,6 +829,73 @@ mod tests {
         let g = &report.groups[0];
         assert!(g.numeric_summary.is_none(), "2^53+1 final total must never emit");
         assert!(g.caveats.iter().any(|c| c == "numeric_precision_loss"), "{:?}", g.caveats);
+    }
+
+    #[test]
+    fn s7_trailing_zeros_and_uniform_emission_validation() {
+        // Boundary-scale min/max fail closed identically to the sum: the
+        // exact sum 1 is representable but max 2^53+1 is not — never emit
+        // the rounded 9007199254740994.0.
+        let owned = vec![
+            mk("f1", "9007199254740993.0 hours", "2025-03-01", "active", vec!["c1"]),
+            mk("f2", "-9007199254740992.0 hours", "2025-04-01", "active", vec!["c2"]),
+        ];
+        let report = report_of(&owned);
+        let g = &report.groups[0];
+        assert!(g.numeric_summary.is_none(), "unrepresentable max must never emit: {g:?}");
+        assert!(g.caveats.iter().any(|c| c == "numeric_precision_loss"), "{:?}", g.caveats);
+
+        // Insignificant trailing fractional zeros carry no information:
+        // 1.0000000000000000 IS 1, sums exactly, zero caveats.
+        let owned = vec![
+            mk("f1", "1.0000000000000000 hours", "2025-03-01", "active", vec!["c1"]),
+            mk("f2", "2 hours", "2025-04-01", "active", vec!["c2"]),
+        ];
+        let g = report_of(&owned).groups[0].clone();
+        let summary = g.numeric_summary.clone().expect("trailing zeros never lose precision: {g:?}");
+        assert!((summary.sum - 3.0).abs() < 1e-12, "{summary:?}");
+        assert!((summary.min - 1.0).abs() < 1e-12, "{summary:?}");
+        assert!((summary.max - 2.0).abs() < 1e-12, "{summary:?}");
+        assert!(g.caveats.is_empty(), "zero caveats: {:?}", g.caveats);
+
+        // R4 exact cancellation still exact.
+        let owned = vec![
+            mk("f1", "9007199254740991 hours", "2025-03-01", "active", vec!["c1"]),
+            mk("f2", "2 hours", "2025-04-01", "active", vec!["c2"]),
+            mk("f3", "-9007199254740990 hours", "2025-05-01", "active", vec!["c3"]),
+        ];
+        let summary = report_of(&owned).groups[0].numeric_summary.clone().expect("exact cancellation");
+        assert!((summary.sum - 3.0).abs() < 1e-12, "{summary:?}");
+    }
+
+    #[test]
+    fn s8_strict_unsigned_currency_digits() {
+        assert_eq!(parse_measurement("$-5"), None, "sign after symbol rejected");
+        assert_eq!(parse_measurement("-$-5"), None, "double negative rejected");
+        assert_eq!(parse_measurement("--$5"), None, "double leading minus rejected");
+        assert_eq!(parse_measurement("--5 hours"), None, "double minus on unit form rejected");
+        assert_eq!(parse_measurement("-$5"), Some((-5.0, "usd".to_string())), "valid negative currency");
+
+        // Aggregating malformed currency never yields a silent number:
+        // the malformed operand is non-numeric, so the group fails closed.
+        for bad in ["$-5", "-$-5"] {
+            let owned = vec![
+                mk("f1", bad, "2025-03-01", "active", vec!["c1"]),
+                mk("f2", "$8", "2025-04-01", "active", vec!["c2"]),
+            ];
+            let report = report_of(&owned);
+            let g = &report.groups[0];
+            assert!(g.numeric_summary.is_none(), "{bad} never sums: {g:?}");
+            assert!(g.caveats.iter().any(|c| c == "non_numeric_operands"), "{bad}: {:?}", g.caveats);
+        }
+        // Valid negative currency sums exactly.
+        let owned = vec![
+            mk("f1", "-$5", "2025-03-01", "active", vec!["c1"]),
+            mk("f2", "$8", "2025-04-01", "active", vec!["c2"]),
+        ];
+        let summary = report_of(&owned).groups[0].numeric_summary.clone().expect("valid currency sums");
+        assert!((summary.sum - 3.0).abs() < 1e-12, "{summary:?}");
+        assert_eq!(summary.unit, "usd");
     }
 
     #[test]

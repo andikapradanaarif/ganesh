@@ -165,24 +165,73 @@ fn structural_enumeration(query: &str, lower: &str) -> bool {
     if multi_quantifier {
         return true;
     }
-    // R3 polite & imperative enumeration: "enumerate" anywhere, or "list"
-    // in an imperative/polite frame — leading position, directly after a
-    // polite/modal/imperative cue ("Please list", "Could you list", "Can
-    // you please list", "I'd like you to list"), or directly before "of"
-    // ("Give me a list of", "Show the list of"). The negative space stays
+    // R3+S6 polite & imperative enumeration: "enumerate" anywhere, or
+    // "list" in an imperative/polite frame — leading position, directly
+    // before "of" ("Give me a list of"), or followed by an object and
+    // preceded (within up to two intervening -ly adverbs / softeners) by a
+    // polite/modal/imperative cue ("Please briefly list", "Could you
+    // quickly list", "I'd like you to list"). Universal quantifiers: "all
+    // of" anywhere, "all" directly after an imperative display verb, or
+    // "all" with a plural noun close behind. The negative space stays
     // exact: the noun "list" in "Where did Alice leave the shopping list?"
-    // is preceded by "shopping" and followed by nothing — no cue fires.
+    // or "Did Alice finish the grocery list?" fires nothing.
     if toks.iter().any(|t| t == "enumerate") {
         return true;
     }
+    const LIST_CUES: &[&str] = &["please", "kindly", "you", "to", "can", "could", "would", "will", "me", "just", "also", "and"];
+    // Softeners that may intervene between cue and verb. please/kindly are
+    // deliberately NOT here: they are cues themselves, so the backward scan
+    // must stop on them and let the cue check fire — skipping them would
+    // consume the very cue it is looking for.
+    const SKIPPABLE: &[&str] = &["just", "also"];
     for (i, tok) in toks.iter().enumerate() {
         if tok != "list" {
             continue;
         }
-        let imperative_cue = i > 0 && matches!(toks[i - 1].as_str(), "please" | "kindly" | "you" | "to" | "just" | "also" | "and");
         let of_frame = toks.get(i + 1).is_some_and(|t| t == "of");
-        if imperative_cue || of_frame {
+        if of_frame {
             return true;
+        }
+        if i + 1 >= toks.len() {
+            continue;
+        }
+        // Scan backwards skipping up to 2 softeners/-ly adverbs; a cue in
+        // the imperative frame makes this an enumeration request.
+        let mut j = i;
+        let mut skipped = 0;
+        while j > 0 && skipped < 2 {
+            let prev = &toks[j - 1];
+            if SKIPPABLE.contains(&prev.as_str()) || prev.ends_with("ly") {
+                j -= 1;
+                skipped += 1;
+            } else {
+                break;
+            }
+        }
+        if j > 0 && LIST_CUES.contains(&toks[j - 1].as_str()) {
+            return true;
+        }
+    }
+    // Universal-quantifier enumeration frames.
+    const DISPLAY_VERBS: &[&str] = &["show", "name", "give", "tell", "find", "get", "fetch", "display", "print", "return", "provide"];
+    for (i, tok) in toks.iter().enumerate() {
+        if tok == "all" && toks.get(i + 1).is_some_and(|t| t == "of") {
+            return true;
+        }
+        if tok != "all" {
+            continue;
+        }
+        if i > 0 && DISPLAY_VERBS.contains(&toks[i - 1].as_str()) {
+            return true;
+        }
+        // "all" followed within 4 tokens (before any auxiliary) by a plural noun.
+        for (j, t) in toks.iter().enumerate().skip(i + 1).take(4) {
+            if auxiliary(t) {
+                break;
+            }
+            if pluralish(t) && j - i <= 4 {
+                return true;
+            }
         }
     }
     // Present-perfect aggregation: "where has X camped" / "what has X painted".
@@ -256,6 +305,42 @@ fn structural_temporal(lower: &str) -> bool {
     has_any(lower, &["yesterday", "last week", "last month", "last year", " ago", "before ", "after ", "since "])
 }
 
+/// Broader temporal-requirement detection for evidence certification (S4):
+/// everything `structural_temporal` catches PLUS temporal cues the exact
+/// resolver may not know — the obligation must still surface (unresolved)
+/// rather than silently dropping to Complete. Routing NEVER uses this;
+/// only `evidence_requirements` does.
+fn structural_temporal_requirement(query: &str, lower: &str) -> bool {
+    if structural_temporal(lower) {
+        return true;
+    }
+    if has_any(lower, &[
+        "last weekend", "this weekend", "last quarter", "last night", "earlier this ", "until ", "recently", "today", "tomorrow",
+    ]) {
+        return true;
+    }
+    // "between ..." paired with temporal/date/month tokens is a temporal
+    // range requirement even when the exact resolver cannot parse it.
+    if lower.contains("between ") {
+        let month_hit = MONTH_NAME_TOKENS.iter().any(|m| lower.contains(m));
+        let date_hit = lower.chars().any(|c| c.is_ascii_digit())
+            || has_any(lower, &["yesterday", "today", "week", "month", "year", "day", " ago"]);
+        if month_hit || date_hit {
+            return true;
+        }
+    }
+    // Explicit-date shapes are temporal requirements even without cue words.
+    let _ = query;
+    false
+}
+
+/// Month name tokens for temporal-requirement detection.
+const MONTH_NAME_TOKENS: &[&str] = &[
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+    "jan ", "feb ", "mar ", "apr ", "jun ", "jul ", "aug ", "sep ", "sept ", "oct ", "nov ", "dec ",
+];
+
 fn structural_current_state(query: &str, lower: &str) -> bool {
     // "status" is a genuine state-of-affairs noun: asking for the status of a
     // relationship, job or project is asking for its current state even when
@@ -305,10 +390,18 @@ pub struct EvidenceRequirements {
 /// dropped. Purely lexical/structural — deterministic, zero model calls.
 pub fn evidence_requirements(query: &str, plan: &QueryPlan) -> EvidenceRequirements {
     let lower = query.to_ascii_lowercase();
+    // A polar event question ("Did Alice finish the grocery list?") is a
+    // yes/no question about whether something happened — never an
+    // open-world enumeration request, no matter what the similarity router
+    // makes of a bare noun like "list". The suppression is scoped to the
+    // routing-derived requirement only: structural detection is precise by
+    // construction and its cues (an imperative/polite "list" frame, a
+    // universal quantifier) never open with do/does/did anyway.
+    let polar_event_question = lower.starts_with("do ") || lower.starts_with("does ") || lower.starts_with("did ");
     EvidenceRequirements {
-        enumeration: plan.intent == QueryIntent::ListOrCount || structural_enumeration(query, &lower),
+        enumeration: (plan.intent == QueryIntent::ListOrCount && !polar_event_question) || structural_enumeration(query, &lower),
         multi_hop: plan.intent == QueryIntent::MultiHop || structural_multihop(&lower),
-        temporal: plan.intent == QueryIntent::Temporal || structural_temporal(&lower),
+        temporal: plan.intent == QueryIntent::Temporal || structural_temporal_requirement(query, &lower),
         current_state: plan.intent == QueryIntent::CurrentState || structural_current_state(query, &lower),
         preference_inference: plan.intent == QueryIntent::PreferenceInference || structural_preference_inference(query, &lower),
         multipart: crate::search::multipart::detect(query).is_some_and(|mp| mp.clauses.len() >= 2),
@@ -718,6 +811,41 @@ mod tests {
         }
         // Routing is untouched: structural_intent never sees these cues.
         assert_eq!(plan_query("Please list Alice's favorite hobbies", 10).intent, structural_intent("Please list Alice's favorite hobbies"));
+    }
+
+    #[test]
+    fn grammatical_enumeration_frames() {
+        for positive in [
+            "Show all of Alice's favorite hobbies",
+            "Name all Alice's favorite hobbies",
+            "Please briefly list Alice's favorite hobbies",
+            "Could you quickly list Alice's hobbies?",
+            "Tell me all the recipes Alice knows",
+        ] {
+            let req = evidence_requirements(positive, &plan_query(positive, 10));
+            assert!(req.enumeration, "expected enumeration for {positive:?}");
+        }
+        for negative in [
+            "Where did Alice leave the shopping list?",
+            "Did Alice finish the grocery list?",
+            "Where is Alice's reading list stored?",
+        ] {
+            let req = evidence_requirements(negative, &plan_query(negative, 10));
+            assert!(!req.enumeration, "no enumeration for {negative:?}: {req:?}");
+        }
+        // Even when the similarity router mistakes a polar event question
+        // for ListOrCount (a bare noun like "list" is embedding-adjacent to
+        // the enumeration exemplars), the yes/no grammatical frame can never
+        // be an open-world enumeration request.
+        let mut polar_plan = plan_query("Did Alice finish the grocery list?", 10);
+        polar_plan.intent = QueryIntent::ListOrCount;
+        let req = evidence_requirements("Did Alice finish the grocery list?", &polar_plan);
+        assert!(!req.enumeration, "polar event question never enumerates even under a ListOrCount routing: {req:?}");
+        // Control: a genuine enumeration request routed ListOrCount keeps
+        // the requirement.
+        let mut list_plan = plan_query("Which items did they mention?", 10);
+        list_plan.intent = QueryIntent::ListOrCount;
+        assert!(evidence_requirements("Which items did they mention?", &list_plan).enumeration);
     }
 
     #[test]

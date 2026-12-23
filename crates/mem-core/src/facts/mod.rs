@@ -323,6 +323,9 @@ pub(crate) struct AssertionRow {
     pub valid_from_epoch: i64,
     pub authority: i64,
     pub tags: Vec<String>,
+    /// The exact object text this assertion's write asserted — immutable
+    /// evidence atoms never rewrite it even when the fact row merges.
+    pub object_text: String,
 }
 
 pub(crate) fn assertion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssertionRow> {
@@ -334,10 +337,11 @@ pub(crate) fn assertion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<As
         valid_from_epoch: row.get(4)?,
         authority: row.get(5)?,
         tags: parse_tags(&row.get::<_, String>(6)?),
+        object_text: row.get(7)?,
     })
 }
 
-pub(crate) const ASSERTION_COLUMNS: &str = "assertion_id, fact_id, object_entity_id, valid_from, valid_from_epoch, authority, tags";
+pub(crate) const ASSERTION_COLUMNS: &str = "assertion_id, fact_id, object_entity_id, valid_from, valid_from_epoch, authority, tags, object_text";
 
 /// Canonical fact row used internally by write, query and lifecycle code.
 /// Keeping the projection in one place prevents SQL column drift without

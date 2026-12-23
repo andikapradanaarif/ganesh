@@ -578,65 +578,22 @@ pub fn parse_temporal_query_as_of(query: &str, as_of: &str) -> Option<TemporalWi
 /// Explicit constraints resolve verbatim; relative expressions resolve to
 /// their exact calendar/day bounds at `as_of`.
 pub fn parse_temporal_query_exact_as_of(query: &str, as_of: &str) -> Option<TemporalWindow> {
-    if let Some(w) = parse_temporal_query(query) {
+    let (ry, rm, rd) = parse_iso(as_of.get(..10).unwrap_or(as_of))?;
+    let lower = query.to_ascii_lowercase();
+    // S4 strict semantics — deliberately NOT delegating explicit dates to
+    // legacy `parse_temporal_query`: certification boundary semantics
+    // differ (before/after are ALWAYS strictly exclusive here, including
+    // exact dates), while the legacy padded/inexact behavior stays frozen
+    // for retrieval.
+    if let Some(w) = closed_range_exact(&lower, ry, rm, rd) {
         return Some(w);
     }
-    let (ry, rm, rd) = parse_iso(as_of.get(..10).unwrap_or(as_of))?;
-    let rdays = days_from_civil(ry, rm, rd);
-    let lower = query.to_ascii_lowercase();
-    let mk = |start_days: i64, end_days: i64, kind: &'static str| {
-        let (sy, sm, sd) = civil_from_days(start_days);
-        let (ey, em, ed) = civil_from_days(end_days);
-        Some(TemporalWindow { start: fmt_iso(sy, sm, sd), end: fmt_iso(ey, em, ed), kind })
-    };
-    if contains_bounded_phrase(&lower, "yesterday") {
-        return mk(rdays - 1, rdays - 1, "relative_day");
-    }
-    if contains_bounded_phrase(&lower, "today") {
-        return mk(rdays, rdays, "relative_day");
-    }
-    if contains_bounded_phrase(&lower, "last week") {
-        return mk(rdays - 7, rdays - 1, "relative_week");
-    }
-    if contains_bounded_phrase(&lower, "last month") {
-        let (py, pm, _) = add_months(ry, rm, 1, -1);
-        let start = days_from_civil(py, pm, 1);
-        let end = days_from_civil(py, pm, days_in_month(py, pm));
-        return mk(start, end, "relative_month");
-    }
-    if contains_bounded_phrase(&lower, "last year") {
-        let start = days_from_civil(ry - 1, 1, 1);
-        let end = days_from_civil(ry - 1, 12, 31);
-        return mk(start, end, "relative_year");
-    }
-    let toks: Vec<String> = lower.split_whitespace().map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()).collect();
-    if toks.len() >= 3 {
-        for w in toks.windows(3) {
-            if w[2] == "ago" {
-                let Some(n) = w[0].parse().ok().or_else(|| NUMWORDS.iter().find(|(x, _)| *x == w[0]).map(|(_, v)| *v)) else { continue };
-                match w[1].trim_end_matches('s') {
-                    // Exact single day — no ±4 day spillover.
-                    "day" => return mk(rdays - n, rdays - n, "relative_ago"),
-                    // Exact 7-day window ending on the target day.
-                    "week" => return mk(rdays - 7 * n - 6, rdays - 7 * n, "relative_ago"),
-                    "month" => {
-                        let (y, m, _) = add_months(ry, rm, 1, -n);
-                        let start = days_from_civil(y, m, 1);
-                        let end = days_from_civil(y, m, days_in_month(y, m));
-                        return mk(start, end, "relative_ago");
-                    }
-                    "year" => {
-                        let start = days_from_civil(ry - n, 1, 1);
-                        let end = days_from_civil(ry - n, 12, 31);
-                        return mk(start, end, "relative_ago");
-                    }
-                    _ => continue,
-                }
-            }
-        }
+    if let Some((start, end, pos)) = extract_anchor_exact(&lower, ry, rm, rd) {
+        return Some(range_wrap_exact(&lower, pos, &start, &end));
     }
     // Bare calendar months resolve exactly as in the padded variant — they
     // were already exact there.
+    let toks: Vec<String> = lower.split_whitespace().map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()).collect();
     let mut months: Vec<(i64, i64)> = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
         let Some((_, mon)) = MONTHS.iter().find(|(name, _)| *name == tok) else { continue };
@@ -661,14 +618,455 @@ pub fn parse_temporal_query_exact_as_of(query: &str, as_of: &str) -> Option<Temp
         spans.sort_unstable();
         let start = spans.first().map(|x| x.0).unwrap();
         let end = spans.last().map(|x| x.1).unwrap();
-        return mk(start, end, "relative_months");
+        let (sy, sm, sd) = civil_from_days(start);
+        let (ey, em, ed) = civil_from_days(end);
+        // Bare-month anchors pass through the SAME strict connective
+        // wrapper as every other anchor kind: "before june" excludes June
+        // itself. The position is the earliest contributing month mention,
+        // so a leading connective is exactly what the wrapper sees.
+        let pos = MONTHS.iter()
+            .copied()
+            .filter(|(_, mm)| months.iter().any(|(_, m)| *m == i64::from(*mm)))
+            .filter_map(|(name, _)| find_bounded(&lower, name))
+            .min()
+            .unwrap_or(0);
+        return Some(range_wrap_exact(&lower, pos, &fmt_iso(sy, sm, sd), &fmt_iso(ey, em, ed)));
     }
     None
 }
 
+/// `head` ends with the connective word on a word boundary — never the
+/// tail of "thereafter" or "nearby".
+fn head_ends_with_word(head: &str, word: &str) -> bool {
+    head == word || head.ends_with(&format!(" {word}"))
+}
+
+/// Strict certification range connectives (S4), applied uniformly to
+/// explicit dates AND relative anchors — unlike legacy `range_wrap`, exact
+/// dates are NOT exempt from the strictly-exclusive boundary shift:
+/// "before 2026-01-09" excludes the 9th itself.
+fn range_wrap_exact(lower: &str, pos: usize, start: &str, end: &str) -> TemporalWindow {
+    let head = lower[..pos].trim_end();
+    if head_ends_with_word(head, "before") {
+        return TemporalWindow { start: String::new(), end: shift_iso(start, -1), kind: "before" };
+    }
+    if head_ends_with_word(head, "until") || head_ends_with_word(head, "through") || head_ends_with_word(head, "by") {
+        return TemporalWindow { start: String::new(), end: end.to_string(), kind: "before" };
+    }
+    if head_ends_with_word(head, "after") {
+        return TemporalWindow { start: shift_iso(end, 1), end: String::new(), kind: "after" };
+    }
+    if head_ends_with_word(head, "since") {
+        return TemporalWindow { start: start.to_string(), end: String::new(), kind: "after" };
+    }
+    TemporalWindow { start: start.to_string(), end: end.to_string(), kind: "exact" }
+}
+
+/// Position of a bounded phrase occurrence, or None — position-aware
+/// variant of `contains_bounded_phrase`.
+fn find_bounded(lower: &str, phrase: &str) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while start <= bytes.len() {
+        let off = lower[start..].find(phrase)?;
+        let i = start + off;
+        let end = i + phrase.len();
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return Some(i);
+        }
+        start = i + 1;
+    }
+    None
+}
+
+/// Exact relative-anchor spans (R2 exact rules) for the anchor machinery:
+/// yesterday/today single days, last week the exact preceding 7 days,
+/// last month/year exact calendar spans, N units ago exact spans.
+fn relative_anchor_span(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, String, usize)> {
+    let rdays = days_from_civil(ry, rm, rd);
+    let span = |start_days: i64, end_days: i64| {
+        let (sy, sm, sd) = civil_from_days(start_days);
+        let (ey, em, ed) = civil_from_days(end_days);
+        (fmt_iso(sy, sm, sd), fmt_iso(ey, em, ed))
+    };
+    for (phrase, days_back) in [("yesterday", 1i64), ("today", 0i64)] {
+        if let Some(pos) = find_bounded(lower, phrase) {
+            let d = rdays - days_back;
+            let (s, e) = span(d, d);
+            return Some((s, e, pos));
+        }
+    }
+    if let Some(pos) = find_bounded(lower, "last week") {
+        let (s, e) = span(rdays - 7, rdays - 1);
+        return Some((s, e, pos));
+    }
+    if let Some(pos) = find_bounded(lower, "last month") {
+        let (py, pm, _) = add_months(ry, rm, 1, -1);
+        let (s, e) = span(days_from_civil(py, pm, 1), days_from_civil(py, pm, days_in_month(py, pm)));
+        return Some((s, e, pos));
+    }
+    if let Some(pos) = find_bounded(lower, "last year") {
+        let (s, e) = span(days_from_civil(ry - 1, 1, 1), days_from_civil(ry - 1, 12, 31));
+        return Some((s, e, pos));
+    }
+    // "N days/weeks/months/years ago" — exact single/span windows.
+    let toks: Vec<String> = lower.split_whitespace().map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()).collect();
+    if toks.len() >= 3 {
+        for w in toks.windows(3) {
+            if w[2] == "ago" {
+                let Some(n) = w[0].parse().ok().or_else(|| NUMWORDS.iter().find(|(x, _)| *x == w[0]).map(|(_, v)| *v)) else { continue };
+                let needle = format!("{} {} ago", w[0], w[1]);
+                let Some(pos) = lower.find(&needle) else { continue };
+                match w[1].trim_end_matches('s') {
+                    "day" => {
+                        let (s, e) = span(rdays - n, rdays - n);
+                        return Some((s, e, pos));
+                    }
+                    "week" => {
+                        let (s, e) = span(rdays - 7 * n - 6, rdays - 7 * n);
+                        return Some((s, e, pos));
+                    }
+                    "month" => {
+                        let (y, m, _) = add_months(ry, rm, 1, -n);
+                        let (s, e) = span(days_from_civil(y, m, 1), days_from_civil(y, m, days_in_month(y, m)));
+                        return Some((s, e, pos));
+                    }
+                    "year" => {
+                        let (s, e) = span(days_from_civil(ry - n, 1, 1), days_from_civil(ry - n, 12, 31));
+                        return Some((s, e, pos));
+                    }
+                    _ => continue,
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The first temporal anchor in the query by strict precedence — ISO,
+/// textual with year, month-year, relative phrases, yearless month-day,
+/// bare year — each with its byte position for connective analysis.
+/// Returns (start_iso, end_iso, pos).
+fn extract_anchor_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, String, usize)> {
+    if let Some((y, m, d, pos)) = find_iso_date(lower) {
+        let iso = format!("{y:04}-{m:02}-{d:02}");
+        return Some((iso.clone(), iso, pos));
+    }
+    if let Some((y, m, d, pos)) = find_textual_date(lower) {
+        let iso = format!("{y:04}-{m:02}-{d:02}");
+        return Some((iso.clone(), iso, pos));
+    }
+    // Month-year: "june 2025" — exact calendar month span.
+    for (name, mm) in MONTHS {
+        let mut search_from = 0usize;
+        while search_from < lower.len() {
+            let Some(rel) = lower[search_from..].find(&format!("{name} ")) else { break };
+            let pos = search_from + rel;
+            let tail = &lower[pos + name.len() + 1..];
+            let year: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if year.len() == 4 {
+                if let Ok(y) = year.parse::<i64>() {
+                    if (1900..=2100).contains(&y) {
+                        let start = format!("{y:04}-{mm:02}-01");
+                        let end = format!("{y:04}-{mm:02}-{:02}", last_day_of_month(y, mm));
+                        return Some((start, end, pos));
+                    }
+                }
+            }
+            search_from = pos + 1;
+        }
+    }
+    if let Some(span) = relative_anchor_span(lower, ry, rm, rd) {
+        return Some(span);
+    }
+    // Yearless month-day: "june 15" — most recent occurrence <= as_of.
+    for (name, mm) in MONTHS {
+        let mut search_from = 0usize;
+        while search_from < lower.len() {
+            let Some(rel) = lower[search_from..].find(&format!("{name} ")) else { break };
+            let pos = search_from + rel;
+            let tail = lower[pos + name.len() + 1..].trim_start_matches(' ');
+            let daystr: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !daystr.is_empty() && daystr.len() <= 2 {
+                if let Ok(d) = daystr.parse::<u32>() {
+                    if (1..=31).contains(&d) {
+                        let after = tail[daystr.len()..].trim_start();
+                        // Not a yearful textual date (handled above) and not
+                        // a month-year expression.
+                        if !after.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().len().eq(&4) {
+                            let y0 = if (mm as i64) < rm || ((mm as i64) == rm && (d as i64) <= rd) { ry } else { ry - 1 };
+                            if d <= last_day_of_month(y0, mm) {
+                                let iso = format!("{y0:04}-{mm:02}-{d:02}");
+                                return Some((iso.clone(), iso, pos));
+                            }
+                        }
+                    }
+                }
+            }
+            search_from = pos + 1;
+        }
+    }
+    // Bare 4-digit year.
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let after_ok = i + 4 >= bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if before_ok && after_ok {
+                if let Ok(y) = lower[i..i + 4].parse::<i64>() {
+                    if (1900..=2100).contains(&y) {
+                        return Some((format!("{y:04}-01-01"), format!("{y:04}-12-31"), i));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse one endpoint expression at the START of `s` (lowercased, leading
+/// whitespace trimmed). Returns (start_iso, end_iso, consumed_len) where
+/// the span covers the whole named period (a day is its own start and end,
+/// a month spans first..last, relative anchors use their exact spans).
+fn parse_exact_endpoint(s: &str, ry: i64, rm: i64, rd: i64) -> Option<(String, String, usize)> {
+    let s = s.trim_start();
+    let rdays = days_from_civil(ry, rm, rd);
+    let span = |start_days: i64, end_days: i64| {
+        let (sy, sm, sd) = civil_from_days(start_days);
+        let (ey, em, ed) = civil_from_days(end_days);
+        (fmt_iso(sy, sm, sd), fmt_iso(ey, em, ed))
+    };
+    // ISO date.
+    if s.len() >= 10 {
+        let cand = &s[..10];
+        if cand.as_bytes()[4] == b'-' && cand.as_bytes()[7] == b'-'
+            && cand.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() })
+            && parse_iso(cand).is_some()
+        {
+            return Some((cand.to_string(), cand.to_string(), 10));
+        }
+    }
+    // Relative anchors at the start of the endpoint string.
+    for (phrase, days_back) in [("yesterday", 1i64), ("today", 0i64)] {
+        if s.starts_with(phrase) && s[phrase.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric()) {
+            let d = rdays - days_back;
+            let (a, b) = span(d, d);
+            return Some((a, b, phrase.len()));
+        }
+    }
+    for (phrase, calc) in [
+        ("last week", 0u8),
+        ("last month", 1u8),
+        ("last year", 2u8),
+    ] {
+        if s.starts_with(phrase) && s[phrase.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric()) {
+            let (a, b) = match calc {
+                0 => span(rdays - 7, rdays - 1),
+                1 => {
+                    let (py, pm, _) = add_months(ry, rm, 1, -1);
+                    span(days_from_civil(py, pm, 1), days_from_civil(py, pm, days_in_month(py, pm)))
+                }
+                _ => span(days_from_civil(ry - 1, 1, 1), days_from_civil(ry - 1, 12, 31)),
+            };
+            return Some((a, b, phrase.len()));
+        }
+    }
+    // "N units ago" at the string start.
+    {
+        let toks: Vec<&str> = s.split_whitespace().collect();
+        if toks.len() >= 3 && toks[2].trim_end_matches(|c: char| !c.is_ascii_alphanumeric()) == "ago" {
+            let numstr = toks[0];
+            if let Some(n) = numstr.parse().ok().or_else(|| NUMWORDS.iter().find(|(x, _)| *x == numstr).map(|(_, v)| *v)) {
+                let unit = toks[1].trim_end_matches('s');
+                let consumed = numstr.len() + 1 + toks[1].len() + 1 + 3;
+                match unit {
+                    "day" => {
+                        let (a, b) = span(rdays - n, rdays - n);
+                        return Some((a, b, consumed));
+                    }
+                    "week" => {
+                        let (a, b) = span(rdays - 7 * n - 6, rdays - 7 * n);
+                        return Some((a, b, consumed));
+                    }
+                    "month" => {
+                        let (y, m, _) = add_months(ry, rm, 1, -n);
+                        let (a, b) = span(days_from_civil(y, m, 1), days_from_civil(y, m, days_in_month(y, m)));
+                        return Some((a, b, consumed));
+                    }
+                    "year" => {
+                        let (a, b) = span(days_from_civil(ry - n, 1, 1), days_from_civil(ry - n, 12, 31));
+                        return Some((a, b, consumed));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Month-led forms: "june 1, 2025" / "june 1 2025" / "june 1" / "june 2025" / bare "june".
+    for (name, mm) in MONTHS {
+        if !s.starts_with(name) {
+            continue;
+        }
+        let after_name = &s[name.len()..];
+        if after_name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let tail = after_name.trim_start();
+        let leading_ws = after_name.len() - tail.len();
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 4 {
+            // "june 2025" — month-year span.
+            if let Ok(y) = digits.parse::<i64>() {
+                if (1900..=2100).contains(&y) {
+                    let start = format!("{y:04}-{mm:02}-01");
+                    let end = format!("{y:04}-{mm:02}-{:02}", last_day_of_month(y, mm));
+                    return Some((start, end, name.len() + leading_ws + 4));
+                }
+            }
+        } else if !digits.is_empty() && digits.len() <= 2 {
+            if let Ok(d) = digits.parse::<u32>() {
+                if (1..=31).contains(&d) {
+                    let rest = tail[digits.len()..].trim_start_matches([',', ' ']);
+                    let yearstr: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if yearstr.len() == 4 {
+                        if let Ok(y) = yearstr.parse::<i64>() {
+                            if (1900..=2100).contains(&y) && d <= last_day_of_month(y, mm) {
+                                let iso = format!("{y:04}-{mm:02}-{d:02}");
+                                let consumed = name.len() + leading_ws + digits.len() + (tail[digits.len()..].len() - rest.len()) + 4;
+                                return Some((iso.clone(), iso, consumed));
+                            }
+                        }
+                    }
+                    // Yearless month-day: most recent occurrence <= as_of.
+                    let y0 = if (mm as i64) < rm || ((mm as i64) == rm && (d as i64) <= rd) { ry } else { ry - 1 };
+                    if d <= last_day_of_month(y0, mm) {
+                        let iso = format!("{y0:04}-{mm:02}-{d:02}");
+                        return Some((iso.clone(), iso, name.len() + leading_ws + digits.len()));
+                    }
+                }
+            }
+        } else {
+            // Bare month name: most recent occurrence <= as_of, exact month span.
+            let y0 = if (mm as i64) <= rm { ry } else { ry - 1 };
+            let start = format!("{y0:04}-{mm:02}-01");
+            let end = format!("{y0:04}-{mm:02}-{:02}", last_day_of_month(y0, mm));
+            return Some((start, end, name.len()));
+        }
+    }
+    // Bare year.
+    {
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 4 {
+            if let Ok(y) = digits.parse::<i64>() {
+                if (1900..=2100).contains(&y) {
+                    let after = s[4..].chars().next();
+                    if after.is_none_or(|c| !c.is_ascii_digit()) {
+                        return Some((format!("{y:04}-01-01"), format!("{y:04}-12-31"), 4));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Closed ranges (S4): "between <A> and <B>" and "from <A> to/through <B>"
+/// resolve to [start_of_A, end_of_B]. Yearless endpoints resolve to their
+/// most recent occurrence <= as_of, wrapping the end forward one year when
+/// the raw resolution would invert the range.
+fn closed_range_exact(lower: &str, ry: i64, rm: i64, rd: i64) -> Option<TemporalWindow> {
+    let try_split = |tail: &str, seps: &[&str]| -> Option<(String, String, String, String)> {
+        let (a_start, a_end, consumed) = parse_exact_endpoint(tail, ry, rm, rd)?;
+        let rest = tail[consumed..].trim_start();
+        for sep in seps {
+            if let Some(stripped) = rest.strip_prefix(sep) {
+                let b_tail = stripped.trim_start();
+                let (b_start, b_end, _) = parse_exact_endpoint(b_tail, ry, rm, rd)?;
+                return Some((a_start, a_end, b_start, b_end));
+            }
+        }
+        None
+    };
+    let mut resolved: Option<(String, String, String, String)> = None;
+    if let Some(pos) = find_bounded(lower, "between") {
+        let tail = lower[pos + "between".len()..].trim_start();
+        resolved = try_split(tail, &["and "]);
+    }
+    if resolved.is_none() {
+        if let Some(pos) = find_bounded(lower, "from") {
+            let tail = lower[pos + "from".len()..].trim_start();
+            resolved = try_split(tail, &["to ", "through "]);
+        }
+    }
+    let (a_start, _a_end, _b_start, mut b_end) = resolved?;
+    // Year wrap: both endpoints resolved independently to their most recent
+    // occurrence <= as_of, so when the end still precedes the start the
+    // range crosses a year boundary — bump the end forward one year (one
+    // bump always suffices: independently-resolved endpoints can be
+    // inverted by at most one year).
+    if !b_end.is_empty() && b_end < a_start {
+        let y: i64 = b_end[0..4].parse().unwrap_or(0);
+        b_end = format!("{:04}{}", y + 1, &b_end[4..]);
+    }
+    Some(TemporalWindow { start: a_start, end: b_end, kind: "range" })
+}
+
+
 #[cfg(test)]
 mod exact_window_tests {
     use super::*;
+
+    #[test]
+    fn strict_range_connectives_are_uniformly_exclusive() {
+        // before: ALWAYS strictly exclusive — even for exact dates.
+        let w = parse_temporal_query_exact_as_of("what happened before yesterday", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("", "2026-01-08"), "before yesterday excludes the 9th: {w:?}");
+        let w = parse_temporal_query_exact_as_of("what happened before 2026-01-09", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("", "2026-01-08"), "before exact date is exclusive: {w:?}");
+        // since: inclusive of the anchor's first day.
+        let w = parse_temporal_query_exact_as_of("what happened since yesterday", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2026-01-09", ""), "since yesterday includes Jan 9 and Jan 10: {w:?}");
+        assert!(crate::search::temporal_in_window("2026-01-10", &w), "as_of day inside since-window");
+        assert!(!crate::search::temporal_in_window("2026-01-08", &w));
+        // after: ALWAYS strictly exclusive.
+        let w = parse_temporal_query_exact_as_of("what happened after 2026-01-09", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2026-01-10", ""), "after exact date is exclusive: {w:?}");
+        assert!(!crate::search::temporal_in_window("2026-01-09", &w));
+        assert!(crate::search::temporal_in_window("2026-01-10", &w));
+        let w = parse_temporal_query_exact_as_of("what happened after yesterday", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2026-01-10", ""), "{w:?}");
+        // until: inclusive through the named period.
+        let w = parse_temporal_query_exact_as_of("what happened until 2026-01-09", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("", "2026-01-09"), "{w:?}");
+    }
+
+    #[test]
+    fn bare_months_pass_through_strict_connectives() {
+        // Bare months are single anchors too: "before june" excludes June
+        // itself, while the connective-free span stays the exact month.
+        let w = parse_temporal_query_exact_as_of("what happened before june", "2026-01-10").expect("before june resolves");
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("", "2025-05-31"), "before june ends the last day of May: {w:?}");
+        let w = parse_temporal_query_exact_as_of("what happened in june", "2026-01-10").expect("in june resolves");
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-06-01", "2025-06-30"), "connective-free month unchanged: {w:?}");
+        let w = parse_temporal_query_exact_as_of("what happened since june", "2026-01-10").expect("since june resolves");
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-06-01", ""), "since june inclusive of June 1: {w:?}");
+    }
+
+    #[test]
+    fn closed_ranges_resolve_exactly() {
+        let w = parse_temporal_query_exact_as_of("what happened between june 1 and june 30", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-06-01", "2025-06-30"), "yearless endpoints resolve most-recent: {w:?}");
+        assert!(crate::search::temporal_in_window("2025-06-15", &w));
+        assert!(!crate::search::temporal_in_window("2025-07-05", &w));
+        let w = parse_temporal_query_exact_as_of("what happened between june 1, 2025 and june 30, 2025", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-06-01", "2025-06-30"), "yearful endpoints verbatim: {w:?}");
+        let w = parse_temporal_query_exact_as_of("what happened from 2025-06-01 to 2025-06-30", "2026-01-10").unwrap();
+        assert_eq!((w.start.as_str(), w.end.as_str()), ("2025-06-01", "2025-06-30"), "from-to ISO endpoints: {w:?}");
+    }
 
     #[test]
     fn exact_relative_windows_have_no_padding() {

@@ -1180,6 +1180,17 @@ pub(crate) struct FactAssertionProjection {
     /// embedding may then contain a revoked entity name and must never be
     /// reused for dense recall.
     pub object_enrichment_withdrawn: bool,
+    /// Surviving-assertion object projection (S1): when every surviving
+    /// eligible assertion agrees on measurement identity (or shares one
+    /// object text outright), the object text the SURVIVING evidence
+    /// actually grounds — so a pre-fix legacy row merged from "1 mW" and
+    /// "1 MW" projects "1 MW" exactly once the milliwatt assertion is
+    /// revoked, matching the cited passage.
+    pub projected_object_text: Option<String>,
+    /// True when ≥ 2 currently surviving eligible assertions carry
+    /// measurement identities that disagree on one merged row — the row is
+    /// ambiguous evidence and must fail aggregations closed.
+    pub measurement_ambiguous: bool,
 }
 
 /// Assertion-backed truth maintenance entry point (M3.6-C). For every fact
@@ -1389,6 +1400,7 @@ fn projection_from_snapshot(
         let mut backing_seen: HashSet<(String, String)> = HashSet::new();
         let mut tag_union: Vec<String> = Vec::new();
         let mut tag_seen: HashSet<String> = HashSet::new();
+        let mut surviving_objects: Vec<&str> = Vec::new();
         if let Some(list) = eligible_map.get(fact_id) {
             let fact_row = by_fact_id.get(fact_id.as_str()).map(|&i| &facts[i]);
             let interval_bound = fact_row.and_then(|f| {
@@ -1406,6 +1418,7 @@ fn projection_from_snapshot(
                         continue;
                     }
                 }
+                surviving_objects.push(assertion.object_text.as_str());
                 for pair in pairs {
                     if backing_seen.insert(pair.clone()) {
                         backing.push(pair.clone());
@@ -1416,6 +1429,29 @@ fn projection_from_snapshot(
                         tag_union.push(tag.clone());
                     }
                 }
+            }
+        }
+        // Surviving-assertion object projection (S1): deterministic order
+        // is the time-bounded iteration itself (assertion rows arrive
+        // ordered by valid_from_epoch, assertion_id from SQL). Measurement
+        // disagreement between two surviving assertions flags the merged
+        // row ambiguous; agreement projects the earliest surviving text.
+        let mut measurement_ambiguous = false;
+        let mut projected_object_text: Option<String> = None;
+        if let Some(first) = surviving_objects.first() {
+            for other in &surviving_objects[1..] {
+                if super::aggregate::measurement_identity_differs(first, other) {
+                    measurement_ambiguous = true;
+                    break;
+                }
+            }
+            // Non-measurement object texts never "differ" under the
+            // measurement rule, so agreement here means exactly what the
+            // spec requires: identical measurement identity, or identical
+            // text outright. The earliest surviving assertion's text is the
+            // evidence-grounded projection.
+            if !measurement_ambiguous {
+                projected_object_text = Some((*first).to_string());
             }
         }
         let projected_enrichment = by_fact_id
@@ -1429,6 +1465,8 @@ fn projection_from_snapshot(
                 backing,
                 tags: normalize_tags(&tag_union),
                 object_enrichment_withdrawn: withdrawn,
+                projected_object_text,
+                measurement_ambiguous,
             },
         );
     }

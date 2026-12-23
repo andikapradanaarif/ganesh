@@ -529,7 +529,11 @@ fn duplicate_match(
         }
     };
     for row in rows {
-        if compatible(row) && normalize_object_text(&row.object_text) == normalized {
+        // Exact normalized-text folding is still measurement-sensitive:
+        // case-insensitive normalization collapses "1 mW" and "1 MW" to the
+        // same string, but milliwatts and megawatts are different physical
+        // quantities and must never share one memory.
+        if compatible(row) && normalize_object_text(&row.object_text) == normalized && !super::aggregate::measurement_identity_differs(&row.object_text, &spec.object_text) {
             return Some(row.clone());
         }
     }
@@ -553,6 +557,7 @@ fn duplicate_match(
                 && crate::embed::dot(newv, oldv) >= crate::embed::active_calibration().fact_merge_threshold
                 && crate::embed::doc_inputs_distinct_after_encoding(&row.object_text, &spec.object_text)
                 && !numeric_identity_differs(&row.object_text, &spec.object_text)
+                && !super::aggregate::measurement_identity_differs(&row.object_text, &spec.object_text)
             {
                 return Some(row.clone());
             }

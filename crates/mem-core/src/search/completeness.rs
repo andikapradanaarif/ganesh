@@ -90,21 +90,29 @@ impl SupportCoverage {
         if self.q_len <= 1 {
             return true;
         }
-        if covered.len() >= 2 && covered.len() * 2 >= self.q_len {
+        if self.q_len == 2 {
+            // Two-term queries: full coverage, or a unique term no other
+            // passage covers at all (the legitimate unique-clause hop).
+            return covered.len() == 2
+                || covered.iter().any(|t| {
+                    !self.coverage.iter().enumerate().any(|(j, other)| j != i && other.contains(t))
+                });
+        }
+        // q_len >= 3 (S2): NEVER a 1-token passage — an isolated actor
+        // mention like "Alice transferred 6 Mb" is not substantive even
+        // when no other passage mentions the actor at all. Substantive
+        // means >= 2 covered terms AND either majority coverage or a term
+        // no strictly higher-coverage passage covers (genuine complement).
+        if covered.len() < 2 {
+            return false;
+        }
+        if covered.len() * 2 >= self.q_len {
             return true;
         }
-        if covered.len() >= 2 {
-            let has_complementary = covered.iter().any(|t| {
-                !self.coverage.iter().enumerate().any(|(j, other)| {
-                    self.counts[j] > self.counts[i] && other.contains(t)
-                })
-            });
-            if has_complementary {
-                return true;
-            }
-        }
         covered.iter().any(|t| {
-            !self.coverage.iter().enumerate().any(|(j, other)| j != i && other.contains(t))
+            !self.coverage.iter().enumerate().any(|(j, other)| {
+                self.counts[j] > self.counts[i] && other.contains(t)
+            })
         })
     }
 }
@@ -174,21 +182,37 @@ fn lexical_coverage(resp: &SearchResponse, query: &str) -> f64 {
 /// What remains is the subject matter the evidence must actually talk
 /// about — "What did Alice finish yesterday?" yields {alic, finish}, so a
 /// zero-overlap passage can never pose as temporal evidence.
-fn temporal_topic_terms(query: &str) -> std::collections::HashSet<String> {
+/// Stem-aware temporal exclusion set: every entry passes through the
+/// pipeline's own stemmer — never hand-guessed stems ("before" stems to
+/// "befor", and an unstemmed exclusion list would leak connective stems
+/// into topic and clause-content sets).
+fn temporal_exclusion_stems() -> std::collections::HashSet<String> {
     const TEMPORAL: &[&str] = &[
         "yesterday", "today", "tomorrow", "last", "week", "month", "year", "day", "ago", "before", "after",
         "since", "during", "recent", "recently", "now", "tonight", "morning", "evening", "afternoon", "night",
+        "until", "through", "between",
     ];
+    TEMPORAL.iter().map(|w| crate::search::stem_token(w)).chain(
+        crate::temporal::MONTH_NAMES_FOR_STEM_FILTER.iter().map(|name| crate::search::stem_token(name))
+    ).collect()
+}
+
+fn temporal_topic_terms(query: &str) -> std::collections::HashSet<String> {
     const EVENT_VERBS: &[&str] = &["happen", "occur", "did", "done", "do", "take", "took"];
-    // Month stems come from the pipeline's own stemmer — never hand-guessed.
-    let month_stems: std::collections::HashSet<String> = crate::temporal::MONTH_NAMES_FOR_STEM_FILTER
-        .iter()
-        .map(|name| crate::search::stem_token(name))
-        .collect();
+    // Structural framing is never topic content: enumeration cues and
+    // quantifiers frame the QUESTION, they say nothing about the subject
+    // matter a passage must speak to.
+    const STRUCTURAL: &[&str] = &["list", "enumerate", "all", "both", "every", "each"];
+    let stemmed_set = |words: &[&str]| -> std::collections::HashSet<String> {
+        words.iter().map(|w| crate::search::stem_token(w)).collect()
+    };
+    let temporal_stems = temporal_exclusion_stems();
+    let event_stems = stemmed_set(EVENT_VERBS);
+    let structural_stems = stemmed_set(STRUCTURAL);
     crate::search::query_terms(query)
         .into_iter()
         .filter(|t| {
-            if TEMPORAL.contains(&t.as_str()) || EVENT_VERBS.contains(&t.as_str()) || month_stems.contains(t.as_str()) {
+            if temporal_stems.contains(t.as_str()) || event_stems.contains(t.as_str()) || structural_stems.contains(t.as_str()) {
                 return false;
             }
             // 4-digit years and pure number words/digits are temporal, not topic.
@@ -205,6 +229,24 @@ fn temporal_topic_terms(query: &str) -> std::collections::HashSet<String> {
             !NUMWORD_STEMS.contains(&t.as_str())
         })
         .collect()
+}
+
+/// Strict temporal topic relevance (S3): a passage must genuinely speak to
+/// the asked subject matter, not merely share one incidental token.
+/// topic_terms.len() <= 2 requires ALL of them (the actor AND the action —
+/// "Alice transferred 6 Mb" shares the actor but not the action, "Bob
+/// finished the marathon" the action but not the actor; neither poses as
+/// evidence about what Alice finished). Longer topic sets require majority
+/// coverage with a floor of two terms.
+fn is_temporally_relevant(tokens: &std::collections::HashSet<String>, topic_terms: &std::collections::HashSet<String>) -> bool {
+    if topic_terms.is_empty() {
+        return true;
+    }
+    if topic_terms.len() <= 2 {
+        return topic_terms.iter().all(|t| tokens.contains(t));
+    }
+    let m = topic_terms.iter().filter(|t| tokens.contains(*t)).count();
+    m >= 2 && m * 2 >= topic_terms.len()
 }
 
 pub fn build_completeness_certificate(
@@ -265,22 +307,35 @@ pub fn build_completeness_certificate(
     // include EVERY distinctive stemmed term of that clause (the clause term
     // sets are already intersection-free by multipart construction, so a
     // single-term clause reduces to that one distinctive term being present).
+    let mut clause_covering_indices: Vec<Vec<usize>> = Vec::new();
     if let Some(mp) = crate::search::multipart::detect(query) {
         if mp.clauses.len() >= 2 {
             let passage_tokens: Vec<std::collections::HashSet<String>> =
                 resp.passages.iter().map(|p| stemmed_tokens(&p.text)).collect();
+            let temporal_stems = temporal_exclusion_stems();
             for (idx, clause_terms) in mp.clauses.iter().enumerate() {
                 let label = format!("clause_{}", idx + 1);
+                // Temporal alignment is the temporal_window obligation's
+                // job, never lexical clause coverage: a clause carrying a
+                // decomposed temporal term ("yesterday" riding the right
+                // conjunct) must not demand the passage literally repeat it.
+                let content_terms: Vec<String> = {
+                    let filtered: Vec<String> = clause_terms.iter().filter(|t| !temporal_stems.contains(t.as_str())).cloned().collect();
+                    if filtered.is_empty() { clause_terms.clone() } else { filtered }
+                };
                 let mut covering: Vec<String> = Vec::new();
+                let mut indices: Vec<usize> = Vec::new();
                 for (i, (p, tokens)) in resp.passages.iter().zip(passage_tokens.iter()).enumerate() {
                     // R1: a one-token clause (typically the shared actor the
                     // decomposition could not subtract) is only covered by
                     // SUBSTANTIVE passages — an isolated actor mention like
                     // "Alice transferred 6 Mb" is never cited as covering it.
-                    if clause_terms.iter().all(|t| tokens.contains(t)) && (clause_terms.len() >= 2 || cov.is_substantive(i)) {
+                    if content_terms.iter().all(|t| tokens.contains(t)) && (content_terms.len() >= 2 || cov.is_substantive(i)) {
                         covering.push(p.citation.clone());
+                        indices.push(i);
                     }
                 }
+                clause_covering_indices.push(indices);
                 if covering.is_empty() {
                     obligations.push(obligation(
                         ObligationKind::ClauseCoverage,
@@ -297,6 +352,11 @@ pub fn build_completeness_certificate(
         }
     }
 
+    // Evidence requirements are needed by the temporal step (unresolved
+    // constraint visibility, S4) as well as the breadth step — computed
+    // once, ahead of both.
+    let req = crate::search::plan::evidence_requirements(query, plan);
+
     // 4. temporal_window — when the query resolves to an explicit or
     // as_of-relative window, certified against the EXACT window (R2): the
     // padded recall window exists for soft ranking, but a certificate
@@ -309,14 +369,64 @@ pub fn build_completeness_certificate(
         let relevant: Vec<&crate::types::PassageHit> = resp
             .passages
             .iter()
-            .filter(|p| {
-                if topic_terms.is_empty() {
-                    return true;
-                }
-                let tokens = stemmed_tokens(&p.text);
-                topic_terms.iter().any(|t| tokens.contains(t))
-            })
+            .filter(|p| is_temporally_relevant(&stemmed_tokens(&p.text), &topic_terms))
             .collect();
+        // S5 per-clause temporal alignment: a multipart question asks about
+        // EVERY clause's slice of the window — one in-window clause can
+        // never carry an out-of-window sibling.
+        if clause_covering_indices.len() >= 2 {
+            let mut any_missing = false;
+            let mut any_undated = false;
+            let mut missing_labels: Vec<String> = Vec::new();
+            let mut in_window_cites: Vec<String> = Vec::new();
+            for (idx, indices) in clause_covering_indices.iter().enumerate() {
+                let in_window: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|i| crate::search::temporal_in_window(&resp.passages[*i].occurred_at, &window))
+                    .collect();
+                if !in_window.is_empty() {
+                    for i in in_window {
+                        in_window_cites.push(resp.passages[i].citation.clone());
+                    }
+                } else if !indices.is_empty() && indices.iter().all(|i| resp.passages[*i].occurred_at.trim().is_empty()) {
+                    any_undated = true;
+                } else {
+                    any_missing = true;
+                    missing_labels.push(format!("clause_{}", idx + 1));
+                }
+            }
+            in_window_cites.sort();
+            in_window_cites.dedup();
+            if any_missing {
+                temporal_aligned = Some(false);
+                obligations.push(obligation(
+                    ObligationKind::TemporalWindow,
+                    "temporal_window",
+                    ObligationStatus::Missing,
+                    vec![],
+                    format!("{}: no covering passage inside exact window {}..={}", missing_labels.join(", "), window.start, window.end),
+                ));
+            } else if any_undated {
+                temporal_aligned = None;
+                obligations.push(obligation(
+                    ObligationKind::TemporalWindow,
+                    "temporal_window",
+                    ObligationStatus::Unknown,
+                    vec![],
+                    "covering passages for some clauses carry no occurred_at date".to_string(),
+                ));
+            } else {
+                temporal_aligned = Some(true);
+                obligations.push(obligation(
+                    ObligationKind::TemporalWindow,
+                    "temporal_window",
+                    ObligationStatus::Satisfied,
+                    in_window_cites,
+                    format!("every clause has covering evidence inside exact window {}..={}", window.start, window.end),
+                ));
+            }
+        } else {
         let in_window: Vec<String> = relevant
             .iter()
             .filter(|p| crate::search::temporal_in_window(&p.occurred_at, &window))
@@ -350,13 +460,38 @@ pub fn build_completeness_certificate(
                 format!("no relevant passage occurred_at falls inside exact window {}..={}", window.start, window.end),
             ));
         }
+        }
+    } else if req.temporal {
+        // S4 unresolved temporal visibility: a temporal cue the exact
+        // resolver cannot ground ("last weekend", "recently", an
+        // unparseable between-range) is still a real requirement. It must
+        // surface as an honest obligation — never silently drop to a
+        // complete certificate.
+        if resp.passages.is_empty() {
+            temporal_aligned = Some(false);
+            obligations.push(obligation(
+                ObligationKind::TemporalWindow,
+                "temporal_window",
+                ObligationStatus::Missing,
+                vec![],
+                "unresolved_temporal_constraint: no passages returned for a temporal requirement the exact resolver could not ground".to_string(),
+            ));
+        } else {
+            temporal_aligned = None;
+            obligations.push(obligation(
+                ObligationKind::TemporalWindow,
+                "temporal_window",
+                ObligationStatus::Unknown,
+                vec![],
+                "unresolved_temporal_constraint: temporal cue could not be resolved to an exact date window".to_string(),
+            ));
+        }
     }
 
     // 5. Evidence-requirement breadth obligations (F2): multi-hop synthesis
     // needs corroborating independent sources; open-world enumeration can
     // never be closed-world certified from passage recall alone. The two
     // signals are orthogonal — a query can be both at once.
-    let req = crate::search::plan::evidence_requirements(query, plan);
 
     // F5 support-gated corroboration for multi-hop requirements: not every
     // returned revision counts — only qualifying SUPPORTING passages, and
@@ -888,6 +1023,176 @@ mod tests {
         let cert = build_completeness_certificate(&r, "Where did Alice leave the shopping list?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
         let has_enum_obligation = cert.obligations.iter().any(|o| o.kind == ObligationKind::MultiSourceBreadth);
         assert!(!has_enum_obligation, "plain lookup carries no enumeration obligation: {cert:?}");
+    }
+
+    #[test]
+    fn s2_one_token_unique_mention_never_substantive_for_richer_queries() {
+        // Exact S2 reproduction: NO passage covers "alic" substantively —
+        // Article A never mentions Alice, and Article B's isolated actor
+        // mention is 1-token noise even though it is the ONLY passage
+        // mentioning Alice at all (the R1 unique-term escape hatch is gone
+        // for q_len >= 3).
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Bob and Carol both enjoy painting and poetry.", ""),
+            hit_article(2, "r2", "a2", "Alice transferred 6 Mb while testing the planned rollout.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "What do both Alice and Bob enjoy?", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let clause1 = cert.obligations.iter().find(|o| o.label == "clause_1").expect("clause_1 present");
+        assert_eq!(clause1.status, ObligationStatus::Missing, "1-token actor mention never covers: {clause1:?}");
+        let breadth = find(&cert, ObligationKind::MultiSourceBreadth, "multi_source_breadth");
+        assert_eq!(breadth.status, ObligationStatus::Unknown, "{breadth:?}");
+        assert!(!breadth.supporting_citations.iter().any(|c| c.contains("r2")), "article B never corroborates: {:?}", breadth.supporting_citations);
+        assert_eq!(cert.status, CompletenessStatus::Partial, "never complete: {cert:?}");
+
+        // Control: the genuine split still completes.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice enjoys painting.", ""),
+            hit_article(2, "r2", "a2", "Bob enjoys painting.", ""),
+        ]);
+        let cert = build_completeness_certificate(&r, "What do both Alice and Bob enjoy?", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        assert_eq!(cert.status, CompletenessStatus::Complete, "{cert:?}");
+    }
+
+    #[test]
+    fn s3_strict_actor_and_action_temporal_relevance() {
+        // Exact S3 reproduction: partial-overlap passages — actor without
+        // action, action without actor — never pose as temporal evidence.
+        for article_b in [
+            "Alice transferred 6 Mb while testing the planned rollout.",
+            "Bob finished the marathon.",
+        ] {
+            let r = resp("ok", vec![
+                hit_article(1, "r1", "a1", "Alice finished the database migration yesterday.", "2025-06-15"),
+                hit_article(2, "r2", "a2", article_b, "2026-01-09"),
+            ]);
+            let cert = build_completeness_certificate(&r, "What did Alice finish yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+            let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+            assert_eq!(temporal.status, ObligationStatus::Missing, "{article_b:?} never satisfies: {temporal:?}");
+            assert_ne!(cert.status, CompletenessStatus::Complete);
+        }
+        // Control: full actor+action overlap inside the exact window.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice finished the database migration.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, "What did Alice finish yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Satisfied, "{temporal:?}");
+        assert_eq!(cert.status, CompletenessStatus::Complete, "{cert:?}");
+    }
+
+    #[test]
+    fn s6_grammatical_enumeration_frames_never_complete() {
+        for query in [
+            "Show all of Alice's favorite hobbies",
+            "Name all Alice's favorite hobbies",
+            "Please briefly list Alice's favorite hobbies",
+        ] {
+            let r = resp("ok", vec![
+                hit(1, "r1", "Alice enjoys violin and painting.", "2025-06-15"),
+            ]);
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::PreferenceInference));
+            assert_ne!(cert.status, CompletenessStatus::Complete, "{query} never complete: {cert:?}");
+            assert!(cert.obligations.iter().any(|o| o.label == "open_world_enumeration"), "{query} carries the obligation: {cert:?}");
+        }
+        // Negative controls carry no enumeration obligation at all.
+        for query in [
+            "Where did Alice leave the shopping list?",
+            "Did Alice finish the grocery list?",
+            "Where is Alice's reading list stored?",
+        ] {
+            let r = resp("ok", vec![
+                hit(1, "r1", "Alice left the shopping list on the counter.", "2025-06-15"),
+            ]);
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+            assert!(!cert.obligations.iter().any(|o| o.label == "open_world_enumeration" || o.label == "multi_source_breadth"), "{query}: no enumeration obligation: {cert:?}");
+        }
+    }
+
+    #[test]
+    fn s4_strict_range_boundaries_in_certification() {
+        // "Before yesterday": Jan 9 is INSIDE the excluded boundary day.
+        let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2026-01-09")]);
+        let cert = build_completeness_certificate(&r, "what happened before yesterday", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Missing, "jan 9 excluded from before-yesterday: {cert:?}");
+        let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2026-01-08")]);
+        let cert = build_completeness_certificate(&r, "what happened before yesterday", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Satisfied, "jan 8 eligible: {cert:?}");
+
+        // "Since yesterday": Jan 10 (as_of) eligible, Jan 8 excluded.
+        let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2026-01-10")]);
+        let cert = build_completeness_certificate(&r, "what happened since yesterday", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Satisfied, "jan 10 inside since-window: {cert:?}");
+        let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2026-01-08")]);
+        let cert = build_completeness_certificate(&r, "what happened since yesterday", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Missing, "jan 8 before since-window: {cert:?}");
+
+        // Exact-date connectives shift identically.
+        let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2026-01-09")]);
+        let cert = build_completeness_certificate(&r, "what happened before 2026-01-09", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Missing, "boundary day excluded: {cert:?}");
+        let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2026-01-08")]);
+        let cert = build_completeness_certificate(&r, "what happened before 2026-01-09", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Satisfied, "{cert:?}");
+        let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2026-01-09")]);
+        let cert = build_completeness_certificate(&r, "what happened after 2026-01-09", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Missing, "boundary day excluded after: {cert:?}");
+        let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2026-01-10")]);
+        let cert = build_completeness_certificate(&r, "what happened after 2026-01-09", "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+        assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Satisfied, "{cert:?}");
+
+        // Closed ranges: inside eligible, outside missing.
+        for query in ["what happened between june 1 and june 30", "what happened between june 1, 2025 and june 30, 2025"] {
+            let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2025-06-15")]);
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+            assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Satisfied, "{query} in-range: {cert:?}");
+            let r = resp("ok", vec![hit(1, "r1", "The audit finished.", "2025-07-05")]);
+            let cert = build_completeness_certificate(&r, query, "2026-01-10", &plan(crate::search::plan::QueryIntent::Temporal));
+            assert_eq!(find(&cert, ObligationKind::TemporalWindow, "temporal_window").status, ObligationStatus::Missing, "{query} out-of-range: {cert:?}");
+        }
+    }
+
+    #[test]
+    fn s4_unresolved_temporal_never_drops_to_complete() {
+        // "last weekend" is a temporal cue the exact resolver does not
+        // ground — the obligation surfaces as Unknown with passages, never
+        // silently vanishing into a complete certificate.
+        let r = resp("ok", vec![hit(1, "r1", "Alice painted the fence.", "2025-06-15")]);
+        let cert = build_completeness_certificate(&r, "What did Alice do last weekend?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert!(matches!(temporal.status, ObligationStatus::Unknown | ObligationStatus::Missing), "unresolved cue surfaces: {temporal:?}");
+        assert!(temporal.detail.contains("unresolved_temporal_constraint"), "{temporal:?}");
+        assert_ne!(cert.status, CompletenessStatus::Complete, "never complete with unresolved temporal: {cert:?}");
+
+        // Empty responses are Missing, not Unknown.
+        let r = resp("insufficient_context", vec![]);
+        let cert = build_completeness_certificate(&r, "What did Alice do last weekend?", "2026-01-10", &plan(crate::search::plan::QueryIntent::Single));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Missing, "{temporal:?}");
+    }
+
+    #[test]
+    fn s5_per_clause_temporal_alignment() {
+        // Exact S5 reproduction: the Alice clause is out-of-window even
+        // though the Bob clause is inside — one clause can never carry the
+        // other's temporal slice.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice finished the audit yesterday.", "2025-06-15"),
+            hit_article(2, "r2", "a2", "Bob finished the audit yesterday.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, "What did both Alice and Bob finish yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Missing, "out-of-window clause fails the obligation: {temporal:?}");
+        assert_ne!(cert.status, CompletenessStatus::Complete);
+
+        // Control: BOTH clauses covered inside the exact window.
+        let r = resp("ok", vec![
+            hit_article(1, "r1", "a1", "Alice finished the audit.", "2026-01-09"),
+            hit_article(2, "r2", "a2", "Bob finished the audit.", "2026-01-09"),
+        ]);
+        let cert = build_completeness_certificate(&r, "What did both Alice and Bob finish yesterday?", "2026-01-10", &plan(crate::search::plan::QueryIntent::MultiHop));
+        let temporal = find(&cert, ObligationKind::TemporalWindow, "temporal_window");
+        assert_eq!(temporal.status, ObligationStatus::Satisfied, "{temporal:?}");
+        assert!(temporal.supporting_citations.iter().any(|c| c.contains("r1")) && temporal.supporting_citations.iter().any(|c| c.contains("r2")), "both cited: {:?}", temporal.supporting_citations);
     }
 
     #[test]

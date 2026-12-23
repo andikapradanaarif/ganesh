@@ -826,18 +826,27 @@ impl FactSearchSnapshot {
             } else {
                 false
             };
+            // Surviving-assertion object projection (S1): the operand text
+            // is what the SURVIVING evidence grounds, never the write-time
+            // merged text — so a legacy row merged from milliwatts and
+            // megawatts projects megawatts exactly once the milliwatt
+            // assertion is revoked, and while both survive it fails closed.
+            let projection = assertion_readout.facts.get(&fact.fact_id);
+            let projected_text = projection.and_then(|p| p.projected_object_text.as_deref());
+            let ambiguous_measurement = projection.is_some_and(|p| p.measurement_ambiguous);
             candidates.push(super::aggregate::OperandRef {
                 fact_id: fact.fact_id.as_str(),
                 project: fact.project.as_str(),
                 subject_entity_id: fact.subject_entity_id.as_str(),
                 subject: names.get(&fact.subject_entity_id).map(String::as_str).unwrap_or(""),
                 predicate: fact.predicate.as_str(),
-                object_text: fact.object_text.as_str(),
+                object_text: projected_text.unwrap_or(fact.object_text.as_str()),
                 fact_semantics: fact.semantics(),
                 status: fact.status.as_str(),
                 valid_from: fact.valid_from.as_str(),
                 scope: fact.scope.as_str(),
                 slot_conflicted,
+                ambiguous_measurement,
                 citations: &row.citations,
             });
         }

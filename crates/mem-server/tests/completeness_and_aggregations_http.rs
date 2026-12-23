@@ -59,6 +59,18 @@ fn post(rest: &str, path: &str, key: &str, body: Value) -> (u16, Value) {
     }
 }
 
+fn post_raw(rest: &str, path: &str, key: &str, body: Value) -> (u16, String) {
+    let mut req = ureq::post(&format!("{rest}{path}"));
+    if !key.is_empty() {
+        req = req.set(mem_brand::AUTH_HEADER, key);
+    }
+    match req.send_json(body) {
+        Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+        Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
+        Err(e) => (599, format!("{{\"error\": \"{e}\"}}")),
+    }
+}
+
 fn get(rest: &str, path: &str, key: &str) -> (u16, Value) {
     let mut req = ureq::get(&format!("{rest}{path}"));
     if !key.is_empty() {
@@ -636,6 +648,9 @@ fn r3_polite_and_imperative_enumeration_never_complete_over_http() {
         "Can you please list all hobbies of Alice?",
         "Give me a list of Alice's favorite hobbies",
         "Please enumerate Alice's hobbies",
+        "Show all of Alice's favorite hobbies",
+        "Name all Alice's favorite hobbies",
+        "Please briefly list Alice's favorite hobbies",
     ] {
         let cert = f2_cert(&server, query);
         assert_ne!(cert["status"], json!("complete"), "{query} never falsely complete: {cert}");
@@ -646,9 +661,284 @@ fn r3_polite_and_imperative_enumeration_never_complete_over_http() {
             "{query}: enumeration honestly unsatisfied: {enumeration}"
         );
     }
-    // Negative control: the bare noun "list" in a plain lookup carries no
+    // Negative controls: the bare noun "list" in a plain lookup carries no
     // enumeration obligation at all through the real HTTP stack.
-    let cert = f2_cert(&server, "Where did Alice leave the shopping list?");
-    assert!(obligation(&cert, "open_world_enumeration").is_none(), "no enumeration obligation for a plain lookup: {cert}");
-    assert!(obligation(&cert, "multi_source_breadth").is_none(), "no breadth obligation either: {cert}");
+    for query in [
+        "Where did Alice leave the shopping list?",
+        "Did Alice finish the grocery list?",
+        "Where is Alice's reading list stored?",
+    ] {
+        let cert = f2_cert(&server, query);
+        assert!(obligation(&cert, "open_world_enumeration").is_none(), "{query}: no enumeration obligation for a plain lookup: {cert}");
+        assert!(obligation(&cert, "multi_source_breadth").is_none(), "{query}: no breadth obligation either: {cert}");
+    }
+}
+
+
+// -------------------------------------------------------------------
+// S9: exact raw-byte REST=MCP forwarding, incl. fractional coverage
+// -------------------------------------------------------------------
+
+fn boot_s9() -> (Server, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s9.db");
+    let mut store = Store::open(&db).unwrap();
+    // One passage covering exactly 14 of the 15 probe terms; nothing in the
+    // fixture ever mentions xg15, so union coverage is exactly 14/15.
+    imp(&mut store, "r-nonce", "nonce-log", "alpha",
+        "The xq1 xw2 xe3 xr4 xt5 xy6 xu7 xi8 xo9 xp10 xa11 xs12 xd13 xf14 configuration was recorded in the archive.");
+    imp(&mut store, "r-filler", "filler", "alpha", "Alice enjoys playing violin in Paris. She practices every weekend.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    (spawn(&db, &policy), dir)
+}
+
+#[test]
+fn s9_rest_mcp_raw_byte_parity_including_fractional_coverage() {
+    let (server, _dir) = boot_s9();
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&server.rest, "key-alpha");
+
+    // 15 distinct probe terms, passage union covering 14 — lexical coverage
+    // exactly 14/15 = 0.9333…, an f64 value whose rendering must survive
+    // the MCP hop byte-for-byte, never re-serialized.
+    let query = "xq1 xw2 xe3 xr4 xt5 xy6 xu7 xi8 xo9 xp10 xa11 xs12 xd13 xf14 xg15";
+    let args = json!({"query": query, "as_of": "2026-01-15", "top_k": 3, "include_completeness": true});
+    let mut body = args.clone();
+    body["key"] = json!("key-alpha");
+    let (st, rest_raw) = post_raw(&server.rest, "/v1/search", "key-alpha", body);
+    assert_eq!(st, 200, "{rest_raw}");
+    let parsed: Value = serde_json::from_str(&rest_raw).unwrap();
+    let coverage = parsed["completeness"]["dimensions"]["lexical_coverage"].as_f64().unwrap_or(0.0);
+    // Tolerant of the exact 1-ULP parse drift this test exists to pin:
+    // serde_json parsing of the wire decimal can land one ULP away from the
+    // division result (0.9333333333333332 vs …333), which is precisely why
+    // the raw-byte assertion below matters.
+    assert!((coverage - 14.0 / 15.0).abs() < 1e-9, "non-vacuous fractional coverage fixture, got {coverage}: {rest_raw}");
+    assert!(rest_raw.contains("0.93333333333333"), "fractional coverage rendered on the wire: {rest_raw}");
+    let wire = mcp_call(&mut stdin, &mut lines, 1, "search_context", args);
+    let mcp_raw = wire["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(!mcp_raw.is_empty(), "mcp payload present: {wire}");
+    assert_eq!(mcp_raw, rest_raw, "raw-byte REST=MCP equality — zero re-serialization drift on a 14/15 coverage response");
+
+    // Aggregations forwarding is raw-byte identical too.
+    let args = json!({"query": "Alice trained_for", "as_of": "2026-01-15", "include_aggregations": true});
+    let mut body = args.clone();
+    body["key"] = json!("key-alpha");
+    let (st, rest_raw) = post_raw(&server.rest, "/v1/facts/search", "key-alpha", body);
+    assert_eq!(st, 200, "{rest_raw}");
+    let wire = mcp_call(&mut stdin, &mut lines, 2, "search_facts", args);
+    let mcp_raw = wire["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert_eq!(mcp_raw, rest_raw, "raw-byte REST=MCP equality for search_facts");
+    let _ = mcp.kill();
+}
+
+// -------------------------------------------------------------------
+// S1: measurement-sensitive folding + surviving-assertion projection
+// -------------------------------------------------------------------
+
+fn power_spec_json(key: &str, object: &str, valid_from: &str, supports: Vec<Value>) -> Value {
+    json!({
+        "idempotency_key": key, "project": "alpha", "scope": "",
+        "subject": "Alice", "subject_aliases": [], "entity_kind": "person",
+        "predicate": "drew_power", "object_text": object, "object_entity": null,
+        "object_entity_aliases": [], "slot_cardinality": "multi",
+        "valid_from": valid_from, "authority": 0, "extractor_id": "test",
+        "tags": [], "fact_semantics": "episode",
+        "supports": supports, "support_groups": []
+    })
+}
+
+fn boot_power() -> (Server, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s1.db");
+    let mut store = Store::open(&db).unwrap();
+    imp(&mut store, "r1", "power-log", "alpha", "The device drew 1 mW during the morning test.");
+    imp(&mut store, "r2", "power-log-2", "alpha", "The device drew 1 MW during the morning test.");
+    imp(&mut store, "r3", "power-log-3", "alpha", "The device drew 2 mW during the overnight test.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    (spawn(&db, &policy), dir)
+}
+
+fn write_power_fact(rest: &str, revision: &str, key: &str, object: &str, valid_from: &str) {
+    let (pid, text) = revision_passage(rest, revision);
+    let (st, body) = write_fact(rest, "key-alpha", power_spec_json(key, object, valid_from, vec![support_json(&pid, &text, object)]));
+    assert_eq!(st, 200, "{body}");
+}
+
+fn power_report(rest: &str) -> Value {
+    let (st, body) = post(rest, "/v1/facts/search", "key-alpha", json!({
+        "query": "Alice drew_power", "key": "key-alpha", "as_of": "2026-01-15", "include_aggregations": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    body["aggregations"].clone()
+}
+
+#[test]
+fn s1_measurement_sensitive_projection_rest_mcp_oracle_free() {
+    // Baseline: P1 was never written.
+    let (base, _d1) = boot_power();
+    write_power_fact(&base.rest, "r2", "p2", "1 MW", "2025-01-01");
+    write_power_fact(&base.rest, "r3", "p3", "2 mW", "2025-01-02");
+    let baseline = power_report(&base.rest);
+
+    // Poisoned: P1 written then revoked — must be byte-identical (S1 exact
+    // reproduction over the real HTTP stack, oracle-free).
+    let (server, _d2) = boot_power();
+    write_power_fact(&server.rest, "r1", "p1", "1 mW", "2025-01-01");
+    write_power_fact(&server.rest, "r2", "p2", "1 MW", "2025-01-01");
+    write_power_fact(&server.rest, "r3", "p3", "2 mW", "2025-01-02");
+    let (st, revoke_body) = post(&server.rest, "/v1/revisions/r1/revoke", "key-alpha", json!({"project": "alpha"}));
+    assert!(st == 200 || st == 204, "revoke succeeds: {st} {revoke_body}");
+
+    let report = power_report(&server.rest);
+    assert_eq!(
+        serde_json::to_string(&report).unwrap(),
+        serde_json::to_string(&baseline).unwrap(),
+        "revoked-P1 report byte-identical to never-written-P1 baseline over REST"
+    );
+    let group = report["groups"].as_array().unwrap().iter().find(|g| g["predicate"] == json!("drew_power")).expect("power group").clone();
+    let objects: Vec<String> = group["operands"].as_array().unwrap().iter().map(|o| o["object_text"].as_str().unwrap().to_string()).collect();
+    assert!(objects.iter().any(|o| o == "1 MW") && objects.iter().any(|o| o == "2 mW"), "exactly the surviving measurements: {objects:?}");
+    assert!(!objects.iter().any(|o| o == "1 mW" || o == "3 mW"), "phantom milliwatt never appears: {objects:?}");
+    assert!(group["numeric_summary"].is_null(), "mixed units never sum: {group}");
+    let caveats: Vec<String> = group["caveats"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    assert!(caveats.iter().any(|c| c == "mixed_units"), "{caveats:?}");
+
+    // MCP parity on the same query — plus every operand citation opens
+    // through both adapters.
+    let (mut mcp, mut stdin, mut lines) = mcp_session(&server.rest, "key-alpha");
+    let wire = mcp_call(&mut stdin, &mut lines, 1, "search_facts", json!({
+        "query": "Alice drew_power", "as_of": "2026-01-15", "include_aggregations": true
+    }));
+    let mcp_body = mcp_payload(&wire);
+    let (st, rest_body) = post(&server.rest, "/v1/facts/search", "key-alpha", json!({
+        "query": "Alice drew_power", "key": "key-alpha", "as_of": "2026-01-15", "include_aggregations": true
+    }));
+    assert_eq!(st, 200, "{rest_body}");
+    assert_eq!(mcp_body, rest_body, "REST=MCP parity on the projected report");
+    for g in mcp_body["aggregations"]["groups"].as_array().unwrap() {
+        for op in g["operands"].as_array().unwrap() {
+            for c in op["citations"].as_array().unwrap() {
+                let token = c.as_str().unwrap();
+                let (st, rest_open) = get(&server.rest, &format!("/v1/citations/{token}"), "key-alpha");
+                assert_eq!(st, 200, "operand citation {token} opens via REST: {rest_open}");
+                let wire = mcp_call(&mut stdin, &mut lines, 2, "open_citation", json!({"citation": token}));
+                let mcp_open = mcp_payload(&wire);
+                assert_eq!(mcp_open["passage_id"], rest_open["passage_id"], "REST=MCP passage identity for {token}");
+                assert_eq!(mcp_open["text"], rest_open["text"], "REST=MCP text for {token}");
+            }
+        }
+    }
+    let _ = mcp.kill();
+}
+
+
+// -------------------------------------------------------------------
+// S2/S5: multipart substantive-support and per-clause temporal honesty
+// -------------------------------------------------------------------
+
+fn imp_dated(store: &mut Store, revision: &str, article: &str, project: &str, occurred_at: &str, text: &str) {
+    let mut e = entry(revision, article, project);
+    e.occurred_at = Some(occurred_at.into());
+    e.sha256 = sha256_hex(text.as_bytes());
+    e.bytes = text.len() as u64;
+    store.import_snapshot(&e, text.as_bytes()).unwrap();
+}
+
+fn cert_at(server: &Server, query: &str, as_of: &str) -> Value {
+    let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": query, "key": "key-alpha", "as_of": as_of, "top_k": 3, "include_completeness": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    body
+}
+
+#[test]
+fn s2_isolated_actor_mention_never_supports_multipart_clause_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s2.db");
+    let mut store = Store::open(&db).unwrap();
+    imp(&mut store, "r-bob", "bob-hobbies", "alpha", "Bob and Carol both enjoy painting and poetry.");
+    imp(&mut store, "r-alice-transfer", "alice-transfer", "alpha", "Alice transferred 6 Mb while testing the planned rollout.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    let server = spawn(&db, &policy);
+
+    let body = cert_at(&server, "What do both Alice and Bob enjoy?", "2026-01-10");
+    let cert = body["completeness"].clone();
+    assert_ne!(cert["status"], json!("complete"), "isolated actor mention never completes: {cert}");
+    // The transfer passage may well ride along in recall, but it is cited
+    // in NEITHER clause_1 NOR the breadth obligation.
+    let transfer_citation = body["passages"].as_array().unwrap().iter()
+        .find(|p| p["revision"] == json!("r-alice-transfer"))
+        .map(|p| p["citation"].as_str().unwrap().to_string());
+    let clause1 = obligation(&cert, "clause_1").expect("clause_1 obligation present end-to-end");
+    assert_ne!(clause1["status"], json!("satisfied"), "alice-side never satisfied by a bare mention: {clause1}");
+    if let Some(token) = transfer_citation {
+        for label in ["clause_1", "multi_source_breadth"] {
+            if let Some(ob) = obligation(&cert, label) {
+                let cites: Vec<String> = ob["supporting_citations"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+                assert!(!cites.contains(&token), "{label} never cites the isolated actor mention: {ob}");
+            }
+        }
+    }
+    // Control: a genuine two-source split covers both clauses.
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("s2c.db");
+    let mut store2 = Store::open(&db2).unwrap();
+    imp(&mut store2, "r-alice-paint", "alice-paints", "alpha", "Alice enjoys painting. Both friends exhibit their work weekly.");
+    imp(&mut store2, "r-bob-paint", "bob-paints", "alpha", "Bob enjoys painting. Both friends exhibit their work weekly.");
+    store2.rebuild_index().unwrap();
+    drop(store2);
+    let policy2 = policy_file(dir2.path());
+    let server2 = spawn(&db2, &policy2);
+    let body = cert_at(&server2, "What do both Alice and Bob enjoy?", "2026-01-10");
+    let cert = body["completeness"].clone();
+    let clause1 = obligation(&cert, "clause_1").expect("clause_1 present");
+    let clause2 = obligation(&cert, "clause_2").expect("clause_2 present");
+    assert_eq!(clause1["status"], json!("satisfied"), "genuine split covers alice-side: {clause1}");
+    assert_eq!(clause2["status"], json!("satisfied"), "genuine split covers bob-side: {clause2}");
+}
+
+#[test]
+fn s5_per_clause_temporal_alignment_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s5.db");
+    let mut store = Store::open(&db).unwrap();
+    // Alice's finish evidence is half a year OUTSIDE the exact yesterday
+    // window; Bob's is inside. One in-window clause can never carry its
+    // out-of-window sibling.
+    imp_dated(&mut store, "r-alice-audit", "alice-audit", "alpha", "2025-06-15", "Alice finished the audit yesterday. Both reviewers signed off on the findings.");
+    imp_dated(&mut store, "r-bob-audit", "bob-audit", "alpha", "2026-01-09", "Bob finished the audit yesterday. Both reviewers signed off on the findings.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    let server = spawn(&db, &policy);
+
+    let body = cert_at(&server, "What did both Alice and Bob finish yesterday?", "2026-01-10");
+    let cert = body["completeness"].clone();
+    assert_ne!(cert["status"], json!("complete"), "out-of-window clause never completes: {cert}");
+    let temporal = obligation(&cert, "temporal_window").expect("temporal obligation present end-to-end");
+    assert_eq!(temporal["status"], json!("missing"), "alice-side outside the exact window: {temporal}");
+    assert!(temporal["detail"].as_str().unwrap().contains("clause_1"), "the failing clause is named: {temporal}");
+
+    // Control: BOTH slices dated inside the exact window certify aligned.
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("s5c.db");
+    let mut store2 = Store::open(&db2).unwrap();
+    imp_dated(&mut store2, "r-alice-audit", "alice-audit", "alpha", "2026-01-09", "Alice finished the audit yesterday. Both reviewers signed off on the findings.");
+    imp_dated(&mut store2, "r-bob-audit", "bob-audit", "alpha", "2026-01-09", "Bob finished the audit yesterday. Both reviewers signed off on the findings.");
+    store2.rebuild_index().unwrap();
+    drop(store2);
+    let policy2 = policy_file(dir2.path());
+    let server2 = spawn(&db2, &policy2);
+    let body = cert_at(&server2, "What did both Alice and Bob finish yesterday?", "2026-01-10");
+    let cert = body["completeness"].clone();
+    let temporal = obligation(&cert, "temporal_window").expect("temporal obligation present");
+    assert_eq!(temporal["status"], json!("satisfied"), "both clauses inside the exact window: {temporal}");
+    assert_eq!(temporal["supporting_citations"].as_array().unwrap().len(), 2, "both in-window slices cited: {temporal}");
 }
