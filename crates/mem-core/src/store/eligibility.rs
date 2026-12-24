@@ -652,6 +652,74 @@ pub fn eligibility_analysis(store: &Store, projects: &[String], as_of: Option<&s
 }
 
 
+/// Eligible revisions plus the canonical transitive superseded set at one
+/// read horizon. Consumers that classify evidence loss must use the
+/// analysis set itself rather than reconstructing one-hop successor scans.
+pub(crate) fn eligible_and_superseded_revisions(
+    store: &Store,
+    projects: &[String],
+    as_of: &str,
+    query_scope: &str,
+) -> Result<(std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>), StoreError> {
+    let analysis = eligibility_analysis(store, projects, Some(as_of), query_scope)?;
+    Ok((analysis.eligible, analysis.superseded))
+}
+
+/// Timeless citation-openability filter for a batch of candidate backing
+/// revisions: exactly the visibility plus support-grounding rule of
+/// `open_citation_for_projects`, with supersession deliberately non-blocking
+/// (it is a historical marker, never an openability failure). All store
+/// access happens here so snapshot resolution can apply the result off-lock.
+pub(crate) fn filter_openable_revisions(
+    store: &Store,
+    candidate_revisions: &std::collections::HashSet<String>,
+    projects: &[String],
+) -> Result<std::collections::HashSet<String>, StoreError> {
+    let mut out = std::collections::HashSet::new();
+    if candidate_revisions.is_empty() {
+        return Ok(out);
+    }
+    let analysis = eligibility_analysis(store, projects, None, "")?;
+    let revocations = load_revocations(store)?;
+    let metas: std::collections::HashMap<String, RevisionMeta> = all_revision_meta(store)?
+        .into_iter()
+        .map(|m| (m.revision.clone(), m))
+        .collect();
+    let mut support_links: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT claim_revision, support_revision FROM supports")?;
+        let rows = stmt.query_map(params![], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for pair in rows {
+            let (claim, support) = pair?;
+            if candidate_revisions.contains(&claim) {
+                support_links.entry(claim).or_default().push(support);
+            }
+        }
+    }
+    for revision in candidate_revisions {
+        let Some(meta) = metas.get(revision) else { continue };
+        if !visible_to_with_revocations(meta, projects, &revocations) {
+            continue;
+        }
+        if let Some(links) = support_links.get(revision).filter(|links| !links.is_empty()) {
+            let tier2_backed = analysis.tier2_home_supported.contains(revision)
+                && crate::store::is_tier2(store, revision)?;
+            let support_valid = links.iter().any(|sup| analysis.grounded.contains(sup))
+                || tier2_backed;
+            if !support_valid {
+                continue;
+            }
+        }
+        out.insert(revision.clone());
+    }
+    Ok(out)
+}
+
+
 /// `as_of` of `None` skips the temporal window checks entirely (citation
 /// opens): visibility, revocation, supersession and support still apply.
 pub(crate) fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> Result<std::collections::HashMap<String, RevisionMeta>, StoreError> {

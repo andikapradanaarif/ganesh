@@ -413,6 +413,7 @@ async fn search_handler(
         include_completeness: req.include_completeness,
         include_execution_trace: req.include_execution_trace,
         active_project: req.active_project.clone(),
+        record_delivery: true,
     }).await.map(|res| Json(res.response))
 }
 
@@ -434,6 +435,7 @@ pub(crate) struct SearchExecutionInput {
     pub include_completeness: bool,
     pub include_execution_trace: bool,
     pub active_project: Option<String>,
+    pub record_delivery: bool,
 }
 
 /// The pipeline result plus the exact scope and store generation the
@@ -841,27 +843,8 @@ pub(crate) async fn execute_search_pipeline(
             }),
         )),
         Ok(Ok((r, effective_scope, generation))) => {
-            // Delivery telemetry: one event per distinct revision shipped in
-            // this response, attributed to the memory's home project with the
-            // non-secret installation actor.
-            if !r.passages.is_empty() {
-                let actor = key
-                    .as_deref()
-                    .and_then(|k| state.policy.keys.get(k))
-                    .map(|e| {
-                        let t = e.installation.trim();
-                        if t.is_empty() { "agent".to_string() } else { t.to_string() }
-                    })
-                    .unwrap_or_else(|| "agent".to_string());
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let guard = lock_store(state)?;
-                for hit in &r.passages {
-                    if seen.insert(hit.revision.clone()) {
-                        let recipient = recipient_project(&state.policy, key.as_deref(), input.active_project.as_deref())?;
-                        let detail = if r.status == "insufficient_context" { "search-soft-abstained" } else { "search" };
-                        mem_core::brief::record_usage(&guard, "delivered", &hit.revision, &recipient, &actor, detail);
-                    }
-                }
+            if input.record_delivery {
+                record_search_delivery(state, key.as_deref(), input.active_project.as_deref(), &r)?;
             }
             Ok(SearchExecutionResult { response: r, effective_scope, generation })
         }
@@ -872,6 +855,38 @@ pub(crate) async fn execute_search_pipeline(
             }),
         )),
     }
+}
+
+/// Delivery telemetry for one committed search response: one event per
+/// distinct shipped revision, attributed to the validated recipient project
+/// with the non-secret installation actor. Recall retries suppress per-attempt
+/// recording and invoke this exactly once for the final response.
+pub(crate) fn record_search_delivery(
+    state: &AppState,
+    key: Option<&str>,
+    active_project: Option<&str>,
+    resp: &mem_core::types::SearchResponse,
+) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    if resp.passages.is_empty() {
+        return Ok(());
+    }
+    let actor = key
+        .and_then(|k| state.policy.keys.get(k))
+        .map(|e| {
+            let t = e.installation.trim();
+            if t.is_empty() { "agent".to_string() } else { t.to_string() }
+        })
+        .unwrap_or_else(|| "agent".to_string());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let guard = lock_store(state)?;
+    for hit in &resp.passages {
+        if seen.insert(hit.revision.clone()) {
+            let recipient = recipient_project(&state.policy, key, active_project)?;
+            let detail = if resp.status == "insufficient_context" { "search-soft-abstained" } else { "search" };
+            mem_core::brief::record_usage(&guard, "delivered", &hit.revision, &recipient, &actor, detail);
+        }
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]

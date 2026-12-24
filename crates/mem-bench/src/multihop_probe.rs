@@ -228,6 +228,8 @@ fn write_fact(rest: &str, key: &str, spec: Value) -> Value {
 
 const AS_OF: &str = "2026-01-10";
 
+type CitationVerificationCache = std::collections::HashMap<String, (crate::verification::CitationPairOutcome, Option<(String, String)>)>;
+
 pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     let scenarios = build_scenarios();
     let ncs = nc_scenarios();
@@ -455,8 +457,7 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     // Run-wide dedupe cache: citations are content-stable, so one unique
     // token is physically opened exactly once per adapter no matter how many
     // responses reference it; every logical reference is still accounted.
-    let mut citation_cache: std::collections::HashMap<String, (crate::verification::CitationPairOutcome, bool)> =
-        std::collections::HashMap::new();
+    let mut citation_cache: CitationVerificationCache = std::collections::HashMap::new();
     let mut parity_total = 0usize;
     let mut parity_breaks = 0usize;
 
@@ -670,6 +671,30 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     code
 }
 
+fn citation_identity_matches_hit(
+    decoded_identity: &Option<(String, String)>,
+    hit_passage_id: &str,
+    hit_revision: &str,
+) -> bool {
+    decoded_identity
+        .as_ref()
+        .is_some_and(|(passage, revision)| passage == hit_passage_id && revision == hit_revision)
+}
+
+fn record_cached_citation_reference(
+    verification: &mut crate::verification::VerificationReport,
+    token: &str,
+    outcome: crate::verification::CitationPairOutcome,
+    cached_identity: &Option<(String, String)>,
+    hit_passage_id: &str,
+    hit_revision: &str,
+) {
+    verification.record_reference_reused(token, outcome);
+    if !citation_identity_matches_hit(cached_identity, hit_passage_id, hit_revision) {
+        verification.invalid_items += 1;
+    }
+}
+
 /// Strictly verify the citation of every passage of one search response
 /// through BOTH adapters. Missing or empty tokens count as invalid items —
 /// never silent skips — and even a token whose REST and MCP payloads agree
@@ -680,7 +705,7 @@ fn verify_search_citations(
     mcp: &mut Mcp,
     passages: &[Value],
     verification: &mut crate::verification::VerificationReport,
-    cache: &mut std::collections::HashMap<String, (crate::verification::CitationPairOutcome, bool)>,
+    cache: &mut CitationVerificationCache,
 ) {
     for p in passages {
         verification.evidence_items += 1;
@@ -690,11 +715,10 @@ fn verify_search_citations(
             eprintln!("  [FAIL] passage {} carries no usable citation", p["passage_id"].as_str().unwrap_or("?"));
             continue;
         }
-        if let Some((outcome, identity_ok)) = cache.get(token).copied() {
-            verification.record_reference_reused(token, outcome);
-            if !identity_ok {
-                verification.invalid_items += 1;
-            }
+        let hit_pid = p["passage_id"].as_str().unwrap_or("");
+        let hit_rev = p["revision"].as_str().unwrap_or("");
+        if let Some((outcome, cached_identity)) = cache.get(token).cloned() {
+            record_cached_citation_reference(verification, token, outcome, &cached_identity, hit_pid, hit_rev);
             continue;
         }
         let rest_json = match ureq::get(&format!("{rest}/v1/citations/{token}")).set(mem_brand::AUTH_HEADER, "key-alpha").call() {
@@ -706,22 +730,17 @@ fn verify_search_citations(
         // Beyond REST=MCP agreement, the decoded open must identify the very
         // passage and revision the search hit carried — both adapters
         // agreeing on the wrong passage is still a content failure.
-        let mut identity_ok = true;
-        if let Ok(open) = serde_json::from_value::<mem_core::types::CitationOpen>(rest_json.clone()) {
-            let hit_pid = p["passage_id"].as_str().unwrap_or("");
-            let hit_rev = p["revision"].as_str().unwrap_or("");
-            if open.passage_id != hit_pid || open.revision != hit_rev {
-                identity_ok = false;
-            }
-        }
+        let decoded_identity = serde_json::from_value::<mem_core::types::CitationOpen>(rest_json.clone())
+            .ok()
+            .map(|open| (open.passage_id, open.revision));
         verification.record_outcome(token, outcome);
-        if !identity_ok {
+        if !citation_identity_matches_hit(&decoded_identity, hit_pid, hit_rev) {
             verification.invalid_items += 1;
             eprintln!("  [FAIL] citation {token} resolves to a different passage/revision than the hit that carried it");
         } else if outcome.check() != crate::verification::CitationCheck::Verified {
             eprintln!("  [FAIL] citation {token} failed strict REST+MCP validation");
         }
-        cache.insert(token.to_string(), (outcome, identity_ok));
+        cache.insert(token.to_string(), (outcome, decoded_identity));
     }
 }
 
@@ -788,6 +807,24 @@ mod tests {
         }
         assert_eq!(v.invalid_items, 1);
         assert_eq!(probe_exit_code(0, 0, &v), 1, "missing citation is a content failure, never skipped");
+    }
+
+    #[test]
+    fn cached_valid_token_reused_by_mismatched_hit_fails() {
+        // Citation tokens are content-stable, but a hit reusing one for a
+        // different passage/revision is still an evidence-identity failure:
+        // cache reuse must re-check the CURRENT hit identity, not merely the
+        // outcome cached for the first hit.
+        let outcome = crate::verification::CitationPairOutcome {
+            rest: AdapterOutcome::Valid,
+            mcp: AdapterOutcome::Valid,
+            identity_matches: true,
+        };
+        let cached_identity = Some(("r-direct-a0#p1".to_string(), "r-direct-a0".to_string()));
+        let mut v = VerificationReport::default();
+        record_cached_citation_reference(&mut v, "tok123", outcome, &cached_identity, "r-bridge-a0#p1", "r-direct-a0");
+        assert_eq!(v.invalid_items, 1);
+        assert_eq!(probe_exit_code(0, 0, &v), 1);
     }
 
     #[test]

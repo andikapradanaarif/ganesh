@@ -255,6 +255,7 @@ pub async fn recall_handler(
             include_completeness: req.include_completeness,
             include_execution_trace: req.include_execution_trace,
             active_project: req.active_project.clone(),
+            record_delivery: false,
         }).await.map_err(|(sc, body)| (sc, Json(json!({"error": body.error}))))?;
         let generation = exec.generation;
 
@@ -330,6 +331,8 @@ pub async fn recall_handler(
     }
     let (exec, profile, aggregations) = composed.expect("the composition loop always breaks with an attempt");
     let search = exec.response;
+    crate::record_search_delivery(&state, key.as_deref(), req.active_project.as_deref(), &search)
+        .map_err(|(sc, body)| (sc, Json(json!({"error": body.error}))))?;
 
     Ok(Json(MemoryRecallResponse {
         query: search.query.clone(),

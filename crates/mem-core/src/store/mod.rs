@@ -57,7 +57,7 @@ pub use testutil::*;
 // (tier-2 writes compose imports inside their own transactions) — never
 // public: the raw connection must not cross the crate boundary.
 pub(crate) use import::{certify_embedding_watermark_tx, import_rows_tx, revision_id_invalid};
-pub(crate) use eligibility::supersession_links;
+pub(crate) use eligibility::{eligible_and_superseded_revisions, filter_openable_revisions, supersession_links};
 
 
 /// Opaque SQLite driver error. The encapsulation boundary is real: the type

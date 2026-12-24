@@ -148,10 +148,11 @@ fn citations_from_backing(backing: &[(String, String)]) -> Vec<String> {
 fn citations_from_backing_openable_at(
     backing: &[(String, String)],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
+    openable_revisions: &HashSet<String>,
 ) -> Vec<String> {
     let mut citations = Vec::new();
     for (passage, revision) in backing {
-        if !eligible.contains_key(revision) {
+        if !eligible.contains_key(revision) || !openable_revisions.contains(revision) {
             continue;
         }
         let token = crate::citation::token_for(passage);
@@ -160,6 +161,146 @@ fn citations_from_backing_openable_at(
         }
     }
     citations
+}
+
+/// One singleton valid-time interval candidate before scoped-overlay
+/// resolution. `entry` carries the displayable fact projection; the epoch
+/// fields are the interval algebra inputs. `status_kind` distinguishes the
+/// resolved containing reign from completed history independently of the
+/// lifecycle-style status a future closure may have given the row.
+struct SingletonIntervalCandidate {
+    entry: TimelineEntry,
+    valid_from_epoch: i64,
+    valid_until_epoch: Option<i64>,
+    authority: i64,
+    object_key: String,
+    exact_scope: bool,
+    status_kind: &'static str,
+}
+
+fn candidate_active_at(candidate: &SingletonIntervalCandidate, epoch: i64) -> bool {
+    candidate.valid_from_epoch <= epoch
+        && candidate.valid_until_epoch.is_none_or(|until| epoch < until)
+}
+
+/// Resolve overlap-free scoped singleton history for one logical slot. The
+/// dominance tuple is exactly the beliefs-channel tuple — valid-time onset,
+/// authority, then scope specificity — evaluated pointwise over every epoch
+/// boundary rather than only at as_of, so base rows close where scoped
+/// overlays begin and never overlap them in windowed reads.
+fn merge_scoped_slot_candidates(
+    candidates: &[SingletonIntervalCandidate],
+    as_of_epoch: i64,
+) -> Vec<(i64, TimelineEntry)> {
+    let mut boundaries: Vec<i64> = Vec::new();
+    let mut displays: HashMap<i64, String> = HashMap::new();
+    for candidate in candidates {
+        if candidate.valid_from_epoch > as_of_epoch {
+            continue;
+        }
+        boundaries.push(candidate.valid_from_epoch);
+        displays.entry(candidate.valid_from_epoch)
+            .and_modify(|cur| {
+                if candidate.entry.valid_from < *cur {
+                    *cur = candidate.entry.valid_from.clone();
+                }
+            })
+            .or_insert_with(|| candidate.entry.valid_from.clone());
+        if let (Some(until_epoch), Some(until)) = (candidate.valid_until_epoch, candidate.entry.valid_until.clone()) {
+            if until_epoch < as_of_epoch {
+                boundaries.push(until_epoch);
+                displays.entry(until_epoch)
+                    .and_modify(|cur| {
+                        if until < *cur {
+                            *cur = until.clone();
+                        }
+                    })
+                    .or_insert(until);
+            }
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    if boundaries.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(i64, Option<i64>)> = boundaries
+        .windows(2)
+        .map(|w| (w[0], Some(w[1])))
+        .collect();
+    let last = *boundaries.last().expect("non-empty boundaries");
+    if candidates.iter().any(|candidate| candidate_active_at(candidate, last)) {
+        ranges.push((last, None));
+    }
+
+    struct WonSegment {
+        start: i64,
+        end: Option<i64>,
+        winners: Vec<usize>,
+        conflicted: bool,
+    }
+    let mut segments: Vec<WonSegment> = Vec::new();
+    for (start, end) in ranges {
+        let probe = start;
+        let active: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate_active_at(candidate, probe))
+            .map(|(index, _)| index)
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        let dominance = |index: usize| {
+            let candidate = &candidates[index];
+            (candidate.valid_from_epoch, candidate.authority, u8::from(candidate.exact_scope))
+        };
+        let best = active.iter().map(|&index| dominance(index)).max().expect("active segment");
+        let mut winners: Vec<usize> = active
+            .into_iter()
+            .filter(|&index| dominance(index) == best)
+            .collect();
+        winners.sort_unstable();
+        let distinct_objects: HashSet<&str> = winners
+            .iter()
+            .map(|&index| candidates[index].object_key.as_str())
+            .collect();
+        let conflicted = distinct_objects.len() > 1
+            || winners.iter().any(|&index| candidates[index].status_kind == "conflicted");
+        if let Some(previous) = segments.last_mut() {
+            if previous.winners.len() == 1
+                && winners.len() == 1
+                && previous.winners[0] == winners[0]
+                && previous.end == Some(start)
+            {
+                previous.end = end;
+                previous.conflicted |= conflicted;
+                continue;
+            }
+        }
+        segments.push(WonSegment { start, end, winners, conflicted });
+    }
+
+    let mut out = Vec::new();
+    for segment in &segments {
+        let covers_as_of = segment.start <= as_of_epoch
+            && segment.end.is_none_or(|end| as_of_epoch < end);
+        let Some(valid_from) = displays.get(&segment.start).cloned() else { continue };
+        for &winner in &segment.winners {
+            let candidate = &candidates[winner];
+            let mut entry = candidate.entry.clone();
+            entry.valid_from = valid_from.clone();
+            if covers_as_of {
+                entry.valid_until = None;
+                entry.status = if segment.conflicted { "conflicted" } else { "active" }.to_string();
+            } else {
+                entry.valid_until = segment.end.and_then(|end| displays.get(&end).cloned());
+                entry.status = "superseded".to_string();
+            }
+            out.push((segment.start, entry));
+        }
+    }
+    out
 }
 
 /// Timeline emission admissibility over one resolved fact: caller-home
@@ -249,6 +390,7 @@ pub struct MemoryTimelineSnapshot {
     scans_after_sql: usize,
     names: HashMap<String, String>,
     subject_entity_ids: HashSet<String>,
+    openable_revisions: HashSet<String>,
 }
 
 /// Capture the timeline inputs under the store lock: subject entity
@@ -324,6 +466,13 @@ pub fn memory_timeline_snapshot(
     names_needed.sort();
     names_needed.dedup();
     let names = super::query::entity_names(store, &names_needed)?;
+    let candidate_revisions: HashSet<String> = sql
+        .support_groups
+        .values()
+        .flatten()
+        .map(|(_, _, revision, _)| revision.clone())
+        .collect();
+    let openable_revisions = crate::store::filter_openable_revisions(store, &candidate_revisions, caller_projects)?;
     Ok(MemoryTimelineSnapshot {
         subject: subject.to_string(),
         predicate,
@@ -343,6 +492,7 @@ pub fn memory_timeline_snapshot(
         scans_after_sql,
         names,
         subject_entity_ids: ids,
+        openable_revisions,
     })
 }
 
@@ -379,56 +529,9 @@ impl MemoryTimelineSnapshot {
             self.scans_after_sql,
         )?;
         let readout = &truth.readout;
-        // Scoped-overlay effective status (R1): in a scoped read the
-        // beliefs channel applies scoped dominance WITHOUT mutating row
-        // status, so a globally unscoped base row can survive pointwise
-        // resolution as "active" while a scoped overlay actually holds the
-        // slot's truth at this as_of. Rows the dominance filter dropped are
-        // re-classified here: overridden at the earliest winning overlay's
-        // opening when they genuinely reigned before it, skipped entirely
-        // when the overlay already dominated at their own start — they
-        // never held truth in this scope.
-        let active_belief_ids: HashSet<&str> = truth
-            .beliefs
-            .iter()
-            .map(|b| self.facts[b.fact_idx].fact_id.as_str())
-            .collect();
-        let mut overlay_winners: HashMap<(String, String, String), (String, i64)> = HashMap::new();
-        for b in &truth.beliefs {
-            let f = &self.facts[b.fact_idx];
-            if f.slot_cardinality != "single" {
-                continue;
-            }
-            let key = (f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone());
-            overlay_winners
-                .entry(key)
-                .and_modify(|cur| {
-                    if f.valid_from_epoch < cur.1 {
-                        *cur = (f.valid_from.clone(), f.valid_from_epoch);
-                    }
-                })
-                .or_insert((f.valid_from.clone(), f.valid_from_epoch));
-        }
-        // Tombstone resurrection — strictly truth-native: a row collapsed
-        // purely by pointwise non-participation emits the LAST HISTORICAL
-        // REIGN the slot timeline recomputed for it (never write-time
-        // columns, so revoked intermediate successors cannot leak their
-        // dates into earlier reigns) with status "superseded". Rows under an
-        // effective `corrects` edge are owner-corrected beliefs, not
-        // historical reigns: they never resurface. Rows the resolution
-        // re-intervalled while participating keep the re-derived chain.
-        let mut resurrected: std::collections::HashMap<String, (String, Option<String>, i64, Option<i64>)> = std::collections::HashMap::new();
-        for fact in &self.facts {
-            let collapsed = fact.valid_until_epoch == Some(fact.valid_from_epoch);
-            if !collapsed || truth.corrected_facts.contains(&fact.fact_id) {
-                continue;
-            }
-            if let Some((vf, vfe, vu, vue)) = truth.singleton_historical_reigns.get(&fact.fact_id) {
-                resurrected.insert(fact.fact_id.clone(), (vf.clone(), vu.clone(), *vfe, *vue));
-            }
-        }
         let predicate_filter = self.predicate.as_deref();
         let mut entries: Vec<(i64, TimelineEntry)> = Vec::new();
+        let mut singleton_slots: std::collections::BTreeMap<(String, String, String), Vec<SingletonIntervalCandidate>> = std::collections::BTreeMap::new();
         for fact in &self.facts {
             // Edge closure loads OTHER entities' facts as truth inputs
             // (corrections, premises, contradiction endpoints) — they shape
@@ -444,75 +547,134 @@ impl MemoryTimelineSnapshot {
             if !timeline_row_admissible(fact, &self.caller_projects, &self.scope, self.as_of_epoch) {
                 continue;
             }
+            if truth.corrected_facts.contains(&fact.fact_id) {
+                continue;
+            }
             let Some(projection) = readout.facts.get(&fact.fact_id) else { continue };
-            let citations = citations_from_backing(&projection.backing);
+            let backing: Vec<(String, String)> = projection
+                .backing
+                .iter()
+                .filter(|(_, revision)| self.openable_revisions.contains(revision))
+                .cloned()
+                .collect();
+            let citations = citations_from_backing(&backing);
             if citations.is_empty() {
                 continue;
             }
-            // Resurrected rows emit their canonical durable interval and
-            // write-time status; everything else emits the resolved chain.
-            let (valid_from, mut valid_until, valid_from_epoch, mut valid_until_epoch, mut status) =
-                match resurrected.get(&fact.fact_id) {
-                    Some((vf, vu, vfe, vue)) => (vf.clone(), vu.clone(), *vfe, *vue, "superseded".to_string()),
-                    None => (fact.valid_from.clone(), fact.valid_until.clone(), fact.valid_from_epoch, fact.valid_until_epoch, fact.status.clone()),
-                };
-            if !self.scope.is_empty()
-                && fact.slot_cardinality == "single"
-                && matches!(status.as_str(), "active" | "conflicted")
-                && truth::valid_time_contains(fact, self.as_of_epoch)
-                && !active_belief_ids.contains(fact.fact_id.as_str())
-            {
-                let key = (fact.project.clone(), fact.subject_entity_id.clone(), fact.predicate.clone());
-                match overlay_winners.get(&key) {
-                    Some((winner_from, winner_from_epoch)) if valid_from_epoch < *winner_from_epoch => {
-                        status = "superseded".to_string();
-                        valid_until = Some(winner_from.clone());
-                        valid_until_epoch = Some(*winner_from_epoch);
+            let subject_name = self.names.get(&fact.subject_entity_id).cloned().unwrap_or_default();
+            let make_entry = |status: String, valid_from: String, valid_until: Option<String>, supersedes_fact_id: Option<String>| TimelineEntry {
+                fact_id: fact.fact_id.clone(),
+                project: fact.project.clone(),
+                subject_entity_id: fact.subject_entity_id.clone(),
+                subject: subject_name.clone(),
+                predicate: fact.predicate.clone(),
+                object: fact.object_text.clone(),
+                fact_semantics: fact.fact_semantics.clone(),
+                slot_cardinality: fact.slot_cardinality.clone(),
+                status,
+                valid_from,
+                valid_until,
+                scope: fact.scope.clone(),
+                citations: citations.clone(),
+                supersedes_fact_id,
+            };
+            if fact.slot_cardinality == "single" {
+                let mut candidates = Vec::new();
+                if let Some(reigns) = truth.singleton_historical_reigns.get(&fact.fact_id) {
+                    for reign in reigns {
+                        if reign.valid_until_epoch == Some(reign.valid_from_epoch) {
+                            continue;
+                        }
+                        candidates.push(SingletonIntervalCandidate {
+                            entry: make_entry(
+                                "superseded".to_string(),
+                                reign.valid_from.clone(),
+                                reign.valid_until.clone(),
+                                reign.predecessor.clone(),
+                            ),
+                            valid_from_epoch: reign.valid_from_epoch,
+                            valid_until_epoch: reign.valid_until_epoch,
+                            authority: fact.authority,
+                            object_key: object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
+                            exact_scope: !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope),
+                            status_kind: "superseded",
+                        });
                     }
-                    _ => continue,
                 }
+                let collapsed = fact.valid_until_epoch == Some(fact.valid_from_epoch);
+                if !collapsed {
+                    let supersedes_fact_id = match truth.singleton_active_predecessors.get(&fact.fact_id) {
+                        Some(recomputed) => recomputed.clone(),
+                        None => fact.supersedes_fact_id.clone(),
+                    };
+                    candidates.push(SingletonIntervalCandidate {
+                        entry: make_entry(
+                            fact.status.clone(),
+                            fact.valid_from.clone(),
+                            fact.valid_until.clone(),
+                            supersedes_fact_id,
+                        ),
+                        valid_from_epoch: fact.valid_from_epoch,
+                        valid_until_epoch: fact.valid_until_epoch,
+                        authority: fact.authority,
+                        object_key: object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
+                        exact_scope: !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope),
+                        status_kind: if fact.status == "conflicted" { "conflicted" } else { "active" },
+                    });
+                }
+                if !candidates.is_empty() {
+                    singleton_slots
+                        .entry((fact.project.clone(), fact.subject_entity_id.clone(), fact.predicate.clone()))
+                        .or_default()
+                        .extend(candidates);
+                }
+                continue;
             }
             // Zero-length rows are write-time authority/duplicate artifacts
             // that never represented a belief held over any interval — they
             // are not timeline entries.
-            if valid_until_epoch == Some(valid_from_epoch) {
+            if fact.valid_until_epoch == Some(fact.valid_from_epoch) {
                 continue;
             }
             let is_episode = fact.fact_semantics == "episode";
-            if !window_overlaps(valid_from_epoch, valid_until_epoch, is_episode, self.from_epoch, self.to_epoch) {
+            if !window_overlaps(fact.valid_from_epoch, fact.valid_until_epoch, is_episode, self.from_epoch, self.to_epoch) {
                 continue;
             }
-            let subject_name = self.names.get(&fact.subject_entity_id).cloned().unwrap_or_default();
-            // Succession provenance is truth-native for singleton rows: the
-            // write-time column can name a row this read must treat as never
-            // having existed (a revoked intermediate successor). The
-            // recomputed chain never contains such rows, so its predecessor
-            // answer is the oracle-free one. Rows outside singleton
-            // recompute (multi/episode) keep the write-time column — slot
-            // succession never applies to them.
-            let supersedes_fact_id = match truth.singleton_recomputed_predecessors.get(&fact.fact_id) {
-                Some(recomputed) => recomputed.clone(),
-                None => fact.supersedes_fact_id.clone(),
-            };
             entries.push((
-                valid_from_epoch,
-                TimelineEntry {
-                    fact_id: fact.fact_id.clone(),
-                    project: fact.project.clone(),
-                    subject_entity_id: fact.subject_entity_id.clone(),
-                    subject: subject_name,
-                    predicate: fact.predicate.clone(),
-                    object: fact.object_text.clone(),
-                    fact_semantics: fact.fact_semantics.clone(),
-                    slot_cardinality: fact.slot_cardinality.clone(),
-                    status,
-                    valid_from,
-                    valid_until,
-                    scope: fact.scope.clone(),
-                    citations,
-                    supersedes_fact_id,
-                },
+                fact.valid_from_epoch,
+                make_entry(
+                    fact.status.clone(),
+                    fact.valid_from.clone(),
+                    fact.valid_until.clone(),
+                    fact.supersedes_fact_id.clone(),
+                ),
             ));
+        }
+
+        for (_slot, candidates) in singleton_slots {
+            let mixed_scope = candidates.iter().any(|candidate| candidate.entry.scope.is_empty())
+                && candidates.iter().any(|candidate| candidate.exact_scope);
+            if self.scope.is_empty() || !mixed_scope {
+                for candidate in candidates {
+                    if candidate.valid_until_epoch == Some(candidate.valid_from_epoch) {
+                        continue;
+                    }
+                    let is_episode = candidate.entry.fact_semantics == "episode";
+                    if !window_overlaps(candidate.valid_from_epoch, candidate.valid_until_epoch, is_episode, self.from_epoch, self.to_epoch) {
+                        continue;
+                    }
+                    entries.push((candidate.valid_from_epoch, candidate.entry));
+                }
+                continue;
+            }
+            for (start_epoch, entry) in merge_scoped_slot_candidates(&candidates, self.as_of_epoch) {
+                let valid_until_epoch = entry.valid_until.as_deref().and_then(unix_seconds_from_iso);
+                let is_episode = entry.fact_semantics == "episode";
+                if !window_overlaps(start_epoch, valid_until_epoch, is_episode, self.from_epoch, self.to_epoch) {
+                    continue;
+                }
+                entries.push((start_epoch, entry));
+            }
         }
         entries.sort_by(|a, b| {
             a.0.cmp(&b.0)
@@ -553,6 +715,8 @@ pub struct MemoryDiffSnapshot {
     facts: Vec<FactRow>,
     eligible_since: HashMap<String, crate::store::RevisionMeta>,
     eligible_until: HashMap<String, crate::store::RevisionMeta>,
+    superseded_until: HashSet<String>,
+    openable_revisions: HashSet<String>,
     sql: truth::TruthSqlSnapshot,
     edge_snapshot: truth::EdgeSnapshot,
     closure_artifacts: truth::ClosureArtifacts,
@@ -599,7 +763,7 @@ pub fn memory_diff_snapshot(
     // and the citation-openability invariant are all evaluated against the
     // exact revision state of their own point in time.
     let eligible_since = crate::store::eligible_revisions(store, caller_projects, since, scope)?;
-    let eligible_until = crate::store::eligible_revisions(store, caller_projects, until, scope)?;
+    let (eligible_until, superseded_until) = crate::store::eligible_and_superseded_revisions(store, caller_projects, until, scope)?;
     let entities = super::profile::load_entities(store, caller_projects, &[])?;
     let aliases = super::profile::load_aliases(store, caller_projects, &[])?;
     let subject_entity_ids = match subject.as_deref() {
@@ -648,6 +812,13 @@ pub fn memory_diff_snapshot(
     names_needed.sort();
     names_needed.dedup();
     let names = super::query::entity_names(store, &names_needed)?;
+    let candidate_revisions: HashSet<String> = sql
+        .support_groups
+        .values()
+        .flatten()
+        .map(|(_, _, revision, _)| revision.clone())
+        .collect();
+    let openable_revisions = crate::store::filter_openable_revisions(store, &candidate_revisions, caller_projects)?;
     Ok(MemoryDiffSnapshot {
         since: since.to_string(),
         until: until.to_string(),
@@ -660,6 +831,8 @@ pub fn memory_diff_snapshot(
         facts,
         eligible_since,
         eligible_until,
+        superseded_until,
+        openable_revisions,
         sql,
         edge_snapshot,
         closure_artifacts,
@@ -821,7 +994,7 @@ impl MemoryDiffSnapshot {
         }
 
         let make_diff_fact = |fact: &FactRow, backing: &[(String, String)], removal_reason: Option<String>| -> DiffFact {
-            let citations = citations_from_backing_openable_at(backing, &self.eligible_until);
+            let citations = citations_from_backing_openable_at(backing, &self.eligible_until, &self.openable_revisions);
             DiffFact {
                 fact_id: fact.fact_id.clone(),
                 project: fact.project.clone(),
@@ -962,7 +1135,7 @@ impl MemoryDiffSnapshot {
             // valid-time expiry as the fallback.
             let until_backing_empty = readout_until_backing
                 .get(&fact.fact_id)
-                .is_none_or(|b| citations_from_backing_openable_at(b, &self.eligible_until).is_empty());
+                .is_none_or(|b| citations_from_backing_openable_at(b, &self.eligible_until, &self.openable_revisions).is_empty());
             let until_status = until_facts_by_id
                 .get(fact.fact_id.as_str())
                 .map(|f| f.status.as_str())
@@ -992,7 +1165,7 @@ impl MemoryDiffSnapshot {
                         .is_some_and(|u| u <= self.until.as_str())
                 };
                 let superseded_in_until = |rev: &str| {
-                    self.eligible_until.values().any(|m| m.supersedes.as_deref() == Some(rev))
+                    self.superseded_until.contains(rev)
                 };
                 if !since_revs.is_empty() && since_revs.iter().all(|r| naturally_expired(r)) {
                     "expired"

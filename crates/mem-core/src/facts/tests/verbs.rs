@@ -774,3 +774,166 @@ fn timeline_predicate_bounded_materialization() {
     assert!(full.facts.len() > snapshot.facts.len(), "unfiltered reads load the full history");
     assert!(full.facts.iter().any(|f| f.predicate == "pred_7"));
 }
+
+#[test]
+fn timeline_preserves_reentered_historical_intervals() {
+    // A retroactively inserted intervening value splits one durable row's
+    // reconfirmed lineage into two disjoint reigns. The timeline must emit
+    // BOTH Paris reigns — the completed January reign belongs to the same
+    // fact row as the currently active March reign.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rein-p1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid1, text1) = passage(&store, "rein-p1");
+    let paris_id = write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid1, &text1, "Alice lives in Paris")]);
+    imp(&mut store, entry("rein-p2", "a", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    let (pid2, text2) = passage(&store, "rein-p2");
+    let reconfirmed = upsert_fact(&mut store, &spec("k-paris-reconfirm", "Paris", "single", "2026-03-01", vec![support(&pid2, &text2, "Alice lives in Paris")])).unwrap();
+    assert_eq!(reconfirmed.fact_id, paris_id, "the March reconfirmation folds into the same durable row");
+    imp(&mut store, entry("rein-b1", "a", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+    let (pid3, text3) = passage(&store, "rein-b1");
+    write(&mut store, "k-berlin", "Berlin", "single", "2026-02-01", vec![support(&pid3, &text3, "Alice lives in Berlin")]);
+
+    let out = timeline(&store, &treq("Alice", None, "", None, None, "2026-04-01", 50));
+    let rows: Vec<(&str, &str, Option<&str>, &str)> = out.entries.iter()
+        .filter(|e| e.predicate == "lives_in")
+        .map(|e| (e.object.as_str(), e.valid_from.as_str(), e.valid_until.as_deref(), e.status.as_str()))
+        .collect();
+    assert_eq!(rows, vec![
+        ("Paris", "2026-01-01", Some("2026-02-01"), "superseded"),
+        ("Berlin", "2026-02-01", Some("2026-03-01"), "superseded"),
+        ("Paris", "2026-03-01", None, "active"),
+    ], "every disjoint reign emits exactly once: {out:?}");
+
+    let january = timeline(&store, &treq("Alice", None, "", Some("2026-01-01"), Some("2026-01-31"), "2026-04-01", 50));
+    let jan_rows: Vec<(&str, &str, Option<&str>, &str)> = january.entries.iter()
+        .filter(|e| e.predicate == "lives_in")
+        .map(|e| (e.object.as_str(), e.valid_from.as_str(), e.valid_until.as_deref(), e.status.as_str()))
+        .collect();
+    assert_eq!(jan_rows, vec![("Paris", "2026-01-01", Some("2026-02-01"), "superseded")],
+        "windowed reads see the re-entered row's earlier reign: {january:?}");
+}
+
+#[test]
+fn timeline_scoped_overlay_no_historical_overlap() {
+    // Scoped overlays dominate the global base pointwise through the whole
+    // historical timeline, not only at as_of: the base reign closes exactly
+    // where the first overlay opens, successive scoped reigns close at their
+    // own successors, and windowed reads never see overlapping segments.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("scov1", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin. Alice lives in Rome.");
+    let (pid, text) = passage(&store, "scov1");
+    write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    let mut berlin = spec("k-berlin", "Berlin", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Berlin")]);
+    berlin.scope = "production".into();
+    upsert_fact(&mut store, &berlin).unwrap();
+    let mut rome = spec("k-rome", "Rome", "single", "2026-03-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+    rome.scope = "production".into();
+    upsert_fact(&mut store, &rome).unwrap();
+
+    let out = timeline(&store, &treq("Alice", None, "production", None, None, "2026-04-01", 50));
+    let rows: Vec<(&str, &str, Option<&str>, &str)> = out.entries.iter()
+        .filter(|e| e.predicate == "lives_in")
+        .map(|e| (e.object.as_str(), e.valid_from.as_str(), e.valid_until.as_deref(), e.status.as_str()))
+        .collect();
+    assert_eq!(rows, vec![
+        ("Paris", "2026-01-01", Some("2026-02-01"), "superseded"),
+        ("Berlin", "2026-02-01", Some("2026-03-01"), "superseded"),
+        ("Rome", "2026-03-01", None, "active"),
+    ], "overlap-free scoped overlay timeline: {out:?}");
+
+    let february = timeline(&store, &treq("Alice", None, "production", Some("2026-02-01"), Some("2026-02-28"), "2026-04-01", 50));
+    let feb_rows: Vec<(&str, &str, Option<&str>, &str)> = february.entries.iter()
+        .filter(|e| e.predicate == "lives_in")
+        .map(|e| (e.object.as_str(), e.valid_from.as_str(), e.valid_until.as_deref(), e.status.as_str()))
+        .collect();
+    assert_eq!(feb_rows, vec![("Berlin", "2026-02-01", Some("2026-03-01"), "superseded")],
+        "the February window contains Berlin alone: {february:?}");
+}
+
+#[test]
+fn timeline_and_diff_never_emit_timelessly_unopenable_citations() {
+    // A claim revision whose support is later superseded remains legitimate
+    // historical evidence for temporal reads before the correction, yet its
+    // citation is timelessly unopenable: citation opens evaluate support in
+    // the immutable now. Timeline and diff must therefore filter backing by
+    // the canonical openability rule instead of temporal eligibility alone.
+    let (_d, mut store) = test_store();
+    let mut sup = entry("oc-sup", "a", "alpha", "2026-01-01");
+    sup.effective_from = Some("2026-01-01".into());
+    imp(&mut store, sup, "Independent support evidence.");
+    let mut claim = entry("oc-claim", "c", "alpha", "2026-01-02");
+    claim.effective_from = Some("2026-01-01".into());
+    claim.supports = vec!["oc-sup".to_string()];
+    imp(&mut store, claim, "Alice lives in Paris.");
+    let mut sup2 = entry("oc-sup2", "a", "alpha", "2026-02-01");
+    sup2.effective_from = Some("2026-02-01".into());
+    sup2.supersedes = Some("oc-sup".into());
+    sup2.supersede_mode = "full".into();
+    imp(&mut store, sup2, "Corrected independent support evidence.");
+    let (claim_pid, claim_text) = passage(&store, "oc-claim");
+    write(&mut store, "k-paris", "Paris", "single", "2026-01-05", vec![support(&claim_pid, &claim_text, "Alice lives in Paris")]);
+    imp(&mut store, entry("oc-live", "l", "alpha", "2026-01-15"), "Alice lives in Berlin.");
+    let (live_pid, live_text) = passage(&store, "oc-live");
+    write(&mut store, "k-berlin", "Berlin", "single", "2026-01-15", vec![support(&live_pid, &live_text, "Alice lives in Berlin")]);
+
+    let dead_token = crate::citation::token_for(&claim_pid);
+    assert!(store.open_citation_for_projects(&dead_token, &projects()).unwrap().is_none(),
+        "the support-invalidated claim citation is canonically unopenable");
+
+    let line = timeline(&store, &treq("Alice", None, "", None, None, "2026-01-15", 50));
+    assert!(!line.entries.iter().flat_map(|e| e.citations.iter()).any(|token| token == &dead_token),
+        "timeline never emits the dead token: {line:?}");
+    let emitted: Vec<&String> = line.entries.iter().flat_map(|e| e.citations.iter()).collect();
+    assert!(!emitted.is_empty(), "the live successor keeps this citation check non-vacuous");
+    for token in emitted {
+        assert!(store.open_citation_for_projects(token, &projects()).unwrap().is_some(),
+            "every timeline token opens canonically: {token}");
+    }
+    assert!(!line.entries.iter().any(|e| e.object == "Paris"),
+        "a row with zero openable backing is skipped rather than emitted ungrounded: {line:?}");
+
+    let out = diff(&store, &dreq("2026-01-10", "2026-01-20", None, None, "", 50));
+    assert!(!out.updated.iter()
+        .flat_map(|tr| tr.before.iter().chain(tr.after.iter()))
+        .chain(out.added.iter()).chain(out.removed.iter())
+        .flat_map(|fact| fact.citations.iter())
+        .any(|token| token == &dead_token), "diff never emits the dead token: {out:?}");
+    let transition = out.updated.iter().find(|tr| tr.predicate == "lives_in").expect("Paris to Berlin transition");
+    assert_eq!(transition.before.len(), 1);
+    assert!(transition.before[0].citations.is_empty(), "dead backing is filtered: {:?}", transition.before[0]);
+    assert!(transition.before[0].evidence_withdrawn, "empty openable backing marks evidence_withdrawn");
+    assert!(!transition.after[0].citations.is_empty(), "live successor citations still emit");
+}
+
+#[test]
+fn diff_transitive_revision_supersession_not_revocation() {
+    // r1 <- r2 <- r3: at the until horizon r2 is itself superseded, so a
+    // one-hop scan of ELIGIBLE successors cannot see any replacement for r1.
+    // Removal classification must use the canonical transitive superseded
+    // set instead of mistaking that chain shape for revocation/deletion.
+    let (_d, mut store) = test_store();
+    let mut r1 = entry("tr-r1", "a", "alpha", "2026-01-01");
+    r1.effective_from = Some("2026-01-01".into());
+    imp(&mut store, r1, "Alice is a member of the chess club.");
+    let mut r2 = entry("tr-r2", "a", "alpha", "2026-02-01");
+    r2.effective_from = Some("2026-02-01".into());
+    r2.supersedes = Some("tr-r1".into());
+    r2.supersede_mode = "full".into();
+    imp(&mut store, r2, "Intermediate correction.");
+    let mut r3 = entry("tr-r3", "a", "alpha", "2026-02-15");
+    r3.effective_from = Some("2026-02-15".into());
+    r3.supersedes = Some("tr-r2".into());
+    r3.supersede_mode = "full".into();
+    imp(&mut store, r3, "Final correction.");
+    let (pid, text) = passage(&store, "tr-r1");
+    let mut membership = spec("k-member", "the chess club", "multi", "2026-01-05", vec![support(&pid, &text, "Alice is a member of the chess club")]);
+    membership.predicate = "member_of".into();
+    membership.fact_semantics = "membership".into();
+    upsert_fact(&mut store, &membership).unwrap();
+
+    let out = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
+    let removal = out.removed.iter().find(|fact| fact.predicate == "member_of")
+        .unwrap_or_else(|| panic!("membership removal present: {out:?}"));
+    assert_eq!(removal.removal_reason.as_deref(), Some("superseded"),
+        "transitive supersession is never misclassified as revocation: {removal:?}");
+}

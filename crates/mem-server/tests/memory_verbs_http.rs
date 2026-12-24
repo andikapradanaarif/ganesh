@@ -469,33 +469,43 @@ fn recall_profile_evidence_gap_dedup() {
     // With the profile enabled, any citations already inside passages must
     // not drive duplicated profile content — the evidence-gap composition.
     let (st, body) = post(&server.rest, "/v1/memory/recall", "key-alpha", json!({
-        "query": "Where does Alice live?", "as_of": "2025-03-01", "include_profile": true
+        "query": "Where did Alice move in February, and what does Alice enjoy?", "as_of": "2025-03-01", "include_profile": true, "top_k": 1
     }));
     assert_eq!(st, 200, "{body}");
     let passage_citations: std::collections::HashSet<String> = body["passages"].as_array()
         .map(|pp| pp.iter().filter_map(|p| p["citation"].as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    if let Some(profile) = body.get("profile") {
-        // Any fact the profile carries must be backed by evidence BEYOND the
-        // shipped passages — verify no profile citation overlaps the passage set.
-        let mut profile_citations: Vec<String> = Vec::new();
-        if let Some(entities) = profile["entity_profiles"].as_array() {
-            for ent in entities {
-                if let Some(facts) = ent["facts"].as_array() {
-                    for f in facts {
-                        for c in f["citations"].as_array().unwrap_or(&vec![]) {
-                            if let Some(t) = c.as_str() {
-                                profile_citations.push(t.to_string());
-                            }
-                        }
+    let profile = body.get("profile").unwrap_or_else(|| panic!("query attaches an evidence-gap profile: {body}"));
+    // Any fact the profile carries must be backed by evidence BEYOND the
+    // shipped passages — inspect the real EntityProfile schema
+    // (entity_profiles[].categories[].items[].citations), never a
+    // non-existent facts array.
+    let mut profile_citations: Vec<String> = Vec::new();
+    let mut profile_items: Vec<(String, String)> = Vec::new();
+    let entities = profile["entity_profiles"].as_array().expect("entity profile array");
+    for ent in entities {
+        for cat in ent["categories"].as_array().expect("profile categories") {
+            for item in cat["items"].as_array().expect("category items") {
+                profile_items.push((
+                    item["predicate"].as_str().unwrap_or_default().to_string(),
+                    item["object"].as_str().unwrap_or_default().to_string(),
+                ));
+                for c in item["citations"].as_array().unwrap_or(&vec![]) {
+                    if let Some(t) = c.as_str() {
+                        profile_citations.push(t.to_string());
                     }
                 }
             }
         }
-        for pc in &profile_citations {
-            assert!(!passage_citations.contains(pc), "profile evidence is the gap, never a passage duplicate: {pc}");
-        }
     }
+    assert!(!profile_citations.is_empty(), "the profile genuinely attaches net-new evidence: {body}");
+    for pc in &profile_citations {
+        assert!(!passage_citations.contains(pc), "profile evidence is the gap, never a passage duplicate: {pc}");
+    }
+    assert!(body["passages"].as_array().unwrap().iter().any(|p| p["revision"] == "r-berlin"),
+        "the active residence fact is passage-covered in this query: {}", body["passages"]);
+    assert!(!profile_items.iter().any(|(predicate, object)| predicate == "lives_in" && object == "Berlin"),
+        "the passage-covered residence fact is absent from the evidence-gap profile: {profile_items:?}");
     // include_profile false: the section is omitted entirely.
     let (st, body) = post(&server.rest, "/v1/memory/recall", "key-alpha", json!({
         "query": "Where does Alice live?", "as_of": "2025-03-01", "include_profile": false
