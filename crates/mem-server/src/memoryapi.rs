@@ -85,7 +85,7 @@ pub async fn timeline_handler(
             facts::verbs::memory_timeline_snapshot(&guard, &projects, &facts::verbs::MemoryTimelineRequest {
                 subject: req.subject.clone(),
                 predicate: req.predicate.clone(),
-                scope: req.scope.clone(),
+                scope: req.scope.trim().to_string(),
                 from: req.from.clone(),
                 to: req.to.clone(),
                 as_of: as_of.clone(),
@@ -141,7 +141,7 @@ pub async fn diff_handler(
                 until: until.clone(),
                 subject: req.subject.clone(),
                 predicate: req.predicate.clone(),
-                scope: req.scope.clone(),
+                scope: req.scope.trim().to_string(),
                 limit,
             }).map_err(verb_error)?
         };
@@ -233,77 +233,103 @@ pub async fn recall_handler(
             .map_err(|(sc, body)| (sc, Json(json!({"error": body.error}))))?;
     }
     let as_of = req.as_of.clone().unwrap_or_else(mem_core::types::now_iso);
-    let search = crate::execute_search_pipeline(&state, crate::SearchExecutionInput {
-        query: req.query.clone(),
-        key: key.clone(),
-        projects: projects.clone(),
-        as_of: as_of.clone(),
-        scope: req.scope.clone(),
-        top_k,
-        adaptive: req.adaptive,
-        max_tier: req.max_tier,
-        include_abstained_passages: req.include_abstained_passages,
-        include_completeness: req.include_completeness,
-        include_execution_trace: req.include_execution_trace,
-        active_project: req.active_project.clone(),
-    }).await.map_err(|(sc, body)| (sc, Json(json!({"error": body.error}))))?;
+    // Single-generation composition discipline (R2/R7): the search section
+    // reports the exact scope and store generation it was computed from, and
+    // the profile/aggregation sections snapshot under a lock that first
+    // re-validates that generation. A concurrent mutation mid-composition
+    // retries the full recall — bounded at 3 attempts exactly like the
+    // adaptive ladder's own restart discipline; a permanently contested
+    // store yields the final attempt cleanly rather than erroring.
+    let mut composed = None;
+    for attempt in 0..3usize {
+        let exec = crate::execute_search_pipeline(&state, crate::SearchExecutionInput {
+            query: req.query.clone(),
+            key: key.clone(),
+            projects: projects.clone(),
+            as_of: as_of.clone(),
+            scope: req.scope.clone(),
+            top_k,
+            adaptive: req.adaptive,
+            max_tier: req.max_tier,
+            include_abstained_passages: req.include_abstained_passages,
+            include_completeness: req.include_completeness,
+            include_execution_trace: req.include_execution_trace,
+            active_project: req.active_project.clone(),
+        }).await.map_err(|(sc, body)| (sc, Json(json!({"error": body.error}))))?;
+        let generation = exec.generation;
 
-    // Evidence-gap profile composition: citations already shipped inside
-    // `passages` are excluded from the profile so the packed memory carries
-    // exactly what the passages did not already say. Off-lock, never gated
-    // into existence for non-entity queries (intent_gate stays authoritative).
-    let scope_str = req.scope.clone().unwrap_or_default();
-    let profile = if req.include_profile {
-        let exclude_citations: Vec<String> = search.passages.iter().map(|p| p.citation.clone()).collect();
-        let options = mem_core::facts::pack::ProfilePackOptions {
-            token_budget: Some(req.profile_token_budget),
-            intent_gate: true,
-            evidence_gap_only: true,
-            exclude_fact_ids: vec![],
-            exclude_citations,
-            min_relevance: None,
+        // Evidence-gap profile composition: citations already shipped inside
+        // `passages` are excluded from the profile so the packed memory carries
+        // exactly what the passages did not already say. Off-lock, never gated
+        // into existence for non-entity queries (intent_gate stays authoritative).
+        // The scope is ALWAYS the search section's own effective scope —
+        // derived or trimmed — never the raw request string.
+        let (profile, profile_coherent) = if req.include_profile {
+            let exclude_citations: Vec<String> = exec.response.passages.iter().map(|p| p.citation.clone()).collect();
+            let options = mem_core::facts::pack::ProfilePackOptions {
+                token_budget: Some(req.profile_token_budget),
+                intent_gate: true,
+                evidence_gap_only: true,
+                exclude_fact_ids: vec![],
+                exclude_citations,
+                min_relevance: None,
+            };
+            let query = req.query.clone();
+            let as_of2 = as_of.clone();
+            let scope2 = exec.effective_scope.clone();
+            let projects2 = projects.clone();
+            let state2 = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || -> Result<(Option<facts::profile::EntityProfileResponse>, bool), (StatusCode, Json<Value>)> {
+                if let Some(decision) = mem_core::facts::pack::presql_gate_decision(&query, &options) {
+                    let gated = mem_core::facts::pack::gated_pack_response(&query, &as_of2, decision, options.token_budget);
+                    return Ok(((!gated.entity_profiles.is_empty()).then_some(gated), true));
+                }
+                let snapshot = {
+                    let guard = crate::lock_store(&state2)?;
+                    if guard.storage_version_token() != generation {
+                        return Ok((None, false));
+                    }
+                    facts::profile::profile_snapshot(&guard, &projects2, &query, &as_of2, &scope2, false)
+                        .map_err(verb_error)?
+                };
+                let packed = snapshot.rank_packed(80, &options);
+                Ok(((!packed.entity_profiles.is_empty()).then_some(packed), true))
+            }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "profile worker failed"}))))??
+        } else {
+            (None, true)
         };
-        let query = req.query.clone();
-        let as_of2 = as_of.clone();
-        let scope2 = scope_str.clone();
-        let projects2 = projects.clone();
-        let state2 = Arc::clone(&state);
-        tokio::task::spawn_blocking(move || -> Result<Option<facts::profile::EntityProfileResponse>, (StatusCode, Json<Value>)> {
-            if let Some(decision) = mem_core::facts::pack::presql_gate_decision(&query, &options) {
-                let gated = mem_core::facts::pack::gated_pack_response(&query, &as_of2, decision, options.token_budget);
-                return Ok((!gated.entity_profiles.is_empty()).then_some(gated));
-            }
-            let snapshot = {
-                let guard = crate::lock_store(&state2)?;
-                facts::profile::profile_snapshot(&guard, &projects2, &query, &as_of2, &scope2, false)
-                    .map_err(verb_error)?
-            };
-            let packed = snapshot.rank_packed(80, &options);
-            Ok((!packed.entity_profiles.is_empty()).then_some(packed))
-        }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "profile worker failed"}))))??
-    } else {
-        None
-    };
 
-    // Advisory aggregations over the same query-matched surviving effective
-    // facts facts/search ranks — off-lock exactly like the facts endpoint.
-    let aggregations = if req.include_aggregations {
-        let query = req.query.clone();
-        let as_of2 = as_of.clone();
-        let scope2 = scope_str.clone();
-        let projects2 = projects.clone();
-        let state2 = Arc::clone(&state);
-        tokio::task::spawn_blocking(move || -> Result<Option<facts::aggregate::AdvisoryAggregationReport>, (StatusCode, Json<Value>)> {
-            let snapshot = {
-                let guard = crate::lock_store(&state2)?;
-                facts::fact_search_snapshot(&guard, &projects2, &query, &as_of2, &scope2, false)
-                    .map_err(verb_error)?
-            };
-            Ok(snapshot.rank_with_options(10, true).map_err(verb_error)?.aggregations)
-        }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "aggregation worker failed"}))))??
-    } else {
-        None
-    };
+        // Advisory aggregations over the same query-matched surviving effective
+        // facts facts/search ranks — off-lock exactly like the facts endpoint,
+        // same effective scope and same generation gate as the profile section.
+        let (aggregations, agg_coherent) = if req.include_aggregations {
+            let query = req.query.clone();
+            let as_of2 = as_of.clone();
+            let scope2 = exec.effective_scope.clone();
+            let projects2 = projects.clone();
+            let state2 = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || -> Result<(Option<facts::aggregate::AdvisoryAggregationReport>, bool), (StatusCode, Json<Value>)> {
+                let snapshot = {
+                    let guard = crate::lock_store(&state2)?;
+                    if guard.storage_version_token() != generation {
+                        return Ok((None, false));
+                    }
+                    facts::fact_search_snapshot(&guard, &projects2, &query, &as_of2, &scope2, false)
+                        .map_err(verb_error)?
+                };
+                Ok((snapshot.rank_with_options(10, true).map_err(verb_error)?.aggregations, true))
+            }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "aggregation worker failed"}))))??
+        } else {
+            (None, true)
+        };
+
+        if (profile_coherent && agg_coherent) || attempt == 2 {
+            composed = Some((exec, profile, aggregations));
+            break;
+        }
+    }
+    let (exec, profile, aggregations) = composed.expect("the composition loop always breaks with an attempt");
+    let search = exec.response;
 
     Ok(Json(MemoryRecallResponse {
         query: search.query.clone(),

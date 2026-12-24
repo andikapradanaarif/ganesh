@@ -673,3 +673,104 @@ fn diff_multi_cardinality_in_place_transition_surfaces_in_updated() {
     assert_eq!(transition.after[0].status, "stale_dependency", "after: {:?}", transition.after[0]);
     assert!(out.total_changes >= 1, "counted: {}", out.total_changes);
 }
+
+#[test]
+fn timeline_scoped_override_effective_status() {
+    // Scoped-overlay dominance is a beliefs-channel filter that never
+    // mutates row status: without re-classification both the global base
+    // and the scoped overlay would emit as simultaneously "active".
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ov1", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin.");
+    let (pid, text) = passage(&store, "ov1");
+    write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    let mut berlin = spec("k-berlin", "Berlin", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Berlin")]);
+    berlin.scope = "production".into();
+    upsert_fact(&mut store, &berlin).unwrap();
+
+    let out = timeline(&store, &treq("Alice", None, "production", None, None, "2026-03-01", 50));
+    let paris = out.entries.iter().find(|e| e.object == "Paris").expect("paris reigned before the override");
+    assert_eq!(paris.status, "superseded", "overridden base reads superseded in scope: {paris:?}");
+    assert_eq!(paris.valid_until.as_deref(), Some("2026-02-01"), "closed at the overlay's opening: {paris:?}");
+    let berlin = out.entries.iter().find(|e| e.object == "Berlin").expect("overlay present");
+    assert_eq!(berlin.status, "active", "the winning overlay is active: {berlin:?}");
+
+    // Same-date override: the base never held truth in this scope at all.
+    let (_d2, mut store2) = test_store();
+    imp(&mut store2, entry("ov2", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Berlin.");
+    let (pid2, text2) = passage(&store2, "ov2");
+    write(&mut store2, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid2, &text2, "Alice lives in Paris")]);
+    let mut berlin2 = spec("k-berlin", "Berlin", "single", "2026-01-01", vec![support(&pid2, &text2, "Alice lives in Berlin")]);
+    berlin2.scope = "production".into();
+    upsert_fact(&mut store2, &berlin2).unwrap();
+    let out2 = timeline(&store2, &treq("Alice", None, "production", None, None, "2026-03-01", 50));
+    assert!(!out2.entries.iter().any(|e| e.object == "Paris"),
+        "dominated-at-start rows never emit in scope: {:?}", out2.entries.iter().map(|e| (&e.object, &e.status)).collect::<Vec<_>>());
+    assert!(out2.entries.iter().any(|e| e.object == "Berlin" && e.status == "active"),
+        "the overlay emits active: {:?}", out2.entries.iter().map(|e| (&e.object, &e.status)).collect::<Vec<_>>());
+}
+
+#[test]
+fn diff_window_expiry_not_revocation() {
+    // A membership whose backing revision was SCHEDULED to end
+    // (effective_until) expires naturally on the calendar — that is not a
+    // revocation or deletion, and the removal classification must say so.
+    let (_d, mut store) = test_store();
+    let mut e = entry("wexp1", "a", "alpha", "2026-01-01");
+    e.effective_until = Some("2026-02-01".into());
+    imp(&mut store, e, "Alice is a member of the chess club.");
+    let (pid, text) = passage(&store, "wexp1");
+    let mut mem = spec("k-mem", "the chess club", "multi", "2026-01-01", vec![support(&pid, &text, "Alice is a member of the chess club")]);
+    mem.predicate = "member_of".into();
+    mem.fact_semantics = "membership".into();
+    upsert_fact(&mut store, &mem).unwrap();
+
+    let out = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
+    let removal = out.removed.iter().find(|f| f.predicate == "member_of").expect("membership removal detected");
+    assert_eq!(removal.removal_reason.as_deref(), Some("expired"),
+        "scheduled window expiry is never revocation: {removal:?}");
+}
+
+#[test]
+fn timeline_inclusive_end_date_timestamp() {
+    // Calendar `to` bounds the whole day it names: an episode stamped
+    // mid-afternoon ON the end date overlaps the window, while a `to` of
+    // the previous day excludes it.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ts1", "a", "alpha", "2025-01-05"), "Alice painted the fence.");
+    let (pid, text) = passage(&store, "ts1");
+    let mut ep = spec("k-ep", "the fence", "multi", "2025-02-01T13:10:00Z", vec![support(&pid, &text, "Alice painted the fence")]);
+    ep.predicate = "painted".into();
+    ep.fact_semantics = "episode".into();
+    upsert_fact(&mut store, &ep).unwrap();
+
+    let inclusive = timeline(&store, &treq("Alice", None, "", None, Some("2025-02-01"), "2025-03-01", 50));
+    assert!(inclusive.entries.iter().any(|e| e.predicate == "painted"),
+        "same-day timestamp included: {:?}", inclusive.entries.iter().map(|e| (&e.predicate, &e.valid_from)).collect::<Vec<_>>());
+    let excluded = timeline(&store, &treq("Alice", None, "", None, Some("2025-01-31"), "2025-03-01", 50));
+    assert!(!excluded.entries.iter().any(|e| e.predicate == "painted"),
+        "previous-day boundary excludes: {:?}", excluded.entries.iter().map(|e| (&e.predicate, &e.valid_from)).collect::<Vec<_>>());
+}
+
+#[test]
+fn timeline_predicate_bounded_materialization() {
+    // The predicate filter bounds the SQL seed itself: a filtered timeline
+    // never materializes the entity's unrelated predicate slots at all.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("pb1", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice notes things.");
+    let (pid, text) = passage(&store, "pb1");
+    write(&mut store, "k-lives", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    for i in 0..50 {
+        let mut other = spec(&format!("k-other-{i}"), &format!("thing{i}"), "multi", "2026-01-01", vec![support(&pid, &text, "Alice notes things")]);
+        other.predicate = format!("pred_{i}");
+        upsert_fact(&mut store, &other).unwrap();
+    }
+
+    let snapshot = memory_timeline_snapshot(&store, &projects(), &treq("Alice", Some("lives_in"), "", None, None, "2026-03-01", 50)).unwrap();
+    assert!(!snapshot.facts.is_empty(), "the lives_in slot loaded");
+    assert!(snapshot.facts.iter().all(|f| f.predicate == "lives_in"),
+        "only the bounded predicate materialized: {:?}", snapshot.facts.iter().map(|f| &f.predicate).collect::<Vec<_>>());
+    // Control: the unfiltered read still covers every predicate.
+    let full = memory_timeline_snapshot(&store, &projects(), &treq("Alice", None, "", None, None, "2026-03-01", 50)).unwrap();
+    assert!(full.facts.len() > snapshot.facts.len(), "unfiltered reads load the full history");
+    assert!(full.facts.iter().any(|f| f.predicate == "pred_7"));
+}

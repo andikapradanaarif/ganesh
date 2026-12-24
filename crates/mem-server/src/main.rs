@@ -413,7 +413,7 @@ async fn search_handler(
         include_completeness: req.include_completeness,
         include_execution_trace: req.include_execution_trace,
         active_project: req.active_project.clone(),
-    }).await.map(Json)
+    }).await.map(|res| Json(res.response))
 }
 
 /// Shared search execution core (M4-D): the exact pipeline `/v1/search` and
@@ -436,10 +436,20 @@ pub(crate) struct SearchExecutionInput {
     pub active_project: Option<String>,
 }
 
+/// The pipeline result plus the exact scope and store generation the
+/// response was computed from: recall composition keys its profile and
+/// aggregation sections on the SAME derived scope and refuses to mix
+/// generations across sections.
+pub(crate) struct SearchExecutionResult {
+    pub response: mem_core::types::SearchResponse,
+    pub effective_scope: String,
+    pub generation: (u64, i64),
+}
+
 pub(crate) async fn execute_search_pipeline(
     state: &Arc<AppState>,
     input: SearchExecutionInput,
-) -> Result<mem_core::types::SearchResponse, (StatusCode, Json<ErrorBody>)> {
+) -> Result<SearchExecutionResult, (StatusCode, Json<ErrorBody>)> {
     let key = input.key.clone();
     let projects = input.projects.clone();
     let as_of = input.as_of.clone();
@@ -456,7 +466,7 @@ pub(crate) async fn execute_search_pipeline(
     let mut cfg = state.config.clone();
     cfg.include_abstained_passages = input.include_abstained_passages;
     let state2 = Arc::clone(state);
-    let response = tokio::task::spawn_blocking(move || -> Result<mem_core::types::SearchResponse, LockErr> {
+    let response = tokio::task::spawn_blocking(move || -> Result<(mem_core::types::SearchResponse, String, (u64, i64)), LockErr> {
         // Lock only for the store-backed candidate fetch; neural inference
         // (dense scan already inside fetch is the exception — it is one pass
         // over SQLite-blob embeddings) — reranking and QA verification run
@@ -498,6 +508,9 @@ pub(crate) async fn execute_search_pipeline(
             (scope, guard.storage_version_token())
         };
         let mut token = token;
+        // The scope the response is actually computed from — re-derived
+        // generations replace it exactly where the fetch scope is replaced.
+        let mut effective_scope = scope.clone();
         // Generation-keyed query cache (issue #228): a hit is bit-identical
         // to recomputation by key construction — store generation, data
         // version, query, sorted resolved projects, as_of, scope, top_k and
@@ -508,7 +521,7 @@ pub(crate) async fn execute_search_pipeline(
         // recheck below still runs) and must not increment misses — the
         // recheck is the single authoritative counting point per query.
         if let Some(cached) = state2.qcache.get_if_present(&cache_key) {
-            return Ok(cached);
+            return Ok((cached, effective_scope.clone(), token));
         }
         let (mut out, certify_plan) = if adaptive {
             // M4-B: the adaptive ladder runs in rounds — SQL fetch rounds
@@ -563,6 +576,7 @@ pub(crate) async fn execute_search_pipeline(
                             Some(s) => s.clone(),
                             None => query_scope_of(&query, &mem_core::store::distinct_scopes(&guard)),
                         };
+                        effective_scope = fetch_scope.clone();
                         driver.restart();
                         restarts += 1;
                         cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, input.include_abstained_passages, adaptive, max_tier, include_trace, input.include_completeness, &state2.model_identities);
@@ -592,9 +606,10 @@ pub(crate) async fn execute_search_pipeline(
                             Some(s) => s.clone(),
                             None => query_scope_of(&query, &mem_core::store::distinct_scopes(&guard)),
                         };
+                        effective_scope = fetch_scope.clone();
                         cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, input.include_abstained_passages, adaptive, max_tier, include_trace, input.include_completeness, &state2.model_identities);
                         if let Some(cached) = state2.qcache.get(&cache_key) {
-                            return Ok(cached);
+                            return Ok((cached, effective_scope.clone(), token));
                         }
                         // Honor the caller's max_tier cap (M3/S5): a cap at
                         // or below L1 forbids dense work entirely, so the
@@ -664,7 +679,7 @@ pub(crate) async fn execute_search_pipeline(
                         // concurrent_mutation_fallback would poison normal
                         // adaptive serving for every later calm reader of
                         // this generation.
-                        return Ok(out);
+                        return Ok((out, effective_scope.clone(), token));
                     }
                     if !cache_checked {
                         cache_checked = true;
@@ -672,7 +687,7 @@ pub(crate) async fn execute_search_pipeline(
                         // generation-scoped recompute: exactly one miss per
                         // cold recompute, exactly one hit per serve.
                         if let Some(cached) = state2.qcache.get(&cache_key) {
-                            return Ok(cached);
+                            return Ok((cached, effective_scope.clone(), token));
                         }
                     }
                     driver.fetch_round(&guard, &projects, &as_of2, &fetch_scope).map_err(|e| {
@@ -730,11 +745,12 @@ pub(crate) async fn execute_search_pipeline(
                     (fs, live_token)
                 };
                 token = fetch_token;
+                effective_scope = fetch_scope.clone();
                 cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, input.include_abstained_passages, adaptive, max_tier, include_trace, input.include_completeness, &state2.model_identities);
                 // A concurrent request may already have computed this generation:
                 // a hit here is exact, and costs one hash lookup.
                 if let Some(cached) = state2.qcache.get(&cache_key) {
-                    return Ok(cached);
+                    return Ok((cached, effective_scope.clone(), token));
                 }
                 mem_core::search::fetch_phase_with_plan(&guard, &query, qvec.as_deref(), &projects, &as_of2, top_k, &fetch_scope, &cfg, query_plan)
                     .map_err(|e| {
@@ -810,7 +826,7 @@ pub(crate) async fn execute_search_pipeline(
                 state2.qcache.insert(cache_key, out.clone());
             }
         }
-        Ok(out)
+        Ok((out, effective_scope, token))
     })
     .await;
     // Internal failure (panic, poisoned store mutex, cancelled blocking task)
@@ -824,7 +840,7 @@ pub(crate) async fn execute_search_pipeline(
                 error: "internal_error".to_string(),
             }),
         )),
-        Ok(Ok(r)) => {
+        Ok(Ok((r, effective_scope, generation))) => {
             // Delivery telemetry: one event per distinct revision shipped in
             // this response, attributed to the memory's home project with the
             // non-secret installation actor.
@@ -847,7 +863,7 @@ pub(crate) async fn execute_search_pipeline(
                     }
                 }
             }
-            Ok(r)
+            Ok(SearchExecutionResult { response: r, effective_scope, generation })
         }
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,

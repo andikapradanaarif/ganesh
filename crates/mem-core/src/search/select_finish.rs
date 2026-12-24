@@ -1,7 +1,7 @@
 use crate::types::{PassageHit, SearchResponse};
 use super::SearchDebug;
 
-pub(crate) fn finish_response(query: &str, hits: Vec<PassageHit>, conflicted: bool, debug: &SearchDebug) -> SearchResponse {
+pub(crate) fn finish_response(query: &str, hits: Vec<PassageHit>, conflicted: bool, debug: &SearchDebug, as_of: &str) -> SearchResponse {
     let margin = if debug.rerank_scores.len() >= 2 {
         Some((debug.rerank_scores[0].1 - debug.rerank_scores[1].1) as f64)
     } else {
@@ -34,7 +34,7 @@ pub(crate) fn finish_response(query: &str, hits: Vec<PassageHit>, conflicted: bo
         passages: hits,
         confidence: confidence.to_string(),
         top_margin: margin,
-        effective_time: crate::types::now_iso(),
+        effective_time: as_of.to_string(),
         qa_margin: if dbg_on && qa_margin_dbg.is_finite() { Some(qa_margin_dbg as f64) } else { None },
         idf_union_coverage: if dbg_on { Some(idf_dbg) } else { None },
         abstention_reasons: vec![],

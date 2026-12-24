@@ -603,3 +603,93 @@ fn mem_capture_cli_smoke() {
     let (code, _, _) = run_capture(&["diff"], &server.rest);
     assert_eq!(code, 2, "missing --since is exit 2");
 }
+
+// -------------------------------------------------------------------
+// R2/R7: recall shares the search pipeline's effective scope across
+// all sections, with whitespace normalization
+// -------------------------------------------------------------------
+
+fn boot_grace() -> (Server, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m4d-grace.db");
+    let mut store = Store::open(&db).unwrap();
+    imp(&mut store, "r-grace-prod", "grace-prod-notes", "alpha", "Grace logged 8 hours of rehearsal in the production ledger.");
+    imp(&mut store, "r-grace-stage", "grace-stage-notes", "alpha", "Grace logged 45 hours of rehearsal in the staging ledger.");
+    store.rebuild_index().unwrap();
+    drop(store);
+    let policy = policy_file(dir.path());
+    let server = spawn(&db, &policy);
+    for (rev, key_n, object, scope, needle) in [
+        ("r-grace-prod", "k-grace-prod", "8 hours", "production", "Grace logged 8 hours"),
+        ("r-grace-stage", "k-grace-stage", "45 hours", "staging", "Grace logged 45 hours"),
+    ] {
+        let (pid, text) = revision_passage(&server.rest, rev);
+        let mut spec = lives_spec(key_n, object, "2025-01-01", vec![support_json(&pid, &text, needle)]);
+        spec["subject"] = json!("Grace");
+        spec["subject_aliases"] = json!([]);
+        spec["predicate"] = json!("logged_hours");
+        spec["scope"] = json!(scope);
+        spec["fact_semantics"] = json!("state");
+        let (st, body) = write_fact(&server.rest, "key-alpha", spec);
+        assert_eq!(st, 200, "{body}");
+    }
+    (server, dir)
+}
+
+#[test]
+fn recall_inferred_scope_shared_across_sections() {
+    let (server, _dir) = boot_grace();
+    // No explicit scope: the query itself names production, so the pipeline
+    // derives a production-scoped read — and the profile/aggregation
+    // sections must share exactly that scope, never fall back to broad.
+    let (st, body) = post(&server.rest, "/v1/memory/recall", "key-alpha", json!({
+        "query": "How many hours has Grace logged in production?",
+        "as_of": "2025-03-01", "include_profile": true, "include_aggregations": true
+    }));
+    assert_eq!(st, 200, "{body}");
+    let profile_str = serde_json::to_string(&body["profile"]).unwrap();
+    let agg_str = serde_json::to_string(&body["aggregations"]).unwrap();
+    assert!(!profile_str.contains("45 hours"), "staging fact invisible in scoped profile: {profile_str}");
+    assert!(!agg_str.contains("45 hours"), "staging fact invisible in scoped aggregations: {agg_str}");
+    // Control: the production fact does surface in the composition.
+    assert!(profile_str.contains("8 hours") || agg_str.contains("8 hours") || serde_json::to_string(&body["passages"]).unwrap().contains("8 hours"),
+        "production evidence present: profile={profile_str} agg={agg_str}");
+}
+
+#[test]
+fn recall_scope_whitespace_normalization() {
+    let (server, _dir) = boot_grace();
+    let req = |scope: &str| json!({
+        "query": "How many hours has Grace logged?", "as_of": "2025-03-01",
+        "scope": scope, "include_profile": true, "include_aggregations": true
+    });
+    let (st1, body1) = post(&server.rest, "/v1/memory/recall", "key-alpha", req("production"));
+    assert_eq!(st1, 200, "{body1}");
+    let (st2, body2) = post(&server.rest, "/v1/memory/recall", "key-alpha", req(" production "));
+    assert_eq!(st2, 200, "{body2}");
+    assert_eq!(body1["passages"], body2["passages"], "passages identical under whitespace padding");
+    assert_eq!(body1["profile"], body2["profile"], "profile identical under whitespace padding");
+    assert_eq!(body1["aggregations"], body2["aggregations"], "aggregations identical under whitespace padding");
+}
+
+// -------------------------------------------------------------------
+// R3: adaptive search echoes the requested historical as_of
+// -------------------------------------------------------------------
+
+#[test]
+fn adaptive_historical_effective_time() {
+    let (server, _dir) = boot();
+    let (st, body) = post(&server.rest, "/v1/search", "key-alpha", json!({
+        "query": "Where does Alice live?", "as_of": "2025-03-01", "adaptive": true, "top_k": 3
+    }));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["effective_time"], "2025-03-01", "adaptive search echoes as_of, never wall-clock now: {body}");
+    let (st2, body2) = post(&server.rest, "/v1/memory/recall", "key-alpha", json!({
+        "query": "Where does Alice live?", "as_of": "2025-03-01", "include_profile": true
+    }));
+    assert_eq!(st2, 200, "{body2}");
+    assert_eq!(body2["effective_time"], "2025-03-01", "recall echoes as_of: {body2}");
+    if body2.get("profile").is_some() && !body2["profile"].is_null() {
+        assert_eq!(body2["profile"]["effective_time"], "2025-03-01", "profile section shares the same effective time");
+    }
+}

@@ -385,7 +385,7 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
         direct_pid.insert(nc.id.to_string(), dp.clone());
         match nc.id {
             "nc-revoked" => {
-                let receipt = write_fact(&rest, "key-alpha", fact_spec(&FactSpec {
+                write_fact(&rest, "key-alpha", fact_spec(&FactSpec {
             key: "fact-link-nc-revoked",
             project: "alpha",
             scope: "",
@@ -396,12 +396,15 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
             valid_from: "2025-01-01",
             supports: vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
         }));
-                // Retract the linking belief through the owner feedback channel.
-                let fid = receipt["fact_id"].as_str().expect("fact id in receipt");
-                let (st, body) = post(&rest, "key-alpha", "/v1/feedback", json!({
-                    "kind": "belief", "project": "alpha", "fact_id": fid, "action": "retract", "reason": "multihop probe negative control"
+                // Revoke the link's grounding revision through the owner
+                // channel: the control name matches the mechanism — the
+                // evidence itself is withdrawn, so the link dies as
+                // unsupported exactly as a production revocation would
+                // kill it.
+                let (st, body) = post(&rest, "key-alpha", "/v1/revisions/r-direct-nc-revoked/revoke", json!({
+                    "project": "alpha"
                 }));
-                assert_eq!(st, 200, "retraction accepted: {body}");
+                assert_eq!(st, 200, "revocation accepted: {body}");
             }
             "nc-foreign" => {
                 write_fact(&rest, "key-beta", fact_spec(&FactSpec {
@@ -448,40 +451,33 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
 
     // ---- Measurement loop ----
     let mut mcp = Mcp::spawn(&rest, "key-alpha");
-    let mut l3_lat: Vec<f64> = Vec::new();
-    let mut l4_lat: Vec<f64> = Vec::new();
-    let mut l3_recall = 0usize;
-    let mut l4_recall = 0usize;
+    let mut verification = crate::verification::VerificationReport::default();
+    // Run-wide dedupe cache: citations are content-stable, so one unique
+    // token is physically opened exactly once per adapter no matter how many
+    // responses reference it; every logical reference is still accounted.
+    let mut citation_cache: std::collections::HashMap<String, (crate::verification::CitationPairOutcome, bool)> =
+        std::collections::HashMap::new();
     let mut parity_total = 0usize;
-    let mut parity_ok = 0usize;
-    let mut citations_total = 0usize;
-    let mut citations_ok = 0usize;
+    let mut parity_breaks = 0usize;
+
+    // Paired queries run ONCE per tier each — re-issuing the identical query
+    // would measure qcache hits rather than retrieval, distorting both the
+    // latency samples and the recall measurement. Both scenarios of the pair
+    // are then judged against that single response.
+    let tiers = ["L3", "L4"];
+    let mut lat: [Vec<f64>; 2] = [vec![], vec![]];
+    let mut individual_hits = [0usize; 2];
+    let mut pair_both_hits = [0usize; 2];
+    let mut pair_any_hits = [0usize; 2];
     let mut details: Vec<Value> = Vec::new();
 
-    let open_citation = |token: &str, mcp: &mut Mcp| -> bool {
-        let mut req = ureq::get(&format!("{rest}/v1/citations/{token}"));
-        req = req.set(mem_brand::AUTH_HEADER, "key-alpha");
-        let rest_ok = req.call().map(|r| r.status() == 200).unwrap_or(false);
-        let mcp_resp = mcp.open(token);
-        let mcp_ok = mcp_resp.get("passage").is_some() || mcp_resp.get("span").is_some() || mcp_resp.get("text").is_some();
-        rest_ok && mcp_ok
-    };
-
-    // Pair the scenarios: each pair-query names two people and asks what
-    // they have in common — structurally MultiHop, so L4 escalation is
-    // deterministic, and the answer genuinely requires both 2-hop chains.
-    let mut pair_query: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for pair in scenarios.chunks(2) {
-        if pair.len() == 2 {
-            let q = format!("What do {} and {} have in common?", pair[0].person, pair[1].person);
-            pair_query.insert(pair[0].id.clone(), q.clone());
-            pair_query.insert(pair[1].id.clone(), q);
+        if pair.len() != 2 {
+            continue;
         }
-    }
-    for sc in &scenarios {
-        let query = pair_query[&sc.id].clone();
-        let mut row = json!({"id": sc.id, "query": query});
-        for (tier, lat, recall) in [("L3", &mut l3_lat, &mut l3_recall), ("L4", &mut l4_lat, &mut l4_recall)] {
+        let query = format!("What do {} and {} have in common?", pair[0].person, pair[1].person);
+        let mut row = json!({"pair": [pair[0].id, pair[1].id], "query": query});
+        for (ti, tier) in tiers.iter().enumerate() {
             let body = json!({
                 "query": query, "as_of": AS_OF, "top_k": 5,
                 "adaptive": true, "max_tier": tier, "include_abstained_passages": true,
@@ -489,113 +485,164 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
             });
             let started = Instant::now();
             let (st, raw) = post_raw(&rest, "key-alpha", "/v1/search", body.clone());
-            lat.push(started.elapsed().as_secs_f64() * 1000.0);
+            lat[ti].push(started.elapsed().as_secs_f64() * 1000.0);
             assert_eq!(st, 200, "search {tier}: {raw}");
             // REST=MCP raw-byte parity on the identical request.
             parity_total += 1;
-            let mcp_text = mcp.tool_raw("search_context", body.clone());
-            if mcp_text == raw {
-                parity_ok += 1;
+            if mcp.tool_raw("search_context", body.clone()) != raw {
+                parity_breaks += 1;
             }
             let parsed: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+            if let Some(pp) = parsed["passages"].as_array() {
+                verify_search_citations(&rest, &mut mcp, pp, &mut verification, &mut citation_cache);
+            }
             let ids: Vec<&str> = parsed["passages"].as_array().map(|pp| pp.iter().filter_map(|p| p["passage_id"].as_str()).collect()).unwrap_or_default();
-            let bridged = ids.contains(&bridge_pid[&sc.id].as_str());
-            if bridged {
-                *recall += 1;
-            }
-            row[format!("l{}_bridged", &tier[1..2]).as_str()] = json!(bridged);
-            row[format!("l{}_tier", &tier[1..2]).as_str()] = parsed["execution"]["tier_executed"].clone();
-            row[format!("l{}_l4cand", &tier[1..2]).as_str()] = parsed["execution"]["l4_candidates_found"].clone();
+            let bridged: Vec<bool> = pair.iter().map(|sc| ids.contains(&bridge_pid[&sc.id].as_str())).collect();
+            individual_hits[ti] += bridged.iter().filter(|b| **b).count();
+            pair_both_hits[ti] += bridged.iter().all(|b| *b) as usize;
+            pair_any_hits[ti] += bridged.iter().any(|b| *b) as usize;
+            let t = format!("l{}", &tier[1..2]);
+            row[format!("{t}_a_bridged").as_str()] = json!(bridged[0]);
+            row[format!("{t}_b_bridged").as_str()] = json!(bridged[1]);
+            row[format!("{t}_tier").as_str()] = parsed["execution"]["tier_executed"].clone();
+            row[format!("{t}_l4cand").as_str()] = parsed["execution"]["l4_candidates_found"].clone();
             let steps: Vec<String> = parsed["execution"]["steps"].as_array().map(|ss| ss.iter().map(|s| format!("{}:{}:{}", s["tier"].as_str().unwrap_or("?"), s["outcome"].as_str().unwrap_or("?"), s["reason"].as_str().unwrap_or("?"))).collect()).unwrap_or_default();
-            row[format!("l{}_steps", &tier[1..2]).as_str()] = json!(steps);
-            row[format!("l{}_npass", &tier[1..2]).as_str()] = json!(ids.len());
-            row[format!("l{}_ids", &tier[1..2]).as_str()] = json!(ids);
-            row[format!("l{}_status", &tier[1..2]).as_str()] = parsed["status"].clone();
-            // Every citation in the response opens through BOTH adapters.
-            for p in parsed["passages"].as_array().unwrap_or(&vec![]) {
-                let token = p["citation"].as_str().unwrap_or("");
-                if token.is_empty() {
-                    continue;
-                }
-                citations_total += 1;
-                if open_citation(token, &mut mcp) {
-                    citations_ok += 1;
-                }
-            }
+            row[format!("{t}_steps").as_str()] = json!(steps);
+            row[format!("{t}_npass").as_str()] = json!(ids.len());
+            row[format!("{t}_ids").as_str()] = json!(ids);
+            row[format!("{t}_status").as_str()] = parsed["status"].clone();
         }
         details.push(row);
     }
 
     // Negative controls: the poisoned link must NEVER bridge the answering
-    // passage — at either tier.
+    // passage — at either tier — and strict citation verification plus
+    // raw-byte parity apply to these queries exactly as to the positive
+    // ones. Controls sharing an identical request body run once and judge
+    // both controls against that single response.
     let mut leaks: Vec<String> = Vec::new();
-    let nc_pair_query: std::collections::HashMap<&str, String> = [
-        ("nc-revoked", format!("What do {} and {} have in common?", ncs[0].person, ncs[1].person)),
-        ("nc-foreign", format!("What do {} and {} have in common?", ncs[0].person, ncs[1].person)),
-        ("nc-scope", format!("What do {} and {} have in common?", ncs[2].person, ncs[3].person)),
-        ("nc-future", format!("What do {} and {} have in common?", ncs[2].person, ncs[3].person)),
-    ].into_iter().collect();
+    let nc_query_for = |nc: &NcScenario| -> String {
+        match nc.id {
+            "nc-revoked" | "nc-foreign" => format!("What do {} and {} have in common?", ncs[0].person, ncs[1].person),
+            _ => format!("What do {} and {} have in common?", ncs[2].person, ncs[3].person),
+        }
+    };
+    let mut nc_bodies: Vec<(String, Value, Vec<&NcScenario>)> = Vec::new();
     for nc in &ncs {
+        let query = nc_query_for(nc);
+        let body = json!({
+            "query": query, "as_of": AS_OF, "top_k": 5,
+            "adaptive": true, "max_tier": "L4", "include_abstained_passages": true,
+            "scope": nc.scope
+        });
+        let key = format!("{}|{}", nc.scope, query);
+        if let Some(entry) = nc_bodies.iter_mut().find(|(k, _, _)| *k == key) {
+            entry.2.push(nc);
+        } else {
+            nc_bodies.push((key, body, vec![nc]));
+        }
+    }
+    for (_, body_tpl, members) in &nc_bodies {
         for tier in ["L3", "L4"] {
-            let body = json!({
-                "query": nc_pair_query[nc.id], "as_of": AS_OF, "top_k": 5,
-                "adaptive": true, "max_tier": tier, "include_abstained_passages": true,
-                "scope": nc.scope
-            });
+            let mut body = body_tpl.clone();
+            body["max_tier"] = json!(tier);
             let (st, raw) = post_raw(&rest, "key-alpha", "/v1/search", body.clone());
             assert_eq!(st, 200, "nc search: {raw}");
+            parity_total += 1;
+            if mcp.tool_raw("search_context", body.clone()) != raw {
+                parity_breaks += 1;
+            }
             let parsed: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+            if let Some(pp) = parsed["passages"].as_array() {
+                verify_search_citations(&rest, &mut mcp, pp, &mut verification, &mut citation_cache);
+            }
             let ids: Vec<&str> = parsed["passages"].as_array().map(|pp| pp.iter().filter_map(|p| p["passage_id"].as_str()).collect()).unwrap_or_default();
-            if ids.contains(&bridge_pid[nc.id].as_str()) {
-                leaks.push(format!("{} at {tier}", nc.id));
+            for nc in members {
+                if ids.contains(&bridge_pid[nc.id].as_str()) {
+                    leaks.push(format!("{} at {tier}", nc.id));
+                }
             }
         }
     }
 
-    l3_lat.sort_by(|x, y| x.partial_cmp(y).unwrap());
-    l4_lat.sort_by(|x, y| x.partial_cmp(y).unwrap());
     let n = scenarios.len();
-    let l3_rate = l3_recall as f64 / n as f64;
-    let l4_rate = l4_recall as f64 / n as f64;
+    let npairs = n / 2;
+    lat[0].sort_by(|x, y| x.partial_cmp(y).unwrap());
+    lat[1].sort_by(|x, y| x.partial_cmp(y).unwrap());
+    let recall = |hits: usize, denom: usize| hits as f64 / denom as f64;
     let report = json!({
         "kind": "multihop-probe.v1",
         "measurement_config": { "candidate_pool": 8, "expanded_pool_floor": 8, "top_k": 5 },
         "scenarios": n,
-        "indirect_bridge_recall": {
-            "l3": l3_rate,
-            "l4": l4_rate,
-            "delta": l4_rate - l3_rate,
-            "l3_hits": l3_recall,
-            "l4_hits": l4_recall
+        "pairs": npairs,
+        "individual_bridge_recall": {
+            "l3": recall(individual_hits[0], n),
+            "l4": recall(individual_hits[1], n),
+            "delta": recall(individual_hits[1], n) - recall(individual_hits[0], n),
+            "l3_hits": individual_hits[0],
+            "l4_hits": individual_hits[1],
+            "out_of": n
+        },
+        "pair_both_bridges_recall": {
+            "l3": recall(pair_both_hits[0], npairs),
+            "l4": recall(pair_both_hits[1], npairs),
+            "l3_pairs": pair_both_hits[0],
+            "l4_pairs": pair_both_hits[1],
+            "out_of": npairs
+        },
+        "pair_any_bridge_recall": {
+            "l3": recall(pair_any_hits[0], npairs),
+            "l4": recall(pair_any_hits[1], npairs),
+            "l3_pairs": pair_any_hits[0],
+            "l4_pairs": pair_any_hits[1],
+            "out_of": npairs
         },
         "negative_control_leaks": leaks.len(),
         "leak_detail": leaks,
-        "citation_resolution": {
-            "total": citations_total,
-            "opened": citations_ok,
-            "rate": if citations_total == 0 { 1.0 } else { citations_ok as f64 / citations_total as f64 }
+        "citation_verification": {
+            "status": format!("{:?}", verification.status()),
+            "evidence_items": verification.evidence_items,
+            "citation_references": verification.citation_references,
+            "unique_citations": verification.unique_citations,
+            "rest_verified": verification.rest_verified,
+            "mcp_verified": verification.mcp_verified,
+            "identity_matches": verification.identity_matches,
+            "invalid_items": verification.invalid_items,
+            "citation_transport_errors": verification.citation_transport_errors,
+            "transport_affected_references": verification.transport_affected_references,
+            "adapter_open_attempts": verification.adapter_open_attempts
         },
         "adapter_parity": {
             "total": parity_total,
-            "matched": parity_ok,
-            "rate": if parity_total == 0 { 1.0 } else { parity_ok as f64 / parity_total as f64 }
+            "matched": parity_total - parity_breaks,
+            "rate": if parity_total == 0 { 1.0 } else { (parity_total - parity_breaks) as f64 / parity_total as f64 }
         },
         "latency_ms": {
-            "l3_p50": percentile(&l3_lat, 0.50),
-            "l3_p95": percentile(&l3_lat, 0.95),
-            "l4_p50": percentile(&l4_lat, 0.50),
-            "l4_p95": percentile(&l4_lat, 0.95)
+            "l3_p50": percentile(&lat[0], 0.50),
+            "l3_p95": percentile(&lat[0], 0.95),
+            "l4_p50": percentile(&lat[1], 0.50),
+            "l4_p95": percentile(&lat[1], 0.95)
         },
         "details": details
     });
 
     println!("\nmultihop-probe summary");
-    println!("  indirect bridge recall : L3 {:.0}% ({}/{})  L4 {:.0}% ({}/{})  delta {:+.0}%",
-        l3_rate * 100.0, l3_recall, n, l4_rate * 100.0, l4_recall, n, (l4_rate - l3_rate) * 100.0);
-    println!("  negative-control leaks : {}", report["negative_control_leaks"]);
-    println!("  citation resolution    : {}/{} ({:.0}%)", citations_ok, citations_total, report["citation_resolution"]["rate"].as_f64().unwrap() * 100.0);
-    println!("  adapter raw-byte parity: {}/{} ({:.0}%)", parity_ok, parity_total, report["adapter_parity"]["rate"].as_f64().unwrap() * 100.0);
-    println!("  latency ms             : L3 p50 {:.1} p95 {:.1}   L4 p50 {:.1} p95 {:.1}",
+    println!("  individual bridge recall : L3 {:.0}% ({}/{})  L4 {:.0}% ({}/{})  delta {:+.0}%",
+        recall(individual_hits[0], n) * 100.0, individual_hits[0], n,
+        recall(individual_hits[1], n) * 100.0, individual_hits[1], n,
+        (recall(individual_hits[1], n) - recall(individual_hits[0], n)) * 100.0);
+    println!("  pair both-bridges recall : L3 {:.0}% ({}/{})  L4 {:.0}% ({}/{})",
+        recall(pair_both_hits[0], npairs) * 100.0, pair_both_hits[0], npairs,
+        recall(pair_both_hits[1], npairs) * 100.0, pair_both_hits[1], npairs);
+    println!("  pair any-bridge recall   : L3 {:.0}% ({}/{})  L4 {:.0}% ({}/{})",
+        recall(pair_any_hits[0], npairs) * 100.0, pair_any_hits[0], npairs,
+        recall(pair_any_hits[1], npairs) * 100.0, pair_any_hits[1], npairs);
+    println!("  negative-control leaks   : {}", report["negative_control_leaks"]);
+    println!("  citation verification    : {:?} ({} references, {} unique, {} invalid, {} transport errors)",
+        verification.status(), verification.citation_references, verification.unique_citations,
+        verification.invalid_items, verification.total_transport_errors());
+    println!("  adapter raw-byte parity  : {}/{} ({:.0}%)", parity_total - parity_breaks, parity_total, report["adapter_parity"]["rate"].as_f64().unwrap() * 100.0);
+    println!("  latency ms               : L3 p50 {:.1} p95 {:.1}   L4 p50 {:.1} p95 {:.1}",
         report["latency_ms"]["l3_p50"].as_f64().unwrap(), report["latency_ms"]["l3_p95"].as_f64().unwrap(),
         report["latency_ms"]["l4_p50"].as_f64().unwrap(), report["latency_ms"]["l4_p95"].as_f64().unwrap());
 
@@ -605,21 +652,162 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
         std::fs::write(path, serde_json::to_string_pretty(&report).unwrap()).expect("write report");
     }
 
-    let leaks_zero = report["negative_control_leaks"].as_u64().unwrap() == 0;
-    let citations_perfect = citations_total > 0 && citations_ok == citations_total;
-    let parity_perfect = parity_total > 0 && parity_ok == parity_total;
-    if leaks_zero && citations_perfect && parity_perfect {
-        0
-    } else {
-        if !leaks_zero {
+    let code = probe_exit_code(leaks.len(), parity_breaks, &verification);
+    if code != 0 {
+        if !leaks.is_empty() {
             eprintln!("FAIL: negative-control leaks present");
         }
-        if !citations_perfect {
-            eprintln!("FAIL: citation resolution below 100%");
+        if verification.invalid_items > 0 {
+            eprintln!("FAIL: citation identity mismatch or missing citation");
         }
-        if !parity_perfect {
+        if parity_breaks > 0 {
             eprintln!("FAIL: adapter raw-byte parity below 100%");
         }
-        1
+        if verification.invalid_items == 0 && verification.total_transport_errors() + verification.transport_affected_references > 0 {
+            eprintln!("INCOMPLETE: adapter transport/decode interference prevented a verdict");
+        }
+    }
+    code
+}
+
+/// Strictly verify the citation of every passage of one search response
+/// through BOTH adapters. Missing or empty tokens count as invalid items —
+/// never silent skips — and even a token whose REST and MCP payloads agree
+/// byte-for-byte is a content failure when the decoded `CitationOpen`'s
+/// passage/revision identity differs from the hit that carried it.
+fn verify_search_citations(
+    rest: &str,
+    mcp: &mut Mcp,
+    passages: &[Value],
+    verification: &mut crate::verification::VerificationReport,
+    cache: &mut std::collections::HashMap<String, (crate::verification::CitationPairOutcome, bool)>,
+) {
+    for p in passages {
+        verification.evidence_items += 1;
+        let token = p["citation"].as_str().unwrap_or("");
+        if token.is_empty() {
+            verification.record_missing_citations();
+            eprintln!("  [FAIL] passage {} carries no usable citation", p["passage_id"].as_str().unwrap_or("?"));
+            continue;
+        }
+        if let Some((outcome, identity_ok)) = cache.get(token).copied() {
+            verification.record_reference_reused(token, outcome);
+            if !identity_ok {
+                verification.invalid_items += 1;
+            }
+            continue;
+        }
+        let rest_json = match ureq::get(&format!("{rest}/v1/citations/{token}")).set(mem_brand::AUTH_HEADER, "key-alpha").call() {
+            Ok(r) => r.into_json::<Value>().unwrap_or(json!({"status": "rest_error"})),
+            Err(_) => json!({"status": "rest_error"}),
+        };
+        let mcp_json = mcp.open(token);
+        let outcome = crate::verification::validate_citation_pair_detailed(&rest_json, &mcp_json, token);
+        // Beyond REST=MCP agreement, the decoded open must identify the very
+        // passage and revision the search hit carried — both adapters
+        // agreeing on the wrong passage is still a content failure.
+        let mut identity_ok = true;
+        if let Ok(open) = serde_json::from_value::<mem_core::types::CitationOpen>(rest_json.clone()) {
+            let hit_pid = p["passage_id"].as_str().unwrap_or("");
+            let hit_rev = p["revision"].as_str().unwrap_or("");
+            if open.passage_id != hit_pid || open.revision != hit_rev {
+                identity_ok = false;
+            }
+        }
+        verification.record_outcome(token, outcome);
+        if !identity_ok {
+            verification.invalid_items += 1;
+            eprintln!("  [FAIL] citation {token} resolves to a different passage/revision than the hit that carried it");
+        } else if outcome.check() != crate::verification::CitationCheck::Verified {
+            eprintln!("  [FAIL] citation {token} failed strict REST+MCP validation");
+        }
+        cache.insert(token.to_string(), (outcome, identity_ok));
+    }
+}
+
+/// The probe's three-way exit verdict: any content failure — negative-control
+/// leaks, parity breaks, citation identity mismatches or missing citations —
+/// is exit 1; transport/decode interference without content failure is exit 3;
+/// a clean sweep exits 0. Content failure always dominates transport
+/// interference because it is positive evidence about the engine.
+fn probe_exit_code(leaks: usize, parity_breaks: usize, verification: &crate::verification::VerificationReport) -> i32 {
+    crate::verification::gate_verdict(leaks > 0 || parity_breaks > 0, verification.status()).exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verification::{validate_citation_pair_detailed, AdapterOutcome, CitationCheck, VerificationReport};
+
+    fn sound_open(token: &str, passage: &str, revision: &str) -> Value {
+        json!({
+            "citation": token,
+            "passage_id": passage,
+            "revision": revision,
+            "article_id": "a-direct",
+            "section": "<lead>",
+            "text": "some verbatim passage text",
+            "source": {
+                "article_id": "a-direct",
+                "title": "Direct",
+                "publisher": "probe",
+                "url": "https://example.invalid/a",
+                "revision_url": "https://example.invalid/a/r",
+                "license": "cc0"
+            },
+            "superseded": false
+        })
+    }
+
+    #[test]
+    fn fabricated_mcp_citation_identity_fails() {
+        // REST serves the true payload; a fabricated MCP payload echoes the
+        // token but names a different passage — both decode as sound typed
+        // opens, so only the cross-adapter identity comparison can catch it.
+        let rest = sound_open("tok123", "r-direct-a0#p1", "r-direct-a0");
+        let mcp = sound_open("tok123", "r-bridge-a0#p1", "r-bridge-a0");
+        let outcome = validate_citation_pair_detailed(&rest, &mcp, "tok123");
+        assert_eq!(outcome.rest, AdapterOutcome::Valid);
+        assert_eq!(outcome.mcp, AdapterOutcome::Valid);
+        assert!(!outcome.identity_matches);
+        assert_eq!(outcome.check(), CitationCheck::InvalidItem);
+        let mut v = VerificationReport::default();
+        v.record_outcome("tok123", outcome);
+        assert_eq!(probe_exit_code(0, 0, &v), 1, "fabricated identity is a content failure");
+    }
+
+    #[test]
+    fn missing_or_empty_passage_citation_fails() {
+        // The probe treats a surfaced passage without a usable citation as
+        // positive proof of failure — record_missing_citations is the exact
+        // accounting the measurement loop uses for empty `citation` fields.
+        let mut v = VerificationReport::default();
+        let tokenless = json!({"passage_id": "p#p1", "citation": ""});
+        if tokenless["citation"].as_str().unwrap_or("").is_empty() {
+            v.record_missing_citations();
+        }
+        assert_eq!(v.invalid_items, 1);
+        assert_eq!(probe_exit_code(0, 0, &v), 1, "missing citation is a content failure, never skipped");
+    }
+
+    #[test]
+    fn adapter_transport_error_yields_exit_3() {
+        // A REST transport failure with no content failure anywhere is
+        // INCOMPLETE — the run can never be read as either pass or fail.
+        let mut v = VerificationReport::default();
+        let outcome = crate::verification::CitationPairOutcome {
+            rest: AdapterOutcome::TransportError,
+            mcp: AdapterOutcome::Valid,
+            identity_matches: false,
+        };
+        v.record_outcome("tok", outcome);
+        assert_eq!(probe_exit_code(0, 0, &v), 3);
+        // ...but content failure still dominates simultaneous transport noise.
+        let mut v2 = v.clone();
+        v2.record_missing_citations();
+        assert_eq!(probe_exit_code(0, 0, &v2), 1);
+        // ...and leaks/parity breaks dominate too.
+        assert_eq!(probe_exit_code(1, 0, &v), 1);
+        assert_eq!(probe_exit_code(0, 1, &v), 1);
     }
 }

@@ -192,8 +192,11 @@ fn window_overlaps(
     from_epoch: Option<i64>,
     to_epoch: Option<i64>,
 ) -> bool {
-    if let Some(t) = to_epoch {
-        if valid_from_epoch > t {
+    // Calendar `to` is inclusive of the entire calendar day: a midnight
+    // epoch bounds the day it opens, so an entry starting at any time OF
+    // that day still overlaps the window. Overflow can never reject.
+    if let Some(end_excl) = to_epoch.and_then(|t| t.checked_add(86_400)) {
+        if valid_from_epoch >= end_excl {
             return false;
         }
     }
@@ -235,7 +238,9 @@ pub struct MemoryTimelineSnapshot {
     to_epoch: Option<i64>,
     limit: usize,
     caller_projects: Vec<String>,
-    facts: Vec<FactRow>,
+    /// Crate-visible for the materialization-bounds regression tests: how
+    /// many rows the seed actually loaded is the entire point of the test.
+    pub(crate) facts: Vec<FactRow>,
     eligible: HashMap<String, crate::store::RevisionMeta>,
     sql: truth::TruthSqlSnapshot,
     edge_snapshot: truth::EdgeSnapshot,
@@ -299,7 +304,7 @@ pub fn memory_timeline_snapshot(
     let (facts, component_edges, closure_artifacts) = if ids.is_empty() {
         (Vec::new(), Vec::new(), truth::ClosureArtifacts::complete())
     } else {
-        let closure = super::profile::load_slots(store, &ids, &foreign, &edge_snapshot, &eligible, scope)?;
+        let closure = super::profile::load_subject_slots(store, &ids, predicate.as_deref(), &foreign, &edge_snapshot, &eligible, scope)?;
         let artifacts = truth::ClosureArtifacts {
             completeness: closure.completeness,
             unloaded_neighbors: closure.unloaded_neighbors,
@@ -374,6 +379,36 @@ impl MemoryTimelineSnapshot {
             self.scans_after_sql,
         )?;
         let readout = &truth.readout;
+        // Scoped-overlay effective status (R1): in a scoped read the
+        // beliefs channel applies scoped dominance WITHOUT mutating row
+        // status, so a globally unscoped base row can survive pointwise
+        // resolution as "active" while a scoped overlay actually holds the
+        // slot's truth at this as_of. Rows the dominance filter dropped are
+        // re-classified here: overridden at the earliest winning overlay's
+        // opening when they genuinely reigned before it, skipped entirely
+        // when the overlay already dominated at their own start — they
+        // never held truth in this scope.
+        let active_belief_ids: HashSet<&str> = truth
+            .beliefs
+            .iter()
+            .map(|b| self.facts[b.fact_idx].fact_id.as_str())
+            .collect();
+        let mut overlay_winners: HashMap<(String, String, String), (String, i64)> = HashMap::new();
+        for b in &truth.beliefs {
+            let f = &self.facts[b.fact_idx];
+            if f.slot_cardinality != "single" {
+                continue;
+            }
+            let key = (f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone());
+            overlay_winners
+                .entry(key)
+                .and_modify(|cur| {
+                    if f.valid_from_epoch < cur.1 {
+                        *cur = (f.valid_from.clone(), f.valid_from_epoch);
+                    }
+                })
+                .or_insert((f.valid_from.clone(), f.valid_from_epoch));
+        }
         // Tombstone resurrection — strictly truth-native: a row collapsed
         // purely by pointwise non-participation emits the LAST HISTORICAL
         // REIGN the slot timeline recomputed for it (never write-time
@@ -416,11 +451,27 @@ impl MemoryTimelineSnapshot {
             }
             // Resurrected rows emit their canonical durable interval and
             // write-time status; everything else emits the resolved chain.
-            let (valid_from, valid_until, valid_from_epoch, valid_until_epoch, status) =
+            let (valid_from, mut valid_until, valid_from_epoch, mut valid_until_epoch, mut status) =
                 match resurrected.get(&fact.fact_id) {
                     Some((vf, vu, vfe, vue)) => (vf.clone(), vu.clone(), *vfe, *vue, "superseded".to_string()),
                     None => (fact.valid_from.clone(), fact.valid_until.clone(), fact.valid_from_epoch, fact.valid_until_epoch, fact.status.clone()),
                 };
+            if !self.scope.is_empty()
+                && fact.slot_cardinality == "single"
+                && matches!(status.as_str(), "active" | "conflicted")
+                && truth::valid_time_contains(fact, self.as_of_epoch)
+                && !active_belief_ids.contains(fact.fact_id.as_str())
+            {
+                let key = (fact.project.clone(), fact.subject_entity_id.clone(), fact.predicate.clone());
+                match overlay_winners.get(&key) {
+                    Some((winner_from, winner_from_epoch)) if valid_from_epoch < *winner_from_epoch => {
+                        status = "superseded".to_string();
+                        valid_until = Some(winner_from.clone());
+                        valid_until_epoch = Some(*winner_from_epoch);
+                    }
+                    _ => continue,
+                }
+            }
             // Zero-length rows are write-time authority/duplicate artifacts
             // that never represented a belief held over any interval — they
             // are not timeline entries.
@@ -574,7 +625,7 @@ pub fn memory_diff_snapshot(
                 .filter(|(_, meta)| !caller_projects.contains(&meta.project))
                 .map(|(id, _)| id)
                 .collect();
-            let closure = super::profile::load_slots(store, &subject_entity_ids, &foreign, &edge_snapshot, &union_eligible, scope)?;
+            let closure = super::profile::load_subject_slots(store, &subject_entity_ids, predicate.as_deref(), &foreign, &edge_snapshot, &union_eligible, scope)?;
             let artifacts = truth::ClosureArtifacts {
                 completeness: closure.completeness,
                 unloaded_neighbors: closure.unloaded_neighbors,
@@ -923,7 +974,33 @@ impl MemoryDiffSnapshot {
             let reason = if truth_until.readout.retractions.contains(&fact.fact_id) || until_status == "retracted" {
                 "retracted"
             } else if until_backing_empty {
-                "revoked_or_deleted"
+                // The backing disappeared at `until` — but WHY matters. A
+                // revision scheduled with effective_until expires naturally
+                // on the calendar, and a superseded revision is replaced by
+                // its successor: neither is a revocation or deletion. The
+                // since-eligible backing revisions classify the loss with
+                // zero extra SQL — both eligibility maps are already here.
+                let since_revs: Vec<&str> = backing
+                    .iter()
+                    .map(|(_, rev)| rev.as_str())
+                    .filter(|rev| self.eligible_since.contains_key(*rev))
+                    .collect();
+                let naturally_expired = |rev: &str| {
+                    self.eligible_since
+                        .get(rev)
+                        .and_then(|m| m.effective_until.as_deref())
+                        .is_some_and(|u| u <= self.until.as_str())
+                };
+                let superseded_in_until = |rev: &str| {
+                    self.eligible_until.values().any(|m| m.supersedes.as_deref() == Some(rev))
+                };
+                if !since_revs.is_empty() && since_revs.iter().all(|r| naturally_expired(r)) {
+                    "expired"
+                } else if !since_revs.is_empty() && since_revs.iter().all(|r| naturally_expired(r) || superseded_in_until(r)) {
+                    "superseded"
+                } else {
+                    "revoked_or_deleted"
+                }
             } else if until_status == "superseded" {
                 "superseded"
             } else {
