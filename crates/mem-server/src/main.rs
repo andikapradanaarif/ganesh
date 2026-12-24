@@ -838,7 +838,7 @@ pub(crate) async fn execute_search_pipeline(
                     })
                     .unwrap_or_else(|| "agent".to_string());
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let guard = lock_store(&state)?;
+                let guard = lock_store(state)?;
                 for hit in &r.passages {
                     if seen.insert(hit.revision.clone()) {
                         let recipient = recipient_project(&state.policy, key.as_deref(), input.active_project.as_deref())?;

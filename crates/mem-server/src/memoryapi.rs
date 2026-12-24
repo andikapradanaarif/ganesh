@@ -82,10 +82,15 @@ pub async fn timeline_handler(
     tokio::task::spawn_blocking(move || {
         let snapshot = {
             let guard = crate::lock_store(&state)?;
-            facts::verbs::memory_timeline_snapshot(
-                &guard, &projects, &req.subject, req.predicate.as_deref(), &req.scope,
-                req.from.as_deref(), req.to.as_deref(), &as_of, limit,
-            ).map_err(verb_error)?
+            facts::verbs::memory_timeline_snapshot(&guard, &projects, &facts::verbs::MemoryTimelineRequest {
+                subject: req.subject.clone(),
+                predicate: req.predicate.clone(),
+                scope: req.scope.clone(),
+                from: req.from.clone(),
+                to: req.to.clone(),
+                as_of: as_of.clone(),
+                limit,
+            }).map_err(verb_error)?
         };
         snapshot.resolve().map(Json).map_err(verb_error)
     }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "timeline worker failed"}))))?
@@ -131,9 +136,14 @@ pub async fn diff_handler(
     tokio::task::spawn_blocking(move || {
         let snapshot = {
             let guard = crate::lock_store(&state)?;
-            facts::verbs::memory_diff_snapshot(
-                &guard, &projects, &req.since, &until, req.subject.as_deref(), req.predicate.as_deref(), &req.scope, limit,
-            ).map_err(verb_error)?
+            facts::verbs::memory_diff_snapshot(&guard, &projects, &facts::verbs::MemoryDiffRequest {
+                since: req.since.clone(),
+                until: until.clone(),
+                subject: req.subject.clone(),
+                predicate: req.predicate.clone(),
+                scope: req.scope.clone(),
+                limit,
+            }).map_err(verb_error)?
         };
         snapshot.resolve().map(Json).map_err(verb_error)
     }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "diff worker failed"}))))?

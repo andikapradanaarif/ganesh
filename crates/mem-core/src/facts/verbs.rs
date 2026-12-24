@@ -250,17 +250,27 @@ pub struct MemoryTimelineSnapshot {
 /// resolution (canonical name or alias inside the caller projects), the
 /// complete logical slots of every matched entity with truth-affecting edge
 /// closure, plus the truth SQL snapshot. Zero resolution happens here.
+/// Timeline verb inputs — bundled exactly as `explain.rs` bundles
+/// `ExplainRequest`, keeping the snapshot arity flat.
+pub struct MemoryTimelineRequest {
+    pub subject: String,
+    pub predicate: Option<String>,
+    pub scope: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub as_of: String,
+    pub limit: usize,
+}
+
 pub fn memory_timeline_snapshot(
     store: &crate::store::Store,
     caller_projects: &[String],
-    subject: &str,
-    predicate: Option<&str>,
-    scope: &str,
-    from: Option<&str>,
-    to: Option<&str>,
-    as_of: &str,
-    limit: usize,
+    req: &MemoryTimelineRequest,
 ) -> Result<MemoryTimelineSnapshot, StoreError> {
+    let subject = req.subject.as_str();
+    let scope = req.scope.as_str();
+    let as_of = req.as_of.as_str();
+    let limit = req.limit;
     if subject.trim().is_empty() {
         return Err(invalid_fact("subject must be non-empty"));
     }
@@ -268,14 +278,14 @@ pub fn memory_timeline_snapshot(
         return Err(invalid_fact(format!("limit must be within 1..=200, got {limit}")));
     }
     let as_of_epoch = valid_date_or_err(as_of, "as_of")?;
-    let from_epoch = from.map(|f| valid_date_or_err(f, "from")).transpose()?;
-    let to_epoch = to.map(|t| valid_date_or_err(t, "to")).transpose()?;
+    let from_epoch = req.from.as_deref().map(|f| valid_date_or_err(f, "from")).transpose()?;
+    let to_epoch = req.to.as_deref().map(|t| valid_date_or_err(t, "to")).transpose()?;
     if let (Some(f), Some(t)) = (from_epoch, to_epoch) {
         if f > t {
             return Err(invalid_fact("from must be <= to"));
         }
     }
-    let predicate = predicate.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+    let predicate = req.predicate.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
     let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
     let entities = super::profile::load_entities(store, caller_projects, &[])?;
     let aliases = super::profile::load_aliases(store, caller_projects, &[])?;
@@ -371,7 +381,9 @@ impl MemoryTimelineSnapshot {
         // write-time status — the authoritative historical record the
         // write-time timeline maintenance guarantees. Rows the resolution
         // re-intervalled while participating keep the re-derived chain.
-        let mut resurrected: std::collections::HashMap<String, (String, Option<String>, i64, Option<i64>, String)> = std::collections::HashMap::new();
+        // (valid_from, valid_until, from_epoch, until_epoch, write-time status)
+        type DurableInterval = (String, Option<String>, i64, Option<i64>, String);
+        let mut resurrected: std::collections::HashMap<String, DurableInterval> = std::collections::HashMap::new();
         for fact in &self.facts {
             let collapsed = fact.valid_until_epoch == Some(fact.valid_from_epoch);
             if !collapsed {
@@ -496,16 +508,25 @@ pub struct MemoryDiffSnapshot {
 /// with a complete closure by construction — the same two load shapes
 /// `facts/search` and `facts/profile` already use, never a third resolver.
 #[allow(clippy::too_many_arguments)]
+/// Diff verb inputs — same bundling convention as the timeline verb.
+pub struct MemoryDiffRequest {
+    pub since: String,
+    pub until: String,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub scope: String,
+    pub limit: usize,
+}
+
 pub fn memory_diff_snapshot(
     store: &crate::store::Store,
     caller_projects: &[String],
-    since: &str,
-    until: &str,
-    subject: Option<&str>,
-    predicate: Option<&str>,
-    scope: &str,
-    limit: usize,
+    req: &MemoryDiffRequest,
 ) -> Result<MemoryDiffSnapshot, StoreError> {
+    let since = req.since.as_str();
+    let until = req.until.as_str();
+    let scope = req.scope.as_str();
+    let limit = req.limit;
     if !(1..=200).contains(&limit) {
         return Err(invalid_fact(format!("limit must be within 1..=200, got {limit}")));
     }
@@ -514,8 +535,8 @@ pub fn memory_diff_snapshot(
     if since_epoch > until_epoch {
         return Err(invalid_fact("since must be <= until"));
     }
-    let subject = subject.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let predicate = predicate.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+    let subject = req.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let predicate = req.predicate.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
     // Both eligibility maps are captured up front: grounding, visibility
     // and the citation-openability invariant are all evaluated against the
     // exact revision state of their own point in time.

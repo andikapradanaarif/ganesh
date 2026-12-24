@@ -3,7 +3,7 @@
 //! chronological fidelity, citation openability and deterministic bucketing.
 
 use super::*;
-use crate::facts::verbs::{memory_diff_snapshot, memory_timeline_snapshot};
+use crate::facts::verbs::{memory_diff_snapshot, memory_timeline_snapshot, MemoryDiffRequest, MemoryTimelineRequest};
 
 fn write(store: &mut Store, key: &str, object: &str, card: &str, valid_from: &str, sup: Vec<FactSupportInput>) -> String {
     upsert_fact(store, &spec(key, object, card, valid_from, sup)).unwrap().fact_id
@@ -13,15 +13,38 @@ fn write_full(store: &mut Store, s: &FactWriteSpec) -> String {
     upsert_fact(store, s).unwrap().fact_id
 }
 
-fn timeline(store: &Store, subject: &str, predicate: Option<&str>, scope: &str, from: Option<&str>, to: Option<&str>, as_of: &str, limit: usize) -> crate::facts::verbs::MemoryTimelineResponse {
-    memory_timeline_snapshot(store, &projects(), subject, predicate, scope, from, to, as_of, limit)
+fn treq(subject: &str, predicate: Option<&str>, scope: &str, from: Option<&str>, to: Option<&str>, as_of: &str, limit: usize) -> MemoryTimelineRequest {
+    MemoryTimelineRequest {
+        subject: subject.to_string(),
+        predicate: predicate.map(str::to_string),
+        scope: scope.to_string(),
+        from: from.map(str::to_string),
+        to: to.map(str::to_string),
+        as_of: as_of.to_string(),
+        limit,
+    }
+}
+
+fn dreq(since: &str, until: &str, subject: Option<&str>, predicate: Option<&str>, scope: &str, limit: usize) -> MemoryDiffRequest {
+    MemoryDiffRequest {
+        since: since.to_string(),
+        until: until.to_string(),
+        subject: subject.map(str::to_string),
+        predicate: predicate.map(str::to_string),
+        scope: scope.to_string(),
+        limit,
+    }
+}
+
+fn timeline(store: &Store, req: &MemoryTimelineRequest) -> crate::facts::verbs::MemoryTimelineResponse {
+    memory_timeline_snapshot(store, &projects(), req)
         .unwrap()
         .resolve()
         .unwrap()
 }
 
-fn diff(store: &Store, since: &str, until: &str, subject: Option<&str>, predicate: Option<&str>, scope: &str, limit: usize) -> crate::facts::verbs::MemoryDiffResponse {
-    memory_diff_snapshot(store, &projects(), since, until, subject, predicate, scope, limit)
+fn diff(store: &Store, req: &MemoryDiffRequest) -> crate::facts::verbs::MemoryDiffResponse {
+    memory_diff_snapshot(store, &projects(), req)
         .unwrap()
         .resolve()
         .unwrap()
@@ -49,7 +72,7 @@ fn timeline_chronological_history_across_supersession_conflict_and_episodes() {
     ep.fact_semantics = "episode".into();
     upsert_fact(&mut store, &ep).unwrap();
 
-    let out = timeline(&store, "Alice", None, "", None, None, "2026-03-01", 50);
+    let out = timeline(&store, &treq("Alice", None, "", None, None, "2026-03-01", 50));
     assert!(out.total_entries >= 4, "all rows present: {:?}", out.entries.iter().map(|e| (&e.predicate, &e.object, &e.status)).collect::<Vec<_>>());
     // Chronological ordering by valid_from.
     let epochs: Vec<&str> = out.entries.iter().map(|e| e.valid_from.as_str()).collect();
@@ -70,7 +93,7 @@ fn timeline_chronological_history_across_supersession_conflict_and_episodes() {
     // Every entry carries non-empty citations.
     assert!(out.entries.iter().all(|e| !e.citations.is_empty()), "grounded rows only");
     // Alias resolution reaches the same entity.
-    let aliased = timeline(&store, "Al", None, "", None, None, "2026-03-01", 50);
+    let aliased = timeline(&store, &treq("Al", None, "", None, None, "2026-03-01", 50));
     assert_eq!(aliased.total_entries, out.total_entries, "alias resolves the same entity");
 }
 
@@ -83,19 +106,19 @@ fn timeline_window_filtering_and_future_cutoff() {
     write(&mut store, "k-b", "Berlin", "single", "2026-03-01", vec![support(&pid, &text, "Alice lives in Berlin")]);
 
     // Window fully inside the Paris era: only Paris overlaps.
-    let jan = timeline(&store, "Alice", None, "", Some("2026-01-01"), Some("2026-01-31"), "2026-04-01", 50);
+    let jan = timeline(&store, &treq("Alice", None, "", Some("2026-01-01"), Some("2026-01-31"), "2026-04-01", 50));
     assert_eq!(jan.entries.len(), 1);
     assert_eq!(jan.entries[0].object, "Paris");
     // Window spanning the transition: both overlap.
-    let span = timeline(&store, "Alice", None, "", Some("2026-01-15"), Some("2026-03-15"), "2026-04-01", 50);
+    let span = timeline(&store, &treq("Alice", None, "", Some("2026-01-15"), Some("2026-03-15"), "2026-04-01", 50));
     assert_eq!(span.entries.len(), 2);
     // Window after Paris closed: only Berlin.
-    let late = timeline(&store, "Alice", None, "", Some("2026-03-01"), None, "2026-04-01", 50);
+    let late = timeline(&store, &treq("Alice", None, "", Some("2026-03-01"), None, "2026-04-01", 50));
     assert_eq!(late.entries.len(), 1);
     assert_eq!(late.entries[0].object, "Berlin");
     // as_of future cutoff: at 2026-02-01 the Berlin row (valid_from
     // 2026-03-01) is future evidence and never appears.
-    let early = timeline(&store, "Alice", None, "", None, None, "2026-02-01", 50);
+    let early = timeline(&store, &treq("Alice", None, "", None, None, "2026-02-01", 50));
     assert!(!early.entries.iter().any(|e| e.object == "Berlin"), "future rows invisible: {:?}", early.entries.iter().map(|e| &e.object).collect::<Vec<_>>());
     assert!(early.entries.iter().any(|e| e.object == "Paris"), "paris visible at early as_of");
 }
@@ -107,7 +130,7 @@ fn timeline_oracle_free_invisibility_of_foreign_revoked_retracted_and_wrong_scop
     imp(&mut base, entry("bv1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
     let (bpid, btext) = passage(&base, "bv1");
     write(&mut base, "k-p", "Paris", "single", "2026-01-01", vec![support(&bpid, &btext, "Alice lives in Paris")]);
-    let baseline = timeline(&base, "Alice", None, "", None, None, "2026-03-01", 50);
+    let baseline = timeline(&base, &treq("Alice", None, "", None, None, "2026-03-01", 50));
 
     // Poisoned: identical PLUS foreign-project, revoked, retracted and
     // wrong-scope rows on the same entity shape. The timeline must be
@@ -134,7 +157,7 @@ fn timeline_oracle_free_invisibility_of_foreign_revoked_retracted_and_wrong_scop
     crate::facts::feedback::submit_belief_feedback(
         &mut poisoned, "alpha", &retracted_id, "retract", None, None, vec![], vec![], "mistake", "tester",
     ).unwrap();
-    let probe = timeline(&poisoned, "Alice", None, "", None, None, "2026-03-01", 50);
+    let probe = timeline(&poisoned, &treq("Alice", None, "", None, None, "2026-03-01", 50));
     assert_eq!(probe, baseline, "foreign/revoked/retracted rows are oracle-free invisible\nprobe: {probe:?}\nbaseline: {baseline:?}");
 }
 
@@ -152,15 +175,15 @@ fn timeline_scope_lane_isolation() {
     upsert_fact(&mut store, &scoped).unwrap();
 
     // Broad read: both lanes visible, distinctly keyed.
-    let broad = timeline(&store, "Alice", None, "", None, None, "2026-03-01", 50);
+    let broad = timeline(&store, &treq("Alice", None, "", None, None, "2026-03-01", 50));
     assert!(broad.entries.iter().any(|e| e.object == "Paris" && e.scope.is_empty()));
     assert!(broad.entries.iter().any(|e| e.object == "Nice" && e.scope == "staging"), "broad reads surface scoped lanes: {:?}", broad.entries.iter().map(|e| (&e.object, &e.scope)).collect::<Vec<_>>());
     // Scoped production read: the staging lane is wrong-scope, never visible.
-    let prod = timeline(&store, "Alice", None, "production", None, None, "2026-03-01", 50);
+    let prod = timeline(&store, &treq("Alice", None, "production", None, None, "2026-03-01", 50));
     assert!(!prod.entries.iter().any(|e| e.object == "Nice"), "foreign-lane rows invisible in scoped reads");
     assert!(prod.entries.iter().any(|e| e.object == "Paris"), "global unscoped rows remain visible in scoped reads");
     // Scoped staging read: the staging lane visible alongside global rows.
-    let staging = timeline(&store, "Alice", None, "staging", None, None, "2026-03-01", 50);
+    let staging = timeline(&store, &treq("Alice", None, "staging", None, None, "2026-03-01", 50));
     assert!(staging.entries.iter().any(|e| e.object == "Nice"));
 }
 
@@ -180,23 +203,23 @@ fn timeline_predicate_filter_limit_and_truncation_determinism() {
     upsert_fact(&mut store, &ep2).unwrap();
 
     // Predicate filtering.
-    let filtered = timeline(&store, "Alice", Some("painted"), "", None, None, "2026-03-01", 50);
+    let filtered = timeline(&store, &treq("Alice", Some("painted"), "", None, None, "2026-03-01", 50));
     assert_eq!(filtered.entries.len(), 2);
     assert!(filtered.entries.iter().all(|e| e.predicate == "painted"));
     // Limit truncation: deterministic prefix, exact total.
-    let capped = timeline(&store, "Alice", None, "", None, None, "2026-03-01", 2);
+    let capped = timeline(&store, &treq("Alice", None, "", None, None, "2026-03-01", 2));
     assert_eq!(capped.total_entries, 3);
     assert!(capped.truncated);
     assert_eq!(capped.entries.len(), 2);
-    let full = timeline(&store, "Alice", None, "", None, None, "2026-03-01", 50);
+    let full = timeline(&store, &treq("Alice", None, "", None, None, "2026-03-01", 50));
     assert_eq!(capped.entries, full.entries[..2], "truncation is the deterministic chronological prefix");
     assert!(!full.truncated);
     // Validation: limit bounds and malformed inputs are store errors.
-    assert!(memory_timeline_snapshot(&store, &projects(), "Alice", None, "", None, None, "2026-03-01", 0).is_err());
-    assert!(memory_timeline_snapshot(&store, &projects(), "Alice", None, "", None, None, "2026-03-01", 201).is_err());
-    assert!(memory_timeline_snapshot(&store, &projects(), "  ", None, "", None, None, "2026-03-01", 50).is_err());
-    assert!(memory_timeline_snapshot(&store, &projects(), "Alice", None, "", Some("2026-02-30"), None, "2026-03-01", 50).is_err());
-    assert!(memory_timeline_snapshot(&store, &projects(), "Alice", None, "", Some("2026-03-01"), Some("2026-01-01"), "2026-03-01", 50).is_err(), "from > to rejected");
+    assert!(memory_timeline_snapshot(&store, &projects(), &treq("Alice", None, "", None, None, "2026-03-01", 0)).is_err());
+    assert!(memory_timeline_snapshot(&store, &projects(), &treq("Alice", None, "", None, None, "2026-03-01", 201)).is_err());
+    assert!(memory_timeline_snapshot(&store, &projects(), &treq("  ", None, "", None, None, "2026-03-01", 50)).is_err());
+    assert!(memory_timeline_snapshot(&store, &projects(), &treq("Alice", None, "", Some("2026-02-30"), None, "2026-03-01", 50)).is_err());
+    assert!(memory_timeline_snapshot(&store, &projects(), &treq("Alice", None, "", Some("2026-03-01"), Some("2026-01-01"), "2026-03-01", 50)).is_err(), "from > to rejected");
 }
 
 
@@ -231,7 +254,7 @@ fn timeline_measurement_projection_parity_for_legacy_merged_rows() {
     store.conn.execute("DELETE FROM facts WHERE fact_id = ?1", rusqlite::params![r2.fact_id]).unwrap();
     revoke(&store, "m1", "alpha").unwrap();
 
-    let out = timeline(&store, "Alice", Some("drew_power"), "", None, None, "2026-01-15", 50);
+    let out = timeline(&store, &treq("Alice", Some("drew_power"), "", None, None, "2026-01-15", 50));
     assert_eq!(out.entries.len(), 1, "one consolidated row: {:?}", out.entries.iter().map(|e| &e.object).collect::<Vec<_>>());
     assert_eq!(out.entries[0].object, "1 MW", "healed surviving measurement projects: {:?}", out.entries[0].object);
 }
@@ -242,7 +265,7 @@ fn diff_since_equals_until_is_empty() {
     imp(&mut store, entry("d0", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
     let (pid, text) = passage(&store, "d0");
     write(&mut store, "k-p", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
-    let out = diff(&store, "2026-03-01", "2026-03-01", None, None, "", 50);
+    let out = diff(&store, &dreq("2026-03-01", "2026-03-01", None, None, "", 50));
     assert_eq!(out.total_changes, 0);
     assert!(out.updated.is_empty() && out.added.is_empty() && out.removed.is_empty());
     assert!(!out.truncated);
@@ -257,10 +280,10 @@ fn diff_value_update_is_one_transition_not_add_remove() {
     write(&mut store, "k-b", "Berlin", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Berlin")]);
 
     // Before the Berlin write: nothing changed.
-    let quiet = diff(&store, "2026-01-15", "2026-01-20", None, None, "", 50);
+    let quiet = diff(&store, &dreq("2026-01-15", "2026-01-20", None, None, "", 50));
     assert_eq!(quiet.total_changes, 0, "no change inside one stable era: {quiet:?}");
     // Across the supersession: exactly one updated transition, empty buckets.
-    let out = diff(&store, "2026-01-15", "2026-03-01", None, None, "", 50);
+    let out = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
     assert_eq!(out.total_changes, 1, "{out:?}");
     assert_eq!(out.updated.len(), 1);
     assert!(out.added.is_empty() && out.removed.is_empty(), "the transition captures both sides: {out:?}");
@@ -278,7 +301,7 @@ fn diff_value_update_is_one_transition_not_add_remove() {
     ep.predicate = "painted".into();
     ep.fact_semantics = "episode".into();
     upsert_fact(&mut store, &ep).unwrap();
-    let out2 = diff(&store, "2026-01-15", "2026-03-01", None, None, "", 50);
+    let out2 = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
     assert_eq!(out2.added.len(), 1);
     assert_eq!(out2.added[0].predicate, "painted");
     assert_eq!(out2.added[0].removal_reason, None);
@@ -299,7 +322,7 @@ fn diff_conflict_opened_and_resolved_are_transitions() {
     write(&mut store, "k-m", "Madrid", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Madrid")]);
 
     // Conflict opening across the 02-01 epoch boundary is one transition.
-    let opened = diff(&store, "2026-01-20", "2026-02-15", None, None, "", 50);
+    let opened = diff(&store, &dreq("2026-01-20", "2026-02-15", None, None, "", 50));
     assert_eq!(opened.updated.len(), 1, "conflict opening is one transition: {opened:?}");
     let t = &opened.updated[0];
     assert_eq!(t.before.len(), 1, "one row before: {t:?}");
@@ -311,7 +334,7 @@ fn diff_conflict_opened_and_resolved_are_transitions() {
     // Resolution: a later epoch (Lyon at 03-01) closes the conflicted
     // interval — the conflict resolves into the new reign.
     write(&mut store, "k-l", "Lyon", "single", "2026-03-01", vec![support(&pid, &text, "Alice lives in Lyon")]);
-    let resolved = diff(&store, "2026-02-15", "2026-03-15", None, None, "", 50);
+    let resolved = diff(&store, &dreq("2026-02-15", "2026-03-15", None, None, "", 50));
     assert_eq!(resolved.updated.len(), 1, "conflict resolution is one transition: {resolved:?}");
     let t2 = &resolved.updated[0];
     assert_eq!(t2.before.len(), 2, "both conflicted rows before: {t2:?}");
@@ -340,7 +363,7 @@ fn diff_evidence_withdrawal_marks_before_side_and_never_emits_dead_citations() {
     let (epid, etext) = passage(&store, "e1");
     write(&mut store, "k-b", "Berlin", "single", "2026-02-01", vec![support(&epid, &etext, "Alice lives in Berlin")]);
 
-    let out = diff(&store, "2026-01-15", "2026-03-01", None, None, "", 50);
+    let out = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
     assert_eq!(out.updated.len(), 1, "the supersession transition: {out:?}");
     let t = &out.updated[0];
     assert_eq!(t.before.len(), 1);
@@ -360,9 +383,6 @@ fn diff_evidence_withdrawal_marks_before_side_and_never_emits_dead_citations() {
         // Recompute the openable set the way citation resolution does: the
         // evergreen revision is eligible, the windowed one is not.
         let mut s = std::collections::HashSet::new();
-        for (pid2, _) in [(&epid, "e1")] {
-            let _ = pid2;
-        }
         s.insert(crate::citation::token_for(&epid));
         s
     };
@@ -387,13 +407,13 @@ fn diff_revoked_evidence_erases_timelessly_and_never_leaks() {
         support(&pid2, &text2, "Alice lives in Paris"),
     ]);
     revoke(&store, "r1", "alpha").unwrap();
-    let out = diff(&store, "2026-01-15", "2026-03-01", None, None, "", 50);
+    let out = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
     assert_eq!(out.total_changes, 0, "no valid-time change inside the era: {out:?}");
     // The fact is still effective (grounded via r2) — and the diff of a
     // non-empty window where nothing changed is empty, so inspect the
     // timeline surface for the citation invariant instead: r1's token must
     // never appear.
-    let line = timeline(&store, "Alice", None, "", None, None, "2026-03-01", 50);
+    let line = timeline(&store, &treq("Alice", None, "", None, None, "2026-03-01", 50));
     let paris = line.entries.iter().find(|e| e.object == "Paris").expect("grounded via live evidence");
     let dead = crate::citation::token_for(&pid1);
     assert!(!paris.citations.contains(&dead), "revoked backing never emits a dead token: {:?}", paris.citations);
@@ -422,7 +442,7 @@ fn diff_superseded_and_expired_removal_reasons() {
         rusqlite::params![fid, crate::facts::unix_seconds_from_iso("2026-02-10").unwrap()],
     ).unwrap();
 
-    let out = diff(&store, "2026-01-15", "2026-03-01", None, None, "", 50);
+    let out = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
     // The membership row was present at since, naturally expired at until.
     let expired = out.removed.iter().find(|f| f.predicate == "member_of").expect("membership removal detected");
     assert_eq!(expired.removal_reason.as_deref(), Some("expired"), "{expired:?}");
@@ -459,7 +479,7 @@ fn diff_case_exact_scope_lanes_stay_distinct() {
     upper2.scope = "PROD".into();
     write_full(&mut store, &upper2);
 
-    let out = diff(&store, "2026-01-15", "2026-03-01", None, None, "", 50);
+    let out = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
     assert_eq!(out.updated.len(), 1, "exactly one lane transitioned: {out:?}");
     assert_eq!(out.updated[0].scope, "PROD", "the PROD lane, never the prod lane");
     assert_eq!(out.updated[0].before[0].object, "prod-us");
@@ -471,12 +491,12 @@ fn diff_case_exact_scope_lanes_stay_distinct() {
     // supersedes_in_scope rule), so both prod/PROD rows overlay into a
     // "prod" read: the transition fires there too, inside the single
     // overlay lane "".
-    let lane = diff(&store, "2026-01-15", "2026-03-01", None, None, "prod", 50);
+    let lane = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "prod", 50));
     assert_eq!(lane.updated.len(), 1, "overlay lane carries the transition: {lane:?}");
     assert_eq!(lane.updated[0].scope, "", "scoped reads compare inside the single overlay lane");
     // A genuinely foreign scope sees neither row: zero visibility, zero
     // changes — wrong-scope lanes never leak into scoped reads.
-    let foreign = diff(&store, "2026-01-15", "2026-03-01", None, None, "production", 50);
+    let foreign = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "production", 50));
     assert_eq!(foreign.total_changes, 0, "wrong-scope rows invisible in scoped reads: {foreign:?}");
 }
 
@@ -487,7 +507,7 @@ fn diff_oracle_free_foreign_invisibility() {
     imp(&mut base, entry("fb1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
     let (bpid, btext) = passage(&base, "fb1");
     write(&mut base, "k-p", "Paris", "single", "2026-01-01", vec![support(&bpid, &btext, "Alice lives in Paris")]);
-    let baseline = diff(&base, "2026-01-15", "2026-03-01", None, None, "", 50);
+    let baseline = diff(&base, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
 
     // Poisoned: identical PLUS an unshared foreign-project write. The
     // foreign project is invisible to the alpha credential — the diff must
@@ -503,18 +523,18 @@ fn diff_oracle_free_foreign_invisibility() {
     foreign_spec.subject = "Bob".into();
     upsert_fact(&mut poisoned, &foreign_spec).unwrap();
 
-    let probe = diff(&poisoned, "2026-01-15", "2026-03-01", None, None, "", 50);
+    let probe = diff(&poisoned, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
     assert_eq!(probe, baseline, "unshared foreign writes never leak into diffs\nprobe: {probe:?}\nbaseline: {baseline:?}");
 }
 
 #[test]
 fn diff_validation_rejects_malformed_input() {
     let (_d, store) = test_store();
-    assert!(memory_diff_snapshot(&store, &projects(), "not-a-date", "2026-03-01", None, None, "", 50).is_err());
-    assert!(memory_diff_snapshot(&store, &projects(), "2026-02-31", "2026-03-01", None, None, "", 50).is_err(), "invalid calendar date");
-    assert!(memory_diff_snapshot(&store, &projects(), "2026-03-01", "2026-01-01", None, None, "", 50).is_err(), "since > until");
-    assert!(memory_diff_snapshot(&store, &projects(), "2026-01-01", "2026-03-01", None, None, "", 0).is_err());
-    assert!(memory_diff_snapshot(&store, &projects(), "2026-01-01", "2026-03-01", None, None, "", 201).is_err());
+    assert!(memory_diff_snapshot(&store, &projects(), &dreq("not-a-date", "2026-03-01", None, None, "", 50)).is_err());
+    assert!(memory_diff_snapshot(&store, &projects(), &dreq("2026-02-31", "2026-03-01", None, None, "", 50)).is_err(), "invalid calendar date");
+    assert!(memory_diff_snapshot(&store, &projects(), &dreq("2026-03-01", "2026-01-01", None, None, "", 50)).is_err(), "since > until");
+    assert!(memory_diff_snapshot(&store, &projects(), &dreq("2026-01-01", "2026-03-01", None, None, "", 0)).is_err());
+    assert!(memory_diff_snapshot(&store, &projects(), &dreq("2026-01-01", "2026-03-01", None, None, "", 201)).is_err());
 }
 
 #[test]
@@ -536,16 +556,16 @@ fn diff_subject_and_predicate_filtering() {
     let mut berlin = spec("k-berlin", "Berlin", "single", "2026-02-01", vec![support(&pid2, &text2, "Alice lives in Berlin")]);
     berlin.valid_from = Some("2026-02-01".into());
     upsert_fact(&mut store, &berlin).unwrap();
-    let alice = diff(&store, "2026-01-15", "2026-03-01", Some("Alice"), None, "", 50);
+    let alice = diff(&store, &dreq("2026-01-15", "2026-03-01", Some("Alice"), None, "", 50));
     assert_eq!(alice.updated.len(), 1, "alice supersession captured: {alice:?}");
     let alice_subject = alice.updated[0].subject_entity_id.clone();
-    let bobdiff = diff(&store, "2026-01-15", "2026-03-01", Some("Bob"), None, "", 50);
+    let bobdiff = diff(&store, &dreq("2026-01-15", "2026-03-01", Some("Bob"), None, "", 50));
     assert_eq!(bobdiff.total_changes, 0, "alice's change never surfaces under bob: {bobdiff:?}");
     assert_ne!(alice_subject, bobdiff.updated.first().map(|t| t.subject_entity_id.clone()).unwrap_or_default());
     // Predicate filtering.
-    let pred = diff(&store, "2026-01-15", "2026-03-01", None, Some("lives_in"), "", 50);
+    let pred = diff(&store, &dreq("2026-01-15", "2026-03-01", None, Some("lives_in"), "", 50));
     assert!(pred.updated.iter().all(|t| t.predicate == "lives_in"));
     // Unknown subject: empty diff, never an error.
-    let nobody = diff(&store, "2026-01-15", "2026-03-01", Some("Nobody"), None, "", 50);
+    let nobody = diff(&store, &dreq("2026-01-15", "2026-03-01", Some("Nobody"), None, "", 50));
     assert_eq!(nobody.total_changes, 0);
 }

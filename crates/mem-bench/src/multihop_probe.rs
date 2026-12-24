@@ -186,15 +186,29 @@ fn support_json(passage_id: &str, text: &str, needle: &str) -> Value {
         "span_digest": mem_core::facts::sha256_span_prefix(&text.as_bytes()[start..end])})
 }
 
-fn fact_spec(key: &str, project: &str, scope: &str, subject: &str, predicate: &str, object: &str, object_entity: Option<&str>, valid_from: &str, supports: Vec<Value>) -> Value {
+/// Fact-write coordinates bundled into one struct: named fields keep the
+/// write sites readable and the constructor arity flat.
+struct FactSpec<'a> {
+    key: &'a str,
+    project: &'a str,
+    scope: &'a str,
+    subject: &'a str,
+    predicate: &'a str,
+    object: &'a str,
+    object_entity: Option<&'a str>,
+    valid_from: &'a str,
+    supports: Vec<Value>,
+}
+
+fn fact_spec(f: &FactSpec) -> Value {
     json!({
-        "idempotency_key": key, "project": project, "scope": scope,
-        "subject": subject, "subject_aliases": [], "entity_kind": "person",
-        "predicate": predicate, "object_text": object,
-        "object_entity": object_entity, "object_entity_aliases": [],
-        "slot_cardinality": "multi", "valid_from": valid_from, "authority": 0,
+        "idempotency_key": f.key, "project": f.project, "scope": f.scope,
+        "subject": f.subject, "subject_aliases": [], "entity_kind": "person",
+        "predicate": f.predicate, "object_text": f.object,
+        "object_entity": f.object_entity, "object_entity_aliases": [],
+        "slot_cardinality": "multi", "valid_from": f.valid_from, "authority": 0,
         "extractor_id": "multihop-probe", "tags": [], "fact_semantics": "",
-        "supports": supports, "support_groups": []
+        "supports": f.supports, "support_groups": []
     })
 }
 
@@ -328,34 +342,62 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     for sc in &scenarios {
         let (bp, bt) = revision_passage(&rest, "key-alpha", &format!("r-bridge-{}", sc.id));
         bridge_pid.insert(sc.id.clone(), bp.clone());
-        write_fact(&rest, "key-alpha", fact_spec(
-            &format!("fact-object-{}", sc.id), "alpha", "", &sc.group, &sc.object_predicate, &sc.object_text, Some(&sc.object_text), "2025-01-01",
-            vec![support_json(&bp, &bt, &sc.bridge_needle)],
-        ));
+        write_fact(&rest, "key-alpha", fact_spec(&FactSpec {
+            key: &format!("fact-object-{}", sc.id),
+            project: "alpha",
+            scope: "",
+            subject: &sc.group,
+            predicate: &sc.object_predicate,
+            object: &sc.object_text,
+            object_entity: Some(&sc.object_text),
+            valid_from: "2025-01-01",
+            supports: vec![support_json(&bp, &bt, &sc.bridge_needle)],
+        }));
         let (dp, dt) = revision_passage(&rest, "key-alpha", &format!("r-direct-{}", sc.id));
         direct_pid.insert(sc.id.clone(), dp.clone());
-        write_fact(&rest, "key-alpha", fact_spec(
-            &format!("fact-link-{}", sc.id), "alpha", "", &sc.person, &sc.link_predicate, &sc.group, Some(&sc.group), "2025-01-01",
-            vec![support_json(&dp, &dt, &sc.link_needle)],
-        ));
+        write_fact(&rest, "key-alpha", fact_spec(&FactSpec {
+            key: &format!("fact-link-{}", sc.id),
+            project: "alpha",
+            scope: "",
+            subject: &sc.person,
+            predicate: &sc.link_predicate,
+            object: &sc.group,
+            object_entity: Some(&sc.group),
+            valid_from: "2025-01-01",
+            supports: vec![support_json(&dp, &dt, &sc.link_needle)],
+        }));
     }
     // Negative controls: object facts identical; the LINK is the poisoned variable.
     for nc in &ncs {
         let (bp, bt) = revision_passage(&rest, "key-alpha", &format!("r-bridge-{}", nc.id));
         bridge_pid.insert(nc.id.to_string(), bp.clone());
-        write_fact(&rest, "key-alpha", fact_spec(
-            &format!("fact-object-{}", nc.id), "alpha", "", nc.group, "won_award", nc.prize, Some(nc.prize), "2025-01-01",
-            vec![support_json(&bp, &bt, &format!("The {} earned the {} {}", nc.group, nc.year, nc.prize))],
-        ));
+        write_fact(&rest, "key-alpha", fact_spec(&FactSpec {
+            key: &format!("fact-object-{}", nc.id),
+            project: "alpha",
+            scope: "",
+            subject: nc.group,
+            predicate: "won_award",
+            object: nc.prize,
+            object_entity: Some(nc.prize),
+            valid_from: "2025-01-01",
+            supports: vec![support_json(&bp, &bt, &format!("The {} earned the {} {}", nc.group, nc.year, nc.prize))],
+        }));
         let direct_key = if nc.id == "nc-foreign" { "key-beta" } else { "key-alpha" };
         let (dp, dt) = revision_passage(&rest, direct_key, &format!("r-direct-{}", nc.id));
         direct_pid.insert(nc.id.to_string(), dp.clone());
         match nc.id {
             "nc-revoked" => {
-                let receipt = write_fact(&rest, "key-alpha", fact_spec(
-                    "fact-link-nc-revoked", "alpha", "", nc.person, "member_of", nc.group, Some(nc.group), "2025-01-01",
-                    vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
-                ));
+                let receipt = write_fact(&rest, "key-alpha", fact_spec(&FactSpec {
+            key: "fact-link-nc-revoked",
+            project: "alpha",
+            scope: "",
+            subject: nc.person,
+            predicate: "member_of",
+            object: nc.group,
+            object_entity: Some(nc.group),
+            valid_from: "2025-01-01",
+            supports: vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
+        }));
                 // Retract the linking belief through the owner feedback channel.
                 let fid = receipt["fact_id"].as_str().expect("fact id in receipt");
                 let (st, body) = post(&rest, "key-alpha", "/v1/feedback", json!({
@@ -364,22 +406,43 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
                 assert_eq!(st, 200, "retraction accepted: {body}");
             }
             "nc-foreign" => {
-                write_fact(&rest, "key-beta", fact_spec(
-                    "fact-link-nc-foreign", "beta", "", nc.person, "member_of", nc.group, Some(nc.group), "2025-01-01",
-                    vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
-                ));
+                write_fact(&rest, "key-beta", fact_spec(&FactSpec {
+            key: "fact-link-nc-foreign",
+            project: "beta",
+            scope: "",
+            subject: nc.person,
+            predicate: "member_of",
+            object: nc.group,
+            object_entity: Some(nc.group),
+            valid_from: "2025-01-01",
+            supports: vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
+        }));
             }
             "nc-scope" => {
-                write_fact(&rest, "key-alpha", fact_spec(
-                    "fact-link-nc-scope", "alpha", "staging", nc.person, "member_of", nc.group, Some(nc.group), "2025-01-01",
-                    vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
-                ));
+                write_fact(&rest, "key-alpha", fact_spec(&FactSpec {
+            key: "fact-link-nc-scope",
+            project: "alpha",
+            scope: "staging",
+            subject: nc.person,
+            predicate: "member_of",
+            object: nc.group,
+            object_entity: Some(nc.group),
+            valid_from: "2025-01-01",
+            supports: vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
+        }));
             }
             "nc-future" => {
-                write_fact(&rest, "key-alpha", fact_spec(
-                    "fact-link-nc-future", "alpha", "", nc.person, "member_of", nc.group, Some(nc.group), "2030-01-01",
-                    vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
-                ));
+                write_fact(&rest, "key-alpha", fact_spec(&FactSpec {
+            key: "fact-link-nc-future",
+            project: "alpha",
+            scope: "",
+            subject: nc.person,
+            predicate: "member_of",
+            object: nc.group,
+            object_entity: Some(nc.group),
+            valid_from: "2030-01-01",
+            supports: vec![support_json(&dp, &dt, &format!("{} plays {} with the {}", nc.person, nc.instrument, nc.group))],
+        }));
             }
             _ => unreachable!(),
         }
