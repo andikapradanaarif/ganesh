@@ -12,6 +12,12 @@ use crate::store::{Store, StoreError};
 use super::alerts::AlertPairCapture;
 use super::*;
 
+/// Truth-recomputed last historical reign of one singleton row:
+/// (reign-open display, reign-open epoch, reign-close display, reign-close
+/// epoch). Aliased because the tuple shape is inherently composite — the
+/// four components of one closed interval.
+pub type SingletonHistoricalReigns = HashMap<String, (String, i64, Option<String>, Option<i64>)>;
+
 /// Typed internal vocabulary for durable belief statuses. The string wire
 /// form is frozen — `as_str` is bit-identical to the historical literals and
 /// `parse` is its exact inverse for these seven values — so truth resolution
@@ -550,6 +556,13 @@ pub(crate) struct ResolvedTruth {
     /// before any edge correction collapses windows — keyed by fact_id with
     /// the exact epoch the successor opened.
     pub singleton_superseded_at: HashMap<String, i64>,
+    /// Truth-recomputed last historical reign per pointwise-collapsed
+    /// singleton row — the exact map the projection captured, moved here
+    /// with the same hand-off discipline as `singleton_superseded_at`.
+    pub singleton_historical_reigns: SingletonHistoricalReigns,
+    /// Truth-recomputed succession provenance per singleton row — same
+    /// hand-off discipline as the reigns map.
+    pub singleton_recomputed_predecessors: HashMap<String, Option<String>>,
     /// Resolution observability: surfaced by the explain diagnostics and
     /// asserted by the deterministic scale and work-counter regression tests.
     pub completeness: ResolutionCompleteness,
@@ -759,6 +772,8 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
     // cloning it: resolution is its single consumer hand-off point, and the
     // readout never reads it again.
     let singleton_superseded_at = std::mem::take(&mut readout.singleton_superseded_at);
+    let singleton_historical_reigns = std::mem::take(&mut readout.singleton_historical_reigns);
+    let singleton_recomputed_predecessors = std::mem::take(&mut readout.singleton_recomputed_predecessors);
     Ok(ResolvedTruth {
         beliefs,
         readout,
@@ -768,6 +783,8 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         edge_contradicted_facts: application.contradicted,
         recheck_causes: application.recheck_causes,
         singleton_superseded_at,
+        singleton_historical_reigns,
+        singleton_recomputed_predecessors,
         completeness: closure_completeness
             .merge(if application.non_convergent {
                 ResolutionCompleteness::NonConvergent
@@ -967,6 +984,8 @@ pub(crate) fn recompute_singleton_slot(
     eligible_map: &HashMap<String, Vec<EligibleAssertion<'_>>>,
     as_of_epoch: i64,
     superseded_at: &mut HashMap<String, i64>,
+    historical_reigns: &mut SingletonHistoricalReigns,
+    recomputed_predecessors: &mut HashMap<String, Option<String>>,
 ) -> SingletonTimelineWork {
     // (epoch, authority, object_key, fact_id, valid_from display string)
     let mut entries: Vec<(i64, i64, String, String, String)> = Vec::new();
@@ -1105,6 +1124,28 @@ pub(crate) fn recompute_singleton_slot(
                 if let Some(succ_epoch) = intervals[last_part].until_epoch {
                     superseded_at.insert(fact.fact_id.clone(), succ_epoch);
                 }
+                // The collapsed row's truth-recomputed last reign: walk back
+                // consecutive non-conflicted participations exactly like the
+                // containment chain below, anchored on the row's last
+                // participation at or before as_of — never a future reign.
+                let mut first_pos = cut - 1;
+                while first_pos > 0
+                    && parts[first_pos - 1] == parts[first_pos] - 1
+                    && !conflicted[parts[first_pos]]
+                    && !conflicted[parts[first_pos] - 1]
+                {
+                    first_pos -= 1;
+                }
+                let first = parts[first_pos];
+                historical_reigns.insert(fact.fact_id.clone(), (
+                    intervals[first].valid_from.clone(),
+                    intervals[first].epoch,
+                    intervals[last_part].until_valid_from.clone(),
+                    intervals[last_part].until_epoch,
+                ));
+                recomputed_predecessors.insert(fact.fact_id.clone(),
+                    (first > 0 && intervals[first - 1].winners.len() == 1)
+                        .then(|| intervals[first - 1].winners[0].1.clone()));
             }
             collapse(fact);
             continue;
@@ -1117,6 +1158,28 @@ pub(crate) fn recompute_singleton_slot(
                 if let Some(succ_epoch) = intervals[last_part].until_epoch {
                     superseded_at.insert(fact.fact_id.clone(), succ_epoch);
                 }
+                // The collapsed row's truth-recomputed last reign: walk back
+                // consecutive non-conflicted participations exactly like the
+                // containment chain below, anchored on the row's last
+                // participation at or before as_of — never a future reign.
+                let mut first_pos = cut - 1;
+                while first_pos > 0
+                    && parts[first_pos - 1] == parts[first_pos] - 1
+                    && !conflicted[parts[first_pos]]
+                    && !conflicted[parts[first_pos] - 1]
+                {
+                    first_pos -= 1;
+                }
+                let first = parts[first_pos];
+                historical_reigns.insert(fact.fact_id.clone(), (
+                    intervals[first].valid_from.clone(),
+                    intervals[first].epoch,
+                    intervals[last_part].until_valid_from.clone(),
+                    intervals[last_part].until_epoch,
+                ));
+                recomputed_predecessors.insert(fact.fact_id.clone(),
+                    (first > 0 && intervals[first - 1].winners.len() == 1)
+                        .then(|| intervals[first - 1].winners[0].1.clone()));
             }
             collapse(fact);
             continue;
@@ -1144,6 +1207,9 @@ pub(crate) fn recompute_singleton_slot(
         }
         let first = parts[first_pos];
         let last = parts[last_pos];
+        recomputed_predecessors.insert(fact.fact_id.clone(),
+            (first > 0 && intervals[first - 1].winners.len() == 1)
+                .then(|| intervals[first - 1].winners[0].1.clone()));
         fact.valid_from = intervals[first].valid_from.clone();
         fact.valid_from_epoch = intervals[first].epoch;
         fact.valid_until = intervals[last].until_valid_from.clone();
@@ -1365,7 +1431,7 @@ fn projection_from_snapshot(
         for &member in &members {
             slot_participants.insert(facts[member].fact_id.clone());
         }
-        let work = recompute_singleton_slot(facts, &members, &eligible_map, as_of_epoch, &mut readout.singleton_superseded_at);
+        let work = recompute_singleton_slot(facts, &members, &eligible_map, as_of_epoch, &mut readout.singleton_superseded_at, &mut readout.singleton_historical_reigns, &mut readout.singleton_recomputed_predecessors);
         counters.timeline_intervals_built += work.intervals_built;
         counters.timeline_winner_entries += work.winner_entries;
         counters.timeline_participation_lookups += work.participation_lookups;
@@ -1547,6 +1613,22 @@ pub(crate) struct AssertionReadout {
     /// `valid_until_epoch` — so a historical read's temporal diagnosis never
     /// depends on what other rows happen to be materialized in the closure.
     pub singleton_superseded_at: HashMap<String, i64>,
+    /// Truth-recomputed last historical reign of each singleton row
+    /// collapsed by pointwise non-participation at this as_of: fact_id ->
+    /// (reign-open display, reign-open epoch, reign-close display,
+    /// reign-close epoch). The close is the slot successor's opening in the
+    /// recomputed timeline — NEVER a write-time column — so a revoked
+    /// intermediate successor can never leak its dates into earlier reigns,
+    /// and a `corrects`-suppressed row simply has no entry here.
+    pub singleton_historical_reigns: SingletonHistoricalReigns,
+    /// Truth-recomputed succession provenance: for every singleton row
+    /// participating in (or collapsed out of) the recomputed chain, the
+    /// winner of the interval immediately before its reign opened — the
+    /// fact it truth-natively superseded — or None when its reign opens the
+    /// chain or the predecessor interval has no single winner. NEVER the
+    /// write-time column: a revoked intermediate successor leaves no
+    /// interval in the recomputed chain, so it can never be named here.
+    pub singleton_recomputed_predecessors: HashMap<String, Option<String>>,
     pub facts: HashMap<String, FactAssertionProjection>,
     /// Owner retracted fact ids, loaded BEFORE projection so withdrawn
     /// beliefs never participate as winners, premises or alert endpoints.

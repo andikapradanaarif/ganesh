@@ -569,3 +569,107 @@ fn diff_subject_and_predicate_filtering() {
     let nobody = diff(&store, &dreq("2026-01-15", "2026-03-01", Some("Nobody"), None, "", 50));
     assert_eq!(nobody.total_changes, 0);
 }
+
+#[test]
+fn timeline_edge_closure_never_leaks_other_entities_facts() {
+    // Alice's fact depends on Bob's and contradicts Carol's: the edge
+    // closure loads Bob's and Carol's rows as TRUTH INPUTS, but the
+    // timeline is the requested subject's history — never the closure's.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ec1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (apid, atext) = passage(&store, "ec1");
+    let alice = write(&mut store, "k-alice", "Paris", "single", "2026-01-01", vec![support(&apid, &atext, "Alice lives in Paris")]);
+    imp(&mut store, entry("ec2", "a", "alpha", "2026-01-01"), "Bob lives in Rome.");
+    let (bpid, btext) = passage(&store, "ec2");
+    let bob = write_full(&mut store, &spec_full("k-bob", "Bob", "lives_in", "Rome", "single", "2026-01-01", vec![support(&bpid, &btext, "Bob lives in Rome")]));
+    imp(&mut store, entry("ec3", "a", "alpha", "2026-01-01"), "Carol lives in Lyon.");
+    let (cpid, ctext) = passage(&store, "ec3");
+    let carol = write_full(&mut store, &spec_full("k-carol", "Carol", "lives_in", "Lyon", "single", "2026-01-01", vec![support(&cpid, &ctext, "Carol lives in Lyon")]));
+    edge(&mut store, &alice, &bob, "depends_on");
+    edge(&mut store, &alice, &carol, "contradicts");
+
+    let out = timeline(&store, &treq("Alice", None, "", None, None, "2026-03-01", 50));
+    assert!(out.total_entries >= 1, "alice rows present");
+    assert!(out.entries.iter().all(|e| e.subject == "Alice"),
+        "only alice rows: {:?}", out.entries.iter().map(|e| (&e.subject, &e.object)).collect::<Vec<_>>());
+    assert!(!out.entries.iter().any(|e| e.object == "Rome" || e.object == "Lyon"),
+        "zero bob/carol rows: {:?}", out.entries.iter().map(|e| (&e.subject, &e.object, &e.status)).collect::<Vec<_>>());
+}
+
+#[test]
+fn timeline_corrected_fact_never_resurfaces() {
+    // A fact under an effective incoming corrects edge is an owner-corrected
+    // belief — not a historical reign. It must never resurface in the
+    // timeline, least of all as "active" with a resurrected open interval.
+    let (_d, mut store) = test_store();
+    let target = write_grounded(&mut store, "cf1", "kcf1", "Bob", "lives_in", "Rome", "single", "2026-01-01", "2026-01-01");
+    let corrector = write_grounded(&mut store, "cf2", "kcf2", "Bob", "works_at", "Globex", "single", "2026-01-01", "2026-01-01");
+    edge(&mut store, &corrector, &target, "corrects");
+
+    let out = timeline(&store, &treq("Bob", None, "", None, None, "2026-02-01", 50));
+    assert!(!out.entries.iter().any(|e| e.object == "Rome"),
+        "corrected fact never resurfaces: {:?}", out.entries.iter().map(|e| (&e.object, &e.status)).collect::<Vec<_>>());
+    assert!(!out.entries.iter().any(|e| e.object == "Rome" && e.status == "active"),
+        "never as active: {:?}", out.entries.iter().map(|e| (&e.object, &e.status)).collect::<Vec<_>>());
+    // Control: the corrector row itself is ordinary timeline content.
+    assert!(out.entries.iter().any(|e| e.object == "Globex"), "corrector visible: {:?}", out.entries.iter().map(|e| (&e.object, &e.status)).collect::<Vec<_>>());
+}
+
+#[test]
+fn timeline_revoked_middle_successor_is_oracle_free_invisible() {
+    // Paris (Jan) -> Berlin (Feb, evidence revoked) -> Rome (Mar), read at
+    // Apr: the recomputed reigns must be byte-identical to a control store
+    // where Berlin never existed. In particular Paris's reign closes at
+    // Rome's opening (2026-03-01) — never at the revoked intermediate
+    // successor's write-time date (2026-02-01).
+    let build = |revoke_berlin: bool| {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("rm1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (pid1, text1) = passage(&store, "rm1");
+        write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid1, &text1, "Alice lives in Paris")]);
+        if revoke_berlin {
+            imp(&mut store, entry("rm2", "a", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+            let (pid2, text2) = passage(&store, "rm2");
+            write(&mut store, "k-berlin", "Berlin", "single", "2026-02-01", vec![support(&pid2, &text2, "Alice lives in Berlin")]);
+        }
+        imp(&mut store, entry("rm3", "a", "alpha", "2026-03-01"), "Alice lives in Rome.");
+        let (pid3, text3) = passage(&store, "rm3");
+        write(&mut store, "k-rome", "Rome", "single", "2026-03-01", vec![support(&pid3, &text3, "Alice lives in Rome")]);
+        if revoke_berlin {
+            revoke(&store, "rm2", "alpha").unwrap();
+        }
+        (store, _d)
+    };
+    let (control, _dc) = build(false);
+    let (poisoned, _dp) = build(true);
+    let control_out = timeline(&control, &treq("Alice", None, "", None, None, "2026-04-01", 50));
+    let poisoned_out = timeline(&poisoned, &treq("Alice", None, "", None, None, "2026-04-01", 50));
+    assert_eq!(poisoned_out, control_out,
+        "revoked intermediate successor is oracle-free invisible\npoisoned: {poisoned_out:?}\ncontrol: {control_out:?}");
+    let paris = poisoned_out.entries.iter().find(|e| e.object == "Paris").expect("paris reign present");
+    assert_eq!(paris.valid_until.as_deref(), Some("2026-03-01"),
+        "paris closes at rome's opening, never the revoked successor's date: {paris:?}");
+    assert!(!poisoned_out.entries.iter().any(|e| e.object == "Berlin"), "berlin invisible");
+}
+
+#[test]
+fn diff_multi_cardinality_in_place_transition_surfaces_in_updated() {
+    // A multi-cardinality fact whose singleton premise is superseded across
+    // the window degrades active -> stale_dependency in place: same durable
+    // row, changed truth. The diff must surface it in `updated` with the
+    // before/after pair even though no slot succession occurred.
+    let (_d, mut store) = test_store();
+    let premise_v1 = write_grounded(&mut store, "mt1", "kmt1", "Company", "allows", "remote work", "single", "2026-01-01", "2026-01-01");
+    let dependent = write_grounded(&mut store, "mt2", "kmt2", "Company", "recommends", "hiring remote workers", "multi", "2026-01-05", "2026-01-05");
+    edge(&mut store, &dependent, &premise_v1, "depends_on");
+    let _premise_v2 = write_grounded(&mut store, "mt3", "kmt3", "Company", "allows", "office only", "single", "2026-02-01", "2026-02-01");
+
+    let out = diff(&store, &dreq("2026-01-15", "2026-03-01", None, None, "", 50));
+    let transition = out.updated.iter().find(|t| t.predicate == "recommends")
+        .unwrap_or_else(|| panic!("multi in-place transition surfaced in updated: {:?}", out.updated.iter().map(|t| (&t.predicate, &t.before[0].status, &t.after[0].status)).collect::<Vec<_>>()));
+    assert_eq!(transition.before.len(), 1);
+    assert_eq!(transition.after.len(), 1);
+    assert_eq!(transition.before[0].status, "active", "before: {:?}", transition.before[0]);
+    assert_eq!(transition.after[0].status, "stale_dependency", "after: {:?}", transition.after[0]);
+    assert!(out.total_changes >= 1, "counted: {}", out.total_changes);
+}

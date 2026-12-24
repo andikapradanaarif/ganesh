@@ -228,7 +228,7 @@ pub struct MemoryTimelineSnapshot {
     subject: String,
     predicate: Option<String>,
     scope: String,
-    pristine: Vec<FactRow>,
+
     as_of: String,
     as_of_epoch: i64,
     from_epoch: Option<i64>,
@@ -243,7 +243,7 @@ pub struct MemoryTimelineSnapshot {
     closure_artifacts: truth::ClosureArtifacts,
     scans_after_sql: usize,
     names: HashMap<String, String>,
-    matched_entities: usize,
+    subject_entity_ids: HashSet<String>,
 }
 
 /// Capture the timeline inputs under the store lock: subject entity
@@ -319,12 +319,10 @@ pub fn memory_timeline_snapshot(
     names_needed.sort();
     names_needed.dedup();
     let names = super::query::entity_names(store, &names_needed)?;
-    let pristine = facts.clone();
     Ok(MemoryTimelineSnapshot {
         subject: subject.to_string(),
         predicate,
         scope: scope.to_string(),
-        pristine,
         as_of: as_of.to_string(),
         as_of_epoch,
         from_epoch,
@@ -339,7 +337,7 @@ pub fn memory_timeline_snapshot(
         closure_artifacts,
         scans_after_sql,
         names,
-        matched_entities: ids.len(),
+        subject_entity_ids: ids,
     })
 }
 
@@ -357,7 +355,7 @@ impl MemoryTimelineSnapshot {
             truncated: false,
             entries: vec![],
         };
-        if self.matched_entities == 0 {
+        if self.subject_entity_ids.is_empty() {
             return Ok(empty(&self.subject, &self.as_of, &self.scope));
         }
         let component_eligible = truth::EligibleEdgeSnapshot::from_component(
@@ -376,34 +374,33 @@ impl MemoryTimelineSnapshot {
             self.scans_after_sql,
         )?;
         let readout = &truth.readout;
-        // Tombstone resurrection: rows collapsed purely by pointwise
-        // non-participation regain their canonical durable interval and
-        // write-time status — the authoritative historical record the
-        // write-time timeline maintenance guarantees. Rows the resolution
+        // Tombstone resurrection — strictly truth-native: a row collapsed
+        // purely by pointwise non-participation emits the LAST HISTORICAL
+        // REIGN the slot timeline recomputed for it (never write-time
+        // columns, so revoked intermediate successors cannot leak their
+        // dates into earlier reigns) with status "superseded". Rows under an
+        // effective `corrects` edge are owner-corrected beliefs, not
+        // historical reigns: they never resurface. Rows the resolution
         // re-intervalled while participating keep the re-derived chain.
-        // (valid_from, valid_until, from_epoch, until_epoch, write-time status)
-        type DurableInterval = (String, Option<String>, i64, Option<i64>, String);
-        let mut resurrected: std::collections::HashMap<String, DurableInterval> = std::collections::HashMap::new();
+        let mut resurrected: std::collections::HashMap<String, (String, Option<String>, i64, Option<i64>)> = std::collections::HashMap::new();
         for fact in &self.facts {
             let collapsed = fact.valid_until_epoch == Some(fact.valid_from_epoch);
-            if !collapsed {
+            if !collapsed || truth.corrected_facts.contains(&fact.fact_id) {
                 continue;
             }
-            let Some(pristine) = self.pristine.iter().find(|p| p.fact_id == fact.fact_id) else { continue };
-            let pristine_real_interval = pristine.valid_until_epoch != Some(pristine.valid_from_epoch);
-            if pristine_real_interval {
-                resurrected.insert(fact.fact_id.clone(), (
-                    pristine.valid_from.clone(),
-                    pristine.valid_until.clone(),
-                    pristine.valid_from_epoch,
-                    pristine.valid_until_epoch,
-                    pristine.status.clone(),
-                ));
+            if let Some((vf, vfe, vu, vue)) = truth.singleton_historical_reigns.get(&fact.fact_id) {
+                resurrected.insert(fact.fact_id.clone(), (vf.clone(), vu.clone(), *vfe, *vue));
             }
         }
         let predicate_filter = self.predicate.as_deref();
         let mut entries: Vec<(i64, TimelineEntry)> = Vec::new();
         for fact in &self.facts {
+            // Edge closure loads OTHER entities' facts as truth inputs
+            // (corrections, premises, contradiction endpoints) — they shape
+            // resolution but are never this subject's timeline entries.
+            if !self.subject_entity_ids.contains(&fact.subject_entity_id) {
+                continue;
+            }
             if let Some(p) = predicate_filter {
                 if fact.predicate != p {
                     continue;
@@ -421,7 +418,7 @@ impl MemoryTimelineSnapshot {
             // write-time status; everything else emits the resolved chain.
             let (valid_from, valid_until, valid_from_epoch, valid_until_epoch, status) =
                 match resurrected.get(&fact.fact_id) {
-                    Some((vf, vu, vfe, vue, st)) => (vf.clone(), vu.clone(), *vfe, *vue, st.clone()),
+                    Some((vf, vu, vfe, vue)) => (vf.clone(), vu.clone(), *vfe, *vue, "superseded".to_string()),
                     None => (fact.valid_from.clone(), fact.valid_until.clone(), fact.valid_from_epoch, fact.valid_until_epoch, fact.status.clone()),
                 };
             // Zero-length rows are write-time authority/duplicate artifacts
@@ -435,6 +432,17 @@ impl MemoryTimelineSnapshot {
                 continue;
             }
             let subject_name = self.names.get(&fact.subject_entity_id).cloned().unwrap_or_default();
+            // Succession provenance is truth-native for singleton rows: the
+            // write-time column can name a row this read must treat as never
+            // having existed (a revoked intermediate successor). The
+            // recomputed chain never contains such rows, so its predecessor
+            // answer is the oracle-free one. Rows outside singleton
+            // recompute (multi/episode) keep the write-time column — slot
+            // succession never applies to them.
+            let supersedes_fact_id = match truth.singleton_recomputed_predecessors.get(&fact.fact_id) {
+                Some(recomputed) => recomputed.clone(),
+                None => fact.supersedes_fact_id.clone(),
+            };
             entries.push((
                 valid_from_epoch,
                 TimelineEntry {
@@ -451,7 +459,7 @@ impl MemoryTimelineSnapshot {
                     valid_until,
                     scope: fact.scope.clone(),
                     citations,
-                    supersedes_fact_id: fact.supersedes_fact_id.clone(),
+                    supersedes_fact_id,
                 },
             ));
         }
@@ -507,7 +515,6 @@ pub struct MemoryDiffSnapshot {
 /// closure (exactly like timeline); without one it is the full fact table
 /// with a complete closure by construction — the same two load shapes
 /// `facts/search` and `facts/profile` already use, never a third resolver.
-#[allow(clippy::too_many_arguments)]
 /// Diff verb inputs — same bundling convention as the timeline verb.
 pub struct MemoryDiffRequest {
     pub since: String,
@@ -724,6 +731,7 @@ impl MemoryDiffSnapshot {
             self.scans_after_sql,
         )?;
         let until_facts = &self.facts;
+        let until_facts_by_id: HashMap<&str, &FactRow> = until_facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
         let readout_until_backing: HashMap<&String, &Vec<(String, String)>> = truth_until
             .readout
             .facts
@@ -836,8 +844,42 @@ impl MemoryDiffSnapshot {
             });
         }
 
+        // Multi-cardinality in-place transitions: the same durable row can
+        // change effective truth across the window without any slot
+        // succession — a premise supersession degrading it to
+        // stale_dependency, a correction lifting, a conflict opening or
+        // resolving underneath it. Presence in both effective sets with a
+        // changed (object identity, status) pair is a genuine before→after
+        // transition of exactly that row.
+        let mut multi_updated: Vec<DiffTransition> = Vec::new();
+        for (fid, before_row) in &eff_since.rows {
+            let before_fact = &since_facts[before_row.fact_idx];
+            if before_fact.slot_cardinality != "multi" {
+                continue;
+            }
+            let Some(after_row) = eff_until.rows.get(fid) else { continue };
+            if before_row.object_key == after_row.object_key && before_row.status == after_row.status {
+                continue;
+            }
+            let after_fact = &until_facts[after_row.fact_idx];
+            let before_backing = readout_since_backing.get(fid).cloned().unwrap_or_default();
+            let after_backing = readout_until_backing.get(fid).cloned().cloned().unwrap_or_default();
+            multi_updated.push(DiffTransition {
+                project: before_fact.project.clone(),
+                subject_entity_id: before_fact.subject_entity_id.clone(),
+                subject: self.names.get(&before_fact.subject_entity_id).cloned().unwrap_or_else(|| before_fact.subject_entity_id.clone()),
+                predicate: before_fact.predicate.clone(),
+                scope: super::aggregate::read_scope_lane(&self.scope, &before_fact.scope).to_string(),
+                before: vec![make_diff_fact(before_fact, &before_backing, None)],
+                after: vec![make_diff_fact(after_fact, &after_backing, None)],
+            });
+        }
+        updated.extend(multi_updated);
+
         // Added/removed by fact-id presence, excluding rows already captured
-        // inside single-slot transitions.
+        // inside single-slot transitions. Multi rows in an in-place
+        // transition are present in both sets, so they are excluded here by
+        // construction.
         let in_transition = |fact: &FactRow| {
             fact.slot_cardinality == "single" && transitioned_slots.contains(&lane(fact))
         };
@@ -870,15 +912,18 @@ impl MemoryDiffSnapshot {
             let until_backing_empty = readout_until_backing
                 .get(&fact.fact_id)
                 .is_none_or(|b| citations_from_backing_openable_at(b, &self.eligible_until).is_empty());
-            let until_status = until_facts
-                .iter()
-                .find(|f| f.fact_id == fact.fact_id)
+            let until_status = until_facts_by_id
+                .get(fact.fact_id.as_str())
                 .map(|f| f.status.as_str())
                 .unwrap_or("");
-            let reason = if until_backing_empty {
-                "revoked_or_deleted"
-            } else if until_status == "retracted" {
+            // Retraction precedes evidence-revocation in classification:
+            // the owner's withdrawal is the operative cause even when it
+            // also zeroes the row's until-eligible backing — otherwise every
+            // retraction would masquerade as "revoked_or_deleted".
+            let reason = if truth_until.readout.retractions.contains(&fact.fact_id) || until_status == "retracted" {
                 "retracted"
+            } else if until_backing_empty {
+                "revoked_or_deleted"
             } else if until_status == "superseded" {
                 "superseded"
             } else {
@@ -894,8 +939,8 @@ impl MemoryDiffSnapshot {
         added.sort_by(sort_key);
         removed.sort_by(sort_key);
         updated.sort_by(|a, b| {
-            (&a.project, &a.subject, &a.predicate, &a.scope)
-                .cmp(&(&b.project, &b.subject, &b.predicate, &b.scope))
+            (&a.project, &a.subject, &a.predicate, &a.scope, a.before.first().map(|f| f.fact_id.as_str()).unwrap_or(""))
+                .cmp(&(&b.project, &b.subject, &b.predicate, &b.scope, b.before.first().map(|f| f.fact_id.as_str()).unwrap_or("")))
         });
 
         let total_changes = updated.len() + added.len() + removed.len();

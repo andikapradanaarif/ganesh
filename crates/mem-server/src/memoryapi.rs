@@ -314,6 +314,6 @@ pub async fn recall_handler(
         completeness: search.completeness.clone(),
         profile,
         aggregations,
-        execution: search.execution.clone(),
+        execution: if req.include_execution_trace { search.execution } else { None },
     }))
 }

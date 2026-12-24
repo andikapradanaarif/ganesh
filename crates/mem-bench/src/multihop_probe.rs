@@ -242,12 +242,10 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     for nc in &ncs {
         let direct = format!("{} plays {} with the {} at ensemble rehearsals every {} evening", nc.person, nc.instrument, nc.group, nc.weekday);
         let bridge = format!("The {} earned the {} {} in {} as jurors praised their precision", nc.group, nc.year, nc.prize, nc.city);
-        let project = if nc.id == "nc-foreign" { "beta" } else { "alpha" };
         // The foreign link's grounding session lives in beta; every other
         // direct session is alpha. Bridge passages are ALWAYS alpha — the
         // negative control isolates the LINK, never the answer's visibility.
         let direct_project = if nc.id == "nc-foreign" { "beta" } else { "alpha" };
-        let _ = project;
         imp(&mut store, &format!("r-direct-{}", nc.id), &format!("direct-{}", nc.id), direct_project, &direct);
         imp(&mut store, &format!("r-bridge-{}", nc.id), &format!("bridge-{}", nc.id), "alpha", &bridge);
     }

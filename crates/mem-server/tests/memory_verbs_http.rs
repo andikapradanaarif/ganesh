@@ -439,6 +439,19 @@ fn recall_composition_end_to_end() {
     assert!(!body["passages"].as_array().unwrap().is_empty(), "passages present");
     assert!(body.get("completeness").is_some(), "completeness attached by default: {body}");
     assert!(body.get("execution").is_some(), "trace attached when requested");
+    // Execution trace is gated on the flag: omitted or explicit false must
+    // never leak the pipeline's internal trace even though adaptive mode
+    // populates it unconditionally for /v1/search compatibility.
+    let (st_omit, body_omit) = post(&server.rest, "/v1/memory/recall", "key-alpha", json!({
+        "query": "Where does Alice live?", "as_of": "2025-03-01"
+    }));
+    assert_eq!(st_omit, 200, "{body_omit}");
+    assert!(body_omit.get("execution").is_none(), "no trace when omitted: {body_omit}");
+    let (st_false, body_false) = post(&server.rest, "/v1/memory/recall", "key-alpha", json!({
+        "query": "Where does Alice live?", "as_of": "2025-03-01", "include_execution_trace": false
+    }));
+    assert_eq!(st_false, 200, "{body_false}");
+    assert!(body_false.get("execution").is_none(), "no trace when false: {body_false}");
     // MCP parity.
     let (st2, raw) = post_raw(&server.rest, "/v1/memory/recall", "key-alpha", json!({
         "query": "Where does Alice live?", "as_of": "2025-03-01"
