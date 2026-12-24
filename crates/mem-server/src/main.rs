@@ -24,6 +24,7 @@ pub(crate) fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, S
 }
 
 mod factsapi;
+mod memoryapi;
 mod qcache;
 mod tier2api;
 
@@ -283,6 +284,9 @@ async fn main() {
         .route("/v1/explain", post(factsapi::explain_handler))
         .route("/v1/facts/search", post(factsapi::search_facts_handler))
         .route("/v1/facts/profile", post(factsapi::profile_facts_handler))
+        .route("/v1/memory/timeline", post(memoryapi::timeline_handler))
+        .route("/v1/memory/diff", post(memoryapi::diff_handler))
+        .route("/v1/memory/recall", post(memoryapi::recall_handler))
         .route("/v1/facts/archive-stale", post(factsapi::archive_stale_handler))
         .route("/v1/citations/:token", get(citation_handler))
         .route("/v1/health", get(health_handler))
@@ -394,20 +398,64 @@ async fn search_handler(
             }),
         ));
     }
-    let as_of = req.as_of.clone().unwrap_or_else(mem_core::types::now_iso);
-    let top_k = req.top_k.unwrap_or(3);
+    // Validation complete — delegate to the shared execution core exactly
+    // as /v1/memory/recall does: zero drift between the two endpoints.
+    execute_search_pipeline(&state, SearchExecutionInput {
+        query: req.query.clone(),
+        key,
+        projects,
+        as_of: req.as_of.clone().unwrap_or_else(mem_core::types::now_iso),
+        scope: req.scope.clone(),
+        top_k: req.top_k.unwrap_or(3),
+        adaptive: req.adaptive,
+        max_tier: req.max_tier,
+        include_abstained_passages: req.include_abstained_passages,
+        include_completeness: req.include_completeness,
+        include_execution_trace: req.include_execution_trace,
+        active_project: req.active_project.clone(),
+    }).await.map(Json)
+}
+
+/// Shared search execution core (M4-D): the exact pipeline `/v1/search` and
+/// `/v1/memory/recall` both run — validation happens in each handler, then
+/// this helper executes scope derivation, the qcache boundary, the adaptive
+/// ladder or legacy fetch/evaluate, certification, caching and delivery
+/// telemetry with zero drift between the two endpoints.
+pub(crate) struct SearchExecutionInput {
+    pub query: String,
+    pub key: Option<String>,
+    pub projects: Vec<String>,
+    pub as_of: String,
+    pub scope: Option<String>,
+    pub top_k: usize,
+    pub adaptive: bool,
+    pub max_tier: Option<mem_core::types::ExecutionTier>,
+    pub include_abstained_passages: bool,
+    pub include_completeness: bool,
+    pub include_execution_trace: bool,
+    pub active_project: Option<String>,
+}
+
+pub(crate) async fn execute_search_pipeline(
+    state: &Arc<AppState>,
+    input: SearchExecutionInput,
+) -> Result<mem_core::types::SearchResponse, (StatusCode, Json<ErrorBody>)> {
+    let key = input.key.clone();
+    let projects = input.projects.clone();
+    let as_of = input.as_of.clone();
+    let top_k = input.top_k;
     // Explicit scope takes precedence; otherwise derive from corpus-known
     // scopes inside the store closure below.
-    let explicit_scope = req.scope.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let query = req.query.clone();
+    let explicit_scope = input.scope.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let query = input.query.clone();
     let as_of2 = as_of.clone();
-    let adaptive = req.adaptive;
-    let max_tier = req.max_tier;
-    let include_trace = req.include_execution_trace;
-    let include_completeness = req.include_completeness;
+    let adaptive = input.adaptive;
+    let max_tier = input.max_tier;
+    let include_trace = input.include_execution_trace;
+    let include_completeness = input.include_completeness;
     let mut cfg = state.config.clone();
-    cfg.include_abstained_passages = req.include_abstained_passages;
-    let state2 = Arc::clone(&state);
+    cfg.include_abstained_passages = input.include_abstained_passages;
+    let state2 = Arc::clone(state);
     let response = tokio::task::spawn_blocking(move || -> Result<mem_core::types::SearchResponse, LockErr> {
         // Lock only for the store-backed candidate fetch; neural inference
         // (dense scan already inside fetch is the exception — it is one pass
@@ -455,7 +503,7 @@ async fn search_handler(
         // version, query, sorted resolved projects, as_of, scope, top_k and
         // active model identities. Delivery telemetry is outside this
         // boundary (the handler records it identically for hits and misses).
-        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
+        let mut cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &scope, top_k, input.include_abstained_passages, adaptive, max_tier, include_trace, input.include_completeness, &state2.model_identities);
         // Optimistic probe only: a miss here is not final (the post-lock
         // recheck below still runs) and must not increment misses — the
         // recheck is the single authoritative counting point per query.
@@ -517,7 +565,7 @@ async fn search_handler(
                         };
                         driver.restart();
                         restarts += 1;
-                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
+                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, input.include_abstained_passages, adaptive, max_tier, include_trace, input.include_completeness, &state2.model_identities);
                         // A generation-scoped recompute needs its own
                         // authoritative cache check: exactly one counted
                         // lookup per generation actually recomputed.
@@ -544,7 +592,7 @@ async fn search_handler(
                             Some(s) => s.clone(),
                             None => query_scope_of(&query, &mem_core::store::distinct_scopes(&guard)),
                         };
-                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
+                        cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, input.include_abstained_passages, adaptive, max_tier, include_trace, input.include_completeness, &state2.model_identities);
                         if let Some(cached) = state2.qcache.get(&cache_key) {
                             return Ok(cached);
                         }
@@ -636,7 +684,7 @@ async fn search_handler(
             }
             // Key the cache entry on the generation the response was actually
             // computed from — restarts may have advanced the token.
-            cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
+            cache_key = qcache::QueryKey::new(token, &query, &projects, &as_of2, &fetch_scope, top_k, input.include_abstained_passages, adaptive, max_tier, include_trace, input.include_completeness, &state2.model_identities);
             let (mut resp, trace, certify_plan) = match driver.take_result_with_plan() {
                 Some((resp, trace, plan)) => (resp, trace, Some(plan)),
                 None => (insufficient(&query, &as_of2), mem_core::types::ExecutionTrace {
@@ -682,7 +730,7 @@ async fn search_handler(
                     (fs, live_token)
                 };
                 token = fetch_token;
-                cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, req.include_abstained_passages, adaptive, max_tier, include_trace, req.include_completeness, &state2.model_identities);
+                cache_key = qcache::QueryKey::new(fetch_token, &query, &projects, &as_of2, &fetch_scope, top_k, input.include_abstained_passages, adaptive, max_tier, include_trace, input.include_completeness, &state2.model_identities);
                 // A concurrent request may already have computed this generation:
                 // a hit here is exact, and costs one hash lookup.
                 if let Some(cached) = state2.qcache.get(&cache_key) {
@@ -793,13 +841,13 @@ async fn search_handler(
                 let guard = lock_store(&state)?;
                 for hit in &r.passages {
                     if seen.insert(hit.revision.clone()) {
-                        let recipient = recipient_project(&state.policy, key.as_deref(), req.active_project.as_deref())?;
+                        let recipient = recipient_project(&state.policy, key.as_deref(), input.active_project.as_deref())?;
                         let detail = if r.status == "insufficient_context" { "search-soft-abstained" } else { "search" };
                         mem_core::brief::record_usage(&guard, "delivered", &hit.revision, &recipient, &actor, detail);
                     }
                 }
             }
-            Ok(Json(r))
+            Ok(r)
         }
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -825,7 +873,7 @@ struct CitationQuery {
 /// fall back to the memory's home project, the legacy approximation.
 /// Validation failure is a loud 400: attribution is a contract, and silent
 /// correction would hide client bugs.
-fn recipient_project(
+pub(crate) fn recipient_project(
     policy: &Policy,
     key: Option<&str>,
     active_project: Option<&str>,

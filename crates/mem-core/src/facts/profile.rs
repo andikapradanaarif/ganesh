@@ -127,7 +127,7 @@ fn category_for(fact: &FactRow) -> &'static str {
 /// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-fn load_slots(
+pub(crate) fn load_slots(
     store: &Store,
     ids: &HashSet<String>,
     foreign: &[&String],
@@ -162,11 +162,11 @@ fn load_slots(
 }
 
 #[derive(Clone)]
-struct EntityRow {
-    id: String,
-    project: String,
-    name: String,
-    kind: String,
+pub(crate) struct EntityRow {
+    pub(crate) id: String,
+    pub(crate) project: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
 }
 
 // Discover only keys first: a correction may change the object, so resolving
@@ -194,7 +194,7 @@ fn visibility_sql(caller_projects: &[String], extra_entity_ids: &[String], proje
 /// referenced by visibly grounded facts. The extra-ID union is derived only
 /// after support visibility, so this never probes for unshared foreign entity
 /// existence. IN lists are chunked against the SQLite bound-parameter limit.
-fn load_entities(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<EntityRow>, StoreError> {
+pub(crate) fn load_entities(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<EntityRow>, StoreError> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     // Chunk the extra-id list; caller projects are few in practice but are
@@ -230,7 +230,7 @@ fn load_entities(store: &Store, caller_projects: &[String], extra_entity_ids: &[
     Ok(out)
 }
 
-fn load_aliases(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
+pub(crate) fn load_aliases(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut chunks: Vec<Vec<String>> = vec![Vec::new()];

@@ -1,0 +1,906 @@
+//! Memory-native verbs (`timeline`, `diff`): deterministic truth-native
+//! read surfaces built strictly over the single authoritative M3.6-C truth
+//! pipeline — `resolve_truth_from_snapshot_parts` over complete logical
+//! slots with edge closure, `eligible_revisions` visibility and the
+//! `AssertionReadout` projection. NEVER raw `facts` SQL at emission time,
+//! NEVER a second truth resolver. Both verbs use the exact
+//! snapshot-under-lock / resolve-off-lock split shared with `query.rs` and
+//! `explain.rs`: every SQL input is captured inside the snapshot, and the
+//! `resolve` half performs zero store access.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::store::StoreError;
+
+use super::truth;
+use super::{invalid_fact, normalize_entity_key, object_identity_key, unix_seconds_from_iso, FactRow};
+
+/// One chronological timeline entry: a surviving grounded belief row with
+/// its resolved valid-time interval, healed surviving object text and
+/// caller-openable citations.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct TimelineEntry {
+    pub fact_id: String,
+    pub project: String,
+    pub subject_entity_id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    pub fact_semantics: String,
+    pub slot_cardinality: String,
+    pub status: String,
+    pub valid_from: String,
+    pub valid_until: Option<String>,
+    pub scope: String,
+    pub citations: Vec<String>,
+    pub supersedes_fact_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct MemoryTimelineResponse {
+    pub status: String,
+    pub subject: String,
+    pub effective_time: String,
+    pub scope: String,
+    pub total_entries: usize,
+    pub truncated: bool,
+    pub entries: Vec<TimelineEntry>,
+}
+
+/// One side of a diff record: an effective belief as it stood at one point
+/// in time, carrying only citations openable at `until`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct DiffFact {
+    pub fact_id: String,
+    pub project: String,
+    pub subject_entity_id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    pub fact_semantics: String,
+    pub slot_cardinality: String,
+    pub status: String,
+    pub valid_from: String,
+    pub valid_until: Option<String>,
+    pub scope: String,
+    pub citations: Vec<String>,
+    /// True when zero caller-openable citations remain at `until` — the
+    /// belief is reported for temporal completeness but its evidence was
+    /// revoked or deleted since. Never emits a dead token.
+    pub evidence_withdrawn: bool,
+    /// removal classification, present only inside the `removed` bucket:
+    /// revoked_or_deleted | retracted | superseded | expired
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_reason: Option<String>,
+}
+
+/// A single-cardinality before/after transition: value updates,
+/// supersessions, conflicts opening and conflicts resolving all surface as
+/// one paired record.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct DiffTransition {
+    pub project: String,
+    pub subject_entity_id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub scope: String,
+    pub before: Vec<DiffFact>,
+    pub after: Vec<DiffFact>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct MemoryDiffResponse {
+    pub status: String,
+    pub since: String,
+    pub until: String,
+    pub scope: String,
+    pub total_changes: usize,
+    pub truncated: bool,
+    pub updated: Vec<DiffTransition>,
+    pub added: Vec<DiffFact>,
+    pub removed: Vec<DiffFact>,
+}
+
+/// Subject entity resolution inside caller projects: canonical name or
+/// alias, normalized exact match. Project-local identity is preserved —
+/// two distinct project-local entities with the same name both match and
+/// are never merged.
+fn resolve_subject_entities(
+    entities: &[super::profile::EntityRow],
+    aliases: &[(String, String)],
+    subject: &str,
+) -> HashSet<String> {
+    let needle = normalize_entity_key(subject);
+    let mut out = HashSet::new();
+    for e in entities {
+        if normalize_entity_key(&e.name) == needle {
+            out.insert(e.id.clone());
+        }
+    }
+    for (id, alias) in aliases {
+        if normalize_entity_key(alias) == needle {
+            out.insert(id.clone());
+        }
+    }
+    out
+}
+
+/// Citations derived from the assertion readout backing pairs — the exact
+/// derivation `resolve_visible_beliefs` performs, factored so timeline and
+/// diff presentation share it byte-for-byte. Backing is already restricted
+/// to complete groups of currently eligible assertions by the projection,
+/// so every token here is caller-openable at the resolution's as_of.
+fn citations_from_backing(backing: &[(String, String)]) -> Vec<String> {
+    let mut citations = Vec::new();
+    for (passage, _) in backing {
+        let token = crate::citation::token_for(passage);
+        if !citations.contains(&token) {
+            citations.push(token);
+        }
+    }
+    citations
+}
+
+/// Citations restricted to backing revisions still eligible at a second
+/// point in time — the diff citation-openability invariant. Every token a
+/// `MemoryDiffResponse` emits must be openable at `until`, including the
+/// before-side of transitions and removed facts.
+fn citations_from_backing_openable_at(
+    backing: &[(String, String)],
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+) -> Vec<String> {
+    let mut citations = Vec::new();
+    for (passage, revision) in backing {
+        if !eligible.contains_key(revision) {
+            continue;
+        }
+        let token = crate::citation::token_for(passage);
+        if !citations.contains(&token) {
+            citations.push(token);
+        }
+    }
+    citations
+}
+
+/// Timeline emission admissibility over one resolved fact: caller-home
+/// project, never retracted/unsupported, never future, never wrong-scope.
+/// Groundedness (non-empty citations) is checked by the caller because it
+/// depends on the readout.
+fn timeline_row_admissible(fact: &FactRow, caller_projects: &[String], scope: &str, as_of_epoch: i64) -> bool {
+    if !caller_projects.iter().any(|p| p == &fact.project) {
+        return false;
+    }
+    if matches!(fact.status.as_str(), "retracted" | "unsupported") {
+        return false;
+    }
+    if fact.valid_from_epoch > as_of_epoch {
+        return false;
+    }
+    if !scope.is_empty() && !fact.scope.is_empty() && !fact.scope.eq_ignore_ascii_case(scope) {
+        return false;
+    }
+    true
+}
+
+/// `[from, to]` window overlap: entries whose `[valid_from, valid_until)`
+/// overlaps the window. Open-ended state rows overlap any `from`; episodes
+/// are point events that must start inside the window.
+fn window_overlaps(
+    valid_from_epoch: i64,
+    valid_until_epoch: Option<i64>,
+    is_episode: bool,
+    from_epoch: Option<i64>,
+    to_epoch: Option<i64>,
+) -> bool {
+    if let Some(t) = to_epoch {
+        if valid_from_epoch > t {
+            return false;
+        }
+    }
+    if let Some(f) = from_epoch {
+        match valid_until_epoch {
+            Some(u) => {
+                if u <= f {
+                    return false;
+                }
+            }
+            None => {
+                if is_episode && valid_from_epoch < f {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn valid_date_or_err(value: &str, field: &str) -> Result<i64, StoreError> {
+    if !crate::types::valid_calendar_date(value) {
+        return Err(invalid_fact(format!("{field} must be YYYY-MM-DD, got {value:?}")));
+    }
+    unix_seconds_from_iso(value)
+        .ok_or_else(|| invalid_fact(format!("{field} must be valid ISO chronology, got {value:?}")))
+}
+
+/// Snapshot of every SQL input timeline resolution needs, captured under
+/// the caller's store lock. Resolution runs off-lock in `.resolve()`.
+pub struct MemoryTimelineSnapshot {
+    subject: String,
+    predicate: Option<String>,
+    scope: String,
+    pristine: Vec<FactRow>,
+    as_of: String,
+    as_of_epoch: i64,
+    from_epoch: Option<i64>,
+    to_epoch: Option<i64>,
+    limit: usize,
+    caller_projects: Vec<String>,
+    facts: Vec<FactRow>,
+    eligible: HashMap<String, crate::store::RevisionMeta>,
+    sql: truth::TruthSqlSnapshot,
+    edge_snapshot: truth::EdgeSnapshot,
+    component_edges: Vec<usize>,
+    closure_artifacts: truth::ClosureArtifacts,
+    scans_after_sql: usize,
+    names: HashMap<String, String>,
+    matched_entities: usize,
+}
+
+/// Capture the timeline inputs under the store lock: subject entity
+/// resolution (canonical name or alias inside the caller projects), the
+/// complete logical slots of every matched entity with truth-affecting edge
+/// closure, plus the truth SQL snapshot. Zero resolution happens here.
+pub fn memory_timeline_snapshot(
+    store: &crate::store::Store,
+    caller_projects: &[String],
+    subject: &str,
+    predicate: Option<&str>,
+    scope: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    as_of: &str,
+    limit: usize,
+) -> Result<MemoryTimelineSnapshot, StoreError> {
+    if subject.trim().is_empty() {
+        return Err(invalid_fact("subject must be non-empty"));
+    }
+    if !(1..=200).contains(&limit) {
+        return Err(invalid_fact(format!("limit must be within 1..=200, got {limit}")));
+    }
+    let as_of_epoch = valid_date_or_err(as_of, "as_of")?;
+    let from_epoch = from.map(|f| valid_date_or_err(f, "from")).transpose()?;
+    let to_epoch = to.map(|t| valid_date_or_err(t, "to")).transpose()?;
+    if let (Some(f), Some(t)) = (from_epoch, to_epoch) {
+        if f > t {
+            return Err(invalid_fact("from must be <= to"));
+        }
+    }
+    let predicate = predicate.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+    let eligible = crate::store::eligible_revisions(store, caller_projects, as_of, scope)?;
+    let entities = super::profile::load_entities(store, caller_projects, &[])?;
+    let aliases = super::profile::load_aliases(store, caller_projects, &[])?;
+    let ids = resolve_subject_entities(&entities, &aliases, subject);
+    let foreign: Vec<_> = eligible
+        .iter()
+        .filter(|(_, meta)| !caller_projects.contains(&meta.project))
+        .map(|(id, _)| id)
+        .collect();
+    let edge_snapshot = truth::EdgeSnapshot::load(store)?;
+    let (facts, component_edges, closure_artifacts) = if ids.is_empty() {
+        (Vec::new(), Vec::new(), truth::ClosureArtifacts::complete())
+    } else {
+        let closure = super::profile::load_slots(store, &ids, &foreign, &edge_snapshot, &eligible, scope)?;
+        let artifacts = truth::ClosureArtifacts {
+            completeness: closure.completeness,
+            unloaded_neighbors: closure.unloaded_neighbors,
+            unloaded_causes: closure.unloaded_causes,
+            measurements: closure.measurements,
+        };
+        (closure.facts, closure.component_edges, artifacts)
+    };
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let sql = truth::TruthSqlSnapshot::load(store, &all_ids)?;
+    let scans_after_sql = store.edge_scans.get();
+    let mut names_needed: Vec<String> = Vec::new();
+    for fact in &facts {
+        names_needed.push(fact.subject_entity_id.clone());
+        names_needed.extend(fact.object_entity_id.iter().cloned());
+    }
+    names_needed.sort();
+    names_needed.dedup();
+    let names = super::query::entity_names(store, &names_needed)?;
+    let pristine = facts.clone();
+    Ok(MemoryTimelineSnapshot {
+        subject: subject.to_string(),
+        predicate,
+        scope: scope.to_string(),
+        pristine,
+        as_of: as_of.to_string(),
+        as_of_epoch,
+        from_epoch,
+        to_epoch,
+        limit,
+        caller_projects: caller_projects.to_vec(),
+        facts,
+        eligible,
+        sql,
+        edge_snapshot,
+        component_edges,
+        closure_artifacts,
+        scans_after_sql,
+        names,
+        matched_entities: ids.len(),
+    })
+}
+
+impl MemoryTimelineSnapshot {
+    /// Off-lock resolution: the exact truth pipeline over the pre-acquired
+    /// snapshot, then deterministic chronological emission. Performs zero
+    /// store access.
+    pub fn resolve(mut self) -> Result<MemoryTimelineResponse, StoreError> {
+        let empty = |subject: &str, as_of: &str, scope: &str| MemoryTimelineResponse {
+            status: "ok".to_string(),
+            subject: subject.to_string(),
+            effective_time: as_of.to_string(),
+            scope: scope.to_string(),
+            total_entries: 0,
+            truncated: false,
+            entries: vec![],
+        };
+        if self.matched_entities == 0 {
+            return Ok(empty(&self.subject, &self.as_of, &self.scope));
+        }
+        let component_eligible = truth::EligibleEdgeSnapshot::from_component(
+            &self.edge_snapshot.graph,
+            &self.component_edges,
+            self.edge_snapshot.scans_before(),
+        );
+        let truth = truth::resolve_truth_from_snapshot_parts(
+            &self.sql,
+            &mut self.facts,
+            &self.eligible,
+            self.as_of_epoch,
+            &self.scope,
+            &component_eligible,
+            &self.closure_artifacts,
+            self.scans_after_sql,
+        )?;
+        let readout = &truth.readout;
+        // Tombstone resurrection: rows collapsed purely by pointwise
+        // non-participation regain their canonical durable interval and
+        // write-time status — the authoritative historical record the
+        // write-time timeline maintenance guarantees. Rows the resolution
+        // re-intervalled while participating keep the re-derived chain.
+        let mut resurrected: std::collections::HashMap<String, (String, Option<String>, i64, Option<i64>, String)> = std::collections::HashMap::new();
+        for fact in &self.facts {
+            let collapsed = fact.valid_until_epoch == Some(fact.valid_from_epoch);
+            if !collapsed {
+                continue;
+            }
+            let Some(pristine) = self.pristine.iter().find(|p| p.fact_id == fact.fact_id) else { continue };
+            let pristine_real_interval = pristine.valid_until_epoch != Some(pristine.valid_from_epoch);
+            if pristine_real_interval {
+                resurrected.insert(fact.fact_id.clone(), (
+                    pristine.valid_from.clone(),
+                    pristine.valid_until.clone(),
+                    pristine.valid_from_epoch,
+                    pristine.valid_until_epoch,
+                    pristine.status.clone(),
+                ));
+            }
+        }
+        let predicate_filter = self.predicate.as_deref();
+        let mut entries: Vec<(i64, TimelineEntry)> = Vec::new();
+        for fact in &self.facts {
+            if let Some(p) = predicate_filter {
+                if fact.predicate != p {
+                    continue;
+                }
+            }
+            if !timeline_row_admissible(fact, &self.caller_projects, &self.scope, self.as_of_epoch) {
+                continue;
+            }
+            let Some(projection) = readout.facts.get(&fact.fact_id) else { continue };
+            let citations = citations_from_backing(&projection.backing);
+            if citations.is_empty() {
+                continue;
+            }
+            // Resurrected rows emit their canonical durable interval and
+            // write-time status; everything else emits the resolved chain.
+            let (valid_from, valid_until, valid_from_epoch, valid_until_epoch, status) =
+                match resurrected.get(&fact.fact_id) {
+                    Some((vf, vu, vfe, vue, st)) => (vf.clone(), vu.clone(), *vfe, *vue, st.clone()),
+                    None => (fact.valid_from.clone(), fact.valid_until.clone(), fact.valid_from_epoch, fact.valid_until_epoch, fact.status.clone()),
+                };
+            // Zero-length rows are write-time authority/duplicate artifacts
+            // that never represented a belief held over any interval — they
+            // are not timeline entries.
+            if valid_until_epoch == Some(valid_from_epoch) {
+                continue;
+            }
+            let is_episode = fact.fact_semantics == "episode";
+            if !window_overlaps(valid_from_epoch, valid_until_epoch, is_episode, self.from_epoch, self.to_epoch) {
+                continue;
+            }
+            let subject_name = self.names.get(&fact.subject_entity_id).cloned().unwrap_or_default();
+            entries.push((
+                valid_from_epoch,
+                TimelineEntry {
+                    fact_id: fact.fact_id.clone(),
+                    project: fact.project.clone(),
+                    subject_entity_id: fact.subject_entity_id.clone(),
+                    subject: subject_name,
+                    predicate: fact.predicate.clone(),
+                    object: fact.object_text.clone(),
+                    fact_semantics: fact.fact_semantics.clone(),
+                    slot_cardinality: fact.slot_cardinality.clone(),
+                    status,
+                    valid_from,
+                    valid_until,
+                    scope: fact.scope.clone(),
+                    citations,
+                    supersedes_fact_id: fact.supersedes_fact_id.clone(),
+                },
+            ));
+        }
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.project.cmp(&b.1.project))
+                .then(a.1.subject_entity_id.cmp(&b.1.subject_entity_id))
+                .then(a.1.scope.cmp(&b.1.scope))
+                .then(a.1.predicate.cmp(&b.1.predicate))
+                .then(a.1.fact_id.cmp(&b.1.fact_id))
+        });
+        let total_entries = entries.len();
+        let truncated = total_entries > self.limit;
+        let entries: Vec<TimelineEntry> = entries.into_iter().take(self.limit).map(|(_, e)| e).collect();
+        Ok(MemoryTimelineResponse {
+            status: "ok".to_string(),
+            subject: self.subject.clone(),
+            effective_time: self.as_of.clone(),
+            scope: self.scope.clone(),
+            total_entries,
+            truncated,
+            entries,
+        })
+    }
+}
+
+/// Snapshot of every SQL input diff resolution needs: the fact load-out
+/// covering BOTH time points (union-eligibility closure), both revision
+/// eligibility maps, and the shared truth SQL snapshot. Both resolutions
+/// run off-lock in `.resolve()`.
+pub struct MemoryDiffSnapshot {
+    since: String,
+    until: String,
+    since_epoch: i64,
+    until_epoch: i64,
+    scope: String,
+    subject: Option<String>,
+    predicate: Option<String>,
+    limit: usize,
+    facts: Vec<FactRow>,
+    eligible_since: HashMap<String, crate::store::RevisionMeta>,
+    eligible_until: HashMap<String, crate::store::RevisionMeta>,
+    sql: truth::TruthSqlSnapshot,
+    edge_snapshot: truth::EdgeSnapshot,
+    closure_artifacts: truth::ClosureArtifacts,
+    scans_after_sql: usize,
+    names: HashMap<String, String>,
+    subject_entity_ids: HashSet<String>,
+}
+
+/// Capture the diff inputs under the store lock. With a `subject` filter
+/// the load-out is the subject entities' complete logical slots with edge
+/// closure (exactly like timeline); without one it is the full fact table
+/// with a complete closure by construction — the same two load shapes
+/// `facts/search` and `facts/profile` already use, never a third resolver.
+#[allow(clippy::too_many_arguments)]
+pub fn memory_diff_snapshot(
+    store: &crate::store::Store,
+    caller_projects: &[String],
+    since: &str,
+    until: &str,
+    subject: Option<&str>,
+    predicate: Option<&str>,
+    scope: &str,
+    limit: usize,
+) -> Result<MemoryDiffSnapshot, StoreError> {
+    if !(1..=200).contains(&limit) {
+        return Err(invalid_fact(format!("limit must be within 1..=200, got {limit}")));
+    }
+    let since_epoch = valid_date_or_err(since, "since")?;
+    let until_epoch = valid_date_or_err(until, "until")?;
+    if since_epoch > until_epoch {
+        return Err(invalid_fact("since must be <= until"));
+    }
+    let subject = subject.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let predicate = predicate.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+    // Both eligibility maps are captured up front: grounding, visibility
+    // and the citation-openability invariant are all evaluated against the
+    // exact revision state of their own point in time.
+    let eligible_since = crate::store::eligible_revisions(store, caller_projects, since, scope)?;
+    let eligible_until = crate::store::eligible_revisions(store, caller_projects, until, scope)?;
+    let entities = super::profile::load_entities(store, caller_projects, &[])?;
+    let aliases = super::profile::load_aliases(store, caller_projects, &[])?;
+    let subject_entity_ids = match subject.as_deref() {
+        Some(s) => resolve_subject_entities(&entities, &aliases, s),
+        None => HashSet::new(),
+    };
+    let edge_snapshot = truth::EdgeSnapshot::load(store)?;
+    let (facts, closure_artifacts) = if subject.is_some() {
+        if subject_entity_ids.is_empty() {
+            (Vec::new(), truth::ClosureArtifacts::complete())
+        } else {
+            // Union-eligibility closure expansion: the load-out must cover
+            // truth inputs of BOTH time points, so expansion sees every
+            // edge either one can see. Per-time-point resolution then
+            // filters edge validity with its own eligibility map — broader
+            // loading is strictly safer, never wider in emission.
+            let mut union_eligible = eligible_since.clone();
+            for (id, meta) in &eligible_until {
+                union_eligible.entry(id.clone()).or_insert_with(|| meta.clone());
+            }
+            let foreign: Vec<_> = union_eligible
+                .iter()
+                .filter(|(_, meta)| !caller_projects.contains(&meta.project))
+                .map(|(id, _)| id)
+                .collect();
+            let closure = super::profile::load_slots(store, &subject_entity_ids, &foreign, &edge_snapshot, &union_eligible, scope)?;
+            let artifacts = truth::ClosureArtifacts {
+                completeness: closure.completeness,
+                unloaded_neighbors: closure.unloaded_neighbors,
+                unloaded_causes: closure.unloaded_causes,
+                measurements: closure.measurements,
+            };
+            (closure.facts, artifacts)
+        }
+    } else {
+        (super::query::load_all_facts(store)?, truth::ClosureArtifacts::complete())
+    };
+    let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+    let sql = truth::TruthSqlSnapshot::load(store, &all_ids)?;
+    let scans_after_sql = store.edge_scans.get();
+    let mut names_needed: Vec<String> = Vec::new();
+    for fact in &facts {
+        names_needed.push(fact.subject_entity_id.clone());
+        names_needed.extend(fact.object_entity_id.iter().cloned());
+    }
+    names_needed.sort();
+    names_needed.dedup();
+    let names = super::query::entity_names(store, &names_needed)?;
+    Ok(MemoryDiffSnapshot {
+        since: since.to_string(),
+        until: until.to_string(),
+        since_epoch,
+        until_epoch,
+        scope: scope.to_string(),
+        subject,
+        predicate,
+        limit,
+        facts,
+        eligible_since,
+        eligible_until,
+        sql,
+        edge_snapshot,
+        closure_artifacts,
+        scans_after_sql,
+        names,
+        subject_entity_ids,
+    })
+}
+
+/// The resolved effective belief set at one point in time: fact rows
+/// valid-time-contained, grounded with eligible citations, non-retracted
+/// and scope-filtered exactly as `resolve_visible_beliefs` computes them,
+/// plus the caller's subject/predicate emission filters. Keyed by fact_id.
+struct EffectiveAt {
+    /// fact_id → (fact index in the resolution vector, status, object key)
+    rows: HashMap<String, EffectiveRow>,
+}
+
+#[derive(Clone)]
+struct EffectiveRow {
+    fact_idx: usize,
+    object_key: String,
+    status: String,
+}
+
+fn effective_set_at(
+    facts: &[FactRow],
+    truth_beliefs: &[truth::EffectiveBelief],
+    subject_ids: Option<&HashSet<String>>,
+    predicate: Option<&str>,
+) -> EffectiveAt {
+    let mut rows = HashMap::new();
+    for belief in truth_beliefs {
+        let fact = &facts[belief.fact_idx];
+        if fact.status == "retracted" {
+            continue;
+        }
+        if let Some(ids) = subject_ids {
+            if !ids.contains(&fact.subject_entity_id) {
+                continue;
+            }
+        }
+        if let Some(p) = predicate {
+            if fact.predicate != p {
+                continue;
+            }
+        }
+        rows.insert(
+            fact.fact_id.clone(),
+            EffectiveRow {
+                fact_idx: belief.fact_idx,
+                object_key: object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
+                status: fact.status.clone(),
+            },
+        );
+    }
+    EffectiveAt { rows }
+}
+
+impl MemoryDiffSnapshot {
+    /// Off-lock dual resolution: the exact truth pipeline at `since` and at
+    /// `until` over the shared pre-acquired snapshot, then deterministic
+    /// bucketed diffing. Performs zero store access.
+    pub fn resolve(mut self) -> Result<MemoryDiffResponse, StoreError> {
+        let empty = MemoryDiffResponse {
+            status: "ok".to_string(),
+            since: self.since.clone(),
+            until: self.until.clone(),
+            scope: self.scope.clone(),
+            total_changes: 0,
+            truncated: false,
+            updated: vec![],
+            added: vec![],
+            removed: vec![],
+        };
+        if self.facts.is_empty() {
+            return Ok(empty);
+        }
+        // One edge view per time point — validity filtering is a function of
+        // that point's revision eligibility. The full-graph view is used for
+        // both: edges not incident to loaded facts can never affect them, so
+        // this is the same result component narrowing computes, and it stays
+        // correct under union-eligibility loading.
+        let subject_filter = if self.subject.is_some() { Some(&self.subject_entity_ids) } else { None };
+
+        // Resolution mutates rows in place (statuses, healed object text,
+        // reopened intervals) as a function of the as_of and eligibility it
+        // is given — so each time point resolves over its OWN pristine copy
+        // of the snapshot rows, never over the other resolution's output.
+        let mut since_input = self.facts.clone();
+        let edge_since = self.edge_snapshot.eligible(&self.eligible_since);
+        let truth_since = truth::resolve_truth_from_snapshot_parts(
+            &self.sql,
+            &mut since_input,
+            &self.eligible_since,
+            self.since_epoch,
+            &self.scope,
+            &edge_since,
+            &self.closure_artifacts,
+            self.scans_after_sql,
+        )?;
+        let since_facts: Vec<FactRow> = since_input;
+        let beliefs_since = truth_since.beliefs.clone();
+        let readout_since_backing: HashMap<String, Vec<(String, String)>> = truth_since
+            .readout
+            .facts
+            .iter()
+            .map(|(id, p)| (id.clone(), p.backing.clone()))
+            .collect();
+
+        let edge_until = self.edge_snapshot.eligible(&self.eligible_until);
+        let truth_until = truth::resolve_truth_from_snapshot_parts(
+            &self.sql,
+            &mut self.facts,
+            &self.eligible_until,
+            self.until_epoch,
+            &self.scope,
+            &edge_until,
+            &self.closure_artifacts,
+            self.scans_after_sql,
+        )?;
+        let until_facts = &self.facts;
+        let readout_until_backing: HashMap<&String, &Vec<(String, String)>> = truth_until
+            .readout
+            .facts
+            .iter()
+            .map(|(id, p)| (id, &p.backing))
+            .collect();
+
+        let eff_since = effective_set_at(&since_facts, &beliefs_since, subject_filter, self.predicate.as_deref());
+        let eff_until = effective_set_at(until_facts, &truth_until.beliefs, subject_filter, self.predicate.as_deref());
+
+        // Single-cardinality slot pairing. The lane key is exactly the
+        // `read_scope_lane` identity facts/search and aggregations use, so
+        // PROD/prod stay distinct on unscoped reads and scoped reads compare
+        // inside their own lane.
+        let lane = |fact: &FactRow| {
+            (
+                fact.project.clone(),
+                fact.subject_entity_id.clone(),
+                super::aggregate::read_scope_lane(&self.scope, &fact.scope).to_string(),
+                fact.predicate.clone(),
+            )
+        };
+        let mut slots_since: HashMap<_, Vec<String>> = HashMap::new();
+        let mut slots_until: HashMap<_, Vec<String>> = HashMap::new();
+        for (fid, row) in &eff_since.rows {
+            let fact = &since_facts[row.fact_idx];
+            if fact.slot_cardinality == "single" {
+                slots_since.entry(lane(fact)).or_default().push(fid.clone());
+            }
+        }
+        for (fid, row) in &eff_until.rows {
+            let fact = &until_facts[row.fact_idx];
+            if fact.slot_cardinality == "single" {
+                slots_until.entry(lane(fact)).or_default().push(fid.clone());
+            }
+        }
+
+        let make_diff_fact = |fact: &FactRow, backing: &[(String, String)], removal_reason: Option<String>| -> DiffFact {
+            let citations = citations_from_backing_openable_at(backing, &self.eligible_until);
+            DiffFact {
+                fact_id: fact.fact_id.clone(),
+                project: fact.project.clone(),
+                subject_entity_id: fact.subject_entity_id.clone(),
+                subject: self.names.get(&fact.subject_entity_id).cloned().unwrap_or_default(),
+                predicate: fact.predicate.clone(),
+                object: fact.object_text.clone(),
+                fact_semantics: fact.fact_semantics.clone(),
+                slot_cardinality: fact.slot_cardinality.clone(),
+                status: fact.status.clone(),
+                valid_from: fact.valid_from.clone(),
+                valid_until: fact.valid_until.clone(),
+                scope: fact.scope.clone(),
+                evidence_withdrawn: citations.is_empty(),
+                citations,
+                removal_reason,
+            }
+        };
+
+        let mut updated: Vec<DiffTransition> = Vec::new();
+        let mut transitioned_slots: HashSet<(String, String, String, String)> = HashSet::new();
+        for (slot, since_ids) in &slots_since {
+            let Some(until_ids) = slots_until.get(slot) else { continue };
+            let set_since: HashSet<(String, String)> = since_ids
+                .iter()
+                .map(|fid| {
+                    let row = &eff_since.rows[fid];
+                    (row.object_key.clone(), row.status.clone())
+                })
+                .collect();
+            let set_until: HashSet<(String, String)> = until_ids
+                .iter()
+                .map(|fid| {
+                    let row = &eff_until.rows[fid];
+                    (row.object_key.clone(), row.status.clone())
+                })
+                .collect();
+            if set_since == set_until {
+                continue;
+            }
+            transitioned_slots.insert(slot.clone());
+            let mut before: Vec<DiffFact> = since_ids
+                .iter()
+                .map(|fid| {
+                    let row = &eff_since.rows[fid];
+                    let fact = &since_facts[row.fact_idx];
+                    let backing = readout_since_backing.get(fid).cloned().unwrap_or_default();
+                    make_diff_fact(fact, &backing, None)
+                })
+                .collect();
+            before.sort_by(|a, b| a.fact_id.cmp(&b.fact_id));
+            let mut after: Vec<DiffFact> = until_ids
+                .iter()
+                .map(|fid| {
+                    let row = &eff_until.rows[fid];
+                    let fact = &until_facts[row.fact_idx];
+                    let backing = readout_until_backing.get(fid).cloned().cloned().unwrap_or_default();
+                    make_diff_fact(fact, &backing, None)
+                })
+                .collect();
+            after.sort_by(|a, b| a.fact_id.cmp(&b.fact_id));
+            let first = &since_facts[eff_since.rows[&since_ids[0]].fact_idx];
+            updated.push(DiffTransition {
+                project: slot.0.clone(),
+                subject_entity_id: slot.1.clone(),
+                subject: self.names.get(&slot.1).cloned().unwrap_or_else(|| first.subject_entity_id.clone()),
+                predicate: slot.3.clone(),
+                scope: slot.2.clone(),
+                before,
+                after,
+            });
+        }
+
+        // Added/removed by fact-id presence, excluding rows already captured
+        // inside single-slot transitions.
+        let in_transition = |fact: &FactRow| {
+            fact.slot_cardinality == "single" && transitioned_slots.contains(&lane(fact))
+        };
+        let mut added: Vec<DiffFact> = Vec::new();
+        for (fid, row) in &eff_until.rows {
+            if eff_since.rows.contains_key(fid) {
+                continue;
+            }
+            let fact = &until_facts[row.fact_idx];
+            if in_transition(fact) {
+                continue;
+            }
+            let backing = readout_until_backing.get(fid).cloned().cloned().unwrap_or_default();
+            added.push(make_diff_fact(fact, &backing, None));
+        }
+        let mut removed: Vec<DiffFact> = Vec::new();
+        for (fid, row) in &eff_since.rows {
+            if eff_until.rows.contains_key(fid) {
+                continue;
+            }
+            let fact = &since_facts[row.fact_idx];
+            if in_transition(fact) {
+                continue;
+            }
+            let backing = readout_since_backing.get(fid).cloned().unwrap_or_default();
+            // Removal classification in the spec's priority order: evidence
+            // revocation/deletion first (the row carries zero until-eligible
+            // backing), then retraction, then supersession, with natural
+            // valid-time expiry as the fallback.
+            let until_backing_empty = readout_until_backing
+                .get(&fact.fact_id)
+                .is_none_or(|b| citations_from_backing_openable_at(b, &self.eligible_until).is_empty());
+            let until_status = until_facts
+                .iter()
+                .find(|f| f.fact_id == fact.fact_id)
+                .map(|f| f.status.as_str())
+                .unwrap_or("");
+            let reason = if until_backing_empty {
+                "revoked_or_deleted"
+            } else if until_status == "retracted" {
+                "retracted"
+            } else if until_status == "superseded" {
+                "superseded"
+            } else {
+                "expired"
+            };
+            removed.push(make_diff_fact(fact, &backing, Some(reason.to_string())));
+        }
+
+        let sort_key = |a: &DiffFact, b: &DiffFact| {
+            (&a.project, &a.subject, &a.predicate, &a.scope, &a.valid_from, &a.fact_id)
+                .cmp(&(&b.project, &b.subject, &b.predicate, &b.scope, &b.valid_from, &b.fact_id))
+        };
+        added.sort_by(sort_key);
+        removed.sort_by(sort_key);
+        updated.sort_by(|a, b| {
+            (&a.project, &a.subject, &a.predicate, &a.scope)
+                .cmp(&(&b.project, &b.subject, &b.predicate, &b.scope))
+        });
+
+        let total_changes = updated.len() + added.len() + removed.len();
+        // The limit caps total emitted items across buckets in the fixed
+        // deterministic order updated → added → removed.
+        let mut remaining = self.limit;
+        let take_updated = updated.len().min(remaining);
+        updated.truncate(take_updated);
+        remaining -= take_updated;
+        let take_added = added.len().min(remaining);
+        added.truncate(take_added);
+        remaining -= take_added;
+        let take_removed = removed.len().min(remaining);
+        removed.truncate(take_removed);
+        let truncated = total_changes > self.limit;
+
+        Ok(MemoryDiffResponse {
+            status: "ok".to_string(),
+            since: self.since.clone(),
+            until: self.until.clone(),
+            scope: self.scope.clone(),
+            total_changes,
+            truncated,
+            updated,
+            added,
+            removed,
+        })
+    }
+}
