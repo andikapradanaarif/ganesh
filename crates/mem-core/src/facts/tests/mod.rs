@@ -232,6 +232,7 @@ mod assertions;
 mod explain_resolution;
 mod feedback_explain;
 mod graph;
+mod invariants;
 mod migration;
 mod profiles;
 mod scale;

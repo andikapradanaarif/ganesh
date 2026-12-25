@@ -1,0 +1,1438 @@
+//! F8 — Seeded cross-operation invariant & reference-evaluator suite for the
+//! M4-D memory-native verbs (`timeline`, `diff`). Zero external crates, zero
+//! schema changes: exercises randomized revision lifecycles, conjunctive
+//! support groups, scoped case variants, retroactive insertions, authority
+//! ties, retractions, and truth-affecting edges against universal invariants
+//! and an independent brute-force reference model.
+
+use super::*;
+use crate::facts::verbs::{
+    memory_diff_snapshot, memory_timeline_snapshot, DiffFact, MemoryDiffRequest,
+    MemoryDiffResponse, MemoryTimelineRequest, MemoryTimelineResponse, TimelineEntry,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Instant;
+
+const DATES: [&str; 8] = [
+    "2026-01-01",
+    "2026-02-01",
+    "2026-03-01",
+    "2026-04-01",
+    "2026-05-01",
+    "2026-06-01",
+    "2026-07-01",
+    "2026-08-01",
+];
+const CITIES: [&str; 4] = ["Paris", "Rome", "Berlin", "Lisbon"];
+const CORE_SCOPES: [&str; 3] = ["", "prod", "PROD"];
+const CHAOS_SCOPES: [&str; 4] = ["", "prod", "PROD", "staging"];
+const EDGE_TYPES: [&str; 3] = ["depends_on", "corrects", "contradicts"];
+
+/// Deterministic xorshift64 PRNG so every failing scenario reproduces from its
+/// single printed seed with zero external dependencies.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        // Avoid the zero fixed point of xorshift64.
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15).max(1))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn usize(&mut self, upper: usize) -> usize {
+        (self.next_u64() as usize) % upper
+    }
+
+    fn chance(&mut self, num: usize, den: usize) -> bool {
+        self.usize(den) < num
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.usize(i + 1);
+            items.swap(i, j);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SimRev {
+    id: String,
+    article: String,
+    effective_from: Option<&'static str>,
+    effective_until: Option<&'static str>,
+    supersedes: Option<String>,
+    supersede_scope: &'static str,
+    supersede_mode: &'static str,
+    supports: Vec<String>,
+    revoked: bool,
+    /// Imported after fact writes so write-time eligibility permits facts
+    /// grounded in base revisions that later get superseded or lose support.
+    is_later_lifecycle: bool,
+    text: String,
+}
+
+#[derive(Clone, Debug)]
+struct SimWrite {
+    key: String,
+    predicate: &'static str,
+    object: &'static str,
+    cardinality: &'static str,
+    scope: &'static str,
+    valid_from: &'static str,
+    authority: i64,
+    groups: Vec<Vec<usize>>, // indices into Scenario::revs
+}
+
+#[derive(Clone, Debug)]
+struct SimEdge {
+    from_write: usize,
+    to_write: usize,
+    edge_type: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct Scenario {
+    is_core: bool,
+    revs: Vec<SimRev>,
+    writes: Vec<SimWrite>,
+    retractions: Vec<usize>, // indices into writes
+    edges: Vec<SimEdge>,
+    reconfirmation_pair: Option<(usize, usize)>, // (first_write, reconfirm_write)
+}
+
+fn generate_scenario(seed: u64) -> Scenario {
+    let mut rng = Rng::new(seed);
+    let is_core = seed.is_multiple_of(2);
+    let base_count = 3 + rng.usize(2); // 3..=4 base evidence revisions (imported before facts)
+    let later_count = 1 + rng.usize(3); // 1..=3 lifecycle revisions (imported after facts)
+    let mut revs: Vec<SimRev> = Vec::with_capacity(base_count + later_count);
+
+    // Base revisions: active from 2026-01-01 (or None) so facts can ground on
+    // them at write time, with optional scheduled expiry and optional
+    // `supports` link to an earlier root base revision.
+    for i in 0..base_count {
+        let id = format!("s{seed}-r{i}");
+        let article = format!("art-{}", i % 3);
+        let eff_from = if rng.chance(1, 2) { Some(DATES[0]) } else { None };
+        let eff_until = if rng.chance(2, 5) {
+            Some(DATES[1 + rng.usize(DATES.len() - 1)]) // 2026-02-01..=2026-08-01
+        } else {
+            None
+        };
+        let supports = if i > 0 && rng.chance(1, 3) {
+            let candidates: Vec<String> = revs
+                .iter()
+                .filter(|r| r.supports.is_empty())
+                .map(|r| r.id.clone())
+                .collect();
+            if !candidates.is_empty() {
+                vec![candidates[rng.usize(candidates.len())].clone()]
+            } else {
+                vec![]
+            }
+        } else {
+            vec![]
+        };
+        let revoked = rng.chance(1, 6);
+        let text = format!("Alice lives in a city record {i}.");
+        revs.push(SimRev {
+            id,
+            article,
+            effective_from: eff_from,
+            effective_until: eff_until,
+            supersedes: None,
+            supersede_scope: "",
+            supersede_mode: "full",
+            supports,
+            revoked,
+            is_later_lifecycle: false,
+            text,
+        });
+    }
+
+    // Later lifecycle revisions: supersede base or earlier later revisions
+    // (producing single-hop, transitive, and windowed supersessions) and may
+    // themselves be revoked.
+    for j in 0..later_count {
+        let idx = base_count + j;
+        let id = format!("s{seed}-r{idx}");
+        let article = format!("art-{}", idx % 3);
+        let eff_from_idx = rng.usize(6); // 0..=5
+        let eff_until_idx = if rng.chance(2, 5) && eff_from_idx + 1 < DATES.len() {
+            Some(eff_from_idx + 1 + rng.usize(DATES.len() - eff_from_idx - 1))
+        } else {
+            None
+        };
+        let target = rng.usize(idx);
+        let sc = if is_core || rng.chance(1, 2) { "" } else { "prod" };
+        let mode = if sc.is_empty() || rng.chance(1, 2) { "full" } else { "partial" };
+        let revoked = rng.chance(1, 6);
+        let text = format!("Alice lives in a correction record {idx}.");
+        revs.push(SimRev {
+            id,
+            article,
+            effective_from: Some(DATES[eff_from_idx]),
+            effective_until: eff_until_idx.map(|d| DATES[d]),
+            supersedes: Some(revs[target].id.clone()),
+            supersede_scope: sc,
+            supersede_mode: mode,
+            supports: vec![],
+            revoked,
+            is_later_lifecycle: true,
+            text,
+        });
+    }
+
+    // Helper: choose a base revision index whose effective window (and that of
+    // any `supports` revision it depends on) covers `date`.
+    let eligible_base_at = |date: &str| -> Vec<usize> {
+        revs.iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                !r.is_later_lifecycle
+                    && ref_temporal_ok(r, date)
+                    && r.supports.iter().all(|sup_id| {
+                        revs.iter()
+                            .find(|sr| sr.id == *sup_id)
+                            .is_some_and(|sr| !sr.is_later_lifecycle && ref_temporal_ok(sr, date))
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    };
+
+    let write_count = 3 + rng.usize(4); // 3..=6 writes
+    let mut writes: Vec<SimWrite> = Vec::with_capacity(write_count);
+    let mut reconfirmation_pair = None;
+    for i in 0..write_count {
+        let valid_from = DATES[rng.usize(DATES.len() - 1)]; // 0..=6
+        let pool = eligible_base_at(valid_from);
+        if pool.is_empty() {
+            continue;
+        }
+        let is_multi = !is_core && rng.chance(1, 3);
+        let predicate = if is_multi { "member_of" } else { "lives_in" };
+        let cardinality = if is_multi { "multi" } else { "single" };
+        let scopes: &[&str] = if is_core { &CORE_SCOPES } else { &CHAOS_SCOPES };
+        let scope = scopes[rng.usize(scopes.len())];
+        let object = CITIES[rng.usize(CITIES.len())];
+        let authority = rng.usize(3) as i64; // 0, 1, or 2
+        let group_shape = rng.usize(3);
+        let pick_pair = |rng: &mut Rng| -> Vec<usize> {
+            let a = pool[rng.usize(pool.len())];
+            if pool.len() == 1 {
+                return vec![a];
+            }
+            let mut b = pool[rng.usize(pool.len())];
+            if b == a {
+                b = pool[(rng.usize(pool.len() - 1) + 1) % pool.len()];
+            }
+            if b == a { vec![a] } else { vec![a, b] }
+        };
+        let groups = match group_shape {
+            0 => vec![vec![pool[rng.usize(pool.len())]]],
+            1 => {
+                // 2-span conjunctive group.
+                vec![pick_pair(&mut rng)]
+            }
+            _ => {
+                // 2 independent single-span groups (disjunctive).
+                let pair = pick_pair(&mut rng);
+                pair.into_iter().map(|ri| vec![ri]).collect()
+            }
+        };
+        writes.push(SimWrite {
+            key: format!("s{seed}-w{i}"),
+            predicate,
+            object,
+            cardinality,
+            scope,
+            valid_from,
+            authority,
+            groups,
+        });
+    }
+
+    // In a subset of core scenarios, inject an explicit reconfirmation of an
+    // earlier write on a later date (same value, scope, authority) so the
+    // reconfirmation invariant is always non-vacuously exercised.
+    if is_core && rng.chance(1, 2) && !writes.is_empty() {
+        let base_idx = rng.usize(writes.len());
+        let base = writes[base_idx].clone();
+        if let Some(base_d) = DATES.iter().position(|d| *d == base.valid_from) {
+            if base_d + 1 < DATES.len() - 1 {
+                let later_date = DATES[base_d + 1 + rng.usize(DATES.len() - 2 - base_d)];
+                let pool = eligible_base_at(later_date);
+                if !pool.is_empty() {
+                    let rev_i = pool[rng.usize(pool.len())];
+                    let reconf_idx = writes.len();
+                    writes.push(SimWrite {
+                        key: format!("s{seed}-wreconf"),
+                        predicate: base.predicate,
+                        object: base.object,
+                        cardinality: base.cardinality,
+                        scope: base.scope,
+                        valid_from: later_date,
+                        authority: base.authority,
+                        groups: vec![vec![rev_i]],
+                    });
+                    reconfirmation_pair = Some((base_idx, reconf_idx));
+                }
+            }
+        }
+    }
+
+    let mut retractions = Vec::new();
+    let mut edges = Vec::new();
+    if !is_core {
+        if rng.chance(1, 3) && !writes.is_empty() {
+            retractions.push(rng.usize(writes.len()));
+        }
+        let edge_count = rng.usize(3);
+        for _ in 0..edge_count {
+            if writes.len() < 2 {
+                break;
+            }
+            let from_write = rng.usize(writes.len());
+            let mut to_write = rng.usize(writes.len());
+            if to_write == from_write {
+                to_write = (from_write + 1) % writes.len();
+            }
+            edges.push(SimEdge {
+                from_write,
+                to_write,
+                edge_type: EDGE_TYPES[rng.usize(EDGE_TYPES.len())],
+            });
+        }
+    }
+
+    Scenario {
+        is_core,
+        revs,
+        writes,
+        retractions,
+        edges,
+        reconfirmation_pair,
+    }
+}
+
+type RecordedAssertion = (String, Vec<Vec<String>>);
+
+struct Materialized {
+    store: Store,
+    _dir: tempfile::TempDir,
+    db_path: std::path::PathBuf,
+    write_fact_ids: Vec<String>,
+    /// Durable `facts.authority` assigned at row creation (first write for that `fact_id`).
+    fact_authority: HashMap<String, i64>,
+    /// Per fact_id: all written assertions `(valid_from, support_groups_of_rev_ids)`.
+    assertions_by_fact: HashMap<String, Vec<RecordedAssertion>>,
+    /// Revisions marked revoked in the store.
+    revoked_revs: HashSet<String>,
+    /// Facts for which every single written support revision was revoked.
+    exclusively_revoked_facts: HashSet<String>,
+}
+
+fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materialized {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("inv.db");
+    let mut store = Store::open(&db_path).unwrap();
+    // Test-only speed optimization for ephemeral stores: use in-memory
+    // rollback journaling when this handle won't be reopened from disk; keep
+    // real on-disk WAL for restart-invariance stores.
+    if on_disk {
+        store.conn.execute_batch("PRAGMA synchronous = OFF;").unwrap();
+    } else {
+        store.conn.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF;").unwrap();
+    }
+
+    // Phase 1: import base evidence revisions (active during fact writes).
+    let mut rev_passages: Vec<(String, String)> = vec![(String::new(), String::new()); sc.revs.len()];
+    for (i, rev) in sc.revs.iter().enumerate() {
+        if rev.is_later_lifecycle {
+            continue;
+        }
+        let mut me = entry(&rev.id, &rev.article, "alpha", "2026-01-01");
+        me.effective_from = rev.effective_from.map(str::to_string);
+        me.effective_until = rev.effective_until.map(str::to_string);
+        me.supersedes = rev.supersedes.clone();
+        me.scope = rev.supersede_scope.to_string();
+        me.supersede_mode = rev.supersede_mode.to_string();
+        me.supports = rev.supports.clone();
+        imp(&mut store, me, &rev.text);
+        rev_passages[i] = passage(&store, &rev.id);
+    }
+
+    // Phase 2: write facts in the requested order.
+    let mut write_fact_ids = vec![String::new(); sc.writes.len()];
+    let mut fact_authority: HashMap<String, i64> = HashMap::new();
+    let mut assertions_by_fact: HashMap<String, Vec<RecordedAssertion>> = HashMap::new();
+    let mut fact_all_revs: HashMap<String, HashSet<String>> = HashMap::new();
+    for &wi in write_order {
+        let w = &sc.writes[wi];
+        let support_groups: Vec<Vec<FactSupportInput>> = w
+            .groups
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .map(|&ri| {
+                        let (pid, ptext) = &rev_passages[ri];
+                        support(pid, ptext, &sc.revs[ri].text)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut s = spec(&w.key, w.object, w.cardinality, w.valid_from, vec![]);
+        s.predicate = w.predicate.to_string();
+        s.scope = w.scope.to_string();
+        s.authority = w.authority;
+        s.support_groups = support_groups;
+        let fid = upsert_fact(&mut store, &s).unwrap().fact_id;
+        fact_authority.entry(fid.clone()).or_insert(w.authority);
+        let rev_groups: Vec<Vec<String>> = w
+            .groups
+            .iter()
+            .map(|g| g.iter().map(|&ri| sc.revs[ri].id.clone()).collect())
+            .collect();
+        for g in &rev_groups {
+            for r in g {
+                fact_all_revs.entry(fid.clone()).or_default().insert(r.clone());
+            }
+        }
+        assertions_by_fact
+            .entry(fid.clone())
+            .or_default()
+            .push((w.valid_from.to_string(), rev_groups));
+        write_fact_ids[wi] = fid;
+    }
+
+    // Phase 3: import later superseding revisions (single-hop, transitive,
+    // windowed), then apply revocations, retractions, and edges.
+    for (i, rev) in sc.revs.iter().enumerate() {
+        if !rev.is_later_lifecycle {
+            continue;
+        }
+        let mut me = entry(&rev.id, &rev.article, "alpha", "2026-01-01");
+        me.effective_from = rev.effective_from.map(str::to_string);
+        me.effective_until = rev.effective_until.map(str::to_string);
+        me.supersedes = rev.supersedes.clone();
+        me.scope = rev.supersede_scope.to_string();
+        me.supersede_mode = rev.supersede_mode.to_string();
+        me.supports = rev.supports.clone();
+        imp(&mut store, me, &rev.text);
+        rev_passages[i] = passage(&store, &rev.id);
+    }
+
+    let mut revoked_revs = HashSet::new();
+    for rev in &sc.revs {
+        if rev.revoked {
+            revoke(&store, &rev.id, "alpha").unwrap();
+            revoked_revs.insert(rev.id.clone());
+        }
+    }
+
+    for &wi in &sc.retractions {
+        let fid = &write_fact_ids[wi];
+        crate::facts::feedback::submit_belief_feedback(
+            &mut store,
+            "alpha",
+            fid,
+            "retract",
+            None,
+            None,
+            vec![],
+            vec![],
+            "soak-retract",
+            "tester",
+        )
+        .unwrap();
+    }
+
+    for e in &sc.edges {
+        let from_id = &write_fact_ids[e.from_write];
+        let to_id = &write_fact_ids[e.to_write];
+        if from_id == to_id {
+            continue;
+        }
+        // Ignore domain-validation rejections on random self-contradicting edges
+        // (e.g., cycles or duplicates); valid edges are installed normally.
+        let _ = edges::upsert_fact_edge(
+            &mut store,
+            &edges::FactEdgeSpec {
+                project: "alpha".into(),
+                from_fact_id: from_id.clone(),
+                to_fact_id: to_id.clone(),
+                edge_type: e.edge_type.into(),
+                revision: String::new(),
+            },
+        );
+    }
+
+    let exclusively_revoked_facts = fact_all_revs
+        .into_iter()
+        .filter(|(_, revs)| !revs.is_empty() && revs.iter().all(|r| revoked_revs.contains(r)))
+        .map(|(fid, _)| fid)
+        .collect();
+
+    Materialized {
+        store,
+        _dir: dir,
+        db_path,
+        write_fact_ids,
+        fact_authority,
+        assertions_by_fact,
+        revoked_revs,
+        exclusively_revoked_facts,
+    }
+}
+
+fn tl(store: &Store, predicate: Option<&str>, scope: &str, from: Option<&str>, to: Option<&str>, as_of: &str) -> MemoryTimelineResponse {
+    memory_timeline_snapshot(
+        store,
+        &projects(),
+        &MemoryTimelineRequest {
+            subject: "Alice".into(),
+            predicate: predicate.map(str::to_string),
+            scope: scope.into(),
+            from: from.map(str::to_string),
+            to: to.map(str::to_string),
+            as_of: as_of.into(),
+            limit: 200,
+        },
+    )
+    .unwrap()
+    .resolve()
+    .unwrap()
+}
+
+fn df(store: &Store, since: &str, until: &str, predicate: Option<&str>, scope: &str) -> MemoryDiffResponse {
+    memory_diff_snapshot(
+        store,
+        &projects(),
+        &MemoryDiffRequest {
+            since: since.into(),
+            until: until.into(),
+            subject: Some("Alice".into()),
+            predicate: predicate.map(str::to_string),
+            scope: scope.into(),
+            limit: 200,
+        },
+    )
+    .unwrap()
+    .resolve()
+    .unwrap()
+}
+
+// ---------- Independent brute-force reference evaluator ----------
+
+fn ref_temporal_ok(rev: &SimRev, as_of: &str) -> bool {
+    if let Some(f) = rev.effective_from {
+        if f > as_of {
+            return false;
+        }
+    }
+    if let Some(u) = rev.effective_until {
+        // Matches documented calendar-date bound: effective_until is inclusive on bare dates.
+        if u < as_of {
+            return false;
+        }
+    }
+    true
+}
+
+fn ref_supersedes_in_scope(rev: &SimRev, query_scope: &str) -> bool {
+    if rev.supersede_mode == "full" || rev.supersede_scope.is_empty() {
+        return true;
+    }
+    !query_scope.is_empty() && rev.supersede_scope.eq_ignore_ascii_case(query_scope)
+}
+
+fn ref_eligible_revs(sc: &Scenario, as_of: &str, query_scope: &str) -> HashSet<String> {
+    let by_id: HashMap<&str, &SimRev> = sc.revs.iter().map(|r| (r.id.as_str(), r)).collect();
+    // Build reverse supersession edges (target -> active supersessors in scope).
+    let mut active_supersessors: HashMap<&str, Vec<&str>> = HashMap::new();
+    for rev in &sc.revs {
+        if rev.revoked || !ref_temporal_ok(rev, as_of) || !ref_supersedes_in_scope(rev, query_scope) {
+            continue;
+        }
+        if let Some(target) = rev.supersedes.as_deref() {
+            active_supersessors.entry(target).or_default().push(rev.id.as_str());
+        }
+    }
+    let mut cache: HashMap<&str, bool> = HashMap::new();
+    let mut out = HashSet::new();
+    for rev in &sc.revs {
+        if rev.revoked || !ref_temporal_ok(rev, as_of) {
+            continue;
+        }
+        let mut visiting = HashSet::new();
+        if ref_is_superseded(&rev.id, &active_supersessors, &by_id, as_of, query_scope, &mut visiting, &mut cache) {
+            continue;
+        }
+        // Claim revision support chain must also be grounded in eligible revisions.
+        let mut ok = true;
+        for s in &rev.supports {
+            if !ref_support_ok(s, &active_supersessors, &by_id, as_of, query_scope, &mut cache) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            out.insert(rev.id.clone());
+        }
+    }
+    out
+}
+
+fn ref_is_superseded<'a>(
+    id: &'a str,
+    active_supersessors: &HashMap<&'a str, Vec<&'a str>>,
+    rev_map: &HashMap<&'a str, &'a SimRev>,
+    as_of: &str,
+    query_scope: &str,
+    visiting: &mut HashSet<&'a str>,
+    cache: &mut HashMap<&'a str, bool>,
+) -> bool {
+    if let Some(&v) = cache.get(id) {
+        return v;
+    }
+    if !visiting.insert(id) {
+        return false;
+    }
+    let mut sup = false;
+    if active_supersessors.contains_key(id) {
+        sup = true;
+    } else {
+        for r in rev_map.values() {
+            if r.supersedes.as_deref() == Some(id)
+                && ref_supersedes_in_scope(r, query_scope)
+                && ((!r.revoked && ref_temporal_ok(r, as_of))
+                    || ref_is_superseded(&r.id, active_supersessors, rev_map, as_of, query_scope, visiting, cache))
+            {
+                sup = true;
+                break;
+            }
+        }
+    }
+    visiting.remove(id);
+    cache.insert(id, sup);
+    sup
+}
+
+fn ref_support_ok<'a>(
+    id: &'a str,
+    active_supersessors: &HashMap<&'a str, Vec<&'a str>>,
+    by_id: &HashMap<&'a str, &'a SimRev>,
+    as_of: &str,
+    query_scope: &str,
+    cache: &mut HashMap<&'a str, bool>,
+) -> bool {
+    let Some(rev) = by_id.get(id) else { return false };
+    if rev.revoked || !ref_temporal_ok(rev, as_of) {
+        return false;
+    }
+    let mut visiting = HashSet::new();
+    if ref_is_superseded(id, active_supersessors, by_id, as_of, query_scope, &mut visiting, cache) {
+        return false;
+    }
+    rev.supports
+        .iter()
+        .all(|s| ref_support_ok(s, active_supersessors, by_id, as_of, query_scope, cache))
+}
+
+/// Timeless reference openability: matches `open_citation_for_projects` —
+/// revision is not revoked, and every support link (recursively) is not
+/// revoked and not superseded by any non-revoked revision.
+fn ref_openable_revs(sc: &Scenario) -> HashSet<String> {
+    let by_id: HashMap<&str, &SimRev> = sc.revs.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut timelessly_superseded: HashSet<&str> = HashSet::new();
+    for rev in &sc.revs {
+        if !rev.revoked && (rev.supersede_mode == "full" || rev.supersede_scope.is_empty()) {
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut cur = rev.supersedes.as_deref();
+            while let Some(t) = cur {
+                if !visited.insert(t) {
+                    break;
+                }
+                timelessly_superseded.insert(t);
+                cur = by_id
+                    .get(t)
+                    .filter(|p| p.supersede_mode == "full" || p.supersede_scope.is_empty())
+                    .and_then(|p| p.supersedes.as_deref());
+            }
+        }
+    }
+    fn support_grounded<'a>(
+        id: &'a str,
+        by_id: &HashMap<&'a str, &'a SimRev>,
+        sup: &HashSet<&'a str>,
+        visiting: &mut HashSet<&'a str>,
+    ) -> bool {
+        let Some(rev) = by_id.get(id) else { return false };
+        if rev.revoked || sup.contains(id) {
+            return false;
+        }
+        if !visiting.insert(id) {
+            return false;
+        }
+        let ok = rev.supports.iter().all(|s| support_grounded(s, by_id, sup, visiting));
+        visiting.remove(id);
+        ok
+    }
+    let mut out = HashSet::new();
+    for rev in &sc.revs {
+        if rev.revoked {
+            continue;
+        }
+        let mut visiting = HashSet::new();
+        if rev.supports.iter().all(|s| support_grounded(s, &by_id, &timelessly_superseded, &mut visiting)) {
+            out.insert(rev.id.clone());
+        }
+    }
+    out
+}
+
+/// Pointwise expected winning singleton `(raw_scope, object, status,
+/// valid_from, valid_until)` set at `as_of` for clean core scenarios.
+/// Runs purely over raw generated events + write-time `fact_id` identity
+/// (never calling `truth.rs` or `verbs.rs`).
+fn ref_singleton_winners_at(
+    sc: &Scenario,
+    write_fact_ids: &[String],
+    fact_authority: &HashMap<String, i64>,
+    eligible_revs: &HashSet<String>,
+    openable_revs: &HashSet<String>,
+    as_of: &str,
+    query_scope: &str,
+) -> BTreeSet<(String, String, String, String, Option<String>)> {
+    // Returns set of (raw_scope, object, status, valid_from, valid_until).
+    // Step 1: for each raw scope lane in scope visibility, build that lane's
+    // singleton timeline over eligible assertions.
+    struct LaneRun {
+        raw_scope: &'static str,
+        object: &'static str,
+        valid_from: &'static str,
+        valid_until: Option<&'static str>,
+        authority: i64,
+        status: &'static str,
+        // All eligible assertions of this run's fact inside its interval.
+        run_assertions: Vec<(usize, &'static str)>, // (write_idx, valid_from)
+    }
+    let mut by_scope: BTreeMap<&'static str, Vec<(usize, &SimWrite)>> = BTreeMap::new();
+    for (wi, w) in sc.writes.iter().enumerate() {
+        if !query_scope.is_empty() && !w.scope.is_empty() && !w.scope.eq_ignore_ascii_case(query_scope) {
+            continue;
+        }
+        let eligible_assertion = w.groups.iter().any(|g| {
+            !g.is_empty() && g.iter().all(|&ri| eligible_revs.contains(&sc.revs[ri].id))
+        });
+        if !eligible_assertion {
+            continue;
+        }
+        by_scope.entry(w.scope).or_default().push((wi, w));
+    }
+
+    let mut active_runs: Vec<LaneRun> = Vec::new();
+    for (raw_scope, items) in by_scope {
+        let mut by_epoch: BTreeMap<&'static str, Vec<(usize, &SimWrite)>> = BTreeMap::new();
+        for item in items {
+            by_epoch.entry(item.1.valid_from).or_default().push(item);
+        }
+        let epochs: Vec<(&'static str, Vec<(usize, &SimWrite)>)> = by_epoch.into_iter().collect();
+        struct Iv<'a> {
+            start: &'static str,
+            end: Option<&'static str>,
+            winners: Vec<(usize, &'a SimWrite)>,
+            conflicted: bool,
+        }
+        let mut ivs: Vec<Iv> = Vec::new();
+        for (idx, (start, list)) in epochs.iter().enumerate() {
+            let max_auth = list.iter().map(|(_, w)| w.authority).max().unwrap();
+            let mut seen_obj = HashSet::new();
+            let mut winners = Vec::new();
+            for &(wi, w) in list {
+                if w.authority == max_auth && seen_obj.insert(w.object) {
+                    winners.push((wi, w));
+                }
+            }
+            let end = epochs.get(idx + 1).map(|(d, _)| *d);
+            let conflicted = winners.len() > 1;
+            ivs.push(Iv { start, end, winners, conflicted });
+        }
+        let Some(center_idx) = ivs.iter().position(|iv| iv.start <= as_of && iv.end.is_none_or(|e| as_of < e)) else {
+            continue;
+        };
+        let center = &ivs[center_idx];
+        for &(win_wi, w) in &center.winners {
+            let win_fid = &write_fact_ids[win_wi];
+            let mut first = center_idx;
+            let mut last = center_idx;
+            if !center.conflicted {
+                while first > 0
+                    && !ivs[first - 1].conflicted
+                    && ivs[first - 1].winners.iter().any(|&(pwi, pw)| pw.object == w.object && &write_fact_ids[pwi] == win_fid)
+                {
+                    first -= 1;
+                }
+                while last + 1 < ivs.len()
+                    && !ivs[last + 1].conflicted
+                    && ivs[last + 1].winners.iter().any(|&(nwi, nw)| nw.object == w.object && &write_fact_ids[nwi] == win_fid)
+                {
+                    last += 1;
+                }
+            }
+            let status = if center.conflicted {
+                "conflicted"
+            } else if ivs[last].end.is_some() {
+                "superseded"
+            } else {
+                "active"
+            };
+            // Gather all assertions for this durable fact in [ivs[first].start, ivs[last].end).
+            let run_start = ivs[first].start;
+            let run_end = ivs[last].end;
+            let mut run_assertions = Vec::new();
+            for (wi2, w2) in sc.writes.iter().enumerate() {
+                if &write_fact_ids[wi2] == win_fid
+                    && w2.valid_from >= run_start
+                    && run_end.is_none_or(|e| w2.valid_from < e)
+                    && w2.valid_from <= as_of
+                {
+                    run_assertions.push((wi2, w2.valid_from));
+                }
+            }
+            active_runs.push(LaneRun {
+                raw_scope,
+                object: w.object,
+                valid_from: run_start,
+                valid_until: run_end,
+                // Matches `dominance_key` / `merge_scoped_slot_candidates`:
+                // cross-scope dominance compares durable `facts.authority`.
+                authority: fact_authority[win_fid],
+                status,
+                run_assertions,
+            });
+        }
+    }
+
+    // Step 2: scoped-overlay dominance at `as_of` when query_scope is non-empty.
+    let winners: Vec<LaneRun> = if query_scope.is_empty() {
+        active_runs
+    } else {
+        let dom = |r: &LaneRun| {
+            let exact = u8::from(!r.raw_scope.is_empty() && r.raw_scope.eq_ignore_ascii_case(query_scope));
+            (r.valid_from, r.authority, exact)
+        };
+        let Some(best) = active_runs.iter().map(dom).max() else {
+            return BTreeSet::new();
+        };
+        let mut kept: Vec<LaneRun> = active_runs.into_iter().filter(|r| dom(r) == best).collect();
+        let distinct_objects: HashSet<&str> = kept.iter().map(|r| r.object).collect();
+        if distinct_objects.len() >= 2 {
+            for r in &mut kept {
+                r.status = "conflicted";
+            }
+        }
+        kept
+    };
+
+    // Step 3: withhold winners that lack a complete openable support group
+    // inside their winning interval (WITHOUT resurrecting overridden bases!).
+    let mut out = BTreeSet::new();
+    for r in winners {
+        let has_openable = r.run_assertions.iter().any(|&(wi, _)| {
+            sc.writes[wi].groups.iter().any(|g| {
+                !g.is_empty()
+                    && g.iter().all(|&ri| {
+                        let id = &sc.revs[ri].id;
+                        eligible_revs.contains(id) && openable_revs.contains(id)
+                    })
+            })
+        });
+        if has_openable {
+            out.insert((
+                r.raw_scope.to_string(),
+                r.object.to_string(),
+                r.status.to_string(),
+                r.valid_from.to_string(),
+                r.valid_until.map(str::to_string),
+            ));
+        }
+    }
+    out
+}
+
+fn open_and_verify_token<'a>(
+    mat: &Materialized,
+    tok: &str,
+    ctx: &str,
+    seed: u64,
+    cache: &'a mut HashMap<String, String>,
+) -> &'a str {
+    if !cache.contains_key(tok) {
+        let opened = mat
+            .store
+            .open_citation_for_projects(tok, &projects())
+            .unwrap_or_else(|e| panic!("seed={seed} {ctx}: open_citation error for {tok}: {e}"));
+        let open = opened.unwrap_or_else(|| panic!("seed={seed} {ctx}: unopenable citation {tok}"));
+        assert!(
+            !mat.revoked_revs.contains(&open.revision),
+            "seed={seed} {ctx}: revoked revision {} surfaced via citation {tok}",
+            open.revision
+        );
+        cache.insert(tok.to_string(), open.revision);
+    }
+    cache.get(tok).unwrap().as_str()
+}
+
+fn check_timeline_invariants(
+    mat: &Materialized,
+    res: &MemoryTimelineResponse,
+    scope: &str,
+    as_of: &str,
+    seed: u64,
+    open_cache: &mut HashMap<String, String>,
+) {
+    let ctx = format!("timeline(scope={scope:?}, as_of={as_of})");
+    let eligible = if res.entries.is_empty() {
+        HashMap::new()
+    } else {
+        crate::store::eligible_revisions(&mat.store, &projects(), as_of, scope).unwrap()
+    };
+    for e in &res.entries {
+        assert!(
+            !mat.exclusively_revoked_facts.contains(&e.fact_id),
+            "seed={seed} {ctx}: exclusively revoked fact {} appeared in {e:?}",
+            e.fact_id
+        );
+        if let Some(sup_id) = e.supersedes_fact_id.as_deref() {
+            assert!(
+                !mat.exclusively_revoked_facts.contains(sup_id),
+                "seed={seed} {ctx}: exclusively revoked fact {sup_id} appeared as supersedes_fact_id in {e:?}"
+            );
+        }
+        assert!(!e.citations.is_empty(), "seed={seed} {ctx}: empty citations on timeline entry {e:?}");
+
+        // Interval provenance: every emitted citation must open to a revision
+        // belonging to a complete support group of an assertion of this fact
+        // inside [valid_from, valid_until) and <= as_of. For a scoped resumed
+        // continuation segment (e.g. F8 seed 3885, where the same `fact_id`
+        // was already clipped earlier and has no new assertion at the resumed
+        // `valid_from`), allow that fact's earlier pre-override assertion
+        // still strictly before `valid_until`.
+        let assertions = mat
+            .assertions_by_fact
+            .get(&e.fact_id)
+            .unwrap_or_else(|| panic!("seed={seed} {ctx}: unknown fact_id {}", e.fact_id));
+        let in_exact_interval = |vf: &str| {
+            vf >= e.valid_from.as_str()
+                && vf <= as_of
+                && e.valid_until.as_deref().is_none_or(|vu| vf < vu)
+        };
+        let is_scoped_resumption = !scope.is_empty()
+            && !assertions.iter().any(|(vf, _)| in_exact_interval(vf.as_str()))
+            && res.entries.iter().any(|prev| {
+                prev.fact_id == e.fact_id
+                    && prev.valid_from.as_str() < e.valid_from.as_str()
+                    && prev.valid_until.as_deref().is_some_and(|pu| pu <= e.valid_from.as_str())
+            });
+        let valid_revs: HashSet<&str> = assertions
+            .iter()
+            .filter(|(vf, _)| {
+                if is_scoped_resumption {
+                    vf.as_str() < e.valid_from.as_str()
+                        && vf.as_str() <= as_of
+                        && e.valid_until.as_deref().is_none_or(|vu| vf.as_str() < vu)
+                } else {
+                    in_exact_interval(vf.as_str())
+                }
+            })
+            .flat_map(|(_, groups)| {
+                groups
+                    .iter()
+                    .filter(|g| g.iter().all(|r| eligible.contains_key(r.as_str())))
+                    .flat_map(|g| g.iter().map(String::as_str))
+            })
+            .collect();
+        for tok in &e.citations {
+            let rev = open_and_verify_token(mat, tok, &ctx, seed, open_cache);
+            assert!(
+                valid_revs.contains(rev),
+                "seed={seed} {ctx}: citation {tok} -> {rev} not from complete eligible assertion in [{}, {:?}): entry={e:?}, valid_revs={valid_revs:?}",
+                e.valid_from,
+                e.valid_until
+            );
+        }
+    }
+
+    // Zero singleton overlap in scoped timelines for non-conflicted intervals.
+    if !scope.is_empty() {
+        let mut by_slot: BTreeMap<(&str, &str, &str), Vec<&TimelineEntry>> = BTreeMap::new();
+        for e in &res.entries {
+            if e.slot_cardinality == "single" && e.status != "conflicted" {
+                by_slot
+                    .entry((e.project.as_str(), e.subject_entity_id.as_str(), e.predicate.as_str()))
+                    .or_default()
+                    .push(e);
+            }
+        }
+        for (slot, rows) in by_slot {
+            for i in 0..rows.len() {
+                for j in (i + 1)..rows.len() {
+                    let a = rows[i];
+                    let b = rows[j];
+                    let a_before_b = a.valid_until.as_deref().is_some_and(|u| u <= b.valid_from.as_str());
+                    let b_before_a = b.valid_until.as_deref().is_some_and(|u| u <= a.valid_from.as_str());
+                    let closed_historical_conflict = a.status == "superseded"
+                        && b.status == "superseded"
+                        && a.valid_from == b.valid_from
+                        && a.valid_until == b.valid_until
+                        && a.object != b.object;
+                    // Case-variant scopes (e.g. PROD and prod) holding the exact
+                    // same object value from the same onset are equal-dominance
+                    // corroboration, not a conflict or a partial overlap — each
+                    // lane preserves its own future successor boundary (F5).
+                    let case_variant_corroboration = a.scope != b.scope
+                        && a.scope.eq_ignore_ascii_case(&b.scope)
+                        && a.object == b.object
+                        && a.valid_from == b.valid_from;
+                    assert!(
+                        a_before_b || b_before_a || closed_historical_conflict || case_variant_corroboration,
+                        "seed={seed} {ctx}: overlapping non-conflicted singleton intervals in slot {slot:?}: a={a:?}, b={b:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct DiffCheckCtx<'a> {
+    since: &'a str,
+    until: &'a str,
+    scope: &'a str,
+    eligible_since: &'a HashMap<String, crate::store::RevisionMeta>,
+    eligible_until: &'a HashMap<String, crate::store::RevisionMeta>,
+    seed: u64,
+}
+
+fn check_diff_fact_invariants(
+    mat: &Materialized,
+    fact: &DiffFact,
+    is_before_or_removed: bool,
+    dc: &DiffCheckCtx<'_>,
+    open_cache: &mut HashMap<String, String>,
+) {
+    let ctx = format!("diff(since={}, until={}, scope={:?})", dc.since, dc.until, dc.scope);
+    assert!(
+        !mat.exclusively_revoked_facts.contains(&fact.fact_id),
+        "seed={} {ctx}: exclusively revoked fact {} appeared in {fact:?}",
+        dc.seed,
+        fact.fact_id
+    );
+    assert_eq!(
+        fact.evidence_withdrawn,
+        fact.citations.is_empty(),
+        "seed={} {ctx}: evidence_withdrawn flag mismatch on {fact:?}",
+        dc.seed
+    );
+    for tok in &fact.citations {
+        open_and_verify_token(mat, tok, &ctx, dc.seed, open_cache);
+    }
+    if is_before_or_removed && !fact.citations.is_empty() {
+        // Every emitted before/removed citation must belong to a complete
+        // support group eligible at since, eligible at until, AND openable.
+        let assertions = &mat.assertions_by_fact[&fact.fact_id];
+        let allowed_revs: HashSet<&str> = assertions
+            .iter()
+            .filter(|(vf, _)| {
+                vf.as_str() <= dc.since
+                    && (fact.slot_cardinality != "single"
+                        || (vf.as_str() >= fact.valid_from.as_str()
+                            && fact.valid_until.as_deref().is_none_or(|vu| vf.as_str() < vu)))
+            })
+            .flat_map(|(_, groups)| {
+                groups
+                    .iter()
+                    .filter(|g| {
+                        g.iter().all(|r| {
+                            dc.eligible_since.contains_key(r.as_str())
+                                && dc.eligible_until.contains_key(r.as_str())
+                        })
+                    })
+                    .flat_map(|g| g.iter().map(String::as_str))
+            })
+            .collect();
+        for tok in &fact.citations {
+            let rev = open_and_verify_token(mat, tok, &ctx, dc.seed, open_cache);
+            assert!(
+                allowed_revs.contains(rev),
+                "seed={} {ctx}: before/removed citation {tok} -> {rev} not in since∩until complete groups {allowed_revs:?} for {fact:?}",
+                dc.seed
+            );
+        }
+    }
+}
+
+fn check_diff_invariants(
+    mat: &Materialized,
+    res: &MemoryDiffResponse,
+    since: &str,
+    until: &str,
+    scope: &str,
+    seed: u64,
+    open_cache: &mut HashMap<String, String>,
+) {
+    let eligible_since = crate::store::eligible_revisions(&mat.store, &projects(), since, scope).unwrap();
+    let eligible_until = crate::store::eligible_revisions(&mat.store, &projects(), until, scope).unwrap();
+    let dc = DiffCheckCtx {
+        since,
+        until,
+        scope,
+        eligible_since: &eligible_since,
+        eligible_until: &eligible_until,
+        seed,
+    };
+    for tr in &res.updated {
+        for f in &tr.before {
+            check_diff_fact_invariants(mat, f, true, &dc, open_cache);
+        }
+        for f in &tr.after {
+            check_diff_fact_invariants(mat, f, false, &dc, open_cache);
+        }
+    }
+    for f in &res.added {
+        check_diff_fact_invariants(mat, f, false, &dc, open_cache);
+    }
+    for f in &res.removed {
+        check_diff_fact_invariants(mat, f, true, &dc, open_cache);
+    }
+}
+
+fn run_seed(seed: u64, check_order_and_restart: bool) {
+    let sc = generate_scenario(seed);
+    let default_order: Vec<usize> = (0..sc.writes.len()).collect();
+    let mat = materialize(&sc, &default_order, check_order_and_restart);
+    let openable_revs: HashSet<String> = sc
+        .revs
+        .iter()
+        .filter(|r| {
+            mat.store
+                .open_citation_for_projects(&crate::citation::token_for(&format!("{}#p1", r.id)), &projects())
+                .unwrap()
+                .is_some()
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    // Sanity-check independent timeless openability model against the store.
+    let ref_openable = ref_openable_revs(&sc);
+    assert_eq!(
+        openable_revs, ref_openable,
+        "seed={seed}: ref_openable mismatch: store={openable_revs:?} ref={ref_openable:?} revs={:?}",
+        sc.revs
+    );
+
+    let mut open_cache: HashMap<String, String> = HashMap::new();
+    let check_scopes = ["", "prod"];
+    let check_dates = ["2026-02-01", "2026-04-01", "2026-07-01"];
+
+    for &scope in &check_scopes {
+        for &as_of in &check_dates {
+            let line = tl(&mat.store, None, scope, None, None, as_of);
+            check_timeline_invariants(&mat, &line, scope, as_of, seed, &mut open_cache);
+
+            // diff(t, t) must always have zero changes.
+            let self_diff = df(&mat.store, as_of, as_of, None, scope);
+            assert_eq!(
+                self_diff.total_changes, 0,
+                "seed={seed}: diff({as_of}, {as_of}, scope={scope:?}) non-empty: {self_diff:?}"
+            );
+
+            // Reference evaluator cross-check on clean core scenarios: runs
+            // purely over raw generated events (zero calls to truth.rs/verbs.rs/eligibility.rs).
+            // Note: on `seed=8086`-shaped single-raw-scope scenarios where
+            // `write.rs` merged a higher-authority duplicate into a lower-
+            // authority durable `facts.authority`, `timeline` (unmerged single
+            // scope) uses assertion authority while `dominance_key` uses
+            // `facts.authority`.
+            if sc.is_core {
+                let ref_elig = ref_eligible_revs(&sc, as_of, scope);
+                let has_merged_authority_mismatch = sc.writes.iter().enumerate().any(|(i, w)| {
+                    w.authority != mat.fact_authority[&mat.write_fact_ids[i]]
+                });
+                if !has_merged_authority_mismatch {
+                    let expected = ref_singleton_winners_at(&sc, &mat.write_fact_ids, &mat.fact_authority, &ref_elig, &ref_openable, as_of, scope);
+                    let actual: BTreeSet<(String, String, String, String, Option<String>)> = line
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            e.slot_cardinality == "single"
+                                && e.valid_from.as_str() <= as_of
+                                && e.valid_until.as_deref().is_none_or(|u| as_of < u)
+                        })
+                        .map(|e| (e.scope.clone(), e.object.clone(), e.status.clone(), e.valid_from.clone(), e.valid_until.clone()))
+                        .collect();
+                    assert_eq!(
+                        actual, expected,
+                        "seed={seed} scope={scope:?} as_of={as_of}: timeline != reference model\nactual={actual:?}\nexpected={expected:?}\nref_elig={ref_elig:?}\nline={line:?}\nsc={sc:?}"
+                    );
+                }
+            }
+        }
+
+        // Cross-operation diff vs timeline checks.
+        let pairs = [("2026-02-01", "2026-04-01"), ("2026-02-01", "2026-07-01"), ("2026-04-01", "2026-07-01")];
+        for &(since, until) in &pairs {
+            let d = df(&mat.store, since, until, None, scope);
+            check_diff_invariants(&mat, &d, since, until, scope, seed, &mut open_cache);
+
+            // Every singleton winner added or transitioned into at `until`
+            // must agree with `timeline(until)` on (scope, object, status).
+            let tl_until = tl(&mat.store, None, scope, None, None, until);
+            let tl_active: HashMap<(String, String, String), (String, String)> = tl_until
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.slot_cardinality == "single"
+                        && e.valid_from.as_str() <= until
+                        && e.valid_until.as_deref().is_none_or(|u| until < u)
+                })
+                .map(|e| ((e.scope.clone(), e.object.clone(), e.predicate.clone()), (e.status.clone(), e.fact_id.clone())))
+                .collect();
+            for tr in &d.updated {
+                for f in &tr.after {
+                    if f.slot_cardinality == "single" && !f.citations.is_empty() {
+                        let key = (f.scope.clone(), f.object.clone(), f.predicate.clone());
+                        let tl_hit = tl_active.get(&key);
+                        assert_eq!(
+                            tl_hit.map(|(s, _)| s.as_str()),
+                            Some(f.status.as_str()),
+                            "seed={seed} diff({since},{until},scope={scope:?}).after != timeline({until}) for {f:?}\ntl_until={tl_until:?}"
+                        );
+                    }
+                }
+            }
+            for f in &d.added {
+                if f.slot_cardinality == "single" && !f.citations.is_empty() {
+                    let key = (f.scope.clone(), f.object.clone(), f.predicate.clone());
+                    let tl_hit = tl_active.get(&key);
+                    assert_eq!(
+                        tl_hit.map(|(s, _)| s.as_str()),
+                        Some(f.status.as_str()),
+                        "seed={seed} diff({since},{until},scope={scope:?}).added != timeline({until}) for {f:?}\ntl_until={tl_until:?}"
+                    );
+                }
+            }
+        }
+
+        // Windowed timeline invariants (from, to).
+        let win = tl(&mat.store, None, scope, Some("2026-02-01"), Some("2026-05-01"), "2026-07-01");
+        check_timeline_invariants(&mat, &win, scope, "2026-07-01", seed, &mut open_cache);
+    }
+
+    // Reconfirmation invariant: if our injected reconfirmation is uninterrupted
+    // and no conflicting fact exists at the same date, diff across just the
+    // reconfirmation window must not invent a phantom transition for it.
+    if let Some((base_wi, reconf_wi)) = sc.reconfirmation_pair {
+        let base_w = &sc.writes[base_wi];
+        let reconf_w = &sc.writes[reconf_wi];
+        let uninterrupted = sc.writes.iter().enumerate().all(|(idx, w)| {
+            idx == base_wi || idx == reconf_wi || (w.object == base_w.object && w.scope == base_w.scope)
+        });
+        if uninterrupted {
+            let d = df(&mat.store, base_w.valid_from, reconf_w.valid_from, Some(base_w.predicate), base_w.scope);
+            assert!(
+                d.updated.is_empty(),
+                "seed={seed}: uninterrupted reconfirmation caused phantom diff transition: {d:?}"
+            );
+        }
+    }
+
+    // Sampled ingestion-order & SQLite restart invariance.
+    if check_order_and_restart {
+        // 1. Exact response invariance across SQLite close + reopen.
+        let base_db = mat.db_path.clone();
+        let mut base_tls = Vec::new();
+        let mut base_dfs = Vec::new();
+        for &scope in &check_scopes {
+            base_tls.push(tl(&mat.store, None, scope, None, None, "2026-07-01"));
+            base_dfs.push(df(&mat.store, "2026-02-01", "2026-07-01", None, scope));
+        }
+        let reopened_same = Store::open(&base_db).unwrap();
+        for (i, &scope) in check_scopes.iter().enumerate() {
+            let reop_tl = tl(&reopened_same, None, scope, None, None, "2026-07-01");
+            assert_eq!(
+                base_tls[i], reop_tl,
+                "seed={seed} scope={scope:?}: SQLite restart timeline mismatch\nbase={:?}\nreopened={reop_tl:?}",
+                base_tls[i]
+            );
+            let reop_df = df(&reopened_same, "2026-02-01", "2026-07-01", None, scope);
+            assert_eq!(
+                base_dfs[i], reop_df,
+                "seed={seed} scope={scope:?}: SQLite restart diff mismatch\nbase={:?}\nreopened={reop_df:?}",
+                base_dfs[i]
+            );
+        }
+
+        // 2. Semantic projection invariance across permuted write order
+        // (preserving relative chronological order within each (scope,
+        // predicate, object) lineage, matching write.rs's forward-only merge).
+        // `fact_id` itself may differ when an intervening value arrived before
+        // vs after a later reconfirmation, so we compare every semantic field.
+        let mut rng = Rng::new(seed ^ 0xA5A5_5A5A_1234_5678);
+        let mut permuted = default_order.clone();
+        rng.shuffle(&mut permuted);
+        let mut slots: HashMap<(&str, &str, &str), Vec<usize>> = HashMap::new();
+        for &wi in &default_order {
+            let w = &sc.writes[wi];
+            slots.entry((w.scope, w.predicate, w.object)).or_default().push(wi);
+        }
+        let mut cursors: HashMap<(&str, &str, &str), usize> = HashMap::new();
+        for slot_wi in &mut permuted {
+            let w = &sc.writes[*slot_wi];
+            let key = (w.scope, w.predicate, w.object);
+            let idx = cursors.entry(key).or_insert(0);
+            *slot_wi = slots[&key][*idx];
+            *idx += 1;
+        }
+        let mat2 = materialize(&sc, &permuted, true);
+        let db_path = mat2.db_path.clone();
+        drop(mat2.store);
+        let reopened = Store::open(&db_path).unwrap();
+
+        let tl_proj = |r: &MemoryTimelineResponse| {
+            r.entries
+                .iter()
+                .map(|e| (
+                    e.project.clone(), e.subject_entity_id.clone(), e.predicate.clone(),
+                    e.object.clone(), e.fact_semantics.clone(), e.slot_cardinality.clone(),
+                    e.status.clone(), e.valid_from.clone(), e.valid_until.clone(),
+                    e.scope.clone(), e.citations.clone(),
+                ))
+                .collect::<Vec<_>>()
+        };
+        let df_fact_proj = |f: &DiffFact| {
+            (
+                (
+                    f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone(),
+                    f.object.clone(), f.fact_semantics.clone(), f.slot_cardinality.clone(),
+                ),
+                (
+                    f.status.clone(), f.valid_from.clone(), f.valid_until.clone(),
+                    f.scope.clone(), f.citations.clone(), f.evidence_withdrawn, f.removal_reason.clone(),
+                ),
+            )
+        };
+        let df_proj = |r: &MemoryDiffResponse| {
+            let mut updated: Vec<_> = r
+                .updated
+                .iter()
+                .map(|tr| {
+                    let mut b: Vec<_> = tr.before.iter().map(df_fact_proj).collect();
+                    let mut a: Vec<_> = tr.after.iter().map(df_fact_proj).collect();
+                    b.sort();
+                    a.sort();
+                    (tr.project.clone(), tr.subject_entity_id.clone(), tr.predicate.clone(), tr.scope.clone(), b, a)
+                })
+                .collect();
+            updated.sort();
+            let mut added: Vec<_> = r.added.iter().map(df_fact_proj).collect();
+            added.sort();
+            let mut removed: Vec<_> = r.removed.iter().map(df_fact_proj).collect();
+            removed.sort();
+            (r.status.clone(), r.since.clone(), r.until.clone(), r.scope.clone(), r.total_changes, updated, added, removed)
+        };
+
+        // Only compare full interval/status equality across write-order
+        // permutations when `write.rs`'s forward-only merge/close rule
+        // assigns the same durable `fact_id` partition (otherwise an
+        // intervening rival closing before vs after a reconfirmation splits
+        // one lineage into two distinct durable rows — documented `write.rs`
+        // behavior, e.g. seeds 60/5040/7760). When partitions match, EVERY
+        // semantic field of both timeline and diff must agree identically.
+        let same_fact_partition = mat.write_fact_ids == mat2.write_fact_ids;
+        let has_merged_authority_mismatch = sc.writes.iter().enumerate().any(|(i, w)| {
+            w.authority != mat.fact_authority[&mat.write_fact_ids[i]]
+        });
+        for (i, &scope) in check_scopes.iter().enumerate() {
+            let reop_tl = tl(&reopened, None, scope, None, None, "2026-07-01");
+            if same_fact_partition && !has_merged_authority_mismatch {
+                assert_eq!(
+                    tl_proj(&base_tls[i]), tl_proj(&reop_tl),
+                    "seed={seed} scope={scope:?}: ingestion-order/restart timeline mismatch\nbase={:?}\nreopened={reop_tl:?}",
+                    base_tls[i]
+                );
+                let reop_df = df(&reopened, "2026-02-01", "2026-07-01", None, scope);
+                assert_eq!(
+                    df_proj(&base_dfs[i]), df_proj(&reop_df),
+                    "seed={seed} scope={scope:?}: ingestion-order/restart diff mismatch\nbase={:?}\nreopened={reop_df:?}",
+                    base_dfs[i]
+                );
+            } else if !has_merged_authority_mismatch {
+                // Even when `write.rs` splits a durable `fact_id`, the active
+                // winning `(scope, predicate, object)` set at `2026-07-01`
+                // must remain invariant.
+                let active_objs = |r: &MemoryTimelineResponse| -> BTreeSet<(String, String, String)> {
+                    r.entries
+                        .iter()
+                        .filter(|e| e.valid_from.as_str() <= "2026-07-01" && e.valid_until.as_deref().is_none_or(|u| "2026-07-01" < u))
+                        .map(|e| (e.scope.clone(), e.predicate.clone(), e.object.clone()))
+                        .collect()
+                };
+                assert_eq!(
+                    active_objs(&base_tls[i]), active_objs(&reop_tl),
+                    "seed={seed} scope={scope:?}: active winners diverged across write-order permutation"
+                );
+            }
+        }
+    }
+}
+
+fn run_seed_range(total: u64, sample_every: u64) {
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4).min(total.max(1) as usize);
+    let chunk = (total as usize).div_ceil(workers);
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for w in 0..workers {
+            let start = (w * chunk) as u64;
+            let end = ((w + 1) * chunk).min(total as usize) as u64;
+            if start >= end {
+                continue;
+            }
+            handles.push(s.spawn(move || {
+                for seed in start..end {
+                    run_seed(seed, seed % sample_every == 0);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("invariant worker panicked");
+        }
+    });
+}
+
+#[test]
+fn verbs_cross_operation_invariants_ci() {
+    let start = Instant::now();
+    run_seed_range(200, 10);
+    eprintln!("verbs_cross_operation_invariants_ci: 200 seeds passed in {:.2?}", start.elapsed());
+}
+
+#[test]
+#[ignore]
+fn verbs_cross_operation_invariants_10k_soak() {
+    let start = Instant::now();
+    run_seed_range(10_000, 20);
+    println!(
+        "verbs_cross_operation_invariants_10k_soak: 10000 seeds passed in {:.2?}",
+        start.elapsed()
+    );
+}

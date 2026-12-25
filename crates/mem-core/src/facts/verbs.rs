@@ -166,10 +166,15 @@ fn candidate_active_at(candidate: &SingletonIntervalCandidate, epoch: i64) -> bo
 /// authority, then scope specificity — evaluated pointwise over every epoch
 /// boundary rather than only at as_of, so base rows close where scoped
 /// overlays begin and never overlap them in windowed reads.
+/// Returns `(start_epoch, end_epoch, citation_start_epoch, entry)` where
+/// `citation_start_epoch` equals `candidate.valid_from_epoch` so a resumed
+/// continuation segment (e.g. a base row resuming after a shorter override
+/// expires at `as_of`, F8 seed 3885) retains its own pre-override evidence
+/// while still excluding any assertion at or after `end_epoch` (F2).
 fn merge_scoped_slot_candidates(
     candidates: &[SingletonIntervalCandidate],
     as_of_epoch: i64,
-) -> Vec<(i64, Option<i64>, TimelineEntry)> {
+) -> Vec<(i64, Option<i64>, i64, TimelineEntry)> {
     let mut boundaries: Vec<i64> = Vec::new();
     let mut displays: HashMap<i64, String> = HashMap::new();
     for candidate in candidates {
@@ -185,7 +190,11 @@ fn merge_scoped_slot_candidates(
             })
             .or_insert_with(|| candidate.entry.valid_from.clone());
         if let (Some(until_epoch), Some(until)) = (candidate.valid_until_epoch, candidate.entry.valid_until.clone()) {
-            if until_epoch < as_of_epoch {
+            // Include `until_epoch == as_of_epoch`: half-open intervals
+            // `[valid_from, valid_until)` expire AT `valid_until`, so a
+            // candidate closing at `as_of` must not stretch past `as_of` as
+            // active (caught by F8 soak seed 3885).
+            if until_epoch <= as_of_epoch {
                 boundaries.push(until_epoch);
                 displays.entry(until_epoch)
                     .and_modify(|cur| {
@@ -299,7 +308,7 @@ fn merge_scoped_slot_candidates(
                 entry.status = "superseded".to_string();
                 segment.end
             };
-            out.push((segment.start, end_epoch, entry));
+            out.push((segment.start, end_epoch, candidate.valid_from_epoch, entry));
         }
     }
     out
@@ -669,16 +678,16 @@ impl MemoryTimelineSnapshot {
 
         for (_slot, candidates) in singleton_slots {
             let distinct_scopes: HashSet<&str> = candidates.iter().map(|candidate| candidate.entry.scope.as_str()).collect();
-            let finalized: Vec<(i64, Option<i64>, TimelineEntry)> = if self.scope.is_empty() || distinct_scopes.len() <= 1 {
+            let finalized: Vec<(i64, Option<i64>, i64, TimelineEntry)> = if self.scope.is_empty() || distinct_scopes.len() <= 1 {
                 candidates
                     .into_iter()
                     .filter(|candidate| candidate.valid_until_epoch != Some(candidate.valid_from_epoch))
-                    .map(|candidate| (candidate.valid_from_epoch, candidate.valid_until_epoch, candidate.entry))
+                    .map(|candidate| (candidate.valid_from_epoch, candidate.valid_until_epoch, candidate.valid_from_epoch, candidate.entry))
                     .collect()
             } else {
                 merge_scoped_slot_candidates(&candidates, self.as_of_epoch)
             };
-            for (start_epoch, end_epoch, mut entry) in finalized {
+            for (start_epoch, end_epoch, citation_start_epoch, mut entry) in finalized {
                 if end_epoch == Some(start_epoch) {
                     continue;
                 }
@@ -690,7 +699,7 @@ impl MemoryTimelineSnapshot {
                     &self.sql,
                     &entry.fact_id,
                     self.as_of_epoch,
-                    Some((start_epoch, end_epoch)),
+                    Some((citation_start_epoch.min(start_epoch), end_epoch)),
                     |rev| self.eligible.contains_key(rev) && self.openable_revisions.contains(rev),
                 );
                 let citations = citations_from_backing(&backing);

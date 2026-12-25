@@ -798,7 +798,14 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
                 .collect();
             if distinct_objects.len() >= 2 {
                 for idx in idxs {
-                    if facts[idx].status == BeliefStatus::Active.as_str() {
+                    // A surviving winner marked `superseded` only because of a
+                    // scheduled future successor is still actively conflicted at
+                    // `as_of` — match `merge_scoped_slot_candidates` while
+                    // preserving `stale_dependency` / `needs_recheck`.
+                    if matches!(
+                        BeliefStatus::parse(&facts[idx].status),
+                        Some(BeliefStatus::Active | BeliefStatus::Superseded)
+                    ) {
                         facts[idx].status = BeliefStatus::Conflicted.as_str().to_string();
                     }
                 }

@@ -1368,3 +1368,92 @@ fn diff_conjunctive_group_partial_expiry_classifies_expired() {
         "partial conjunctive expiry classifies as expired: {removed:?}");
     assert!(removed.evidence_withdrawn, "broken conjunction withdraws evidence: {removed:?}");
 }
+
+#[test]
+fn diff_scoped_case_variant_conflict_with_scheduled_future_successor() {
+    // Minimized regression for F8 soak seed 62: PROD Berlin (2026-04-01, open)
+    // ties with prod Rome (2026-04-01, closed at 2026-06-01 by scheduled future
+    // prod Paris). At as_of=2026-04-01 in scope="prod", BOTH timeline and diff
+    // must report both Berlin and Rome as "conflicted" (not Rome as
+    // "superseded" in diff).
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("s62-ev", "a", "alpha", "2026-01-01"), "Alice lives in Berlin. Alice lives in Rome. Alice lives in Paris.");
+    let (pid, text) = passage(&store, "s62-ev");
+    let mut berlin = spec("s62-berlin", "Berlin", "single", "2026-04-01", vec![support(&pid, &text, "Alice lives in Berlin")]);
+    berlin.scope = "PROD".into();
+    berlin.authority = 1;
+    upsert_fact(&mut store, &berlin).unwrap();
+    let mut rome = spec("s62-rome", "Rome", "single", "2026-04-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+    rome.scope = "prod".into();
+    rome.authority = 1;
+    upsert_fact(&mut store, &rome).unwrap();
+    let mut paris = spec("s62-paris", "Paris", "single", "2026-06-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    paris.scope = "prod".into();
+    paris.authority = 2;
+    upsert_fact(&mut store, &paris).unwrap();
+
+    let line = timeline(&store, &treq("Alice", Some("lives_in"), "prod", None, None, "2026-04-01", 50));
+    let mut line_statuses: Vec<(&str, &str, Option<&str>)> = line.entries.iter()
+        .map(|e| (e.object.as_str(), e.status.as_str(), e.valid_until.as_deref()))
+        .collect();
+    line_statuses.sort();
+    assert_eq!(line_statuses, vec![
+        ("Berlin", "conflicted", None),
+        ("Rome", "conflicted", Some("2026-06-01")),
+    ], "timeline reports both conflicted while preserving Rome's future boundary: {line:?}");
+
+    let out = diff(&store, &dreq("2026-02-01", "2026-04-01", Some("Alice"), Some("lives_in"), "prod", 50));
+    let mut added_statuses: Vec<(&str, &str, Option<&str>)> = out.added.iter()
+        .map(|f| (f.object.as_str(), f.status.as_str(), f.valid_until.as_deref()))
+        .collect();
+    added_statuses.sort();
+    assert_eq!(added_statuses, vec![
+        ("Berlin", "conflicted", None),
+        ("Rome", "conflicted", Some("2026-06-01")),
+    ], "diff matches timeline on cross-scope conflict with future successor: {out:?}");
+}
+
+#[test]
+fn scoped_timeline_expires_candidate_at_exact_as_of_boundary() {
+    // Minimized regression for F8 soak seed 3885: prod Lisbon (01-01..06-01)
+    // corrects PROD Paris (04-01), while PROD Rome (02-01..04-01) closes at
+    // exactly as_of=2026-04-01. In scope="prod" at as_of=2026-04-01, Rome must
+    // close as superseded (never stretch past as_of as active) and Lisbon must
+    // resume, matching diff(2026-02-01, 2026-04-01, scope="prod").
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("s3885-ev", "a", "alpha", "2026-01-01"), "Alice lives in Lisbon. Alice lives in Rome. Alice lives in Paris. Alice lives in Berlin.");
+    let (pid, text) = passage(&store, "s3885-ev");
+    let mut lisbon = spec("s3885-lisbon", "Lisbon", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Lisbon")]);
+    lisbon.scope = "prod".into();
+    lisbon.authority = 0;
+    let lisbon_id = upsert_fact(&mut store, &lisbon).unwrap().fact_id;
+    let mut rome = spec("s3885-rome", "Rome", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+    rome.scope = "PROD".into();
+    rome.authority = 1;
+    upsert_fact(&mut store, &rome).unwrap();
+    let mut paris = spec("s3885-paris", "Paris", "single", "2026-04-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    paris.scope = "PROD".into();
+    paris.authority = 2;
+    let paris_id = upsert_fact(&mut store, &paris).unwrap().fact_id;
+    let mut berlin = spec("s3885-berlin", "Berlin", "single", "2026-06-01", vec![support(&pid, &text, "Alice lives in Berlin")]);
+    berlin.scope = "prod".into();
+    berlin.authority = 2;
+    upsert_fact(&mut store, &berlin).unwrap();
+    edge(&mut store, &lisbon_id, &paris_id, "corrects");
+
+    let line = timeline(&store, &treq("Alice", Some("lives_in"), "prod", None, None, "2026-04-01", 50));
+    let rome_entry = line.entries.iter().find(|e| e.object == "Rome").expect("historical Rome present");
+    assert_eq!(rome_entry.status, "superseded", "Rome expires at exact as_of boundary: {rome_entry:?}");
+    assert_eq!(rome_entry.valid_until.as_deref(), Some("2026-04-01"));
+    let resumed_lisbon = line.entries.iter()
+        .find(|e| e.object == "Lisbon" && e.valid_from == "2026-04-01")
+        .unwrap_or_else(|| panic!("resumed Lisbon present at 2026-04-01: {line:?}"));
+    assert_eq!(resumed_lisbon.status, "superseded");
+    assert_eq!(resumed_lisbon.valid_until.as_deref(), Some("2026-06-01"));
+    assert!(!resumed_lisbon.citations.is_empty());
+
+    let d = diff(&store, &dreq("2026-02-01", "2026-04-01", Some("Alice"), Some("lives_in"), "prod", 50));
+    assert_eq!(d.updated.len(), 1, "Rome -> Lisbon transition: {d:?}");
+    assert_eq!(d.updated[0].after[0].object, "Lisbon");
+    assert_eq!(d.updated[0].after[0].status, resumed_lisbon.status);
+}
