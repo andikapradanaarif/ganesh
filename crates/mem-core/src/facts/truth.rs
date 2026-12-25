@@ -767,7 +767,7 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
     counters.winner_candidates_examined = application.winner_candidates_examined;
     counters.correction_rounds = application.correction_rounds;
     counters.uncertainty_rounds = application.uncertainty_rounds;
-    let beliefs = resolve_visible_beliefs(facts, eligible, as_of_epoch, scope, &readout)?
+    let beliefs: Vec<EffectiveBelief> = resolve_visible_beliefs(facts, eligible, as_of_epoch, scope, &readout)?
         .into_iter()
         .map(|row| EffectiveBelief {
             fact_idx: row.fact_idx,
@@ -776,6 +776,35 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
             asserted_at: row.asserted_at,
         })
         .collect();
+    if !scope.is_empty() {
+        // Scoped reads collapse case-variant scopes (e.g. PROD and prod) into
+        // one logical slot. Equal-dominance surviving winners with distinct
+        // object values conflict even when they did not share an exact raw
+        // scope string during projection.
+        let mut slot_winners: HashMap<FactSlot, Vec<usize>> = HashMap::new();
+        for belief in &beliefs {
+            let fact = &facts[belief.fact_idx];
+            if fact.slot_cardinality == "single" {
+                slot_winners.entry(logical_slot(fact)).or_default().push(belief.fact_idx);
+            }
+        }
+        for idxs in slot_winners.into_values() {
+            if idxs.len() < 2 {
+                continue;
+            }
+            let distinct_objects: HashSet<String> = idxs
+                .iter()
+                .map(|&idx| object_identity_key(facts[idx].object_entity_id.as_deref(), &facts[idx].object_text))
+                .collect();
+            if distinct_objects.len() >= 2 {
+                for idx in idxs {
+                    if facts[idx].status == BeliefStatus::Active.as_str() {
+                        facts[idx].status = BeliefStatus::Conflicted.as_str().to_string();
+                    }
+                }
+            }
+        }
+    }
     // Move the successor-closure provenance OUT of the readout rather than
     // cloning it: resolution is its single consumer hand-off point, and the
     // readout never reads it again.
@@ -914,49 +943,66 @@ type GroupRow = (String, String, String, i64);
 /// Eligible assertion with the deduplicated backing of its complete groups.
 type EligibleAssertion<'a> = (&'a AssertionRow, Vec<BackingPair>);
 
+/// Collect the complete conjunctive support groups of one assertion: a
+/// group is complete only when it is non-empty, retains its write-time
+/// cardinality `group_size`, and every span's revision satisfies `rev_ok`
+/// and still has its citation row. Rows arrive ordered by (assertion, group,
+/// passage) from SQL, so grouping is a linear scan.
+fn complete_groups<'a>(
+    rows: &'a [GroupRow],
+    citation_keys: &HashSet<(String, String)>,
+    rev_ok: &impl Fn(&str) -> bool,
+) -> Vec<Vec<(&'a str, &'a str)>> {
+    let mut order: Vec<&'a str> = Vec::new();
+    let mut grouped: HashMap<&'a str, Vec<(&'a str, &'a str)>> = HashMap::new();
+    let mut expected_sizes: HashMap<&'a str, i64> = HashMap::new();
+    for (group, passage, revision, group_size) in rows {
+        if !grouped.contains_key(group.as_str()) {
+            order.push(group.as_str());
+        }
+        expected_sizes.entry(group.as_str()).or_insert(*group_size);
+        grouped.entry(group.as_str()).or_default().push((passage.as_str(), revision.as_str()));
+    }
+    let mut out = Vec::new();
+    for key in order {
+        let spans = &grouped[key];
+        let expected = expected_sizes.get(key).copied().unwrap_or(1).max(1) as usize;
+        let complete = !spans.is_empty()
+            && spans.len() == expected
+            && spans.iter().all(|(passage, revision)| {
+                rev_ok(revision)
+                    && citation_keys.contains(&(passage.to_string(), crate::citation::token_for(passage)))
+            });
+        if complete {
+            out.push(spans.clone());
+        }
+    }
+    out
+}
+
 /// Evaluate assertion evidentiary force: an assertion is eligible iff at
 /// least one of its conjunctive support groups is COMPLETE — every span in
 /// the group backed by a caller-eligible, non-revoked revision with an
 /// existing citation row. Withdrawing any single span kills its group; the
-/// assertion survives iff another group remains complete. Group rows arrive
-/// ordered by (assertion, group, passage) from SQL, so grouping is a linear
-/// scan. Returns each eligible assertion with the deduplicated passage/
-/// revision backing of its complete groups, in deterministic order.
+/// assertion survives iff another group remains complete. Returns each
+/// eligible assertion with the deduplicated passage/revision backing of its
+/// complete groups, in deterministic order.
 fn eligible_assertions<'a>(
     assertions: &'a [AssertionRow],
     groups: &HashMap<String, Vec<GroupRow>>,
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     citation_keys: &HashSet<(String, String)>,
 ) -> Vec<EligibleAssertion<'a>> {
+    let rev_ok = |rev: &str| eligible.contains_key(rev);
     let mut out = Vec::new();
     for assertion in assertions {
-        let rows = groups.get(&assertion.assertion_id).cloned().unwrap_or_default();
-        // Linear grouping of the ordered rows into (passage, revision) lists
-        // keyed by group id, preserving first-seen group order.
-        let mut order: Vec<String> = Vec::new();
-        let mut grouped: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        let mut expected_sizes: HashMap<String, i64> = HashMap::new();
-        for (group, passage, revision, group_size) in rows {
-            if !grouped.contains_key(&group) {
-                order.push(group.clone());
-            }
-            expected_sizes.entry(group.clone()).or_insert(group_size);
-            grouped.entry(group).or_default().push((passage, revision));
-        }
+        let Some(rows) = groups.get(&assertion.assertion_id) else { continue };
         let mut backing: Vec<(String, String)> = Vec::new();
-        for key in order {
-            let spans = &grouped[&key];
-            let expected = expected_sizes.get(&key).copied().unwrap_or(1).max(1) as usize;
-            let complete = spans.len() == expected
-                && spans.iter().all(|(passage, revision)| {
-                    eligible.contains_key(revision.as_str())
-                        && citation_keys.contains(&(passage.clone(), crate::citation::token_for(passage)))
-                });
-            if complete {
-                for pair in spans {
-                    if !backing.contains(pair) {
-                        backing.push(pair.clone());
-                    }
+        for spans in complete_groups(rows, citation_keys, &rev_ok) {
+            for (passage, revision) in spans {
+                let pair = (passage.to_string(), revision.to_string());
+                if !backing.contains(&pair) {
+                    backing.push(pair);
                 }
             }
         }
@@ -970,17 +1016,16 @@ fn eligible_assertions<'a>(
 /// Openable backing pairs for one fact restricted to one temporal horizon
 /// and, optionally, the exact singleton interval being emitted. The group
 /// semantics are the readout's own fail-closed conjunctive rule — a group is
-/// evidentiary only when every originally written span survives, is
-/// caller-eligible, is presently openable as a citation, and still has its
-/// citation row — but the filter is parametric in the emitted interval so a
-/// re-entered timeline can never attribute evidence from another reign.
+/// evidentiary only when every originally written span survives, satisfies
+/// `rev_ok`, and still has its citation row — but the filter is parametric
+/// in the emitted interval so a re-entered timeline can never attribute
+/// evidence from another reign.
 pub(crate) fn complete_openable_backing(
     sql: &TruthSqlSnapshot,
     fact_id: &str,
-    eligible: &HashMap<String, crate::store::RevisionMeta>,
-    openable_revisions: &HashSet<String>,
     as_of_epoch: i64,
     interval: Option<(i64, Option<i64>)>,
+    rev_ok: impl Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
     if sql.retractions.contains(fact_id) {
         return Vec::new();
@@ -996,38 +1041,41 @@ pub(crate) fn complete_openable_backing(
                 continue;
             }
         }
-        let rows = sql.support_groups.get(&assertion.assertion_id).cloned().unwrap_or_default();
-        let mut order: Vec<String> = Vec::new();
-        let mut grouped: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        let mut expected_sizes: HashMap<String, i64> = HashMap::new();
-        for (group, passage, revision, group_size) in rows {
-            if !grouped.contains_key(&group) {
-                order.push(group.clone());
-            }
-            expected_sizes.entry(group.clone()).or_insert(group_size);
-            grouped.entry(group).or_default().push((passage, revision));
-        }
-        for key in order {
-            let spans = &grouped[&key];
-            let expected = expected_sizes.get(&key).copied().unwrap_or(1).max(1) as usize;
-            let complete = !spans.is_empty()
-                && spans.len() == expected
-                && spans.iter().all(|(passage, revision)| {
-                    eligible.contains_key(revision.as_str())
-                        && openable_revisions.contains(revision.as_str())
-                        && sql.citation_keys.contains(&(passage.clone(), crate::citation::token_for(passage)))
-                });
-            if !complete {
-                continue;
-            }
-            for pair in spans {
-                if !backing.contains(pair) {
-                    backing.push(pair.clone());
+        let Some(rows) = sql.support_groups.get(&assertion.assertion_id) else { continue };
+        for spans in complete_groups(rows, &sql.citation_keys, &rev_ok) {
+            for (passage, revision) in spans {
+                let pair = (passage.to_string(), revision.to_string());
+                if !backing.contains(&pair) {
+                    backing.push(pair);
                 }
             }
         }
     }
     backing
+}
+
+/// Per-group revision lists for every conjunctive support group of `fact_id`
+/// that was complete at `as_of_epoch` under `rev_ok`. Preserves group
+/// boundaries so diff removal classification can diagnose why each
+/// previously complete group broke.
+pub(crate) fn complete_support_groups(
+    sql: &TruthSqlSnapshot,
+    fact_id: &str,
+    as_of_epoch: i64,
+    rev_ok: impl Fn(&str) -> bool,
+) -> Vec<Vec<String>> {
+    let Some(assertions) = sql.assertions.get(fact_id) else { return Vec::new() };
+    let mut out = Vec::new();
+    for assertion in assertions {
+        if assertion.valid_from_epoch > as_of_epoch {
+            continue;
+        }
+        let Some(rows) = sql.support_groups.get(&assertion.assertion_id) else { continue };
+        for spans in complete_groups(rows, &sql.citation_keys, &rev_ok) {
+            out.push(spans.into_iter().map(|(_, revision)| revision.to_string()).collect());
+        }
+    }
+    out
 }
 
 /// Deterministic work counters for one singleton-slot timeline

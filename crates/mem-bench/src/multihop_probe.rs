@@ -460,6 +460,7 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     let mut citation_cache: CitationVerificationCache = std::collections::HashMap::new();
     let mut parity_total = 0usize;
     let mut parity_breaks = 0usize;
+    let mut search_transport_errors = 0usize;
 
     // Paired queries run ONCE per tier each — re-issuing the identical query
     // would measure qcache hits rather than retrieval, distorting both the
@@ -487,13 +488,23 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
             let started = Instant::now();
             let (st, raw) = post_raw(&rest, "key-alpha", "/v1/search", body.clone());
             lat[ti].push(started.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(st, 200, "search {tier}: {raw}");
-            // REST=MCP raw-byte parity on the identical request.
-            parity_total += 1;
-            if mcp.tool_raw("search_context", body.clone()) != raw {
-                parity_breaks += 1;
-            }
-            let parsed: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+            let mcp_raw = mcp.tool_raw("search_context", body.clone());
+            let parsed = match classify_search_pair(st, &raw, &mcp_raw) {
+                SearchPairOutcome::TransportError => {
+                    search_transport_errors += 1;
+                    eprintln!("  [INCOMPLETE] search {tier} transport/decode error: status={st}");
+                    continue;
+                }
+                SearchPairOutcome::ParityMatch(parsed) => {
+                    parity_total += 1;
+                    parsed
+                }
+                SearchPairOutcome::ParityBreak(parsed) => {
+                    parity_total += 1;
+                    parity_breaks += 1;
+                    parsed
+                }
+            };
             if let Some(pp) = parsed["passages"].as_array() {
                 verify_search_citations(&rest, &mut mcp, pp, &mut verification, &mut citation_cache);
             }
@@ -548,12 +559,23 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
             let mut body = body_tpl.clone();
             body["max_tier"] = json!(tier);
             let (st, raw) = post_raw(&rest, "key-alpha", "/v1/search", body.clone());
-            assert_eq!(st, 200, "nc search: {raw}");
-            parity_total += 1;
-            if mcp.tool_raw("search_context", body.clone()) != raw {
-                parity_breaks += 1;
-            }
-            let parsed: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+            let mcp_raw = mcp.tool_raw("search_context", body.clone());
+            let parsed = match classify_search_pair(st, &raw, &mcp_raw) {
+                SearchPairOutcome::TransportError => {
+                    search_transport_errors += 1;
+                    eprintln!("  [INCOMPLETE] nc search {tier} transport/decode error: status={st}");
+                    continue;
+                }
+                SearchPairOutcome::ParityMatch(parsed) => {
+                    parity_total += 1;
+                    parsed
+                }
+                SearchPairOutcome::ParityBreak(parsed) => {
+                    parity_total += 1;
+                    parity_breaks += 1;
+                    parsed
+                }
+            };
             if let Some(pp) = parsed["passages"].as_array() {
                 verify_search_citations(&rest, &mut mcp, pp, &mut verification, &mut citation_cache);
             }
@@ -616,7 +638,8 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
         "adapter_parity": {
             "total": parity_total,
             "matched": parity_total - parity_breaks,
-            "rate": if parity_total == 0 { 1.0 } else { (parity_total - parity_breaks) as f64 / parity_total as f64 }
+            "rate": if parity_total == 0 { 1.0 } else { (parity_total - parity_breaks) as f64 / parity_total as f64 },
+            "search_transport_errors": search_transport_errors
         },
         "latency_ms": {
             "l3_p50": percentile(&lat[0], 0.50),
@@ -653,7 +676,7 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
         std::fs::write(path, serde_json::to_string_pretty(&report).unwrap()).expect("write report");
     }
 
-    let code = probe_exit_code(leaks.len(), parity_breaks, &verification);
+    let code = probe_exit_code(leaks.len(), parity_breaks, search_transport_errors, &verification);
     if code != 0 {
         if !leaks.is_empty() {
             eprintln!("FAIL: negative-control leaks present");
@@ -664,11 +687,46 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
         if parity_breaks > 0 {
             eprintln!("FAIL: adapter raw-byte parity below 100%");
         }
-        if verification.invalid_items == 0 && verification.total_transport_errors() + verification.transport_affected_references > 0 {
+        if verification.invalid_items == 0
+            && (search_transport_errors > 0
+                || verification.total_transport_errors() + verification.transport_affected_references > 0)
+        {
             eprintln!("INCOMPLETE: adapter transport/decode interference prevented a verdict");
         }
     }
     code
+}
+
+#[derive(Debug, PartialEq)]
+enum SearchPairOutcome {
+    TransportError,
+    ParityMatch(Value),
+    ParityBreak(Value),
+}
+
+/// Classify one paired REST/MCP search exchange without panicking or
+/// conflating transport/decode interference with content parity breaks.
+fn classify_search_pair(rest_status: u16, rest_raw: &str, mcp_raw: &str) -> SearchPairOutcome {
+    if rest_status != 200 {
+        return SearchPairOutcome::TransportError;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(rest_raw) else {
+        return SearchPairOutcome::TransportError;
+    };
+    if !parsed["passages"].is_array() {
+        return SearchPairOutcome::TransportError;
+    }
+    let Ok(mcp_parsed) = serde_json::from_str::<Value>(mcp_raw) else {
+        return SearchPairOutcome::TransportError;
+    };
+    if crate::verification::is_adapter_transport_error(&mcp_parsed) {
+        return SearchPairOutcome::TransportError;
+    }
+    if mcp_raw != rest_raw {
+        SearchPairOutcome::ParityBreak(parsed)
+    } else {
+        SearchPairOutcome::ParityMatch(parsed)
+    }
 }
 
 fn citation_identity_mismatches_hit(
@@ -760,8 +818,20 @@ fn verify_search_citations(
 /// is exit 1; transport/decode interference without content failure is exit 3;
 /// a clean sweep exits 0. Content failure always dominates transport
 /// interference because it is positive evidence about the engine.
-fn probe_exit_code(leaks: usize, parity_breaks: usize, verification: &crate::verification::VerificationReport) -> i32 {
-    crate::verification::gate_verdict(leaks > 0 || parity_breaks > 0, verification.status()).exit_code()
+fn probe_exit_code(
+    leaks: usize,
+    parity_breaks: usize,
+    search_transport_errors: usize,
+    verification: &crate::verification::VerificationReport,
+) -> i32 {
+    let status = if search_transport_errors > 0
+        && verification.status() == crate::verification::VerificationStatus::Pass
+    {
+        crate::verification::VerificationStatus::Incomplete
+    } else {
+        verification.status()
+    };
+    crate::verification::gate_verdict(leaks > 0 || parity_breaks > 0, status).exit_code()
 }
 
 #[cfg(test)]
@@ -803,7 +873,7 @@ mod tests {
         assert_eq!(outcome.check(), CitationCheck::InvalidItem);
         let mut v = VerificationReport::default();
         v.record_outcome("tok123", outcome);
-        assert_eq!(probe_exit_code(0, 0, &v), 1, "fabricated identity is a content failure");
+        assert_eq!(probe_exit_code(0, 0, 0, &v), 1, "fabricated identity is a content failure");
     }
 
     #[test]
@@ -817,7 +887,7 @@ mod tests {
             v.record_missing_citations();
         }
         assert_eq!(v.invalid_items, 1);
-        assert_eq!(probe_exit_code(0, 0, &v), 1, "missing citation is a content failure, never skipped");
+        assert_eq!(probe_exit_code(0, 0, 0, &v), 1, "missing citation is a content failure, never skipped");
     }
 
     #[test]
@@ -835,7 +905,7 @@ mod tests {
         let mut v = VerificationReport::default();
         record_cached_citation_reference(&mut v, "tok123", outcome, &cached_identity, "r-bridge-a0#p1", "r-direct-a0");
         assert_eq!(v.invalid_items, 1);
-        assert_eq!(probe_exit_code(0, 0, &v), 1);
+        assert_eq!(probe_exit_code(0, 0, 0, &v), 1);
     }
 
     #[test]
@@ -849,14 +919,14 @@ mod tests {
             identity_matches: false,
         };
         v.record_outcome("tok", outcome);
-        assert_eq!(probe_exit_code(0, 0, &v), 3);
+        assert_eq!(probe_exit_code(0, 0, 0, &v), 3);
         // ...but content failure still dominates simultaneous transport noise.
         let mut v2 = v.clone();
         v2.record_missing_citations();
-        assert_eq!(probe_exit_code(0, 0, &v2), 1);
+        assert_eq!(probe_exit_code(0, 0, 0, &v2), 1);
         // ...and leaks/parity breaks dominate too.
-        assert_eq!(probe_exit_code(1, 0, &v), 1);
-        assert_eq!(probe_exit_code(0, 1, &v), 1);
+        assert_eq!(probe_exit_code(1, 0, 0, &v), 1);
+        assert_eq!(probe_exit_code(0, 1, 0, &v), 1);
     }
 
     #[test]
@@ -874,12 +944,39 @@ mod tests {
         let mut fresh = VerificationReport::default();
         record_fresh_citation_reference(&mut fresh, "tok-transport", outcome, &decoded_identity, "p-hit", "r-hit");
         assert_eq!(fresh.invalid_items, 0, "transport failure is never an invalid item");
-        assert_eq!(probe_exit_code(0, 0, &fresh), 3);
+        assert_eq!(probe_exit_code(0, 0, 0, &fresh), 3);
 
         let mut cached = VerificationReport::default();
         record_cached_citation_reference(&mut cached, "tok-transport", outcome, &decoded_identity, "p-hit", "r-hit");
         assert_eq!(cached.invalid_items, 0, "cached transport failure stays transport-classified");
-        assert_eq!(probe_exit_code(0, 0, &cached), 3);
+        assert_eq!(probe_exit_code(0, 0, 0, &cached), 3);
+    }
+
+    #[test]
+    fn search_transport_and_decode_errors_yield_exit_3_not_parity_break() {
+        let valid_rest = r#"{"status":"ok","passages":[]}"#;
+        let mcp_error = r#"{"status":"mcp_error"}"#;
+        let v = VerificationReport::default();
+
+        // REST non-200 -> transport error (exit 3), not panic or parity break.
+        assert_eq!(classify_search_pair(503, valid_rest, valid_rest), SearchPairOutcome::TransportError);
+        assert_eq!(probe_exit_code(0, 0, 1, &v), 3);
+
+        // Malformed REST JSON -> transport error (exit 3).
+        assert_eq!(classify_search_pair(200, "{not-json", valid_rest), SearchPairOutcome::TransportError);
+        // Missing/non-array `passages` -> transport error (exit 3).
+        assert_eq!(classify_search_pair(200, r#"{"status":"ok"}"#, valid_rest), SearchPairOutcome::TransportError);
+
+        // MCP error envelope -> transport error (exit 3).
+        assert_eq!(classify_search_pair(200, valid_rest, mcp_error), SearchPairOutcome::TransportError);
+        assert_eq!(probe_exit_code(0, 0, 1, &v), 3);
+
+        // Valid disagreeing REST/MCP search bodies -> parity break (exit 1),
+        // dominating simultaneous search transport noise.
+        let alt_rest = r#"{"status":"ok","passages":[{"passage_id":"p1"}]}"#;
+        assert!(matches!(classify_search_pair(200, valid_rest, alt_rest), SearchPairOutcome::ParityBreak(_)));
+        assert_eq!(probe_exit_code(0, 1, 0, &v), 1);
+        assert_eq!(probe_exit_code(0, 1, 1, &v), 1);
     }
 
 }

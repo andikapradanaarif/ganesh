@@ -1148,3 +1148,223 @@ fn timeline_openability_avoids_full_store_revision_scan() {
     let diff_out = diff_snapshot.resolve().unwrap();
     assert_eq!(diff_out.status, "ok");
 }
+
+#[test]
+fn diff_before_side_never_cites_revision_ineligible_at_since() {
+    // r1 expires on 2026-03-01; r2 is suppressed only during Feb via a
+    // windowed supersessor [2026-02-01, 2026-03-01), so r2 is ineligible at
+    // `since = 2026-02-15` and eligible again at `until = 2026-04-01`.
+    // The before-side Paris fact must require since ∩ until ∩ openable, so
+    // it can never resurrect r2 after r1 expires.
+    let (_d, mut store) = test_store();
+    let mut r1 = entry("df-r1", "a", "alpha", "2026-01-01");
+    r1.effective_from = Some("2026-01-01".into());
+    r1.effective_until = Some("2026-03-01".into());
+    imp(&mut store, r1, "Alice lives in Paris.");
+    let mut r2 = entry("df-r2", "b", "alpha", "2026-01-02");
+    r2.effective_from = Some("2026-01-01".into());
+    imp(&mut store, r2, "Alice lives in Paris.");
+    let mut r2_feb = entry("df-r2-feb", "b", "alpha", "2026-02-01");
+    r2_feb.effective_from = Some("2026-02-01".into());
+    r2_feb.effective_until = Some("2026-03-01".into());
+    r2_feb.supersedes = Some("df-r2".into());
+    r2_feb.supersede_mode = "full".into();
+    imp(&mut store, r2_feb, "Temporary February correction.");
+    let mut r_rome = entry("df-rome", "c", "alpha", "2026-03-01");
+    r_rome.effective_from = Some("2026-03-01".into());
+    imp(&mut store, r_rome, "Alice lives in Rome.");
+
+    let (pid1, text1) = passage(&store, "df-r1");
+    let (pid2, text2) = passage(&store, "df-r2");
+    let (pid_rome, text_rome) = passage(&store, "df-rome");
+    let mut paris = spec("k-paris", "Paris", "single", "2026-01-01", vec![]);
+    paris.support_groups = vec![
+        vec![support(&pid1, &text1, "Alice lives in Paris")],
+        vec![support(&pid2, &text2, "Alice lives in Paris")],
+    ];
+    upsert_fact(&mut store, &paris).unwrap();
+    write(&mut store, "k-rome", "Rome", "single", "2026-03-01", vec![support(&pid_rome, &text_rome, "Alice lives in Rome")]);
+
+    let out = diff(&store, &dreq("2026-02-15", "2026-04-01", Some("Alice"), Some("lives_in"), "", 50));
+    assert_eq!(out.updated.len(), 1, "Paris -> Rome transition expected: {out:?}");
+    let before = &out.updated[0].before;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].object, "Paris");
+    assert!(before[0].citations.is_empty(), "must never cite r2 (ineligible at since): {before:?}");
+    assert!(before[0].evidence_withdrawn, "empty before-side backing marks evidence_withdrawn: {before:?}");
+    assert!(!out.updated[0].after[0].citations.is_empty(), "Rome successor retains openable citations");
+}
+
+#[test]
+fn scoped_timeline_clipped_interval_never_cites_post_override_reaffirmation() {
+    // Global Paris (Jan, r_jan) is overridden by production Rome (Feb, r_feb)
+    // and later reaffirmed globally in March (r_mar). The clipped Jan-Feb
+    // Paris interval must cite ONLY r_jan — never the post-override r_mar.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("sc-r-jan", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    imp(&mut store, entry("sc-r-feb", "b", "alpha", "2026-02-01"), "Alice lives in Rome.");
+    imp(&mut store, entry("sc-r-mar", "c", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    let (pid_jan, text_jan) = passage(&store, "sc-r-jan");
+    let (pid_feb, text_feb) = passage(&store, "sc-r-feb");
+    let (pid_mar, text_mar) = passage(&store, "sc-r-mar");
+
+    write(&mut store, "k-paris-jan", "Paris", "single", "2026-01-01", vec![support(&pid_jan, &text_jan, "Alice lives in Paris")]);
+    let mut rome = spec("k-rome-feb", "Rome", "single", "2026-02-01", vec![support(&pid_feb, &text_feb, "Alice lives in Rome")]);
+    rome.scope = "production".into();
+    upsert_fact(&mut store, &rome).unwrap();
+    write(&mut store, "k-paris-mar", "Paris", "single", "2026-03-01", vec![support(&pid_mar, &text_mar, "Alice lives in Paris")]);
+
+    let out = timeline(&store, &treq("Alice", Some("lives_in"), "production", None, None, "2026-04-01", 50));
+    let revisions_for = |object: &str, valid_from: &str| -> Vec<String> {
+        let entry = out.entries.iter()
+            .find(|e| e.object == object && e.valid_from == valid_from)
+            .unwrap_or_else(|| panic!("{object} at {valid_from} present: {out:?}"));
+        assert!(!entry.citations.is_empty(), "interval is grounded: {entry:?}");
+        let mut revs: Vec<String> = entry.citations.iter()
+            .map(|token| store.open_citation_for_projects(token, &projects()).unwrap()
+                .unwrap_or_else(|| panic!("emitted citation opens: {token}"))
+                .revision)
+            .collect();
+        revs.sort();
+        revs
+    };
+    assert_eq!(revisions_for("Paris", "2026-01-01"), vec!["sc-r-jan".to_string()]);
+    assert_eq!(revisions_for("Rome", "2026-02-01"), vec!["sc-r-feb".to_string()]);
+}
+
+#[test]
+fn scoped_timeline_unopenable_override_never_resurrects_base() {
+    // Global Paris (Jan) is overridden by production Rome (Feb). Rome's
+    // backing claim revision is valid at as_of=2026-02-15, but its supports
+    // revision is superseded later so Rome's citation is presently unopenable.
+    // Rome must still close Paris as superseded — never resurrect Paris as active.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("uo-paris", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let mut sup = entry("uo-sup", "s", "alpha", "2026-01-01");
+    sup.effective_from = Some("2026-01-01".into());
+    imp(&mut store, sup, "Supporting evidence for Rome.");
+    let mut rome_rev = entry("uo-rome", "r", "alpha", "2026-02-01");
+    rome_rev.effective_from = Some("2026-02-01".into());
+    rome_rev.supports = vec!["uo-sup".to_string()];
+    imp(&mut store, rome_rev, "Alice lives in Rome.");
+    let mut sup2 = entry("uo-sup2", "s", "alpha", "2026-03-01");
+    sup2.effective_from = Some("2026-03-01".into());
+    sup2.supersedes = Some("uo-sup".into());
+    sup2.supersede_mode = "full".into();
+    imp(&mut store, sup2, "Later replacement of support.");
+
+    let (pid_paris, text_paris) = passage(&store, "uo-paris");
+    let (pid_rome, text_rome) = passage(&store, "uo-rome");
+    assert!(store.open_citation_for_projects(&crate::citation::token_for(&pid_rome), &projects()).unwrap().is_none(),
+        "Rome citation is unopenable");
+
+    write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid_paris, &text_paris, "Alice lives in Paris")]);
+    let mut rome = spec("k-rome", "Rome", "single", "2026-02-01", vec![support(&pid_rome, &text_rome, "Alice lives in Rome")]);
+    rome.scope = "production".into();
+    upsert_fact(&mut store, &rome).unwrap();
+
+    let out = timeline(&store, &treq("Alice", Some("lives_in"), "production", None, None, "2026-02-15", 50));
+    let paris = out.entries.iter().find(|e| e.object == "Paris")
+        .unwrap_or_else(|| panic!("Paris historical interval emitted: {out:?}"));
+    assert_eq!(paris.status, "superseded", "unopenable override must still close base: {paris:?}");
+    assert_eq!(paris.valid_until.as_deref(), Some("2026-02-01"), "Paris closes where Rome opens: {paris:?}");
+    assert!(!out.entries.iter().any(|e| e.object == "Rome"), "unopenable Rome is withheld: {out:?}");
+}
+
+#[test]
+fn diff_scoped_equal_authority_case_variant_conflict() {
+    // PROD Paris and prod Rome at identical valid_from and equal authority
+    // collapse into one scoped lane on scoped reads; both diff and timeline
+    // must report BOTH as conflicted.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("cvc-ev", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Rome.");
+    let (pid, text) = passage(&store, "cvc-ev");
+    let mut paris = spec("k-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    paris.scope = "PROD".into();
+    upsert_fact(&mut store, &paris).unwrap();
+    let mut rome = spec("k-rome", "Rome", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+    rome.scope = "prod".into();
+    upsert_fact(&mut store, &rome).unwrap();
+
+    let line = timeline(&store, &treq("Alice", Some("lives_in"), "prod", None, None, "2026-02-01", 50));
+    let mut line_statuses: Vec<(&str, &str)> = line.entries.iter()
+        .map(|e| (e.object.as_str(), e.status.as_str()))
+        .collect();
+    line_statuses.sort();
+    assert_eq!(line_statuses, vec![("Paris", "conflicted"), ("Rome", "conflicted")], "timeline reports both conflicted: {line:?}");
+
+    let out = diff(&store, &dreq("2025-12-01", "2026-02-01", Some("Alice"), Some("lives_in"), "prod", 50));
+    let mut added_statuses: Vec<(&str, &str)> = out.added.iter()
+        .map(|f| (f.object.as_str(), f.status.as_str()))
+        .collect();
+    added_statuses.sort();
+    assert_eq!(added_statuses, vec![("Paris", "conflicted"), ("Rome", "conflicted")], "diff matches timeline conflict: {out:?}");
+}
+
+#[test]
+fn scoped_timeline_preserves_scheduled_future_successor_boundary() {
+    // Global Paris (Jan), production Rome (Feb), production Lisbon (Apr).
+    // Read at as_of=2026-03-01 in scope=production: Rome must preserve its
+    // scheduled future replacement boundary (valid_until=2026-04-01,
+    // status=superseded), matching unscoped timeline and scoped diff.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("sf-ev", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Rome. Alice lives in Lisbon.");
+    let (pid, text) = passage(&store, "sf-ev");
+    write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    let mut rome = spec("k-rome", "Rome", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+    rome.scope = "production".into();
+    upsert_fact(&mut store, &rome).unwrap();
+    let mut lisbon = spec("k-lisbon", "Lisbon", "single", "2026-04-01", vec![support(&pid, &text, "Alice lives in Lisbon")]);
+    lisbon.scope = "production".into();
+    upsert_fact(&mut store, &lisbon).unwrap();
+
+    let unscoped = timeline(&store, &treq("Alice", Some("lives_in"), "", None, None, "2026-03-01", 50));
+    let u_rome = unscoped.entries.iter().find(|e| e.object == "Rome").expect("unscoped Rome");
+    assert_eq!(u_rome.valid_until.as_deref(), Some("2026-04-01"));
+    assert_eq!(u_rome.status, "superseded");
+
+    let scoped = timeline(&store, &treq("Alice", Some("lives_in"), "production", None, None, "2026-03-01", 50));
+    let s_rome = scoped.entries.iter().find(|e| e.object == "Rome").expect("scoped Rome");
+    assert_eq!(s_rome.valid_until.as_deref(), Some("2026-04-01"), "preserves scheduled future successor: {s_rome:?}");
+    assert_eq!(s_rome.status, "superseded", "preserves superseded status: {s_rome:?}");
+
+    let d = diff(&store, &dreq("2026-01-15", "2026-03-01", Some("Alice"), Some("lives_in"), "production", 50));
+    assert_eq!(d.updated.len(), 1, "Paris -> Rome transition: {d:?}");
+    assert_eq!(d.updated[0].after[0].object, "Rome");
+    assert_eq!(d.updated[0].after[0].valid_until.as_deref(), Some("2026-04-01"));
+    assert_eq!(d.updated[0].after[0].status, "superseded");
+}
+
+#[test]
+fn diff_conjunctive_group_partial_expiry_classifies_expired() {
+    // One conjunctive support group {r_a (expires 2026-03-01), r_b (no expiry)}.
+    // Only r_a disappears between since=2026-02-01 and until=2026-04-01, and
+    // it expired naturally — removal_reason must be "expired", never
+    // "revoked_or_deleted".
+    let (_d, mut store) = test_store();
+    let mut ra = entry("pe-ra", "a", "alpha", "2026-01-01");
+    ra.effective_from = Some("2026-01-01".into());
+    ra.effective_until = Some("2026-03-01".into());
+    imp(&mut store, ra, "Alice is a member of the choir.");
+    let mut rb = entry("pe-rb", "b", "alpha", "2026-01-02");
+    rb.effective_from = Some("2026-01-01".into());
+    imp(&mut store, rb, "Choir roster corroboration.");
+    let (pid_a, text_a) = passage(&store, "pe-ra");
+    let (pid_b, text_b) = passage(&store, "pe-rb");
+
+    let mut membership = spec("k-member", "the choir", "multi", "2026-01-05", vec![]);
+    membership.predicate = "member_of".into();
+    membership.fact_semantics = "membership".into();
+    membership.support_groups = vec![vec![
+        support(&pid_a, &text_a, "Alice is a member of the choir"),
+        support(&pid_b, &text_b, "Choir roster corroboration"),
+    ]];
+    upsert_fact(&mut store, &membership).unwrap();
+
+    let out = diff(&store, &dreq("2026-02-01", "2026-04-01", Some("Alice"), Some("member_of"), "", 50));
+    assert_eq!(out.removed.len(), 1, "expired membership removed: {out:?}");
+    let removed = &out.removed[0];
+    assert_eq!(removed.removal_reason.as_deref(), Some("expired"),
+        "partial conjunctive expiry classifies as expired: {removed:?}");
+    assert!(removed.evidence_withdrawn, "broken conjunction withdraws evidence: {removed:?}");
+}
