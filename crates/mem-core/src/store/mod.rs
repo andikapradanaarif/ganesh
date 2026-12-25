@@ -57,7 +57,7 @@ pub use testutil::*;
 // (tier-2 writes compose imports inside their own transactions) — never
 // public: the raw connection must not cross the crate boundary.
 pub(crate) use import::{certify_embedding_watermark_tx, import_rows_tx, revision_id_invalid};
-pub(crate) use eligibility::supersession_links;
+pub(crate) use eligibility::{eligible_and_superseded_revisions, filter_openable_revisions, supersession_links};
 
 
 /// Opaque SQLite driver error. The encapsulation boundary is real: the type
@@ -182,7 +182,11 @@ pub enum ImportOutcome {
 
 pub(crate) type EligibilityCacheKey = (u64, i64, Vec<String>, String, String);
 pub(crate) type PassageCountCache = Option<passage_counts::RevisionPassageCounts>;
-pub(crate) type EligibilityCacheEntry = (EligibilityCacheKey, std::collections::HashMap<String, RevisionMeta>);
+pub(crate) type EligibilityCacheEntry = (
+    EligibilityCacheKey,
+    std::collections::HashMap<String, RevisionMeta>,
+    std::collections::HashSet<String>,
+);
 
 pub struct Store {
     pub(crate) conn: Connection,

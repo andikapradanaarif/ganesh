@@ -232,10 +232,12 @@ mod assertions;
 mod explain_resolution;
 mod feedback_explain;
 mod graph;
+mod invariants;
 mod migration;
 mod profiles;
 mod scale;
 mod timeline_perf;
+mod verbs;
 mod write_merge;
 
 

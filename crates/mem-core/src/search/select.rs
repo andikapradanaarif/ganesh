@@ -61,7 +61,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         passages: vec![],
         confidence: "insufficient_context".to_string(),
         top_margin: None,
-        effective_time: crate::types::now_iso(),
+        effective_time: as_of.to_string(),
         qa_margin: None,
         idf_union_coverage: None,
             qa_passages: None,
@@ -822,7 +822,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             passages: hits,
             confidence: "insufficient_context".to_string(),
             top_margin: None,
-            effective_time: crate::types::now_iso(),
+            effective_time: as_of.to_string(),
             qa_margin: None,
             idf_union_coverage: None,
             qa_passages: None,
@@ -832,7 +832,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         }, debug);
     }
 
-    (super::select_finish::finish_response(query, hits, conflicted, &debug), debug)
+    (super::select_finish::finish_response(query, hits, conflicted, &debug, as_of), debug)
 }
 
 #[cfg(test)]

@@ -181,6 +181,12 @@ impl AdaptiveDriver {
     }
 
     fn finish(&mut self, tier: ExecutionTier, resp: SearchResponse) {
+        // Every terminating adaptive path echoes the requested as_of —
+        // evaluate_inner-derived responses and hand-built insufficient()
+        // answers alike — before certification and caching: a historical
+        // adaptive read never reports wall-clock now as its effective time.
+        let mut resp = resp;
+        resp.effective_time = self.as_of.clone();
         // Certify the exact plan THIS terminating tier evaluated with:
         // lexical-only tiers (L0/L1) plan structurally without embedding
         // inference; hybrid tiers (L2-L4) evaluate the full hybrid plan.

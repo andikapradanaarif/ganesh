@@ -12,6 +12,20 @@ use crate::store::{Store, StoreError};
 use super::alerts::AlertPairCapture;
 use super::*;
 
+/// Truth-recomputed historical reign of one singleton row, including the
+/// exact recomputed predecessor that opened it.
+#[derive(Debug, Clone)]
+pub struct SingletonReign {
+    pub valid_from: String,
+    pub valid_from_epoch: i64,
+    pub valid_until: Option<String>,
+    pub valid_until_epoch: Option<i64>,
+    pub predecessor: Option<String>,
+}
+
+/// All truth-recomputed completed historical reigns of one singleton row.
+pub type SingletonHistoricalReigns = HashMap<String, Vec<SingletonReign>>;
+
 /// Typed internal vocabulary for durable belief statuses. The string wire
 /// form is frozen — `as_str` is bit-identical to the historical literals and
 /// `parse` is its exact inverse for these seven values — so truth resolution
@@ -550,6 +564,13 @@ pub(crate) struct ResolvedTruth {
     /// before any edge correction collapses windows — keyed by fact_id with
     /// the exact epoch the successor opened.
     pub singleton_superseded_at: HashMap<String, i64>,
+    /// All truth-recomputed completed historical reigns per singleton row —
+    /// the exact map the projection captured, moved here with the same
+    /// hand-off discipline as `singleton_superseded_at`.
+    pub singleton_historical_reigns: SingletonHistoricalReigns,
+    /// Truth-recomputed succession provenance for the active/containing
+    /// singleton reign — same hand-off discipline as the reigns map.
+    pub singleton_active_predecessors: HashMap<String, Option<String>>,
     /// Resolution observability: surfaced by the explain diagnostics and
     /// asserted by the deterministic scale and work-counter regression tests.
     pub completeness: ResolutionCompleteness,
@@ -746,7 +767,7 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
     counters.winner_candidates_examined = application.winner_candidates_examined;
     counters.correction_rounds = application.correction_rounds;
     counters.uncertainty_rounds = application.uncertainty_rounds;
-    let beliefs = resolve_visible_beliefs(facts, eligible, as_of_epoch, scope, &readout)?
+    let beliefs: Vec<EffectiveBelief> = resolve_visible_beliefs(facts, eligible, as_of_epoch, scope, &readout)?
         .into_iter()
         .map(|row| EffectiveBelief {
             fact_idx: row.fact_idx,
@@ -755,10 +776,48 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
             asserted_at: row.asserted_at,
         })
         .collect();
+    if !scope.is_empty() {
+        // Scoped reads collapse case-variant scopes (e.g. PROD and prod) into
+        // one logical slot. Equal-dominance surviving winners with distinct
+        // object values conflict even when they did not share an exact raw
+        // scope string during projection.
+        let mut slot_winners: HashMap<FactSlot, Vec<usize>> = HashMap::new();
+        for belief in &beliefs {
+            let fact = &facts[belief.fact_idx];
+            if fact.slot_cardinality == "single" {
+                slot_winners.entry(logical_slot(fact)).or_default().push(belief.fact_idx);
+            }
+        }
+        for idxs in slot_winners.into_values() {
+            if idxs.len() < 2 {
+                continue;
+            }
+            let distinct_objects: HashSet<String> = idxs
+                .iter()
+                .map(|&idx| object_identity_key(facts[idx].object_entity_id.as_deref(), &facts[idx].object_text))
+                .collect();
+            if distinct_objects.len() >= 2 {
+                for idx in idxs {
+                    // A surviving winner marked `superseded` only because of a
+                    // scheduled future successor is still actively conflicted at
+                    // `as_of` — match `merge_scoped_slot_candidates` while
+                    // preserving `stale_dependency` / `needs_recheck`.
+                    if matches!(
+                        BeliefStatus::parse(&facts[idx].status),
+                        Some(BeliefStatus::Active | BeliefStatus::Superseded)
+                    ) {
+                        facts[idx].status = BeliefStatus::Conflicted.as_str().to_string();
+                    }
+                }
+            }
+        }
+    }
     // Move the successor-closure provenance OUT of the readout rather than
     // cloning it: resolution is its single consumer hand-off point, and the
     // readout never reads it again.
     let singleton_superseded_at = std::mem::take(&mut readout.singleton_superseded_at);
+    let singleton_historical_reigns = std::mem::take(&mut readout.singleton_historical_reigns);
+    let singleton_active_predecessors = std::mem::take(&mut readout.singleton_active_predecessors);
     Ok(ResolvedTruth {
         beliefs,
         readout,
@@ -768,6 +827,8 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         edge_contradicted_facts: application.contradicted,
         recheck_causes: application.recheck_causes,
         singleton_superseded_at,
+        singleton_historical_reigns,
+        singleton_active_predecessors,
         completeness: closure_completeness
             .merge(if application.non_convergent {
                 ResolutionCompleteness::NonConvergent
@@ -889,54 +950,136 @@ type GroupRow = (String, String, String, i64);
 /// Eligible assertion with the deduplicated backing of its complete groups.
 type EligibleAssertion<'a> = (&'a AssertionRow, Vec<BackingPair>);
 
+/// Collect the complete conjunctive support groups of one assertion: a
+/// group is complete only when it is non-empty, retains its write-time
+/// cardinality `group_size`, and every span's revision satisfies `rev_ok`
+/// and still has its citation row. Rows arrive ordered by (assertion, group,
+/// passage) from SQL, so grouping is a linear scan.
+fn complete_groups<'a>(
+    rows: &'a [GroupRow],
+    citation_keys: &HashSet<(String, String)>,
+    rev_ok: &impl Fn(&str) -> bool,
+) -> Vec<Vec<(&'a str, &'a str)>> {
+    let mut order: Vec<&'a str> = Vec::new();
+    let mut grouped: HashMap<&'a str, Vec<(&'a str, &'a str)>> = HashMap::new();
+    let mut expected_sizes: HashMap<&'a str, i64> = HashMap::new();
+    for (group, passage, revision, group_size) in rows {
+        if !grouped.contains_key(group.as_str()) {
+            order.push(group.as_str());
+        }
+        expected_sizes.entry(group.as_str()).or_insert(*group_size);
+        grouped.entry(group.as_str()).or_default().push((passage.as_str(), revision.as_str()));
+    }
+    let mut out = Vec::new();
+    for key in order {
+        let spans = &grouped[key];
+        let expected = expected_sizes.get(key).copied().unwrap_or(1).max(1) as usize;
+        let complete = !spans.is_empty()
+            && spans.len() == expected
+            && spans.iter().all(|(passage, revision)| {
+                rev_ok(revision)
+                    && citation_keys.contains(&(passage.to_string(), crate::citation::token_for(passage)))
+            });
+        if complete {
+            out.push(spans.clone());
+        }
+    }
+    out
+}
+
 /// Evaluate assertion evidentiary force: an assertion is eligible iff at
 /// least one of its conjunctive support groups is COMPLETE — every span in
 /// the group backed by a caller-eligible, non-revoked revision with an
 /// existing citation row. Withdrawing any single span kills its group; the
-/// assertion survives iff another group remains complete. Group rows arrive
-/// ordered by (assertion, group, passage) from SQL, so grouping is a linear
-/// scan. Returns each eligible assertion with the deduplicated passage/
-/// revision backing of its complete groups, in deterministic order.
+/// assertion survives iff another group remains complete. Returns each
+/// eligible assertion with the deduplicated passage/revision backing of its
+/// complete groups, in deterministic order.
 fn eligible_assertions<'a>(
     assertions: &'a [AssertionRow],
     groups: &HashMap<String, Vec<GroupRow>>,
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     citation_keys: &HashSet<(String, String)>,
 ) -> Vec<EligibleAssertion<'a>> {
+    let rev_ok = |rev: &str| eligible.contains_key(rev);
     let mut out = Vec::new();
     for assertion in assertions {
-        let rows = groups.get(&assertion.assertion_id).cloned().unwrap_or_default();
-        // Linear grouping of the ordered rows into (passage, revision) lists
-        // keyed by group id, preserving first-seen group order.
-        let mut order: Vec<String> = Vec::new();
-        let mut grouped: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        let mut expected_sizes: HashMap<String, i64> = HashMap::new();
-        for (group, passage, revision, group_size) in rows {
-            if !grouped.contains_key(&group) {
-                order.push(group.clone());
-            }
-            expected_sizes.entry(group.clone()).or_insert(group_size);
-            grouped.entry(group).or_default().push((passage, revision));
-        }
+        let Some(rows) = groups.get(&assertion.assertion_id) else { continue };
         let mut backing: Vec<(String, String)> = Vec::new();
-        for key in order {
-            let spans = &grouped[&key];
-            let expected = expected_sizes.get(&key).copied().unwrap_or(1).max(1) as usize;
-            let complete = spans.len() == expected
-                && spans.iter().all(|(passage, revision)| {
-                    eligible.contains_key(revision.as_str())
-                        && citation_keys.contains(&(passage.clone(), crate::citation::token_for(passage)))
-                });
-            if complete {
-                for pair in spans {
-                    if !backing.contains(pair) {
-                        backing.push(pair.clone());
-                    }
+        for spans in complete_groups(rows, citation_keys, &rev_ok) {
+            for (passage, revision) in spans {
+                let pair = (passage.to_string(), revision.to_string());
+                if !backing.contains(&pair) {
+                    backing.push(pair);
                 }
             }
         }
         if !backing.is_empty() {
             out.push((assertion, backing));
+        }
+    }
+    out
+}
+
+/// Openable backing pairs for one fact restricted to one temporal horizon
+/// and, optionally, the exact singleton interval being emitted. The group
+/// semantics are the readout's own fail-closed conjunctive rule — a group is
+/// evidentiary only when every originally written span survives, satisfies
+/// `rev_ok`, and still has its citation row — but the filter is parametric
+/// in the emitted interval so a re-entered timeline can never attribute
+/// evidence from another reign.
+pub(crate) fn complete_openable_backing(
+    sql: &TruthSqlSnapshot,
+    fact_id: &str,
+    as_of_epoch: i64,
+    interval: Option<(i64, Option<i64>)>,
+    rev_ok: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    if sql.retractions.contains(fact_id) {
+        return Vec::new();
+    }
+    let Some(assertions) = sql.assertions.get(fact_id) else { return Vec::new() };
+    let mut backing: Vec<(String, String)> = Vec::new();
+    for assertion in assertions {
+        if assertion.valid_from_epoch > as_of_epoch {
+            continue;
+        }
+        if let Some((start, end)) = interval {
+            if assertion.valid_from_epoch < start || end.is_some_and(|e| assertion.valid_from_epoch >= e) {
+                continue;
+            }
+        }
+        let Some(rows) = sql.support_groups.get(&assertion.assertion_id) else { continue };
+        for spans in complete_groups(rows, &sql.citation_keys, &rev_ok) {
+            for (passage, revision) in spans {
+                let pair = (passage.to_string(), revision.to_string());
+                if !backing.contains(&pair) {
+                    backing.push(pair);
+                }
+            }
+        }
+    }
+    backing
+}
+
+/// Per-group revision lists for every conjunctive support group of `fact_id`
+/// that was complete at `as_of_epoch` under `rev_ok`. Preserves group
+/// boundaries so diff removal classification can diagnose why each
+/// previously complete group broke.
+pub(crate) fn complete_support_groups(
+    sql: &TruthSqlSnapshot,
+    fact_id: &str,
+    as_of_epoch: i64,
+    rev_ok: impl Fn(&str) -> bool,
+) -> Vec<Vec<String>> {
+    let Some(assertions) = sql.assertions.get(fact_id) else { return Vec::new() };
+    let mut out = Vec::new();
+    for assertion in assertions {
+        if assertion.valid_from_epoch > as_of_epoch {
+            continue;
+        }
+        let Some(rows) = sql.support_groups.get(&assertion.assertion_id) else { continue };
+        for spans in complete_groups(rows, &sql.citation_keys, &rev_ok) {
+            out.push(spans.into_iter().map(|(_, revision)| revision.to_string()).collect());
         }
     }
     out
@@ -967,6 +1110,8 @@ pub(crate) fn recompute_singleton_slot(
     eligible_map: &HashMap<String, Vec<EligibleAssertion<'_>>>,
     as_of_epoch: i64,
     superseded_at: &mut HashMap<String, i64>,
+    historical_reigns: &mut SingletonHistoricalReigns,
+    active_predecessors: &mut HashMap<String, Option<String>>,
 ) -> SingletonTimelineWork {
     // (epoch, authority, object_key, fact_id, valid_from display string)
     let mut entries: Vec<(i64, i64, String, String, String)> = Vec::new();
@@ -1091,76 +1236,88 @@ pub(crate) fn recompute_singleton_slot(
             fact.valid_until_epoch = Some(fact.valid_from_epoch);
             fact.status = "superseded".to_string();
         };
-        // Provenance scan shared by both collapse paths: the row's LAST
-        // participation at or before as_of — never a future reign — because
-        // the temporal question is which successor closed the window the
-        // read falls after. Participations opening after as_of cannot close
-        // anything the read observes. `parts` is ascending and interval
-        // epochs ascend with their index, so the cutoff is one binary
-        // partition over the row's own participations.
+        // Provenance scan shared by both collapse paths: participations
+        // opening after as_of cannot close anything the read observes.
+        // `parts` is ascending and interval epochs ascend with their index,
+        // so the cutoff is one binary partition over the row's own
+        // participations. The cutoff is ONLY collapse provenance — the chain
+        // partition itself spans the full immutable future, because an
+        // unbroken reconfirmation after as_of is part of the containing
+        // reign rather than a successor that closes it.
         let cut = parts.partition_point(|&i| intervals[i].epoch <= as_of_epoch);
-        let last_part_before_as_of = (cut > 0).then(|| parts[cut - 1]);
-        let Some(center) = containing else {
-            if let Some(last_part) = last_part_before_as_of {
-                if let Some(succ_epoch) = intervals[last_part].until_epoch {
-                    superseded_at.insert(fact.fact_id.clone(), succ_epoch);
+        // Partition ALL participations into maximal consecutive
+        // non-conflicted runs. Conflicted intervals are hard boundaries in
+        // both directions (the conflicted interval itself is included), the
+        // exact chain-boundary rule the pointwise projection has always
+        // used. Every completed run before the containing run is history —
+        // including earlier reigns of the SAME durable row when retroactive
+        // evidence splits a reconfirmed lineage apart — while purely future
+        // disjoint reigns never emit into this read.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        if !parts.is_empty() {
+            let mut first_pos = 0usize;
+            for pos in 1..parts.len() {
+                let consecutive = parts[pos] == parts[pos - 1] + 1
+                    && !conflicted[parts[pos]]
+                    && !conflicted[parts[pos - 1]];
+                if !consecutive {
+                    runs.push((first_pos, pos - 1));
+                    first_pos = pos;
                 }
             }
-            collapse(fact);
-            continue;
-        };
-        let Ok(center_pos) = parts.binary_search(&center) else {
-            // The row's participation ended before the containing interval:
-            // the end of its LAST participating interval is exactly the
-            // epoch at which the successor claim opened in this lane.
-            if let Some(last_part) = last_part_before_as_of {
-                if let Some(succ_epoch) = intervals[last_part].until_epoch {
-                    superseded_at.insert(fact.fact_id.clone(), succ_epoch);
-                }
+            runs.push((first_pos, parts.len() - 1));
+        }
+        let center_pos = containing.and_then(|center| parts.binary_search(&center).ok());
+        let mut active_run: Option<(usize, usize, usize, usize, Option<String>)> = None;
+        for &(first_pos, last_pos) in &runs {
+            let first = parts[first_pos];
+            let last = parts[last_pos];
+            if intervals[first].epoch > as_of_epoch {
+                continue;
             }
-            collapse(fact);
+            let predecessor = (first > 0 && intervals[first - 1].winners.len() == 1)
+                .then(|| intervals[first - 1].winners[0].1.clone());
+            if center_pos.is_some_and(|pos| (first_pos..=last_pos).contains(&pos)) {
+                active_run = Some((first_pos, last_pos, first, last, predecessor));
+            } else {
+                historical_reigns.entry(fact.fact_id.clone()).or_default().push(SingletonReign {
+                    valid_from: intervals[first].valid_from.clone(),
+                    valid_from_epoch: intervals[first].epoch,
+                    valid_until: intervals[last].until_valid_from.clone(),
+                    valid_until_epoch: intervals[last].until_epoch,
+                    predecessor,
+                });
+            }
+        }
+        if let Some((_, _, first, last, predecessor)) = active_run {
+            active_predecessors.insert(fact.fact_id.clone(), predecessor);
+            fact.valid_from = intervals[first].valid_from.clone();
+            fact.valid_from_epoch = intervals[first].epoch;
+            fact.valid_until = intervals[last].until_valid_from.clone();
+            fact.valid_until_epoch = intervals[last].until_epoch;
+            // The chain-end boundary is a successor opening in this exact claim
+            // lane by construction: epochs only exist because an eligible
+            // non-retracted singleton assertion opened there.
+            if let Some(succ_epoch) = intervals[last].until_epoch {
+                superseded_at.insert(fact.fact_id.clone(), succ_epoch);
+            }
+            let center = containing.expect("an active run implies a containing interval");
+            fact.status = if conflicted[center] {
+                "conflicted".to_string()
+            } else if intervals[last].until_epoch.is_some() {
+                "superseded".to_string()
+            } else {
+                "active".to_string()
+            };
             continue;
-        };
-        // Extend the chain backward and forward through consecutive
-        // participations; conflicted intervals are hard boundaries in both
-        // directions (the conflicted interval itself is included). The walk
-        // never scans winner lists: the next chain candidate is the adjacent
-        // interval exactly when it is the adjacent entry in `parts`.
-        let mut first_pos = center_pos;
-        while first_pos > 0
-            && parts[first_pos - 1] == parts[first_pos] - 1
-            && !conflicted[parts[first_pos]]
-            && !conflicted[parts[first_pos] - 1]
-        {
-            first_pos -= 1;
         }
-        let mut last_pos = center_pos;
-        while last_pos + 1 < parts.len()
-            && parts[last_pos + 1] == parts[last_pos] + 1
-            && !conflicted[parts[last_pos]]
-            && !conflicted[parts[last_pos] + 1]
-        {
-            last_pos += 1;
+        if cut > 0 {
+            let last_part = parts[cut - 1];
+            if let Some(succ_epoch) = intervals[last_part].until_epoch {
+                superseded_at.insert(fact.fact_id.clone(), succ_epoch);
+            }
         }
-        let first = parts[first_pos];
-        let last = parts[last_pos];
-        fact.valid_from = intervals[first].valid_from.clone();
-        fact.valid_from_epoch = intervals[first].epoch;
-        fact.valid_until = intervals[last].until_valid_from.clone();
-        fact.valid_until_epoch = intervals[last].until_epoch;
-        // The chain-end boundary is a successor opening in this exact claim
-        // lane by construction: epochs only exist because an eligible
-        // non-retracted singleton assertion opened there.
-        if let Some(succ_epoch) = intervals[last].until_epoch {
-            superseded_at.insert(fact.fact_id.clone(), succ_epoch);
-        }
-        fact.status = if conflicted[center] {
-            "conflicted".to_string()
-        } else if intervals[last].until_epoch.is_some() {
-            "superseded".to_string()
-        } else {
-            "active".to_string()
-        };
+        collapse(fact);
     }
     SingletonTimelineWork {
         intervals_built: intervals.len(),
@@ -1365,7 +1522,7 @@ fn projection_from_snapshot(
         for &member in &members {
             slot_participants.insert(facts[member].fact_id.clone());
         }
-        let work = recompute_singleton_slot(facts, &members, &eligible_map, as_of_epoch, &mut readout.singleton_superseded_at);
+        let work = recompute_singleton_slot(facts, &members, &eligible_map, as_of_epoch, &mut readout.singleton_superseded_at, &mut readout.singleton_historical_reigns, &mut readout.singleton_active_predecessors);
         counters.timeline_intervals_built += work.intervals_built;
         counters.timeline_winner_entries += work.winner_entries;
         counters.timeline_participation_lookups += work.participation_lookups;
@@ -1547,6 +1704,22 @@ pub(crate) struct AssertionReadout {
     /// `valid_until_epoch` — so a historical read's temporal diagnosis never
     /// depends on what other rows happen to be materialized in the closure.
     pub singleton_superseded_at: HashMap<String, i64>,
+    /// All truth-recomputed completed historical reigns of each singleton
+    /// row at this as_of: fact_id -> exact `(open display, open epoch,
+    /// close display, close epoch, predecessor)` intervals. Each close is a
+    /// slot successor's opening in the recomputed timeline — NEVER a
+    /// write-time column — so a revoked intermediate successor can never
+    /// leak its dates into earlier reigns, and a `corrects`-suppressed row
+    /// simply has no entry here.
+    pub singleton_historical_reigns: SingletonHistoricalReigns,
+    /// Truth-recomputed succession provenance for the active/containing
+    /// reign: the winner of the interval immediately before that reign
+    /// opened — the fact it truth-natively superseded — or None when the
+    /// reign opens the chain or the predecessor interval has no single
+    /// winner. NEVER the write-time column: a revoked intermediate successor
+    /// leaves no interval in the recomputed chain, so it can never be named
+    /// here. Historical reign predecessors live inside `SingletonReign`.
+    pub singleton_active_predecessors: HashMap<String, Option<String>>,
     pub facts: HashMap<String, FactAssertionProjection>,
     /// Owner retracted fact ids, loaded BEFORE projection so withdrawn
     /// beliefs never participate as winners, premises or alert endpoints.

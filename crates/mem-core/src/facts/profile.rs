@@ -127,7 +127,7 @@ fn category_for(fact: &FactRow) -> &'static str {
 /// graph, so the fixpoint terminates.
 type Slot = (String, String, String);
 
-fn load_slots(
+pub(crate) fn load_slots(
     store: &Store,
     ids: &HashSet<String>,
     foreign: &[&String],
@@ -161,12 +161,62 @@ fn load_slots(
     super::truth::expand_slots_with_edge_closure(store, slots, edge_snapshot, eligible, scope)
 }
 
+/// Subject-only, optionally predicate-bounded slot seeding for the memory
+/// verbs (M4-D): timeline and diff read ONE entity's own history — at most
+/// one predicate lane of it — so their seed covers exactly
+/// `subject_entity_id IN (...)` (plus `AND predicate = ?` when bounded),
+/// never the object-side rows entity-profile completion needs and never
+/// unrelated predicates. The foreign-revision seed and the truth-affecting
+/// edge closure stay identical to `load_slots`: corrections, premises and
+/// contradiction endpoints load through the closure whatever predicate or
+/// entity they belong to.
+pub(crate) fn load_subject_slots(
+    store: &Store,
+    ids: &HashSet<String>,
+    predicate: Option<&str>,
+    foreign: &[&String],
+    edge_snapshot: &super::truth::EdgeSnapshot,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    scope: &str,
+) -> Result<super::truth::ClosureResult, StoreError> {
+    let mut slots = HashSet::<Slot>::new();
+    for chunk in ids.iter().collect::<Vec<_>>().chunks(SQL_PARAM_CHUNK / 2) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let mut args: Vec<String> = chunk.iter().map(|s| (*s).clone()).collect();
+        let sql = match predicate {
+            Some(p) => {
+                args.push(p.to_string());
+                format!("SELECT DISTINCT project, subject_entity_id, predicate FROM facts
+                    WHERE subject_entity_id IN ({marks}) AND predicate = ?")
+            }
+            None => format!("SELECT DISTINCT project, subject_entity_id, predicate FROM facts
+                WHERE subject_entity_id IN ({marks})"),
+        };
+        let mut stmt = store.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(&args))?;
+        while let Some(row) = rows.next()? {
+            slots.insert((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+    }
+    for chunk in foreign.chunks(SQL_PARAM_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let mut stmt = store.conn.prepare(&format!("SELECT DISTINCT f.project, f.subject_entity_id, f.predicate
+            FROM passages p JOIN fact_supports fs ON fs.passage_id = p.id
+            JOIN facts f ON f.fact_id = fs.fact_id WHERE p.revision IN ({marks})"))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+        while let Some(row) = rows.next()? {
+            slots.insert((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+    }
+    super::truth::expand_slots_with_edge_closure(store, slots, edge_snapshot, eligible, scope)
+}
+
 #[derive(Clone)]
-struct EntityRow {
-    id: String,
-    project: String,
-    name: String,
-    kind: String,
+pub(crate) struct EntityRow {
+    pub(crate) id: String,
+    pub(crate) project: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
 }
 
 // Discover only keys first: a correction may change the object, so resolving
@@ -194,7 +244,7 @@ fn visibility_sql(caller_projects: &[String], extra_entity_ids: &[String], proje
 /// referenced by visibly grounded facts. The extra-ID union is derived only
 /// after support visibility, so this never probes for unshared foreign entity
 /// existence. IN lists are chunked against the SQLite bound-parameter limit.
-fn load_entities(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<EntityRow>, StoreError> {
+pub(crate) fn load_entities(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<EntityRow>, StoreError> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     // Chunk the extra-id list; caller projects are few in practice but are
@@ -230,7 +280,7 @@ fn load_entities(store: &Store, caller_projects: &[String], extra_entity_ids: &[
     Ok(out)
 }
 
-fn load_aliases(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
+pub(crate) fn load_aliases(store: &Store, caller_projects: &[String], extra_entity_ids: &[String]) -> Result<Vec<(String, String)>, StoreError> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut chunks: Vec<Vec<String>> = vec![Vec::new()];

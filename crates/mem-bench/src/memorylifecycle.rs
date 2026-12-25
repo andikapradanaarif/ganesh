@@ -343,7 +343,7 @@ fn checkpoint(score: &mut Score, rest: &str, mcp: &mut Mcp, session: usize, mult
     let adapter_total = score.adapter_total - before_adapter.1;
     score.checkpoints.push(json!({
         "sessions": session,
-        "target_precision": (precision_total > 0).then(|| precision_ok as f64 / precision_total as f64),
+        "target_precision": (precision_total > 0).then_some(precision_ok as f64 / precision_total as f64),
         "adapter_parity": if adapter_total == 0 { 1.0 } else { adapter_ok as f64 / adapter_total as f64 },
         "hot_active_facts": stats.hot_active,
         "facts_total": stats.facts_total,

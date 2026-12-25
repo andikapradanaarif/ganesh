@@ -1,6 +1,9 @@
 //! Thin local MCP bridge: stdio JSON-RPC server forwarding to the REST service.
 //! Implements initialize, tools/list and tools/call with these tools:
 //!   search_context {query}  -> POST /v1/search
+//!   memory_recall {query} -> POST /v1/memory/recall
+//!   memory_timeline {subject} -> POST /v1/memory/timeline
+//!   memory_diff {since} -> POST /v1/memory/diff
 //!   search_facts {query} -> POST /v1/facts/search
 //!   get_entity_profile {query} -> POST /v1/facts/profile
 //!   open_citation {citation} -> GET /v1/citations/{token}
@@ -153,6 +156,62 @@ fn main() {
                                         "reason": { "type": "string" }
                                     },
                                     "required": ["kind", "project"]
+                                }
+                            },
+                            {
+                                "name": "memory_recall",
+                                "description": "One-shot memory composition: adaptive passage search with completeness certificate, evidence-gap entity profile and optional advisory aggregations in a single response. Pure forwarder for POST /v1/memory/recall.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "query": { "type": "string" },
+                                        "as_of": { "type": "string", "description": "ISO date (YYYY-MM-DD) for the valid-time read." },
+                                        "scope": { "type": "string" },
+                                        "top_k": { "type": "integer", "description": "Passages to return (default 5, 1..=24)." },
+                                        "adaptive": { "type": "boolean", "description": "Adaptive execution ladder; default true." },
+                                        "max_tier": { "type": "string", "enum": ["L0", "L1", "L2", "L3", "L4"] },
+                                        "include_abstained_passages": { "type": "boolean" },
+                                        "include_completeness": { "type": "boolean", "description": "Default true." },
+                                        "include_profile": { "type": "boolean", "description": "Default true." },
+                                        "profile_token_budget": { "type": "integer", "description": "Default 600, max 32768." },
+                                        "include_aggregations": { "type": "boolean" },
+                                        "include_execution_trace": { "type": "boolean" },
+                                        "active_project": { "type": "string", "description": "Telemetry-only attribution, never affects visibility." }
+                                    },
+                                    "required": ["query"]
+                                }
+                            },
+                            {
+                                "name": "memory_timeline",
+                                "description": "Deterministic truth-native valid-time history of one entity: every surviving grounded belief row in chronological order — active, superseded, conflicted and dated episodes with openable citations. Pure forwarder for POST /v1/memory/timeline.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "subject": { "type": "string", "description": "Entity name or alias (required)." },
+                                        "predicate": { "type": "string" },
+                                        "scope": { "type": "string" },
+                                        "from": { "type": "string", "description": "ISO date window start (YYYY-MM-DD)." },
+                                        "to": { "type": "string", "description": "ISO date window end (YYYY-MM-DD)." },
+                                        "as_of": { "type": "string", "description": "ISO date (YYYY-MM-DD) for the valid-time read." },
+                                        "limit": { "type": "integer", "description": "Entries cap (default 50, 1..=200)." }
+                                    },
+                                    "required": ["subject"]
+                                }
+                            },
+                            {
+                                "name": "memory_diff",
+                                "description": "Deterministic dual-resolution diff of effective beliefs between two valid-time points: added, removed and updated single-slot transitions with the citation-openability invariant enforced at until. Pure forwarder for POST /v1/memory/diff.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "since": { "type": "string", "description": "ISO date window start (YYYY-MM-DD, required)." },
+                                        "until": { "type": "string", "description": "ISO date window end (YYYY-MM-DD, default now)." },
+                                        "subject": { "type": "string" },
+                                        "predicate": { "type": "string" },
+                                        "scope": { "type": "string" },
+                                        "limit": { "type": "integer", "description": "Changes cap (default 50, 1..=200)." }
+                                    },
+                                    "required": ["since"]
                                 }
                             },
                             {
@@ -379,6 +438,27 @@ fn call_tool(base: &str, name: &str, args: &Value) -> Value {
             post_json(base, "/v1/feedback", forward_body(args, &[
                 "kind", "project", "target_kind", "target_id", "signal", "scope",
                 "fact_id", "action", "object_text", "valid_from", "supports", "support_groups", "reason",
+            ]))
+        }
+        "memory_recall" => {
+            // Exact allowlist forwarding: malformed input reaches REST
+            // validation and surfaces as a tool error; `key`/`project` can
+            // never be smuggled through tool arguments.
+            post_json(base, "/v1/memory/recall", forward_body(args, &[
+                "query", "as_of", "scope", "top_k", "adaptive", "max_tier",
+                "include_abstained_passages", "include_completeness", "include_profile",
+                "profile_token_budget", "include_aggregations", "include_execution_trace",
+                "active_project",
+            ]))
+        }
+        "memory_timeline" => {
+            post_json(base, "/v1/memory/timeline", forward_body(args, &[
+                "subject", "predicate", "scope", "from", "to", "as_of", "limit",
+            ]))
+        }
+        "memory_diff" => {
+            post_json(base, "/v1/memory/diff", forward_body(args, &[
+                "since", "until", "subject", "predicate", "scope", "limit",
             ]))
         }
         "open_citation" => {

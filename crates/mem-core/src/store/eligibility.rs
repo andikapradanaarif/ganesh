@@ -232,6 +232,110 @@ pub(crate) fn revision_meta_one(store: &Store, revision: &str) -> Result<Option<
 }
 
 
+/// Metadata for an explicit candidate set loaded by primary key in bounded
+/// chunks. This is the batch counterpart of `revision_meta_one`: identical
+/// field selection and audience synthesis, but O(k) in the candidates rather
+/// than a scan of every revision in the store.
+fn revision_meta_many(store: &Store, revisions: &[String]) -> Result<std::collections::HashMap<String, RevisionMeta>, StoreError> {
+    let mut out = std::collections::HashMap::new();
+    if revisions.is_empty() {
+        return Ok(out);
+    }
+    let mut audiences: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for chunk in revisions.chunks(400) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT revision, project FROM revision_audiences WHERE revision IN ({marks}) ORDER BY revision, project"
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (revision, project) = row?;
+            let vals = audiences.entry(revision).or_default();
+            if !vals.contains(&project) {
+                vals.push(project);
+            }
+        }
+    }
+    for chunk in revisions.chunks(400) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT revision, article_id, effective_from, effective_until, occurred_at,
+                    author, source_type, project, scope, authority, supersedes, supersede_mode, claim_key
+             FROM revisions WHERE revision IN ({marks})"
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            let revision = row.get::<_, String>(0)?;
+            Ok(RevisionMeta {
+                revision: revision.clone(),
+                article_id: row.get(1)?,
+                effective_from: row.get(2)?,
+                effective_until: row.get(3)?,
+                occurred_at: row.get(4)?,
+                author: row.get::<_, String>(5)?,
+                source_type: row.get::<_, String>(6)?,
+                project: row.get::<_, String>(7)?,
+                scope: row.get::<_, String>(8)?,
+                authority: row.get(9)?,
+                supersedes: row.get(10)?,
+                supersede_mode: row.get::<_, String>(11)?,
+                claim_key: row.get::<_, String>(12)?,
+                audience: audiences.get(&revision).cloned().unwrap_or_default().join(","),
+            })
+        })?;
+        for row in rows {
+            let meta = row?;
+            out.insert(meta.revision.clone(), meta);
+        }
+    }
+    Ok(out)
+}
+
+/// Revocation rows for an explicit candidate set only, preserving the exact
+/// `(revision, granting-project)` key shape of `load_revocations`.
+fn load_revocations_for(store: &Store, revisions: &[String]) -> Result<std::collections::HashSet<(String, String)>, StoreError> {
+    let mut out = std::collections::HashSet::new();
+    if revisions.is_empty() {
+        return Ok(out);
+    }
+    for chunk in revisions.chunks(400) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT revision, project FROM revocations WHERE revision IN ({marks})");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            out.insert(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// Direct support links of an explicit claim set only, chunked by claim key.
+fn supports_for_claims(store: &Store, claims: &[String]) -> Result<std::collections::HashMap<String, Vec<String>>, StoreError> {
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    if claims.is_empty() {
+        return Ok(out);
+    }
+    for chunk in claims.chunks(400) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT claim_revision, support_revision FROM supports WHERE claim_revision IN ({marks})");
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (claim, support) = row?;
+            out.entry(claim).or_default().push(support);
+        }
+    }
+    Ok(out)
+}
+
 /// Effective granting projects for visibility evaluation (H2): the caller's
 /// sorted+deduplicated projects plus `"public"` — exactly the granting-source
 /// domain `visible_to` evaluates, where a public revision or audience grant
@@ -609,21 +713,36 @@ pub(crate) fn supersedes_in_scope_parts(supersede_mode: &str, scope: &str, query
 /// successor in scope, and — for multi-source claims — still backed by at
 /// least one visible support. Computed at read time, so import order and
 /// late arrivals can never revive a superseded revision.
-pub fn eligible_revisions(store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<std::collections::HashMap<String, RevisionMeta>, StoreError> {
+fn cached_eligible_and_superseded(
+    store: &Store,
+    projects: &[String],
+    as_of: &str,
+    query_scope: &str,
+) -> Result<(std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>), StoreError> {
     let mut sorted = projects.to_vec();
     sorted.sort();
     sorted.dedup();
     let (gen, dv) = store.storage_version_token();
     let key = (gen, dv, sorted, as_of.to_string(), query_scope.to_string());
-    if let Some((_, cached)) = store.eligibility_cache.borrow().iter().find(|(k, _)| *k == key) {
-        return Ok(cached.clone());
+    if let Some((_, cached_eligible, cached_superseded)) = store
+        .eligibility_cache
+        .borrow()
+        .iter()
+        .find(|(k, _, _)| *k == key)
+    {
+        return Ok((cached_eligible.clone(), cached_superseded.clone()));
     }
-    let computed = eligible_revisions_inner(store, projects, Some(as_of), query_scope)?;
+    let analysis = eligibility_analysis(store, projects, Some(as_of), query_scope)?;
+    let computed = (analysis.eligible, analysis.superseded);
     let mut cache = store.eligibility_cache.borrow_mut();
-    cache.retain(|(k, _)| k.0 == key.0 && k.1 == key.1);
-    cache.push((key, computed.clone()));
+    cache.retain(|(k, _, _)| k.0 == key.0 && k.1 == key.1);
+    cache.push((key, computed.0.clone(), computed.1.clone()));
     if cache.len() > 16 { cache.remove(0); }
     Ok(computed)
+}
+
+pub fn eligible_revisions(store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<std::collections::HashMap<String, RevisionMeta>, StoreError> {
+    Ok(cached_eligible_and_superseded(store, projects, as_of, query_scope)?.0)
 }
 
 
@@ -652,11 +771,123 @@ pub fn eligibility_analysis(store: &Store, projects: &[String], as_of: Option<&s
 }
 
 
-/// `as_of` of `None` skips the temporal window checks entirely (citation
-/// opens): visibility, revocation, supersession and support still apply.
-pub(crate) fn eligible_revisions_inner(store: &Store, projects: &[String], as_of: Option<&str>, query_scope: &str) -> Result<std::collections::HashMap<String, RevisionMeta>, StoreError> {
-    Ok(eligibility_compute(store, projects, as_of, query_scope)?.0)
+/// Eligible revisions plus the canonical transitive superseded set at one
+/// read horizon. Consumers that classify evidence loss must use the
+/// analysis set itself rather than reconstructing one-hop successor scans.
+pub(crate) fn eligible_and_superseded_revisions(
+    store: &Store,
+    projects: &[String],
+    as_of: &str,
+    query_scope: &str,
+) -> Result<(std::collections::HashMap<String, RevisionMeta>, std::collections::HashSet<String>), StoreError> {
+    cached_eligible_and_superseded(store, projects, as_of, query_scope)
 }
+
+/// Timeless citation-openability filter for a batch of candidate backing
+/// revisions: exactly the visibility plus support-grounding rule of
+/// `open_citation_for_projects`, with supersession deliberately non-blocking
+/// (it is a historical marker, never an openability failure). All store
+/// access happens here so snapshot resolution can apply the result off-lock.
+pub(crate) fn filter_openable_revisions(
+    store: &Store,
+    candidate_revisions: &std::collections::HashSet<String>,
+    projects: &[String],
+) -> Result<std::collections::HashSet<String>, StoreError> {
+    let mut out = std::collections::HashSet::new();
+    if candidate_revisions.is_empty() {
+        return Ok(out);
+    }
+    let mut candidates: Vec<String> = candidate_revisions.iter().cloned().collect();
+    candidates.sort();
+    let metas = revision_meta_many(store, &candidates)?;
+    let revocations = load_revocations_for(store, &candidates)?;
+    let mut visible: Vec<String> = Vec::new();
+    for revision in &candidates {
+        let Some(meta) = metas.get(revision) else { continue };
+        if visible_to_with_revocations(meta, projects, &revocations) {
+            visible.push(revision.clone());
+        }
+    }
+    if visible.is_empty() {
+        return Ok(out);
+    }
+    let support_links = supports_for_claims(store, &visible)?;
+    let mut linked: Vec<String> = Vec::new();
+    for revision in &visible {
+        match support_links.get(revision).filter(|links| !links.is_empty()) {
+            None => {
+                // The zero-link fast path is exactly citation-open behavior:
+                // visibility alone decides, with no support evaluation.
+                out.insert(revision.clone());
+            }
+            Some(_) => linked.push(revision.clone()),
+        }
+    }
+    if linked.is_empty() {
+        return Ok(out);
+    }
+
+    let mut seeds: Vec<String> = Vec::new();
+    for revision in &linked {
+        for support in support_links.get(revision).into_iter().flatten() {
+            if !seeds.contains(support) {
+                seeds.push(support.clone());
+            }
+        }
+    }
+    bump_sql_ops(store);
+    let total_revs: i64 = store.conn.query_row("SELECT COUNT(*) FROM revisions", [], |r| r.get(0))?;
+    let max_nodes = ((total_revs as usize) / 4).clamp(64, 2048);
+    let targeted: Option<std::collections::HashMap<String, bool>> = 'targeted: {
+        let Some(mut eval) = TargetedSupportEval::explore(store, &seeds, max_nodes)? else {
+            break 'targeted None;
+        };
+        let Some(reader_grounded) = eval.grounded_in_view(projects)? else {
+            break 'targeted None;
+        };
+        let mut decisions = std::collections::HashMap::new();
+        for revision in &linked {
+            let links = support_links.get(revision).expect("linked revisions have support rows");
+            let mut valid = links.iter().any(|sup| reader_grounded.contains(sup));
+            if !valid && crate::store::is_tier2(store, revision)? {
+                let meta = metas.get(revision).expect("visible revisions have metadata");
+                let home_projects = vec![meta.project.clone()];
+                let Some(home_grounded) = eval.grounded_in_view(&home_projects)? else {
+                    break 'targeted None;
+                };
+                valid = links.iter().any(|sup| home_grounded.contains(sup));
+            }
+            decisions.insert(revision.clone(), valid);
+        }
+        Some(decisions)
+    };
+
+    if let Some(decisions) = targeted {
+        for revision in linked {
+            if decisions.get(&revision).copied().unwrap_or(false) {
+                out.insert(revision);
+            }
+        }
+        return Ok(out);
+    }
+
+    // Budget overflow anywhere in the targeted evaluation: fall back to the
+    // reference whole-store analysis wholesale. This path is deliberately
+    // rare and correctness-dominant; the fast path above is the O(k) shape
+    // snapshot reads rely on.
+    let analysis = eligibility_analysis(store, projects, None, "")?;
+    for revision in linked {
+        let links = support_links.get(&revision).expect("linked revisions have support rows");
+        let tier2_backed = analysis.tier2_home_supported.contains(&revision)
+            && crate::store::is_tier2(store, &revision)?;
+        let valid = links.iter().any(|sup| analysis.grounded.contains(sup)) || tier2_backed;
+        if valid {
+            out.insert(revision);
+        }
+    }
+    Ok(out)
+}
+
 
 
 /// The ONE support-grounding fixed point (G5): least fixed point over
