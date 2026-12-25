@@ -182,7 +182,11 @@ pub enum ImportOutcome {
 
 pub(crate) type EligibilityCacheKey = (u64, i64, Vec<String>, String, String);
 pub(crate) type PassageCountCache = Option<passage_counts::RevisionPassageCounts>;
-pub(crate) type EligibilityCacheEntry = (EligibilityCacheKey, std::collections::HashMap<String, RevisionMeta>);
+pub(crate) type EligibilityCacheEntry = (
+    EligibilityCacheKey,
+    std::collections::HashMap<String, RevisionMeta>,
+    std::collections::HashSet<String>,
+);
 
 pub struct Store {
     pub(crate) conn: Connection,

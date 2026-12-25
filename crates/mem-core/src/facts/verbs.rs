@@ -141,28 +141,6 @@ fn citations_from_backing(backing: &[(String, String)]) -> Vec<String> {
     citations
 }
 
-/// Citations restricted to backing revisions still eligible at a second
-/// point in time — the diff citation-openability invariant. Every token a
-/// `MemoryDiffResponse` emits must be openable at `until`, including the
-/// before-side of transitions and removed facts.
-fn citations_from_backing_openable_at(
-    backing: &[(String, String)],
-    eligible: &HashMap<String, crate::store::RevisionMeta>,
-    openable_revisions: &HashSet<String>,
-) -> Vec<String> {
-    let mut citations = Vec::new();
-    for (passage, revision) in backing {
-        if !eligible.contains_key(revision) || !openable_revisions.contains(revision) {
-            continue;
-        }
-        let token = crate::citation::token_for(passage);
-        if !citations.contains(&token) {
-            citations.push(token);
-        }
-    }
-    citations
-}
-
 /// One singleton valid-time interval candidate before scoped-overlay
 /// resolution. `entry` carries the displayable fact projection; the epoch
 /// fields are the interval algebra inputs. `status_kind` distinguishes the
@@ -292,7 +270,13 @@ fn merge_scoped_slot_candidates(
             entry.valid_from = valid_from.clone();
             if covers_as_of {
                 entry.valid_until = None;
-                entry.status = if segment.conflicted { "conflicted" } else { "active" }.to_string();
+                entry.status = if matches!(candidate.entry.status.as_str(), "stale_dependency" | "needs_recheck") {
+                    candidate.entry.status.clone()
+                } else if segment.conflicted {
+                    "conflicted".to_string()
+                } else {
+                    "active".to_string()
+                };
             } else {
                 entry.valid_until = segment.end.and_then(|end| displays.get(&end).cloned());
                 entry.status = "superseded".to_string();
@@ -550,19 +534,11 @@ impl MemoryTimelineSnapshot {
             if truth.corrected_facts.contains(&fact.fact_id) {
                 continue;
             }
-            let Some(projection) = readout.facts.get(&fact.fact_id) else { continue };
-            let backing: Vec<(String, String)> = projection
-                .backing
-                .iter()
-                .filter(|(_, revision)| self.openable_revisions.contains(revision))
-                .cloned()
-                .collect();
-            let citations = citations_from_backing(&backing);
-            if citations.is_empty() {
+            if !readout.facts.contains_key(&fact.fact_id) {
                 continue;
             }
             let subject_name = self.names.get(&fact.subject_entity_id).cloned().unwrap_or_default();
-            let make_entry = |status: String, valid_from: String, valid_until: Option<String>, supersedes_fact_id: Option<String>| TimelineEntry {
+            let make_entry = |status: String, valid_from: String, valid_until: Option<String>, supersedes_fact_id: Option<String>, citations: Vec<String>| TimelineEntry {
                 fact_id: fact.fact_id.clone(),
                 project: fact.project.clone(),
                 subject_entity_id: fact.subject_entity_id.clone(),
@@ -575,7 +551,7 @@ impl MemoryTimelineSnapshot {
                 valid_from,
                 valid_until,
                 scope: fact.scope.clone(),
-                citations: citations.clone(),
+                citations,
                 supersedes_fact_id,
             };
             if fact.slot_cardinality == "single" {
@@ -585,12 +561,25 @@ impl MemoryTimelineSnapshot {
                         if reign.valid_until_epoch == Some(reign.valid_from_epoch) {
                             continue;
                         }
+                        let backing = truth::complete_openable_backing(
+                            &self.sql,
+                            &fact.fact_id,
+                            &self.eligible,
+                            &self.openable_revisions,
+                            self.as_of_epoch,
+                            Some((reign.valid_from_epoch, reign.valid_until_epoch)),
+                        );
+                        let citations = citations_from_backing(&backing);
+                        if citations.is_empty() {
+                            continue;
+                        }
                         candidates.push(SingletonIntervalCandidate {
                             entry: make_entry(
                                 "superseded".to_string(),
                                 reign.valid_from.clone(),
                                 reign.valid_until.clone(),
                                 reign.predecessor.clone(),
+                                citations,
                             ),
                             valid_from_epoch: reign.valid_from_epoch,
                             valid_until_epoch: reign.valid_until_epoch,
@@ -607,20 +596,32 @@ impl MemoryTimelineSnapshot {
                         Some(recomputed) => recomputed.clone(),
                         None => fact.supersedes_fact_id.clone(),
                     };
-                    candidates.push(SingletonIntervalCandidate {
-                        entry: make_entry(
-                            fact.status.clone(),
-                            fact.valid_from.clone(),
-                            fact.valid_until.clone(),
-                            supersedes_fact_id,
-                        ),
-                        valid_from_epoch: fact.valid_from_epoch,
-                        valid_until_epoch: fact.valid_until_epoch,
-                        authority: fact.authority,
-                        object_key: object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
-                        exact_scope: !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope),
-                        status_kind: if fact.status == "conflicted" { "conflicted" } else { "active" },
-                    });
+                    let backing = truth::complete_openable_backing(
+                        &self.sql,
+                        &fact.fact_id,
+                        &self.eligible,
+                        &self.openable_revisions,
+                        self.as_of_epoch,
+                        Some((fact.valid_from_epoch, fact.valid_until_epoch)),
+                    );
+                    let citations = citations_from_backing(&backing);
+                    if !citations.is_empty() {
+                        candidates.push(SingletonIntervalCandidate {
+                            entry: make_entry(
+                                fact.status.clone(),
+                                fact.valid_from.clone(),
+                                fact.valid_until.clone(),
+                                supersedes_fact_id,
+                                citations,
+                            ),
+                            valid_from_epoch: fact.valid_from_epoch,
+                            valid_until_epoch: fact.valid_until_epoch,
+                            authority: fact.authority,
+                            object_key: object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
+                            exact_scope: !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope),
+                            status_kind: if fact.status == "conflicted" { "conflicted" } else { "active" },
+                        });
+                    }
                 }
                 if !candidates.is_empty() {
                     singleton_slots
@@ -640,6 +641,18 @@ impl MemoryTimelineSnapshot {
             if !window_overlaps(fact.valid_from_epoch, fact.valid_until_epoch, is_episode, self.from_epoch, self.to_epoch) {
                 continue;
             }
+            let backing = truth::complete_openable_backing(
+                &self.sql,
+                &fact.fact_id,
+                &self.eligible,
+                &self.openable_revisions,
+                self.as_of_epoch,
+                None,
+            );
+            let citations = citations_from_backing(&backing);
+            if citations.is_empty() {
+                continue;
+            }
             entries.push((
                 fact.valid_from_epoch,
                 make_entry(
@@ -647,14 +660,14 @@ impl MemoryTimelineSnapshot {
                     fact.valid_from.clone(),
                     fact.valid_until.clone(),
                     fact.supersedes_fact_id.clone(),
+                    citations,
                 ),
             ));
         }
 
         for (_slot, candidates) in singleton_slots {
-            let mixed_scope = candidates.iter().any(|candidate| candidate.entry.scope.is_empty())
-                && candidates.iter().any(|candidate| candidate.exact_scope);
-            if self.scope.is_empty() || !mixed_scope {
+            let distinct_scopes: HashSet<&str> = candidates.iter().map(|candidate| candidate.entry.scope.as_str()).collect();
+            if self.scope.is_empty() || distinct_scopes.len() <= 1 {
                 for candidate in candidates {
                     if candidate.valid_until_epoch == Some(candidate.valid_from_epoch) {
                         continue;
@@ -956,13 +969,6 @@ impl MemoryDiffSnapshot {
         )?;
         let until_facts = &self.facts;
         let until_facts_by_id: HashMap<&str, &FactRow> = until_facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
-        let readout_until_backing: HashMap<&String, &Vec<(String, String)>> = truth_until
-            .readout
-            .facts
-            .iter()
-            .map(|(id, p)| (id, &p.backing))
-            .collect();
-
         let eff_since = effective_set_at(&since_facts, &beliefs_since, subject_filter, self.predicate.as_deref());
         let eff_until = effective_set_at(until_facts, &truth_until.beliefs, subject_filter, self.predicate.as_deref());
 
@@ -993,8 +999,18 @@ impl MemoryDiffSnapshot {
             }
         }
 
-        let make_diff_fact = |fact: &FactRow, backing: &[(String, String)], removal_reason: Option<String>| -> DiffFact {
-            let citations = citations_from_backing_openable_at(backing, &self.eligible_until, &self.openable_revisions);
+        let make_diff_fact = |fact: &FactRow, removal_reason: Option<String>, horizon_epoch: i64| -> DiffFact {
+            let interval = (fact.slot_cardinality == "single")
+                .then_some((fact.valid_from_epoch, fact.valid_until_epoch));
+            let openable_backing = truth::complete_openable_backing(
+                &self.sql,
+                &fact.fact_id,
+                &self.eligible_until,
+                &self.openable_revisions,
+                horizon_epoch,
+                interval,
+            );
+            let citations = citations_from_backing(&openable_backing);
             DiffFact {
                 fact_id: fact.fact_id.clone(),
                 project: fact.project.clone(),
@@ -1041,8 +1057,7 @@ impl MemoryDiffSnapshot {
                 .map(|fid| {
                     let row = &eff_since.rows[fid];
                     let fact = &since_facts[row.fact_idx];
-                    let backing = readout_since_backing.get(fid).cloned().unwrap_or_default();
-                    make_diff_fact(fact, &backing, None)
+                    make_diff_fact(fact, None, self.since_epoch)
                 })
                 .collect();
             before.sort_by(|a, b| a.fact_id.cmp(&b.fact_id));
@@ -1051,8 +1066,7 @@ impl MemoryDiffSnapshot {
                 .map(|fid| {
                     let row = &eff_until.rows[fid];
                     let fact = &until_facts[row.fact_idx];
-                    let backing = readout_until_backing.get(fid).cloned().cloned().unwrap_or_default();
-                    make_diff_fact(fact, &backing, None)
+                    make_diff_fact(fact, None, self.until_epoch)
                 })
                 .collect();
             after.sort_by(|a, b| a.fact_id.cmp(&b.fact_id));
@@ -1086,16 +1100,14 @@ impl MemoryDiffSnapshot {
                 continue;
             }
             let after_fact = &until_facts[after_row.fact_idx];
-            let before_backing = readout_since_backing.get(fid).cloned().unwrap_or_default();
-            let after_backing = readout_until_backing.get(fid).cloned().cloned().unwrap_or_default();
             multi_updated.push(DiffTransition {
                 project: before_fact.project.clone(),
                 subject_entity_id: before_fact.subject_entity_id.clone(),
                 subject: self.names.get(&before_fact.subject_entity_id).cloned().unwrap_or_else(|| before_fact.subject_entity_id.clone()),
                 predicate: before_fact.predicate.clone(),
                 scope: super::aggregate::read_scope_lane(&self.scope, &before_fact.scope).to_string(),
-                before: vec![make_diff_fact(before_fact, &before_backing, None)],
-                after: vec![make_diff_fact(after_fact, &after_backing, None)],
+                before: vec![make_diff_fact(before_fact, None, self.since_epoch)],
+                after: vec![make_diff_fact(after_fact, None, self.until_epoch)],
             });
         }
         updated.extend(multi_updated);
@@ -1116,8 +1128,7 @@ impl MemoryDiffSnapshot {
             if in_transition(fact) {
                 continue;
             }
-            let backing = readout_until_backing.get(fid).cloned().cloned().unwrap_or_default();
-            added.push(make_diff_fact(fact, &backing, None));
+            added.push(make_diff_fact(fact, None, self.until_epoch));
         }
         let mut removed: Vec<DiffFact> = Vec::new();
         for (fid, row) in &eff_since.rows {
@@ -1133,9 +1144,15 @@ impl MemoryDiffSnapshot {
             // revocation/deletion first (the row carries zero until-eligible
             // backing), then retraction, then supersession, with natural
             // valid-time expiry as the fallback.
-            let until_backing_empty = readout_until_backing
-                .get(&fact.fact_id)
-                .is_none_or(|b| citations_from_backing_openable_at(b, &self.eligible_until, &self.openable_revisions).is_empty());
+            let until_backing_empty = truth::complete_openable_backing(
+                &self.sql,
+                &fact.fact_id,
+                &self.eligible_until,
+                &self.openable_revisions,
+                self.until_epoch,
+                None,
+            )
+            .is_empty();
             let until_status = until_facts_by_id
                 .get(fact.fact_id.as_str())
                 .map(|f| f.status.as_str())
@@ -1179,7 +1196,7 @@ impl MemoryDiffSnapshot {
             } else {
                 "expired"
             };
-            removed.push(make_diff_fact(fact, &backing, Some(reason.to_string())));
+            removed.push(make_diff_fact(fact, Some(reason.to_string()), self.since_epoch));
         }
 
         let sort_key = |a: &DiffFact, b: &DiffFact| {

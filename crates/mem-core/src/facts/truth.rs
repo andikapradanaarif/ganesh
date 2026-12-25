@@ -967,6 +967,69 @@ fn eligible_assertions<'a>(
     out
 }
 
+/// Openable backing pairs for one fact restricted to one temporal horizon
+/// and, optionally, the exact singleton interval being emitted. The group
+/// semantics are the readout's own fail-closed conjunctive rule — a group is
+/// evidentiary only when every originally written span survives, is
+/// caller-eligible, is presently openable as a citation, and still has its
+/// citation row — but the filter is parametric in the emitted interval so a
+/// re-entered timeline can never attribute evidence from another reign.
+pub(crate) fn complete_openable_backing(
+    sql: &TruthSqlSnapshot,
+    fact_id: &str,
+    eligible: &HashMap<String, crate::store::RevisionMeta>,
+    openable_revisions: &HashSet<String>,
+    as_of_epoch: i64,
+    interval: Option<(i64, Option<i64>)>,
+) -> Vec<(String, String)> {
+    if sql.retractions.contains(fact_id) {
+        return Vec::new();
+    }
+    let Some(assertions) = sql.assertions.get(fact_id) else { return Vec::new() };
+    let mut backing: Vec<(String, String)> = Vec::new();
+    for assertion in assertions {
+        if assertion.valid_from_epoch > as_of_epoch {
+            continue;
+        }
+        if let Some((start, end)) = interval {
+            if assertion.valid_from_epoch < start || end.is_some_and(|e| assertion.valid_from_epoch >= e) {
+                continue;
+            }
+        }
+        let rows = sql.support_groups.get(&assertion.assertion_id).cloned().unwrap_or_default();
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut expected_sizes: HashMap<String, i64> = HashMap::new();
+        for (group, passage, revision, group_size) in rows {
+            if !grouped.contains_key(&group) {
+                order.push(group.clone());
+            }
+            expected_sizes.entry(group.clone()).or_insert(group_size);
+            grouped.entry(group).or_default().push((passage, revision));
+        }
+        for key in order {
+            let spans = &grouped[&key];
+            let expected = expected_sizes.get(&key).copied().unwrap_or(1).max(1) as usize;
+            let complete = !spans.is_empty()
+                && spans.len() == expected
+                && spans.iter().all(|(passage, revision)| {
+                    eligible.contains_key(revision.as_str())
+                        && openable_revisions.contains(revision.as_str())
+                        && sql.citation_keys.contains(&(passage.clone(), crate::citation::token_for(passage)))
+                });
+            if !complete {
+                continue;
+            }
+            for pair in spans {
+                if !backing.contains(pair) {
+                    backing.push(pair.clone());
+                }
+            }
+        }
+    }
+    backing
+}
+
 /// Deterministic work counters for one singleton-slot timeline
 /// recomputation — the linear-complexity regression pin. `intervals_built`
 /// and `winner_entries` measure the timeline construction exactly once per
@@ -1122,19 +1185,23 @@ pub(crate) fn recompute_singleton_slot(
         // opening after as_of cannot close anything the read observes.
         // `parts` is ascending and interval epochs ascend with their index,
         // so the cutoff is one binary partition over the row's own
-        // participations.
+        // participations. The cutoff is ONLY collapse provenance — the chain
+        // partition itself spans the full immutable future, because an
+        // unbroken reconfirmation after as_of is part of the containing
+        // reign rather than a successor that closes it.
         let cut = parts.partition_point(|&i| intervals[i].epoch <= as_of_epoch);
-        // Partition the observed participations into maximal consecutive
+        // Partition ALL participations into maximal consecutive
         // non-conflicted runs. Conflicted intervals are hard boundaries in
         // both directions (the conflicted interval itself is included), the
         // exact chain-boundary rule the pointwise projection has always
-        // used. Every run before the containing run is completed history —
+        // used. Every completed run before the containing run is history —
         // including earlier reigns of the SAME durable row when retroactive
-        // evidence splits a reconfirmed lineage apart.
+        // evidence splits a reconfirmed lineage apart — while purely future
+        // disjoint reigns never emit into this read.
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        if cut > 0 {
+        if !parts.is_empty() {
             let mut first_pos = 0usize;
-            for pos in 1..cut {
+            for pos in 1..parts.len() {
                 let consecutive = parts[pos] == parts[pos - 1] + 1
                     && !conflicted[parts[pos]]
                     && !conflicted[parts[pos - 1]];
@@ -1143,13 +1210,16 @@ pub(crate) fn recompute_singleton_slot(
                     first_pos = pos;
                 }
             }
-            runs.push((first_pos, cut - 1));
+            runs.push((first_pos, parts.len() - 1));
         }
         let center_pos = containing.and_then(|center| parts.binary_search(&center).ok());
         let mut active_run: Option<(usize, usize, usize, usize, Option<String>)> = None;
         for &(first_pos, last_pos) in &runs {
             let first = parts[first_pos];
             let last = parts[last_pos];
+            if intervals[first].epoch > as_of_epoch {
+                continue;
+            }
             let predecessor = (first > 0 && intervals[first - 1].winners.len() == 1)
                 .then(|| intervals[first - 1].winners[0].1.clone());
             if center_pos.is_some_and(|pos| (first_pos..=last_pos).contains(&pos)) {

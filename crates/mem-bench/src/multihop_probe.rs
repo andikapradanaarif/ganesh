@@ -671,14 +671,14 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     code
 }
 
-fn citation_identity_matches_hit(
+fn citation_identity_mismatches_hit(
     decoded_identity: &Option<(String, String)>,
     hit_passage_id: &str,
     hit_revision: &str,
 ) -> bool {
     decoded_identity
         .as_ref()
-        .is_some_and(|(passage, revision)| passage == hit_passage_id && revision == hit_revision)
+        .is_some_and(|(passage, revision)| passage != hit_passage_id || revision != hit_revision)
 }
 
 fn record_cached_citation_reference(
@@ -690,8 +690,25 @@ fn record_cached_citation_reference(
     hit_revision: &str,
 ) {
     verification.record_reference_reused(token, outcome);
-    if !citation_identity_matches_hit(cached_identity, hit_passage_id, hit_revision) {
+    if citation_identity_mismatches_hit(cached_identity, hit_passage_id, hit_revision) {
         verification.invalid_items += 1;
+    }
+}
+
+fn record_fresh_citation_reference(
+    verification: &mut crate::verification::VerificationReport,
+    token: &str,
+    outcome: crate::verification::CitationPairOutcome,
+    decoded_identity: &Option<(String, String)>,
+    hit_passage_id: &str,
+    hit_revision: &str,
+) {
+    verification.record_outcome(token, outcome);
+    if citation_identity_mismatches_hit(decoded_identity, hit_passage_id, hit_revision) {
+        verification.invalid_items += 1;
+        eprintln!("  [FAIL] citation {token} resolves to a different passage/revision than the hit that carried it");
+    } else if outcome.check() != crate::verification::CitationCheck::Verified {
+        eprintln!("  [FAIL] citation {token} failed strict REST+MCP validation");
     }
 }
 
@@ -733,13 +750,7 @@ fn verify_search_citations(
         let decoded_identity = serde_json::from_value::<mem_core::types::CitationOpen>(rest_json.clone())
             .ok()
             .map(|open| (open.passage_id, open.revision));
-        verification.record_outcome(token, outcome);
-        if !citation_identity_matches_hit(&decoded_identity, hit_pid, hit_rev) {
-            verification.invalid_items += 1;
-            eprintln!("  [FAIL] citation {token} resolves to a different passage/revision than the hit that carried it");
-        } else if outcome.check() != crate::verification::CitationCheck::Verified {
-            eprintln!("  [FAIL] citation {token} failed strict REST+MCP validation");
-        }
+        record_fresh_citation_reference(verification, token, outcome, &decoded_identity, hit_pid, hit_rev);
         cache.insert(token.to_string(), (outcome, decoded_identity));
     }
 }
@@ -847,4 +858,28 @@ mod tests {
         assert_eq!(probe_exit_code(1, 0, &v), 1);
         assert_eq!(probe_exit_code(0, 1, &v), 1);
     }
+
+    #[test]
+    fn transport_failure_on_fresh_and_cached_paths_stays_exit_3() {
+        // `None` means the REST open never decoded at all; the per-adapter
+        // outcome already classifies that as transport interference. It is
+        // not positive evidence of an identity/content mismatch, and cache
+        // reuse must preserve exactly that classification.
+        let outcome = crate::verification::CitationPairOutcome {
+            rest: AdapterOutcome::TransportError,
+            mcp: AdapterOutcome::Valid,
+            identity_matches: false,
+        };
+        let decoded_identity = None;
+        let mut fresh = VerificationReport::default();
+        record_fresh_citation_reference(&mut fresh, "tok-transport", outcome, &decoded_identity, "p-hit", "r-hit");
+        assert_eq!(fresh.invalid_items, 0, "transport failure is never an invalid item");
+        assert_eq!(probe_exit_code(0, 0, &fresh), 3);
+
+        let mut cached = VerificationReport::default();
+        record_cached_citation_reference(&mut cached, "tok-transport", outcome, &decoded_identity, "p-hit", "r-hit");
+        assert_eq!(cached.invalid_items, 0, "cached transport failure stays transport-classified");
+        assert_eq!(probe_exit_code(0, 0, &cached), 3);
+    }
+
 }

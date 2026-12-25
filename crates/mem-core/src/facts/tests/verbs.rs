@@ -937,3 +937,214 @@ fn diff_transitive_revision_supersession_not_revocation() {
     assert_eq!(removal.removal_reason.as_deref(), Some("superseded"),
         "transitive supersession is never misclassified as revocation: {removal:?}");
 }
+
+#[test]
+fn reconfirmation_never_creates_false_supersession_or_diff() {
+    // A later reconfirmation of the same uninterrupted value extends the
+    // active reign; it is not a successor. A read between the original
+    // assertion and the reconfirmation therefore sees an open ACTIVE Paris
+    // interval grounded only in evidence already valid at that read.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("rc-r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid1, text1) = passage(&store, "rc-r1");
+    write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid1, &text1, "Alice lives in Paris")]);
+    imp(&mut store, entry("rc-r2", "b", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    let (pid2, text2) = passage(&store, "rc-r2");
+    write(&mut store, "k-paris-again", "Paris", "single", "2026-03-01", vec![support(&pid2, &text2, "Alice lives in Paris")]);
+
+    let line = timeline(&store, &treq("Alice", None, "", None, None, "2026-02-01", 50));
+    let paris = line.entries.iter().find(|e| e.object == "Paris").unwrap_or_else(|| panic!("Paris present: {line:?}"));
+    assert_eq!(paris.status, "active", "unbroken reconfirmation never supersedes the containing reign: {paris:?}");
+    assert_eq!(paris.valid_until, None, "the containing reign remains open: {paris:?}");
+    let jan_token = crate::citation::token_for(&pid1);
+    let mar_token = crate::citation::token_for(&pid2);
+    assert!(paris.citations.contains(&jan_token), "January evidence grounds the February read: {:?}", paris.citations);
+    assert!(!paris.citations.contains(&mar_token), "future reconfirmation evidence never leaks backward: {:?}", paris.citations);
+
+    let out = diff(&store, &dreq("2026-02-01", "2026-04-01", None, None, "", 50));
+    assert_eq!(out.total_changes, 0, "a mere reconfirmation is not a diff change: {out:?}");
+}
+
+#[test]
+fn timeline_reentered_intervals_cite_their_own_revisions() {
+    // The same durable Paris row reigns twice around a retroactive Berlin
+    // interruption. Citation attribution is interval-parametric: January
+    // Paris cites only January evidence, Berlin only its own evidence, and
+    // the active March reign only the March reconfirmation.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("ti-r-jan", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid_jan, text_jan) = passage(&store, "ti-r-jan");
+    write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid_jan, &text_jan, "Alice lives in Paris")]);
+    imp(&mut store, entry("ti-r-mar", "b", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    let (pid_mar, text_mar) = passage(&store, "ti-r-mar");
+    write(&mut store, "k-paris-again", "Paris", "single", "2026-03-01", vec![support(&pid_mar, &text_mar, "Alice lives in Paris")]);
+    imp(&mut store, entry("ti-r-feb", "c", "alpha", "2026-02-01"), "Alice lives in Berlin.");
+    let (pid_feb, text_feb) = passage(&store, "ti-r-feb");
+    write(&mut store, "k-berlin", "Berlin", "single", "2026-02-01", vec![support(&pid_feb, &text_feb, "Alice lives in Berlin")]);
+
+    let out = timeline(&store, &treq("Alice", None, "", None, None, "2026-04-01", 50));
+    let revisions_for = |object: &str, valid_from: &str| -> Vec<String> {
+        let entry = out.entries.iter()
+            .find(|e| e.object == object && e.valid_from == valid_from)
+            .unwrap_or_else(|| panic!("{object} at {valid_from} present: {out:?}"));
+        assert!(!entry.citations.is_empty(), "the interval is grounded: {entry:?}");
+        let mut revisions: Vec<String> = entry.citations.iter()
+            .map(|token| store.open_citation_for_projects(token, &projects()).unwrap()
+                .unwrap_or_else(|| panic!("emitted citation opens: {token}"))
+                .revision)
+            .collect();
+        revisions.sort();
+        revisions
+    };
+    assert_eq!(revisions_for("Paris", "2026-01-01"), vec!["ti-r-jan".to_string()]);
+    assert_eq!(revisions_for("Berlin", "2026-02-01"), vec!["ti-r-feb".to_string()]);
+    assert_eq!(revisions_for("Paris", "2026-03-01"), vec!["ti-r-mar".to_string()]);
+}
+
+#[test]
+fn timeline_and_diff_withhold_broken_conjunctive_support_group() {
+    // One assertion is backed by the conjunction (claim evidence AND
+    // independent corroboration). The claim revision becomes canonically
+    // unopenable when its own support is superseded, while the independent
+    // corroborator stays openable. The broken conjunction must withhold the
+    // whole fact — never degrade silently to the surviving half.
+    let (_d, mut store) = test_store();
+    let mut sup = entry("cg-sup", "s", "alpha", "2026-01-01");
+    sup.effective_from = Some("2026-01-01".into());
+    imp(&mut store, sup, "Independent support evidence.");
+    let mut claim = entry("cg-claim", "c", "alpha", "2026-01-02");
+    claim.effective_from = Some("2026-01-01".into());
+    claim.supports = vec!["cg-sup".to_string()];
+    imp(&mut store, claim, "Alice lives in Paris.");
+    imp(&mut store, entry("cg-live", "l", "alpha", "2026-01-03"), "Independent corroboration.");
+    let mut sup2 = entry("cg-sup2", "s", "alpha", "2026-02-01");
+    sup2.effective_from = Some("2026-02-01".into());
+    sup2.supersedes = Some("cg-sup".into());
+    sup2.supersede_mode = "full".into();
+    imp(&mut store, sup2, "Corrected support evidence.");
+
+    let (claim_pid, claim_text) = passage(&store, "cg-claim");
+    let (live_pid, live_text) = passage(&store, "cg-live");
+    let mut joint = spec("k-paris", "Paris", "single", "2026-01-05", vec![]);
+    joint.support_groups = vec![vec![
+        support(&claim_pid, &claim_text, "Alice lives in Paris"),
+        support(&live_pid, &live_text, "Independent corroboration"),
+    ]];
+    upsert_fact(&mut store, &joint).unwrap();
+    assert!(store.open_citation_for_projects(&crate::citation::token_for(&claim_pid), &projects()).unwrap().is_none(),
+        "the claim half is canonically unopenable");
+    assert!(store.open_citation_for_projects(&crate::citation::token_for(&live_pid), &projects()).unwrap().is_some(),
+        "the corroborating half remains openable — non-vacuous broken-group check");
+
+    let line = timeline(&store, &treq("Alice", None, "", None, None, "2026-01-20", 50));
+    assert!(!line.entries.iter().any(|e| e.object == "Paris"),
+        "a broken conjunction withholds the fact entirely: {line:?}");
+
+    let out = diff(&store, &dreq("2026-01-01", "2026-01-20", Some("Alice"), None, "", 50));
+    let added = out.added.iter().find(|fact| fact.object == "Paris")
+        .unwrap_or_else(|| panic!("the historical addition is still reported: {out:?}"));
+    assert!(added.citations.is_empty(), "never emit the surviving half of a broken conjunction: {added:?}");
+    assert!(added.evidence_withdrawn, "broken conjunctive backing is withdrawn evidence: {added:?}");
+}
+
+#[test]
+fn scoped_timeline_preserves_stale_dependency() {
+    // Scoped-overlay segmentation resolves WHICH row wins each interval; it
+    // must never launder the winning row's dependency degradation back into
+    // a healthy lifecycle status.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("dep-ev", "a", "alpha", "2026-01-01"), "Alice has a base plan. Alice has a scoped plan. Alice permits the plan. Alice forbids the plan.");
+    let (pid, text) = passage(&store, "dep-ev");
+    let mut base = spec("k-base", "base plan", "single", "2026-01-01", vec![support(&pid, &text, "Alice has a base plan")]);
+    base.predicate = "plan".into();
+    upsert_fact(&mut store, &base).unwrap();
+    let mut scoped = spec("k-scoped", "scoped plan", "single", "2026-01-05", vec![support(&pid, &text, "Alice has a scoped plan")]);
+    scoped.predicate = "plan".into();
+    scoped.scope = "production".into();
+    let dependent = upsert_fact(&mut store, &scoped).unwrap().fact_id;
+    let mut premise = spec("k-premise", "permits the plan", "single", "2026-01-01", vec![support(&pid, &text, "Alice permits the plan")]);
+    premise.predicate = "plan_premise".into();
+    let premise_id = upsert_fact(&mut store, &premise).unwrap().fact_id;
+    edge(&mut store, &dependent, &premise_id, "depends_on");
+    let mut replacement = spec("k-premise2", "forbids the plan", "single", "2026-02-01", vec![support(&pid, &text, "Alice forbids the plan")]);
+    replacement.predicate = "plan_premise".into();
+    upsert_fact(&mut store, &replacement).unwrap();
+
+    let unscoped = timeline(&store, &treq("Alice", Some("plan"), "", None, None, "2026-03-01", 50));
+    assert!(unscoped.entries.iter().any(|e| e.object == "scoped plan" && e.status == "stale_dependency"),
+        "unscoped truth control degrades the dependent: {unscoped:?}");
+    let out = timeline(&store, &treq("Alice", Some("plan"), "production", None, None, "2026-03-01", 50));
+    let winner = out.entries.iter().find(|e| e.object == "scoped plan")
+        .unwrap_or_else(|| panic!("scoped dependent emitted: {out:?}"));
+    assert_eq!(winner.status, "stale_dependency", "scoped merge preserves dependency degradation: {out:?}");
+
+    let d = diff(&store, &dreq("2026-01-10", "2026-03-01", Some("Alice"), Some("plan"), "production", 50));
+    let transition = d.updated.iter().find(|tr| tr.after.iter().any(|fact| fact.object == "scoped plan"))
+        .unwrap_or_else(|| panic!("dependency degradation is a scoped diff transition: {d:?}"));
+    assert_eq!(transition.after[0].status, "stale_dependency", "scoped diff agrees with the timeline status: {transition:?}");
+}
+
+#[test]
+fn scoped_timeline_resolves_case_variant_scopes() {
+    // PROD and prod are one scoped lane for scoped reads even without any
+    // global row. They must go through the same pointwise overlay resolver:
+    // the earlier case variant closes exactly where the later one opens.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("case-ev", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Rome.");
+    let (pid, text) = passage(&store, "case-ev");
+    let mut paris = spec("k-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    paris.scope = "PROD".into();
+    upsert_fact(&mut store, &paris).unwrap();
+    let mut rome = spec("k-rome", "Rome", "single", "2026-02-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+    rome.scope = "prod".into();
+    upsert_fact(&mut store, &rome).unwrap();
+
+    let out = timeline(&store, &treq("Alice", None, "prod", None, None, "2026-03-01", 50));
+    let rows: Vec<(&str, &str, Option<&str>, &str)> = out.entries.iter()
+        .filter(|e| e.predicate == "lives_in")
+        .map(|e| (e.object.as_str(), e.valid_from.as_str(), e.valid_until.as_deref(), e.status.as_str()))
+        .collect();
+    assert_eq!(rows, vec![
+        ("Paris", "2026-01-01", Some("2026-02-01"), "superseded"),
+        ("Rome", "2026-02-01", None, "active"),
+    ], "case variants resolve in one scoped lane: {out:?}");
+
+    let d = diff(&store, &dreq("2026-01-15", "2026-03-01", Some("Alice"), None, "prod", 50));
+    assert_eq!(d.updated.len(), 1, "case-variant succession is one diff transition: {d:?}");
+    assert_eq!(d.updated[0].before[0].object, "Paris");
+    assert_eq!(d.updated[0].after[0].object, "Rome");
+}
+
+#[test]
+fn timeline_openability_avoids_full_store_revision_scan() {
+    // Snapshot citation openability is candidate-targeted: hundreds of
+    // unrelated revisions must not make timeline/diff pay a whole-store
+    // metadata scan. The two read horizons are warmed once through the shared
+    // eligibility cache, after which neither verb may invoke
+    // `all_revision_meta` at all.
+    let (_d, mut store) = test_store();
+    for i in 0..500 {
+        let text = format!("Unrelated note {i}.");
+        imp(&mut store, entry(&format!("bulk-r{i}"), &format!("bulk-{i}"), "alpha", "2026-01-01"), &text);
+    }
+    imp(&mut store, entry("perf-support", "support", "alpha", "2026-01-01"), "Independent support evidence.");
+    let mut alice_revision = entry("perf-alice", "alice", "alpha", "2026-01-01");
+    alice_revision.supports = vec!["perf-support".to_string()];
+    imp(&mut store, alice_revision, "Alice lives in Paris.");
+    let (pid, text) = passage(&store, "perf-alice");
+    write(&mut store, "k-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+
+    // Warm both exact eligibility horizons through the public cached path.
+    crate::store::eligible_revisions(&store, &projects(), "2026-03-01", "").unwrap();
+    crate::store::eligible_revisions(&store, &projects(), "2026-01-01", "").unwrap();
+    store.all_revision_meta_calls.set(0);
+
+    let timeline_snapshot = memory_timeline_snapshot(&store, &projects(), &treq("Alice", None, "", None, None, "2026-03-01", 50)).unwrap();
+    let diff_snapshot = memory_diff_snapshot(&store, &projects(), &dreq("2026-01-01", "2026-03-01", Some("Alice"), None, "", 50)).unwrap();
+    assert_eq!(store.all_revision_meta_calls.get(), 0,
+        "timeline/diff snapshots must use targeted openability plus the shared eligibility cache");
+    let line = timeline_snapshot.resolve().unwrap();
+    assert!(line.entries.iter().any(|e| e.object == "Paris"), "targeted support grounding keeps the fact openable: {line:?}");
+    let diff_out = diff_snapshot.resolve().unwrap();
+    assert_eq!(diff_out.status, "ok");
+}
