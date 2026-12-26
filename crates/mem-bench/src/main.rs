@@ -71,6 +71,7 @@ mod longmemeval;
 mod mcpx;
 mod memorylifecycle;
 mod modelprobe;
+mod multihop_probe;
 mod stale;
 mod verification;
 mod mode2;
@@ -121,6 +122,19 @@ fn main() {
         // the configured embedder/reranker (honors MEM_EMBEDDER_MODEL_DIR /
         // MEM_RERANKER_MODEL_DIR), emitting model-probe.v1 JSON on stdout.
         std::process::exit(modelprobe::run_model_probe());
+    }
+    if args.len() >= 2 && args[1] == "multihop-probe" {
+        // mem-bench multihop-probe [--out report.json] — zero-LLM L4
+        // multi-hop bridging diagnostic over real mem-server + mem-mcp.
+        let mut out: Option<String> = None;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--out" => { out = args.get(j + 1).cloned(); j += 2; }
+                other => { eprintln!("unknown multihop-probe argument: {other}"); std::process::exit(2); }
+            }
+        }
+        std::process::exit(multihop_probe::run_multihop_probe(out.as_deref()));
     }
     if args.len() >= 2 && args[1] == "stale" {
         let mut out: Option<String> = None;

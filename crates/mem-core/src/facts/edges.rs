@@ -244,8 +244,14 @@ pub(crate) struct EdgeEvaluation {
     /// fact_id -> "needs_recheck" | "stale_dependency" for depends_on chains.
     pub status_overrides: HashMap<String, String>,
     /// Endpoints of contradicts edges whose sides are both effectively active,
-    /// plus effectively-active members of mutual-correction cycles.
+    /// effectively-active members of mutual-correction cycles, and tied
+    /// scoped-overlay singleton winners with distinct object identities.
     pub contradicted: HashSet<String>,
+    /// Scoped-overlay equal-dominance singleton winners with distinct object
+    /// identities. Kept distinct from `contradicted` for status application:
+    /// a currently valid winner scheduled to close in the future is conflicted
+    /// at this read even though its temporal status is `superseded`.
+    pub scoped_conflicted: HashSet<String>,
     /// Facts suppressed because an effectively active correcting fact
     /// references them.
     pub corrected: HashSet<String>,
@@ -1136,6 +1142,54 @@ fn compute_contradicted(
     contradicted
 }
 
+/// Equal-dominance scoped-overlay singleton conflict surface for one fixpoint
+/// round. Scoped reads collapse case-variant scoped lanes and global base rows
+/// into one logical slot; tied winners with different object identities are
+/// unsettled truth and must participate in dependency degradation and
+/// correction gating inside the edge fixpoint itself. Unscoped reads keep
+/// case-exact independent lanes and return an empty set.
+fn scoped_conflicted_at_round(ctx: &EvalCtx, corrected: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if ctx.scope.is_empty() {
+        return out;
+    }
+    let mut slots: HashMap<(&str, &str, &str), Vec<&FactRow>> = HashMap::new();
+    for fact in ctx.facts.values() {
+        if fact.slot_cardinality == "single"
+            && ctx.active_at(&fact.fact_id)
+            && !corrected.contains(&fact.fact_id)
+        {
+            slots
+                .entry((fact.project.as_str(), fact.subject_entity_id.as_str(), fact.predicate.as_str()))
+                .or_default()
+                .push(*fact);
+        }
+    }
+    for candidates in slots.values() {
+        let Some(best) = candidates
+            .iter()
+            .map(|fact| super::truth::dominance_key(fact, ctx.scope))
+            .max()
+        else {
+            continue;
+        };
+        let winners: Vec<&&FactRow> = candidates
+            .iter()
+            .filter(|fact| super::truth::dominance_key(fact, ctx.scope) == best)
+            .collect();
+        let distinct_objects: HashSet<String> = winners
+            .iter()
+            .map(|fact| super::object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text))
+            .collect();
+        if distinct_objects.len() >= 2 {
+            for fact in winners {
+                out.insert(fact.fact_id.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Evaluate every edge over the post-projection fact rows. `evidence_ok`
 /// carries, per fact, whether any caller-eligible non-revoked evidence backs
 /// it at this as_of; it is computed by the caller because it needs
@@ -1324,16 +1378,22 @@ pub(crate) fn evaluate_edges(
     // pass either terminates or adds at least one node to the monotone
     // uncertainty set, so the loop is bounded by the node count; the BFS
     // re-drains the same queue and never revisits an edge.
-    let (final_status, final_causes, stale_premises, final_contradicted, corrected) = loop {
+    let (final_status, final_causes, stale_premises, final_contradicted, final_scoped_conflicted, corrected) = loop {
         let mut corrected: HashSet<String> = HashSet::new();
+        // Edge-derived conflict input from the prior round. Scoped-overlay
+        // conflict is recomputed for the CURRENT round below and tracked in
+        // the combined convergence surface, never carried forward stale.
         let mut contradicted: HashSet<String> = HashSet::new();
+        let mut combined_contradicted: HashSet<String> = HashSet::new();
         let mut history: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
         let mut rounds = 0usize;
         let max_rounds = MAX_EDGE_DEPTH + 2;
-        let (round_status, round_causes, round_stale, round_contra, non_convergent) = loop {
+        let (round_status, round_causes, round_stale, round_contra, round_scoped, non_convergent) = loop {
         rounds += 1;
+        let round_scoped_conflicted = scoped_conflicted_at_round(&ctx, &corrected);
         let mut conflicted_input = temporal_conflicted.clone();
         conflicted_input.extend(contradicted.iter().cloned());
+        conflicted_input.extend(round_scoped_conflicted.iter().cloned());
         let dep = eval_depends(&ctx, &corrected, &conflicted_input);
         depth_exceeded_any |= dep.depth_exceeded;
         breadth_exceeded_any |= dep.breadth_exceeded;
@@ -1343,6 +1403,7 @@ pub(crate) fn evaluate_edges(
                 // unilaterally suppress another fact through corrects.
                 && ctx.facts.get(id).is_some_and(|fact| fact.status != "conflicted")
                 && !ctx.uncertain.contains(id)
+                && !round_scoped_conflicted.contains(id)
                 && !matches!(dep.status.get(id), Some(NodeStatus::NeedsRecheck) | Some(NodeStatus::StaleDependency))
         };
 
@@ -1427,10 +1488,12 @@ pub(crate) fn evaluate_edges(
         // correction is degraded (needs_recheck, stale), the circularity is
         // broken and the surviving side is cleanly active with zero
         // residual false conflict.
-        let round_contradicted = compute_contradicted(&ctx, &effectively_active);
+        let round_edge_contradicted = compute_contradicted(&ctx, &effectively_active);
+        let mut round_contradicted = round_edge_contradicted.clone();
+        round_contradicted.extend(round_scoped_conflicted.iter().cloned());
 
-        if next == corrected && round_contradicted == contradicted {
-            break (dep.status, dep.causes, dep.stale_premises, round_contradicted, false);
+        if next == corrected && round_contradicted == combined_contradicted {
+            break (dep.status, dep.causes, dep.stale_premises, round_contradicted, round_scoped_conflicted, false);
         }
         if rounds >= max_rounds
             || history.iter().any(|(prior_corrected, prior_contradicted)| {
@@ -1442,7 +1505,7 @@ pub(crate) fn evaluate_edges(
             // membership toggles — plus the active sources correcting them
             // — are unverifiable, never oscillating output.
             let mut oscillating: HashSet<String> = next.symmetric_difference(&corrected).cloned().collect();
-            for id in round_contradicted.symmetric_difference(&contradicted) {
+            for id in round_contradicted.symmetric_difference(&combined_contradicted) {
                 oscillating.insert(id.clone());
             }
             let diff: Vec<String> = oscillating.iter().cloned().collect();
@@ -1472,11 +1535,12 @@ pub(crate) fn evaluate_edges(
             for id in &oscillating {
                 corrected.remove(id);
             }
-            break (halted, halted_causes, dep.stale_premises, round_contradicted, true);
+            break (halted, halted_causes, dep.stale_premises, round_contradicted, round_scoped_conflicted, true);
         }
-        history.push((corrected.clone(), contradicted.clone()));
+        history.push((corrected.clone(), combined_contradicted.clone()));
         corrected = next;
-        contradicted = round_contradicted;
+        contradicted = round_edge_contradicted;
+        combined_contradicted = round_contradicted;
         };
         non_convergent_any |= non_convergent;
         correction_rounds += rounds;
@@ -1499,7 +1563,7 @@ pub(crate) fn evaluate_edges(
         // which is what preserves an honest `stale_dependency` instead of
         // blanketing multi-premise dependents into `needs_recheck`.
         if ctx.uncertain.is_empty() {
-            break (round_status, round_causes, round_stale, round_contra, corrected);
+            break (round_status, round_causes, round_stale, round_contra, round_scoped, corrected);
         }
         uncertainty_rounds += 1;
         let is_healthy_carrier = |w: &str| -> bool {
@@ -1649,7 +1713,7 @@ pub(crate) fn evaluate_edges(
             }
         }
         if !seeded {
-            break (round_status, round_causes, round_stale, round_contra, corrected);
+            break (round_status, round_causes, round_stale, round_contra, round_scoped, corrected);
         }
         drain_uncertainty(&mut queue, &mut ctx.uncertain, &mut uncertain_causes, &affected_by, &mut uncertainty_edge_visits);
     };
@@ -1682,6 +1746,7 @@ pub(crate) fn evaluate_edges(
     EdgeEvaluation {
         status_overrides,
         contradicted: final_contradicted,
+        scoped_conflicted: final_scoped_conflicted,
         corrected,
         stale_premises,
         non_convergent: non_convergent_any,

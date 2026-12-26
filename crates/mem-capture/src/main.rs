@@ -20,6 +20,7 @@ mod schema;
 mod flush;
 mod setup;
 mod spool;
+mod verbs;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,6 +36,9 @@ fn main() {
         "init" => setup::init_cmd(&args[1..]),
         "hook" => setup::hook_cmd(&args[1..]),
         "consolidate" => consolidate::consolidate_cmd(&args[1..]),
+        "recall" => verbs::recall_cmd(&args[1..]),
+        "timeline" => verbs::timeline_cmd(&args[1..]),
+        "diff" => verbs::diff_cmd(&args[1..]),
         other => {
             eprintln!("unknown command: {other}");
             usage(2);
@@ -62,7 +66,14 @@ pub(crate) fn usage(code: i32) -> ! {
       (--processor-cmd <cmd> | --openai-compat-url <url> --model <name> [--api-key-env <var>])
       [--since <YYYY-MM-DD>] [--mode spool|direct] [--spool <dir>] [--apply] [--allow-cross-project]
       [--profile coding|facts] [--rpm-delay-ms <ms>] [--session-header <header>] [--session-id <id>]
-      (--since uses transcript file mtime for coding inputs and session occurred_at for facts sessions)"
+      (--since uses transcript file mtime for coding inputs and session occurred_at for facts sessions)
+  mem-capture recall --query <q> [--as-of YYYY-MM-DD] [--scope s] [--top-k n] [--adaptive true|false]
+      [--max-tier L0..L4] [--no-profile] [--aggregations] [--trace] [--abstained] [--url <rest>]
+  mem-capture timeline --subject <s> [--predicate p] [--scope s] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+      [--as-of YYYY-MM-DD] [--limit n] [--url <rest>]
+  mem-capture diff --since YYYY-MM-DD [--until YYYY-MM-DD] [--subject s] [--predicate p] [--scope s]
+      [--limit n] [--url <rest>]
+      (verbs print exact REST JSON on stdout; env MEM_REST_URL/MEM_API_KEY)"
     );
     std::process::exit(code)
 }

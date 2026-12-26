@@ -24,6 +24,7 @@ pub(crate) mod timeline;
 pub mod cache;
 pub mod index;
 pub mod write;
+pub mod verbs;
 #[cfg(test)]
 mod tests;
 

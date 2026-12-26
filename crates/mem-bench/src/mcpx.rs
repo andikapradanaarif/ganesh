@@ -99,6 +99,16 @@ impl Mcp {
             None => json!({"status":"mcp_error"}),
         }
     }
+    /// The exact raw response text the tool forwarded — the byte-level
+    /// REST=MCP parity surface, undecoded.
+    pub fn tool_raw(&mut self, name: &str, args: Value) -> String {
+        let res = self.call("tools/call", json!({"name":name,"arguments":args}));
+        match res {
+            Some(r) => r.pointer("/content/0/text").and_then(Value::as_str).unwrap_or("").to_string(),
+            None => String::new(),
+        }
+    }
+
     pub fn open(&mut self, token: &str) -> Value {
         let res = self.call("tools/call", json!({"name":"open_citation","arguments":{"citation":token}}));
         match res {
