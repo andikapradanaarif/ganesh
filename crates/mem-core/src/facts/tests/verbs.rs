@@ -1457,3 +1457,311 @@ fn scoped_timeline_expires_candidate_at_exact_as_of_boundary() {
     assert_eq!(d.updated[0].after[0].object, "Lisbon");
     assert_eq!(d.updated[0].after[0].status, resumed_lisbon.status);
 }
+
+#[test]
+fn authority_merge_is_ingestion_order_independent() {
+    // Two same-date global Paris assertions carry authorities 1 and 3. Even
+    // when write-time row merging preserves the FIRST ingested durable
+    // authority, the effective read-time authority is assertion-derived and
+    // must therefore be 3 in both ingestion orders, outranking scoped Rome
+    // authority 2.
+    let build = |low_first: bool| {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("am-ev", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Rome.");
+        let (pid, text) = passage(&store, "am-ev");
+        let mut write_city = |key: &str, object: &str, scope: &str, authority: i64| {
+            let mut s = spec(key, object, "single", "2026-01-01", vec![support(&pid, &text, &format!("Alice lives in {object}"))]);
+            s.scope = scope.to_string();
+            s.authority = authority;
+            upsert_fact(&mut store, &s).unwrap().fact_id
+        };
+        if low_first {
+            write_city("k-paris-low", "Paris", "", 1);
+            write_city("k-paris-high", "Paris", "", 3);
+        } else {
+            write_city("k-paris-high", "Paris", "", 3);
+            write_city("k-paris-low", "Paris", "", 1);
+        }
+        write_city("k-rome", "Rome", "prod", 2);
+        (store, _d)
+    };
+
+    for low_first in [true, false] {
+        let (store, _d) = build(low_first);
+        let line = timeline(&store, &treq("Alice", Some("lives_in"), "prod", None, None, "2026-01-15", 50));
+        let objects: Vec<(&str, &str)> = line.entries.iter().map(|e| (e.object.as_str(), e.status.as_str())).collect();
+        assert_eq!(objects, vec![("Paris", "active")], "timeline chooses Paris in both orders (low_first={low_first}): {line:?}");
+
+        let d = diff(&store, &dreq("2025-12-01", "2026-01-15", Some("Alice"), Some("lives_in"), "prod", 50));
+        let added: Vec<&str> = d.added.iter().map(|f| f.object.as_str()).collect();
+        assert_eq!(added, vec!["Paris"], "diff chooses Paris in both orders (low_first={low_first}): {d:?}");
+
+        let search = crate::facts::query::search_facts(&store, &projects(), "Alice lives_in", "2026-01-15", "prod", false, 10).unwrap();
+        let search_objects: Vec<&str> = search.facts.iter().map(|hit| hit.object.as_str()).collect();
+        assert_eq!(search_objects, vec!["Paris"], "facts/search chooses Paris in both orders (low_first={low_first}): {search:?}");
+        let explained = crate::facts::explain::explain_fact(&store, &projects(), &crate::facts::explain::ExplainRequest {
+            fact_id: None,
+            subject: Some("Alice".into()),
+            predicate: Some("lives_in".into()),
+            query: None,
+            as_of: Some("2026-01-15".into()),
+            scope: Some("prod".into()),
+            include_metrics: false,
+        }).unwrap();
+        assert_eq!(explained.status, "ok");
+        assert_eq!(explained.fact_id.as_deref(), Some(search.facts[0].fact_id.as_str()), "explain chooses the same Paris winner: {explained:?}");
+        assert_eq!(explained.belief_status.as_deref(), Some("active"));
+    }
+
+    // Future reconfirmation authority never leaks backward: March Paris
+    // authority 5 must not raise the January Paris reign above February's
+    // scoped Rome authority 2.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("af-ev", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Rome.");
+    let (pid, text) = passage(&store, "af-ev");
+    let mut paris = spec("k-af-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    paris.authority = 1;
+    upsert_fact(&mut store, &paris).unwrap();
+    let mut rome = spec("k-af-rome", "Rome", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+    rome.scope = "prod".into();
+    rome.authority = 2;
+    upsert_fact(&mut store, &rome).unwrap();
+    imp(&mut store, entry("af-future", "b", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    let (pid_future, text_future) = passage(&store, "af-future");
+    let mut future = spec("k-af-paris-future", "Paris", "single", "2026-03-01", vec![support(&pid_future, &text_future, "Alice lives in Paris")]);
+    future.authority = 5;
+    upsert_fact(&mut store, &future).unwrap();
+
+    let feb = timeline(&store, &treq("Alice", Some("lives_in"), "prod", None, None, "2026-02-01", 50));
+    let objects: Vec<(&str, &str)> = feb.entries.iter().map(|e| (e.object.as_str(), e.status.as_str())).collect();
+    assert_eq!(objects, vec![("Rome", "active")], "future authority never leaks backward: {feb:?}");
+}
+
+#[test]
+fn scoped_conflict_degrades_dependents_inside_edge_fixpoint() {
+    // Case-variant scoped winners Paris/prod and Rome/PROD tie exactly. The
+    // conflict is scoped-overlay truth, so it must be visible INSIDE edge
+    // evaluation: direct and transitive dependents degrade, and removal of
+    // the conflicting rival restores them.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("scf-ev", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Rome. Alice plans train. Alice books ticket.");
+    let (pid, text) = passage(&store, "scf-ev");
+    let mut paris = spec("k-scf-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+    paris.scope = "prod".into();
+    paris.authority = 1;
+    let paris_id = upsert_fact(&mut store, &paris).unwrap().fact_id;
+    let mut rome = spec("k-scf-rome", "Rome", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+    rome.scope = "PROD".into();
+    rome.authority = 1;
+    let rome_id = upsert_fact(&mut store, &rome).unwrap().fact_id;
+    let mut train = spec("k-scf-train", "train", "single", "2026-01-01", vec![support(&pid, &text, "Alice plans train")]);
+    train.predicate = "plans".into();
+    train.scope = "prod".into();
+    train.authority = 1;
+    let train_id = upsert_fact(&mut store, &train).unwrap().fact_id;
+    let mut ticket = spec("k-scf-ticket", "ticket", "single", "2026-01-01", vec![support(&pid, &text, "Alice books ticket")]);
+    ticket.predicate = "books".into();
+    ticket.scope = "prod".into();
+    ticket.authority = 1;
+    let ticket_id = upsert_fact(&mut store, &ticket).unwrap().fact_id;
+    edge(&mut store, &train_id, &paris_id, "depends_on");
+    edge(&mut store, &ticket_id, &train_id, "depends_on");
+
+    let assert_degraded = |store: &Store| {
+        let line = timeline(store, &treq("Alice", None, "prod", None, None, "2026-02-01", 50));
+        for (object, expected) in [("Paris", "conflicted"), ("Rome", "conflicted"), ("train", "needs_recheck"), ("ticket", "needs_recheck")] {
+            assert!(line.entries.iter().any(|e| e.object == object && e.status == expected),
+                "timeline has {object}={expected}: {line:?}");
+        }
+        let search = crate::facts::query::search_facts(store, &projects(), "Alice Paris Rome train ticket", "2026-02-01", "prod", true, 50).unwrap();
+        for (object, expected) in [("Paris", "conflicted"), ("Rome", "conflicted"), ("train", "needs_recheck"), ("ticket", "needs_recheck")] {
+            assert!(search.facts.iter().any(|hit| hit.object == object && hit.status == expected),
+                "facts/search has {object}={expected}: {search:?}");
+        }
+        let d = diff(store, &dreq("2025-12-01", "2026-02-01", Some("Alice"), None, "prod", 50));
+        for object in ["train", "ticket"] {
+            assert!(d.added.iter().any(|fact| fact.object == object && fact.status == "needs_recheck"),
+                "diff has {object}=needs_recheck: {d:?}");
+        }
+        let explained = crate::facts::explain::explain_fact(store, &projects(), &crate::facts::explain::ExplainRequest {
+            fact_id: Some(train_id.clone()), subject: None, predicate: None, query: None,
+            as_of: Some("2026-02-01".into()), scope: Some("prod".into()), include_metrics: false,
+        }).unwrap();
+        assert_eq!(explained.belief_status.as_deref(), Some("needs_recheck"), "explain agrees: {explained:?}");
+    };
+    assert_degraded(&store);
+
+    crate::facts::feedback::submit_belief_feedback(
+        &mut store, "alpha", &rome_id, "retract", None, None, vec![], vec![], "resolve conflict", "tester",
+    ).unwrap();
+    let recovered = timeline(&store, &treq("Alice", None, "prod", None, None, "2026-02-01", 50));
+    for object in ["train", "ticket"] {
+        assert!(recovered.entries.iter().any(|e| e.object == object && e.status == "active"),
+            "{object} recovers when Rome is withdrawn: {recovered:?}");
+    }
+    let explained = crate::facts::explain::explain_fact(&store, &projects(), &crate::facts::explain::ExplainRequest {
+        fact_id: Some(ticket_id.clone()), subject: None, predicate: None, query: None,
+        as_of: Some("2026-02-01".into()), scope: Some("prod".into()), include_metrics: false,
+    }).unwrap();
+    assert_eq!(explained.belief_status.as_deref(), Some("active"), "transitive dependent recovers: {explained:?}");
+    let recovered_search = crate::facts::query::search_facts(&store, &projects(), "Alice train ticket", "2026-02-01", "prod", true, 50).unwrap();
+    for object in ["train", "ticket"] {
+        assert!(recovered_search.facts.iter().any(|hit| hit.object == object && hit.status == "active"),
+            "facts/search {object} recovers when Rome is withdrawn: {recovered_search:?}");
+    }
+    let recovered_diff = diff(&store, &dreq("2025-12-01", "2026-02-01", Some("Alice"), None, "prod", 50));
+    for object in ["train", "ticket"] {
+        assert!(recovered_diff.added.iter().any(|fact| fact.object == object && fact.status == "active"),
+            "diff {object} recovers when Rome is withdrawn: {recovered_diff:?}");
+    }
+}
+
+#[test]
+fn scoped_conflicted_corrector_cannot_unilaterally_suppress_target() {
+    // Paris is an equal-dominance scoped-conflicted winner. Because its own
+    // truth is unsettled inside edge evaluation, its `corrects` edge cannot
+    // suppress train. The case-variant PROD/prod shape matches the exact
+    // same-scope prod/prod control.
+    let build = |rome_scope: &str| {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("scc-ev", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice lives in Rome. Alice plans train.");
+        let (pid, text) = passage(&store, "scc-ev");
+        let mut paris = spec("k-scc-paris", "Paris", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Paris")]);
+        paris.scope = "prod".into();
+        paris.authority = 1;
+        let paris_id = upsert_fact(&mut store, &paris).unwrap().fact_id;
+        let mut rome = spec("k-scc-rome", "Rome", "single", "2026-01-01", vec![support(&pid, &text, "Alice lives in Rome")]);
+        rome.scope = rome_scope.to_string();
+        rome.authority = 1;
+        upsert_fact(&mut store, &rome).unwrap();
+        let mut train = spec("k-scc-train", "train", "single", "2026-01-01", vec![support(&pid, &text, "Alice plans train")]);
+        train.predicate = "plans".into();
+        train.scope = "prod".into();
+        train.authority = 1;
+        let train_id = upsert_fact(&mut store, &train).unwrap().fact_id;
+        edge(&mut store, &paris_id, &train_id, "corrects");
+        let line = timeline(&store, &treq("Alice", Some("plans"), "prod", None, None, "2026-02-01", 50));
+        (line, train_id, _d)
+    };
+    let (case_variant, train_variant, _d1) = build("PROD");
+    let (same_case, train_same, _d2) = build("prod");
+    for (line, train_id, label) in [(&case_variant, &train_variant, "case-variant"), (&same_case, &train_same, "same-case")] {
+        let train = line.entries.iter().find(|e| e.fact_id == *train_id)
+            .unwrap_or_else(|| panic!("{label} train remains visible: {line:?}"));
+        assert_eq!(train.status, "active", "{label} conflicted corrector cannot suppress train: {line:?}");
+    }
+    assert_eq!(case_variant, same_case, "case-variant scoped conflict matches same-case control");
+}
+
+#[test]
+fn revoked_intermediate_between_reconfirmations_matches_control() {
+    // Control: uninterrupted Paris Jan + Paris Mar. Experimental: Rome Feb
+    // forced the March reconfirmation into a distinct durable row, but Rome's
+    // evidence is then revoked. Edge-free adjacent same-object rows coalesce
+    // into the exact control truth — one continuous active Paris interval
+    // grounded in BOTH reconfirmations, with zero Rome trace.
+    let build = |with_rome: bool| {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("rcj", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (pid_jan, text_jan) = passage(&store, "rcj");
+        write(&mut store, "k-paris-jan", "Paris", "single", "2026-01-01", vec![support(&pid_jan, &text_jan, "Alice lives in Paris")]);
+        if with_rome {
+            imp(&mut store, entry("rrome", "r", "alpha", "2026-02-01"), "Alice lives in Rome.");
+            let (pid_rome, text_rome) = passage(&store, "rrome");
+            write(&mut store, "k-rome-feb", "Rome", "single", "2026-02-01", vec![support(&pid_rome, &text_rome, "Alice lives in Rome")]);
+        }
+        imp(&mut store, entry("rcm", "m", "alpha", "2026-03-01"), "Alice lives in Paris.");
+        let (pid_mar, text_mar) = passage(&store, "rcm");
+        write(&mut store, "k-paris-mar", "Paris", "single", "2026-03-01", vec![support(&pid_mar, &text_mar, "Alice lives in Paris")]);
+        if with_rome {
+            revoke(&store, "rrome", "alpha").unwrap();
+        }
+        (store, _d)
+    };
+    let (control, _dc) = build(false);
+    let (experimental, _de) = build(true);
+
+    for (from, to, as_of) in [
+        (Some("2026-01-01"), Some("2026-04-01"), "2026-04-01"),
+        (None, None, "2026-02-01"),
+        (None, None, "2026-04-01"),
+    ] {
+        let c = timeline(&control, &treq("Alice", Some("lives_in"), "", from, to, as_of, 50));
+        let e = timeline(&experimental, &treq("Alice", Some("lives_in"), "", from, to, as_of, 50));
+        assert_eq!(e, c, "experimental matches control at as_of={as_of}\nexperimental={e:?}\ncontrol={c:?}");
+    }
+    let d_control = diff(&control, &dreq("2026-01-15", "2026-04-01", Some("Alice"), Some("lives_in"), "", 50));
+    let d_experimental = diff(&experimental, &dreq("2026-01-15", "2026-04-01", Some("Alice"), Some("lives_in"), "", 50));
+    assert_eq!(d_control.total_changes, 0, "control diff empty: {d_control:?}");
+    assert_eq!(d_experimental, d_control, "experimental diff matches empty control");
+
+    let line = timeline(&experimental, &treq("Alice", Some("lives_in"), "", None, None, "2026-04-01", 50));
+    assert_eq!(line.entries.len(), 1, "one continuous Paris interval: {line:?}");
+    let paris = &line.entries[0];
+    assert_eq!(paris.object, "Paris");
+    assert_eq!(paris.status, "active");
+    assert_eq!(paris.valid_from, "2026-01-01");
+    assert_eq!(paris.valid_until, None);
+    let mut revisions: Vec<String> = paris.citations.iter()
+        .map(|token| experimental.open_citation_for_projects(token, &projects()).unwrap().expect("emitted citation opens").revision)
+        .collect();
+    revisions.sort();
+    assert_eq!(revisions, vec!["rcj".to_string(), "rcm".to_string()], "coalesced reign cites both reconfirmations: {paris:?}");
+    assert!(!line.entries.iter().any(|entry| entry.object == "Rome"), "zero Rome trace: {line:?}");
+
+    // Edge-bearing rows are identity-significant and must NOT coalesce: when
+    // the March Paris row participates in depends_on, it remains a distinct
+    // March reign even after the same revoked intermediate disappears.
+    let (_d, mut edged) = test_store();
+    imp(&mut edged, entry("ercj", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid_jan, text_jan) = passage(&edged, "ercj");
+    write(&mut edged, "k-paris-jan", "Paris", "single", "2026-01-01", vec![support(&pid_jan, &text_jan, "Alice lives in Paris")]);
+    imp(&mut edged, entry("errome", "r", "alpha", "2026-02-01"), "Alice lives in Rome.");
+    let (pid_rome, text_rome) = passage(&edged, "errome");
+    write(&mut edged, "k-rome-feb", "Rome", "single", "2026-02-01", vec![support(&pid_rome, &text_rome, "Alice lives in Rome")]);
+    imp(&mut edged, entry("ercm", "m", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    let (pid_mar, text_mar) = passage(&edged, "ercm");
+    let paris_mar = write(&mut edged, "k-paris-mar", "Paris", "single", "2026-03-01", vec![support(&pid_mar, &text_mar, "Alice lives in Paris")]);
+    let premise = write(&mut edged, "k-premise", "travel permission", "single", "2026-01-01", vec![support(&pid_jan, &text_jan, "Alice lives in Paris")]);
+    edge(&mut edged, &paris_mar, &premise, "depends_on");
+    revoke(&edged, "errome", "alpha").unwrap();
+    let edged_line = timeline(&edged, &treq("Alice", Some("lives_in"), "", None, None, "2026-04-01", 50));
+    let paris_rows: Vec<_> = edged_line.entries.iter().filter(|entry| entry.object == "Paris").collect();
+    assert_eq!(paris_rows.len(), 2, "edge-bearing March row is not falsely coalesced: {edged_line:?}");
+    assert!(paris_rows.iter().any(|entry| entry.valid_from == "2026-03-01"), "distinct March reign survives: {edged_line:?}");
+}
+
+#[test]
+fn diff_unchanged_singleton_across_reentry_is_order_independent() {
+    // Endpoint truth is unchanged across the re-entry: Paris is active both
+    // in mid-January and in April. Regardless of whether the later Paris row
+    // was written before or after the intervening Rome row, diff must report
+    // no added/removed shell rows and no phantom transition.
+    let build = |mar_before_feb: bool| {
+        let (_d, mut store) = test_store();
+        imp(&mut store, entry("oi-jan", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+        let (pid_jan, text_jan) = passage(&store, "oi-jan");
+        write(&mut store, "k-paris-jan", "Paris", "single", "2026-01-01", vec![support(&pid_jan, &text_jan, "Alice lives in Paris")]);
+        imp(&mut store, entry("oi-mar", "m", "alpha", "2026-03-01"), "Alice lives in Paris.");
+        let (pid_mar, text_mar) = passage(&store, "oi-mar");
+        imp(&mut store, entry("oi-feb", "f", "alpha", "2026-02-01"), "Alice lives in Rome.");
+        let (pid_feb, text_feb) = passage(&store, "oi-feb");
+        if mar_before_feb {
+            write(&mut store, "k-paris-mar", "Paris", "single", "2026-03-01", vec![support(&pid_mar, &text_mar, "Alice lives in Paris")]);
+            write(&mut store, "k-rome-feb", "Rome", "single", "2026-02-01", vec![support(&pid_feb, &text_feb, "Alice lives in Rome")]);
+        } else {
+            write(&mut store, "k-rome-feb", "Rome", "single", "2026-02-01", vec![support(&pid_feb, &text_feb, "Alice lives in Rome")]);
+            write(&mut store, "k-paris-mar", "Paris", "single", "2026-03-01", vec![support(&pid_mar, &text_mar, "Alice lives in Paris")]);
+        }
+        imp(&mut store, entry("oi-may", "y", "alpha", "2026-05-01"), "Alice lives in Lisbon.");
+        let (pid_may, text_may) = passage(&store, "oi-may");
+        write(&mut store, "k-lisbon-may", "Lisbon", "single", "2026-05-01", vec![support(&pid_may, &text_may, "Alice lives in Lisbon")]);
+        let out = diff(&store, &dreq("2026-01-15", "2026-04-01", Some("Alice"), Some("lives_in"), "", 50));
+        (out, _d)
+    };
+    for mar_before_feb in [true, false] {
+        let (out, _d) = build(mar_before_feb);
+        assert_eq!((out.updated.len(), out.added.len(), out.removed.len(), out.total_changes), (0, 0, 0, 0),
+            "unchanged endpoint singleton is empty in both write orders (mar_before_feb={mar_before_feb}): {out:?}");
+    }
+}

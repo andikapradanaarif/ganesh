@@ -21,6 +21,9 @@ pub struct SingletonReign {
     pub valid_until: Option<String>,
     pub valid_until_epoch: Option<i64>,
     pub predecessor: Option<String>,
+    /// Assertion-derived effective authority of this exact completed reign,
+    /// restricted to interval openings visible at the read's as_of.
+    pub authority: i64,
 }
 
 /// All truth-recomputed completed historical reigns of one singleton row.
@@ -571,6 +574,10 @@ pub(crate) struct ResolvedTruth {
     /// Truth-recomputed succession provenance for the active/containing
     /// singleton reign — same hand-off discipline as the reigns map.
     pub singleton_active_predecessors: HashMap<String, Option<String>>,
+    /// Canonical singleton winner -> every durable row coalesced into that
+    /// winner across a revoked intermediate. The vector always contains the
+    /// canonical winner first and is used only for evidence attribution.
+    pub singleton_coalesced_facts: HashMap<String, Vec<String>>,
     /// Resolution observability: surfaced by the explain diagnostics and
     /// asserted by the deterministic scale and work-counter regression tests.
     pub completeness: ResolutionCompleteness,
@@ -737,7 +744,16 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         truth_rows_loaded: facts.len(),
         ..ResolutionCounters::default()
     };
-    let mut readout = projection_from_snapshot(sql_snapshot, facts, eligible, as_of_epoch, &mut counters);
+    let incident_edge_facts: HashSet<String> = snapshot
+        .rows
+        .iter()
+        .filter(|edge| {
+            matches!(edge.edge_type.as_str(), "depends_on" | "corrects" | "contradicts")
+                && super::edges::edge_revision_eligible(edge, eligible)
+        })
+        .flat_map(|edge| [edge.from_fact_id.clone(), edge.to_fact_id.clone()])
+        .collect();
+    let mut readout = projection_from_snapshot(sql_snapshot, facts, eligible, as_of_epoch, &incident_edge_facts, &mut counters);
     // Snapshot the temporal-conflict set BEFORE edge evaluation mutates
     // statuses: only projection can mark a fact conflicted for temporal
     // reasons, so this set is the exact boundary between temporal and
@@ -776,48 +792,13 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
             asserted_at: row.asserted_at,
         })
         .collect();
-    if !scope.is_empty() {
-        // Scoped reads collapse case-variant scopes (e.g. PROD and prod) into
-        // one logical slot. Equal-dominance surviving winners with distinct
-        // object values conflict even when they did not share an exact raw
-        // scope string during projection.
-        let mut slot_winners: HashMap<FactSlot, Vec<usize>> = HashMap::new();
-        for belief in &beliefs {
-            let fact = &facts[belief.fact_idx];
-            if fact.slot_cardinality == "single" {
-                slot_winners.entry(logical_slot(fact)).or_default().push(belief.fact_idx);
-            }
-        }
-        for idxs in slot_winners.into_values() {
-            if idxs.len() < 2 {
-                continue;
-            }
-            let distinct_objects: HashSet<String> = idxs
-                .iter()
-                .map(|&idx| object_identity_key(facts[idx].object_entity_id.as_deref(), &facts[idx].object_text))
-                .collect();
-            if distinct_objects.len() >= 2 {
-                for idx in idxs {
-                    // A surviving winner marked `superseded` only because of a
-                    // scheduled future successor is still actively conflicted at
-                    // `as_of` — match `merge_scoped_slot_candidates` while
-                    // preserving `stale_dependency` / `needs_recheck`.
-                    if matches!(
-                        BeliefStatus::parse(&facts[idx].status),
-                        Some(BeliefStatus::Active | BeliefStatus::Superseded)
-                    ) {
-                        facts[idx].status = BeliefStatus::Conflicted.as_str().to_string();
-                    }
-                }
-            }
-        }
-    }
     // Move the successor-closure provenance OUT of the readout rather than
     // cloning it: resolution is its single consumer hand-off point, and the
     // readout never reads it again.
     let singleton_superseded_at = std::mem::take(&mut readout.singleton_superseded_at);
     let singleton_historical_reigns = std::mem::take(&mut readout.singleton_historical_reigns);
     let singleton_active_predecessors = std::mem::take(&mut readout.singleton_active_predecessors);
+    let singleton_coalesced_facts = std::mem::take(&mut readout.singleton_coalesced_facts);
     Ok(ResolvedTruth {
         beliefs,
         readout,
@@ -829,6 +810,7 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         singleton_superseded_at,
         singleton_historical_reigns,
         singleton_active_predecessors,
+        singleton_coalesced_facts,
         completeness: closure_completeness
             .merge(if application.non_convergent {
                 ResolutionCompleteness::NonConvergent
@@ -1029,31 +1011,33 @@ fn eligible_assertions<'a>(
 /// evidence from another reign.
 pub(crate) fn complete_openable_backing(
     sql: &TruthSqlSnapshot,
-    fact_id: &str,
+    fact_ids: &[&str],
     as_of_epoch: i64,
     interval: Option<(i64, Option<i64>)>,
     rev_ok: impl Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
-    if sql.retractions.contains(fact_id) {
-        return Vec::new();
-    }
-    let Some(assertions) = sql.assertions.get(fact_id) else { return Vec::new() };
     let mut backing: Vec<(String, String)> = Vec::new();
-    for assertion in assertions {
-        if assertion.valid_from_epoch > as_of_epoch {
+    for fact_id in fact_ids {
+        if sql.retractions.contains(*fact_id) {
             continue;
         }
-        if let Some((start, end)) = interval {
-            if assertion.valid_from_epoch < start || end.is_some_and(|e| assertion.valid_from_epoch >= e) {
+        let Some(assertions) = sql.assertions.get(*fact_id) else { continue };
+        for assertion in assertions {
+            if assertion.valid_from_epoch > as_of_epoch {
                 continue;
             }
-        }
-        let Some(rows) = sql.support_groups.get(&assertion.assertion_id) else { continue };
-        for spans in complete_groups(rows, &sql.citation_keys, &rev_ok) {
-            for (passage, revision) in spans {
-                let pair = (passage.to_string(), revision.to_string());
-                if !backing.contains(&pair) {
-                    backing.push(pair);
+            if let Some((start, end)) = interval {
+                if assertion.valid_from_epoch < start || end.is_some_and(|e| assertion.valid_from_epoch >= e) {
+                    continue;
+                }
+            }
+            let Some(rows) = sql.support_groups.get(&assertion.assertion_id) else { continue };
+            for spans in complete_groups(rows, &sql.citation_keys, &rev_ok) {
+                for (passage, revision) in spans {
+                    let pair = (passage.to_string(), revision.to_string());
+                    if !backing.contains(&pair) {
+                        backing.push(pair);
+                    }
                 }
             }
         }
@@ -1067,19 +1051,21 @@ pub(crate) fn complete_openable_backing(
 /// previously complete group broke.
 pub(crate) fn complete_support_groups(
     sql: &TruthSqlSnapshot,
-    fact_id: &str,
+    fact_ids: &[&str],
     as_of_epoch: i64,
     rev_ok: impl Fn(&str) -> bool,
 ) -> Vec<Vec<String>> {
-    let Some(assertions) = sql.assertions.get(fact_id) else { return Vec::new() };
     let mut out = Vec::new();
-    for assertion in assertions {
-        if assertion.valid_from_epoch > as_of_epoch {
-            continue;
-        }
-        let Some(rows) = sql.support_groups.get(&assertion.assertion_id) else { continue };
-        for spans in complete_groups(rows, &sql.citation_keys, &rev_ok) {
-            out.push(spans.into_iter().map(|(_, revision)| revision.to_string()).collect());
+    for fact_id in fact_ids {
+        let Some(assertions) = sql.assertions.get(*fact_id) else { continue };
+        for assertion in assertions {
+            if assertion.valid_from_epoch > as_of_epoch {
+                continue;
+            }
+            let Some(rows) = sql.support_groups.get(&assertion.assertion_id) else { continue };
+            for spans in complete_groups(rows, &sql.citation_keys, &rev_ok) {
+                out.push(spans.into_iter().map(|(_, revision)| revision.to_string()).collect());
+            }
         }
     }
     out
@@ -1104,14 +1090,20 @@ pub(crate) struct SingletonTimelineWork {
 /// and conflict structure fall out of the same rules as the write-time
 /// timeline, so in-order stores observe no behavior change while
 /// out-of-order evidence converges on the identical projection.
+pub(crate) struct SingletonRecomputeOut<'a> {
+    pub superseded_at: &'a mut HashMap<String, i64>,
+    pub historical_reigns: &'a mut SingletonHistoricalReigns,
+    pub active_predecessors: &'a mut HashMap<String, Option<String>>,
+    pub coalesced_fact_ids: &'a mut HashMap<String, Vec<String>>,
+}
+
 pub(crate) fn recompute_singleton_slot(
     facts: &mut [FactRow],
     members: &[usize],
     eligible_map: &HashMap<String, Vec<EligibleAssertion<'_>>>,
     as_of_epoch: i64,
-    superseded_at: &mut HashMap<String, i64>,
-    historical_reigns: &mut SingletonHistoricalReigns,
-    active_predecessors: &mut HashMap<String, Option<String>>,
+    incident_edge_facts: &HashSet<String>,
+    out: &mut SingletonRecomputeOut<'_>,
 ) -> SingletonTimelineWork {
     // (epoch, authority, object_key, fact_id, valid_from display string)
     let mut entries: Vec<(i64, i64, String, String, String)> = Vec::new();
@@ -1149,6 +1141,7 @@ pub(crate) fn recompute_singleton_slot(
         valid_from: String,
         until_epoch: Option<i64>,
         until_valid_from: Option<String>,
+        max_auth: i64,
         winners: Vec<(String, String)>, // (object_key, fact_id)
     }
     let mut epochs: Vec<EpochEntry> = Vec::new();
@@ -1180,6 +1173,7 @@ pub(crate) fn recompute_singleton_slot(
             valid_from: valid_from.clone(),
             until_epoch,
             until_valid_from,
+            max_auth,
             winners,
         });
     }
@@ -1204,6 +1198,34 @@ pub(crate) fn recompute_singleton_slot(
             keys.len() > 1
         })
         .collect();
+    // A revoked intermediate successor disappears before this recomputation,
+    // leaving adjacent intervals that assert the same object through distinct
+    // durable rows. Edge-free rows are pure reconfirmations of one semantic
+    // reign, so canonicalize them onto the earliest winner before building
+    // participation runs. Edge-bearing rows deliberately remain distinct:
+    // dependency and correction identity is attached to durable fact IDs.
+    for i in 1..intervals.len() {
+        if conflicted[i - 1] || conflicted[i] || intervals[i - 1].winners.len() != 1 || intervals[i].winners.len() != 1 {
+            continue;
+        }
+        let (prev_obj, prev_fid) = intervals[i - 1].winners[0].clone();
+        let (cur_obj, cur_fid) = intervals[i].winners[0].clone();
+        if prev_obj != cur_obj
+            || prev_fid == cur_fid
+            || incident_edge_facts.contains(&prev_fid)
+            || incident_edge_facts.contains(&cur_fid)
+        {
+            continue;
+        }
+        intervals[i].winners[0].1 = prev_fid.clone();
+        let family = out.coalesced_fact_ids.entry(prev_fid.clone()).or_default();
+        if !family.contains(&prev_fid) {
+            family.push(prev_fid.clone());
+        }
+        if !family.contains(&cur_fid) {
+            family.push(cur_fid);
+        }
+    }
     // ONE linear participation index over the whole timeline —
     // O(sum(winners.len())) to build, then every per-row question below is a
     // hash probe plus binary search over the row's own participation list.
@@ -1268,7 +1290,7 @@ pub(crate) fn recompute_singleton_slot(
             runs.push((first_pos, parts.len() - 1));
         }
         let center_pos = containing.and_then(|center| parts.binary_search(&center).ok());
-        let mut active_run: Option<(usize, usize, usize, usize, Option<String>)> = None;
+        let mut active_run: Option<(usize, usize, usize, usize, Option<String>, i64)> = None;
         for &(first_pos, last_pos) in &runs {
             let first = parts[first_pos];
             let last = parts[last_pos];
@@ -1277,20 +1299,28 @@ pub(crate) fn recompute_singleton_slot(
             }
             let predecessor = (first > 0 && intervals[first - 1].winners.len() == 1)
                 .then(|| intervals[first - 1].winners[0].1.clone());
+            let effective_authority = parts[first_pos..=last_pos]
+                .iter()
+                .filter(|&&p| intervals[p].epoch <= as_of_epoch)
+                .map(|&p| intervals[p].max_auth)
+                .max()
+                .unwrap_or(fact.authority);
             if center_pos.is_some_and(|pos| (first_pos..=last_pos).contains(&pos)) {
-                active_run = Some((first_pos, last_pos, first, last, predecessor));
+                active_run = Some((first_pos, last_pos, first, last, predecessor, effective_authority));
             } else {
-                historical_reigns.entry(fact.fact_id.clone()).or_default().push(SingletonReign {
+                out.historical_reigns.entry(fact.fact_id.clone()).or_default().push(SingletonReign {
                     valid_from: intervals[first].valid_from.clone(),
                     valid_from_epoch: intervals[first].epoch,
                     valid_until: intervals[last].until_valid_from.clone(),
                     valid_until_epoch: intervals[last].until_epoch,
                     predecessor,
+                    authority: effective_authority,
                 });
             }
         }
-        if let Some((_, _, first, last, predecessor)) = active_run {
-            active_predecessors.insert(fact.fact_id.clone(), predecessor);
+        if let Some((_, _, first, last, predecessor, effective_authority)) = active_run {
+            out.active_predecessors.insert(fact.fact_id.clone(), predecessor);
+            fact.authority = effective_authority;
             fact.valid_from = intervals[first].valid_from.clone();
             fact.valid_from_epoch = intervals[first].epoch;
             fact.valid_until = intervals[last].until_valid_from.clone();
@@ -1299,7 +1329,7 @@ pub(crate) fn recompute_singleton_slot(
             // lane by construction: epochs only exist because an eligible
             // non-retracted singleton assertion opened there.
             if let Some(succ_epoch) = intervals[last].until_epoch {
-                superseded_at.insert(fact.fact_id.clone(), succ_epoch);
+                out.superseded_at.insert(fact.fact_id.clone(), succ_epoch);
             }
             let center = containing.expect("an active run implies a containing interval");
             fact.status = if conflicted[center] {
@@ -1314,7 +1344,7 @@ pub(crate) fn recompute_singleton_slot(
         if cut > 0 {
             let last_part = parts[cut - 1];
             if let Some(succ_epoch) = intervals[last_part].until_epoch {
-                superseded_at.insert(fact.fact_id.clone(), succ_epoch);
+                out.superseded_at.insert(fact.fact_id.clone(), succ_epoch);
             }
         }
         collapse(fact);
@@ -1368,7 +1398,7 @@ pub(crate) fn project_assertion_state(
 ) -> Result<AssertionReadout, StoreError> {
     let all_ids: Vec<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
     let snap = TruthSqlSnapshot::load(store, &all_ids)?;
-    Ok(projection_from_snapshot(&snap, facts, eligible, as_of_epoch, &mut ResolutionCounters::default()))
+    Ok(projection_from_snapshot(&snap, facts, eligible, as_of_epoch, &HashSet::new(), &mut ResolutionCounters::default()))
 }
 
 /// Off-lock projection over a pre-acquired snapshot — explain's diagnostic
@@ -1380,7 +1410,7 @@ pub(crate) fn project_assertion_state_from_snapshot(
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
 ) -> AssertionReadout {
-    projection_from_snapshot(snap, facts, eligible, as_of_epoch, &mut ResolutionCounters::default())
+    projection_from_snapshot(snap, facts, eligible, as_of_epoch, &HashSet::new(), &mut ResolutionCounters::default())
 }
 
 /// Pure in-memory projection phase: every SQL input arrives inside the
@@ -1391,6 +1421,7 @@ fn projection_from_snapshot(
     facts: &mut [FactRow],
     eligible: &HashMap<String, crate::store::RevisionMeta>,
     as_of_epoch: i64,
+    incident_edge_facts: &HashSet<String>,
     counters: &mut ResolutionCounters,
 ) -> AssertionReadout {
     let mut readout = AssertionReadout {
@@ -1522,7 +1553,19 @@ fn projection_from_snapshot(
         for &member in &members {
             slot_participants.insert(facts[member].fact_id.clone());
         }
-        let work = recompute_singleton_slot(facts, &members, &eligible_map, as_of_epoch, &mut readout.singleton_superseded_at, &mut readout.singleton_historical_reigns, &mut readout.singleton_active_predecessors);
+        let work = recompute_singleton_slot(
+            facts,
+            &members,
+            &eligible_map,
+            as_of_epoch,
+            incident_edge_facts,
+            &mut SingletonRecomputeOut {
+                superseded_at: &mut readout.singleton_superseded_at,
+                historical_reigns: &mut readout.singleton_historical_reigns,
+                active_predecessors: &mut readout.singleton_active_predecessors,
+                coalesced_fact_ids: &mut readout.singleton_coalesced_facts,
+            },
+        );
         counters.timeline_intervals_built += work.intervals_built;
         counters.timeline_winner_entries += work.winner_entries;
         counters.timeline_participation_lookups += work.participation_lookups;
@@ -1542,6 +1585,14 @@ fn projection_from_snapshot(
                     if let Some((earliest, _)) = list.iter().min_by_key(|(a, _)| (a.valid_from_epoch, a.assertion_id.clone())) {
                         fact.valid_from = earliest.valid_from.clone();
                         fact.valid_from_epoch = earliest.valid_from_epoch;
+                    }
+                    if let Some(effective_authority) = list
+                        .iter()
+                        .filter(|(assertion, _)| assertion.valid_from_epoch <= as_of_epoch)
+                        .map(|(assertion, _)| assertion.authority)
+                        .max()
+                    {
+                        fact.authority = effective_authority;
                     }
                 }
                 _ => {
@@ -1578,6 +1629,7 @@ fn projection_from_snapshot(
         .enumerate()
         .map(|(i, f)| (f.fact_id.as_str(), i))
         .collect();
+    let coalesced_fact_ids = readout.singleton_coalesced_facts.clone();
     let mut object_text_heals: Vec<(usize, String)> = Vec::new();
     for (fact_id, assertions) in assertions_map.iter() {
         let mut backing: Vec<(String, String)> = Vec::new();
@@ -1585,7 +1637,22 @@ fn projection_from_snapshot(
         let mut tag_union: Vec<String> = Vec::new();
         let mut tag_seen: HashSet<String> = HashSet::new();
         let mut surviving_objects: Vec<&str> = Vec::new();
-        if let Some(list) = eligible_map.get(fact_id) {
+        let family_ids = coalesced_fact_ids
+            .get(fact_id)
+            .cloned()
+            .unwrap_or_else(|| vec![fact_id.clone()]);
+        let mut family_assertions = Vec::new();
+        for family_id in &family_ids {
+            if let Some(list) = eligible_map.get(family_id) {
+                family_assertions.extend(list.iter());
+            }
+        }
+        family_assertions.sort_by(|a, b| {
+            a.0.valid_from_epoch
+                .cmp(&b.0.valid_from_epoch)
+                .then_with(|| a.0.assertion_id.cmp(&b.0.assertion_id))
+        });
+        if !family_assertions.is_empty() {
             let fact_row = by_fact_id.get(fact_id.as_str()).map(|&i| &facts[i]);
             let interval_bound = fact_row.and_then(|f| {
                 let currently_valid = f.slot_cardinality == "single"
@@ -1593,7 +1660,7 @@ fn projection_from_snapshot(
                     && f.valid_until_epoch != Some(f.valid_from_epoch);
                 currently_valid.then_some((f.valid_from_epoch, f.valid_until_epoch))
             });
-            for (assertion, pairs) in list {
+            for (assertion, pairs) in family_assertions {
                 if assertion.valid_from_epoch > as_of_epoch {
                     continue;
                 }
@@ -1720,6 +1787,9 @@ pub(crate) struct AssertionReadout {
     /// leaves no interval in the recomputed chain, so it can never be named
     /// here. Historical reign predecessors live inside `SingletonReign`.
     pub singleton_active_predecessors: HashMap<String, Option<String>>,
+    /// Canonical singleton winner -> coalesced durable rows whose complete
+    /// assertions jointly ground the canonical semantic reign.
+    pub singleton_coalesced_facts: HashMap<String, Vec<String>>,
     pub facts: HashMap<String, FactAssertionProjection>,
     /// Owner retracted fact ids, loaded BEFORE projection so withdrawn
     /// beliefs never participate as winners, premises or alert endpoints.
@@ -1858,6 +1928,11 @@ pub(crate) fn evaluate_and_apply_edges(
             fact.status = status.clone();
         }
         if evaluation.contradicted.contains(&fact.fact_id) && matches!(BeliefStatus::parse(&fact.status), Some(BeliefStatus::Active | BeliefStatus::Conflicted)) {
+            fact.status = BeliefStatus::Conflicted.as_str().to_string();
+        }
+        if evaluation.scoped_conflicted.contains(&fact.fact_id)
+            && matches!(BeliefStatus::parse(&fact.status), Some(BeliefStatus::Active | BeliefStatus::Superseded))
+        {
             fact.status = BeliefStatus::Conflicted.as_str().to_string();
         }
     }

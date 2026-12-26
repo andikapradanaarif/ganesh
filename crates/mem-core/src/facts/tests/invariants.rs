@@ -11,6 +11,7 @@ use crate::facts::verbs::{
     MemoryDiffResponse, MemoryTimelineRequest, MemoryTimelineResponse, TimelineEntry,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const DATES: [&str; 8] = [
@@ -294,18 +295,31 @@ fn generate_scenario(seed: u64) -> Scenario {
     let mut retractions = Vec::new();
     let mut edges = Vec::new();
     if !is_core {
-        if rng.chance(1, 3) && !writes.is_empty() {
-            retractions.push(rng.usize(writes.len()));
+        let mut lineage_counts: HashMap<(&str, &str, &str), usize> = HashMap::new();
+        for w in &writes {
+            *lineage_counts.entry((w.scope, w.predicate, w.object)).or_insert(0) += 1;
+        }
+        let unambiguous_writes: Vec<usize> = writes
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| lineage_counts[&(w.scope, w.predicate, w.object)] == 1)
+            .map(|(i, _)| i)
+            .collect();
+        if rng.chance(1, 3) && !unambiguous_writes.is_empty() {
+            retractions.push(unambiguous_writes[rng.usize(unambiguous_writes.len())]);
         }
         let edge_count = rng.usize(3);
         for _ in 0..edge_count {
-            if writes.len() < 2 {
+            if unambiguous_writes.len() < 2 {
                 break;
             }
-            let from_write = rng.usize(writes.len());
-            let mut to_write = rng.usize(writes.len());
+            let from_write = unambiguous_writes[rng.usize(unambiguous_writes.len())];
+            let mut to_write = unambiguous_writes[rng.usize(unambiguous_writes.len())];
             if to_write == from_write {
-                to_write = (from_write + 1) % writes.len();
+                to_write = unambiguous_writes[(rng.usize(unambiguous_writes.len() - 1) + 1) % unambiguous_writes.len()];
+            }
+            if to_write == from_write {
+                continue;
             }
             edges.push(SimEdge {
                 from_write,
@@ -340,6 +354,14 @@ struct Materialized {
     revoked_revs: HashSet<String>,
     /// Facts for which every single written support revision was revoked.
     exclusively_revoked_facts: HashSet<String>,
+    /// Stable semantic identity of each durable fact row. A fact row never
+    /// changes object/scope/predicate after creation, even when later
+    /// reconfirmation assertions merge into it.
+    fact_identity: HashMap<String, (String, String, String, String)>, // fact_id -> (predicate, object, scope, cardinality)
+    /// Successfully installed truth-affecting edges as
+    /// `(from_fact_id, to_fact_id, edge_type)`.
+    installed_edges: Vec<(String, String, String)>,
+    retracted_facts: HashSet<String>,
 }
 
 fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materialized {
@@ -375,6 +397,7 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
     // Phase 2: write facts in the requested order.
     let mut write_fact_ids = vec![String::new(); sc.writes.len()];
     let mut fact_authority: HashMap<String, i64> = HashMap::new();
+    let mut fact_identity: HashMap<String, (String, String, String, String)> = HashMap::new();
     let mut assertions_by_fact: HashMap<String, Vec<RecordedAssertion>> = HashMap::new();
     let mut fact_all_revs: HashMap<String, HashSet<String>> = HashMap::new();
     for &wi in write_order {
@@ -398,6 +421,9 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
         s.support_groups = support_groups;
         let fid = upsert_fact(&mut store, &s).unwrap().fact_id;
         fact_authority.entry(fid.clone()).or_insert(w.authority);
+        fact_identity
+            .entry(fid.clone())
+            .or_insert_with(|| (w.predicate.to_string(), w.object.to_string(), w.scope.to_string(), w.cardinality.to_string()));
         let rev_groups: Vec<Vec<String>> = w
             .groups
             .iter()
@@ -440,8 +466,10 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
         }
     }
 
+    let mut retracted_facts = HashSet::new();
     for &wi in &sc.retractions {
         let fid = &write_fact_ids[wi];
+        retracted_facts.insert(fid.clone());
         crate::facts::feedback::submit_belief_feedback(
             &mut store,
             "alpha",
@@ -457,6 +485,7 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
         .unwrap();
     }
 
+    let mut installed_edges = Vec::new();
     for e in &sc.edges {
         let from_id = &write_fact_ids[e.from_write];
         let to_id = &write_fact_ids[e.to_write];
@@ -465,7 +494,7 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
         }
         // Ignore domain-validation rejections on random self-contradicting edges
         // (e.g., cycles or duplicates); valid edges are installed normally.
-        let _ = edges::upsert_fact_edge(
+        if edges::upsert_fact_edge(
             &mut store,
             &edges::FactEdgeSpec {
                 project: "alpha".into(),
@@ -474,7 +503,9 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
                 edge_type: e.edge_type.into(),
                 revision: String::new(),
             },
-        );
+        ).is_ok() {
+            installed_edges.push((from_id.clone(), to_id.clone(), e.edge_type.to_string()));
+        }
     }
 
     let exclusively_revoked_facts = fact_all_revs
@@ -492,6 +523,9 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
         assertions_by_fact,
         revoked_revs,
         exclusively_revoked_facts,
+        fact_identity,
+        installed_edges,
+        retracted_facts,
     }
 }
 
@@ -708,7 +742,6 @@ fn ref_openable_revs(sc: &Scenario) -> HashSet<String> {
 fn ref_singleton_winners_at(
     sc: &Scenario,
     write_fact_ids: &[String],
-    fact_authority: &HashMap<String, i64>,
     eligible_revs: &HashSet<String>,
     openable_revs: &HashSet<String>,
     as_of: &str,
@@ -716,7 +749,11 @@ fn ref_singleton_winners_at(
 ) -> BTreeSet<(String, String, String, String, Option<String>)> {
     // Returns set of (raw_scope, object, status, valid_from, valid_until).
     // Step 1: for each raw scope lane in scope visibility, build that lane's
-    // singleton timeline over eligible assertions.
+    // singleton timeline over eligible assertions. This deliberately mirrors
+    // the semantic rules — not the implementation entry points — of
+    // assertion-derived authority and edge-free same-object coalescing:
+    // durable row identity only decides WHICH assertions can cite together,
+    // never whether adjacent same-object truth reigns continue.
     struct LaneRun {
         raw_scope: &'static str,
         object: &'static str,
@@ -724,9 +761,24 @@ fn ref_singleton_winners_at(
         valid_until: Option<&'static str>,
         authority: i64,
         status: &'static str,
-        // All eligible assertions of this run's fact inside its interval.
-        run_assertions: Vec<(usize, &'static str)>, // (write_idx, valid_from)
+        // All assertions of the canonical/coalesced durable rows inside this
+        // run's interval. The openability gate below uses complete groups only.
+        run_assertions: Vec<usize>, // write indices
     }
+    #[derive(Clone)]
+    struct IvWinner {
+        object: &'static str,
+        fid: String,
+        original_fid: String,
+    }
+    struct Iv {
+        start: &'static str,
+        end: Option<&'static str>,
+        max_auth: i64,
+        winners: Vec<IvWinner>,
+        conflicted: bool,
+    }
+
     let mut by_scope: BTreeMap<&'static str, Vec<(usize, &SimWrite)>> = BTreeMap::new();
     for (wi, w) in sc.writes.iter().enumerate() {
         if !query_scope.is_empty() && !w.scope.is_empty() && !w.scope.eq_ignore_ascii_case(query_scope) {
@@ -748,44 +800,71 @@ fn ref_singleton_winners_at(
             by_epoch.entry(item.1.valid_from).or_default().push(item);
         }
         let epochs: Vec<(&'static str, Vec<(usize, &SimWrite)>)> = by_epoch.into_iter().collect();
-        struct Iv<'a> {
-            start: &'static str,
-            end: Option<&'static str>,
-            winners: Vec<(usize, &'a SimWrite)>,
-            conflicted: bool,
-        }
         let mut ivs: Vec<Iv> = Vec::new();
         for (idx, (start, list)) in epochs.iter().enumerate() {
             let max_auth = list.iter().map(|(_, w)| w.authority).max().unwrap();
-            let mut seen_obj = HashSet::new();
-            let mut winners = Vec::new();
+            // Winning object identities are max-authority assertions at this
+            // instant, deduplicated by object. For a duplicated object, the
+            // lexicographically first durable fact_id is the representative —
+            // the same total order produced by sorting assertion entries.
+            let mut objects: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
             for &(wi, w) in list {
-                if w.authority == max_auth && seen_obj.insert(w.object) {
-                    winners.push((wi, w));
+                if w.authority == max_auth {
+                    objects.entry(w.object).or_default().push(write_fact_ids[wi].clone());
                 }
+            }
+            let mut winners = Vec::new();
+            for (object, mut fids) in objects {
+                fids.sort();
+                fids.dedup();
+                let fid = fids[0].clone();
+                winners.push(IvWinner { object, original_fid: fid.clone(), fid });
             }
             let end = epochs.get(idx + 1).map(|(d, _)| *d);
             let conflicted = winners.len() > 1;
-            ivs.push(Iv { start, end, winners, conflicted });
+            ivs.push(Iv { start, end, max_auth, winners, conflicted });
         }
+
+        // Edge-free core scenarios coalesce adjacent clean singleton epochs
+        // asserting the same object even when write-time row partitioning
+        // produced distinct durable fact IDs. Propagate the canonical ID
+        // forward exactly as a semantic object-continuity relation.
+        for i in 1..ivs.len() {
+            let can_coalesce = !ivs[i - 1].conflicted
+                && !ivs[i].conflicted
+                && ivs[i - 1].winners.len() == 1
+                && ivs[i].winners.len() == 1
+                && ivs[i - 1].winners[0].object == ivs[i].winners[0].object
+                && ivs[i - 1].winners[0].fid != ivs[i].winners[0].fid;
+            if can_coalesce {
+                let canonical = ivs[i - 1].winners[0].fid.clone();
+                ivs[i].winners[0].fid = canonical;
+            }
+        }
+
         let Some(center_idx) = ivs.iter().position(|iv| iv.start <= as_of && iv.end.is_none_or(|e| as_of < e)) else {
             continue;
         };
         let center = &ivs[center_idx];
-        for &(win_wi, w) in &center.winners {
-            let win_fid = &write_fact_ids[win_wi];
+        for center_winner in &center.winners {
+            let object = center_winner.object;
+            let canonical_fid = center_winner.fid.clone();
             let mut first = center_idx;
             let mut last = center_idx;
             if !center.conflicted {
                 while first > 0
                     && !ivs[first - 1].conflicted
-                    && ivs[first - 1].winners.iter().any(|&(pwi, pw)| pw.object == w.object && &write_fact_ids[pwi] == win_fid)
+                    && ivs[first - 1].winners.len() == 1
+                    && ivs[first - 1].winners[0].object == object
+                    && ivs[first - 1].winners[0].fid == canonical_fid
                 {
                     first -= 1;
                 }
                 while last + 1 < ivs.len()
                     && !ivs[last + 1].conflicted
-                    && ivs[last + 1].winners.iter().any(|&(nwi, nw)| nw.object == w.object && &write_fact_ids[nwi] == win_fid)
+                    && ivs[last + 1].winners.len() == 1
+                    && ivs[last + 1].winners[0].object == object
+                    && ivs[last + 1].winners[0].fid == canonical_fid
                 {
                     last += 1;
                 }
@@ -797,27 +876,44 @@ fn ref_singleton_winners_at(
             } else {
                 "active"
             };
-            // Gather all assertions for this durable fact in [ivs[first].start, ivs[last].end).
             let run_start = ivs[first].start;
             let run_end = ivs[last].end;
+
+            // The backing union is over the original durable rows coalesced
+            // into this canonical run. Assertions need not themselves have
+            // been max-authority winners at their instant — once their row
+            // is part of the canonical winner, all of its complete groups in
+            // the interval are provenance for that reign.
+            let mut fid_set: HashSet<&str> = HashSet::new();
+            for iv in &ivs[first..=last] {
+                if let Some(winner) = iv.winners.iter().find(|w| w.object == object && w.fid == canonical_fid) {
+                    fid_set.insert(winner.original_fid.as_str());
+                }
+            }
+            fid_set.insert(canonical_fid.as_str());
             let mut run_assertions = Vec::new();
             for (wi2, w2) in sc.writes.iter().enumerate() {
-                if &write_fact_ids[wi2] == win_fid
+                if fid_set.contains(write_fact_ids[wi2].as_str())
                     && w2.valid_from >= run_start
                     && run_end.is_none_or(|e| w2.valid_from < e)
                     && w2.valid_from <= as_of
                 {
-                    run_assertions.push((wi2, w2.valid_from));
+                    run_assertions.push(wi2);
                 }
             }
+            // Effective dominance authority is assertion-derived and clipped
+            // at as_of: future reconfirmations never raise the current reign.
+            let authority = (first..=last)
+                .filter(|&p| ivs[p].start <= as_of)
+                .map(|p| ivs[p].max_auth)
+                .max()
+                .unwrap_or(i64::MIN);
             active_runs.push(LaneRun {
                 raw_scope,
-                object: w.object,
+                object,
                 valid_from: run_start,
                 valid_until: run_end,
-                // Matches `dominance_key` / `merge_scoped_slot_candidates`:
-                // cross-scope dominance compares durable `facts.authority`.
-                authority: fact_authority[win_fid],
+                authority,
                 status,
                 run_assertions,
             });
@@ -849,7 +945,7 @@ fn ref_singleton_winners_at(
     // inside their winning interval (WITHOUT resurrecting overridden bases!).
     let mut out = BTreeSet::new();
     for r in winners {
-        let has_openable = r.run_assertions.iter().any(|&(wi, _)| {
+        let has_openable = r.run_assertions.iter().any(|&wi| {
             sc.writes[wi].groups.iter().any(|g| {
                 !g.is_empty()
                     && g.iter().all(|&ri| {
@@ -894,6 +990,42 @@ fn open_and_verify_token<'a>(
     cache.get(tok).unwrap().as_str()
 }
 
+/// Assertion sources that may legitimately back a coalesced singleton winner.
+/// F11 unions only edge-free rows with the exact same semantic value identity;
+/// retracted rows never contribute. This is used solely to validate interval
+/// provenance — the reference model above independently checks the timeline shape.
+fn provenance_assertions<'a>(
+    mat: &'a Materialized,
+    fact_id: &str,
+    predicate: &str,
+    object: &str,
+    scope: &str,
+    cardinality: &str,
+) -> Vec<&'a RecordedAssertion> {
+    let edge_incident = |fid: &str| {
+        mat.installed_edges
+            .iter()
+            .any(|(from, to, _edge_type)| from == fid || to == fid)
+    };
+    let coalescible = |fid: &str| {
+        mat.fact_identity.get(fid).is_some_and(|id| {
+            id == &(predicate.to_string(), object.to_string(), scope.to_string(), cardinality.to_string())
+        }) && !edge_incident(fid)
+            && !mat.retracted_facts.contains(fid)
+    };
+    let include_other_rows = cardinality == "single"
+        && !edge_incident(fact_id)
+        && !mat.retracted_facts.contains(fact_id);
+    let mut out = Vec::new();
+    for (fid, assertions) in &mat.assertions_by_fact {
+        if fid == fact_id || (include_other_rows && coalescible(fid)) {
+            out.extend(assertions.iter());
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 fn check_timeline_invariants(
     mat: &Materialized,
     res: &MemoryTimelineResponse,
@@ -929,27 +1061,73 @@ fn check_timeline_invariants(
         // was already clipped earlier and has no new assertion at the resumed
         // `valid_from`), allow that fact's earlier pre-override assertion
         // still strictly before `valid_until`.
-        let assertions = mat
-            .assertions_by_fact
-            .get(&e.fact_id)
-            .unwrap_or_else(|| panic!("seed={seed} {ctx}: unknown fact_id {}", e.fact_id));
+        let assertions = provenance_assertions(mat, &e.fact_id, &e.predicate, &e.object, &e.scope, &e.slot_cardinality);
+        assert!(
+            !assertions.is_empty(),
+            "seed={seed} {ctx}: unknown fact_id {}",
+            e.fact_id
+        );
         let in_exact_interval = |vf: &str| {
             vf >= e.valid_from.as_str()
                 && vf <= as_of
                 && e.valid_until.as_deref().is_none_or(|vu| vf < vu)
         };
-        let is_scoped_resumption = !scope.is_empty()
-            && !assertions.iter().any(|(vf, _)| in_exact_interval(vf.as_str()))
-            && res.entries.iter().any(|prev| {
-                prev.fact_id == e.fact_id
-                    && prev.valid_from.as_str() < e.valid_from.as_str()
-                    && prev.valid_until.as_deref().is_some_and(|pu| pu <= e.valid_from.as_str())
-            });
+        let has_exact_assertion = assertions.iter().any(|(vf, _)| in_exact_interval(vf.as_str()));
+        let resumption_run_start = if !scope.is_empty() && !has_exact_assertion && e.slot_cardinality == "single" {
+            let mut lane_events: Vec<(&str, &str)> = Vec::new();
+            for (fid, fact_assertions) in &mat.assertions_by_fact {
+                if mat.retracted_facts.contains(fid) {
+                    continue;
+                }
+                let Some((predicate, _object, fact_scope, cardinality)) = mat.fact_identity.get(fid) else { continue };
+                if predicate != &e.predicate || fact_scope != &e.scope || cardinality != &e.slot_cardinality {
+                    continue;
+                }
+                for (vf, groups) in fact_assertions {
+                    if vf.as_str() >= e.valid_from.as_str()
+                        || vf.as_str() > as_of
+                        || !groups.iter().any(|g| {
+                            !g.is_empty() && g.iter().all(|r| eligible.contains_key(r.as_str()))
+                        })
+                    {
+                        continue;
+                    }
+                    lane_events.push((vf.as_str(), mat.fact_identity[fid].1.as_str()));
+                }
+            }
+            lane_events.sort();
+            let mut current_object: Option<&str> = None;
+            let mut run_start: Option<&str> = None;
+            let mut i = 0usize;
+            while i < lane_events.len() {
+                let vf = lane_events[i].0;
+                let mut objects = HashSet::new();
+                while i < lane_events.len() && lane_events[i].0 == vf {
+                    objects.insert(lane_events[i].1);
+                    i += 1;
+                }
+                if objects.len() == 1 && objects.contains(e.object.as_str()) {
+                    if current_object != Some(e.object.as_str()) {
+                        run_start = Some(vf);
+                    }
+                    current_object = Some(e.object.as_str());
+                } else {
+                    current_object = None;
+                    run_start = None;
+                }
+            }
+            if current_object == Some(e.object.as_str()) { run_start } else { None }
+        } else {
+            None
+        };
+        let continuous_scoped_resumption = resumption_run_start.is_some();
+        let is_scoped_resumption = continuous_scoped_resumption;
         let valid_revs: HashSet<&str> = assertions
             .iter()
             .filter(|(vf, _)| {
                 if is_scoped_resumption {
-                    vf.as_str() < e.valid_from.as_str()
+                    resumption_run_start.is_none_or(|start| vf.as_str() >= start)
+                        && vf.as_str() < e.valid_from.as_str()
                         && vf.as_str() <= as_of
                         && e.valid_until.as_deref().is_none_or(|vu| vf.as_str() < vu)
                 } else {
@@ -1050,7 +1228,7 @@ fn check_diff_fact_invariants(
     if is_before_or_removed && !fact.citations.is_empty() {
         // Every emitted before/removed citation must belong to a complete
         // support group eligible at since, eligible at until, AND openable.
-        let assertions = &mat.assertions_by_fact[&fact.fact_id];
+        let assertions = provenance_assertions(mat, &fact.fact_id, &fact.predicate, &fact.object, &fact.scope, &fact.slot_cardinality);
         let allowed_revs: HashSet<&str> = assertions
             .iter()
             .filter(|(vf, _)| {
@@ -1117,10 +1295,218 @@ fn check_diff_invariants(
     }
 }
 
-fn run_seed(seed: u64, check_order_and_restart: bool) {
+#[derive(Default)]
+struct Coverage {
+    seeds_generated: AtomicU64,
+    ref_comparisons_executed: AtomicU64,
+    ref_comparisons_skipped: AtomicU64,
+    graph_scenarios: AtomicU64,
+    retraction_scenarios: AtomicU64,
+    authority_merges: AtomicU64,
+    restart_comparisons: AtomicU64,
+    write_order_comparisons: AtomicU64,
+    graph_restart_and_order_comparisons: AtomicU64,
+    semantic_partition_comparisons: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CoverageSummary {
+    seeds_generated: u64,
+    ref_comparisons_executed: u64,
+    ref_comparisons_skipped: u64,
+    graph_scenarios: u64,
+    retraction_scenarios: u64,
+    authority_merges: u64,
+    restart_comparisons: u64,
+    write_order_comparisons: u64,
+    graph_restart_and_order_comparisons: u64,
+    semantic_partition_comparisons: u64,
+}
+
+impl Coverage {
+    fn summary(&self) -> CoverageSummary {
+        CoverageSummary {
+            seeds_generated: self.seeds_generated.load(Ordering::Relaxed),
+            ref_comparisons_executed: self.ref_comparisons_executed.load(Ordering::Relaxed),
+            ref_comparisons_skipped: self.ref_comparisons_skipped.load(Ordering::Relaxed),
+            graph_scenarios: self.graph_scenarios.load(Ordering::Relaxed),
+            retraction_scenarios: self.retraction_scenarios.load(Ordering::Relaxed),
+            authority_merges: self.authority_merges.load(Ordering::Relaxed),
+            restart_comparisons: self.restart_comparisons.load(Ordering::Relaxed),
+            write_order_comparisons: self.write_order_comparisons.load(Ordering::Relaxed),
+            graph_restart_and_order_comparisons: self.graph_restart_and_order_comparisons.load(Ordering::Relaxed),
+            semantic_partition_comparisons: self.semantic_partition_comparisons.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl CoverageSummary {
+    fn print_and_assert(self, label: &str) {
+        eprintln!("{label} invariant coverage:");
+        eprintln!("  seeds_generated                       {}", self.seeds_generated);
+        eprintln!("  ref_comparisons_executed              {}", self.ref_comparisons_executed);
+        eprintln!("  ref_comparisons_skipped               {}", self.ref_comparisons_skipped);
+        eprintln!("  graph_scenarios                       {}", self.graph_scenarios);
+        eprintln!("  retraction_scenarios                  {}", self.retraction_scenarios);
+        eprintln!("  authority_merges                      {}", self.authority_merges);
+        eprintln!("  restart_comparisons                   {}", self.restart_comparisons);
+        eprintln!("  write_order_comparisons               {}", self.write_order_comparisons);
+        eprintln!("  graph_restart_and_order_comparisons   {}", self.graph_restart_and_order_comparisons);
+        eprintln!("  semantic_partition_comparisons        {}", self.semantic_partition_comparisons);
+        assert_eq!(self.ref_comparisons_skipped, 0, "{label}: reference comparisons were skipped");
+        for (name, value) in [
+            ("seeds_generated", self.seeds_generated),
+            ("ref_comparisons_executed", self.ref_comparisons_executed),
+            ("graph_scenarios", self.graph_scenarios),
+            ("retraction_scenarios", self.retraction_scenarios),
+            ("authority_merges", self.authority_merges),
+            ("restart_comparisons", self.restart_comparisons),
+            ("write_order_comparisons", self.write_order_comparisons),
+            ("graph_restart_and_order_comparisons", self.graph_restart_and_order_comparisons),
+            ("semantic_partition_comparisons", self.semantic_partition_comparisons),
+        ] {
+            assert!(value > 0, "{label}: coverage counter {name} is zero");
+        }
+    }
+}
+
+type CanonicalTimelineRow = (
+    String, // project
+    String, // subject entity id
+    String, // scope
+    String, // predicate
+    String, // object
+    String, // fact semantics
+    String, // slot cardinality
+    String, // status
+    String, // valid_from
+    Option<String>, // valid_until
+    BTreeSet<String>, // opened backing revisions
+);
+
+type CanonicalSemanticFact = (
+    String, // scope
+    String, // predicate
+    String, // object
+    String, // slot cardinality
+    String, // fact semantics
+    String, // status
+    String, // valid_from
+    Option<String>, // valid_until
+    bool,   // evidence_withdrawn
+    Option<String>, // removal_reason
+    BTreeSet<String>, // opened backing revisions
+);
+
+type CanonicalDiff = (
+    String, // status
+    String, // since
+    String, // until
+    String, // scope
+    usize,  // total_changes
+    BTreeSet<(
+        (String, String, String, String), // slot: project, subject, predicate, scope
+        BTreeSet<CanonicalSemanticFact>,
+        BTreeSet<CanonicalSemanticFact>,
+    )>,
+    BTreeSet<CanonicalSemanticFact>, // added
+    BTreeSet<CanonicalSemanticFact>, // removed
+);
+
+fn opened_revision_set(
+    mat: &Materialized,
+    tokens: &[String],
+    cache: &mut HashMap<String, String>,
+    seed: u64,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for token in tokens {
+        let rev = open_and_verify_token(mat, token, "canonical semantic projection", seed, cache);
+        out.insert(rev.to_string());
+    }
+    out
+}
+
+fn canonical_timeline_projection(
+    mat: &Materialized,
+    res: &MemoryTimelineResponse,
+    cache: &mut HashMap<String, String>,
+    seed: u64,
+) -> BTreeSet<CanonicalTimelineRow> {
+    res.entries
+        .iter()
+        .map(|e| (
+            e.project.clone(),
+            e.subject_entity_id.clone(),
+            e.scope.clone(),
+            e.predicate.clone(),
+            e.object.clone(),
+            e.fact_semantics.clone(),
+            e.slot_cardinality.clone(),
+            e.status.clone(),
+            e.valid_from.clone(),
+            e.valid_until.clone(),
+            opened_revision_set(mat, &e.citations, cache, seed),
+        ))
+        .collect()
+}
+
+fn canonical_diff_fact(
+    mat: &Materialized,
+    fact: &DiffFact,
+    cache: &mut HashMap<String, String>,
+    seed: u64,
+) -> CanonicalSemanticFact {
+    (
+        fact.scope.clone(),
+        fact.predicate.clone(),
+        fact.object.clone(),
+        fact.slot_cardinality.clone(),
+        fact.fact_semantics.clone(),
+        fact.status.clone(),
+        fact.valid_from.clone(),
+        fact.valid_until.clone(),
+        fact.evidence_withdrawn,
+        fact.removal_reason.clone(),
+        opened_revision_set(mat, &fact.citations, cache, seed),
+    )
+}
+
+fn canonical_diff_projection(
+    mat: &Materialized,
+    res: &MemoryDiffResponse,
+    cache: &mut HashMap<String, String>,
+    seed: u64,
+) -> CanonicalDiff {
+    let updated = res
+        .updated
+        .iter()
+        .map(|tr| {
+            let slot = (tr.project.clone(), tr.subject.clone(), tr.predicate.clone(), tr.scope.clone());
+            let before = tr.before.iter().map(|f| canonical_diff_fact(mat, f, cache, seed)).collect();
+            let after = tr.after.iter().map(|f| canonical_diff_fact(mat, f, cache, seed)).collect();
+            (slot, before, after)
+        })
+        .collect();
+    let added = res.added.iter().map(|f| canonical_diff_fact(mat, f, cache, seed)).collect();
+    let removed = res.removed.iter().map(|f| canonical_diff_fact(mat, f, cache, seed)).collect();
+    (res.status.clone(), res.since.clone(), res.until.clone(), res.scope.clone(), res.total_changes, updated, added, removed)
+}
+
+fn run_seed(seed: u64, check_order_and_restart: bool, coverage: &Coverage) {
     let sc = generate_scenario(seed);
     let default_order: Vec<usize> = (0..sc.writes.len()).collect();
     let mat = materialize(&sc, &default_order, check_order_and_restart);
+    coverage.seeds_generated.fetch_add(1, Ordering::Relaxed);
+    if !sc.is_core {
+        coverage.graph_scenarios.fetch_add(1, Ordering::Relaxed);
+    }
+    if !sc.retractions.is_empty() {
+        coverage.retraction_scenarios.fetch_add(1, Ordering::Relaxed);
+    }
+    if sc.writes.iter().enumerate().any(|(i, w)| w.authority != mat.fact_authority[&mat.write_fact_ids[i]]) {
+        coverage.authority_merges.fetch_add(1, Ordering::Relaxed);
+    }
     let openable_revs: HashSet<String> = sc
         .revs
         .iter()
@@ -1158,33 +1544,26 @@ fn run_seed(seed: u64, check_order_and_restart: bool) {
 
             // Reference evaluator cross-check on clean core scenarios: runs
             // purely over raw generated events (zero calls to truth.rs/verbs.rs/eligibility.rs).
-            // Note: on `seed=8086`-shaped single-raw-scope scenarios where
-            // `write.rs` merged a higher-authority duplicate into a lower-
-            // authority durable `facts.authority`, `timeline` (unmerged single
-            // scope) uses assertion authority while `dominance_key` uses
-            // `facts.authority`.
+            // Assertion-derived authority and semantic same-object coalescing
+            // are part of the model, so write-time merge artifacts never skip it.
             if sc.is_core {
                 let ref_elig = ref_eligible_revs(&sc, as_of, scope);
-                let has_merged_authority_mismatch = sc.writes.iter().enumerate().any(|(i, w)| {
-                    w.authority != mat.fact_authority[&mat.write_fact_ids[i]]
-                });
-                if !has_merged_authority_mismatch {
-                    let expected = ref_singleton_winners_at(&sc, &mat.write_fact_ids, &mat.fact_authority, &ref_elig, &ref_openable, as_of, scope);
-                    let actual: BTreeSet<(String, String, String, String, Option<String>)> = line
-                        .entries
-                        .iter()
-                        .filter(|e| {
-                            e.slot_cardinality == "single"
-                                && e.valid_from.as_str() <= as_of
-                                && e.valid_until.as_deref().is_none_or(|u| as_of < u)
-                        })
-                        .map(|e| (e.scope.clone(), e.object.clone(), e.status.clone(), e.valid_from.clone(), e.valid_until.clone()))
-                        .collect();
-                    assert_eq!(
-                        actual, expected,
-                        "seed={seed} scope={scope:?} as_of={as_of}: timeline != reference model\nactual={actual:?}\nexpected={expected:?}\nref_elig={ref_elig:?}\nline={line:?}\nsc={sc:?}"
-                    );
-                }
+                coverage.ref_comparisons_executed.fetch_add(1, Ordering::Relaxed);
+                let expected = ref_singleton_winners_at(&sc, &mat.write_fact_ids, &ref_elig, &ref_openable, as_of, scope);
+                let actual: BTreeSet<(String, String, String, String, Option<String>)> = line
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.slot_cardinality == "single"
+                            && e.valid_from.as_str() <= as_of
+                            && e.valid_until.as_deref().is_none_or(|u| as_of < u)
+                    })
+                    .map(|e| (e.scope.clone(), e.object.clone(), e.status.clone(), e.valid_from.clone(), e.valid_until.clone()))
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "seed={seed} scope={scope:?} as_of={as_of}: timeline != reference model\nactual={actual:?}\nexpected={expected:?}\nref_elig={ref_elig:?}\nline={line:?}\nsc={sc:?}"
+                );
             }
         }
 
@@ -1280,6 +1659,7 @@ fn run_seed(seed: u64, check_order_and_restart: bool) {
                 "seed={seed} scope={scope:?}: SQLite restart diff mismatch\nbase={:?}\nreopened={reop_df:?}",
                 base_dfs[i]
             );
+            coverage.restart_comparisons.fetch_add(1, Ordering::Relaxed);
         }
 
         // 2. Semantic projection invariance across permuted write order
@@ -1308,97 +1688,47 @@ fn run_seed(seed: u64, check_order_and_restart: bool) {
         drop(mat2.store);
         let reopened = Store::open(&db_path).unwrap();
 
-        let tl_proj = |r: &MemoryTimelineResponse| {
-            r.entries
-                .iter()
-                .map(|e| (
-                    e.project.clone(), e.subject_entity_id.clone(), e.predicate.clone(),
-                    e.object.clone(), e.fact_semantics.clone(), e.slot_cardinality.clone(),
-                    e.status.clone(), e.valid_from.clone(), e.valid_until.clone(),
-                    e.scope.clone(), e.citations.clone(),
-                ))
-                .collect::<Vec<_>>()
-        };
-        let df_fact_proj = |f: &DiffFact| {
-            (
-                (
-                    f.project.clone(), f.subject_entity_id.clone(), f.predicate.clone(),
-                    f.object.clone(), f.fact_semantics.clone(), f.slot_cardinality.clone(),
-                ),
-                (
-                    f.status.clone(), f.valid_from.clone(), f.valid_until.clone(),
-                    f.scope.clone(), f.citations.clone(), f.evidence_withdrawn, f.removal_reason.clone(),
-                ),
-            )
-        };
-        let df_proj = |r: &MemoryDiffResponse| {
-            let mut updated: Vec<_> = r
-                .updated
-                .iter()
-                .map(|tr| {
-                    let mut b: Vec<_> = tr.before.iter().map(df_fact_proj).collect();
-                    let mut a: Vec<_> = tr.after.iter().map(df_fact_proj).collect();
-                    b.sort();
-                    a.sort();
-                    (tr.project.clone(), tr.subject_entity_id.clone(), tr.predicate.clone(), tr.scope.clone(), b, a)
-                })
-                .collect();
-            updated.sort();
-            let mut added: Vec<_> = r.added.iter().map(df_fact_proj).collect();
-            added.sort();
-            let mut removed: Vec<_> = r.removed.iter().map(df_fact_proj).collect();
-            removed.sort();
-            (r.status.clone(), r.since.clone(), r.until.clone(), r.scope.clone(), r.total_changes, updated, added, removed)
-        };
-
-        // Only compare full interval/status equality across write-order
-        // permutations when `write.rs`'s forward-only merge/close rule
-        // assigns the same durable `fact_id` partition (otherwise an
-        // intervening rival closing before vs after a reconfirmation splits
-        // one lineage into two distinct durable rows — documented `write.rs`
-        // behavior, e.g. seeds 60/5040/7760). When partitions match, EVERY
-        // semantic field of both timeline and diff must agree identically.
+        // Write-order permutations may produce different durable fact_id
+        // partitions (documented forward-only `write.rs` behavior). Compare
+        // canonical semantic projections instead: every interval/value/status
+        // and the complete OPENED revision provenance set, with no raw fact_id
+        // or citation-token dependence. Token openings are identical across
+        // permutations because revision/passage identity is ingestion-order
+        // independent.
         let same_fact_partition = mat.write_fact_ids == mat2.write_fact_ids;
-        let has_merged_authority_mismatch = sc.writes.iter().enumerate().any(|(i, w)| {
-            w.authority != mat.fact_authority[&mat.write_fact_ids[i]]
-        });
+        if !same_fact_partition {
+            coverage.semantic_partition_comparisons.fetch_add(1, Ordering::Relaxed);
+        }
+        if !sc.is_core {
+            coverage.graph_restart_and_order_comparisons.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut canonical_cache: HashMap<String, String> = HashMap::new();
         for (i, &scope) in check_scopes.iter().enumerate() {
             let reop_tl = tl(&reopened, None, scope, None, None, "2026-07-01");
-            if same_fact_partition && !has_merged_authority_mismatch {
-                assert_eq!(
-                    tl_proj(&base_tls[i]), tl_proj(&reop_tl),
-                    "seed={seed} scope={scope:?}: ingestion-order/restart timeline mismatch\nbase={:?}\nreopened={reop_tl:?}",
-                    base_tls[i]
-                );
-                let reop_df = df(&reopened, "2026-02-01", "2026-07-01", None, scope);
-                assert_eq!(
-                    df_proj(&base_dfs[i]), df_proj(&reop_df),
-                    "seed={seed} scope={scope:?}: ingestion-order/restart diff mismatch\nbase={:?}\nreopened={reop_df:?}",
-                    base_dfs[i]
-                );
-            } else if !has_merged_authority_mismatch {
-                // Even when `write.rs` splits a durable `fact_id`, the active
-                // winning `(scope, predicate, object)` set at `2026-07-01`
-                // must remain invariant.
-                let active_objs = |r: &MemoryTimelineResponse| -> BTreeSet<(String, String, String)> {
-                    r.entries
-                        .iter()
-                        .filter(|e| e.valid_from.as_str() <= "2026-07-01" && e.valid_until.as_deref().is_none_or(|u| "2026-07-01" < u))
-                        .map(|e| (e.scope.clone(), e.predicate.clone(), e.object.clone()))
-                        .collect()
-                };
-                assert_eq!(
-                    active_objs(&base_tls[i]), active_objs(&reop_tl),
-                    "seed={seed} scope={scope:?}: active winners diverged across write-order permutation"
-                );
-            }
+            let base_canon_tl = canonical_timeline_projection(&mat, &base_tls[i], &mut canonical_cache, seed);
+            let reop_canon_tl = canonical_timeline_projection(&mat, &reop_tl, &mut canonical_cache, seed);
+            assert_eq!(
+                base_canon_tl, reop_canon_tl,
+                "seed={seed} scope={scope:?}: canonical ingestion-order timeline mismatch\nbase={:?}\nreopened={reop_tl:?}",
+                base_tls[i]
+            );
+            let reop_df = df(&reopened, "2026-02-01", "2026-07-01", None, scope);
+            let base_canon_df = canonical_diff_projection(&mat, &base_dfs[i], &mut canonical_cache, seed);
+            let reop_canon_df = canonical_diff_projection(&mat, &reop_df, &mut canonical_cache, seed);
+            assert_eq!(
+                base_canon_df, reop_canon_df,
+                "seed={seed} scope={scope:?}: canonical ingestion-order diff mismatch\nbase={:?}\nreopened={reop_df:?}",
+                base_dfs[i]
+            );
+            coverage.write_order_comparisons.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-fn run_seed_range(total: u64, sample_every: u64) {
+fn run_seed_range(total: u64, sample_every: u64, label: &str) -> CoverageSummary {
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4).min(total.max(1) as usize);
     let chunk = (total as usize).div_ceil(workers);
+    let coverage = Coverage::default();
     std::thread::scope(|s| {
         let mut handles = Vec::new();
         for w in 0..workers {
@@ -1407,9 +1737,13 @@ fn run_seed_range(total: u64, sample_every: u64) {
             if start >= end {
                 continue;
             }
+            let coverage = &coverage;
             handles.push(s.spawn(move || {
                 for seed in start..end {
-                    run_seed(seed, seed % sample_every == 0);
+                    // Stratify by scenario family: seed parity selects core
+                    // versus graph/retraction scenarios, and every Nth member
+                    // of EACH family receives restart + permutation checks.
+                    run_seed(seed, (seed / 2) % sample_every == 0, coverage);
                 }
             }));
         }
@@ -1417,12 +1751,15 @@ fn run_seed_range(total: u64, sample_every: u64) {
             h.join().expect("invariant worker panicked");
         }
     });
+    let summary = coverage.summary();
+    summary.print_and_assert(label);
+    summary
 }
 
 #[test]
 fn verbs_cross_operation_invariants_ci() {
     let start = Instant::now();
-    run_seed_range(200, 10);
+    run_seed_range(200, 10, "ci");
     eprintln!("verbs_cross_operation_invariants_ci: 200 seeds passed in {:.2?}", start.elapsed());
 }
 
@@ -1430,9 +1767,17 @@ fn verbs_cross_operation_invariants_ci() {
 #[ignore]
 fn verbs_cross_operation_invariants_10k_soak() {
     let start = Instant::now();
-    run_seed_range(10_000, 20);
+    run_seed_range(10_000, 20, "10k soak");
     println!(
         "verbs_cross_operation_invariants_10k_soak: 10000 seeds passed in {:.2?}",
         start.elapsed()
     );
+}
+
+#[test]
+#[ignore]
+fn verbs_cross_operation_invariants_single_seed_debug() {
+    let seed: u64 = std::env::var("MEM_INVARIANT_SEED").unwrap().parse().unwrap();
+    let coverage = Coverage::default();
+    run_seed(seed, true, &coverage);
 }

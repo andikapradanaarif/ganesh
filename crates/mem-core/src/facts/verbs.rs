@@ -141,6 +141,17 @@ fn citations_from_backing(backing: &[(String, String)]) -> Vec<String> {
     citations
 }
 
+fn backing_fact_ids(coalesced: &HashMap<String, Vec<String>>, fact_id: &str) -> Vec<String> {
+    coalesced
+        .get(fact_id)
+        .cloned()
+        .unwrap_or_else(|| vec![fact_id.to_string()])
+}
+
+fn backing_fact_refs(ids: &[String]) -> Vec<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+
 /// One singleton valid-time interval candidate before scoped-overlay
 /// resolution. `entry` carries the displayable fact projection; the epoch
 /// fields are the interval algebra inputs. `status_kind` distinguishes the
@@ -606,7 +617,7 @@ impl MemoryTimelineSnapshot {
                             ),
                             valid_from_epoch: reign.valid_from_epoch,
                             valid_until_epoch: reign.valid_until_epoch,
-                            authority: fact.authority,
+                            authority: reign.authority,
                             object_key: object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
                             exact_scope: !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope),
                             status_kind: "superseded",
@@ -653,9 +664,11 @@ impl MemoryTimelineSnapshot {
             if !window_overlaps(fact.valid_from_epoch, fact.valid_until_epoch, is_episode, self.from_epoch, self.to_epoch) {
                 continue;
             }
+            let backing_ids = backing_fact_ids(&truth.singleton_coalesced_facts, &fact.fact_id);
+            let backing_refs = backing_fact_refs(&backing_ids);
             let backing = truth::complete_openable_backing(
                 &self.sql,
-                &fact.fact_id,
+                &backing_refs,
                 self.as_of_epoch,
                 None,
                 |rev| self.eligible.contains_key(rev) && self.openable_revisions.contains(rev),
@@ -695,9 +708,11 @@ impl MemoryTimelineSnapshot {
                 if !window_overlaps(start_epoch, end_epoch, is_episode, self.from_epoch, self.to_epoch) {
                     continue;
                 }
+                let backing_ids = backing_fact_ids(&truth.singleton_coalesced_facts, &entry.fact_id);
+                let backing_refs = backing_fact_refs(&backing_ids);
                 let backing = truth::complete_openable_backing(
                     &self.sql,
-                    &entry.fact_id,
+                    &backing_refs,
                     self.as_of_epoch,
                     Some((citation_start_epoch.min(start_epoch), end_epoch)),
                     |rev| self.eligible.contains_key(rev) && self.openable_revisions.contains(rev),
@@ -1014,12 +1029,14 @@ impl MemoryDiffSnapshot {
             }
         }
 
-        let make_diff_fact = |fact: &FactRow, removal_reason: Option<String>, horizon_epoch: i64, require_since_eligible: bool| -> DiffFact {
+        let make_diff_fact = |fact: &FactRow, removal_reason: Option<String>, horizon_epoch: i64, require_since_eligible: bool, coalesced: &HashMap<String, Vec<String>>| -> DiffFact {
             let interval = (fact.slot_cardinality == "single")
                 .then_some((fact.valid_from_epoch, fact.valid_until_epoch));
+            let backing_ids = backing_fact_ids(coalesced, &fact.fact_id);
+            let backing_refs = backing_fact_refs(&backing_ids);
             let openable_backing = truth::complete_openable_backing(
                 &self.sql,
-                &fact.fact_id,
+                &backing_refs,
                 horizon_epoch,
                 interval,
                 |rev| {
@@ -1049,7 +1066,7 @@ impl MemoryDiffSnapshot {
         };
 
         let mut updated: Vec<DiffTransition> = Vec::new();
-        let mut transitioned_slots: HashSet<(String, String, String, String)> = HashSet::new();
+        let mut compared_singleton_slots: HashSet<(String, String, String, String)> = HashSet::new();
         for (slot, since_ids) in &slots_since {
             let Some(until_ids) = slots_until.get(slot) else { continue };
             let set_since: HashSet<(String, String)> = since_ids
@@ -1066,16 +1083,16 @@ impl MemoryDiffSnapshot {
                     (row.object_key.clone(), row.status.clone())
                 })
                 .collect();
+            compared_singleton_slots.insert(slot.clone());
             if set_since == set_until {
                 continue;
             }
-            transitioned_slots.insert(slot.clone());
             let mut before: Vec<DiffFact> = since_ids
                 .iter()
                 .map(|fid| {
                     let row = &eff_since.rows[fid];
                     let fact = &since_facts[row.fact_idx];
-                    make_diff_fact(fact, None, self.since_epoch, true)
+                    make_diff_fact(fact, None, self.since_epoch, true, &truth_since.singleton_coalesced_facts)
                 })
                 .collect();
             before.sort_by(|a, b| a.fact_id.cmp(&b.fact_id));
@@ -1084,7 +1101,7 @@ impl MemoryDiffSnapshot {
                 .map(|fid| {
                     let row = &eff_until.rows[fid];
                     let fact = &until_facts[row.fact_idx];
-                    make_diff_fact(fact, None, self.until_epoch, false)
+                    make_diff_fact(fact, None, self.until_epoch, false, &truth_until.singleton_coalesced_facts)
                 })
                 .collect();
             after.sort_by(|a, b| a.fact_id.cmp(&b.fact_id));
@@ -1124,8 +1141,8 @@ impl MemoryDiffSnapshot {
                 subject: self.names.get(&before_fact.subject_entity_id).cloned().unwrap_or_else(|| before_fact.subject_entity_id.clone()),
                 predicate: before_fact.predicate.clone(),
                 scope: super::aggregate::read_scope_lane(&self.scope, &before_fact.scope).to_string(),
-                before: vec![make_diff_fact(before_fact, None, self.since_epoch, true)],
-                after: vec![make_diff_fact(after_fact, None, self.until_epoch, false)],
+                before: vec![make_diff_fact(before_fact, None, self.since_epoch, true, &truth_since.singleton_coalesced_facts)],
+                after: vec![make_diff_fact(after_fact, None, self.until_epoch, false, &truth_until.singleton_coalesced_facts)],
             });
         }
         updated.extend(multi_updated);
@@ -1135,7 +1152,7 @@ impl MemoryDiffSnapshot {
         // transition are present in both sets, so they are excluded here by
         // construction.
         let in_transition = |fact: &FactRow| {
-            fact.slot_cardinality == "single" && transitioned_slots.contains(&lane(fact))
+            fact.slot_cardinality == "single" && compared_singleton_slots.contains(&lane(fact))
         };
         let mut added: Vec<DiffFact> = Vec::new();
         for (fid, row) in &eff_until.rows {
@@ -1146,7 +1163,7 @@ impl MemoryDiffSnapshot {
             if in_transition(fact) {
                 continue;
             }
-            added.push(make_diff_fact(fact, None, self.until_epoch, false));
+            added.push(make_diff_fact(fact, None, self.until_epoch, false, &truth_until.singleton_coalesced_facts));
         }
         let mut removed: Vec<DiffFact> = Vec::new();
         for (fid, row) in &eff_since.rows {
@@ -1161,9 +1178,11 @@ impl MemoryDiffSnapshot {
             // revocation/deletion first (the row carries zero until-eligible
             // backing), then retraction, then supersession, with natural
             // valid-time expiry as the fallback.
+            let until_backing_ids = backing_fact_ids(&truth_until.singleton_coalesced_facts, &fact.fact_id);
+            let until_backing_refs = backing_fact_refs(&until_backing_ids);
             let until_backing_empty = truth::complete_openable_backing(
                 &self.sql,
-                &fact.fact_id,
+                &until_backing_refs,
                 self.until_epoch,
                 None,
                 |rev| self.eligible_until.contains_key(rev) && self.openable_revisions.contains(rev),
@@ -1192,9 +1211,11 @@ impl MemoryDiffSnapshot {
                         .is_some_and(|u| u <= self.until.as_str())
                 };
                 let mut group_causes: Vec<&str> = Vec::new();
+                let since_group_ids = backing_fact_ids(&truth_since.singleton_coalesced_facts, &fact.fact_id);
+                let since_group_refs = backing_fact_refs(&since_group_ids);
                 for group_revs in truth::complete_support_groups(
                     &self.sql,
-                    &fact.fact_id,
+                    &since_group_refs,
                     self.since_epoch,
                     |rev| self.eligible_since.contains_key(rev),
                 ) {
@@ -1226,7 +1247,7 @@ impl MemoryDiffSnapshot {
             } else {
                 "expired"
             };
-            removed.push(make_diff_fact(fact, Some(reason.to_string()), self.since_epoch, true));
+            removed.push(make_diff_fact(fact, Some(reason.to_string()), self.since_epoch, true, &truth_since.singleton_coalesced_facts));
         }
 
         let sort_key = |a: &DiffFact, b: &DiffFact| {
