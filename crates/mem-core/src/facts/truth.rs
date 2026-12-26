@@ -24,6 +24,11 @@ pub struct SingletonReign {
     /// Assertion-derived effective authority of this exact completed reign,
     /// restricted to interval openings visible at the read's as_of.
     pub authority: i64,
+    /// Monotonic running-max authority steps inside this reign as
+    /// `(valid_from display, valid_from epoch, running authority)`. Step
+    /// boundaries preserve the historical point-in-time dominance tuple even
+    /// though the reign itself is continuous.
+    pub authority_steps: Vec<(String, i64, i64)>,
 }
 
 /// All truth-recomputed completed historical reigns of one singleton row.
@@ -574,6 +579,9 @@ pub(crate) struct ResolvedTruth {
     /// Truth-recomputed succession provenance for the active/containing
     /// singleton reign — same hand-off discipline as the reigns map.
     pub singleton_active_predecessors: HashMap<String, Option<String>>,
+    /// Monotonic running-max authority steps for the active/containing
+    /// singleton reign of each fact, keyed by fact_id and clipped at as_of.
+    pub singleton_active_authority_steps: HashMap<String, Vec<(String, i64, i64)>>,
     /// Canonical singleton winner -> every durable row coalesced into that
     /// winner across a revoked intermediate. The vector always contains the
     /// canonical winner first and is used only for evidence attribution.
@@ -798,6 +806,7 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
     let singleton_superseded_at = std::mem::take(&mut readout.singleton_superseded_at);
     let singleton_historical_reigns = std::mem::take(&mut readout.singleton_historical_reigns);
     let singleton_active_predecessors = std::mem::take(&mut readout.singleton_active_predecessors);
+    let singleton_active_authority_steps = std::mem::take(&mut readout.singleton_active_authority_steps);
     let singleton_coalesced_facts = std::mem::take(&mut readout.singleton_coalesced_facts);
     Ok(ResolvedTruth {
         beliefs,
@@ -810,6 +819,7 @@ pub(crate) fn resolve_truth_from_snapshot_parts(
         singleton_superseded_at,
         singleton_historical_reigns,
         singleton_active_predecessors,
+        singleton_active_authority_steps,
         singleton_coalesced_facts,
         completeness: closure_completeness
             .merge(if application.non_convergent {
@@ -1094,8 +1104,11 @@ pub(crate) struct SingletonRecomputeOut<'a> {
     pub superseded_at: &'a mut HashMap<String, i64>,
     pub historical_reigns: &'a mut SingletonHistoricalReigns,
     pub active_predecessors: &'a mut HashMap<String, Option<String>>,
+    pub active_authority_steps: &'a mut HashMap<String, Vec<(String, i64, i64)>>,
     pub coalesced_fact_ids: &'a mut HashMap<String, Vec<String>>,
 }
+
+type ActiveSingletonRun = Option<(usize, usize, Option<String>, Vec<(String, i64, i64)>)>;
 
 pub(crate) fn recompute_singleton_slot(
     facts: &mut [FactRow],
@@ -1290,7 +1303,7 @@ pub(crate) fn recompute_singleton_slot(
             runs.push((first_pos, parts.len() - 1));
         }
         let center_pos = containing.and_then(|center| parts.binary_search(&center).ok());
-        let mut active_run: Option<(usize, usize, usize, usize, Option<String>, i64)> = None;
+        let mut active_run: ActiveSingletonRun = None;
         for &(first_pos, last_pos) in &runs {
             let first = parts[first_pos];
             let last = parts[last_pos];
@@ -1299,14 +1312,20 @@ pub(crate) fn recompute_singleton_slot(
             }
             let predecessor = (first > 0 && intervals[first - 1].winners.len() == 1)
                 .then(|| intervals[first - 1].winners[0].1.clone());
-            let effective_authority = parts[first_pos..=last_pos]
-                .iter()
-                .filter(|&&p| intervals[p].epoch <= as_of_epoch)
-                .map(|&p| intervals[p].max_auth)
-                .max()
-                .unwrap_or(fact.authority);
+            let mut running = intervals[first].max_auth;
+            let mut authority_steps = vec![(intervals[first].valid_from.clone(), intervals[first].epoch, running)];
+            for &p in parts[first_pos..=last_pos].iter().skip(1) {
+                if intervals[p].epoch > as_of_epoch {
+                    continue;
+                }
+                if intervals[p].max_auth > running {
+                    running = intervals[p].max_auth;
+                    authority_steps.push((intervals[p].valid_from.clone(), intervals[p].epoch, running));
+                }
+            }
+            let effective_authority = running;
             if center_pos.is_some_and(|pos| (first_pos..=last_pos).contains(&pos)) {
-                active_run = Some((first_pos, last_pos, first, last, predecessor, effective_authority));
+                active_run = Some((first, last, predecessor, authority_steps));
             } else {
                 out.historical_reigns.entry(fact.fact_id.clone()).or_default().push(SingletonReign {
                     valid_from: intervals[first].valid_from.clone(),
@@ -1315,11 +1334,14 @@ pub(crate) fn recompute_singleton_slot(
                     valid_until_epoch: intervals[last].until_epoch,
                     predecessor,
                     authority: effective_authority,
+                    authority_steps,
                 });
             }
         }
-        if let Some((_, _, first, last, predecessor, effective_authority)) = active_run {
+        if let Some((first, last, predecessor, authority_steps)) = active_run {
+            let effective_authority = authority_steps.last().map(|(_, _, authority)| *authority).unwrap_or(fact.authority);
             out.active_predecessors.insert(fact.fact_id.clone(), predecessor);
+            out.active_authority_steps.insert(fact.fact_id.clone(), authority_steps);
             fact.authority = effective_authority;
             fact.valid_from = intervals[first].valid_from.clone();
             fact.valid_from_epoch = intervals[first].epoch;
@@ -1563,6 +1585,7 @@ fn projection_from_snapshot(
                 superseded_at: &mut readout.singleton_superseded_at,
                 historical_reigns: &mut readout.singleton_historical_reigns,
                 active_predecessors: &mut readout.singleton_active_predecessors,
+                active_authority_steps: &mut readout.singleton_active_authority_steps,
                 coalesced_fact_ids: &mut readout.singleton_coalesced_facts,
             },
         );
@@ -1787,6 +1810,9 @@ pub(crate) struct AssertionReadout {
     /// leaves no interval in the recomputed chain, so it can never be named
     /// here. Historical reign predecessors live inside `SingletonReign`.
     pub singleton_active_predecessors: HashMap<String, Option<String>>,
+    /// Monotonic running-max authority steps for the active/containing
+    /// singleton reign of each fact, keyed by fact_id and clipped at as_of.
+    pub singleton_active_authority_steps: HashMap<String, Vec<(String, i64, i64)>>,
     /// Canonical singleton winner -> coalesced durable rows whose complete
     /// assertions jointly ground the canonical semantic reign.
     pub singleton_coalesced_facts: HashMap<String, Vec<String>>,

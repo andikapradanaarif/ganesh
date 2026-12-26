@@ -28,6 +28,8 @@ const CITIES: [&str; 4] = ["Paris", "Rome", "Berlin", "Lisbon"];
 const CORE_SCOPES: [&str; 3] = ["", "prod", "PROD"];
 const CHAOS_SCOPES: [&str; 4] = ["", "prod", "PROD", "staging"];
 const EDGE_TYPES: [&str; 3] = ["depends_on", "corrects", "contradicts"];
+const CHECK_SCOPES: [&str; 2] = ["", "prod"];
+const CHECK_DATES: [&str; 3] = ["2026-02-01", "2026-04-01", "2026-07-01"];
 
 /// Deterministic xorshift64 PRNG so every failing scenario reproduces from its
 /// single printed seed with zero external dependencies.
@@ -352,6 +354,8 @@ struct Materialized {
     assertions_by_fact: HashMap<String, Vec<RecordedAssertion>>,
     /// Revisions marked revoked in the store.
     revoked_revs: HashSet<String>,
+    /// Timelessly openable revisions in this materialized store.
+    openable_revs: HashSet<String>,
     /// Facts for which every single written support revision was revoked.
     exclusively_revoked_facts: HashSet<String>,
     /// Stable semantic identity of each durable fact row. A fact row never
@@ -361,6 +365,10 @@ struct Materialized {
     /// Successfully installed truth-affecting edges as
     /// `(from_fact_id, to_fact_id, edge_type)`.
     installed_edges: Vec<(String, String, String)>,
+    installed_edge_count: usize,
+    installed_depends_on: usize,
+    installed_corrects: usize,
+    installed_contradicts: usize,
     retracted_facts: HashSet<String>,
 }
 
@@ -508,10 +516,25 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
         }
     }
 
+    let installed_edge_count = installed_edges.len();
+    let installed_depends_on = installed_edges.iter().filter(|(_, _, kind)| kind == "depends_on").count();
+    let installed_corrects = installed_edges.iter().filter(|(_, _, kind)| kind == "corrects").count();
+    let installed_contradicts = installed_edges.iter().filter(|(_, _, kind)| kind == "contradicts").count();
     let exclusively_revoked_facts = fact_all_revs
         .into_iter()
         .filter(|(_, revs)| !revs.is_empty() && revs.iter().all(|r| revoked_revs.contains(r)))
         .map(|(fid, _)| fid)
+        .collect();
+    let openable_revs: HashSet<String> = sc
+        .revs
+        .iter()
+        .filter(|r| {
+            store
+                .open_citation_for_projects(&crate::citation::token_for(&format!("{}#p1", r.id)), &projects())
+                .unwrap()
+                .is_some()
+        })
+        .map(|r| r.id.clone())
         .collect();
 
     Materialized {
@@ -522,9 +545,14 @@ fn materialize(sc: &Scenario, write_order: &[usize], on_disk: bool) -> Materiali
         fact_authority,
         assertions_by_fact,
         revoked_revs,
+        openable_revs,
         exclusively_revoked_facts,
         fact_identity,
         installed_edges,
+        installed_edge_count,
+        installed_depends_on,
+        installed_corrects,
+        installed_contradicts,
         retracted_facts,
     }
 }
@@ -747,23 +775,21 @@ fn ref_singleton_winners_at(
     as_of: &str,
     query_scope: &str,
 ) -> BTreeSet<(String, String, String, String, Option<String>)> {
-    // Returns set of (raw_scope, object, status, valid_from, valid_until).
-    // Step 1: for each raw scope lane in scope visibility, build that lane's
-    // singleton timeline over eligible assertions. This deliberately mirrors
-    // the semantic rules — not the implementation entry points — of
-    // assertion-derived authority and edge-free same-object coalescing:
-    // durable row identity only decides WHICH assertions can cite together,
-    // never whether adjacent same-object truth reigns continue.
+    // Independent semantic model of the singleton lane construction plus the
+    // scoped pointwise overlay. It intentionally uses only generated writes
+    // and write-order-independent object continuity — never truth.rs or
+    // verbs.rs — but it must model the same public semantics: continuous
+    // same-object reigns, monotonic authority steps, pointwise dominance, and
+    // interval-bounded openable backing.
     struct LaneRun {
         raw_scope: &'static str,
         object: &'static str,
         valid_from: &'static str,
         valid_until: Option<&'static str>,
-        authority: i64,
+        authority_steps: Vec<(&'static str, i64)>,
         status: &'static str,
-        // All assertions of the canonical/coalesced durable rows inside this
-        // run's interval. The openability gate below uses complete groups only.
         run_assertions: Vec<usize>, // write indices
+        fid: String,
     }
     #[derive(Clone)]
     struct IvWinner {
@@ -779,6 +805,25 @@ fn ref_singleton_winners_at(
         conflicted: bool,
     }
 
+    let write_has_openable = |wi: usize| -> bool {
+        sc.writes[wi].groups.iter().any(|g| {
+            !g.is_empty()
+                && g.iter().all(|&ri| {
+                    let id = &sc.revs[ri].id;
+                    eligible_revs.contains(id) && openable_revs.contains(id)
+                })
+        })
+    };
+    let backing_in_interval = |run_assertions: &[usize], start: &str, end: Option<&str>| -> bool {
+        run_assertions.iter().any(|&wi| {
+            let w = &sc.writes[wi];
+            w.valid_from >= start
+                && w.valid_from <= as_of
+                && end.is_none_or(|e| w.valid_from < e)
+                && write_has_openable(wi)
+        })
+    };
+
     let mut by_scope: BTreeMap<&'static str, Vec<(usize, &SimWrite)>> = BTreeMap::new();
     for (wi, w) in sc.writes.iter().enumerate() {
         if !query_scope.is_empty() && !w.scope.is_empty() && !w.scope.eq_ignore_ascii_case(query_scope) {
@@ -793,7 +838,7 @@ fn ref_singleton_winners_at(
         by_scope.entry(w.scope).or_default().push((wi, w));
     }
 
-    let mut active_runs: Vec<LaneRun> = Vec::new();
+    let mut lane_runs: Vec<LaneRun> = Vec::new();
     for (raw_scope, items) in by_scope {
         let mut by_epoch: BTreeMap<&'static str, Vec<(usize, &SimWrite)>> = BTreeMap::new();
         for item in items {
@@ -803,10 +848,6 @@ fn ref_singleton_winners_at(
         let mut ivs: Vec<Iv> = Vec::new();
         for (idx, (start, list)) in epochs.iter().enumerate() {
             let max_auth = list.iter().map(|(_, w)| w.authority).max().unwrap();
-            // Winning object identities are max-authority assertions at this
-            // instant, deduplicated by object. For a duplicated object, the
-            // lexicographically first durable fact_id is the representative —
-            // the same total order produced by sorting assertion entries.
             let mut objects: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
             for &(wi, w) in list {
                 if w.authority == max_auth {
@@ -825,10 +866,8 @@ fn ref_singleton_winners_at(
             ivs.push(Iv { start, end, max_auth, winners, conflicted });
         }
 
-        // Edge-free core scenarios coalesce adjacent clean singleton epochs
-        // asserting the same object even when write-time row partitioning
-        // produced distinct durable fact IDs. Propagate the canonical ID
-        // forward exactly as a semantic object-continuity relation.
+        // Object continuity is semantic, not write-time-row shaped: adjacent
+        // clean same-object winners canonicalize onto the earliest durable ID.
         for i in 1..ivs.len() {
             let can_coalesce = !ivs[i - 1].conflicted
                 && !ivs[i].conflicted
@@ -842,146 +881,290 @@ fn ref_singleton_winners_at(
             }
         }
 
-        let Some(center_idx) = ivs.iter().position(|iv| iv.start <= as_of && iv.end.is_none_or(|e| as_of < e)) else {
-            continue;
-        };
-        let center = &ivs[center_idx];
-        for center_winner in &center.winners {
-            let object = center_winner.object;
-            let canonical_fid = center_winner.fid.clone();
-            let mut first = center_idx;
-            let mut last = center_idx;
-            if !center.conflicted {
-                while first > 0
-                    && !ivs[first - 1].conflicted
-                    && ivs[first - 1].winners.len() == 1
-                    && ivs[first - 1].winners[0].object == object
-                    && ivs[first - 1].winners[0].fid == canonical_fid
-                {
-                    first -= 1;
-                }
-                while last + 1 < ivs.len()
-                    && !ivs[last + 1].conflicted
-                    && ivs[last + 1].winners.len() == 1
-                    && ivs[last + 1].winners[0].object == object
-                    && ivs[last + 1].winners[0].fid == canonical_fid
-                {
-                    last += 1;
-                }
+        let center_idx = ivs.iter().position(|iv| iv.start <= as_of && iv.end.is_none_or(|e| as_of < e));
+        let mut participations: BTreeMap<(String, &'static str), Vec<usize>> = BTreeMap::new();
+        for (i, iv) in ivs.iter().enumerate() {
+            for winner in &iv.winners {
+                participations
+                    .entry((winner.fid.clone(), winner.object))
+                    .or_default()
+                    .push(i);
             }
-            let status = if center.conflicted {
-                "conflicted"
-            } else if ivs[last].end.is_some() {
-                "superseded"
-            } else {
-                "active"
-            };
-            let run_start = ivs[first].start;
-            let run_end = ivs[last].end;
+        }
 
-            // The backing union is over the original durable rows coalesced
-            // into this canonical run. Assertions need not themselves have
-            // been max-authority winners at their instant — once their row
-            // is part of the canonical winner, all of its complete groups in
-            // the interval are provenance for that reign.
-            let mut fid_set: HashSet<&str> = HashSet::new();
-            for iv in &ivs[first..=last] {
-                if let Some(winner) = iv.winners.iter().find(|w| w.object == object && w.fid == canonical_fid) {
-                    fid_set.insert(winner.original_fid.as_str());
+        for ((fid, object), parts) in participations {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            if !parts.is_empty() {
+                let mut first_pos = 0usize;
+                for pos in 1..parts.len() {
+                    let consecutive = parts[pos] == parts[pos - 1] + 1
+                        && !ivs[parts[pos]].conflicted
+                        && !ivs[parts[pos - 1]].conflicted;
+                    if !consecutive {
+                        runs.push((first_pos, pos - 1));
+                        first_pos = pos;
+                    }
                 }
+                runs.push((first_pos, parts.len() - 1));
             }
-            fid_set.insert(canonical_fid.as_str());
-            let mut run_assertions = Vec::new();
-            for (wi2, w2) in sc.writes.iter().enumerate() {
-                if fid_set.contains(write_fact_ids[wi2].as_str())
-                    && w2.valid_from >= run_start
-                    && run_end.is_none_or(|e| w2.valid_from < e)
-                    && w2.valid_from <= as_of
-                {
-                    run_assertions.push(wi2);
+
+            for (first_pos, last_pos) in runs {
+                let first = parts[first_pos];
+                let last = parts[last_pos];
+                if ivs[first].start > as_of {
+                    continue;
                 }
+                let mut running = ivs[first].max_auth;
+                let mut authority_steps = vec![(ivs[first].start, running)];
+                for &p in parts[first_pos..=last_pos].iter().skip(1) {
+                    if ivs[p].start > as_of {
+                        continue;
+                    }
+                    if ivs[p].max_auth > running {
+                        running = ivs[p].max_auth;
+                        authority_steps.push((ivs[p].start, running));
+                    }
+                }
+
+                let contains_center = center_idx.is_some_and(|center| (first..=last).contains(&center));
+                let status = if contains_center {
+                    let center = center_idx.expect("contains_center implies center");
+                    if ivs[center].conflicted {
+                        "conflicted"
+                    } else if ivs[last].end.is_some() {
+                        "superseded"
+                    } else {
+                        "active"
+                    }
+                } else {
+                    "superseded"
+                };
+
+                // Evidence provenance belongs to every original durable row
+                // coalesced into this canonical object-continuity run.
+                let run_start = ivs[first].start;
+                let run_end = ivs[last].end;
+                let mut fid_set: HashSet<&str> = HashSet::new();
+                for iv in &ivs[first..=last] {
+                    if let Some(winner) = iv.winners.iter().find(|w| w.object == object && w.fid == fid) {
+                        fid_set.insert(winner.original_fid.as_str());
+                    }
+                }
+                fid_set.insert(fid.as_str());
+                let mut run_assertions = Vec::new();
+                for (wi, w) in sc.writes.iter().enumerate() {
+                    if fid_set.contains(write_fact_ids[wi].as_str()) && w.valid_from <= as_of {
+                        run_assertions.push(wi);
+                    }
+                }
+                lane_runs.push(LaneRun {
+                    raw_scope,
+                    object,
+                    valid_from: run_start,
+                    valid_until: run_end,
+                    authority_steps,
+                    status,
+                    run_assertions,
+                    fid: fid.clone(),
+                });
             }
-            // Effective dominance authority is assertion-derived and clipped
-            // at as_of: future reconfirmations never raise the current reign.
-            let authority = (first..=last)
-                .filter(|&p| ivs[p].start <= as_of)
-                .map(|p| ivs[p].max_auth)
-                .max()
-                .unwrap_or(i64::MIN);
-            active_runs.push(LaneRun {
-                raw_scope,
-                object,
-                valid_from: run_start,
-                valid_until: run_end,
-                authority,
-                status,
-                run_assertions,
+        }
+    }
+
+    if query_scope.is_empty() {
+        // Unscoped reads are independent case-exact lanes: no overlay and no
+        // authority-step fragmentation. Only rows containing as_of matter for
+        // the reference comparison.
+        let mut out = BTreeSet::new();
+        for run in &lane_runs {
+            let active_at = run.valid_from <= as_of && run.valid_until.is_none_or(|e| as_of < e);
+            if !active_at {
+                continue;
+            }
+            if backing_in_interval(&run.run_assertions, run.valid_from, run.valid_until) {
+                out.insert((
+                    run.raw_scope.to_string(),
+                    run.object.to_string(),
+                    run.status.to_string(),
+                    run.valid_from.to_string(),
+                    run.valid_until.map(str::to_string),
+                ));
+            }
+        }
+        return out;
+    }
+
+    #[derive(Clone)]
+    struct StepCandidate {
+        raw_scope: &'static str,
+        object: &'static str,
+        fid: String,
+        start: &'static str,
+        end: Option<&'static str>,
+        dominance_start: &'static str,
+        reign_start: &'static str,
+        authority: i64,
+        exact_scope: bool,
+        status: &'static str,
+        run_assertions: Vec<usize>,
+    }
+
+    fn step_active(candidate: &StepCandidate, epoch: &str) -> bool {
+        candidate.start <= epoch && candidate.end.is_none_or(|end| epoch < end)
+    }
+
+    let mut candidates: Vec<StepCandidate> = Vec::new();
+    for run in &lane_runs {
+        for (i, (step_start, authority)) in run.authority_steps.iter().enumerate() {
+            let end = if i + 1 < run.authority_steps.len() {
+                Some(run.authority_steps[i + 1].0)
+            } else {
+                run.valid_until
+            };
+            candidates.push(StepCandidate {
+                raw_scope: run.raw_scope,
+                object: run.object,
+                fid: run.fid.clone(),
+                start: step_start,
+                end,
+                dominance_start: run.valid_from,
+                reign_start: run.valid_from,
+                authority: *authority,
+                exact_scope: !run.raw_scope.is_empty() && run.raw_scope.eq_ignore_ascii_case(query_scope),
+                status: run.status,
+                run_assertions: run.run_assertions.clone(),
             });
         }
     }
 
-    // Step 2: scoped-overlay dominance at `as_of` when query_scope is non-empty.
-    let winners: Vec<LaneRun> = if query_scope.is_empty() {
-        active_runs
-    } else {
-        let dom = |r: &LaneRun| {
-            let exact = u8::from(!r.raw_scope.is_empty() && r.raw_scope.eq_ignore_ascii_case(query_scope));
-            (r.valid_from, r.authority, exact)
-        };
-        let Some(best) = active_runs.iter().map(dom).max() else {
-            return BTreeSet::new();
-        };
-        let mut kept: Vec<LaneRun> = active_runs.into_iter().filter(|r| dom(r) == best).collect();
-        let distinct_objects: HashSet<&str> = kept.iter().map(|r| r.object).collect();
-        if distinct_objects.len() >= 2 {
-            for r in &mut kept {
-                r.status = "conflicted";
+    let mut boundaries: Vec<&'static str> = Vec::new();
+    for candidate in &candidates {
+        if candidate.start > as_of {
+            continue;
+        }
+        boundaries.push(candidate.start);
+        if let Some(end) = candidate.end {
+            if end <= as_of {
+                boundaries.push(end);
             }
         }
-        kept
-    };
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    if boundaries.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut ranges: Vec<(&'static str, Option<&'static str>)> = boundaries
+        .windows(2)
+        .map(|w| (w[0], Some(w[1])))
+        .collect();
+    let last_boundary = *boundaries.last().expect("non-empty boundaries");
+    if candidates.iter().any(|candidate| step_active(candidate, last_boundary)) {
+        ranges.push((last_boundary, None));
+    }
 
-    // Step 3: withhold winners that lack a complete openable support group
-    // inside their winning interval (WITHOUT resurrecting overridden bases!).
+    struct WonSegment {
+        start: &'static str,
+        end: Option<&'static str>,
+        winners: Vec<usize>,
+        conflicted: bool,
+    }
+    let mut segments: Vec<WonSegment> = Vec::new();
+    for (start, end) in ranges {
+        let active: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| step_active(candidate, start))
+            .map(|(index, _)| index)
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        let dominance = |index: usize| {
+            let candidate = &candidates[index];
+            (candidate.dominance_start, candidate.authority, u8::from(candidate.exact_scope))
+        };
+        let best = active.iter().map(|&index| dominance(index)).max().expect("active segment");
+        let mut winners: Vec<usize> = active
+            .into_iter()
+            .filter(|&index| dominance(index) == best)
+            .collect();
+        winners.sort_unstable();
+        let distinct_objects: HashSet<&str> = winners.iter().map(|&index| candidates[index].object).collect();
+        let conflicted = distinct_objects.len() > 1
+            || winners.iter().any(|&index| candidates[index].status == "conflicted");
+        if let Some(previous) = segments.last_mut() {
+            if previous.winners.len() == 1
+                && winners.len() == 1
+                && previous.end == Some(start)
+                && candidates[previous.winners[0]].fid == candidates[winners[0]].fid
+                && candidates[previous.winners[0]].raw_scope == candidates[winners[0]].raw_scope
+            {
+                previous.winners[0] = winners[0];
+                previous.end = end;
+                previous.conflicted |= conflicted;
+                continue;
+            }
+        }
+        segments.push(WonSegment { start, end, winners, conflicted });
+    }
+
     let mut out = BTreeSet::new();
-    for r in winners {
-        let has_openable = r.run_assertions.iter().any(|&wi| {
-            sc.writes[wi].groups.iter().any(|g| {
-                !g.is_empty()
-                    && g.iter().all(|&ri| {
-                        let id = &sc.revs[ri].id;
-                        eligible_revs.contains(id) && openable_revs.contains(id)
-                    })
-            })
-        });
-        if has_openable {
-            out.insert((
-                r.raw_scope.to_string(),
-                r.object.to_string(),
-                r.status.to_string(),
-                r.valid_from.to_string(),
-                r.valid_until.map(str::to_string),
-            ));
+    for segment in &segments {
+        let covers_as_of = segment.start <= as_of && segment.end.is_none_or(|end| as_of < end);
+        if !covers_as_of {
+            continue;
+        }
+        for &winner in &segment.winners {
+            let candidate = &candidates[winner];
+            let has_scheduled_future_successor = segment.end.is_none()
+                && candidate.end.is_some_and(|end| end > as_of);
+            let (status, valid_until) = if has_scheduled_future_successor {
+                let status = if segment.conflicted {
+                    "conflicted"
+                } else if candidate.status == "superseded" {
+                    "superseded"
+                } else {
+                    "active"
+                };
+                (status, candidate.end)
+            } else {
+                let status = if segment.conflicted { "conflicted" } else { "active" };
+                (status, None)
+            };
+            let has_exact = backing_in_interval(&candidate.run_assertions, segment.start, segment.end);
+            let has_backing = has_exact
+                || (candidate.reign_start < segment.start
+                    && backing_in_interval(&candidate.run_assertions, candidate.reign_start, segment.end));
+            if has_backing {
+                out.insert((
+                    candidate.raw_scope.to_string(),
+                    candidate.object.to_string(),
+                    status.to_string(),
+                    segment.start.to_string(),
+                    valid_until.map(str::to_string),
+                ));
+            }
         }
     }
     out
 }
 
 fn open_and_verify_token<'a>(
-    mat: &Materialized,
+    store: &Store,
+    revoked_revs: &HashSet<String>,
     tok: &str,
     ctx: &str,
     seed: u64,
     cache: &'a mut HashMap<String, String>,
 ) -> &'a str {
     if !cache.contains_key(tok) {
-        let opened = mat
-            .store
+        let opened = store
             .open_citation_for_projects(tok, &projects())
             .unwrap_or_else(|e| panic!("seed={seed} {ctx}: open_citation error for {tok}: {e}"));
         let open = opened.unwrap_or_else(|| panic!("seed={seed} {ctx}: unopenable citation {tok}"));
         assert!(
-            !mat.revoked_revs.contains(&open.revision),
+            !revoked_revs.contains(&open.revision),
             "seed={seed} {ctx}: revoked revision {} surfaced via citation {tok}",
             open.revision
         );
@@ -1054,13 +1237,12 @@ fn check_timeline_invariants(
         }
         assert!(!e.citations.is_empty(), "seed={seed} {ctx}: empty citations on timeline entry {e:?}");
 
-        // Interval provenance: every emitted citation must open to a revision
-        // belonging to a complete support group of an assertion of this fact
-        // inside [valid_from, valid_until) and <= as_of. For a scoped resumed
-        // continuation segment (e.g. F8 seed 3885, where the same `fact_id`
-        // was already clipped earlier and has no new assertion at the resumed
-        // `valid_from`), allow that fact's earlier pre-override assertion
-        // still strictly before `valid_until`.
+        // Interval provenance mirrors timeline citation resolution exactly:
+        // prefer complete openable groups inside [valid_from, valid_until);
+        // only when that interval has no openable backing may a scoped
+        // continuation fall back to its continuous reign start, still strictly
+        // before valid_until. This both permits genuine resumptions (F8 seed
+        // 3885) and rejects later evidence leaking backward.
         let assertions = provenance_assertions(mat, &e.fact_id, &e.predicate, &e.object, &e.scope, &e.slot_cardinality);
         assert!(
             !assertions.is_empty(),
@@ -1072,8 +1254,16 @@ fn check_timeline_invariants(
                 && vf <= as_of
                 && e.valid_until.as_deref().is_none_or(|vu| vf < vu)
         };
-        let has_exact_assertion = assertions.iter().any(|(vf, _)| in_exact_interval(vf.as_str()));
-        let resumption_run_start = if !scope.is_empty() && !has_exact_assertion && e.slot_cardinality == "single" {
+        let exact_interval_has_openable_backing = assertions.iter().any(|(vf, groups)| {
+            in_exact_interval(vf.as_str())
+                && groups.iter().any(|g| {
+                    !g.is_empty()
+                        && g.iter().all(|r| {
+                            eligible.contains_key(r.as_str()) && mat.openable_revs.contains(r.as_str())
+                        })
+                })
+        });
+        let resumption_run_start = if !scope.is_empty() && e.slot_cardinality == "single" {
             let mut lane_events: Vec<(&str, &str)> = Vec::new();
             for (fid, fact_assertions) in &mat.assertions_by_fact {
                 if mat.retracted_facts.contains(fid) {
@@ -1084,7 +1274,7 @@ fn check_timeline_invariants(
                     continue;
                 }
                 for (vf, groups) in fact_assertions {
-                    if vf.as_str() >= e.valid_from.as_str()
+                    if vf.as_str() > e.valid_from.as_str()
                         || vf.as_str() > as_of
                         || !groups.iter().any(|g| {
                             !g.is_empty() && g.iter().all(|r| eligible.contains_key(r.as_str()))
@@ -1097,6 +1287,7 @@ fn check_timeline_invariants(
             }
             lane_events.sort();
             let mut current_object: Option<&str> = None;
+            let mut current_is_conflicted = false;
             let mut run_start: Option<&str> = None;
             let mut i = 0usize;
             while i < lane_events.len() {
@@ -1107,12 +1298,26 @@ fn check_timeline_invariants(
                     i += 1;
                 }
                 if objects.len() == 1 && objects.contains(e.object.as_str()) {
-                    if current_object != Some(e.object.as_str()) {
+                    // A clean interval continues only a clean immediately
+                    // preceding reign of the same object. A conflict is a hard
+                    // truth boundary even when the same object survives it.
+                    if current_object != Some(e.object.as_str()) || current_is_conflicted {
                         run_start = Some(vf);
                     }
                     current_object = Some(e.object.as_str());
+                    current_is_conflicted = false;
+                } else if objects.len() > 1 && objects.contains(e.object.as_str()) {
+                    // The conflicted interval itself opens a new reign. It is
+                    // intentionally a hard boundary in both directions, but
+                    // evidence from that same conflicted reign remains valid
+                    // provenance when scoped-overlay clipping later fragments
+                    // its display interval at an unrelated boundary.
+                    run_start = Some(vf);
+                    current_object = Some(e.object.as_str());
+                    current_is_conflicted = true;
                 } else {
                     current_object = None;
+                    current_is_conflicted = false;
                     run_start = None;
                 }
             }
@@ -1120,14 +1325,12 @@ fn check_timeline_invariants(
         } else {
             None
         };
-        let continuous_scoped_resumption = resumption_run_start.is_some();
-        let is_scoped_resumption = continuous_scoped_resumption;
+        let use_scoped_reign_fallback = !exact_interval_has_openable_backing && resumption_run_start.is_some();
         let valid_revs: HashSet<&str> = assertions
             .iter()
             .filter(|(vf, _)| {
-                if is_scoped_resumption {
+                if use_scoped_reign_fallback {
                     resumption_run_start.is_none_or(|start| vf.as_str() >= start)
-                        && vf.as_str() < e.valid_from.as_str()
                         && vf.as_str() <= as_of
                         && e.valid_until.as_deref().is_none_or(|vu| vf.as_str() < vu)
                 } else {
@@ -1137,12 +1340,17 @@ fn check_timeline_invariants(
             .flat_map(|(_, groups)| {
                 groups
                     .iter()
-                    .filter(|g| g.iter().all(|r| eligible.contains_key(r.as_str())))
+                    .filter(|g| {
+                        !g.is_empty()
+                            && g.iter().all(|r| {
+                                eligible.contains_key(r.as_str()) && mat.openable_revs.contains(r.as_str())
+                            })
+                    })
                     .flat_map(|g| g.iter().map(String::as_str))
             })
             .collect();
         for tok in &e.citations {
-            let rev = open_and_verify_token(mat, tok, &ctx, seed, open_cache);
+            let rev = open_and_verify_token(&mat.store, &mat.revoked_revs, tok, &ctx, seed, open_cache);
             assert!(
                 valid_revs.contains(rev),
                 "seed={seed} {ctx}: citation {tok} -> {rev} not from complete eligible assertion in [{}, {:?}): entry={e:?}, valid_revs={valid_revs:?}",
@@ -1223,7 +1431,7 @@ fn check_diff_fact_invariants(
         dc.seed
     );
     for tok in &fact.citations {
-        open_and_verify_token(mat, tok, &ctx, dc.seed, open_cache);
+        open_and_verify_token(&mat.store, &mat.revoked_revs, tok, &ctx, dc.seed, open_cache);
     }
     if is_before_or_removed && !fact.citations.is_empty() {
         // Every emitted before/removed citation must belong to a complete
@@ -1241,16 +1449,18 @@ fn check_diff_fact_invariants(
                 groups
                     .iter()
                     .filter(|g| {
-                        g.iter().all(|r| {
-                            dc.eligible_since.contains_key(r.as_str())
-                                && dc.eligible_until.contains_key(r.as_str())
-                        })
+                        !g.is_empty()
+                            && g.iter().all(|r| {
+                                dc.eligible_since.contains_key(r.as_str())
+                                    && dc.eligible_until.contains_key(r.as_str())
+                                    && mat.openable_revs.contains(r.as_str())
+                            })
                     })
                     .flat_map(|g| g.iter().map(String::as_str))
             })
             .collect();
         for tok in &fact.citations {
-            let rev = open_and_verify_token(mat, tok, &ctx, dc.seed, open_cache);
+            let rev = open_and_verify_token(&mat.store, &mat.revoked_revs, tok, &ctx, dc.seed, open_cache);
             assert!(
                 allowed_revs.contains(rev),
                 "seed={} {ctx}: before/removed citation {tok} -> {rev} not in since∩until complete groups {allowed_revs:?} for {fact:?}",
@@ -1298,28 +1508,36 @@ fn check_diff_invariants(
 #[derive(Default)]
 struct Coverage {
     seeds_generated: AtomicU64,
+    core_scenarios: AtomicU64,
     ref_comparisons_executed: AtomicU64,
-    ref_comparisons_skipped: AtomicU64,
     graph_scenarios: AtomicU64,
+    depends_on_installed: AtomicU64,
+    corrects_installed: AtomicU64,
+    contradicts_installed: AtomicU64,
     retraction_scenarios: AtomicU64,
     authority_merges: AtomicU64,
     restart_comparisons: AtomicU64,
     write_order_comparisons: AtomicU64,
     graph_restart_and_order_comparisons: AtomicU64,
+    retraction_restart_and_order_comparisons: AtomicU64,
     semantic_partition_comparisons: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct CoverageSummary {
     seeds_generated: u64,
+    core_scenarios: u64,
     ref_comparisons_executed: u64,
-    ref_comparisons_skipped: u64,
     graph_scenarios: u64,
+    depends_on_installed: u64,
+    corrects_installed: u64,
+    contradicts_installed: u64,
     retraction_scenarios: u64,
     authority_merges: u64,
     restart_comparisons: u64,
     write_order_comparisons: u64,
     graph_restart_and_order_comparisons: u64,
+    retraction_restart_and_order_comparisons: u64,
     semantic_partition_comparisons: u64,
 }
 
@@ -1327,14 +1545,18 @@ impl Coverage {
     fn summary(&self) -> CoverageSummary {
         CoverageSummary {
             seeds_generated: self.seeds_generated.load(Ordering::Relaxed),
+            core_scenarios: self.core_scenarios.load(Ordering::Relaxed),
             ref_comparisons_executed: self.ref_comparisons_executed.load(Ordering::Relaxed),
-            ref_comparisons_skipped: self.ref_comparisons_skipped.load(Ordering::Relaxed),
             graph_scenarios: self.graph_scenarios.load(Ordering::Relaxed),
+            depends_on_installed: self.depends_on_installed.load(Ordering::Relaxed),
+            corrects_installed: self.corrects_installed.load(Ordering::Relaxed),
+            contradicts_installed: self.contradicts_installed.load(Ordering::Relaxed),
             retraction_scenarios: self.retraction_scenarios.load(Ordering::Relaxed),
             authority_merges: self.authority_merges.load(Ordering::Relaxed),
             restart_comparisons: self.restart_comparisons.load(Ordering::Relaxed),
             write_order_comparisons: self.write_order_comparisons.load(Ordering::Relaxed),
             graph_restart_and_order_comparisons: self.graph_restart_and_order_comparisons.load(Ordering::Relaxed),
+            retraction_restart_and_order_comparisons: self.retraction_restart_and_order_comparisons.load(Ordering::Relaxed),
             semantic_partition_comparisons: self.semantic_partition_comparisons.load(Ordering::Relaxed),
         }
     }
@@ -1342,27 +1564,43 @@ impl Coverage {
 
 impl CoverageSummary {
     fn print_and_assert(self, label: &str) {
+        let expected_ref_comparisons = self.core_scenarios
+            * CHECK_SCOPES.len() as u64
+            * CHECK_DATES.len() as u64;
         eprintln!("{label} invariant coverage:");
-        eprintln!("  seeds_generated                       {}", self.seeds_generated);
-        eprintln!("  ref_comparisons_executed              {}", self.ref_comparisons_executed);
-        eprintln!("  ref_comparisons_skipped               {}", self.ref_comparisons_skipped);
-        eprintln!("  graph_scenarios                       {}", self.graph_scenarios);
-        eprintln!("  retraction_scenarios                  {}", self.retraction_scenarios);
-        eprintln!("  authority_merges                      {}", self.authority_merges);
-        eprintln!("  restart_comparisons                   {}", self.restart_comparisons);
-        eprintln!("  write_order_comparisons               {}", self.write_order_comparisons);
-        eprintln!("  graph_restart_and_order_comparisons   {}", self.graph_restart_and_order_comparisons);
-        eprintln!("  semantic_partition_comparisons        {}", self.semantic_partition_comparisons);
-        assert_eq!(self.ref_comparisons_skipped, 0, "{label}: reference comparisons were skipped");
+        eprintln!("  seeds_generated                          {}", self.seeds_generated);
+        eprintln!("  core_scenarios                           {}", self.core_scenarios);
+        eprintln!("  ref_comparisons_executed                 {}", self.ref_comparisons_executed);
+        eprintln!("  expected_ref_comparisons                 {}", expected_ref_comparisons);
+        eprintln!("  graph_scenarios                          {}", self.graph_scenarios);
+        eprintln!("  depends_on_installed                     {}", self.depends_on_installed);
+        eprintln!("  corrects_installed                       {}", self.corrects_installed);
+        eprintln!("  contradicts_installed                    {}", self.contradicts_installed);
+        eprintln!("  retraction_scenarios                     {}", self.retraction_scenarios);
+        eprintln!("  authority_merges                         {}", self.authority_merges);
+        eprintln!("  restart_comparisons                      {}", self.restart_comparisons);
+        eprintln!("  write_order_comparisons                  {}", self.write_order_comparisons);
+        eprintln!("  graph_restart_and_order_comparisons      {}", self.graph_restart_and_order_comparisons);
+        eprintln!("  retraction_restart_and_order_comparisons {}", self.retraction_restart_and_order_comparisons);
+        eprintln!("  semantic_partition_comparisons           {}", self.semantic_partition_comparisons);
+        assert_eq!(
+            self.ref_comparisons_executed, expected_ref_comparisons,
+            "{label}: executed reference comparisons differ from core_scenarios * scopes * dates"
+        );
         for (name, value) in [
             ("seeds_generated", self.seeds_generated),
+            ("core_scenarios", self.core_scenarios),
             ("ref_comparisons_executed", self.ref_comparisons_executed),
             ("graph_scenarios", self.graph_scenarios),
+            ("depends_on_installed", self.depends_on_installed),
+            ("corrects_installed", self.corrects_installed),
+            ("contradicts_installed", self.contradicts_installed),
             ("retraction_scenarios", self.retraction_scenarios),
             ("authority_merges", self.authority_merges),
             ("restart_comparisons", self.restart_comparisons),
             ("write_order_comparisons", self.write_order_comparisons),
             ("graph_restart_and_order_comparisons", self.graph_restart_and_order_comparisons),
+            ("retraction_restart_and_order_comparisons", self.retraction_restart_and_order_comparisons),
             ("semantic_partition_comparisons", self.semantic_partition_comparisons),
         ] {
             assert!(value > 0, "{label}: coverage counter {name} is zero");
@@ -1414,21 +1652,23 @@ type CanonicalDiff = (
 );
 
 fn opened_revision_set(
-    mat: &Materialized,
+    store: &Store,
+    revoked_revs: &HashSet<String>,
     tokens: &[String],
     cache: &mut HashMap<String, String>,
     seed: u64,
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for token in tokens {
-        let rev = open_and_verify_token(mat, token, "canonical semantic projection", seed, cache);
+        let rev = open_and_verify_token(store, revoked_revs, token, "canonical semantic projection", seed, cache);
         out.insert(rev.to_string());
     }
     out
 }
 
 fn canonical_timeline_projection(
-    mat: &Materialized,
+    store: &Store,
+    revoked_revs: &HashSet<String>,
     res: &MemoryTimelineResponse,
     cache: &mut HashMap<String, String>,
     seed: u64,
@@ -1446,13 +1686,14 @@ fn canonical_timeline_projection(
             e.status.clone(),
             e.valid_from.clone(),
             e.valid_until.clone(),
-            opened_revision_set(mat, &e.citations, cache, seed),
+            opened_revision_set(store, revoked_revs, &e.citations, cache, seed),
         ))
         .collect()
 }
 
 fn canonical_diff_fact(
-    mat: &Materialized,
+    store: &Store,
+    revoked_revs: &HashSet<String>,
     fact: &DiffFact,
     cache: &mut HashMap<String, String>,
     seed: u64,
@@ -1468,12 +1709,13 @@ fn canonical_diff_fact(
         fact.valid_until.clone(),
         fact.evidence_withdrawn,
         fact.removal_reason.clone(),
-        opened_revision_set(mat, &fact.citations, cache, seed),
+        opened_revision_set(store, revoked_revs, &fact.citations, cache, seed),
     )
 }
 
 fn canonical_diff_projection(
-    mat: &Materialized,
+    store: &Store,
+    revoked_revs: &HashSet<String>,
     res: &MemoryDiffResponse,
     cache: &mut HashMap<String, String>,
     seed: u64,
@@ -1483,13 +1725,13 @@ fn canonical_diff_projection(
         .iter()
         .map(|tr| {
             let slot = (tr.project.clone(), tr.subject.clone(), tr.predicate.clone(), tr.scope.clone());
-            let before = tr.before.iter().map(|f| canonical_diff_fact(mat, f, cache, seed)).collect();
-            let after = tr.after.iter().map(|f| canonical_diff_fact(mat, f, cache, seed)).collect();
+            let before = tr.before.iter().map(|f| canonical_diff_fact(store, revoked_revs, f, cache, seed)).collect();
+            let after = tr.after.iter().map(|f| canonical_diff_fact(store, revoked_revs, f, cache, seed)).collect();
             (slot, before, after)
         })
         .collect();
-    let added = res.added.iter().map(|f| canonical_diff_fact(mat, f, cache, seed)).collect();
-    let removed = res.removed.iter().map(|f| canonical_diff_fact(mat, f, cache, seed)).collect();
+    let added = res.added.iter().map(|f| canonical_diff_fact(store, revoked_revs, f, cache, seed)).collect();
+    let removed = res.removed.iter().map(|f| canonical_diff_fact(store, revoked_revs, f, cache, seed)).collect();
     (res.status.clone(), res.since.clone(), res.until.clone(), res.scope.clone(), res.total_changes, updated, added, removed)
 }
 
@@ -1498,26 +1740,22 @@ fn run_seed(seed: u64, check_order_and_restart: bool, coverage: &Coverage) {
     let default_order: Vec<usize> = (0..sc.writes.len()).collect();
     let mat = materialize(&sc, &default_order, check_order_and_restart);
     coverage.seeds_generated.fetch_add(1, Ordering::Relaxed);
-    if !sc.is_core {
+    if sc.is_core {
+        coverage.core_scenarios.fetch_add(1, Ordering::Relaxed);
+    }
+    if mat.installed_edge_count > 0 {
         coverage.graph_scenarios.fetch_add(1, Ordering::Relaxed);
     }
+    coverage.depends_on_installed.fetch_add(mat.installed_depends_on as u64, Ordering::Relaxed);
+    coverage.corrects_installed.fetch_add(mat.installed_corrects as u64, Ordering::Relaxed);
+    coverage.contradicts_installed.fetch_add(mat.installed_contradicts as u64, Ordering::Relaxed);
     if !sc.retractions.is_empty() {
         coverage.retraction_scenarios.fetch_add(1, Ordering::Relaxed);
     }
     if sc.writes.iter().enumerate().any(|(i, w)| w.authority != mat.fact_authority[&mat.write_fact_ids[i]]) {
         coverage.authority_merges.fetch_add(1, Ordering::Relaxed);
     }
-    let openable_revs: HashSet<String> = sc
-        .revs
-        .iter()
-        .filter(|r| {
-            mat.store
-                .open_citation_for_projects(&crate::citation::token_for(&format!("{}#p1", r.id)), &projects())
-                .unwrap()
-                .is_some()
-        })
-        .map(|r| r.id.clone())
-        .collect();
+    let openable_revs = mat.openable_revs.clone();
     // Sanity-check independent timeless openability model against the store.
     let ref_openable = ref_openable_revs(&sc);
     assert_eq!(
@@ -1527,8 +1765,8 @@ fn run_seed(seed: u64, check_order_and_restart: bool, coverage: &Coverage) {
     );
 
     let mut open_cache: HashMap<String, String> = HashMap::new();
-    let check_scopes = ["", "prod"];
-    let check_dates = ["2026-02-01", "2026-04-01", "2026-07-01"];
+    let check_scopes = CHECK_SCOPES;
+    let check_dates = CHECK_DATES;
 
     for &scope in &check_scopes {
         for &as_of in &check_dates {
@@ -1653,11 +1891,27 @@ fn run_seed(seed: u64, check_order_and_restart: bool, coverage: &Coverage) {
                 "seed={seed} scope={scope:?}: SQLite restart timeline mismatch\nbase={:?}\nreopened={reop_tl:?}",
                 base_tls[i]
             );
+            let mut base_tl_cache = HashMap::new();
+            let base_canon_tl = canonical_timeline_projection(&mat.store, &mat.revoked_revs, &base_tls[i], &mut base_tl_cache, seed);
+            let mut reop_tl_cache = HashMap::new();
+            let reop_canon_tl = canonical_timeline_projection(&reopened_same, &mat.revoked_revs, &reop_tl, &mut reop_tl_cache, seed);
+            assert_eq!(
+                base_canon_tl, reop_canon_tl,
+                "seed={seed} scope={scope:?}: reopened SQLite DB cannot independently open timeline citations"
+            );
             let reop_df = df(&reopened_same, "2026-02-01", "2026-07-01", None, scope);
             assert_eq!(
                 base_dfs[i], reop_df,
                 "seed={seed} scope={scope:?}: SQLite restart diff mismatch\nbase={:?}\nreopened={reop_df:?}",
                 base_dfs[i]
+            );
+            let mut base_df_cache = HashMap::new();
+            let base_canon_df = canonical_diff_projection(&mat.store, &mat.revoked_revs, &base_dfs[i], &mut base_df_cache, seed);
+            let mut reop_df_cache = HashMap::new();
+            let reop_canon_df = canonical_diff_projection(&reopened_same, &mat.revoked_revs, &reop_df, &mut reop_df_cache, seed);
+            assert_eq!(
+                base_canon_df, reop_canon_df,
+                "seed={seed} scope={scope:?}: reopened SQLite DB cannot independently open diff citations"
             );
             coverage.restart_comparisons.fetch_add(1, Ordering::Relaxed);
         }
@@ -1685,6 +1939,8 @@ fn run_seed(seed: u64, check_order_and_restart: bool, coverage: &Coverage) {
         }
         let mat2 = materialize(&sc, &permuted, true);
         let db_path = mat2.db_path.clone();
+        let mat2_write_fact_ids = mat2.write_fact_ids.clone();
+        let mat2_revoked_revs = mat2.revoked_revs.clone();
         drop(mat2.store);
         let reopened = Store::open(&db_path).unwrap();
 
@@ -1695,26 +1951,32 @@ fn run_seed(seed: u64, check_order_and_restart: bool, coverage: &Coverage) {
         // or citation-token dependence. Token openings are identical across
         // permutations because revision/passage identity is ingestion-order
         // independent.
-        let same_fact_partition = mat.write_fact_ids == mat2.write_fact_ids;
+        let same_fact_partition = mat.write_fact_ids == mat2_write_fact_ids;
         if !same_fact_partition {
             coverage.semantic_partition_comparisons.fetch_add(1, Ordering::Relaxed);
         }
-        if !sc.is_core {
+        if mat.installed_edge_count > 0 {
             coverage.graph_restart_and_order_comparisons.fetch_add(1, Ordering::Relaxed);
         }
-        let mut canonical_cache: HashMap<String, String> = HashMap::new();
+        if !sc.retractions.is_empty() {
+            coverage.retraction_restart_and_order_comparisons.fetch_add(1, Ordering::Relaxed);
+        }
         for (i, &scope) in check_scopes.iter().enumerate() {
             let reop_tl = tl(&reopened, None, scope, None, None, "2026-07-01");
-            let base_canon_tl = canonical_timeline_projection(&mat, &base_tls[i], &mut canonical_cache, seed);
-            let reop_canon_tl = canonical_timeline_projection(&mat, &reop_tl, &mut canonical_cache, seed);
+            let mut base_tl_cache = HashMap::new();
+            let base_canon_tl = canonical_timeline_projection(&mat.store, &mat.revoked_revs, &base_tls[i], &mut base_tl_cache, seed);
+            let mut reop_tl_cache = HashMap::new();
+            let reop_canon_tl = canonical_timeline_projection(&reopened, &mat2_revoked_revs, &reop_tl, &mut reop_tl_cache, seed);
             assert_eq!(
                 base_canon_tl, reop_canon_tl,
                 "seed={seed} scope={scope:?}: canonical ingestion-order timeline mismatch\nbase={:?}\nreopened={reop_tl:?}",
                 base_tls[i]
             );
             let reop_df = df(&reopened, "2026-02-01", "2026-07-01", None, scope);
-            let base_canon_df = canonical_diff_projection(&mat, &base_dfs[i], &mut canonical_cache, seed);
-            let reop_canon_df = canonical_diff_projection(&mat, &reop_df, &mut canonical_cache, seed);
+            let mut base_df_cache = HashMap::new();
+            let base_canon_df = canonical_diff_projection(&mat.store, &mat.revoked_revs, &base_dfs[i], &mut base_df_cache, seed);
+            let mut reop_df_cache = HashMap::new();
+            let reop_canon_df = canonical_diff_projection(&reopened, &mat2_revoked_revs, &reop_df, &mut reop_df_cache, seed);
             assert_eq!(
                 base_canon_df, reop_canon_df,
                 "seed={seed} scope={scope:?}: canonical ingestion-order diff mismatch\nbase={:?}\nreopened={reop_df:?}",
@@ -1759,8 +2021,8 @@ fn run_seed_range(total: u64, sample_every: u64, label: &str) -> CoverageSummary
 #[test]
 fn verbs_cross_operation_invariants_ci() {
     let start = Instant::now();
-    run_seed_range(200, 10, "ci");
-    eprintln!("verbs_cross_operation_invariants_ci: 200 seeds passed in {:.2?}", start.elapsed());
+    run_seed_range(500, 10, "ci");
+    eprintln!("verbs_cross_operation_invariants_ci: 500 seeds passed in {:.2?}", start.elapsed());
 }
 
 #[test]

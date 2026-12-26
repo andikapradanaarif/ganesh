@@ -1538,6 +1538,124 @@ fn authority_merge_is_ingestion_order_independent() {
 }
 
 #[test]
+fn scoped_timeline_later_authority_never_rewrites_earlier_winner() {
+    // A March authority increase inside the continuous global Paris reign
+    // must not rewrite January/February dominance. Before March the scoped
+    // Rome assertion (authority 2) beats January Paris (authority 1); only
+    // the March Paris step (authority 5) displaces Rome.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("f14-r-paris-jan", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid_paris_jan, text_paris_jan) = passage(&store, "f14-r-paris-jan");
+    let mut paris_jan = spec("k-f14-paris-jan", "Paris", "single", "2026-01-01", vec![support(&pid_paris_jan, &text_paris_jan, "Alice lives in Paris")]);
+    paris_jan.authority = 1;
+    upsert_fact(&mut store, &paris_jan).unwrap();
+
+    imp(&mut store, entry("f14-r-rome", "b", "alpha", "2026-01-01"), "Alice lives in Rome.");
+    let (pid_rome, text_rome) = passage(&store, "f14-r-rome");
+    let mut rome = spec("k-f14-rome", "Rome", "single", "2026-01-01", vec![support(&pid_rome, &text_rome, "Alice lives in Rome")]);
+    rome.scope = "prod".into();
+    rome.authority = 2;
+    upsert_fact(&mut store, &rome).unwrap();
+
+    imp(&mut store, entry("f14-r-paris-mar", "c", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    let (pid_paris_mar, text_paris_mar) = passage(&store, "f14-r-paris-mar");
+    let mut paris_mar = spec("k-f14-paris-mar", "Paris", "single", "2026-03-01", vec![support(&pid_paris_mar, &text_paris_mar, "Alice lives in Paris")]);
+    paris_mar.authority = 5;
+    upsert_fact(&mut store, &paris_mar).unwrap();
+
+    let feb_now = timeline(&store, &treq("Alice", Some("lives_in"), "prod", None, None, "2026-02-15", 50));
+    let feb_rows: Vec<(&str, &str, Option<&str>, &str)> = feb_now.entries.iter()
+        .map(|e| (e.object.as_str(), e.valid_from.as_str(), e.valid_until.as_deref(), e.status.as_str()))
+        .collect();
+    assert_eq!(feb_rows, vec![("Rome", "2026-01-01", None, "active")],
+        "at February as_of the later authority step is invisible: {feb_now:?}");
+
+    let april = timeline(&store, &treq("Alice", Some("lives_in"), "prod", None, None, "2026-04-01", 50));
+    let rows: Vec<(&str, &str, Option<&str>, &str)> = april.entries.iter()
+        .map(|e| (e.object.as_str(), e.valid_from.as_str(), e.valid_until.as_deref(), e.status.as_str()))
+        .collect();
+    assert_eq!(rows, vec![
+        ("Rome", "2026-01-01", Some("2026-03-01"), "superseded"),
+        ("Paris", "2026-03-01", None, "active"),
+    ], "authority changes only at its own step boundary: {april:?}");
+
+    let revisions_for = |out: &crate::facts::verbs::MemoryTimelineResponse, object: &str| -> Vec<String> {
+        let row = out.entries.iter().find(|e| e.object == object)
+            .unwrap_or_else(|| panic!("{object} row present: {out:?}"));
+        let mut revisions: Vec<String> = row.citations.iter()
+            .map(|token| store.open_citation_for_projects(token, &projects()).unwrap()
+                .unwrap_or_else(|| panic!("emitted citation opens: {token}"))
+                .revision)
+            .collect();
+        revisions.sort();
+        revisions
+    };
+    assert_eq!(revisions_for(&april, "Rome"), vec!["f14-r-rome".to_string()]);
+    assert_eq!(revisions_for(&april, "Paris"), vec!["f14-r-paris-mar".to_string()]);
+
+    let february_window = timeline(&store, &treq(
+        "Alice", Some("lives_in"), "prod", Some("2026-02-01"), Some("2026-02-28"), "2026-04-01", 50,
+    ));
+    let window_rows: Vec<(&str, &str)> = february_window.entries.iter()
+        .map(|e| (e.object.as_str(), e.status.as_str()))
+        .collect();
+    assert_eq!(window_rows, vec![("Rome", "superseded")],
+        "the February-only window never exposes the later Paris winner: {february_window:?}");
+    assert!(!february_window.entries.iter().flat_map(|e| e.citations.iter()).any(|token| {
+        store.open_citation_for_projects(token, &projects()).unwrap().is_some_and(|opened| opened.revision == "f14-r-paris-mar")
+    }), "the March citation never leaks into February: {february_window:?}");
+
+    let d = diff(&store, &dreq("2026-02-15", "2026-04-01", Some("Alice"), Some("lives_in"), "prod", 50));
+    assert_eq!(d.updated.len(), 1, "one Rome -> Paris transition: {d:?}");
+    assert_eq!(d.updated[0].before.len(), 1);
+    assert_eq!(d.updated[0].after.len(), 1);
+    assert_eq!(d.updated[0].before[0].object, "Rome");
+    assert_eq!(d.updated[0].after[0].object, "Paris");
+}
+
+#[test]
+fn scoped_timeline_same_winner_authority_steps_coalesce() {
+    // The internal authority-step split is dominance plumbing, not user-visible
+    // fragmentation: when the same fact/scope wins before and after the step,
+    // scoped timeline emits one continuous reign carrying both pieces of evidence.
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("f14c-r-paris-jan", "a", "alpha", "2026-01-01"), "Alice lives in Paris.");
+    let (pid_paris_jan, text_paris_jan) = passage(&store, "f14c-r-paris-jan");
+    let mut paris_jan = spec("k-f14c-paris-jan", "Paris", "single", "2026-01-01", vec![support(&pid_paris_jan, &text_paris_jan, "Alice lives in Paris")]);
+    paris_jan.authority = 1;
+    upsert_fact(&mut store, &paris_jan).unwrap();
+
+    imp(&mut store, entry("f14c-r-rome", "b", "alpha", "2026-01-01"), "Alice lives in Rome.");
+    let (pid_rome, text_rome) = passage(&store, "f14c-r-rome");
+    let mut rome = spec("k-f14c-rome", "Rome", "single", "2026-01-01", vec![support(&pid_rome, &text_rome, "Alice lives in Rome")]);
+    rome.scope = "prod".into();
+    rome.authority = 0;
+    upsert_fact(&mut store, &rome).unwrap();
+
+    imp(&mut store, entry("f14c-r-paris-mar", "c", "alpha", "2026-03-01"), "Alice lives in Paris.");
+    let (pid_paris_mar, text_paris_mar) = passage(&store, "f14c-r-paris-mar");
+    let mut paris_mar = spec("k-f14c-paris-mar", "Paris", "single", "2026-03-01", vec![support(&pid_paris_mar, &text_paris_mar, "Alice lives in Paris")]);
+    paris_mar.authority = 5;
+    upsert_fact(&mut store, &paris_mar).unwrap();
+
+    let out = timeline(&store, &treq("Alice", Some("lives_in"), "prod", None, None, "2026-04-01", 50));
+    let rows: Vec<(&str, &str, Option<&str>, &str)> = out.entries.iter()
+        .map(|e| (e.object.as_str(), e.valid_from.as_str(), e.valid_until.as_deref(), e.status.as_str()))
+        .collect();
+    assert_eq!(rows, vec![("Paris", "2026-01-01", None, "active")],
+        "same-winner authority steps coalesce into one continuous reign: {out:?}");
+    let paris = &out.entries[0];
+    let mut revisions: Vec<String> = paris.citations.iter()
+        .map(|token| store.open_citation_for_projects(token, &projects()).unwrap()
+            .unwrap_or_else(|| panic!("emitted citation opens: {token}"))
+            .revision)
+        .collect();
+    revisions.sort();
+    assert_eq!(revisions, vec!["f14c-r-paris-jan".to_string(), "f14c-r-paris-mar".to_string()],
+        "the continuous winner carries both January and March evidence: {paris:?}");
+}
+
+#[test]
 fn scoped_conflict_degrades_dependents_inside_edge_fixpoint() {
     // Case-variant scoped winners Paris/prod and Rome/PROD tie exactly. The
     // conflict is scoped-overlay truth, so it must be visible INSIDE edge

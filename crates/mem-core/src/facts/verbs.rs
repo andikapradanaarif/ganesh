@@ -161,10 +161,73 @@ struct SingletonIntervalCandidate {
     entry: TimelineEntry,
     valid_from_epoch: i64,
     valid_until_epoch: Option<i64>,
+    /// Valid-time onset of the continuous truth reign this candidate belongs
+    /// to. Dominance uses this rather than an authority-step boundary, exactly
+    /// matching `truth::dominance_key` at every point inside the reign.
+    dominance_epoch: i64,
+    /// Opening epoch of the continuous truth reign, used only as the bounded
+    /// citation-evidence fallback when a resumed segment has no assertion at
+    /// its own clipping boundary.
+    reign_start_epoch: i64,
     authority: i64,
     object_key: String,
     exact_scope: bool,
     status_kind: &'static str,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn singleton_interval_candidate(
+    mut entry: TimelineEntry,
+    valid_from: String,
+    valid_from_epoch: i64,
+    valid_until: Option<String>,
+    valid_until_epoch: Option<i64>,
+    dominance_epoch: i64,
+    reign_start_epoch: i64,
+    authority: i64,
+    object_key: String,
+    exact_scope: bool,
+    status_kind: &'static str,
+) -> SingletonIntervalCandidate {
+    entry.valid_from = valid_from;
+    entry.valid_until = valid_until;
+    SingletonIntervalCandidate {
+        entry,
+        valid_from_epoch,
+        valid_until_epoch,
+        dominance_epoch,
+        reign_start_epoch,
+        authority,
+        object_key,
+        exact_scope,
+        status_kind,
+    }
+}
+
+/// Rejoin adjacent authority sub-steps of one continuous reign for direct
+/// lane emission. Scoped reads deliberately keep the sub-steps until
+/// `merge_scoped_slot_candidates` can evaluate their pointwise dominance.
+fn coalesce_direct_step_candidates(
+    candidates: Vec<SingletonIntervalCandidate>,
+) -> Vec<SingletonIntervalCandidate> {
+    let mut out: Vec<SingletonIntervalCandidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if let Some(previous) = out.last_mut() {
+            if previous.entry.fact_id == candidate.entry.fact_id
+                && previous.entry.scope == candidate.entry.scope
+                && previous.reign_start_epoch == candidate.reign_start_epoch
+                && previous.dominance_epoch == candidate.dominance_epoch
+                && previous.valid_until_epoch == Some(candidate.valid_from_epoch)
+            {
+                previous.valid_until_epoch = candidate.valid_until_epoch;
+                previous.entry.valid_until = candidate.entry.valid_until.clone();
+                previous.authority = candidate.authority;
+                continue;
+            }
+        }
+        out.push(candidate);
+    }
+    out
 }
 
 fn candidate_active_at(candidate: &SingletonIntervalCandidate, epoch: i64) -> bool {
@@ -251,7 +314,7 @@ fn merge_scoped_slot_candidates(
         }
         let dominance = |index: usize| {
             let candidate = &candidates[index];
-            (candidate.valid_from_epoch, candidate.authority, u8::from(candidate.exact_scope))
+            (candidate.dominance_epoch, candidate.authority, u8::from(candidate.exact_scope))
         };
         let best = active.iter().map(|&index| dominance(index)).max().expect("active segment");
         let mut winners: Vec<usize> = active
@@ -268,9 +331,15 @@ fn merge_scoped_slot_candidates(
         if let Some(previous) = segments.last_mut() {
             if previous.winners.len() == 1
                 && winners.len() == 1
-                && previous.winners[0] == winners[0]
                 && previous.end == Some(start)
+                && candidates[previous.winners[0]].entry.fact_id == candidates[winners[0]].entry.fact_id
+                && candidates[previous.winners[0]].entry.scope == candidates[winners[0]].entry.scope
             {
+                // Use the latest sub-step as the representative of the
+                // coalesced continuous winner. The emitted valid_from still
+                // comes from the segment opening, but future closure/status
+                // must come from the step that actually reaches as_of.
+                previous.winners[0] = winners[0];
                 previous.end = end;
                 previous.conflicted |= conflicted;
                 continue;
@@ -319,7 +388,7 @@ fn merge_scoped_slot_candidates(
                 entry.status = "superseded".to_string();
                 segment.end
             };
-            out.push((segment.start, end_epoch, candidate.valid_from_epoch, entry));
+            out.push((segment.start, end_epoch, candidate.reign_start_epoch, entry));
         }
     }
     out
@@ -607,21 +676,39 @@ impl MemoryTimelineSnapshot {
                         if reign.valid_until_epoch == Some(reign.valid_from_epoch) {
                             continue;
                         }
-                        candidates.push(SingletonIntervalCandidate {
-                            entry: make_entry(
-                                "superseded".to_string(),
-                                reign.valid_from.clone(),
-                                reign.valid_until.clone(),
-                                reign.predecessor.clone(),
-                                Vec::new(),
-                            ),
-                            valid_from_epoch: reign.valid_from_epoch,
-                            valid_until_epoch: reign.valid_until_epoch,
-                            authority: reign.authority,
-                            object_key: object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
-                            exact_scope: !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope),
-                            status_kind: "superseded",
-                        });
+                        let object_key = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
+                        let exact_scope = !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope);
+                        let steps = if reign.authority_steps.is_empty() {
+                            vec![(reign.valid_from.clone(), reign.valid_from_epoch, reign.authority)]
+                        } else {
+                            reign.authority_steps.clone()
+                        };
+                        for (step_index, (step_from, step_from_epoch, step_authority)) in steps.iter().enumerate() {
+                            let (step_until, step_until_epoch) = if step_index + 1 < steps.len() {
+                                (Some(steps[step_index + 1].0.clone()), Some(steps[step_index + 1].1))
+                            } else {
+                                (reign.valid_until.clone(), reign.valid_until_epoch)
+                            };
+                            candidates.push(singleton_interval_candidate(
+                                make_entry(
+                                    "superseded".to_string(),
+                                    step_from.clone(),
+                                    step_until.clone(),
+                                    reign.predecessor.clone(),
+                                    Vec::new(),
+                                ),
+                                step_from.clone(),
+                                *step_from_epoch,
+                                step_until,
+                                step_until_epoch,
+                                reign.valid_from_epoch,
+                                reign.valid_from_epoch,
+                                *step_authority,
+                                object_key.clone(),
+                                exact_scope,
+                                "superseded",
+                            ));
+                        }
                     }
                 }
                 let collapsed = fact.valid_until_epoch == Some(fact.valid_from_epoch);
@@ -630,21 +717,41 @@ impl MemoryTimelineSnapshot {
                         Some(recomputed) => recomputed.clone(),
                         None => fact.supersedes_fact_id.clone(),
                     };
-                    candidates.push(SingletonIntervalCandidate {
-                        entry: make_entry(
-                            fact.status.clone(),
-                            fact.valid_from.clone(),
-                            fact.valid_until.clone(),
-                            supersedes_fact_id,
-                            Vec::new(),
-                        ),
-                        valid_from_epoch: fact.valid_from_epoch,
-                        valid_until_epoch: fact.valid_until_epoch,
-                        authority: fact.authority,
-                        object_key: object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text),
-                        exact_scope: !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope),
-                        status_kind: if fact.status == "conflicted" { "conflicted" } else { "active" },
-                    });
+                    let object_key = object_identity_key(fact.object_entity_id.as_deref(), &fact.object_text);
+                    let exact_scope = !fact.scope.is_empty() && fact.scope.eq_ignore_ascii_case(&self.scope);
+                    let status_kind = if fact.status == "conflicted" { "conflicted" } else { "active" };
+                    let steps = truth
+                        .singleton_active_authority_steps
+                        .get(&fact.fact_id)
+                        .filter(|steps| !steps.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| vec![(fact.valid_from.clone(), fact.valid_from_epoch, fact.authority)]);
+                    for (step_index, (step_from, step_from_epoch, step_authority)) in steps.iter().enumerate() {
+                        let (step_until, step_until_epoch) = if step_index + 1 < steps.len() {
+                            (Some(steps[step_index + 1].0.clone()), Some(steps[step_index + 1].1))
+                        } else {
+                            (fact.valid_until.clone(), fact.valid_until_epoch)
+                        };
+                        candidates.push(singleton_interval_candidate(
+                            make_entry(
+                                fact.status.clone(),
+                                step_from.clone(),
+                                step_until.clone(),
+                                supersedes_fact_id.clone(),
+                                Vec::new(),
+                            ),
+                            step_from.clone(),
+                            *step_from_epoch,
+                            step_until,
+                            step_until_epoch,
+                            fact.valid_from_epoch,
+                            fact.valid_from_epoch,
+                            *step_authority,
+                            object_key.clone(),
+                            exact_scope,
+                            status_kind,
+                        ));
+                    }
                 }
                 if !candidates.is_empty() {
                     singleton_slots
@@ -690,17 +797,16 @@ impl MemoryTimelineSnapshot {
         }
 
         for (_slot, candidates) in singleton_slots {
-            let distinct_scopes: HashSet<&str> = candidates.iter().map(|candidate| candidate.entry.scope.as_str()).collect();
-            let finalized: Vec<(i64, Option<i64>, i64, TimelineEntry)> = if self.scope.is_empty() || distinct_scopes.len() <= 1 {
-                candidates
+            let finalized: Vec<(i64, Option<i64>, i64, TimelineEntry)> = if self.scope.is_empty() {
+                coalesce_direct_step_candidates(candidates)
                     .into_iter()
                     .filter(|candidate| candidate.valid_until_epoch != Some(candidate.valid_from_epoch))
-                    .map(|candidate| (candidate.valid_from_epoch, candidate.valid_until_epoch, candidate.valid_from_epoch, candidate.entry))
+                    .map(|candidate| (candidate.valid_from_epoch, candidate.valid_until_epoch, candidate.reign_start_epoch, candidate.entry))
                     .collect()
             } else {
                 merge_scoped_slot_candidates(&candidates, self.as_of_epoch)
             };
-            for (start_epoch, end_epoch, citation_start_epoch, mut entry) in finalized {
+            for (start_epoch, end_epoch, reign_start_epoch, mut entry) in finalized {
                 if end_epoch == Some(start_epoch) {
                     continue;
                 }
@@ -714,9 +820,20 @@ impl MemoryTimelineSnapshot {
                     &self.sql,
                     &backing_refs,
                     self.as_of_epoch,
-                    Some((citation_start_epoch.min(start_epoch), end_epoch)),
+                    Some((start_epoch, end_epoch)),
                     |rev| self.eligible.contains_key(rev) && self.openable_revisions.contains(rev),
                 );
+                let backing = if backing.is_empty() && reign_start_epoch < start_epoch {
+                    truth::complete_openable_backing(
+                        &self.sql,
+                        &backing_refs,
+                        self.as_of_epoch,
+                        Some((reign_start_epoch, end_epoch)),
+                        |rev| self.eligible.contains_key(rev) && self.openable_revisions.contains(rev),
+                    )
+                } else {
+                    backing
+                };
                 let citations = citations_from_backing(&backing);
                 if citations.is_empty() {
                     continue;
