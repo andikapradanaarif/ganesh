@@ -300,6 +300,7 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::Rerank
             "tokenizer.json".to_string(),
             manifest.weights_file.clone(),
         ];
+        let external_set: std::collections::HashSet<String> = external_files.iter().cloned().collect();
         files.extend(external_files);
         if manifest_present {
             files.push("mem_model.json".to_string());
@@ -308,6 +309,9 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::Rerank
         for name in &files {
             let path = std::path::Path::new(dir).join(name);
             if !path.is_file() {
+                if external_set.contains(name) {
+                    return "error".to_string();
+                }
                 continue;
             }
             any = true;

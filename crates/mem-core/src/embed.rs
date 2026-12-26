@@ -104,6 +104,9 @@ pub struct LocalEmbedder {
     /// certification performs zero post-load disk reads (and zero repeated
     /// 34 MB hashing) — this digest IS the load-time measurement.
     weights_digest: String,
+    /// Whether the loaded model references external ONNX tensor data files.
+    /// Captured at load time so `status_summary()` stays zero-disk-read.
+    has_external_data: bool,
 }
 
 static MODEL: OnceLock<Option<LocalEmbedder>> = OnceLock::new();
@@ -148,10 +151,14 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
     if !std::path::Path::new(&weights).exists() {
         return None;
     }
-    if let Err(e) = crate::model_manifest::verify_external_data_files(dir, &manifest.weights_file) {
-        eprintln!("embedder external data invalid — refusing to load model: {e}");
-        return None;
-    }
+    let external_files = match crate::model_manifest::verify_external_data_files(dir, &manifest.weights_file) {
+        Ok(ext) => ext,
+        Err(e) => {
+            eprintln!("embedder external data invalid — refusing to load model: {e}");
+            return None;
+        }
+    };
+    let has_external_data = !external_files.is_empty();
     let session = Session::builder().ok()?
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(mem_brand::env_var("ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
@@ -191,6 +198,7 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
         manifest_present,
         weights_path,
         weights_digest,
+        has_external_data,
     };
     // Prefix headroom proof: a doc/query prefix that swallows the token
     // budget leaves no room for real content — every input would collapse
@@ -845,17 +853,25 @@ pub fn local_model_hash_for_dir(dir: &str) -> String {
     // sorted only when non-empty so frozen single-file directories keep
     // their exact legacy hash bit-for-bit.
     let weights_path = std::path::Path::new(dir).join(&weights);
-    if weights_path.is_file() {
+    let external_set: std::collections::HashSet<String> = if weights_path.is_file() {
         match crate::model_manifest::onnx_external_data_files(&weights_path) {
-            Ok(ext) => files.extend(ext),
+            Ok(ext) => {
+                files.extend(ext.iter().cloned());
+                ext.into_iter().collect()
+            }
             Err(_) => return "error".to_string(),
         }
-    }
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut h = sha2::Sha256::new();
     let mut any = false;
     for name in &files {
         let path = std::path::Path::new(dir).join(name);
         if !path.is_file() {
+            if external_set.contains(name) {
+                return "error".to_string();
+            }
             continue;
         }
         any = true;
@@ -974,7 +990,12 @@ pub fn status_summary() -> String {
         } else {
             String::new()
         };
-        return format!("embedder: active (model {weights} int8-onnx, sha256 {digest}{suffix})");
+        let bundle_suffix = if e.has_external_data {
+            format!(", bundle {}", e.bundle_hash)
+        } else {
+            String::new()
+        };
+        return format!("embedder: active (model {weights} int8-onnx, sha256 {digest}{bundle_suffix}{suffix})");
     }
     let weights_file = crate::model_manifest::load_embedder_manifest(&dir)
         .ok()

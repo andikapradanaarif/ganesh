@@ -30,7 +30,6 @@ pub struct LocalQaVerifier {
     /// Immutable load-time certification material — zero post-load disk reads.
     bundle_hash: String,
     weights_path: String,
-    weights_digest: String,
     manifest_present: bool,
 }
 
@@ -85,7 +84,13 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::QaMani
     let qa_env_unans = mem_brand::env_var("QA_UNANSWERABLE_THRESHOLD").ok();
     let qa_env_margin = mem_brand::env_var("SUPPORTED_MARGIN").ok();
     let qa_env_hard = mem_brand::env_var("QA_HARD_ABSTAIN").ok();
-    let env_set = qa_env_unans.is_some() || qa_env_margin.is_some() || qa_env_hard.is_some();
+    let qa_env_early = mem_brand::env_var("QA_EARLY_EXIT").ok();
+    let qa_env_early_margin = mem_brand::env_var("QA_EARLY_EXIT_MARGIN").ok();
+    let env_set = qa_env_unans.is_some()
+        || qa_env_margin.is_some()
+        || qa_env_hard.is_some()
+        || qa_env_early.is_some()
+        || qa_env_early_margin.is_some();
     if !manifest_present && external_files.is_empty() && !env_set {
         return sha256_prefix(&format!("{dir}/{}", manifest.weights_file));
     }
@@ -96,6 +101,7 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::QaMani
         "tokenizer.json".to_string(),
         manifest.weights_file.clone(),
     ];
+    let external_set: std::collections::HashSet<String> = external_files.iter().cloned().collect();
     files.extend(external_files);
     if manifest_present {
         files.push("mem_model.json".to_string());
@@ -104,6 +110,9 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::QaMani
     for name in &files {
         let path = std::path::Path::new(dir).join(name);
         if !path.is_file() {
+            if external_set.contains(name) {
+                return "error".to_string();
+            }
             continue;
         }
         any = true;
@@ -121,6 +130,10 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::QaMani
     h.update(qa_env_margin.unwrap_or_default().as_bytes());
     h.update(b"\0qa_hard_abstain\0");
     h.update(qa_env_hard.unwrap_or_default().as_bytes());
+    h.update(b"\0qa_early_exit\0");
+    h.update(qa_env_early.unwrap_or_default().as_bytes());
+    h.update(b"\0qa_early_exit_margin\0");
+    h.update(qa_env_early_margin.unwrap_or_default().as_bytes());
     format!("{:x}", h.finalize())[..12].to_string()
 }
 
@@ -286,7 +299,6 @@ pub fn load_from_dir(dir: &str) -> Option<LocalQaVerifier> {
     };
     let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
     let bundle_hash = artifact_hash_for_dir(dir, &manifest);
-    let weights_digest = sha256_prefix(&weights);
     let instance = LocalQaVerifier {
         session: Mutex::new(session),
         tokenizer,
@@ -296,7 +308,6 @@ pub fn load_from_dir(dir: &str) -> Option<LocalQaVerifier> {
         manifest,
         bundle_hash,
         weights_path: weights,
-        weights_digest,
         manifest_present,
     };
     if let Err(e) = instance.smoke_test() {
@@ -367,7 +378,7 @@ impl LocalQaVerifier {
         };
         format!(
             "qa-verifier: active (model {} int8-onnx, sha256 {}{})",
-            self.weights_path, self.weights_digest, suffix
+            self.weights_path, self.bundle_hash, suffix
         )
     }
 }
@@ -416,25 +427,30 @@ impl crate::models::QaVerifier for LocalQaVerifier {
 /// windows run: window 0 always, then the windows with the largest query-term
 /// overlap. This replaces blind front-truncation, which silently discarded
 /// evidence past word 384 (the acc-xfer-v6 q06 root cause).
-/// Compute the scoring windows for one passage: a single full-passage window
-/// when short, otherwise up to MAX_WINDOWS 300-word windows (stride 150) with
-/// window 0 first and the rest ordered by descending query-term overlap.
-fn windows_for(question: &str, passage: &str) -> Vec<String> {
-    const WIN: usize = 300;
-    const STRIDE: usize = 150;
+/// Compute the scoring windows for one passage: keeps exact frozen
+/// `WIN=300, STRIDE=150` when `passage_max_words == 384`; otherwise uses
+/// `win = passage_max_words`, `stride = (win / 2).max(1)` so small-budget
+/// models never leave blind gaps and long-context models unlock wider windows.
+fn windows_for(question: &str, passage: &str, passage_max_words: usize) -> Vec<String> {
+    let (win, stride) = if passage_max_words == 384 {
+        (300usize, 150usize)
+    } else {
+        let w = passage_max_words.max(1);
+        (w, (w / 2).max(1))
+    };
     const MAX_WINDOWS: usize = 4;
     let words: Vec<&str> = passage.split_whitespace().collect();
-    if words.len() <= WIN {
+    if words.len() <= win {
         return vec![passage.to_string()];
     }
     let mut starts: Vec<usize> = Vec::new();
     let mut s = 0usize;
     loop {
         starts.push(s);
-        if s + WIN >= words.len() {
+        if s + win >= words.len() {
             break;
         }
-        s += STRIDE;
+        s += stride;
         if starts.len() > 64 {
             break;
         }
@@ -446,7 +462,7 @@ fn windows_for(question: &str, passage: &str) -> Vec<String> {
         .map(|w| w.to_string())
         .collect();
     let overlap = |start: usize| -> usize {
-        let end = (start + WIN).min(words.len());
+        let end = (start + win).min(words.len());
         let mut seen = std::collections::BTreeSet::new();
         let mut n = 0;
         for w in &words[start..end] {
@@ -464,7 +480,7 @@ fn windows_for(question: &str, passage: &str) -> Vec<String> {
     order.truncate(MAX_WINDOWS);
     order.iter()
         .map(|&start| {
-            let end = (start + WIN).min(words.len());
+            let end = (start + win).min(words.len());
             words[start..end].join(" ")
         })
         .collect()
@@ -474,9 +490,90 @@ fn score_with(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Result
     score_with_cap(m, question, passage, usize::MAX)
 }
 
+/// Token-budget-aware sliding windows for non-default QA manifests: measures
+/// the encoded question length, reserves 4 special-token slots, and slices the
+/// passage into overlapping token windows of size `avail_tokens` (stride
+/// `avail_tokens / 2`), bounded by `passage_max_words` and `MAX_WINDOWS = 4`
+/// (window 0 plus top query-term-overlap windows).
+fn token_windows_for(m: &LocalQaVerifier, question: &str, passage: &str) -> Vec<String> {
+    const MAX_WINDOWS: usize = 4;
+    let q_trunc: String = question
+        .split_whitespace()
+        .take(m.manifest.question_max_words)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let q_tokens = m
+        .tokenizer
+        .encode(q_trunc.as_str(), false)
+        .map(|e| e.get_ids().len())
+        .unwrap_or(0);
+    let win = m.manifest.max_seq_len.saturating_sub(q_tokens + 4).max(8);
+    let stride = (win / 2).max(1);
+    let Ok(p_enc) = m.tokenizer.encode(passage, false) else {
+        return windows_for(question, passage, m.manifest.passage_max_words);
+    };
+    let ids = p_enc.get_ids();
+    if ids.len() <= win {
+        let clipped: String = passage
+            .split_whitespace()
+            .take(m.manifest.passage_max_words)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return vec![clipped];
+    }
+    let mut starts: Vec<usize> = Vec::new();
+    let mut s = 0usize;
+    loop {
+        starts.push(s);
+        if s + win >= ids.len() {
+            break;
+        }
+        s += stride;
+        if starts.len() > 128 {
+            break;
+        }
+    }
+    let qterms: std::collections::BTreeSet<String> = question
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect();
+    let decode_slice = |start: usize| -> String {
+        let end = (start + win).min(ids.len());
+        let text = m.tokenizer.decode(&ids[start..end], true).unwrap_or_default();
+        text.split_whitespace()
+            .take(m.manifest.passage_max_words)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let candidates: Vec<String> = starts.iter().map(|&st| decode_slice(st)).collect();
+    let overlap = |text: &str| -> usize {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut n = 0usize;
+        for tok in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+            if !tok.is_empty() && qterms.contains(tok) && seen.insert(tok.to_string()) {
+                n += 1;
+            }
+        }
+        n
+    };
+    let mut rest: Vec<usize> = (1..candidates.len()).collect();
+    rest.sort_by_key(|&idx| std::cmp::Reverse(overlap(&candidates[idx])));
+    let mut order: Vec<usize> = vec![0];
+    order.extend(rest);
+    order.truncate(MAX_WINDOWS);
+    order.into_iter().map(|idx| candidates[idx].clone()).collect()
+}
+
 fn score_with_cap(m: &LocalQaVerifier, question: &str, passage: &str, cap: usize) -> ort::Result<QaVerdict> {
+    let windows = if m.manifest.max_seq_len == 512 && m.manifest.passage_max_words == 384 {
+        windows_for(question, passage, m.manifest.passage_max_words)
+    } else {
+        token_windows_for(m, question, passage)
+    };
     let mut best: Option<QaVerdict> = None;
-    for window_text in windows_for(question, passage).into_iter().take(cap) {
+    for window_text in windows.into_iter().take(cap) {
         let v = score_window(m, question, &window_text)?;
         let better = best.as_ref().map(|b| v.margin > b.margin).unwrap_or(true);
         if better {
@@ -780,12 +877,149 @@ Webb's primary mirror consists of 18 hexagonal mirror segments made of gold-plat
         }
         let has_env = mem_brand::env_var("QA_UNANSWERABLE_THRESHOLD").is_ok()
             || mem_brand::env_var("SUPPORTED_MARGIN").is_ok()
-            || mem_brand::env_var("QA_HARD_ABSTAIN").is_ok();
+            || mem_brand::env_var("QA_HARD_ABSTAIN").is_ok()
+            || mem_brand::env_var("QA_EARLY_EXIT").is_ok()
+            || mem_brand::env_var("QA_EARLY_EXIT_MARGIN").is_ok();
         if has_env {
             return;
         }
         let expected = super::sha256_prefix(&weights);
         let actual = super::artifact_hash_for_dir(&dir_str, &crate::model_manifest::QaManifest::default());
         assert_eq!(actual, expected, "frozen QA dir without manifest/external data keeps bit-identical legacy hash");
+    }
+
+    #[test]
+    fn qa_status_summary_reflects_calibration_changes() {
+        let dir_str = super::model_dir();
+        if !std::path::Path::new(&format!("{dir_str}/model-int8.onnx")).exists() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for f in ["model-int8.onnx", "tokenizer.json", "config.json"] {
+            let src = format!("{dir_str}/{f}");
+            let dst = tmp.path().join(f);
+            if std::os::unix::fs::symlink(&src, &dst).is_err() {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
+        std::fs::write(
+            tmp.path().join("mem_model.json"),
+            r#"{"calibration":{"supported_margin":0.5}}"#,
+        )
+        .unwrap();
+        let s1 = super::status_summary_for_dir(tmp.path().to_str().unwrap());
+        std::fs::write(
+            tmp.path().join("mem_model.json"),
+            r#"{"calibration":{"supported_margin":1.25}}"#,
+        )
+        .unwrap();
+        let s2 = super::status_summary_for_dir(tmp.path().to_str().unwrap());
+        assert!(!s1.contains("absent"), "s1 loaded: {s1}");
+        assert!(!s2.contains("absent"), "s2 loaded: {s2}");
+        assert_ne!(s1, s2, "QA status line must emit bundle_hash reflecting calibration edits");
+    }
+
+    #[test]
+    fn windows_for_respects_small_and_large_passage_max_words() {
+        // passage_max_words = 100: zero blind gap around word 120.
+        let mut words: Vec<String> = (0..180).map(|i| format!("w{i}")).collect();
+        words[120] = "needle".to_string();
+        let text = words.join(" ");
+        let wins = super::windows_for("needle", &text, 100);
+        assert!(wins.len() >= 2, "must slide with win=100, stride=50");
+        assert!(
+            wins.iter().any(|w| w.contains("needle")),
+            "small-budget windows must cover word 120 with zero blind gap"
+        );
+        assert!(wins.iter().all(|w| w.split_whitespace().count() <= 100));
+
+        // passage_max_words = 500: single pass up to 500 words, wider windows above.
+        let text450 = (0..450).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" ");
+        let wins450 = super::windows_for("t400", &text450, 500);
+        assert_eq!(wins450.len(), 1, "450 words fits in a single 500-word window");
+        assert_eq!(wins450[0].split_whitespace().count(), 450);
+
+        let text700 = (0..700).map(|i| format!("u{i}")).collect::<Vec<_>>().join(" ");
+        let wins700 = super::windows_for("u600", &text700, 500);
+        assert!(wins700.iter().any(|w| w.contains("u600")));
+        assert!(wins700[0].split_whitespace().count() == 500);
+
+        // Frozen 384 default keeps exact WIN=300, STRIDE=150 behavior.
+        let wins384 = super::windows_for("u350", &text700, 384);
+        assert_eq!(wins384[0].split_whitespace().count(), 300);
+    }
+
+    #[test]
+    fn missing_external_data_returns_error_across_all_hash_helpers() {
+        let mut entry = Vec::new();
+        entry.push((1u8 << 3) | 2);
+        entry.push(8);
+        entry.extend_from_slice(b"location");
+        entry.push((2u8 << 3) | 2);
+        entry.push(7);
+        entry.extend_from_slice(b"ext.bin");
+        let mut tensor = Vec::new();
+        tensor.push((13u8 << 3) | 2);
+        tensor.push(entry.len() as u8);
+        tensor.extend_from_slice(&entry);
+        tensor.push(14u8 << 3);
+        tensor.push(1);
+        let mut graph = Vec::new();
+        graph.push((5u8 << 3) | 2);
+        graph.push(tensor.len() as u8);
+        graph.extend_from_slice(&tensor);
+        let mut model = Vec::new();
+        model.push((7u8 << 3) | 2);
+        model.push(graph.len() as u8);
+        model.extend_from_slice(&graph);
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("model-int8.onnx"), &model).unwrap();
+        std::fs::write(tmp.path().join("config.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join("tokenizer.json"), "{}").unwrap();
+        let d = tmp.path().to_str().unwrap();
+
+        assert_eq!(crate::embed::local_model_hash_for_dir(d), "error");
+        assert_eq!(
+            crate::rerank::artifact_hash_for_dir(d, &crate::model_manifest::RerankerManifest::default()),
+            "error"
+        );
+        assert_eq!(
+            super::artifact_hash_for_dir(d, &crate::model_manifest::QaManifest::default()),
+            "error"
+        );
+    }
+
+    #[test]
+    fn token_aware_windows_extract_answer_under_max_seq_len_64() {
+        let dir_str = super::model_dir();
+        if !std::path::Path::new(&format!("{dir_str}/model-int8.onnx")).exists() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for f in ["model-int8.onnx", "tokenizer.json", "config.json"] {
+            let src = format!("{dir_str}/{f}");
+            let dst = tmp.path().join(f);
+            if std::os::unix::fs::symlink(&src, &dst).is_err() {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
+        std::fs::write(tmp.path().join("mem_model.json"), r#"{"max_seq_len":64}"#).unwrap();
+        let qa = super::load_from_dir(tmp.path().to_str().unwrap())
+            .expect("max_seq_len=64 QA model loads cleanly");
+        let filler = "background note about unrelated workshop supplies ".repeat(14);
+        let passage = format!(
+            "{filler}Curiosity was launched from Cape Canaveral on November 26, 2011."
+        );
+        assert!(passage.split_whitespace().count() >= 80);
+        let v = crate::models::QaVerifier::verify_pair(&qa, "When was Curiosity launched?", &passage)
+            .expect("QA verdict succeeds");
+        assert!(v.margin > 0.0, "expected positive margin, got {}", v.margin);
+        let span_lc = v.span.to_ascii_lowercase();
+        assert!(
+            span_lc.contains("november") && span_lc.contains("26") && span_lc.contains("2011"),
+            "expected November 26, 2011 extracted despite max_seq_len=64, got {:?}",
+            v.span
+        );
     }
 }

@@ -100,6 +100,34 @@ pub fn test_set_revision_author(store: &Store, revision: &str, author: &str) {
         .expect("fixture author rewrite must succeed");
 }
 
+/// Mutate a fact's stored tags directly for stale-digest migration tests.
+#[doc(hidden)]
+pub fn test_set_fact_tags(store: &Store, fact_id: &str, tags: &str) {
+    let affected = store
+        .conn
+        .execute("UPDATE facts SET tags = ?1 WHERE fact_id = ?2", params![tags, fact_id])
+        .expect("fixture fact tag rewrite must succeed");
+    assert_eq!(affected, 1, "fixture fact tag rewrite must match one row");
+}
+
+/// Set one `kv_meta` key directly for partial-watermark migration tests.
+#[doc(hidden)]
+pub fn test_set_kv_meta(store: &Store, key: &str, value: &str) {
+    store
+        .conn
+        .execute("INSERT OR REPLACE INTO kv_meta (key, value) VALUES (?1, ?2)", params![key, value])
+        .expect("fixture kv_meta set must succeed");
+}
+
+/// Delete one `kv_meta` key directly for partial-watermark migration tests.
+#[doc(hidden)]
+pub fn test_delete_kv_meta(store: &Store, key: &str) {
+    store
+        .conn
+        .execute("DELETE FROM kv_meta WHERE key = ?1", params![key])
+        .expect("fixture kv_meta delete must succeed");
+}
+
 /// Readback of every embedding row as (passage_id, f32 vector) for the
 /// Locate the passage containing `needle` inside one revision — benchmark
 /// Install a failing trigger simulating an interrupted/corrupted write at the

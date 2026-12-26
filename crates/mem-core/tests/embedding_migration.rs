@@ -5,13 +5,23 @@
 
 use mem_core::citation::sha256_hex;
 use mem_core::facts::{profile::build_entity_profiles, query::search_facts, upsert_fact, FactSupportInput, FactWriteSpec};
-use mem_core::models::Embedder;
+use mem_core::model_manifest::QaCalibration;
+use mem_core::models::{Embedder, QaVerifier};
+use mem_core::qa_verify::QaVerdict;
+use mem_core::search::{search, search_full, RetrievalConfig};
 use mem_core::store::{
-    embedding_row_count, kv_meta_get, test_dense_matrix_is_some,
-    test_migrate_embeddings_interrupt_after, EmbeddingSpaceStatus, Store, StoreError,
+    embedding_row_count, kv_meta_get, test_delete_kv_meta, test_dense_matrix_is_some,
+    test_migrate_embeddings_interrupt_after, test_set_fact_tags, test_set_kv_meta,
+    test_set_revision_author, test_truncate_first_embedding, EmbeddingSpaceStatus, Store,
+    StoreError,
 };
 use mem_core::types::ManifestEntry;
 use std::sync::{Arc, Mutex};
+
+fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 struct MockEmbedder {
     id: String,
@@ -162,6 +172,7 @@ fn populate(store: &mut Store, n_revs: usize) {
 
 #[test]
 fn mp7_migration_resume_rollback_cutover_and_mixed_space_guards() {
+    let _lock = test_lock();
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("mig.db");
 
@@ -249,6 +260,21 @@ fn mp7_migration_resume_rollback_cutover_and_mixed_space_guards() {
             0,
             "fact search and profile ranking must not embed queries against a foreign-certified space"
         );
+        // Passage search uses active-model intent centroids in its own space,
+        // while dense_matrix() above guarantees zero foreign-space dot products.
+        let psearch = search_full(
+            &store,
+            "harbor district 5",
+            &["alpha".to_string()],
+            "2026-02-01",
+            3,
+            "",
+            &RetrievalConfig::default(),
+        )
+        .unwrap();
+        assert_ne!(psearch.status, "error");
+        let psearch_pub = search(&store, "harbor district 5", "mp7-test", &RetrievalConfig::default()).unwrap();
+        assert_ne!(psearch_pub.status, "error");
 
         // --- 3. Interrupted migration (after chunk 1 of 64) + rollback ---
         let err = test_migrate_embeddings_interrupt_after(&store, 1);
@@ -340,4 +366,317 @@ fn mp7_migration_resume_rollback_cutover_and_mixed_space_guards() {
             EmbeddingSpaceStatus::Matched { model: "model-b".into(), dim: 3 }
         );
     }
+}
+
+struct FailingEmbedder {
+    id: String,
+    dim: usize,
+}
+
+impl Embedder for FailingEmbedder {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn embed_batch(&self, _texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        None
+    }
+    fn embed_query(&self, _query: &str) -> Option<Vec<f32>> {
+        None
+    }
+    fn identity(&self) -> String {
+        self.id.clone()
+    }
+}
+
+#[test]
+fn a2_stale_digest_reembeds_modified_staged_passage_and_fact() {
+    let _lock = test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("digest.db");
+
+    let model_a = MockEmbedder::new("digest-a", 3, 10);
+    mem_core::models::install_embedder(model_a);
+    let fact_id = {
+        let mut store = Store::open(&db).unwrap();
+        populate(&mut store, 70);
+        store.rebuild_index().unwrap();
+        let fsearch = search_facts(&store, &["alpha".into()], "district 0", "2026-02-01", "", true, 10).unwrap();
+        fsearch
+            .facts
+            .iter()
+            .find(|f| f.object == "district 0")
+            .unwrap()
+            .fact_id
+            .clone()
+    };
+
+    // Interrupt after chunk 3: chunks 1 & 2 stage all 70 passages (64 + 6), chunk 3 stages 64 facts.
+    let model_b1 = MockEmbedder::new("digest-b", 3, 11);
+    mem_core::models::install_embedder(model_b1);
+    {
+        let store = Store::open(&db).unwrap();
+        assert!(test_migrate_embeddings_interrupt_after(&store, 3).is_err());
+        // Mutate one staged passage's author (redaction) and one staged fact's tags.
+        test_set_revision_author(&store, "r000", "redacted-author");
+        test_set_fact_tags(&store, &fact_id, "mutated-tag");
+    }
+
+    // Resume: 69 passages + 63 facts reused; modified passage r000#p1 + modified fact + 6 unstaged facts re-embedded.
+    let model_b2 = MockEmbedder::new("digest-b", 3, 11);
+    mem_core::models::install_embedder(model_b2.clone());
+    {
+        let store = Store::open(&db).unwrap();
+        let report = store.migrate_embeddings().unwrap();
+        assert!(report.cutover_completed);
+        assert_eq!(report.reused_staged_passages, 69, "unmodified 69 staged passages reused");
+        assert_eq!(report.staged_passages, 1, "author-redacted staged passage must be re-embedded");
+        assert_eq!(report.reused_staged_facts, 63, "unmodified 63 staged facts reused");
+        assert_eq!(report.staged_facts, 7, "tag-mutated staged fact + 6 remaining facts embedded");
+        assert_eq!(model_b2.total_embedded(), 8);
+    }
+}
+
+#[test]
+fn a5_and_a7_status_variants_partial_watermarks_and_rebuild_rollback() {
+    let _lock = test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("status.db");
+
+    // Empty
+    let model_a = MockEmbedder::new("st-a", 3, 21);
+    mem_core::models::install_embedder(model_a);
+    let orig_hash = {
+        let mut store = Store::open(&db).unwrap();
+        assert_eq!(store.embedding_space_status(), EmbeddingSpaceStatus::Empty);
+
+        populate(&mut store, 3);
+        store.rebuild_index().unwrap();
+        let h = store.embedding_index_hash();
+
+        // Single-key embed_dim-only mismatch.
+        test_delete_kv_meta(&store, "embed_model");
+        test_set_kv_meta(&store, "embed_dim", "8");
+        assert!(matches!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::ModelMismatch { stored_dim: 8, .. }
+        ));
+        let txt = "dim-only check";
+        assert!(matches!(
+            store.import_snapshot(&entry("dim-r", "dim-a", txt), txt.as_bytes()),
+            Err(StoreError::EmbeddingSpaceMismatch { stored_dim: 8, .. })
+        ));
+
+        // Single-key embed_model-only mismatch.
+        test_delete_kv_meta(&store, "embed_dim");
+        test_set_kv_meta(&store, "embed_model", "foreign-only");
+        assert!(matches!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::ModelMismatch { .. }
+        ));
+
+        // Single-key fact_embed_text v3 mismatch.
+        test_delete_kv_meta(&store, "embed_model");
+        test_set_kv_meta(&store, "fact_embed_text", "fact-semantic-v3|other-model");
+        assert!(matches!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::ModelMismatch { .. }
+        ));
+
+        // Legacy fact-semantic-v2|<other> stays tolerated (no false ModelMismatch).
+        test_set_kv_meta(&store, "fact_embed_text", "fact-semantic-v2|legacy-model");
+        assert!(matches!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::Unestablished { .. }
+        ));
+
+        // Unestablished (rows exist, no watermarks).
+        test_delete_kv_meta(&store, "fact_embed_text");
+        assert_eq!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::Unestablished { passage_rows: 3, fact_rows: 3 }
+        );
+
+        // MixedWidths (watermarks match active, one blob truncated).
+        test_set_kv_meta(&store, "embed_dim", "3");
+        test_set_kv_meta(&store, "embed_model", "st-a");
+        test_set_kv_meta(&store, "fact_embed_text", "fact-semantic-v3|st-a");
+        test_truncate_first_embedding(&store);
+        assert_eq!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::MixedWidths {
+                active_dim: 3,
+                mismatched_passages: 1,
+                mismatched_facts: 0,
+            }
+        );
+
+        // Restore clean Model A before testing rebuild_index() transition rollback.
+        store.rebuild_index().unwrap();
+        h
+    };
+
+    // Certified transition through rebuild_index() with failing embedder keeps Model A untouched.
+    let failing = Arc::new(FailingEmbedder { id: "st-fail".into(), dim: 8 });
+    mem_core::models::install_embedder(failing);
+    {
+        let store = Store::open(&db).unwrap();
+        let res = store.rebuild_index();
+        assert!(res.is_err(), "failing transition must return Err");
+        assert_eq!(store.embedding_index_hash(), orig_hash, "Model A active vectors stay untouched");
+        assert_eq!(kv_meta_get(&store, "embed_model").as_deref(), Some("st-a"));
+        assert_eq!(kv_meta_get(&store, "embed_dim").as_deref(), Some("3"));
+
+        // Single-key fact_embed_text v3 transition through rebuild_index() also rolls back cleanly.
+        test_delete_kv_meta(&store, "embed_model");
+        test_delete_kv_meta(&store, "embed_dim");
+        test_set_kv_meta(&store, "fact_embed_text", "fact-semantic-v3|other-model");
+        let fres = store.rebuild_index();
+        assert!(fres.is_err(), "failing fact-v3 transition must return Err");
+        assert_eq!(store.embedding_index_hash(), orig_hash, "active vectors untouched on fact-v3 failure");
+        assert_eq!(
+            kv_meta_get(&store, "fact_embed_text").as_deref(),
+            Some("fact-semantic-v3|other-model")
+        );
+    }
+}
+
+struct CalibratedMockQa {
+    margin: f32,
+    cal: QaCalibration,
+    calls: Mutex<usize>,
+}
+
+impl QaVerifier for CalibratedMockQa {
+    fn verify_pair(&self, _question: &str, _passage: &str) -> Option<QaVerdict> {
+        *self.calls.lock().unwrap() += 1;
+        Some(QaVerdict {
+            margin: self.margin,
+            span: "Paris".into(),
+            null_score: 0.0,
+            best_span_score: self.margin,
+        })
+    }
+    fn identity(&self) -> String {
+        "cal-mock-qa".into()
+    }
+    fn calibration(&self) -> QaCalibration {
+        self.cal
+    }
+}
+
+#[test]
+fn a6_and_a7_qa_calibration_wiring_and_env_overrides() {
+    let _lock = test_lock();
+    mem_core::models::install_embedder(MockEmbedder::new("qa-cal-emb", 3, 31));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("qa.db")).unwrap();
+    let t1 = "Alice lives in Paris near the Seine river museum.";
+    let t2 = "Alice lives in Paris beside a sunny botanical garden.";
+    store.import_snapshot(&entry("qr1", "qa1", t1), t1.as_bytes()).unwrap();
+    store.import_snapshot(&entry("qr2", "qa2", t2), t2.as_bytes()).unwrap();
+    store.rebuild_index().unwrap();
+    let projects = vec!["alpha".to_string()];
+
+    // Ensure clean env before testing.
+    unsafe {
+        std::env::remove_var("MEM_SUPPORTED_MARGIN");
+        std::env::remove_var("MEM_QA_EARLY_EXIT");
+        std::env::remove_var("MEM_QA_EARLY_EXIT_MARGIN");
+    }
+
+    // High supported_margin -> uncertain; high early_exit_margin -> verifies both passages.
+    let qa_strict = Arc::new(CalibratedMockQa {
+        margin: 3.0,
+        cal: QaCalibration {
+            unanswerable_threshold: 0.0,
+            supported_margin: 4.0,
+            early_exit_margin: Some(5.0),
+        },
+        calls: Mutex::new(0),
+    });
+    mem_core::models::install_qa_verifier(qa_strict.clone());
+    let r1 = search_full(&store, "Where does Alice live?", &projects, "2026-02-01", 3, "", &RetrievalConfig::default()).unwrap();
+    assert_eq!(r1.confidence, "uncertain", "margin 3.0 < calibrated supported_margin 4.0");
+    assert_eq!(*qa_strict.calls.lock().unwrap(), 2, "must not early-exit below early_exit_margin 5.0");
+
+    // Low supported_margin -> supported; early_exit_margin=2.0 -> stops after passage 1.
+    let qa_fast = Arc::new(CalibratedMockQa {
+        margin: 3.0,
+        cal: QaCalibration {
+            unanswerable_threshold: 0.0,
+            supported_margin: 0.5,
+            early_exit_margin: Some(2.0),
+        },
+        calls: Mutex::new(0),
+    });
+    mem_core::models::install_qa_verifier(qa_fast.clone());
+    let r2 = search_full(&store, "Where does Alice live?", &projects, "2026-02-01", 3, "", &RetrievalConfig::default()).unwrap();
+    assert_eq!(r2.confidence, "supported", "margin 3.0 >= calibrated supported_margin 0.5");
+    assert_eq!(*qa_fast.calls.lock().unwrap(), 1, "early_exit_margin 2.0 must exit after first confident hit");
+
+    // MEM_SUPPORTED_MARGIN overrides manifest calibration.
+    unsafe { std::env::set_var("MEM_SUPPORTED_MARGIN", "5.0"); }
+    let r3 = search_full(&store, "Where does Alice live?", &projects, "2026-02-01", 3, "", &RetrievalConfig::default()).unwrap();
+    unsafe { std::env::remove_var("MEM_SUPPORTED_MARGIN"); }
+    assert_eq!(r3.confidence, "uncertain", "MEM_SUPPORTED_MARGIN must override QaManifest calibration");
+
+    // MEM_QA_EARLY_EXIT=0 disables early exit even when QaManifest sets early_exit_margin.
+    *qa_fast.calls.lock().unwrap() = 0;
+    unsafe { std::env::set_var("MEM_QA_EARLY_EXIT", "0"); }
+    let _ = search_full(&store, "Where does Alice live?", &projects, "2026-02-01", 3, "", &RetrievalConfig::default()).unwrap();
+    unsafe { std::env::remove_var("MEM_QA_EARLY_EXIT"); }
+    assert_eq!(*qa_fast.calls.lock().unwrap(), 2, "MEM_QA_EARLY_EXIT=0 must disable manifest early exit");
+}
+
+#[test]
+fn f1_unestablished_provenance_disables_dense_and_reembeds_on_rebuild() {
+    let _lock = test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("unest.db");
+
+    // Populate with Model A (dim 3), then clear watermarks -> Unestablished.
+    let model_a = MockEmbedder::new("unest-a", 3, 41);
+    mem_core::models::install_embedder(model_a);
+    let model_a_hash = {
+        let mut store = Store::open(&db).unwrap();
+        populate(&mut store, 4);
+        store.rebuild_index().unwrap();
+        let h = store.embedding_index_hash();
+        mem_core::store::test_clear_embedding_watermarks(&store);
+        test_delete_kv_meta(&store, "fact_embed_text");
+        h
+    };
+
+    // Fresh Model B reference hash on identical content.
+    let ref_dir = tempfile::tempdir().unwrap();
+    let model_b_ref = MockEmbedder::new("unest-b", 3, 42);
+    mem_core::models::install_embedder(model_b_ref);
+    let expected_b_hash = {
+        let mut ref_store = Store::open(&ref_dir.path().join("ref.db")).unwrap();
+        populate(&mut ref_store, 4);
+        ref_store.rebuild_index().unwrap();
+        ref_store.embedding_index_hash()
+    };
+    assert_ne!(expected_b_hash, model_a_hash);
+
+    // Open unestablished store under same-dim Model B: dense disabled before
+    // rebuild, then rebuild_index() recomputes EVERY row under Model B.
+    let model_b = MockEmbedder::new("unest-b", 3, 42);
+    mem_core::models::install_embedder(model_b.clone());
+    let store = Store::open(&db).unwrap();
+    assert!(matches!(
+        store.embedding_space_status(),
+        EmbeddingSpaceStatus::Unestablished { passage_rows: 4, fact_rows: 4 }
+    ));
+    assert!(
+        !test_dense_matrix_is_some(&store),
+        "Unestablished non-empty store must refuse dense scoring before rebuild"
+    );
+    store.rebuild_index().unwrap();
+    assert_eq!(model_b.total_embedded(), 8, "all 4 passages + 4 facts must be re-embedded under Model B");
+    assert_eq!(store.embedding_index_hash(), expected_b_hash, "hash matches fresh Model B, not Model A");
+    assert_eq!(
+        store.embedding_space_status(),
+        EmbeddingSpaceStatus::Matched { model: "unest-b".into(), dim: 3 }
+    );
 }

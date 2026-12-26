@@ -178,6 +178,8 @@ pub(crate) fn model_dir_material(material: &mut Vec<u8>, dir: &str) {
         "qa_unanswerable_threshold_env": mem_brand::env_var("QA_UNANSWERABLE_THRESHOLD").ok(),
         "supported_margin_env": mem_brand::env_var("SUPPORTED_MARGIN").ok(),
         "qa_hard_abstain_env": mem_brand::env_var("QA_HARD_ABSTAIN").ok(),
+        "qa_early_exit_env": mem_brand::env_var("QA_EARLY_EXIT").ok(),
+        "qa_early_exit_margin_env": mem_brand::env_var("QA_EARLY_EXIT_MARGIN").ok(),
         "manifest": manifest_bytes.as_deref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()),
     });
     material.extend_from_slice(serde_json::to_string(&params).unwrap_or_default().as_bytes());

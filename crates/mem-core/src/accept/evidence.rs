@@ -82,16 +82,16 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.0);
-        let early_exit_candidate: Option<f32> = if mem_brand::env_var("QA_EARLY_EXIT").ok().as_deref() == Some("1") {
-            Some(
+        let early_exit_candidate: Option<f32> = match mem_brand::env_var("QA_EARLY_EXIT").ok().as_deref() {
+            Some("0") => None,
+            Some("1") => Some(
                 mem_brand::env_var("QA_EARLY_EXIT_MARGIN")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .or(qa_cal.early_exit_margin)
                     .unwrap_or(2.0),
-            )
-        } else {
-            qa_cal.early_exit_margin
+            ),
+            _ => qa_cal.early_exit_margin,
         };
         let early_exit_margin: Option<f32> = if let Some(m) = early_exit_candidate {
             // The supported-confidence margin is itself configurable

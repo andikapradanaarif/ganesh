@@ -777,23 +777,49 @@ fn scan_attribute_proto<R: std::io::Read + std::io::Seek>(
     let mut p = ProtoReader::new(r, start, end);
     while let Some((field, wire)) = p.read_tag()? {
         match (field, wire) {
-            // AttributeProto.t (5) and AttributeProto.tensors (9)
-            (5 | 9, 2) => {
+            // Official onnx.proto AttributeProto field numbers:
+            //   t = 5, g = 6, floats = 7, ints = 8 (may be packed wire 2),
+            //   strings = 9, tensors = 10, graphs = 11,
+            //   sparse_tensor = 22, sparse_tensors = 23.
+            (5 | 10, 2) => {
                 let (ts, te) = p.read_len_delimited_bounds()?;
                 scan_tensor_proto(p.reader, ts, te, out)?;
                 p.seek_to(te)?;
             }
-            // AttributeProto.g (8) and AttributeProto.graphs (10)
-            (8 | 10, 2) => {
+            (6 | 11, 2) => {
                 let (gs, ge) = p.read_len_delimited_bounds()?;
                 scan_graph_proto(p.reader, gs, ge, depth + 1, out)?;
                 p.seek_to(ge)?;
             }
-            // AttributeProto.sparse_tensor (22) and sparse_tensors (23)
             (22 | 23, 2) => {
                 let (ss, se) = p.read_len_delimited_bounds()?;
                 scan_sparse_tensor_proto(p.reader, ss, se, out)?;
                 p.seek_to(se)?;
+            }
+            (_, w) => p.skip_field(w)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_function_proto<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    if depth > MAX_PROTO_DEPTH {
+        return Err("ONNX protobuf nesting exceeds depth limit".to_string());
+    }
+    let mut p = ProtoReader::new(r, start, end);
+    while let Some((field, wire)) = p.read_tag()? {
+        match (field, wire) {
+            // FunctionProto.node (field 6)
+            (6, 2) => {
+                let (ns, ne) = p.read_len_delimited_bounds()?;
+                scan_node_proto(p.reader, ns, ne, depth, out)?;
+                p.seek_to(ne)?;
             }
             (_, w) => p.skip_field(w)?,
         }
@@ -880,6 +906,12 @@ pub fn onnx_external_data_files(onnx_path: &std::path::Path) -> Result<Vec<Strin
                     let (gs, ge) = p.read_len_delimited_bounds()?;
                     scan_graph_proto(p.reader, gs, ge, 0, &mut out)?;
                     p.seek_to(ge)?;
+                }
+                // ModelProto.functions (field 25)
+                (25, 2) => {
+                    let (fs, fe) = p.read_len_delimited_bounds()?;
+                    scan_function_proto(p.reader, fs, fe, 0, &mut out)?;
+                    p.seek_to(fe)?;
                 }
                 (_, w) => p.skip_field(w)?,
             }
@@ -1246,12 +1278,36 @@ mod tests {
         let mut sub_graph = Vec::new();
         pb_bytes(&mut sub_graph, 5, &pb_external_tensor("weights_b.bin"));
         let mut attr_g = Vec::new();
-        pb_bytes(&mut attr_g, 8, &sub_graph); // AttributeProto.g
+        pb_bytes(&mut attr_g, 6, &sub_graph); // AttributeProto.g (field 6)
+        let mut sub_graph_2 = Vec::new();
+        pb_bytes(&mut sub_graph_2, 5, &pb_external_tensor("weights_d.bin"));
+        let mut attr_graphs = Vec::new();
+        pb_bytes(&mut attr_graphs, 11, &sub_graph_2); // AttributeProto.graphs (field 11)
         let mut attr_t = Vec::new();
-        pb_bytes(&mut attr_t, 5, &pb_external_tensor("weights_a.bin")); // AttributeProto.t
+        pb_bytes(&mut attr_t, 5, &pb_external_tensor("weights_a.bin")); // AttributeProto.t (field 5)
+        let mut attr_tensors = Vec::new();
+        pb_bytes(&mut attr_tensors, 10, &pb_external_tensor("weights_c.bin")); // AttributeProto.tensors (field 10)
+        // Standard Resize/Split attributes that MUST be skipped cleanly, never misparsed:
+        // proto3-packed ints = [0, 2, 1, 3] (field 8, wire 2) and strings = ["nearest"] (field 9, wire 2).
+        let mut attr_packed_ints = Vec::new();
+        pb_bytes(&mut attr_packed_ints, 8, &[0, 2, 1, 3]);
+        let mut attr_strings = Vec::new();
+        pb_bytes(&mut attr_strings, 9, b"nearest");
         let mut node = Vec::new();
         pb_bytes(&mut node, 5, &attr_g);
+        pb_bytes(&mut node, 5, &attr_graphs);
         pb_bytes(&mut node, 5, &attr_t);
+        pb_bytes(&mut node, 5, &attr_tensors);
+        pb_bytes(&mut node, 5, &attr_packed_ints);
+        pb_bytes(&mut node, 5, &attr_strings);
+
+        // FunctionProto.node (field 6) inside ModelProto.functions (field 25).
+        let mut fn_attr_t = Vec::new();
+        pb_bytes(&mut fn_attr_t, 5, &pb_external_tensor("weights_fn.bin"));
+        let mut fn_node = Vec::new();
+        pb_bytes(&mut fn_node, 5, &fn_attr_t);
+        let mut func = Vec::new();
+        pb_bytes(&mut func, 6, &fn_node);
 
         let mut sparse = Vec::new();
         pb_bytes(&mut sparse, 1, &pb_external_tensor("weights_a.bin")); // duplicate -> deduped
@@ -1261,11 +1317,24 @@ mod tests {
         pb_bytes(&mut graph, 15, &sparse);
         pb_bytes(&mut graph, 1, &node);
 
+        let mut model = pb_model_with_graph(&graph);
+        pb_bytes(&mut model, 25, &func);
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.onnx");
-        std::fs::write(&path, pb_model_with_graph(&graph)).unwrap();
+        std::fs::write(&path, &model).unwrap();
         let found = onnx_external_data_files(&path).unwrap();
-        assert_eq!(found, vec!["model.onnx_data", "weights_a.bin", "weights_b.bin"]);
+        assert_eq!(
+            found,
+            vec![
+                "model.onnx_data",
+                "weights_a.bin",
+                "weights_b.bin",
+                "weights_c.bin",
+                "weights_d.bin",
+                "weights_fn.bin",
+            ]
+        );
 
         // Missing external file fails verify_external_data_files loudly.
         assert!(verify_external_data_files(dir.path().to_str().unwrap(), "model.onnx").is_err());
@@ -1273,6 +1342,25 @@ mod tests {
             std::fs::write(dir.path().join(f), b"weights").unwrap();
         }
         assert_eq!(verify_external_data_files(dir.path().to_str().unwrap(), "model.onnx").unwrap(), found);
+    }
+
+    #[test]
+    fn onnx_external_data_rejects_traversal_inside_g_subgraph() {
+        let mut sub_graph = Vec::new();
+        pb_bytes(&mut sub_graph, 5, &pb_external_tensor("../escape.bin"));
+        let mut attr_g = Vec::new();
+        pb_bytes(&mut attr_g, 6, &sub_graph); // AttributeProto.g
+        let mut node = Vec::new();
+        pb_bytes(&mut node, 5, &attr_g);
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 1, &node);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub_escape.onnx");
+        std::fs::write(&path, pb_model_with_graph(&graph)).unwrap();
+        assert!(
+            onnx_external_data_files(&path).is_err(),
+            "traversal inside AttributeProto.g (field 6) must be rejected"
+        );
     }
 
     #[test]

@@ -101,6 +101,7 @@ impl Store {
                target_dim INTEGER NOT NULL,
                passage_id TEXT NOT NULL,
                vector BLOB NOT NULL,
+               text_digest TEXT NOT NULL DEFAULT '',
                PRIMARY KEY (target_model, passage_id)
              );
              CREATE TABLE IF NOT EXISTS embedding_migration_facts (
@@ -108,6 +109,7 @@ impl Store {
                target_dim INTEGER NOT NULL,
                fact_id TEXT NOT NULL,
                vector BLOB NOT NULL,
+               text_digest TEXT NOT NULL DEFAULT '',
                PRIMARY KEY (target_model, fact_id)
              );
              CREATE TABLE IF NOT EXISTS passages (
@@ -331,6 +333,18 @@ impl Store {
                PRIMARY KEY (fact_id, project)
              );",
         )?;
+        for tbl in ["embedding_migration_passages", "embedding_migration_facts"] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({tbl})"))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.is_empty() && !cols.iter().any(|c| c == "text_digest") {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {tbl} ADD COLUMN text_digest TEXT NOT NULL DEFAULT '';"
+                ))?;
+            }
+        }
         // Schema-version guard: v1 stores carry every lifecycle/fact column
         // from creation. A database missing any of them predates the v1
         // schema and is rejected fail-closed — pre-launch dev stores are

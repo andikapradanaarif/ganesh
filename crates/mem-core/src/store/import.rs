@@ -243,10 +243,19 @@ fn kv_get(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row("SELECT value FROM kv_meta WHERE key = ?1", params![key], |r| r.get(0)).ok()
 }
 
+fn migration_text_digest(text: &str) -> String {
+    crate::citation::sha256_hex(text.as_bytes())[..16].to_string()
+}
+
+fn fact_wm_v3_model(wm: Option<&str>) -> Option<&str> {
+    wm.and_then(|w| w.strip_prefix("fact-semantic-v3|"))
+}
+
 /// Reject writes into a store whose `kv_meta` explicitly certifies a DIFFERENT
-/// `(embed_model, embed_dim)` vector space than the active embedder. Absent
-/// watermarks remain permitted so `round6_regression` provenance-refusal
-/// semantics are preserved verbatim.
+/// vector space than the active embedder — including single-key mismatches on
+/// `embed_dim`, `embed_model`, or `fact_embed_text = fact-semantic-v3|<model>`.
+/// Absent watermarks and legacy `fact-semantic-v1|...`/`v2|...` remain permitted
+/// so `round6_regression` and `write_merge` stay preserved verbatim.
 pub(crate) fn check_embedding_space_for_write_tx(tx: &Connection) -> Result<(), StoreError> {
     if !crate::embed::available() {
         return Ok(());
@@ -257,16 +266,22 @@ pub(crate) fn check_embedding_space_for_write_tx(tx: &Connection) -> Result<(), 
     }
     let stored_dim: Option<usize> = kv_get(tx, "embed_dim").and_then(|v| v.parse().ok());
     let stored_model: Option<String> = kv_get(tx, "embed_model");
-    if let (Some(sdim), Some(smodel)) = (stored_dim, stored_model) {
-        let active_model = crate::embed::model_hash();
-        if sdim != active_dim || smodel != active_model {
-            return Err(StoreError::EmbeddingSpaceMismatch {
-                stored_model: smodel,
-                stored_dim: sdim,
-                active_model,
-                active_dim,
-            });
-        }
+    let fact_wm: Option<String> = kv_get(tx, "fact_embed_text");
+    let fact_model = fact_wm_v3_model(fact_wm.as_deref());
+    let active_model = crate::embed::model_hash();
+    let dim_mismatch = stored_dim.is_some_and(|d| d != active_dim);
+    let model_mismatch = stored_model.as_deref().is_some_and(|m| m != active_model);
+    let fact_mismatch = fact_model.is_some_and(|m| m != active_model);
+    if dim_mismatch || model_mismatch || fact_mismatch {
+        let reported_model = stored_model
+            .or_else(|| fact_model.map(str::to_string))
+            .unwrap_or_default();
+        return Err(StoreError::EmbeddingSpaceMismatch {
+            stored_model: reported_model,
+            stored_dim: stored_dim.unwrap_or(0),
+            active_model,
+            active_dim,
+        });
     }
     Ok(())
 }
@@ -702,17 +717,27 @@ impl Store {
         }
         let stored_dim: Option<usize> = kv_get(&self.conn, "embed_dim").and_then(|v| v.parse().ok());
         let stored_model: Option<String> = kv_get(&self.conn, "embed_model");
+        let fact_wm: Option<String> = kv_get(&self.conn, "fact_embed_text");
+        let fact_model = fact_wm_v3_model(fact_wm.as_deref());
         let active_dim = if crate::embed::available() { crate::embed::model_dim() } else { 0 };
         let active_model = if active_dim > 0 { crate::embed::model_hash() } else { String::new() };
-        if let (Some(sdim), Some(smodel)) = (stored_dim, stored_model) {
-            if active_dim > 0 && (sdim != active_dim || smodel != active_model) {
+        if active_dim > 0 {
+            let dim_mismatch = stored_dim.is_some_and(|d| d != active_dim);
+            let model_mismatch = stored_model.as_deref().is_some_and(|m| m != active_model);
+            let fact_mismatch = fact_model.is_some_and(|m| m != active_model);
+            if dim_mismatch || model_mismatch || fact_mismatch {
+                let reported_model = stored_model
+                    .or_else(|| fact_model.map(str::to_string))
+                    .unwrap_or_default();
                 return EmbeddingSpaceStatus::ModelMismatch {
-                    stored_model: smodel,
-                    stored_dim: sdim,
+                    stored_model: reported_model,
+                    stored_dim: stored_dim.unwrap_or(0),
                     active_model,
                     active_dim,
                 };
             }
+        }
+        if let (Some(sdim), Some(smodel)) = (stored_dim, stored_model) {
             if active_dim > 0 {
                 let mismatched_passages: i64 = self.conn.query_row(
                     "SELECT COUNT(*) FROM embeddings WHERE length(vector) != ?1",
@@ -763,15 +788,37 @@ impl Store {
         }
         let stored_dim: Option<usize> = kv_get(&self.conn, "embed_dim").and_then(|v| v.parse().ok());
         let stored_model: Option<String> = kv_get(&self.conn, "embed_model");
+        let fact_wm = kv_get(&self.conn, "fact_embed_text");
         let passage_ok = match (stored_dim, stored_model.as_deref()) {
-            (Some(sdim), Some(smodel)) => sdim == active_dim && smodel == active_model,
-            _ => true,
+            (Some(d), Some(m)) => d == active_dim && m == active_model,
+            (Some(d), None) if d != active_dim => false,
+            (None, Some(m)) if m != active_model => false,
+            (Some(_), None) | (None, Some(_)) => false,
+            (None, None) => {
+                // Unknown/missing-watermark provenance is never trusted for a
+                // non-empty table; an empty table stays allowed so caches can
+                // initialize cleanly before first write.
+                let has_rows: bool = self
+                    .conn
+                    .query_row("SELECT EXISTS(SELECT 1 FROM embeddings)", [], |r| r.get(0))
+                    .unwrap_or(true);
+                !has_rows
+            }
         };
         let expected_fact_wm = format!("fact-semantic-v3|{active_model}");
-        let fact_wm = kv_get(&self.conn, "fact_embed_text");
         let fact_ok = passage_ok && match fact_wm.as_deref() {
             Some(wm) => wm == expected_fact_wm,
-            None => true,
+            None => {
+                let has_fact_vecs: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM facts WHERE embedding IS NOT NULL)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(true);
+                !has_fact_vecs
+            }
         };
         if (!passage_ok || !fact_ok) && !self.embed_mismatch_warned.replace(true) {
             eprintln!(
@@ -850,39 +897,100 @@ impl Store {
             tx.commit()?;
         }
 
-        let all_passages = self.load_passage_embed_rows()?;
-        let all_facts = self.load_fact_embed_rows()?;
+        let all_passages: Vec<(String, String, String)> = self
+            .load_passage_embed_rows()?
+            .into_iter()
+            .map(|(id, text)| {
+                let digest = migration_text_digest(&text);
+                (id, text, digest)
+            })
+            .collect();
+        let all_facts: Vec<(String, String, String)> = self
+            .load_fact_embed_rows()?
+            .into_iter()
+            .map(|(id, text)| {
+                let digest = migration_text_digest(&text);
+                (id, text, digest)
+            })
+            .collect();
 
-        let mut staged_p: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut staged_p: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT passage_id FROM embedding_migration_passages WHERE target_model = ?1 AND target_dim = ?2 AND length(vector) = ?3",
+                "SELECT passage_id, text_digest FROM embedding_migration_passages WHERE target_model = ?1 AND target_dim = ?2 AND length(vector) = ?3",
             )?;
-            let rows = stmt.query_map(params![target_model, target_dim as i64, target_bytes], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![target_model, target_dim as i64, target_bytes], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
             for r in rows {
-                staged_p.insert(r?);
+                let (id, d) = r?;
+                staged_p.insert(id, d);
             }
         }
-        let mut staged_f: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut staged_f: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT fact_id FROM embedding_migration_facts WHERE target_model = ?1 AND target_dim = ?2 AND length(vector) = ?3",
+                "SELECT fact_id, text_digest FROM embedding_migration_facts WHERE target_model = ?1 AND target_dim = ?2 AND length(vector) = ?3",
             )?;
-            let rows = stmt.query_map(params![target_model, target_dim as i64, target_bytes], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![target_model, target_dim as i64, target_bytes], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
             for r in rows {
-                staged_f.insert(r?);
+                let (id, d) = r?;
+                staged_f.insert(id, d);
             }
         }
 
-        let missing_passages: Vec<(String, String)> = all_passages.iter().filter(|(id, _)| !staged_p.contains(id)).cloned().collect();
+        // Reuse a staged row ONLY when its content text_digest matches the
+        // current rendered text; prune stale-digest staged rows before chunking.
+        let mut stale_p_ids: Vec<String> = Vec::new();
+        let mut missing_passages: Vec<(String, String, String)> = Vec::new();
+        for (id, text, digest) in &all_passages {
+            match staged_p.get(id) {
+                Some(sd) if sd == digest => {}
+                Some(_) => {
+                    stale_p_ids.push(id.clone());
+                    missing_passages.push((id.clone(), text.clone(), digest.clone()));
+                }
+                None => missing_passages.push((id.clone(), text.clone(), digest.clone())),
+            }
+        }
+        let mut stale_f_ids: Vec<String> = Vec::new();
+        let mut missing_facts: Vec<(String, String, String)> = Vec::new();
+        for (id, text, digest) in &all_facts {
+            match staged_f.get(id) {
+                Some(sd) if sd == digest => {}
+                Some(_) => {
+                    stale_f_ids.push(id.clone());
+                    missing_facts.push((id.clone(), text.clone(), digest.clone()));
+                }
+                None => missing_facts.push((id.clone(), text.clone(), digest.clone())),
+            }
+        }
+        if !stale_p_ids.is_empty() || !stale_f_ids.is_empty() {
+            let tx = self.conn.unchecked_transaction()?;
+            for id in &stale_p_ids {
+                tx.execute(
+                    "DELETE FROM embedding_migration_passages WHERE target_model = ?1 AND passage_id = ?2",
+                    params![target_model, id],
+                )?;
+            }
+            for id in &stale_f_ids {
+                tx.execute(
+                    "DELETE FROM embedding_migration_facts WHERE target_model = ?1 AND fact_id = ?2",
+                    params![target_model, id],
+                )?;
+            }
+            tx.commit()?;
+        }
+
         let reused_staged_passages = all_passages.len().saturating_sub(missing_passages.len());
-        let missing_facts: Vec<(String, String)> = all_facts.iter().filter(|(id, _)| !staged_f.contains(id)).cloned().collect();
         let reused_staged_facts = all_facts.len().saturating_sub(missing_facts.len());
 
         let mut chunks_committed = 0usize;
         let mut staged_passages = 0usize;
         for chunk in missing_passages.chunks(MIGRATION_CHUNK) {
-            let texts: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
+            let texts: Vec<String> = chunk.iter().map(|(_, t, _)| t.clone()).collect();
             let vectors = crate::embed::embed_batch(&texts).ok_or_else(|| StoreError::EmbeddingInferenceFailed {
                 detail: format!("embedder inference returned nothing for {} passage(s) during migration", texts.len()),
             })?;
@@ -892,7 +1000,7 @@ impl Store {
                 });
             }
             let tx = self.conn.unchecked_transaction()?;
-            for ((id, _), v) in chunk.iter().zip(vectors.iter()) {
+            for ((id, _, digest), v) in chunk.iter().zip(vectors.iter()) {
                 if v.len() != target_dim || !crate::embed::is_valid_unit_vector(v) {
                     return Err(StoreError::EmbeddingInferenceFailed {
                         detail: format!("embedder emitted invalid vector (len={}, expected {target_dim}) for passage {id}", v.len()),
@@ -900,8 +1008,8 @@ impl Store {
                 }
                 let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                 tx.execute(
-                    "INSERT OR REPLACE INTO embedding_migration_passages (target_model, target_dim, passage_id, vector) VALUES (?1, ?2, ?3, ?4)",
-                    params![target_model, target_dim as i64, id, blob],
+                    "INSERT OR REPLACE INTO embedding_migration_passages (target_model, target_dim, passage_id, vector, text_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![target_model, target_dim as i64, id, blob, digest],
                 )?;
             }
             tx.commit()?;
@@ -916,7 +1024,7 @@ impl Store {
 
         let mut staged_facts = 0usize;
         for chunk in missing_facts.chunks(MIGRATION_CHUNK) {
-            let texts: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
+            let texts: Vec<String> = chunk.iter().map(|(_, t, _)| t.clone()).collect();
             let vectors = crate::embed::embed_batch(&texts).ok_or_else(|| StoreError::EmbeddingInferenceFailed {
                 detail: format!("embedder inference returned nothing for {} fact(s) during migration", texts.len()),
             })?;
@@ -926,7 +1034,7 @@ impl Store {
                 });
             }
             let tx = self.conn.unchecked_transaction()?;
-            for ((id, _), v) in chunk.iter().zip(vectors.iter()) {
+            for ((id, _, digest), v) in chunk.iter().zip(vectors.iter()) {
                 if v.len() != target_dim || !crate::embed::is_valid_unit_vector(v) {
                     return Err(StoreError::EmbeddingInferenceFailed {
                         detail: format!("embedder emitted invalid vector (len={}, expected {target_dim}) for fact {id}", v.len()),
@@ -934,8 +1042,8 @@ impl Store {
                 }
                 let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                 tx.execute(
-                    "INSERT OR REPLACE INTO embedding_migration_facts (target_model, target_dim, fact_id, vector) VALUES (?1, ?2, ?3, ?4)",
-                    params![target_model, target_dim as i64, id, blob],
+                    "INSERT OR REPLACE INTO embedding_migration_facts (target_model, target_dim, fact_id, vector, text_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![target_model, target_dim as i64, id, blob, digest],
                 )?;
             }
             tx.commit()?;
@@ -948,30 +1056,71 @@ impl Store {
             }
         }
 
-        // Atomic cutover: verify 100% coverage inside the transaction, swap
-        // both tables and watermarks, and clear staging atomically.
+        // Atomic cutover: verify 100% coverage AND revalidate live canonical
+        // text_digests inside the transaction before swapping active tables.
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let cutover = (|| -> Result<(), StoreError> {
-            let missing_p: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM passages p
-                 LEFT JOIN embedding_migration_passages m
-                   ON m.passage_id = p.id AND m.target_model = ?1 AND m.target_dim = ?2 AND length(m.vector) = ?3
-                 WHERE m.passage_id IS NULL",
-                params![target_model, target_dim as i64, target_bytes],
-                |r| r.get(0),
-            )?;
-            let missing_f: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM facts f
-                 LEFT JOIN embedding_migration_facts m
-                   ON m.fact_id = f.fact_id AND m.target_model = ?1 AND m.target_dim = ?2 AND length(m.vector) = ?3
-                 WHERE m.fact_id IS NULL",
-                params![target_model, target_dim as i64, target_bytes],
-                |r| r.get(0),
-            )?;
-            if missing_p > 0 || missing_f > 0 {
-                return Err(StoreError::EmbeddingInferenceFailed {
-                    detail: format!("migration cutover incomplete: {missing_p} passage(s), {missing_f} fact(s) unstaged"),
-                });
+            let live_passages = self.load_passage_embed_rows()?;
+            let live_facts = self.load_fact_embed_rows()?;
+            let mut staged_p_digests: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT passage_id, text_digest FROM embedding_migration_passages
+                     WHERE target_model = ?1 AND target_dim = ?2 AND length(vector) = ?3",
+                )?;
+                let rows = stmt.query_map(params![target_model, target_dim as i64, target_bytes], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for r in rows {
+                    let (id, d) = r?;
+                    staged_p_digests.insert(id, d);
+                }
+            }
+            for (id, text) in &live_passages {
+                let live_digest = migration_text_digest(text);
+                match staged_p_digests.get(id) {
+                    Some(sd) if sd == &live_digest => {}
+                    Some(_) => {
+                        return Err(StoreError::EmbeddingInferenceFailed {
+                            detail: format!("migration cutover aborted: passage {id} mutated after staging (digest mismatch)"),
+                        });
+                    }
+                    None => {
+                        return Err(StoreError::EmbeddingInferenceFailed {
+                            detail: format!("migration cutover incomplete: passage {id} unstaged"),
+                        });
+                    }
+                }
+            }
+            let mut staged_f_digests: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT fact_id, text_digest FROM embedding_migration_facts
+                     WHERE target_model = ?1 AND target_dim = ?2 AND length(vector) = ?3",
+                )?;
+                let rows = stmt.query_map(params![target_model, target_dim as i64, target_bytes], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for r in rows {
+                    let (id, d) = r?;
+                    staged_f_digests.insert(id, d);
+                }
+            }
+            for (id, text) in &live_facts {
+                let live_digest = migration_text_digest(text);
+                match staged_f_digests.get(id) {
+                    Some(sd) if sd == &live_digest => {}
+                    Some(_) => {
+                        return Err(StoreError::EmbeddingInferenceFailed {
+                            detail: format!("migration cutover aborted: fact {id} mutated after staging (digest mismatch)"),
+                        });
+                    }
+                    None => {
+                        return Err(StoreError::EmbeddingInferenceFailed {
+                            detail: format!("migration cutover incomplete: fact {id} unstaged"),
+                        });
+                    }
+                }
             }
             self.conn.execute("DELETE FROM embeddings", [])?;
             self.conn.execute(
@@ -1095,25 +1244,36 @@ impl Store {
 
     pub(crate) fn rebuild_embeddings(&self) -> Result<(), StoreError> {
         let embed_rows = self.load_passage_embed_rows()?;
-        if crate::embed::available() && !embed_rows.is_empty() {
+        let fact_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
+            .unwrap_or(0);
+        if crate::embed::available() && (!embed_rows.is_empty() || fact_count > 0) {
             let dim_now = crate::embed::model_dim();
             let dim_stored: Option<usize> = kv_get(&self.conn, "embed_dim").and_then(|v| v.parse().ok());
             let model_now = crate::embed::model_hash();
             let model_stored: Option<String> = kv_get(&self.conn, "embed_model");
-            let certified_transition = dim_now > 0
-                && dim_stored.is_some()
-                && model_stored.is_some()
-                && (dim_stored != Some(dim_now) || model_stored.as_deref() != Some(model_now.as_str()));
-            if certified_transition {
+            let fact_wm_stored: Option<String> = kv_get(&self.conn, "fact_embed_text");
+            let expected_fact_wm = format!("fact-semantic-v3|{model_now}");
+            // Preserve the incremental fill-missing fast path ONLY when
+            // provenance is already established to the active model. Any
+            // missing, partial, legacy, or mismatched watermark routes through
+            // safe staged migration so unproven rows are recomputed cleanly.
+            let passage_wm_ok = dim_now > 0
+                && dim_stored == Some(dim_now)
+                && model_stored.as_deref() == Some(model_now.as_str());
+            let fact_wm_ok = fact_wm_stored.as_deref() == Some(expected_fact_wm.as_str());
+            let needs_migration = dim_now > 0
+                && ((!embed_rows.is_empty() && !passage_wm_ok)
+                    || (fact_count > 0 && !fact_wm_ok));
+            if needs_migration {
                 eprintln!(
-                    "embedder identity changed (dim {dim_stored:?} -> {dim_now}); running safe staged migration"
+                    "embedder provenance missing or changed (dim {dim_stored:?} -> {dim_now}, model {model_stored:?} -> {model_now:?}); running safe staged migration"
                 );
                 self.migrate_embeddings()?;
                 return Ok(());
             }
-            // Non-destructive fill-missing path for uncertified/partial/
-            // same-model-repair stores (preserves round6_regression and
-            // write_merge behavior verbatim).
+            // Fast fill-missing path for already-established active provenance.
             let stale = dim_stored != Some(dim_now) || model_stored.as_deref() != Some(model_now.as_str());
             let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
             if let Ok(mut hstmt) = self.conn.prepare("SELECT passage_id FROM embeddings WHERE length(vector) = ?1") {
