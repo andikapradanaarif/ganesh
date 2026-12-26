@@ -96,6 +96,20 @@ impl Store {
                passage_id TEXT PRIMARY KEY REFERENCES passages(id),
                vector BLOB NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS embedding_migration_passages (
+               target_model TEXT NOT NULL,
+               target_dim INTEGER NOT NULL,
+               passage_id TEXT NOT NULL,
+               vector BLOB NOT NULL,
+               PRIMARY KEY (target_model, passage_id)
+             );
+             CREATE TABLE IF NOT EXISTS embedding_migration_facts (
+               target_model TEXT NOT NULL,
+               target_dim INTEGER NOT NULL,
+               fact_id TEXT NOT NULL,
+               vector BLOB NOT NULL,
+               PRIMARY KEY (target_model, fact_id)
+             );
              CREATE TABLE IF NOT EXISTS passages (
                id TEXT PRIMARY KEY,
                revision TEXT NOT NULL REFERENCES revisions(revision),
@@ -477,6 +491,8 @@ impl Store {
             passage_count_cache: std::cell::RefCell::new(None),
             dense_cache: std::cell::RefCell::new(None),
             edge_graph_cache: std::cell::RefCell::new(None),
+            embed_space_cache: std::cell::RefCell::new(None),
+            embed_mismatch_warned: std::cell::Cell::new(false),
         })
     }
 }

@@ -55,6 +55,20 @@ pub fn test_delete_some_embeddings(store: &Store, limit: i64) {
         .expect("fixture partial embedding deletion must succeed");
 }
 
+/// Deterministic mid-migration interruption hook: commits at most `chunks`
+/// staging chunks and returns `EmbeddingInferenceFailed` before cutover,
+/// leaving the active vector space untouched for rollback/resume tests.
+#[doc(hidden)]
+pub fn test_migrate_embeddings_interrupt_after(store: &Store, chunks: usize) -> Result<MigrationReport, StoreError> {
+    store.migrate_embeddings_inner(Some(chunks))
+}
+
+/// Probe whether `Store::dense_matrix()` exposes vectors for the active embedder.
+#[doc(hidden)]
+pub fn test_dense_matrix_is_some(store: &Store) -> bool {
+    store.dense_matrix().is_some()
+}
+
 /// Simulate watermark loss (store indexed before watermark bookkeeping).
 #[doc(hidden)]
 pub fn test_clear_embedding_watermarks(store: &Store) {

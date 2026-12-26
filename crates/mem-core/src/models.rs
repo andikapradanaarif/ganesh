@@ -61,6 +61,11 @@ pub trait QaVerifier: Send + Sync {
     fn verify_pair(&self, question: &str, passage: &str) -> Option<crate::qa_verify::QaVerdict>;
     /// Stable backend identity for report certification.
     fn identity(&self) -> String;
+    /// Calibration constants of this backend (frozen SQuAD 2.0 defaults for
+    /// foreign/override backends without a manifest).
+    fn calibration(&self) -> crate::model_manifest::QaCalibration {
+        crate::model_manifest::QaCalibration::default()
+    }
 }
 
 use std::sync::{Arc, RwLock};

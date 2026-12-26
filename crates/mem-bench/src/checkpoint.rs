@@ -139,15 +139,31 @@ pub(crate) fn model_dir_material(material: &mut Vec<u8>, dir: &str) {
         .as_deref()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
         .and_then(|v| v["weights_file"].as_str().map(|s| s.to_string()))
-        .filter(|w| !w.is_empty() && !w.contains('/') && !w.contains(".."))
+        .filter(|w| mem_core::model_manifest::validate_weights_file(w).is_ok())
         .unwrap_or_else(|| "model-int8.onnx".to_string());
-    for file in [weights_file.as_str(), "config.json", "tokenizer.json"] {
+    let mut files = vec![
+        weights_file.clone(),
+        "config.json".to_string(),
+        "tokenizer.json".to_string(),
+    ];
+    let weights_path = base.join(&weights_file);
+    if weights_path.is_file() {
+        match mem_core::model_manifest::onnx_external_data_files(&weights_path) {
+            Ok(ext) => files.extend(ext),
+            Err(e) => {
+                material.extend_from_slice(b"external-data-error\0");
+                material.extend_from_slice(e.as_bytes());
+                material.push(0);
+            }
+        }
+    }
+    for file in &files {
         let path = base.join(file);
         material.extend_from_slice(file.as_bytes());
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                material.extend_from_slice(bytes.len().to_le_bytes().as_slice());
-                material.extend_from_slice(mem_core::citation::sha256_hex(&bytes).as_bytes());
+        match mem_core::model_manifest::stream_sha256_file_with_len(&path) {
+            Ok((len, hex)) => {
+                material.extend_from_slice(len.to_le_bytes().as_slice());
+                material.extend_from_slice(hex.as_bytes());
             }
             Err(_) => material.extend_from_slice(b"missing"),
         }
@@ -159,6 +175,9 @@ pub(crate) fn model_dir_material(material: &mut Vec<u8>, dir: &str) {
     let params = serde_json::json!({
         "embed_query_prefix_env": mem_brand::env_var("EMBED_QUERY_PREFIX").ok(),
         "rerank_passage_tokens_env": mem_brand::env_var("RERANK_PASSAGE_TOKENS").ok(),
+        "qa_unanswerable_threshold_env": mem_brand::env_var("QA_UNANSWERABLE_THRESHOLD").ok(),
+        "supported_margin_env": mem_brand::env_var("SUPPORTED_MARGIN").ok(),
+        "qa_hard_abstain_env": mem_brand::env_var("QA_HARD_ABSTAIN").ok(),
         "manifest": manifest_bytes.as_deref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()),
     });
     material.extend_from_slice(serde_json::to_string(&params).unwrap_or_default().as_bytes());
@@ -457,5 +476,49 @@ mod tests {
         assert_ne!(without, with1, "configuring a fast cascade stage must yield a disjoint namespace");
         assert_ne!(with1, with2, "editing the fast-stage manifest must yield a disjoint checkpoint namespace");
         assert_eq!(with2, with2again, "unchanged input must be byte-identical");
+    }
+
+    #[test]
+    fn model_dir_material_tracks_external_onnx_data_files() {
+        let pb_varint = |out: &mut Vec<u8>, mut v: u64| {
+            while v >= 0x80 {
+                out.push(((v as u8) & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        };
+        let pb_bytes = |out: &mut Vec<u8>, field: u32, bytes: &[u8]| {
+            pb_varint(out, ((field as u64) << 3) | 2);
+            pb_varint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        };
+        let mut entry = Vec::new();
+        pb_bytes(&mut entry, 1, b"location");
+        pb_bytes(&mut entry, 2, b"ext.onnx_data");
+        let mut tensor = Vec::new();
+        pb_bytes(&mut tensor, 13, &entry);
+        pb_varint(&mut tensor, 14u64 << 3);
+        pb_varint(&mut tensor, 1);
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 5, &tensor);
+        let mut model = Vec::new();
+        pb_bytes(&mut model, 7, &graph);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model-int8.onnx"), &model).unwrap();
+        std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("ext.onnx_data"), b"v1").unwrap();
+        let d = dir.path().to_str().unwrap();
+
+        let hash_of = |p: &str| {
+            let mut material = Vec::new();
+            super::model_dir_material(&mut material, p);
+            mem_core::citation::sha256_hex(&material)
+        };
+        let h1 = hash_of(d);
+        std::fs::write(dir.path().join("ext.onnx_data"), b"v2").unwrap();
+        let h2 = hash_of(d);
+        assert_ne!(h1, h2, "mutating external ONNX tensor data must invalidate checkpoint fingerprint");
     }
 }

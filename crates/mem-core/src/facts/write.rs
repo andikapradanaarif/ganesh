@@ -873,6 +873,7 @@ pub(crate) enum WriteTarget<'a> {
 /// the transaction opened.
 pub(crate) fn upsert_fact_tx(tx: &Connection, spec: &FactWriteSpec, validated: &[super::ground::ValidatedSupport], target: WriteTarget<'_>) -> Result<(FactWriteReceipt, MutationEffects), StoreError> {
     validate_project(&spec.project)?;
+    crate::store::check_embedding_space_for_write_tx(tx)?;
     if spec.idempotency_key.trim().is_empty() || spec.idempotency_key.len() > 200 {
         return Err(invalid_fact("idempotency_key must be non-empty and at most 200 bytes"));
     }

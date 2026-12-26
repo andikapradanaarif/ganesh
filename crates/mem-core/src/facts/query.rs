@@ -159,6 +159,7 @@ pub struct FactSearchSnapshot {
     names: HashMap<String, String>,
     aliases: HashMap<String, Vec<String>>,
     fact_bias: HashMap<String, f64>,
+    fact_dense_allowed: bool,
 }
 
 /// Owned projection of one belief-resolved visible row: index into
@@ -336,6 +337,7 @@ pub fn fact_search_snapshot(
         }
     }
     let fact_bias = super::feedback::fact_biases(store, caller_projects, scope)?;
+    let fact_dense_allowed = store.fact_embedding_space_matches_active();
     Ok(FactSearchSnapshot {
         query: query.to_string(),
         as_of: as_of.to_string(),
@@ -356,6 +358,7 @@ pub fn fact_search_snapshot(
         names,
         aliases,
         fact_bias,
+        fact_dense_allowed,
     })
 }
 
@@ -580,7 +583,11 @@ impl FactSearchSnapshot {
     // eligibility filter, so private dense neighbors cannot crowd out visible
     // facts before take(24).
     let facts_embed_timer = crate::profiling::timer(crate::profiling::Stage::FactsEmbed);
-    let facts_qv = crate::embed::embed_query(query);
+    let facts_qv = if self.fact_dense_allowed {
+        crate::embed::embed_query(query)
+    } else {
+        None
+    };
     drop(facts_embed_timer);
     let fact_plan = crate::search::plan::plan_query_with_embedding(query, top_k, facts_qv.as_deref());
     let mut dense = Vec::new();

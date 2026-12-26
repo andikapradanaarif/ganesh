@@ -411,6 +411,7 @@ pub struct ProfileSnapshot {
     foreign_entities: HashMap<String, EntityRow>,
     foreign_aliases: Vec<(String, String)>,
     names: HashMap<String, String>,
+    fact_dense_allowed: bool,
 }
 
 /// Capture all store-dependent visibility decisions under one read lock.
@@ -481,6 +482,7 @@ pub fn profile_snapshot(
     names_needed.sort();
     names_needed.dedup();
     let names = entity_names(store, &names_needed)?;
+    let fact_dense_allowed = store.fact_embedding_space_matches_active();
 
     Ok(ProfileSnapshot {
         query: query.into(),
@@ -502,6 +504,7 @@ pub fn profile_snapshot(
         foreign_entities,
         foreign_aliases: foreign_aliases_rows,
         names,
+        fact_dense_allowed,
     })
 }
 
@@ -522,13 +525,14 @@ impl ProfileSnapshot {
         }
         let query = self.query.clone();
         let as_of = self.as_of.clone();
+        let fact_dense_allowed = self.fact_dense_allowed;
         let Some((entities, linked, names, rows)) = self.resolve_rows() else {
             return insufficient(&query, &as_of);
         };
         if !options.is_active() {
-            return rank_profiles_assembled(&query, &as_of, entities, linked, names, rows, max_facts_per_entity);
+            return rank_profiles_assembled(&query, &as_of, entities, linked, names, rows, max_facts_per_entity, fact_dense_allowed);
         }
-        rank_profiles_packed(&query, &as_of, entities, linked, names, rows, max_facts_per_entity, options)
+        rank_profiles_packed(&query, &as_of, entities, linked, names, rows, max_facts_per_entity, options, fact_dense_allowed)
     }
 
     /// Off-lock truth resolution over the pre-acquired SQL snapshot, then the
@@ -631,11 +635,12 @@ impl ProfileSnapshot {
     }
 }
 
-fn rank_profiles_assembled(query: &str, as_of: &str, entities: Vec<EntityRow>, linked: HashMap<String, Vec<String>>, names: HashMap<String, String>, rows: Vec<DedupedProfileFact>, max_facts_per_entity: usize) -> EntityProfileResponse {
+#[allow(clippy::too_many_arguments)]
+fn rank_profiles_assembled(query: &str, as_of: &str, entities: Vec<EntityRow>, linked: HashMap<String, Vec<String>>, names: HashMap<String, String>, rows: Vec<DedupedProfileFact>, max_facts_per_entity: usize, fact_dense_allowed: bool) -> EntityProfileResponse {
     let (entities, linked, names, rows) = (entities, linked, names, rows);
     if rows.is_empty() || entities.is_empty() { return insufficient(query, as_of); }
     let qwords = norm_words(query);
-    let qvec = crate::embed::embed_query(query);
+    let qvec = if fact_dense_allowed { crate::embed::embed_query(query) } else { None };
     let visible_vectors = embed_visible_semantics(&rows, &qvec);
     let max_facts = max_facts_per_entity.clamp(1, 200);
     let mut profiles = Vec::new();
@@ -842,12 +847,13 @@ fn rank_profiles_packed(
     rows: Vec<DedupedProfileFact>,
     max_facts_per_entity: usize,
     options: &super::pack::ProfilePackOptions,
+    fact_dense_allowed: bool,
 ) -> EntityProfileResponse {
     if rows.is_empty() || entities.is_empty() {
         return super::pack::pack_candidates(query, as_of, Vec::new(), max_facts_per_entity, options, false);
     }
     let qwords = norm_words(query);
-    let qvec = crate::embed::embed_query(query);
+    let qvec = if fact_dense_allowed { crate::embed::embed_query(query) } else { None };
     let visible_vectors = embed_visible_semantics(&rows, &qvec);
     let mut candidates: Vec<super::pack::PackItem> = Vec::new();
     for primary in &entities {

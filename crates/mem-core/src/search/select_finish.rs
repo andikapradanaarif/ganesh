@@ -14,7 +14,7 @@ pub(crate) fn finish_response(query: &str, hits: Vec<PassageHit>, conflicted: bo
     let supported_margin: f64 = mem_brand::env_var("SUPPORTED_MARGIN")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0.5);
+        .unwrap_or_else(|| crate::qa_verify::active_calibration().supported_margin);
     let supported_coverage: f64 = mem_brand::env_var("SUPPORTED_COVERAGE")
         .ok()
         .and_then(|v| v.parse().ok())

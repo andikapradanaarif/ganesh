@@ -447,7 +447,8 @@ fn projected_cache_never_reuses_vectors_across_projections_or_model_identities()
     );
 
     // (c-ii) A different model identity never reuses the cached vector even
-    // for the identical projection text.
+    // for the identical projection text — while a store still certified to
+    // identity-a degrades safely to lexical-only until migrated (MP7).
     let backend2 = Arc::new(ProjectedCacheEmbedder {
         identity: "projected-identity-b".into(),
         available: AtomicBool::new(true),
@@ -456,6 +457,16 @@ fn projected_cache_never_reuses_vectors_across_projections_or_model_identities()
     });
     mem_core::models::install_embedder(backend2.clone());
     let _ = mem_core::facts::search_facts(&store, &["alpha".into()], "anything", "2026-02-01", "", false, 5).unwrap();
+    assert!(
+        backend2.texts.lock().unwrap().is_empty(),
+        "mismatched certified store must degrade to lexical-only rather than scoring under identity-b"
+    );
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut store2 = Store::open(&dir2.path().join("pi2.db")).unwrap();
+    projected_fixture(&mut store2, "idalpha", "idbeta", "pi");
+    mem_core::store::revoke(&store2, "pc-b", "alpha").unwrap();
+    backend2.texts.lock().unwrap().clear();
+    let _ = mem_core::facts::search_facts(&store2, &["alpha".into()], "anything", "2026-02-01", "", false, 5).unwrap();
     let reembedded: Vec<String> = backend2.texts.lock().unwrap().iter().filter(|t| t.starts_with("Alice lives in Paris")).cloned().collect();
     assert!(
         !reembedded.is_empty(),

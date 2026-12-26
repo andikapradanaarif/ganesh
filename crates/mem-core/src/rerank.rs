@@ -283,10 +283,50 @@ fn load_from_dir(dir: &str) -> Option<LocalReranker> {
 /// score extraction and sequence budgets change scoring behavior.
 pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::RerankerManifest) -> String {
     let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
-    let base = if manifest_present {
-        let weights_digest = sha256_prefix(&format!("{dir}/{}", manifest.weights_file));
-        let manifest_digest = sha256_prefix(&format!("{dir}/mem_model.json"));
-        format!("{weights_digest}+manifest-{manifest_digest}")
+    let weights_path = std::path::Path::new(dir).join(&manifest.weights_file);
+    let external_files = if weights_path.is_file() {
+        match crate::model_manifest::onnx_external_data_files(&weights_path) {
+            Ok(ext) => ext,
+            Err(_) => return "error".to_string(),
+        }
+    } else {
+        Vec::new()
+    };
+    let base = if manifest_present || !external_files.is_empty() {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        let mut files = vec![
+            "config.json".to_string(),
+            "tokenizer.json".to_string(),
+            manifest.weights_file.clone(),
+        ];
+        files.extend(external_files);
+        if manifest_present {
+            files.push("mem_model.json".to_string());
+        }
+        let mut any = false;
+        for name in &files {
+            let path = std::path::Path::new(dir).join(name);
+            if !path.is_file() {
+                continue;
+            }
+            any = true;
+            h.update(name.as_bytes());
+            if crate::model_manifest::stream_sha256_update(&mut h, &path).is_err() {
+                return "error".to_string();
+            }
+        }
+        if !any {
+            "missing".to_string()
+        } else {
+            let bundle = format!("{:x}", h.finalize())[..12].to_string();
+            if manifest_present {
+                let manifest_digest = sha256_prefix(&format!("{dir}/mem_model.json"));
+                format!("{bundle}+manifest-{manifest_digest}")
+            } else {
+                bundle
+            }
+        }
     } else {
         sha256_prefix(&format!("{dir}/{}", manifest.weights_file))
     };
@@ -320,6 +360,10 @@ fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
+        return None;
+    }
+    if let Err(e) = crate::model_manifest::verify_external_data_files(&dir, &manifest.weights_file) {
+        eprintln!("reranker external data invalid — refusing to load model: {e}");
         return None;
     }
     let session = Session::builder().ok()?
@@ -853,16 +897,10 @@ pub fn status_summary_for_dir(dir: &str) -> String {
 }
 
 fn sha256_prefix(path: &str) -> String {
-    use std::io::Read;
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return "unknown".to_string(),
-    };
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
-        return "unknown".to_string();
+    match crate::model_manifest::stream_sha256_file_with_len(std::path::Path::new(path)) {
+        Ok((_, hex)) => hex[..12].to_string(),
+        Err(_) => "unknown".to_string(),
     }
-    crate::citation::sha256_hex(&buf).chars().take(12).collect()
 }
 
 /// Fail-loud guard: refuse to run silently degraded when the operator

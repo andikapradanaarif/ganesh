@@ -170,10 +170,82 @@ impl Default for RerankerManifest {
     }
 }
 
+/// Retrieval calibration constants carried by the optional QA verifier
+/// manifest. Defaults match the frozen SQuAD 2.0 MiniLM constants bit-for-bit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QaCalibration {
+    /// Span-vs-null unanswerability threshold (default 0.0).
+    pub unanswerable_threshold: f32,
+    /// Minimum QA margin for `confidence: "supported"` (default 0.5).
+    pub supported_margin: f64,
+    /// Optional confident-extraction early-exit margin (default None = off).
+    pub early_exit_margin: Option<f32>,
+}
+
+impl Default for QaCalibration {
+    fn default() -> Self {
+        QaCalibration {
+            unanswerable_threshold: 0.0,
+            supported_margin: 0.5,
+            early_exit_margin: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQaCalibration {
+    unanswerable_threshold: Option<f32>,
+    supported_margin: Option<f64>,
+    early_exit_margin: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQaManifest {
+    weights_file: Option<String>,
+    max_seq_len: Option<usize>,
+    question_max_words: Option<usize>,
+    passage_max_words: Option<usize>,
+    max_answer_tokens: Option<usize>,
+    start_output_name: Option<String>,
+    end_output_name: Option<String>,
+    calibration: Option<RawQaCalibration>,
+}
+
+/// Validated QA verifier manifest. `Default` reproduces the exact frozen
+/// MiniLM SQuAD 2.0 settings bit-for-bit.
+#[derive(Clone, Debug)]
+pub struct QaManifest {
+    pub weights_file: String,
+    pub max_seq_len: usize,
+    pub question_max_words: usize,
+    pub passage_max_words: usize,
+    pub max_answer_tokens: usize,
+    pub start_output_name: Option<String>,
+    pub end_output_name: Option<String>,
+    pub calibration: QaCalibration,
+}
+
+impl Default for QaManifest {
+    fn default() -> Self {
+        QaManifest {
+            weights_file: "model-int8.onnx".to_string(),
+            max_seq_len: 512,
+            question_max_words: 64,
+            passage_max_words: 384,
+            max_answer_tokens: 30,
+            start_output_name: None,
+            end_output_name: None,
+            calibration: QaCalibration::default(),
+        }
+    }
+}
+
 /// A weights filename must be a single relative file name — no empty string,
 /// no path separators, no parent traversal. The model directory is the
 /// security boundary; a manifest must never reach outside it.
-fn validate_weights_file(name: &str) -> Result<String, String> {
+pub fn validate_weights_file(name: &str) -> Result<String, String> {
     // A weights file is exactly one normal path component: no separators,
     // no "." / ".." navigation, no drive prefixes, no whitespace padding.
     // The component decomposition is the idiomatic host-aware check — it
@@ -374,6 +446,466 @@ pub fn load_reranker_manifest(dir: &str) -> Result<Option<RerankerManifest>, Str
         out.score_index = Some(idx);
     }
     Ok(Some(out))
+}
+
+/// Load and validate `<dir>/mem_model.json` as a QA verifier manifest, same
+/// fail-loud contract as embedder and reranker manifests.
+pub fn load_qa_manifest(dir: &str) -> Result<Option<QaManifest>, String> {
+    let path = format!("{dir}/mem_model.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{path}: unreadable ({e})")),
+    };
+    let raw: RawQaManifest =
+        serde_json::from_str(&text).map_err(|e| format!("{path}: invalid JSON or schema: {e}"))?;
+    let (max_positions, _) = config_values(dir);
+    let mut out = QaManifest::default();
+    if let Some(w) = raw.weights_file.as_deref() {
+        out.weights_file = validate_weights_file(w).map_err(|m| format!("{path}: {m}"))?;
+    }
+    let raw_seq = raw.max_seq_len.unwrap_or(512);
+    out.max_seq_len = max_positions.map(|cap| raw_seq.min(cap)).unwrap_or(raw_seq);
+    if out.max_seq_len < 32 {
+        return Err(format!("{path}: max_seq_len {} is degenerate (< 32)", out.max_seq_len));
+    }
+    if let Some(q) = raw.question_max_words {
+        if q == 0 {
+            return Err(format!("{path}: question_max_words must be >= 1"));
+        }
+        out.question_max_words = q;
+    }
+    if let Some(p) = raw.passage_max_words {
+        if p == 0 {
+            return Err(format!("{path}: passage_max_words must be >= 1"));
+        }
+        out.passage_max_words = p;
+    }
+    if let Some(a) = raw.max_answer_tokens {
+        if a == 0 {
+            return Err(format!("{path}: max_answer_tokens must be >= 1"));
+        }
+        out.max_answer_tokens = a;
+    }
+    if let Some(s) = raw.start_output_name {
+        if s.trim().is_empty() {
+            return Err(format!("{path}: start_output_name must not be empty"));
+        }
+        out.start_output_name = Some(s);
+    }
+    if let Some(e) = raw.end_output_name {
+        if e.trim().is_empty() {
+            return Err(format!("{path}: end_output_name must not be empty"));
+        }
+        out.end_output_name = Some(e);
+    }
+    if let (Some(s), Some(e)) = (out.start_output_name.as_deref(), out.end_output_name.as_deref()) {
+        if s == e {
+            return Err(format!("{path}: start_output_name and end_output_name must differ ({s:?})"));
+        }
+    }
+    if let Some(cal) = raw.calibration {
+        if let Some(v) = cal.unanswerable_threshold {
+            if !v.is_finite() {
+                return Err(format!("{path}: unanswerable_threshold {v} must be finite"));
+            }
+            out.calibration.unanswerable_threshold = v;
+        }
+        if let Some(v) = cal.supported_margin {
+            if !v.is_finite() {
+                return Err(format!("{path}: supported_margin {v} must be finite"));
+            }
+            out.calibration.supported_margin = v;
+        }
+        if let Some(v) = cal.early_exit_margin {
+            if !v.is_finite() {
+                return Err(format!("{path}: early_exit_margin {v} must be finite"));
+            }
+            out.calibration.early_exit_margin = Some(v);
+        }
+    }
+    Ok(Some(out))
+}
+
+// ---------------------------------------------------------------------------
+// Streamed file hashing (64 KiB buffer — never loads full weights into RAM)
+// ---------------------------------------------------------------------------
+
+/// Feed `path` into an existing SHA-256 hasher using a fixed 64 KiB buffer.
+/// Returns the exact byte length streamed.
+pub fn stream_sha256_update(hasher: &mut sha2::Sha256, path: &std::path::Path) -> std::io::Result<u64> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Streamed `(byte_len, full_sha256_hex)` for a single file.
+pub fn stream_sha256_file_with_len(path: &std::path::Path) -> std::io::Result<(u64, String)> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let len = stream_sha256_update(&mut hasher, path)?;
+    Ok((len, format!("{:x}", hasher.finalize())))
+}
+
+/// Streamed 12-hex-char SHA-256 prefix matching the frozen report format.
+/// Returns `"missing"` when absent and `"error"` on I/O failure.
+pub fn sha256_file_prefix(path: &std::path::Path) -> String {
+    match stream_sha256_file_with_len(path) {
+        Ok((_, hex)) => hex[..12].to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
+        Err(_) => "error".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency ONNX external-data scanner (protobuf wire format)
+// ---------------------------------------------------------------------------
+
+const MAX_PROTO_DEPTH: usize = 32;
+
+/// Streaming reader over a bounded sub-slice of a `File`, so scanning a large
+/// single-file ONNX graph seeks past `raw_data` blobs instead of allocating
+/// the full weights file in RAM.
+struct ProtoReader<'a, R: std::io::Read + std::io::Seek> {
+    reader: &'a mut R,
+    pos: u64,
+    end: u64,
+}
+
+impl<'a, R: std::io::Read + std::io::Seek> ProtoReader<'a, R> {
+    fn new(reader: &'a mut R, start: u64, end: u64) -> Self {
+        Self { reader, pos: start, end }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.end.saturating_sub(self.pos)
+    }
+
+    fn read_byte(&mut self) -> Result<u8, String> {
+        if self.pos >= self.end {
+            return Err("truncated protobuf data".to_string());
+        }
+        let mut b = [0u8; 1];
+        self.reader.read_exact(&mut b).map_err(|e| format!("protobuf read error: {e}"))?;
+        self.pos += 1;
+        Ok(b[0])
+    }
+
+    fn read_varint(&mut self) -> Result<u64, String> {
+        let mut out = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.read_byte()?;
+            let val = (b & 0x7f) as u64;
+            if shift == 63 && val > 1 {
+                return Err("protobuf varint overflow".to_string());
+            }
+            out |= val << shift;
+            if b & 0x80 == 0 {
+                return Ok(out);
+            }
+        }
+        Err("protobuf varint exceeds 10 bytes".to_string())
+    }
+
+    fn read_tag(&mut self) -> Result<Option<(u32, u8)>, String> {
+        if self.remaining() == 0 {
+            return Ok(None);
+        }
+        let tag = self.read_varint()?;
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 0x07) as u8;
+        if field == 0 {
+            return Err("invalid protobuf field number 0".to_string());
+        }
+        Ok(Some((field, wire)))
+    }
+
+    fn read_len_delimited_bounds(&mut self) -> Result<(u64, u64), String> {
+        let len = self.read_varint()?;
+        if len > self.remaining() {
+            return Err(format!("protobuf length {len} exceeds remaining {} bytes", self.remaining()));
+        }
+        let start = self.pos;
+        let end = start + len;
+        Ok((start, end))
+    }
+
+    fn seek_to(&mut self, pos: u64) -> Result<(), String> {
+        if pos > self.end {
+            return Err("protobuf seek past message boundary".to_string());
+        }
+        self.reader
+            .seek(std::io::SeekFrom::Start(pos))
+            .map_err(|e| format!("protobuf seek error: {e}"))?;
+        self.pos = pos;
+        Ok(())
+    }
+
+    fn skip_field(&mut self, wire: u8) -> Result<(), String> {
+        match wire {
+            0 => {
+                let _ = self.read_varint()?;
+                Ok(())
+            }
+            1 => {
+                if self.remaining() < 8 {
+                    return Err("truncated 64-bit protobuf field".to_string());
+                }
+                self.seek_to(self.pos + 8)
+            }
+            2 => {
+                let (_, end) = self.read_len_delimited_bounds()?;
+                self.seek_to(end)
+            }
+            5 => {
+                if self.remaining() < 4 {
+                    return Err("truncated 32-bit protobuf field".to_string());
+                }
+                self.seek_to(self.pos + 4)
+            }
+            other => Err(format!("unsupported protobuf wire type {other}")),
+        }
+    }
+
+    fn read_string(&mut self) -> Result<String, String> {
+        let (start, end) = self.read_len_delimited_bounds()?;
+        let len = (end - start) as usize;
+        let mut buf = vec![0u8; len];
+        self.reader.read_exact(&mut buf).map_err(|e| format!("protobuf string read error: {e}"))?;
+        self.pos = end;
+        String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in protobuf string: {e}"))
+    }
+}
+
+fn scan_string_entry<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+) -> Result<(String, String), String> {
+    let mut key = String::new();
+    let mut value = String::new();
+    let mut p = ProtoReader::new(r, start, end);
+    while let Some((field, wire)) = p.read_tag()? {
+        match (field, wire) {
+            (1, 2) => key = p.read_string()?,
+            (2, 2) => value = p.read_string()?,
+            (_, w) => p.skip_field(w)?,
+        }
+    }
+    Ok((key, value))
+}
+
+fn scan_tensor_proto<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut is_external = false;
+    let mut locations: Vec<String> = Vec::new();
+    let mut p = ProtoReader::new(r, start, end);
+    while let Some((field, wire)) = p.read_tag()? {
+        match (field, wire) {
+            (13, 2) => {
+                let (es, ee) = p.read_len_delimited_bounds()?;
+                let (k, v) = scan_string_entry(p.reader, es, ee)?;
+                p.seek_to(ee)?;
+                if k == "location" {
+                    let validated = validate_weights_file(&v)
+                        .map_err(|m| format!("external_data location invalid: {m}"))?;
+                    locations.push(validated);
+                }
+            }
+            (14, 0) => {
+                if p.read_varint()? == 1 {
+                    is_external = true;
+                }
+            }
+            (_, w) => p.skip_field(w)?,
+        }
+    }
+    if is_external && locations.is_empty() {
+        return Err("ONNX TensorProto sets data_location=EXTERNAL without a location entry".to_string());
+    }
+    out.extend(locations);
+    Ok(())
+}
+
+fn scan_sparse_tensor_proto<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut p = ProtoReader::new(r, start, end);
+    while let Some((field, wire)) = p.read_tag()? {
+        match (field, wire) {
+            (1 | 2, 2) => {
+                let (ts, te) = p.read_len_delimited_bounds()?;
+                scan_tensor_proto(p.reader, ts, te, out)?;
+                p.seek_to(te)?;
+            }
+            (_, w) => p.skip_field(w)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_attribute_proto<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    if depth > MAX_PROTO_DEPTH {
+        return Err("ONNX protobuf nesting exceeds depth limit".to_string());
+    }
+    let mut p = ProtoReader::new(r, start, end);
+    while let Some((field, wire)) = p.read_tag()? {
+        match (field, wire) {
+            // AttributeProto.t (5) and AttributeProto.tensors (9)
+            (5 | 9, 2) => {
+                let (ts, te) = p.read_len_delimited_bounds()?;
+                scan_tensor_proto(p.reader, ts, te, out)?;
+                p.seek_to(te)?;
+            }
+            // AttributeProto.g (8) and AttributeProto.graphs (10)
+            (8 | 10, 2) => {
+                let (gs, ge) = p.read_len_delimited_bounds()?;
+                scan_graph_proto(p.reader, gs, ge, depth + 1, out)?;
+                p.seek_to(ge)?;
+            }
+            // AttributeProto.sparse_tensor (22) and sparse_tensors (23)
+            (22 | 23, 2) => {
+                let (ss, se) = p.read_len_delimited_bounds()?;
+                scan_sparse_tensor_proto(p.reader, ss, se, out)?;
+                p.seek_to(se)?;
+            }
+            (_, w) => p.skip_field(w)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_node_proto<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut p = ProtoReader::new(r, start, end);
+    while let Some((field, wire)) = p.read_tag()? {
+        match (field, wire) {
+            (5, 2) => {
+                let (as_, ae) = p.read_len_delimited_bounds()?;
+                scan_attribute_proto(p.reader, as_, ae, depth, out)?;
+                p.seek_to(ae)?;
+            }
+            (_, w) => p.skip_field(w)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_graph_proto<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    if depth > MAX_PROTO_DEPTH {
+        return Err("ONNX protobuf nesting exceeds depth limit".to_string());
+    }
+    let mut p = ProtoReader::new(r, start, end);
+    while let Some((field, wire)) = p.read_tag()? {
+        match (field, wire) {
+            (1, 2) => {
+                let (ns, ne) = p.read_len_delimited_bounds()?;
+                scan_node_proto(p.reader, ns, ne, depth, out)?;
+                p.seek_to(ne)?;
+            }
+            (5, 2) => {
+                let (ts, te) = p.read_len_delimited_bounds()?;
+                scan_tensor_proto(p.reader, ts, te, out)?;
+                p.seek_to(te)?;
+            }
+            (15, 2) => {
+                let (ss, se) = p.read_len_delimited_bounds()?;
+                scan_sparse_tensor_proto(p.reader, ss, se, out)?;
+                p.seek_to(se)?;
+            }
+            (_, w) => p.skip_field(w)?,
+        }
+    }
+    Ok(())
+}
+
+/// Discover all external tensor data filenames referenced by an ONNX model
+/// graph (`TensorProto.external_data` / `data_location == EXTERNAL`), walking
+/// `ModelProto.graph` initializers, sparse initializers, and nested subgraph
+/// attributes. Every discovered filename is validated with
+/// `validate_weights_file` (single filename inside the model directory — no
+/// separators, `..`, or absolute paths). Returns sorted, deduplicated names.
+pub fn onnx_external_data_files(onnx_path: &std::path::Path) -> Result<Vec<String>, String> {
+    let file = std::fs::File::open(onnx_path)
+        .map_err(|e| format!("{}: unreadable ONNX file ({e})", onnx_path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("{}: metadata failed ({e})", onnx_path.display()))?
+        .len();
+    let mut reader = std::io::BufReader::new(file);
+    let mut out = Vec::new();
+    {
+        let mut p = ProtoReader::new(&mut reader, 0, len);
+        while let Some((field, wire)) = p.read_tag()? {
+            match (field, wire) {
+                // ModelProto.graph (field 7)
+                (7, 2) => {
+                    let (gs, ge) = p.read_len_delimited_bounds()?;
+                    scan_graph_proto(p.reader, gs, ge, 0, &mut out)?;
+                    p.seek_to(ge)?;
+                }
+                (_, w) => p.skip_field(w)?,
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Discover and verify that every external tensor data file referenced by
+/// `<dir>/<weights_file>` exists as a regular file inside `dir`.
+pub fn verify_external_data_files(dir: &str, weights_file: &str) -> Result<Vec<String>, String> {
+    let onnx_path = std::path::Path::new(dir).join(weights_file);
+    let external = onnx_external_data_files(&onnx_path)?;
+    for name in &external {
+        let full = std::path::Path::new(dir).join(name);
+        if !full.is_file() {
+            return Err(format!(
+                "ONNX model {} references missing external data file {:?} in {dir}",
+                onnx_path.display(),
+                name
+            ));
+        }
+    }
+    Ok(external)
 }
 
 /// Extract one relevance score per row from a cross-encoder output tensor.
@@ -675,5 +1207,168 @@ mod tests {
         assert!(validate_weights_file("").is_err());
         assert!(validate_weights_file(" model.onnx").is_err(), "leading whitespace");
         assert!(validate_weights_file("model.onnx ").is_err(), "trailing whitespace");
+    }
+
+    // Minimal protobuf encoders for synthetic ONNX external-data tests.
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn pb_tag(out: &mut Vec<u8>, field: u32, wire: u8) {
+        pb_varint(out, ((field as u64) << 3) | (wire as u64));
+    }
+    fn pb_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+        pb_tag(out, field, 2);
+        pb_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+    fn pb_external_tensor(location: &str) -> Vec<u8> {
+        let mut entry = Vec::new();
+        pb_bytes(&mut entry, 1, b"location");
+        pb_bytes(&mut entry, 2, location.as_bytes());
+        let mut tensor = Vec::new();
+        pb_bytes(&mut tensor, 13, &entry);
+        pb_tag(&mut tensor, 14, 0);
+        pb_varint(&mut tensor, 1); // EXTERNAL
+        tensor
+    }
+    fn pb_model_with_graph(graph: &[u8]) -> Vec<u8> {
+        let mut model = Vec::new();
+        pb_bytes(&mut model, 7, graph);
+        model
+    }
+
+    #[test]
+    fn onnx_external_data_discovers_initializer_and_nested_subgraph() {
+        let mut sub_graph = Vec::new();
+        pb_bytes(&mut sub_graph, 5, &pb_external_tensor("weights_b.bin"));
+        let mut attr_g = Vec::new();
+        pb_bytes(&mut attr_g, 8, &sub_graph); // AttributeProto.g
+        let mut attr_t = Vec::new();
+        pb_bytes(&mut attr_t, 5, &pb_external_tensor("weights_a.bin")); // AttributeProto.t
+        let mut node = Vec::new();
+        pb_bytes(&mut node, 5, &attr_g);
+        pb_bytes(&mut node, 5, &attr_t);
+
+        let mut sparse = Vec::new();
+        pb_bytes(&mut sparse, 1, &pb_external_tensor("weights_a.bin")); // duplicate -> deduped
+
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 5, &pb_external_tensor("model.onnx_data"));
+        pb_bytes(&mut graph, 15, &sparse);
+        pb_bytes(&mut graph, 1, &node);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.onnx");
+        std::fs::write(&path, pb_model_with_graph(&graph)).unwrap();
+        let found = onnx_external_data_files(&path).unwrap();
+        assert_eq!(found, vec!["model.onnx_data", "weights_a.bin", "weights_b.bin"]);
+
+        // Missing external file fails verify_external_data_files loudly.
+        assert!(verify_external_data_files(dir.path().to_str().unwrap(), "model.onnx").is_err());
+        for f in &found {
+            std::fs::write(dir.path().join(f), b"weights").unwrap();
+        }
+        assert_eq!(verify_external_data_files(dir.path().to_str().unwrap(), "model.onnx").unwrap(), found);
+    }
+
+    #[test]
+    fn onnx_external_data_rejects_traversal_abs_and_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad in ["../escape.bin", "/abs/path.bin", "sub/nested.bin", ""] {
+            let mut graph = Vec::new();
+            pb_bytes(&mut graph, 5, &pb_external_tensor(bad));
+            let path = dir.path().join("bad.onnx");
+            std::fs::write(&path, pb_model_with_graph(&graph)).unwrap();
+            assert!(
+                onnx_external_data_files(&path).is_err(),
+                "external_data location {bad:?} must be rejected"
+            );
+        }
+        // data_location == EXTERNAL without a location entry.
+        let mut t = Vec::new();
+        pb_tag(&mut t, 14, 0);
+        pb_varint(&mut t, 1);
+        let mut g = Vec::new();
+        pb_bytes(&mut g, 5, &t);
+        let path = dir.path().join("noloc.onnx");
+        std::fs::write(&path, pb_model_with_graph(&g)).unwrap();
+        assert!(onnx_external_data_files(&path).is_err());
+
+        // Truncated wire bytes fail cleanly without panicking.
+        let trunc = dir.path().join("trunc.onnx");
+        std::fs::write(&trunc, [0x3a, 0x10, 0x01, 0x02]).unwrap();
+        assert!(onnx_external_data_files(&trunc).is_err());
+    }
+
+    #[test]
+    fn qa_manifest_validation_enforces_schema_and_ranges() {
+        let d = write_dir(None, None);
+        assert!(load_qa_manifest(d.path().to_str().unwrap()).unwrap().is_none());
+
+        for (body, what) in [
+            (r#"{"unknown":1}"#, "unknown field"),
+            (r#"{"weights_file":"../qa.onnx"}"#, "path traversal"),
+            (r#"{"max_seq_len":16}"#, "degenerate max_seq_len < 32"),
+            (r#"{"question_max_words":0}"#, "zero question_max_words"),
+            (r#"{"passage_max_words":0}"#, "zero passage_max_words"),
+            (r#"{"max_answer_tokens":0}"#, "zero max_answer_tokens"),
+            (r#"{"start_output_name":"logits","end_output_name":"logits"}"#, "equal start/end names"),
+            (r#"{"start_output_name":"   "}"#, "blank start_output_name"),
+            (r#"{"calibration":{"unanswerable_threshold":1e400}}"#, "non-finite threshold"),
+            (r#"{"calibration":{"supported_margin":1e400}}"#, "non-finite supported_margin"),
+            (r#"{"calibration":{"early_exit_margin":1e400}}"#, "non-finite early_exit_margin"),
+        ] {
+            let dir = write_dir(Some(body), Some(r#"{"max_position_embeddings":512}"#));
+            assert!(
+                load_qa_manifest(dir.path().to_str().unwrap()).is_err(),
+                "{what} must be rejected"
+            );
+        }
+
+        let ok = write_dir(
+            Some(r#"{"weights_file":"qa-v2.onnx","max_seq_len":1024,"question_max_words":48,"passage_max_words":256,"max_answer_tokens":20,"start_output_name":"s","end_output_name":"e","calibration":{"unanswerable_threshold":0.25,"supported_margin":1.2,"early_exit_margin":3.0}}"#),
+            Some(r#"{"max_position_embeddings":512}"#),
+        );
+        let m = load_qa_manifest(ok.path().to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(m.weights_file, "qa-v2.onnx");
+        assert_eq!(m.max_seq_len, 512, "capped by config.json");
+        assert_eq!(m.question_max_words, 48);
+        assert_eq!(m.passage_max_words, 256);
+        assert_eq!(m.max_answer_tokens, 20);
+        assert_eq!(m.start_output_name.as_deref(), Some("s"));
+        assert_eq!(m.end_output_name.as_deref(), Some("e"));
+        assert_eq!(m.calibration.unanswerable_threshold, 0.25);
+        assert_eq!(m.calibration.supported_margin, 1.2);
+        assert_eq!(m.calibration.early_exit_margin, Some(3.0));
+    }
+
+    #[test]
+    fn mp2_external_data_mutates_embed_rerank_and_qa_hashes() {
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 5, &pb_external_tensor("ext.bin"));
+        let model_bytes = pb_model_with_graph(&graph);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model-int8.onnx"), &model_bytes).unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"max_position_embeddings":512}"#).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("ext.bin"), b"version-1").unwrap();
+        let d = dir.path().to_str().unwrap();
+
+        let e1 = crate::embed::local_model_hash_for_dir(d);
+        let r1 = crate::rerank::artifact_hash_for_dir(d, &RerankerManifest::default());
+        let q1 = crate::qa_verify::artifact_hash_for_dir(d, &QaManifest::default());
+
+        std::fs::write(dir.path().join("ext.bin"), b"version-2").unwrap();
+        let e2 = crate::embed::local_model_hash_for_dir(d);
+        let r2 = crate::rerank::artifact_hash_for_dir(d, &RerankerManifest::default());
+        let q2 = crate::qa_verify::artifact_hash_for_dir(d, &QaManifest::default());
+
+        assert_ne!(e1, e2, "embedder hash must change when external data bytes change");
+        assert_ne!(r1, r2, "reranker hash must change when external data bytes change");
+        assert_ne!(q1, q2, "QA hash must change when external data bytes change");
     }
 }

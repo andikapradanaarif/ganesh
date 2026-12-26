@@ -148,6 +148,10 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
     if !std::path::Path::new(&weights).exists() {
         return None;
     }
+    if let Err(e) = crate::model_manifest::verify_external_data_files(dir, &manifest.weights_file) {
+        eprintln!("embedder external data invalid — refusing to load model: {e}");
+        return None;
+    }
     let session = Session::builder().ok()?
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(mem_brand::env_var("ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
@@ -832,28 +836,32 @@ pub fn local_model_hash_for_dir(dir: &str) -> String {
     } else {
         "model-int8.onnx".to_string()
     };
-    let mut files = vec!["config.json".to_string(), weights, "tokenizer.json".to_string()];
+    let mut files = vec!["config.json".to_string(), weights.clone(), "tokenizer.json".to_string()];
     if manifest_present {
         files.push("mem_model.json".to_string());
     }
+    // External tensor data files (modern HF ONNX exports) change model
+    // weights even when the wrapper .onnx graph is unchanged. Append them
+    // sorted only when non-empty so frozen single-file directories keep
+    // their exact legacy hash bit-for-bit.
+    let weights_path = std::path::Path::new(dir).join(&weights);
+    if weights_path.is_file() {
+        match crate::model_manifest::onnx_external_data_files(&weights_path) {
+            Ok(ext) => files.extend(ext),
+            Err(_) => return "error".to_string(),
+        }
+    }
     let mut h = sha2::Sha256::new();
-    use std::io::Read;
     let mut any = false;
     for name in &files {
-        let path = format!("{dir}/{name}");
-        let mut f = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
+        let path = std::path::Path::new(dir).join(name);
+        if !path.is_file() {
+            continue;
+        }
         any = true;
         h.update(name.as_bytes());
-        let mut buf = [0u8; 65536];
-        loop {
-            match f.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => h.update(&buf[..n]),
-                Err(_) => return "error".to_string(),
-            }
+        if crate::model_manifest::stream_sha256_update(&mut h, &path).is_err() {
+            return "error".to_string();
         }
     }
     // The effective query prefix is an input-affecting bundle component.
@@ -977,22 +985,7 @@ pub fn status_summary() -> String {
 }
 
 fn sha256_prefix(path: &str) -> String {
-    use std::io::Read;
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return "missing".to_string(),
-    };
-    let mut h = sha2::Sha256::new();
-    use sha2::Digest;
-    let mut buf = [0u8; 65536];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => h.update(&buf[..n]),
-            Err(_) => return "error".to_string(),
-        }
-    }
-    format!("{:x}", h.finalize())[..12].to_string()
+    crate::model_manifest::sha256_file_prefix(std::path::Path::new(path))
 }
 
 /// Manifest parameters of the active local embedder as a JSON summary —
@@ -1265,14 +1258,17 @@ mod tests {
     fn bundle_identity_legacy_exact_and_manifest_sensitive() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().to_str().unwrap();
+        // Minimal valid ONNX ModelProto (empty GraphProto: field 7, wire 2, len 0)
+        // so the external-data scanner validates it cleanly without false errors.
+        let weights: &[u8] = b"\x3a\x00";
         std::fs::write(format!("{d}/config.json"), b"cfg").unwrap();
-        std::fs::write(format!("{d}/model-int8.onnx"), b"weights").unwrap();
+        std::fs::write(format!("{d}/model-int8.onnx"), weights).unwrap();
         std::fs::write(format!("{d}/tokenizer.json"), b"tok").unwrap();
         let legacy = super::local_model_hash_for_dir(d);
         // Exact legacy formula: sha256 over name-framed file bytes, first 12 hex.
         use sha2::Digest;
         let mut h = sha2::Sha256::new();
-        for (name, bytes) in [("config.json", b"cfg".as_slice()), ("model-int8.onnx", b"weights"), ("tokenizer.json", b"tok")] {
+        for (name, bytes) in [("config.json", b"cfg".as_slice()), ("model-int8.onnx", weights), ("tokenizer.json", b"tok")] {
             h.update(name.as_bytes());
             h.update(bytes);
         }
