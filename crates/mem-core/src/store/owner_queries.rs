@@ -547,6 +547,10 @@ pub fn redact_leaked_keys(store: &Store, key_labels: &[(String, String)]) -> Res
                     "DELETE FROM embeddings WHERE passage_id IN (SELECT id FROM passages WHERE revision = ?1)",
                     params![rev],
                 )?;
+                store.conn.execute(
+                    "DELETE FROM embedding_migration_passages WHERE passage_id IN (SELECT id FROM passages WHERE revision = ?1)",
+                    params![rev],
+                )?;
             }
         }
         redacted += store

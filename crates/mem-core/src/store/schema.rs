@@ -240,6 +240,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_passage_entities_entity ON passage_entities(entity);
              CREATE INDEX IF NOT EXISTS idx_revisions_article ON revisions(article_id);
              CREATE INDEX IF NOT EXISTS idx_passages_revision ON passages(revision);
+             CREATE INDEX IF NOT EXISTS idx_mig_passages_pid ON embedding_migration_passages(passage_id);
+             CREATE INDEX IF NOT EXISTS idx_mig_facts_fid ON embedding_migration_facts(fact_id);
              CREATE INDEX IF NOT EXISTS idx_supports_claim ON supports(claim_revision);
              CREATE INDEX IF NOT EXISTS idx_supports_support ON supports(support_revision);
              CREATE INDEX IF NOT EXISTS idx_revocations_rev_project ON revocations(revision, project);

@@ -815,11 +815,18 @@ fn scan_function_proto<R: std::io::Read + std::io::Seek>(
     let mut p = ProtoReader::new(r, start, end);
     while let Some((field, wire)) = p.read_tag()? {
         match (field, wire) {
-            // FunctionProto.node (field 6)
-            (6, 2) => {
+            // Official onnx.proto FunctionProto field numbers:
+            //   attribute = 6 (repeated string parameter names — skipped),
+            //   node = 7, attribute_proto = 11.
+            (7, 2) => {
                 let (ns, ne) = p.read_len_delimited_bounds()?;
                 scan_node_proto(p.reader, ns, ne, depth, out)?;
                 p.seek_to(ne)?;
+            }
+            (11, 2) => {
+                let (as_, ae) = p.read_len_delimited_bounds()?;
+                scan_attribute_proto(p.reader, as_, ae, depth, out)?;
+                p.seek_to(ae)?;
             }
             (_, w) => p.skip_field(w)?,
         }
@@ -1301,13 +1308,18 @@ mod tests {
         pb_bytes(&mut node, 5, &attr_packed_ints);
         pb_bytes(&mut node, 5, &attr_strings);
 
-        // FunctionProto.node (field 6) inside ModelProto.functions (field 25).
+        // Official FunctionProto field numbers inside ModelProto.functions
+        // (field 25): attribute = 6, node = 7, attribute_proto = 11.
         let mut fn_attr_t = Vec::new();
         pb_bytes(&mut fn_attr_t, 5, &pb_external_tensor("weights_fn.bin"));
         let mut fn_node = Vec::new();
         pb_bytes(&mut fn_node, 5, &fn_attr_t);
+        let mut fn_default_attr = Vec::new();
+        pb_bytes(&mut fn_default_attr, 5, &pb_external_tensor("default.bin"));
         let mut func = Vec::new();
-        pb_bytes(&mut func, 6, &fn_node);
+        pb_bytes(&mut func, 6, b"alpha");
+        pb_bytes(&mut func, 7, &fn_node);
+        pb_bytes(&mut func, 11, &fn_default_attr);
 
         let mut sparse = Vec::new();
         pb_bytes(&mut sparse, 1, &pb_external_tensor("weights_a.bin")); // duplicate -> deduped
@@ -1327,6 +1339,7 @@ mod tests {
         assert_eq!(
             found,
             vec![
+                "default.bin",
                 "model.onnx_data",
                 "weights_a.bin",
                 "weights_b.bin",
@@ -1361,6 +1374,33 @@ mod tests {
             onnx_external_data_files(&path).is_err(),
             "traversal inside AttributeProto.g (field 6) must be rejected"
         );
+    }
+
+    #[test]
+    fn onnx_external_data_rejects_traversal_inside_function_fields() {
+        for field in [7u32, 11u32] {
+            let mut attr_t = Vec::new();
+            pb_bytes(&mut attr_t, 5, &pb_external_tensor("../escape.bin"));
+            let payload = if field == 7 {
+                let mut node = Vec::new();
+                pb_bytes(&mut node, 5, &attr_t);
+                node
+            } else {
+                attr_t
+            };
+            let mut func = Vec::new();
+            pb_bytes(&mut func, 6, b"alpha");
+            pb_bytes(&mut func, field, &payload);
+            let mut model = pb_model_with_graph(&[]);
+            pb_bytes(&mut model, 25, &func);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("function_escape.onnx");
+            std::fs::write(&path, model).unwrap();
+            assert!(
+                onnx_external_data_files(&path).is_err(),
+                "traversal inside FunctionProto field {field} must be rejected"
+            );
+        }
     }
 
     #[test]

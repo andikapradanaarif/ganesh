@@ -136,6 +136,16 @@ fn support_for(store: &Store, revision: &str, text: &str) -> FactSupportInput {
     }
 }
 
+fn count_table_rows(db: &std::path::Path, table: &str) -> i64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+}
+
+fn import_one_passage(store: &mut Store, revision: &str, article: &str, text: &str) {
+    store.import_snapshot(&entry(revision, article, text), text.as_bytes()).unwrap();
+    store.rebuild_index().unwrap();
+}
+
 fn populate(store: &mut Store, n_revs: usize) {
     for i in 0..n_revs {
         let text = format!("Alice visited harbor district {i} with notebook {i}.");
@@ -679,4 +689,95 @@ fn f1_unestablished_provenance_disables_dense_and_reembeds_on_rebuild() {
         store.embedding_space_status(),
         EmbeddingSpaceStatus::Matched { model: "unest-b".into(), dim: 3 }
     );
+}
+
+
+#[test]
+fn f6_deleted_revisions_and_sources_purge_staged_embedding_rows() {
+    let _lock = test_lock();
+    for use_source_delete in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(if use_source_delete { "source.db" } else { "revision.db" });
+        let text = "Alice keeps a staged migration deletion regression note.";
+        let model_a = MockEmbedder::new("f6-a", 3, 61);
+        mem_core::models::install_embedder(model_a);
+        {
+            let mut store = Store::open(&db).unwrap();
+            import_one_passage(&mut store, "f6-r1", "f6-a1", text);
+            assert_eq!(count_table_rows(&db, "embeddings"), 1);
+        }
+
+        let model_b = MockEmbedder::new("f6-b", 3, 62);
+        mem_core::models::install_embedder(model_b);
+        {
+            let store = Store::open(&db).unwrap();
+            assert!(test_migrate_embeddings_interrupt_after(&store, 1).is_err());
+        }
+        assert_eq!(count_table_rows(&db, "embedding_migration_passages"), 1, "test must start with a staged row");
+
+        {
+            let store = Store::open(&db).unwrap();
+            if use_source_delete {
+                mem_core::store::delete_source(&store, "f6-a1", "f6 regression").unwrap();
+            } else {
+                mem_core::store::delete_revision(&store, "f6-r1").unwrap();
+            }
+        }
+
+        let reopened = Store::open(&db).unwrap();
+        assert_eq!(count_table_rows(&db, "passages"), 0);
+        assert_eq!(count_table_rows(&db, "embeddings"), 0);
+        assert_eq!(
+            count_table_rows(&db, "embedding_migration_passages"),
+            0,
+            "staged pre-delete vectors must be purged atomically (source_delete={use_source_delete})"
+        );
+        drop(reopened);
+    }
+}
+
+#[test]
+fn f9_empty_store_reconciles_stale_watermarks_and_accepts_active_model() {
+    let _lock = test_lock();
+    for (model_id, dim, seed) in [("empty-b3", 3usize, 71u8), ("empty-b8", 8usize, 72u8)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(format!("empty-{dim}.db"));
+        let text = "Alice keeps an empty-store watermark regression note.";
+        let model_a = MockEmbedder::new("empty-a", 3, 70);
+        mem_core::models::install_embedder(model_a);
+        {
+            let mut store = Store::open(&db).unwrap();
+            import_one_passage(&mut store, "empty-r1", "empty-a1", text);
+            assert_eq!(
+                store.embedding_space_status(),
+                EmbeddingSpaceStatus::Matched { model: "empty-a".into(), dim: 3 }
+            );
+            mem_core::store::delete_revision(&store, "empty-r1").unwrap();
+            assert_eq!(count_table_rows(&db, "passages"), 0);
+            assert_eq!(count_table_rows(&db, "embeddings"), 0);
+        }
+
+        let model_b = MockEmbedder::new(model_id, dim, seed);
+        mem_core::models::install_embedder(model_b);
+        {
+            let mut store = Store::open(&db).unwrap();
+            store.rebuild_index().unwrap();
+            assert_eq!(
+                store.embedding_space_status(),
+                EmbeddingSpaceStatus::Empty,
+                "empty store must clear stale Model A watermarks under {model_id} dim {dim}"
+            );
+            let new_text = format!("Alice accepts a fresh memory under {model_id}.");
+            store
+                .import_snapshot(&entry("empty-r2", "empty-a2", &new_text), new_text.as_bytes())
+                .unwrap();
+            store.rebuild_index().unwrap();
+            assert_eq!(
+                store.embedding_space_status(),
+                EmbeddingSpaceStatus::Matched { model: model_id.into(), dim },
+                "new writes certify the active model after empty-store reconciliation"
+            );
+            assert_eq!(embedding_row_count(&store), 1);
+        }
+    }
 }

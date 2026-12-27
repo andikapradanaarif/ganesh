@@ -1008,7 +1008,7 @@ impl Store {
                 }
                 let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                 tx.execute(
-                    "INSERT OR REPLACE INTO embedding_migration_passages (target_model, target_dim, passage_id, vector, text_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR REPLACE INTO embedding_migration_passages (target_model, target_dim, passage_id, vector, text_digest) SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM passages WHERE id = ?3)",
                     params![target_model, target_dim as i64, id, blob, digest],
                 )?;
             }
@@ -1042,7 +1042,7 @@ impl Store {
                 }
                 let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                 tx.execute(
-                    "INSERT OR REPLACE INTO embedding_migration_facts (target_model, target_dim, fact_id, vector, text_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR REPLACE INTO embedding_migration_facts (target_model, target_dim, fact_id, vector, text_digest) SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM facts WHERE fact_id = ?3)",
                     params![target_model, target_dim as i64, id, blob, digest],
                 )?;
             }
@@ -1248,6 +1248,29 @@ impl Store {
             .conn
             .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
             .unwrap_or(0);
+        if embed_rows.is_empty() && fact_count == 0 && crate::embed::available() {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+            let reconcile = (|| -> Result<(), StoreError> {
+                let live_passages: i64 = self.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0))?;
+                let live_facts: i64 = self.conn.query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))?;
+                let active_vectors: i64 = self.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))?;
+                let migration_in_progress = kv_get(&self.conn, "embed_migration_status").as_deref() == Some("in_progress");
+                if live_passages == 0 && live_facts == 0 && active_vectors == 0 && !migration_in_progress {
+                    self.conn.execute(
+                        "DELETE FROM kv_meta WHERE key IN ('embed_dim', 'embed_model', 'fact_embed_text')",
+                        [],
+                    )?;
+                }
+                Ok(())
+            })();
+            match reconcile {
+                Ok(()) => self.conn.execute_batch("COMMIT")?,
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        }
         if crate::embed::available() && (!embed_rows.is_empty() || fact_count > 0) {
             let dim_now = crate::embed::model_dim();
             let dim_stored: Option<usize> = kv_get(&self.conn, "embed_dim").and_then(|v| v.parse().ok());

@@ -73,6 +73,7 @@ pub(crate) fn delete_revision_rows_audited(conn: &Connection, revision: &str, ac
     for pid in &pids {
         conn.execute("DELETE FROM citations WHERE passage_id = ?1", params![pid])?;
         conn.execute("DELETE FROM embeddings WHERE passage_id = ?1", params![pid])?;
+        conn.execute("DELETE FROM embedding_migration_passages WHERE passage_id = ?1", params![pid])?;
         // Indexed FTS deletion (F5/G2): the mapping table resolves the FTS
         // docid in one indexed lookup instead of scanning the virtual table
         // for the UNINDEXED passage_id column. Every step is fail-closed —

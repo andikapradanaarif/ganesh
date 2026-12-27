@@ -466,9 +466,10 @@ fn windows_for(question: &str, passage: &str, passage_max_words: usize) -> Vec<S
         let mut seen = std::collections::BTreeSet::new();
         let mut n = 0;
         for w in &words[start..end] {
-            let lw = w.to_lowercase();
-            if qterms.contains(&lw) && seen.insert(lw) {
-                n += 1;
+            for tok in w.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+                if !tok.is_empty() && qterms.contains(tok) && seen.insert(tok.to_string()) {
+                    n += 1;
+                }
             }
         }
         n
@@ -490,11 +491,11 @@ fn score_with(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Result
     score_with_cap(m, question, passage, usize::MAX)
 }
 
-/// Token-budget-aware sliding windows for non-default QA manifests: measures
-/// the encoded question length, reserves 4 special-token slots, and slices the
-/// passage into overlapping token windows of size `avail_tokens` (stride
-/// `avail_tokens / 2`), bounded by `passage_max_words` and `MAX_WINDOWS = 4`
-/// (window 0 plus top query-term-overlap windows).
+/// Dual word- and token-budget sliding windows for non-default QA manifests:
+/// measures the encoded question length, reserves 4 special-token slots, and
+/// slides over the original whitespace words with half-window overlap. Every
+/// window is bounded by both `passage_max_words` and the encoded token budget,
+/// preserving original punctuation/casing without a tokenizer decode round-trip.
 fn token_windows_for(m: &LocalQaVerifier, question: &str, passage: &str) -> Vec<String> {
     const MAX_WINDOWS: usize = 4;
     let q_trunc: String = question
@@ -507,63 +508,79 @@ fn token_windows_for(m: &LocalQaVerifier, question: &str, passage: &str) -> Vec<
         .encode(q_trunc.as_str(), false)
         .map(|e| e.get_ids().len())
         .unwrap_or(0);
-    let win = m.manifest.max_seq_len.saturating_sub(q_tokens + 4).max(8);
-    let stride = (win / 2).max(1);
-    let Ok(p_enc) = m.tokenizer.encode(passage, false) else {
+    let avail_tokens = m.manifest.max_seq_len.saturating_sub(q_tokens + 4).max(8);
+    let words: Vec<&str> = passage.split_whitespace().collect();
+    if words.is_empty() {
+        return vec![passage.to_string()];
+    }
+    let Ok(full_encoding) = m.tokenizer.encode(passage, false) else {
         return windows_for(question, passage, m.manifest.passage_max_words);
     };
-    let ids = p_enc.get_ids();
-    if ids.len() <= win {
-        let clipped: String = passage
-            .split_whitespace()
-            .take(m.manifest.passage_max_words)
-            .collect::<Vec<_>>()
-            .join(" ");
-        return vec![clipped];
+    if words.len() <= m.manifest.passage_max_words && full_encoding.get_ids().len() <= avail_tokens {
+        return vec![passage.to_string()];
     }
-    let mut starts: Vec<usize> = Vec::new();
-    let mut s = 0usize;
-    loop {
-        starts.push(s);
-        if s + win >= ids.len() {
+
+    let token_count = |start: usize, end: usize| -> usize {
+        let text = words[start..end].join(" ");
+        m.tokenizer
+            .encode(text.as_str(), false)
+            .map(|e| e.get_ids().len())
+            .unwrap_or(usize::MAX)
+    };
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < words.len() {
+        let max_end = (start + m.manifest.passage_max_words.max(1)).min(words.len());
+        let mut end = start + 1;
+        if token_count(start, end) <= avail_tokens {
+            let mut lo = end;
+            let mut hi = max_end;
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if token_count(start, mid) <= avail_tokens {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            end = lo;
+        }
+        spans.push((start, end));
+        if end >= words.len() || spans.len() >= 128 {
             break;
         }
-        s += stride;
-        if starts.len() > 128 {
-            break;
-        }
+        start += ((end - start) / 2).max(1);
     }
+
     let qterms: std::collections::BTreeSet<String> = question
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| w.to_string())
         .collect();
-    let decode_slice = |start: usize| -> String {
-        let end = (start + win).min(ids.len());
-        let text = m.tokenizer.decode(&ids[start..end], true).unwrap_or_default();
-        text.split_whitespace()
-            .take(m.manifest.passage_max_words)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let candidates: Vec<String> = starts.iter().map(|&st| decode_slice(st)).collect();
-    let overlap = |text: &str| -> usize {
+    let overlap = |start: usize, end: usize| -> usize {
         let mut seen = std::collections::BTreeSet::new();
         let mut n = 0usize;
-        for tok in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
-            if !tok.is_empty() && qterms.contains(tok) && seen.insert(tok.to_string()) {
-                n += 1;
+        for w in &words[start..end] {
+            for tok in w.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+                if !tok.is_empty() && qterms.contains(tok) && seen.insert(tok.to_string()) {
+                    n += 1;
+                }
             }
         }
         n
     };
-    let mut rest: Vec<usize> = (1..candidates.len()).collect();
-    rest.sort_by_key(|&idx| std::cmp::Reverse(overlap(&candidates[idx])));
+    let mut rest: Vec<usize> = (1..spans.len()).collect();
+    rest.sort_by_key(|&idx| std::cmp::Reverse(overlap(spans[idx].0, spans[idx].1)));
     let mut order: Vec<usize> = vec![0];
     order.extend(rest);
     order.truncate(MAX_WINDOWS);
-    order.into_iter().map(|idx| candidates[idx].clone()).collect()
+    order.into_iter()
+        .map(|idx| {
+            let (start, end) = spans[idx];
+            words[start..end].join(" ")
+        })
+        .collect()
 }
 
 fn score_with_cap(m: &LocalQaVerifier, question: &str, passage: &str, cap: usize) -> ort::Result<QaVerdict> {
@@ -1019,6 +1036,38 @@ Webb's primary mirror consists of 18 hexagonal mirror segments made of gold-plat
         assert!(
             span_lc.contains("november") && span_lc.contains("26") && span_lc.contains("2011"),
             "expected November 26, 2011 extracted despite max_seq_len=64, got {:?}",
+            v.span
+        );
+    }
+
+    #[test]
+    fn word_and_token_windows_extract_answer_under_passage_max_words_48() {
+        let dir_str = super::model_dir();
+        if !std::path::Path::new(&format!("{dir_str}/model-int8.onnx")).exists() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for f in ["model-int8.onnx", "tokenizer.json", "config.json"] {
+            let src = format!("{dir_str}/{f}");
+            let dst = tmp.path().join(f);
+            if std::os::unix::fs::symlink(&src, &dst).is_err() {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
+        std::fs::write(tmp.path().join("mem_model.json"), r#"{"passage_max_words":48}"#).unwrap();
+        let qa = super::load_from_dir(tmp.path().to_str().unwrap())
+            .expect("passage_max_words=48 QA model loads cleanly");
+        let mut words: Vec<String> = (0..80).map(|i| format!("background{i}")).collect();
+        words.extend("Curiosity was launched from Cape Canaveral on November 26, 2011.".split_whitespace().map(str::to_string));
+        let passage = words.join(" ");
+        assert_eq!(passage.split_whitespace().count(), 90);
+        let v = crate::models::QaVerifier::verify_pair(&qa, "When was Curiosity launched?", &passage)
+            .expect("QA verdict succeeds");
+        assert!(v.margin > 0.0, "expected positive margin, got {}", v.margin);
+        let span_lc = v.span.to_ascii_lowercase();
+        assert!(
+            span_lc.contains("november") && span_lc.contains("26") && span_lc.contains("2011"),
+            "expected November 26, 2011 extracted despite passage_max_words=48, got {:?}",
             v.span
         );
     }
