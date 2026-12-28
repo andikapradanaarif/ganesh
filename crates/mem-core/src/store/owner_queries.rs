@@ -383,6 +383,10 @@ impl Store {
     pub fn passage_count(&self) -> Result<i64, StoreError> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0))?)
     }
+
+    pub fn fact_count(&self) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))?)
+    }
 }
 
 /// occurred_at of one revision — corrections read lifecycle metadata from
@@ -545,6 +549,10 @@ pub fn redact_leaked_keys(store: &Store, key_labels: &[(String, String)]) -> Res
             for rev in &revs {
                 store.conn.execute(
                     "DELETE FROM embeddings WHERE passage_id IN (SELECT id FROM passages WHERE revision = ?1)",
+                    params![rev],
+                )?;
+                store.conn.execute(
+                    "DELETE FROM embedding_migration_passages WHERE passage_id IN (SELECT id FROM passages WHERE revision = ?1)",
                     params![rev],
                 )?;
             }

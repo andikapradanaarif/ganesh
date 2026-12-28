@@ -96,6 +96,22 @@ impl Store {
                passage_id TEXT PRIMARY KEY REFERENCES passages(id),
                vector BLOB NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS embedding_migration_passages (
+               target_model TEXT NOT NULL,
+               target_dim INTEGER NOT NULL,
+               passage_id TEXT NOT NULL,
+               vector BLOB NOT NULL,
+               text_digest TEXT NOT NULL DEFAULT '',
+               PRIMARY KEY (target_model, passage_id)
+             );
+             CREATE TABLE IF NOT EXISTS embedding_migration_facts (
+               target_model TEXT NOT NULL,
+               target_dim INTEGER NOT NULL,
+               fact_id TEXT NOT NULL,
+               vector BLOB NOT NULL,
+               text_digest TEXT NOT NULL DEFAULT '',
+               PRIMARY KEY (target_model, fact_id)
+             );
              CREATE TABLE IF NOT EXISTS passages (
                id TEXT PRIMARY KEY,
                revision TEXT NOT NULL REFERENCES revisions(revision),
@@ -224,6 +240,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_passage_entities_entity ON passage_entities(entity);
              CREATE INDEX IF NOT EXISTS idx_revisions_article ON revisions(article_id);
              CREATE INDEX IF NOT EXISTS idx_passages_revision ON passages(revision);
+             CREATE INDEX IF NOT EXISTS idx_mig_passages_pid ON embedding_migration_passages(passage_id);
+             CREATE INDEX IF NOT EXISTS idx_mig_facts_fid ON embedding_migration_facts(fact_id);
              CREATE INDEX IF NOT EXISTS idx_supports_claim ON supports(claim_revision);
              CREATE INDEX IF NOT EXISTS idx_supports_support ON supports(support_revision);
              CREATE INDEX IF NOT EXISTS idx_revocations_rev_project ON revocations(revision, project);
@@ -317,6 +335,18 @@ impl Store {
                PRIMARY KEY (fact_id, project)
              );",
         )?;
+        for tbl in ["embedding_migration_passages", "embedding_migration_facts"] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({tbl})"))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.is_empty() && !cols.iter().any(|c| c == "text_digest") {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {tbl} ADD COLUMN text_digest TEXT NOT NULL DEFAULT '';"
+                ))?;
+            }
+        }
         // Schema-version guard: v1 stores carry every lifecycle/fact column
         // from creation. A database missing any of them predates the v1
         // schema and is rejected fail-closed — pre-launch dev stores are
@@ -477,6 +507,8 @@ impl Store {
             passage_count_cache: std::cell::RefCell::new(None),
             dense_cache: std::cell::RefCell::new(None),
             edge_graph_cache: std::cell::RefCell::new(None),
+            embed_space_cache: std::cell::RefCell::new(None),
+            embed_mismatch_warned: std::cell::Cell::new(false),
         })
     }
 }

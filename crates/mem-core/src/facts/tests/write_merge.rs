@@ -32,6 +32,31 @@ fn grounded_write_read_and_idempotency_are_exact() {
 
 
 #[test]
+fn bulk_fact_semantic_texts_match_fact_text_tx_exactly() {
+    let (_d, mut store) = test_store();
+    imp(&mut store, entry("bulk-r1", "a", "alpha", "2026-01-01"), "Alice lives in Paris. Alice visited Rome.");
+    let (pid, text) = passage(&store, "bulk-r1");
+    let mut f1 = spec_scoped_object(
+        "bulk-paris", "Paris", Some("City of Paris"), "single", "2026-01-01", "",
+        vec![support(&pid, &text, "Alice lives in Paris")],
+    );
+    f1.tags = vec!["Travel".into(), "admin note".into()];
+    let mut f2 = spec("bulk-rome", "Rome", "multi", "2026-01-01", vec![support(&pid, &text, "Alice visited Rome")]);
+    f2.predicate = "visited_place".into();
+    f2.tags = vec!["travel".into()];
+    let r1 = upsert_fact(&mut store, &f1).unwrap();
+    let r2 = upsert_fact(&mut store, &f2).unwrap();
+
+    let mut ids = [r1.fact_id, r2.fact_id];
+    ids.sort();
+    let expected: Vec<(String, String)> = ids
+        .iter()
+        .map(|id| (id.clone(), fact_text_tx(&store.conn, id).unwrap().1))
+        .collect();
+    assert_eq!(crate::facts::index::load_fact_semantic_texts_conn(&store.conn).unwrap(), expected);
+}
+
+#[test]
 fn multi_slots_accumulate_and_duplicates_fold() {
     let (_d, mut store) = test_store();
     imp(&mut store, entry("r1", "a", "alpha", "2026-01-01"), "Alice visited Paris. Alice visited Rome. Alice visited Paris.");

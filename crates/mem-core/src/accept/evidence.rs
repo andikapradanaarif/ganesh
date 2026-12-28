@@ -55,10 +55,11 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
         let subjects = question_subjects(input.query, &speakers);
         let binding_check = subjects.len() == 1 && !speakers.is_empty();
         let mut binding_excluded_positive = 0usize;
+        let qa_cal = crate::qa_verify::active_calibration();
         let unanswerable_threshold: f32 = mem_brand::env_var("QA_UNANSWERABLE_THRESHOLD")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0);
+            .unwrap_or(qa_cal.unanswerable_threshold);
         // Opt-in early exit (issue #228): once a non-binding-violated passage
         // extracts a span with a margin confidently above the supported
         // threshold, the remaining sequential cross-encoder passes cannot
@@ -81,11 +82,18 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.0);
-        let early_exit_margin: Option<f32> = if mem_brand::env_var("QA_EARLY_EXIT").ok().as_deref() == Some("1") {
-            let m: f32 = mem_brand::env_var("QA_EARLY_EXIT_MARGIN")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2.0);
+        let early_exit_candidate: Option<f32> = match mem_brand::env_var("QA_EARLY_EXIT").ok().as_deref() {
+            Some("0") => None,
+            Some("1") => Some(
+                mem_brand::env_var("QA_EARLY_EXIT_MARGIN")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .or(qa_cal.early_exit_margin)
+                    .unwrap_or(2.0),
+            ),
+            _ => qa_cal.early_exit_margin,
+        };
+        let early_exit_margin: Option<f32> = if let Some(m) = early_exit_candidate {
             // The supported-confidence margin is itself configurable
             // (MEM_SUPPORTED_MARGIN, consumed in search/select.rs) — the
             // floor must clear the CONFIGURED value, not the default, or a
@@ -94,7 +102,7 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
             let supported_margin: f32 = mem_brand::env_var("SUPPORTED_MARGIN")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0.5);
+                .unwrap_or(qa_cal.supported_margin as f32);
             let floor_min = supported_margin.max(unanswerable_threshold).max(semantic_override_margin);
             if m > floor_min {
                 Some(m)

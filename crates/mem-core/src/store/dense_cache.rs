@@ -34,6 +34,12 @@ impl Store {
     /// treated as no dense rows, matching the uncached path's
     /// error-swallowing scan semantics).
     pub(crate) fn dense_matrix(&self) -> std::cell::Ref<'_, Option<DenseMatrix>> {
+        if !self.embedding_space_matches_active() {
+            if self.dense_cache.borrow().is_some() {
+                self.dense_cache.borrow_mut().take();
+            }
+            return self.dense_cache.borrow();
+        }
         let token = self.storage_version_token();
         let dim = crate::embed::model_dim();
         let model = crate::embed::model_hash();

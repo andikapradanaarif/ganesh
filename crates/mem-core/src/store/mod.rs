@@ -56,7 +56,11 @@ pub use testutil::*;
 // Transaction plumbing and low-level helpers shared across the core crate
 // (tier-2 writes compose imports inside their own transactions) — never
 // public: the raw connection must not cross the crate boundary.
-pub(crate) use import::{certify_embedding_watermark_tx, import_rows_tx, revision_id_invalid};
+pub(crate) use import::{
+    certify_embedding_watermark_tx, check_embedding_space_for_write_tx, import_rows_tx,
+    revision_id_invalid,
+};
+pub use import::{EmbeddingSpaceStatus, MigrationReport};
 pub(crate) use eligibility::{eligible_and_superseded_revisions, filter_openable_revisions, supersession_links};
 
 
@@ -105,6 +109,15 @@ pub enum StoreError {
     /// Embedder loaded but inference returned nothing during rebuild — the
     /// table stays incomplete and the caller must not treat repair as done.
     EmbeddingInferenceFailed { detail: String },
+    /// The store's certified vector space disagrees with the active embedder
+    /// (dimension or model identity). Writes refuse to mix foreign vectors
+    /// into a certified table until `migrate_embeddings()` runs.
+    EmbeddingSpaceMismatch {
+        stored_model: String,
+        stored_dim: usize,
+        active_model: String,
+        active_dim: usize,
+    },
     /// A durable fact/entity write or read violates grounding, identity,
     /// temporal or cardinality invariants. These are deterministic client
     /// validation failures, never silent no-ops.
@@ -145,6 +158,12 @@ impl fmt::Display for StoreError {
             }
             StoreError::InvalidTier2Meta { detail } => write!(f, "invalid tier2 metadata: {detail}"),
             StoreError::EmbeddingInferenceFailed { detail } => write!(f, "embedding inference failed: {detail}"),
+            StoreError::EmbeddingSpaceMismatch { stored_model, stored_dim, active_model, active_dim } => {
+                write!(
+                    f,
+                    "embedding space mismatch: store certified to model {stored_model:?} (dim {stored_dim}), active embedder is {active_model:?} (dim {active_dim}); run migrate_embeddings()"
+                )
+            }
             StoreError::InvalidFact { detail } => write!(f, "invalid fact: {detail}"),
             StoreError::FactNotFoundOrIneligible { detail } => write!(f, "invalid fact: {detail}"),
             StoreError::FactIdempotencyConflict { detail } => write!(f, "invalid fact: {detail}"),
@@ -181,6 +200,7 @@ pub enum ImportOutcome {
 
 
 pub(crate) type EligibilityCacheKey = (u64, i64, Vec<String>, String, String);
+pub(crate) type EmbedSpaceCacheEntry = ((u64, i64), usize, String, bool, bool);
 pub(crate) type PassageCountCache = Option<passage_counts::RevisionPassageCounts>;
 pub(crate) type EligibilityCacheEntry = (
     EligibilityCacheKey,
@@ -233,6 +253,12 @@ pub struct Store {
     pub(crate) edge_graph_cache: std::cell::RefCell<Option<std::sync::Arc<crate::facts::truth::CachedEdgeGraph>>>,
     pub(crate) eligibility_cache: std::cell::RefCell<Vec<EligibilityCacheEntry>>,
     pub(crate) passage_count_cache: std::cell::RefCell<PassageCountCache>,
+    /// Token-cached certified embedding-space compatibility flags:
+    /// `(token, active_dim, active_model, passages_ok, facts_ok)`.
+    pub(crate) embed_space_cache: std::cell::RefCell<Option<EmbedSpaceCacheEntry>>,
+    /// One-shot stderr warning guard per store when degrading dense scoring
+    /// due to a certified vector-space mismatch.
+    pub(crate) embed_mismatch_warned: std::cell::Cell<bool>,
 }
 
 impl Store {
@@ -246,6 +272,7 @@ impl Store {
         self.edge_graph_cache.borrow_mut().take();
         self.eligibility_cache.borrow_mut().clear();
         self.passage_count_cache.borrow_mut().take();
+        self.embed_space_cache.borrow_mut().take();
     }
 
     /// Cache-validity token for derived read caches: the local mutation

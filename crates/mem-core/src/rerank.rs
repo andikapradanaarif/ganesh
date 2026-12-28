@@ -146,11 +146,14 @@ fn load_parallel() -> Option<ParallelLocalReranker> {
         return None;
     }
     let dir = model_dir();
+    let manifest = load_reranker_manifest_or_log(&dir)?;
+    let external_files = verify_reranker_external_or_log(&dir, &manifest)?;
+    let artifact_hash = artifact_hash_for_dir_with_external(&dir, &manifest, &external_files);
     let mut workers = Vec::new();
     let logical_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(DEFAULT_THREADS);
     let worker_threads = (logical_threads / n).clamp(1, 2);
     for _ in 0..n {
-        workers.push(Arc::new(load_from_dir_with_threads(&dir, worker_threads)?));
+        workers.push(Arc::new(load_reranker_session(&dir, worker_threads, manifest.clone(), artifact_hash.clone())?));
     }
     Some(ParallelLocalReranker { workers })
 }
@@ -282,11 +285,63 @@ fn load_from_dir(dir: &str) -> Option<LocalReranker> {
 /// artifact); the manifest bytes join the identity when present because
 /// score extraction and sequence budgets change scoring behavior.
 pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::RerankerManifest) -> String {
+    let weights_path = std::path::Path::new(dir).join(&manifest.weights_file);
+    let external_files = if weights_path.is_file() {
+        match crate::model_manifest::onnx_external_data_files(&weights_path) {
+            Ok(ext) => ext,
+            Err(_) => return "error".to_string(),
+        }
+    } else {
+        Vec::new()
+    };
+    artifact_hash_for_dir_with_external(dir, manifest, &external_files)
+}
+
+fn artifact_hash_for_dir_with_external(
+    dir: &str,
+    manifest: &crate::model_manifest::RerankerManifest,
+    external_files: &[String],
+) -> String {
     let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
-    let base = if manifest_present {
-        let weights_digest = sha256_prefix(&format!("{dir}/{}", manifest.weights_file));
-        let manifest_digest = sha256_prefix(&format!("{dir}/mem_model.json"));
-        format!("{weights_digest}+manifest-{manifest_digest}")
+    let base = if manifest_present || !external_files.is_empty() {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        let mut files = vec![
+            "config.json".to_string(),
+            "tokenizer.json".to_string(),
+            manifest.weights_file.clone(),
+        ];
+        let external_set: std::collections::HashSet<String> = external_files.iter().cloned().collect();
+        files.extend(external_files.iter().cloned());
+        if manifest_present {
+            files.push("mem_model.json".to_string());
+        }
+        let mut any = false;
+        for name in &files {
+            let path = std::path::Path::new(dir).join(name);
+            if !path.is_file() {
+                if external_set.contains(name) {
+                    return "error".to_string();
+                }
+                continue;
+            }
+            any = true;
+            h.update(name.as_bytes());
+            if crate::model_manifest::stream_sha256_update(&mut h, &path).is_err() {
+                return "error".to_string();
+            }
+        }
+        if !any {
+            "missing".to_string()
+        } else {
+            let bundle = format!("{:x}", h.finalize())[..12].to_string();
+            if manifest_present {
+                let manifest_digest = sha256_prefix(&format!("{dir}/mem_model.json"));
+                format!("{bundle}+manifest-{manifest_digest}")
+            } else {
+                bundle
+            }
+        }
     } else {
         sha256_prefix(&format!("{dir}/{}", manifest.weights_file))
     };
@@ -308,15 +363,35 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::Rerank
     }
 }
 
-fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker> {
-    let dir = dir.to_string();
-    let manifest = match crate::model_manifest::load_reranker_manifest(&dir) {
-        Ok(m) => m.unwrap_or_default(),
+fn load_reranker_manifest_or_log(dir: &str) -> Option<crate::model_manifest::RerankerManifest> {
+    match crate::model_manifest::load_reranker_manifest(dir) {
+        Ok(m) => Some(m.unwrap_or_default()),
         Err(e) => {
             eprintln!("reranker manifest invalid — refusing to load model: {e}");
-            return None;
+            None
         }
-    };
+    }
+}
+
+fn verify_reranker_external_or_log(dir: &str, manifest: &crate::model_manifest::RerankerManifest) -> Option<Vec<String>> {
+    if !std::path::Path::new(dir).join(&manifest.weights_file).is_file() {
+        return Some(Vec::new());
+    }
+    match crate::model_manifest::verify_external_data_files(dir, &manifest.weights_file) {
+        Ok(ext) => Some(ext),
+        Err(e) => {
+            eprintln!("reranker external data invalid — refusing to load model: {e}");
+            None
+        }
+    }
+}
+
+fn load_reranker_session(
+    dir: &str,
+    threads: usize,
+    manifest: crate::model_manifest::RerankerManifest,
+    artifact_hash: String,
+) -> Option<LocalReranker> {
     let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
     let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
@@ -350,11 +425,6 @@ fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker
         }
         None => session.outputs.first().map(|o| o.name.clone())?,
     };
-    // Artifact identity: exactly the weights digest when no mem_model.json
-    // exists (bit-identical certification of the legacy artifact); the
-    // manifest bytes join the identity when present because score extraction
-    // and sequence budgets change scoring behavior.
-    let artifact_hash = artifact_hash_for_dir(&dir, &manifest);
     let score_index = manifest.score_index;
     // The passage-token budget is resolved ONCE here: an explicit positive
     // env override wins over the manifest, and the result is frozen into
@@ -377,6 +447,17 @@ fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker
         return None;
     }
     Some(instance)
+}
+
+fn load_from_dir_with_threads(dir: &str, threads: usize) -> Option<LocalReranker> {
+    let manifest = load_reranker_manifest_or_log(dir)?;
+    let external_files = verify_reranker_external_or_log(dir, &manifest)?;
+    // Artifact identity: exactly the weights digest when no mem_model.json
+    // exists (bit-identical certification of the legacy artifact); the
+    // manifest bytes join the identity when present because score extraction
+    // and sequence budgets change scoring behavior.
+    let artifact_hash = artifact_hash_for_dir_with_external(dir, &manifest, &external_files);
+    load_reranker_session(dir, threads, manifest, artifact_hash)
 }
 
 impl LocalReranker {
@@ -853,16 +934,10 @@ pub fn status_summary_for_dir(dir: &str) -> String {
 }
 
 fn sha256_prefix(path: &str) -> String {
-    use std::io::Read;
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return "unknown".to_string(),
-    };
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
-        return "unknown".to_string();
+    match crate::model_manifest::stream_sha256_file_with_len(std::path::Path::new(path)) {
+        Ok((_, hex)) => hex[..12].to_string(),
+        Err(_) => "unknown".to_string(),
     }
-    crate::citation::sha256_hex(&buf).chars().take(12).collect()
 }
 
 /// Fail-loud guard: refuse to run silently degraded when the operator

@@ -222,12 +222,14 @@ async fn main() {
         // only sound response is the (idempotent) rebuild that establishes
         // it. Validity is the pair (width, model identity) — dimension alone
         // cannot detect a same-dimension model swap.
-        if passages > 0 && mem_core::embed::available() {
+        if mem_core::embed::available() {
             let stored_dim: Option<usize> = mem_core::store::kv_meta_get(&store, "embed_dim")
                 .and_then(|v| v.parse().ok());
             let stored_model: Option<String> = mem_core::store::kv_meta_get(&store, "embed_model");
+            let stored_fact_wm: Option<String> = mem_core::store::kv_meta_get(&store, "fact_embed_text");
             let active_dim = mem_core::embed::model_dim();
             let active_model = mem_core::embed::model_hash();
+            let fact_count = store.fact_count().unwrap_or(0);
             // Completeness is part of validity: correct watermarks over
             // partial embeddings is exactly what a crash between batch start
             // and finish leaves behind, and watermark comparison alone can
@@ -235,17 +237,46 @@ async fn main() {
             // every row must be exactly dim*4 bytes (f32 width) — a truncated
             // or foreign-width blob is silently wrong recall.
             let (missing, malformed) = mem_core::store::embedding_integrity_counts(&store, active_dim);
-            let invalid = active_dim > 0
-                && (stored_dim != Some(active_dim)
-                    || stored_model.as_deref() != Some(active_model.as_str())
-                    || missing > 0
-                    || malformed > 0
-                    || mem_core::store::fact_embeddings_need_rebuild(&store, active_dim, &active_model));
-            if invalid {
-                eprintln!(
-                    "embedding validity unestablished, stale or incomplete (dim {stored_dim:?} vs {active_dim}, model {stored_model:?} vs {active_model}, missing rows {missing}, malformed rows {malformed}) — rebuilding index"
-                );
-                store.rebuild_index().expect("startup embedding-validity rebuild");
+            let facts_need_rebuild = mem_core::store::fact_embeddings_need_rebuild(&store, active_dim, &active_model);
+            let expected_fact_wm = format!("fact-semantic-v3|{active_model}");
+            let active_watermarks_match = active_dim > 0
+                && stored_dim == Some(active_dim)
+                && stored_model.as_deref() == Some(active_model.as_str())
+                && stored_fact_wm.as_deref().is_none_or(|wm| wm == expected_fact_wm.as_str());
+            let integrity_clean = missing == 0 && malformed == 0 && !facts_need_rebuild;
+            let status = store.embedding_space_status();
+            let rollback_abandoned = matches!(
+                &status,
+                mem_core::store::EmbeddingSpaceStatus::MigrationInProgress { target_model, .. }
+                    if *target_model != active_model && active_watermarks_match && integrity_clean
+            );
+            let empty_store_stale_watermarks = passages == 0
+                && fact_count == 0
+                && (stored_dim.is_some() || stored_model.is_some() || stored_fact_wm.is_some());
+            if rollback_abandoned {
+                eprintln!("abandoned embedding migration targets a non-active model; rolling back staged state");
+                store.rollback_embedding_migration().expect("startup embedding-migration rollback");
+                if empty_store_stale_watermarks {
+                    store.rebuild_index().expect("startup empty-store watermark reconciliation");
+                }
+            } else {
+                let invalid = active_dim > 0
+                    && (matches!(
+                        status,
+                        mem_core::store::EmbeddingSpaceStatus::Unestablished { .. }
+                            | mem_core::store::EmbeddingSpaceStatus::ModelMismatch { .. }
+                            | mem_core::store::EmbeddingSpaceStatus::MixedWidths { .. }
+                            | mem_core::store::EmbeddingSpaceStatus::MigrationInProgress { .. }
+                    ) || missing > 0
+                        || malformed > 0
+                        || facts_need_rebuild
+                        || empty_store_stale_watermarks);
+                if invalid {
+                    eprintln!(
+                        "embedding validity unestablished, stale or incomplete (dim {stored_dim:?} vs {active_dim}, model {stored_model:?} vs {active_model}, missing rows {missing}, malformed rows {malformed}) — rebuilding index"
+                    );
+                    store.rebuild_index().expect("startup embedding-validity rebuild");
+                }
             }
         }
     }
