@@ -669,6 +669,18 @@ pub fn prewarm_wide() {
     }
 }
 
+/// Whether the wide parallel cascade actually drives a batch of this size:
+/// the precise-window certification is only meaningful when scoring fans out
+/// across the prewarmed worker sessions. Override backends and small batches
+/// keep the exact single-session path where every candidate is precisely
+/// scored, so no backfill stranding can exist there. Exposed crate-wide for
+/// funnel attribution; never consulted on the frozen narrow path.
+pub(crate) fn wide_cascade_active(batch_len: usize) -> bool {
+    crate::models::reranker_override().is_none()
+        && batch_len > 8
+        && PARALLEL_MODEL.get_or_init(load_parallel).is_some()
+}
+
 /// Wide-retrieval scoring entry point. It is intentionally separate from
 /// `score_batch` so the frozen top_k = 3 path cannot accidentally acquire
 /// parallel scheduling or any future wide-pool latency heuristic.
@@ -859,6 +871,45 @@ impl crate::models::Reranker for LocalReranker {
         self.artifact_hash.clone()
     }
 
+}
+
+/// Identity of the ACTIVE reranker — the override backend when one is
+/// installed, otherwise the loaded instance's artifact hash computed once at
+/// load time. Zero post-load disk reads: editing mem_model.json or moving
+/// weights after startup can never drift the certified identity away from
+/// the model actually in memory.
+pub fn model_hash() -> String {
+    if let Some(backend) = crate::models::reranker_override() {
+        return backend.identity();
+    }
+    if let Some(r) = MODEL.get_or_init(load).as_ref() {
+        return r.artifact_hash.clone();
+    }
+    static UNAVAILABLE_HASH: OnceLock<String> = OnceLock::new();
+    UNAVAILABLE_HASH.get_or_init(|| "unavailable".to_string()).clone()
+}
+
+/// Manifest parameters of the active local reranker as a JSON summary,
+/// sourced immutably from the loaded instance: `effective_passage_tokens`
+/// reflects the load-time env override resolution, so certification observes
+/// the budget actually driving scoring rather than re-reading the directory.
+pub fn active_manifest_params() -> serde_json::Value {
+    if crate::models::reranker_override().is_some() {
+        return serde_json::json!({"present": false, "backend": "override"});
+    }
+    let Some(r) = MODEL.get_or_init(load).as_ref() else {
+        return serde_json::json!({"present": false, "backend": "unavailable"});
+    };
+    let m = &r.manifest;
+    serde_json::json!({
+        "present": r.manifest_present,
+        "weights_file": m.weights_file,
+        "max_seq_len": m.max_seq_len,
+        "passage_tokens": m.passage_tokens,
+        "effective_passage_tokens": r.effective_passage_tokens,
+        "output_name": m.output_name,
+        "score_index": m.score_index,
+    })
 }
 
 pub fn available() -> bool {

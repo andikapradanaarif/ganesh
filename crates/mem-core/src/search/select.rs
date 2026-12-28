@@ -386,7 +386,15 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             if let Some(f) = debug.funnel.as_mut() {
                 f.reranked_ids = order.iter().map(|&idx| rows[idx].passage_id.clone()).collect();
                 f.rerank_ran = true;
-                if cfg.top_k > 3 {
+                // The precise-window certificate is only meaningful when the
+                // wide cascade genuinely ran: small memoized batches score
+                // every row exactly, override backends define their own
+                // semantics, and without the parallel workers `score_batch`
+                // scores the whole batch precisely. A memoized envelope from
+                // an earlier L3 round certifies the same cascade behavior
+                // even when this round's infer batch is small.
+                let memo_envelope = rerank_memo.as_deref().and_then(|m| m.min_precise).is_some();
+                if cfg.top_k > 3 && !small_memoized_wide && (memo_envelope || crate::rerank::wide_cascade_active(infer_ref.len())) {
                     f.wide_precise_window = Some(crate::rerank::wide_precise_rerank_n());
                 }
             }

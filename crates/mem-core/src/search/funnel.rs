@@ -6,6 +6,9 @@ pub struct RetrievalFunnel {
     pub eligible_passages: usize,
     pub lexical_ids: Vec<String>,
     pub dense_ids: Vec<String>,
+    /// Whether dense recall actually executed (embedder available) — empty
+    /// `dense_ids` is then distinguishable from a skipped dense scan.
+    pub dense_ran: bool,
     pub hop2_ids: Vec<String>,
     pub graph_expanded_ids: Vec<String>,
     pub l1_targeted_ids: Vec<String>,
@@ -40,6 +43,7 @@ pub struct PassageFunnelAttribution {
     pub dense_rank: Option<usize>,
     pub fused_rank: Option<usize>,
     pub pool_rank: Option<usize>,
+    pub subject_filtered_rank: Option<usize>,
     pub rerank_rank: Option<usize>,
     pub selected_rank: Option<usize>,
     pub delivered_rank: Option<usize>,
@@ -91,20 +95,29 @@ pub fn classify_drop_stage(passage_id: &str, funnel: &RetrievalFunnel, top_k: us
 
 pub fn attribute_passage(passage_id: &str, funnel: &RetrievalFunnel, top_k: usize, is_eligible_in_store: bool) -> PassageFunnelAttribution {
     let pool_rank = rank(&funnel.pool_ids, passage_id);
+    let subject_filtered_rank = rank(&funnel.subject_filtered_ids, passage_id);
+    let in_l4_bridge = funnel.l4_bridge_ids.iter().any(|id| id == passage_id);
     PassageFunnelAttribution {
         passage_id: passage_id.to_string(),
         lexical_rank: rank(&funnel.lexical_ids, passage_id),
         dense_rank: rank(&funnel.dense_ids, passage_id),
         fused_rank: rank(&funnel.fused_pre_truncate_ids, passage_id),
         pool_rank,
+        subject_filtered_rank,
         rerank_rank: rank(&funnel.reranked_ids, passage_id),
         selected_rank: rank(&funnel.selected_ids, passage_id),
         delivered_rank: rank(&funnel.delivered_ids, passage_id),
         in_hop2: funnel.hop2_ids.iter().any(|id| id == passage_id),
         in_graph_expanded: funnel.graph_expanded_ids.iter().any(|id| id == passage_id),
         in_l1_targeted: funnel.l1_targeted_ids.iter().any(|id| id == passage_id),
-        in_l4_bridge: funnel.l4_bridge_ids.iter().any(|id| id == passage_id),
-        stranded_below_wide_precise: funnel.wide_precise_window.is_some_and(|window| pool_rank.is_some_and(|r| r > window)),
+        in_l4_bridge,
+        // The precise window applies to the subject-filtered rerank input
+        // order, not the raw pool: a passage can sit deep in the pool yet be
+        // scored precisely because the subject filter compacted the batch.
+        // Rescored L4 bridges are never backfill by construction — the
+        // memoized cascade clamp is a placement mechanism, not skipped
+        // scoring — so bridge passages are never labeled stranded.
+        stranded_below_wide_precise: funnel.wide_precise_window.is_some_and(|window| subject_filtered_rank.is_some_and(|r| r > window)) && !in_l4_bridge,
         drop_stage: classify_drop_stage(passage_id, funnel, top_k, is_eligible_in_store),
     }
 }
@@ -170,13 +183,68 @@ mod tests {
     fn attribution_ranks_are_one_based_and_wide_stranding_uses_pool_position() {
         let mut f = funnel();
         f.wide_precise_window = Some(2);
+        // "accept" sits at subject-filtered rank 3 — outside window=2.
         let attr = attribute_passage("accept", &f, 3, true);
         assert_eq!(attr.pool_rank, Some(4));
+        assert_eq!(attr.subject_filtered_rank, Some(3));
         assert_eq!(attr.rerank_rank, Some(2));
         assert!(attr.stranded_below_wide_precise);
+        // "rerank-low" is subject-filtered rank 1 — inside the precise window
+        // even though its raw pool rank is 2 and its rerank rank 4.
         let shallow = attribute_passage("rerank-low", &f, 3, true);
         assert_eq!(shallow.pool_rank, Some(2));
+        assert_eq!(shallow.subject_filtered_rank, Some(1));
         assert_eq!(shallow.rerank_rank, Some(4));
-        assert!(!shallow.stranded_below_wide_precise, "pool rank inside the precise window is not stranded");
+        assert!(!shallow.stranded_below_wide_precise, "subject-filtered rank inside the precise window is not stranded");
     }
+    /// Deep pool rank but shallow subject-filtered rank must not be labeled
+    /// stranded — the precise window applies to the rerank input order, not
+    /// the raw pool order.
+    #[test]
+    fn stranding_uses_subject_filtered_rank_not_pool_rank() {
+        let mut f = funnel();
+        // Rebuild pool with 15 entries so pool_rank is deep while the
+        // subject-filtered order stays compact.
+        let mut pool: Vec<String> = (1..=15).map(|i| format!("pad{i}")).collect();
+        pool.push("deep-but-filtered".into());
+        f.pool_ids = pool;
+        f.subject_filtered_ids = vec!["x".into(), "y".into(), "z".into(), "deep-but-filtered".into()];
+        f.reranked_ids = f.subject_filtered_ids.clone();
+        f.wide_precise_window = Some(12);
+        let attr = attribute_passage("deep-but-filtered", &f, 6, true);
+        assert_eq!(attr.pool_rank, Some(16));
+        assert_eq!(attr.subject_filtered_rank, Some(4));
+        assert!(!attr.stranded_below_wide_precise, "subject-filtered rank 4 within window 12 is precisely scored");
+        // A passage outside the window IS stranded.
+        f.subject_filtered_ids = (1..=20).map(|i| format!("sf{i}")).collect();
+        let stranded = attribute_passage("sf15", &f, 6, true);
+        assert_eq!(stranded.subject_filtered_rank, Some(15));
+        assert!(stranded.stranded_below_wide_precise);
+    }
+
+    /// Rescored L4 bridges are never stranded backfill — the memoized
+    /// cascade clamp places them, it does not skip their scoring.
+    #[test]
+    fn l4_bridge_is_never_stranded() {
+        let mut f = funnel();
+        f.subject_filtered_ids = (1..=20).map(|i| format!("sf{i}")).collect();
+        f.l4_bridge_ids = vec!["sf15".into()];
+        f.wide_precise_window = Some(12);
+        let attr = attribute_passage("sf15", &f, 6, true);
+        assert_eq!(attr.subject_filtered_rank, Some(15));
+        assert!(attr.in_l4_bridge);
+        assert!(!attr.stranded_below_wide_precise, "bridge passages are rescored, never backfill");
+    }
+
+    /// No precise window exists when the wide cascade never ran — the
+    /// attribution must reflect exact scoring for every candidate.
+    #[test]
+    fn no_window_means_never_stranded() {
+        let mut f = funnel();
+        f.wide_precise_window = None;
+        f.subject_filtered_ids = (1..=20).map(|i| format!("sf{i}")).collect();
+        let attr = attribute_passage("sf15", &f, 6, true);
+        assert!(!attr.stranded_below_wide_precise);
+    }
+
 }

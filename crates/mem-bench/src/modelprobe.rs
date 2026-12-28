@@ -198,30 +198,6 @@ pub(crate) fn summarize_separation(positive: &[f64], negative: &[f64]) -> Result
     })
 }
 
-fn reranker_bundle_hash() -> String {
-    let dir = mem_brand::env_var("RERANKER_MODEL_DIR").unwrap_or_else(|_| mem_core::rerank::default_model_dir());
-    if let Ok(Some(manifest)) = mem_core::model_manifest::load_reranker_manifest(&dir) {
-        return mem_core::rerank::artifact_hash_for_dir(&dir, &manifest);
-    }
-    let weights = std::path::Path::new(&dir).join("model-int8.onnx");
-    match mem_core::model_manifest::stream_sha256_file_with_len(&weights) {
-        Ok((_, hex)) => hex[..12].to_string(),
-        Err(_) => "unknown".to_string(),
-    }
-}
-
-fn qa_bundle_hash() -> String {
-    let dir = mem_brand::env_var("QA_VERIFIER_MODEL_DIR").unwrap_or_else(|_| "fixtures/qa-verifier-model".to_string());
-    if let Ok(Some(manifest)) = mem_core::model_manifest::load_qa_manifest(&dir) {
-        return mem_core::qa_verify::artifact_hash_for_dir(&dir, &manifest);
-    }
-    let weights = std::path::Path::new(&dir).join("model-int8.onnx");
-    match mem_core::model_manifest::stream_sha256_file_with_len(&weights) {
-        Ok((_, hex)) => hex[..12].to_string(),
-        Err(_) => "unknown".to_string(),
-    }
-}
-
 /// Cross-encoder probe: the same six positive/trivia pairs used for the
 /// embedder geometry — they already share the subject entity Alice, which is
 /// exactly the hard-negative distribution a reranker must reject.
@@ -257,21 +233,13 @@ fn probe_reranker() -> Result<Value, String> {
     let t1 = Instant::now();
     let _ = mem_core::rerank::score_batch(warm_q, &batch);
     let batch16_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let dir = mem_brand::env_var("RERANKER_MODEL_DIR").unwrap_or_else(|_| mem_core::rerank::default_model_dir());
-    let manifest_params = match mem_core::model_manifest::load_reranker_manifest(&dir) {
-        Ok(Some(m)) => json!({
-            "weights_file": m.weights_file,
-            "max_seq_len": m.max_seq_len,
-            "passage_tokens": m.passage_tokens,
-            "output_name": m.output_name,
-            "score_index": m.score_index,
-        }),
-        _ => json!({"weights_file": "model-int8.onnx", "max_seq_len": null, "passage_tokens": 384, "output_name": null, "score_index": null, "manifest": "absent (frozen defaults)"}),
-    };
+    // Identity and parameters come from the loaded instance's immutable
+    // load-time state — re-reading the directory here would report post-load
+    // file edits that the running model never saw.
     Ok(json!({
         "available": true,
-        "bundle_hash": reranker_bundle_hash(),
-        "manifest": manifest_params,
+        "bundle_hash": mem_core::rerank::model_hash(),
+        "manifest": mem_core::rerank::active_manifest_params(),
         "positive_logits": { "values": pos_logits, "min": summary.pos_min, "mean": summary.pos_mean, "max": summary.pos_max },
         "hard_negative_logits": { "values": neg_logits, "min": summary.neg_min, "mean": summary.neg_mean, "max": summary.neg_max },
         "separation_band": {
@@ -341,21 +309,11 @@ fn probe_qa_verifier() -> Result<Value, String> {
     }
     let top3_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let calibration = mem_core::qa_verify::active_calibration();
-    let dir = mem_brand::env_var("QA_VERIFIER_MODEL_DIR").unwrap_or_else(|_| "fixtures/qa-verifier-model".to_string());
-    let manifest_params = match mem_core::model_manifest::load_qa_manifest(&dir) {
-        Ok(Some(m)) => json!({
-            "weights_file": m.weights_file,
-            "max_seq_len": m.max_seq_len,
-            "question_max_words": m.question_max_words,
-            "passage_max_words": m.passage_max_words,
-            "max_answer_tokens": m.max_answer_tokens,
-        }),
-        _ => json!({"weights_file": "model-int8.onnx", "max_seq_len": 512, "question_max_words": 64, "passage_max_words": 384, "max_answer_tokens": 30, "manifest": "absent (frozen defaults)"}),
-    };
+    // Same immutable load-time sourcing as the reranker section.
     Ok(json!({
         "available": true,
-        "bundle_hash": qa_bundle_hash(),
-        "manifest": manifest_params,
+        "bundle_hash": mem_core::qa_verify::model_hash(),
+        "manifest": mem_core::qa_verify::active_manifest_params(),
         "calibration": {
             "unanswerable_threshold": calibration.unanswerable_threshold,
             "supported_margin": calibration.supported_margin,
@@ -396,8 +354,8 @@ pub fn run_model_probe() -> i32 {
             return 1;
         }
     };
-    let process_section = json!({"peak_rss_kib": mem_core::profiling::peak_rss_kib()});
     if !mem_core::embed::available() {
+        let process_section = json!({"peak_rss_kib": mem_core::profiling::peak_rss_kib()});
         let out = json!({
             "version": "model-probe.v1",
             "status": "embedder_unavailable",
@@ -544,6 +502,10 @@ pub fn run_model_probe() -> i32 {
 
     let dim = mem_core::embed::model_dim();
     let hash = mem_core::embed::model_hash();
+    // Peak RSS is captured after every probe has executed — reranker, QA
+    // verifier, embedder geometry, intent prototypes, and the latency loops
+    // — so the certified memory ceiling is never an early-run underestimate.
+    let process_section = json!({"peak_rss_kib": mem_core::profiling::peak_rss_kib()});
     let out: Value = json!({
         "version": "model-probe.v1",
         "status": "ok",
@@ -689,12 +651,16 @@ mod tests {
             .arg("model-probe")
             .env("MEM_EMBEDDER_MODEL_DIR", format!("{fixtures}/embedder-model"))
             .env("MEM_RERANKER_MODEL_DIR", format!("{fixtures}/reranker-model"))
+            .env("MEM_QA_VERIFIER_MODEL_DIR", format!("{fixtures}/qa-verifier-model"))
             .output()
             .expect("probe runs");
         assert_eq!(out.status.code(), Some(0), "probe exits 0: {}", String::from_utf8_lossy(&out.stderr));
         let stdout = String::from_utf8(out.stdout).expect("utf8");
         let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON on stdout");
         assert_eq!(parsed["version"].as_str(), Some("model-probe.v1"), "schema version marker present");
+        assert_eq!(parsed["reranker"]["available"].as_bool(), Some(true), "reranker probed with certified weights");
+        assert_eq!(parsed["qa_verifier"]["available"].as_bool(), Some(true), "QA verifier probed with certified weights");
+        assert!(parsed["process"]["peak_rss_kib"].as_u64().unwrap_or(0) > 0, "peak RSS captured positively");
         assert_eq!(parsed["status"].as_str(), Some("ok"), "the probe genuinely measured the fixture models, not the unavailable fallback");
         assert_eq!(parsed["embedder"]["dim"].as_u64(), Some(384), "bge-small baseline width");
         assert!(

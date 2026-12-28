@@ -268,7 +268,6 @@ impl CorpusView {
         }
         if let Some(f) = funnel.as_mut() {
             f.eligible_revisions = eligible_revs.len();
-            f.eligible_passages = eligible_passage_count(store, &eligible_revs)?;
         }
 
         // ---- lexical recall: BM25 over FTS5, overfetched then filtered ----
@@ -333,8 +332,8 @@ impl CorpusView {
                 // sort preserves scan order for ties exactly as the pre-change
                 // implementation did, and ids are cloned only for the final
                 // candidate-limit winners.
-                let matrix = store.dense_matrix();
                 let dense_timer = crate::profiling::timer(crate::profiling::Stage::DenseScan);
+                let matrix = store.dense_matrix();
                 if let Some(m) = matrix.as_ref() {
                     let mut scored: Vec<(f32, usize)> = Vec::new();
                     for (row_index, (_pid, rev, start, len)) in m.rows.iter().enumerate() {
@@ -357,11 +356,28 @@ impl CorpusView {
 
         if let Some(f) = funnel.as_mut() {
             f.dense_ids = dense_order.clone();
+            f.dense_ran = crate::embed::available() && qvec.is_some();
         }
 
         drop(recall_timer);
 
-        let graph_expand_timer = crate::profiling::timer(crate::profiling::Stage::GraphExpand);
+        // Observability SQL is never part of the fetch hot path: the passage
+        // count exists purely for funnel reporting, so it must not inflate
+        // fetch_fts_dense_ms even when profiling is enabled.
+        if let Some(f) = funnel.as_mut() {
+            f.eligible_passages = eligible_passage_count(store, &eligible_revs)?;
+        }
+
+        // Graph expansion timing only exists when at least one expansion arm
+        // is configured — starting the timer unconditionally would report a
+        // zero-work stage on every legacy narrow read.
+        let graph_expansion_configured = mem_brand::env_var("HOP2").ok().as_deref() == Some("1")
+            || mem_brand::env_var("ENTITY_GRAPH").ok().as_deref() == Some("1");
+        let graph_expand_timer = if graph_expansion_configured {
+            crate::profiling::timer(crate::profiling::Stage::GraphExpand)
+        } else {
+            None
+        };
 
         // ---- lightweight local 2-hop entity expansion (workstream 2D) ----
         // Conversational/multi-hop mode only (top_k > 3, so strict top_k = 3

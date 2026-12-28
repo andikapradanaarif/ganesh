@@ -217,3 +217,17 @@ fn profiling_populates_stage_counters_only_when_enabled() {
     assert!(on.rerank_scored_pairs >= 3, "rerank pairs counted at the calling-thread boundary: {}", on.rerank_scored_pairs);
     mem_core::profiling::set_enabled(false);
 }
+
+/// B4 regression — the precise-window certificate exists ONLY when the wide
+/// cascade genuinely ran. An override reranker defines its own scoring
+/// semantics (every pair scored exactly), so even a wide top_k>3 read with
+/// more candidates than the window must report no window.
+#[test]
+fn override_reranker_wide_read_reports_no_precise_window() {
+    let (_dir, store) = fixture_store("wide-window.db");
+    let cfg = RetrievalConfig { top_k: 6, capture_funnel: true, ..RetrievalConfig::default() };
+    let (_resp, debug) = search_debug_full(&store, "What is the hardness and density of the zephyr alloy?", &projects(), &as_of(), 6, "", &cfg).expect("wide debug read");
+    let funnel = debug.funnel.expect("funnel captured");
+    assert!(funnel.rerank_ran, "override reranker still scores candidates");
+    assert_eq!(funnel.wide_precise_window, None, "override backend never runs the wide cascade — no window certificate");
+}

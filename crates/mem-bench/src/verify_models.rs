@@ -7,18 +7,21 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CertifiedManifest {
     pub version: String,
     pub models: std::collections::BTreeMap<String, CertifiedModel>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CertifiedModel {
     pub default_dir: String,
     pub files: Vec<CertifiedFile>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CertifiedFile {
     pub path: String,
     pub bytes: u64,
@@ -36,12 +39,50 @@ fn path_is_safe(name: &str) -> bool {
         && !std::path::Path::new(name).is_absolute()
 }
 
+fn sha256_is_canonical(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Structural validation happens once up front — a malformed manifest fails
+/// wholesale before any file byte is read, so a corrupted manifest can never
+/// produce a confusing partial verification receipt.
+fn validate_manifest_structure(manifest: &CertifiedManifest) -> Vec<String> {
+    let mut errors = Vec::new();
+    if manifest.models.is_empty() {
+        errors.push("manifest has an empty `models` map — nothing to certify".to_string());
+    }
+    for (name, model) in &manifest.models {
+        if !matches!(name.as_str(), "embedder" | "reranker" | "qa_verifier") {
+            errors.push(format!("unknown model key `{name}` — only embedder, reranker, qa_verifier are certified"));
+        }
+        if model.files.is_empty() {
+            errors.push(format!("model `{name}` has an empty `files` list — a vacuous certification is not a certification"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for entry in &model.files {
+            if !seen.insert(entry.path.clone()) {
+                errors.push(format!("model `{name}` lists duplicate file path `{}`", entry.path));
+            }
+            if !sha256_is_canonical(&entry.sha256) {
+                errors.push(format!("model `{name}` file `{}` has malformed sha256 — must be 64 lowercase hex characters", entry.path));
+            }
+        }
+    }
+    errors
+}
+
 fn verify_one_file(dir: &str, entry: &CertifiedFile) -> Result<(), String> {
     if !path_is_safe(&entry.path) {
         return Err(format!("unsafe manifest path rejected: `{}`", entry.path));
     }
     let full = std::path::Path::new(dir).join(&entry.path);
-    let meta = std::fs::metadata(&full).map_err(|e| format!("{}: missing or unreadable ({e})", full.display()))?;
+    // symlink_metadata: a symlink inside the model directory can point
+    // outside it and have its target's bytes certified as the artifact's —
+    // reject links outright rather than follow them.
+    let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("{}: missing or unreadable ({e})", full.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{}: symlinks are never certified artifacts", full.display()));
+    }
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", full.display()));
     }
@@ -85,20 +126,18 @@ pub(crate) fn verify_manifest(manifest_path: &str, dirs: &VerifyDirs) -> Result<
     if manifest.version != "certified-models.v1" {
         return Err(vec![format!("{manifest_path}: unsupported version `{}`", manifest.version)]);
     }
-    let mut errors = Vec::new();
+    let mut errors = validate_manifest_structure(&manifest);
     let mut model_reports = serde_json::Map::new();
     for (name, model) in &manifest.models {
-        let env_key = match name.as_str() {
-            "embedder" => "EMBEDDER_MODEL_DIR",
-            "reranker" => "RERANKER_MODEL_DIR",
-            "qa_verifier" => "QA_VERIFIER_MODEL_DIR",
-            _ => "",
-        };
-        let explicit = match name.as_str() {
-            "embedder" => &dirs.embedder,
-            "reranker" => &dirs.reranker,
-            "qa_verifier" => &dirs.qa_verifier,
-            _ => &None,
+        // Unknown keys are structural errors reported above; verification
+        // skips them rather than consulting an empty env-var name.
+        let Some((env_key, explicit)) = (match name.as_str() {
+            "embedder" => Some(("EMBEDDER_MODEL_DIR", &dirs.embedder)),
+            "reranker" => Some(("RERANKER_MODEL_DIR", &dirs.reranker)),
+            "qa_verifier" => Some(("QA_VERIFIER_MODEL_DIR", &dirs.qa_verifier)),
+            _ => None,
+        }) else {
+            continue;
         };
         let dir = resolve_dir(explicit, env_key, &model.default_dir);
         let mut verified = 0usize;
@@ -247,6 +286,102 @@ mod tests {
         write_file(tmp.path(), "a.bin", b"hello, world");
         let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("size mismatch must fail");
         assert!(errors.iter().any(|e| e.contains("size mismatch")), "{errors:?}");
+    }
+
+    fn write_raw_manifest(mtmp: &tempfile::TempDir, manifest: Value) -> String {
+        let mpath = mtmp.path().join("m.json");
+        std::fs::write(&mpath, serde_json::to_string(&manifest).unwrap()).expect("write");
+        mpath.to_string_lossy().to_string()
+    }
+
+    fn good_file_entry() -> Value {
+        json!({"path": "a.bin", "bytes": 5, "sha256": "0".repeat(64)})
+    }
+
+    #[test]
+    fn empty_models_map_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1", "models": {}}));
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("empty models must fail");
+        assert!(errors.iter().any(|e| e.contains("empty `models`")), "{errors:?}");
+    }
+
+    #[test]
+    fn empty_files_list_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": []}}}));
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("empty files must fail");
+        assert!(errors.iter().any(|e| e.contains("empty `files`")), "{errors:?}");
+    }
+
+    #[test]
+    fn duplicate_file_paths_are_rejected() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(tmp.path(), "a.bin", b"hello");
+        let entry = good_file_entry();
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [entry.clone(), entry]}}}));
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("duplicate paths must fail");
+        assert!(errors.iter().any(|e| e.contains("duplicate file path")), "{errors:?}");
+    }
+
+    #[test]
+    fn malformed_sha256_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(tmp.path(), "a.bin", b"hello");
+        for bad in ["0".repeat(63), "0".repeat(65), "A".repeat(64), "g".repeat(64)] {
+            let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+                "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [
+                    {"path": "a.bin", "bytes": 5, "sha256": bad}
+                ]}}}));
+            let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("malformed sha must fail");
+            assert!(errors.iter().any(|e| e.contains("malformed sha256")), "sha len {}: {errors:?}", bad.len());
+        }
+    }
+
+    #[test]
+    fn unknown_model_key_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(tmp.path(), "a.bin", b"hello");
+        let (_, hex) = mem_core::model_manifest::stream_sha256_file_with_len(&tmp.path().join("a.bin")).expect("hash");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"rogue_model": {"default_dir": tmp.path().to_string_lossy(), "files": [
+                {"path": "a.bin", "bytes": 5, "sha256": hex}
+            ]}}}));
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("unknown key must fail");
+        assert!(errors.iter().any(|e| e.contains("unknown model key")), "{errors:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_inside_model_dir_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let outside = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(outside.path(), "real.bin", b"hello");
+        std::os::unix::fs::symlink(outside.path().join("real.bin"), tmp.path().join("a.bin")).expect("symlink");
+        let (_, hex) = mem_core::model_manifest::stream_sha256_file_with_len(&outside.path().join("real.bin")).expect("hash");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [
+                {"path": "a.bin", "bytes": 5, "sha256": hex}
+            ]}}}));
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("symlink must fail even when bytes match");
+        assert!(errors.iter().any(|e| e.contains("symlink")), "{errors:?}");
+    }
+
+    #[test]
+    fn unknown_fields_in_manifest_are_rejected() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1", "surprise": true,
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [good_file_entry()]}}}));
+        assert!(verify_manifest(&mpath, &explicit_dirs(tmp.path())).is_err(), "unknown top-level fields must fail parsing");
     }
 
     #[test]

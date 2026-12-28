@@ -64,28 +64,49 @@ fn add_profile(total: &mut ProfileSnapshot, s: &ProfileSnapshot) {
     total.qa_windows_scored += s.qa_windows_scored;
 }
 
-fn avg_profile(total: &ProfileSnapshot, n: usize) -> ProfileSnapshot {
-    let mut out = *total;
-    if n == 0 {
-        return out;
+/// Per-query averages are floating point — integer division of counters
+/// silently floors sub-query work to zero, hiding honest sub-unit cost.
+fn avg_profile_json(total: &ProfileSnapshot, n: usize) -> Value {
+    let d = (n.max(1)) as f64;
+    json!({
+        "fetch_fts_dense_ms": total.fetch_fts_dense_ms / d,
+        "rerank_base_ms": total.rerank_base_ms / d,
+        "rerank_late_window_ms": total.rerank_late_window_ms / d,
+        "rerank_batches": total.rerank_batches as f64 / d,
+        "rerank_candidates": total.rerank_candidates as f64 / d,
+        "rerank_long_passages": total.rerank_long_passages as f64 / d,
+        "rerank_late_windows": total.rerank_late_windows as f64 / d,
+        "rerank_scored_pairs": total.rerank_scored_pairs as f64 / d,
+        "qa_verify_ms": total.qa_verify_ms / d,
+        "qa_verifier_calls": total.qa_verifier_calls as f64 / d,
+        "qa_windows_scored": total.qa_windows_scored as f64 / d,
+        "facts_embed_ms": total.facts_embed_ms / d,
+        "facts_rerank_ms": total.facts_rerank_ms / d,
+        "facts_rerank_candidates": total.facts_rerank_candidates as f64 / d,
+        "embed_query_ms": total.embed_query_ms / d,
+        "embed_query_calls": total.embed_query_calls as f64 / d,
+        "embed_doc_ms": total.embed_doc_ms / d,
+        "embed_doc_batches": total.embed_doc_batches as f64 / d,
+        "embed_doc_texts": total.embed_doc_texts as f64 / d,
+        "eligibility_ms": total.eligibility_ms / d,
+        "lexical_bm25_ms": total.lexical_bm25_ms / d,
+        "dense_scan_ms": total.dense_scan_ms / d,
+        "fusion_ms": total.fusion_ms / d,
+        "graph_expand_ms": total.graph_expand_ms / d,
+        "selection_ms": total.selection_ms / d,
+        "acceptance_ms": total.acceptance_ms / d,
+    })
+}
+
+/// Profiling is process-global; a probe that forgets to reset it silently
+/// inflates every later measurement in the same process. The guard resets
+/// on any exit path, including early returns.
+struct ProfilingGuard;
+
+impl Drop for ProfilingGuard {
+    fn drop(&mut self) {
+        profiling::set_enabled(false);
     }
-    let d = n as f64;
-    out.fetch_fts_dense_ms /= d;
-    out.rerank_base_ms /= d;
-    out.rerank_late_window_ms /= d;
-    out.qa_verify_ms /= d;
-    out.facts_embed_ms /= d;
-    out.facts_rerank_ms /= d;
-    out.embed_query_ms /= d;
-    out.embed_doc_ms /= d;
-    out.eligibility_ms /= d;
-    out.lexical_bm25_ms /= d;
-    out.dense_scan_ms /= d;
-    out.fusion_ms /= d;
-    out.graph_expand_ms /= d;
-    out.selection_ms /= d;
-    out.acceptance_ms /= d;
-    out
 }
 
 fn funnel_counts(funnel: Option<&mem_core::search::RetrievalFunnel>) -> Value {
@@ -179,7 +200,23 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
     let as_of = options.as_of.clone().unwrap_or_else(mem_core::types::now_iso);
     let projects = vec!["public".to_string()];
     profiling::set_enabled(true);
+    let _profiling_guard = ProfilingGuard;
     println!("qb-mode quantity_binding={} transition_check={}", cfg.quantity_binding, cfg.transition_check);
+
+    // Evaluator-side eligibility is computed once for the whole key instead
+    // of recomputing the full temporal analysis per acceptable passage —
+    // the scan is per-corpus state, not per-passage state.
+    let mut all_acceptable: Vec<String> = Vec::new();
+    for q in &key.questions {
+        for fact in &q.required_facts {
+            for a in &fact.acceptable {
+                if !all_acceptable.contains(a) {
+                    all_acceptable.push(a.clone());
+                }
+            }
+        }
+    }
+    let eligibility_map = mem_core::store::passages_eligibility_in_store(&store, &all_acceptable, &projects, &as_of, "").expect("evaluator-side eligibility scan");
 
     let mut question_rows = Vec::new();
     let mut total_profile = ProfileSnapshot::default();
@@ -226,6 +263,12 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
     let mut total_facts = 0usize;
     let mut answerable = 0usize;
     let mut unanswerable = 0usize;
+    // Stage applicability: facts only count toward a conditional stage's
+    // denominator when that stage genuinely ran for their query, so an
+    // adaptive L0/L1 early exit or a skipped dense scan can never look
+    // like a reranker/dense drop.
+    let mut dense_applicable_facts = 0usize;
+    let mut rerank_applicable_facts = 0usize;
 
     for q in &key.questions {
         if q.expected_status == "ok" { answerable += 1; } else { unanswerable += 1; }
@@ -251,6 +294,12 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         print_stdout_diagnostics(q, &resp, &dbg);
 
         let funnel = dbg.funnel.clone().unwrap_or_default();
+        if funnel.dense_ran {
+            dense_applicable_facts += q.required_facts.len();
+        }
+        if funnel.rerank_ran {
+            rerank_applicable_facts += q.required_facts.len();
+        }
         let mut fact_rows = Vec::new();
         for fact in &q.required_facts {
             total_facts += 1;
@@ -265,7 +314,7 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
             let mut any_selected = false;
             let mut any_delivered = false;
             for acceptable in &fact.acceptable {
-                let eligible = mem_core::store::passage_eligible_in_store(&store, acceptable, &projects, &as_of, "").expect("evaluator-side eligibility check");
+                let eligible = eligibility_map.get(acceptable).copied().unwrap_or(false);
                 let attr = attribute_passage(acceptable, &funnel, top_k, eligible);
                 any_lexical |= attr.lexical_rank.is_some();
                 any_dense |= attr.dense_rank.is_some();
@@ -317,13 +366,28 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         let denom = total_facts.max(1) as f64;
         let mut recall_json = serde_json::Map::new();
         for (name, count) in &recall_counts {
-            recall_json.insert(name.to_string(), json!({"count": count, "rate": *count as f64 / denom}));
+            let entry = match *name {
+                "recall_at_dense" => json!({
+                    "count": count,
+                    "applicable": dense_applicable_facts,
+                    "rate": *count as f64 / denom,
+                    "rate_when_ran": *count as f64 / dense_applicable_facts.max(1) as f64,
+                }),
+                "recall_at_rerank_top_k" => json!({
+                    "count": count,
+                    "applicable": rerank_applicable_facts,
+                    "rate": *count as f64 / denom,
+                    "rate_when_ran": *count as f64 / rerank_applicable_facts.max(1) as f64,
+                }),
+                _ => json!({"count": count, "rate": *count as f64 / denom}),
+            };
+            recall_json.insert(name.to_string(), entry);
         }
         let mut histogram_json = serde_json::Map::new();
         for name in stage_names {
             histogram_json.insert(name.to_string(), json!(drop_histogram.get(name).copied().unwrap_or(0)));
         }
-        let avg = avg_profile(&total_profile, key.questions.len());
+        let avg = avg_profile_json(&total_profile, key.questions.len());
         let report = json!({
             "version": "probe-funnel.v1",
             "metadata": {
@@ -363,6 +427,41 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
 
 #[cfg(test)]
 mod tests {
+    /// Integer counters must average as floating point: two queries with two
+    /// total calls mean 1.0 per query, and odd divisions must not floor.
+    #[test]
+    fn per_query_average_is_float_division() {
+        let total = mem_core::profiling::ProfileSnapshot {
+            embed_query_calls: 2,
+            rerank_scored_pairs: 5,
+            qa_windows_scored: 3,
+            embed_doc_batches: 1,
+            ..mem_core::profiling::ProfileSnapshot::default()
+        };
+        let avg = super::avg_profile_json(&total, 2);
+        assert_eq!(avg["embed_query_calls"].as_f64(), Some(1.0), "2 calls / 2 queries = 1.0 exactly, not the integer total");
+        assert_eq!(avg["rerank_scored_pairs"].as_f64(), Some(2.5), "5 pairs / 2 queries = 2.5, never floored to 2");
+        assert_eq!(avg["qa_windows_scored"].as_f64(), Some(1.5));
+        assert_eq!(avg["embed_doc_batches"].as_f64(), Some(0.5));
+        // Zero questions must not divide by zero.
+        let zero = super::avg_profile_json(&total, 0);
+        assert!(zero["embed_query_calls"].as_f64().unwrap().is_finite());
+    }
+
+    /// Profiling is process-global: the guard must reset enablement even
+    /// when the protected scope exits early, so a probe run can never leak
+    /// enabled profiling into whatever runs next in the same process.
+    #[test]
+    fn profiling_guard_resets_enablement_on_drop() {
+        mem_core::profiling::set_enabled(false);
+        {
+            mem_core::profiling::set_enabled(true);
+            let _guard = super::ProfilingGuard;
+            assert!(mem_core::profiling::enabled());
+        }
+        assert!(!mem_core::profiling::enabled(), "guard drop resets profiling even on scope exit");
+    }
+
     #[test]
     fn unicode_truncation_never_splits_a_character() {
         let s = "é".repeat(120);

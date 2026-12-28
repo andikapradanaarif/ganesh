@@ -91,7 +91,7 @@ thread_local! {
     static QA_WINDOWS_SCORED: Cell<u64> = const { Cell::new(0) };
 }
 
-fn enabled() -> bool {
+pub fn enabled() -> bool {
     ENABLED.with(Cell::get)
 }
 

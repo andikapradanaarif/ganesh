@@ -1541,3 +1541,37 @@ pub fn passage_eligible_in_store(store: &Store, passage_id: &str, projects: &[St
     let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
     Ok(eligible.contains_key(&revision))
 }
+
+/// Batch evaluator-side eligibility for funnel attribution: one eligibility
+/// scan plus chunked passage-revision lookups instead of recomputing the
+/// full temporal analysis per acceptable passage. Evaluator-only — never on
+/// the retrieval hot path.
+pub fn passages_eligibility_in_store(
+    store: &Store,
+    passage_ids: &[String],
+    projects: &[String],
+    as_of: &str,
+    query_scope: &str,
+) -> Result<std::collections::HashMap<String, bool>, StoreError> {
+    let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+    let mut out = std::collections::HashMap::with_capacity(passage_ids.len());
+    for chunk in passage_ids.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id, revision FROM passages WHERE id IN ({marks})");
+        let params: Vec<&dyn rusqlite::types::ToSql> = chunk.iter().map(|id| id as &dyn rusqlite::types::ToSql).collect();
+        let mut stmt = store.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params.as_slice(), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let (id, revision) = row?;
+            seen.insert(id.clone());
+            out.insert(id, eligible.contains_key(&revision));
+        }
+        for id in chunk {
+            if !seen.contains(id) {
+                out.insert(id.clone(), false);
+            }
+        }
+    }
+    Ok(out)
+}

@@ -22,7 +22,7 @@ export MEM_REQUIRE_QA_VERIFIER=1
 
 echo "==> model-required test suite"
 cargo test --release -p mem-core --lib
-cargo test --release -p mem-core --test embedding_migration --test facts_embedding_merge --test incremental_parity --test model_portability --test round6_regression --test status_zero_drift
+cargo test --release -p mem-core --test embedding_migration --test facts_embedding_merge --test incremental_parity --test model_portability --test round6_regression --test status_zero_drift --test funnel_observability --test rerank_parallel_profiling --test model_identity_getters --test empty_recall_funnel --test embedder_unavailable_profiling
 cargo test --release -p mem-server --test adaptive_search_http
 cargo test --release -p mem-server --test security_http -- startup_
 cargo test --release -p mem-bench
@@ -49,18 +49,23 @@ target/release/mem-bench lifecycle --corpus fixtures/m2-lifecycle | tail -3
 
 echo "==> model-probe"
 target/release/mem-bench model-probe > "$OUT_DIR/model-probe.json"
+# Full-availability certification: a silently degraded model (missing
+# reranker/QA weights, zero RSS capture) is as much a gate failure as a bad
+# checksum — the certified gate exists to prove the pipeline genuinely ran.
 python3 -c "
 import json, sys
 d = json.load(open('$OUT_DIR/model-probe.json'))
-assert d.get('status') == 'ok', f\"model-probe status {d.get('status')!r} != ok\"
-print('model-probe status ok')
-" 2>/dev/null || node -e "
-const d = require('$OUT_DIR/model-probe.json');
-if (d.status !== 'ok') { console.error('model-probe status not ok'); process.exit(1); }
-console.log('model-probe status ok');
-" 2>/dev/null || {
-  grep -q '"status": "ok"' "$OUT_DIR/model-probe.json" || { echo "FATAL: model-probe did not emit status ok"; exit 1; }
-  echo "model-probe status ok (grep-verified)"
+ok = d.get('status') == 'ok'
+rr = d.get('reranker', {}).get('available') is True
+qa = d.get('qa_verifier', {}).get('available') is True
+rss = (d.get('process', {}).get('peak_rss_kib') or 0) > 0
+st = d.get('status')
+rssv = d.get('process', {}).get('peak_rss_kib')
+print('model-probe: status=%r reranker_available=%s qa_available=%s peak_rss=%s' % (st, rr, qa, rssv))
+sys.exit(0 if (ok and rr and qa and rss) else 1)
+" || {
+  echo "FATAL: model-probe certification incomplete — need status ok + reranker + qa_verifier + positive peak RSS"
+  exit 1
 }
 
 echo "==> probe --json funnel report"

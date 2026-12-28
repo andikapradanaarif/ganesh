@@ -39,6 +39,10 @@ pub struct AdaptiveDriver {
     result_debug: Option<SearchDebug>,
     l3_debug: Option<SearchDebug>,
     l1_targeted_ids_capture: Vec<String>,
+    /// Eligibility counts captured when a fetch round produced zero
+    /// candidates on a non-empty eligible corpus — the empty debug then
+    /// reports real counts instead of misleading zeros.
+    empty_recall_counts: Option<(usize, usize)>,
     /// The exact query plan the terminating tier evaluated with — set inside
     /// `finish` so a certificate can never be computed from a stale pre-
     /// restart preparation plan. `None` until termination, reset to `None`
@@ -93,6 +97,7 @@ impl AdaptiveDriver {
             result_debug: None,
             l3_debug: None,
             l1_targeted_ids_capture: Vec::new(),
+            empty_recall_counts: None,
             evaluated_plan: None,
             l3_top: Vec::new(),
             l3_idf_union: 0.0,
@@ -185,6 +190,16 @@ impl AdaptiveDriver {
         self.cfg.capture_funnel.then_some(debug)
     }
 
+    fn capture_empty_recall_counts(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) {
+        if !self.cfg.capture_funnel {
+            return;
+        }
+        if let Ok(eligible) = eligible_revisions(store, projects, as_of, query_scope) {
+            let passages = crate::search::recall::eligible_passage_count(store, &eligible).unwrap_or(0);
+            self.empty_recall_counts = Some((eligible.len(), passages));
+        }
+    }
+
     fn capture_l1_targeted(&mut self, targeted: &[String]) {
         if self.cfg.capture_funnel {
             for pid in targeted {
@@ -209,7 +224,7 @@ impl AdaptiveDriver {
 
     fn empty_capture_debug(&self) -> SearchDebug {
         let empty_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
-        SearchDebug {
+        let mut debug = SearchDebug {
             union_coverage: 0.0,
             top_coverage: 0.0,
             idf_union_coverage: 0.0,
@@ -224,7 +239,12 @@ impl AdaptiveDriver {
             intent: empty_plan.intent,
             intent_weights: empty_plan.intent_weights,
             funnel: Some(crate::search::RetrievalFunnel::default()),
+        };
+        if let (Some((revs, passages)), Some(f)) = (self.empty_recall_counts, debug.funnel.as_mut()) {
+            f.eligible_revisions = revs;
+            f.eligible_passages = passages;
         }
+        debug
     }
 
     fn finish(&mut self, tier: ExecutionTier, resp: SearchResponse, debug: Option<SearchDebug>) {
@@ -295,6 +315,9 @@ impl AdaptiveDriver {
                 // qvec = None: the dense scan inside fetch is skipped entirely,
                 // so L0/L1 pay zero embedding scan cost.
                 let view = CorpusView::fetch_with_temporal(store, &terms, None, &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
+                if view.is_none() {
+                    self.capture_empty_recall_counts(store, projects, as_of, query_scope);
+                }
                 self.lexical_view = view;
                 Ok(())
             }

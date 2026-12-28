@@ -359,7 +359,23 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
             r.effective_time = now;
             Ok((r, d))
         }
-        None => Ok((empty, empty_debug(&terms))),
+        None => {
+            let mut d = empty_debug(&terms);
+            populate_empty_recall_funnel(store, &projects, &now, "", &mut d);
+            Ok((empty, d))
+        }
+    }
+}
+
+/// Zero-candidate recall on a non-empty eligible corpus is itself funnel
+/// evidence: when capture is on, the empty debug still reports the real
+/// eligibility counts so a miss is distinguishable from an empty store.
+fn populate_empty_recall_funnel(store: &crate::store::Store, projects: &[String], as_of: &str, query_scope: &str, debug: &mut SearchDebug) {
+    if let Some(f) = debug.funnel.as_mut() {
+        if let Ok(eligible) = crate::store::eligible_revisions(store, projects, as_of, query_scope) {
+            f.eligible_revisions = eligible.len();
+            f.eligible_passages = crate::search::recall::eligible_passage_count(store, &eligible).unwrap_or(0);
+        }
     }
 }
 
@@ -424,7 +440,11 @@ pub fn search_debug_full(
             let (r, d) = evaluate(&view, query, "", &cfg2, as_of);
             Ok((r, d))
         }
-        None => Ok((empty, empty_debug(&terms))),
+        None => {
+            let mut d = empty_debug(&terms);
+            populate_empty_recall_funnel(store, projects, as_of, query_scope, &mut d);
+            Ok((empty, d))
+        }
     }
 }
 
