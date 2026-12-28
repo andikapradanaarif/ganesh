@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Certified-model verification gate shared byte-for-byte between local
+# development and CI (.github/workflows/certified-models.yml). Any change to
+# the gates MUST go through this script so local and CI can never drift.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+OUT_DIR="${CERTIFIED_REPORT_DIR:-$(mktemp -d /tmp/certified-models.XXXXXX)}"
+mkdir -p "$OUT_DIR"
+echo "certified-model gate: reports -> $OUT_DIR"
+
+echo "==> cargo build --release --workspace"
+cargo build --release --workspace
+
+echo "==> verify-models checksum gate"
+target/release/mem-bench verify-models --manifest .github/certified-models.json
+
+export MEM_REQUIRE_EMBEDDER=1
+export MEM_REQUIRE_RERANKER=1
+export MEM_REQUIRE_QA_VERIFIER=1
+
+echo "==> model-required test suite"
+cargo test --release -p mem-core --lib
+cargo test --release -p mem-core --test embedding_migration --test facts_embedding_merge --test incremental_parity --test model_portability --test round6_regression --test status_zero_drift
+cargo test --release -p mem-server --test adaptive_search_http
+cargo test --release -p mem-server --test security_http -- startup_
+cargo test --release -p mem-bench
+
+echo "==> frozen executable gates"
+set +e
+target/release/mem-bench run --questions fixtures/gate/pass.questions.json --report "$OUT_DIR/gate-pass.md" >/dev/null 2>&1
+pass_code=$?
+target/release/mem-bench run --questions fixtures/gate/fail.questions.json --report "$OUT_DIR/gate-fail.md" >/dev/null 2>&1
+fail_code=$?
+target/release/mem-bench run --questions fixtures/gate/incomplete.questions.json --report "$OUT_DIR/gate-incomplete.md" >/dev/null 2>&1
+incomplete_code=$?
+set -e
+echo "gate pass exit=$pass_code (want 0), fail exit=$fail_code (want 1), incomplete exit=$incomplete_code (want 3)"
+[ "$pass_code" -eq 0 ] || { echo "FATAL: pass fixture did not PASS"; exit 1; }
+[ "$fail_code" -eq 1 ] || { echo "FATAL: fail fixture did not FAIL"; exit 1; }
+[ "$incomplete_code" -eq 3 ] || { echo "FATAL: incomplete fixture did not INCOMPLETE"; exit 1; }
+
+echo "==> corpus-v6-core frozen gate"
+target/release/mem-bench run --questions fixtures/corpus-v6-core/key.v6-core.json --corpus fixtures/corpus-v6-core --report "$OUT_DIR/v6-core.md" | tail -5
+
+echo "==> m2-lifecycle frozen gate"
+target/release/mem-bench lifecycle --corpus fixtures/m2-lifecycle | tail -3
+
+echo "==> model-probe"
+target/release/mem-bench model-probe > "$OUT_DIR/model-probe.json"
+python3 -c "
+import json, sys
+d = json.load(open('$OUT_DIR/model-probe.json'))
+assert d.get('status') == 'ok', f\"model-probe status {d.get('status')!r} != ok\"
+print('model-probe status ok')
+" 2>/dev/null || node -e "
+const d = require('$OUT_DIR/model-probe.json');
+if (d.status !== 'ok') { console.error('model-probe status not ok'); process.exit(1); }
+console.log('model-probe status ok');
+" 2>/dev/null || {
+  grep -q '"status": "ok"' "$OUT_DIR/model-probe.json" || { echo "FATAL: model-probe did not emit status ok"; exit 1; }
+  echo "model-probe status ok (grep-verified)"
+}
+
+echo "==> probe --json funnel report"
+target/release/mem-bench probe --questions fixtures/gate/pass.questions.json --json "$OUT_DIR/probe-funnel.json" >/dev/null
+[ -s "$OUT_DIR/probe-funnel.json" ] || { echo "FATAL: probe-funnel.json missing"; exit 1; }
+grep -q 'probe-funnel.v1' "$OUT_DIR/probe-funnel.json" || { echo "FATAL: probe-funnel.json missing version marker"; exit 1; }
+
+echo "certified-model gate: ALL GATES PASSED (reports in $OUT_DIR)"

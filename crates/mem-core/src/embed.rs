@@ -489,6 +489,8 @@ pub fn pool_embeddings(
 /// Returns one L2-normalized 384-dim vector per input (CLS pooling).
 /// None when the model is unavailable.
 pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    let _embed_doc_timer = crate::profiling::timer(crate::profiling::Stage::EmbedDoc);
+    crate::profiling::record_embed_doc_batch(texts.len());
     if let Some(backend) = crate::models::embedder_override() {
         // Override output validation: a buggy remote backend must degrade to
         // the well-understood unavailable state (None), never write malformed
@@ -712,6 +714,8 @@ impl crate::models::Embedder for LocalEmbedder {
 /// prefixed while passages stay unprefixed. The prefix is env-configurable so
 /// model swaps stay clean (set MEM_EMBED_QUERY_PREFIX="" to disable).
 pub fn embed_query(query: &str) -> Option<Vec<f32>> {
+    let _embed_query_timer = crate::profiling::timer(crate::profiling::Stage::EmbedQuery);
+    crate::profiling::record_embed_query_call();
     if let Some(backend) = crate::models::embedder_override() {
         let vector = backend.embed_query(query)?;
         let dim = backend.dim();
@@ -736,6 +740,8 @@ pub fn embed_query(query: &str) -> Option<Vec<f32>> {
 /// so batched inference can differ slightly (~0.003 cosine) from single-query
 /// inference — close enough for centroid routing, never claimed bit-identical.
 pub fn embed_query_batch(queries: &[String]) -> Option<Vec<Vec<f32>>> {
+    let _embed_query_timer = crate::profiling::timer(crate::profiling::Stage::EmbedQuery);
+    crate::profiling::record_embed_query_call();
     if let Some(backend) = crate::models::embedder_override() {
         let dim = backend.dim();
         let mut out = Vec::with_capacity(queries.len());

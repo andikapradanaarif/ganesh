@@ -152,17 +152,261 @@ fn loo_intent_probe(families: &[Vec<Vec<f32>>]) -> Option<LooProbe> {
     })
 }
 
+
+/// Min/mean/max summary plus the separation-band verdict shared by the
+/// reranker and QA verifier probes. Kept pure for deterministic unit tests:
+/// any non-finite input is a hard error because a NaN or infinite logit
+/// means the model artifact is broken, not merely weak.
+pub(crate) struct SeparationSummary {
+    pub pos_min: f64,
+    pub pos_mean: f64,
+    pub pos_max: f64,
+    pub neg_min: f64,
+    pub neg_mean: f64,
+    pub neg_max: f64,
+    pub positive_minus_negative_gap: f64,
+    pub clean_separation: bool,
+}
+
+pub(crate) fn summarize_separation(positive: &[f64], negative: &[f64]) -> Result<SeparationSummary, String> {
+    if positive.is_empty() || negative.is_empty() {
+        return Err("empty positive or negative sample".to_string());
+    }
+    for v in positive.iter().chain(negative.iter()) {
+        if !v.is_finite() {
+            return Err(format!("non-finite value {v}"));
+        }
+    }
+    let stats = |xs: &[f64]| {
+        let min = xs.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mean = xs.iter().sum::<f64>() / xs.len() as f64;
+        (min, mean, max)
+    };
+    let (pos_min, pos_mean, pos_max) = stats(positive);
+    let (neg_min, neg_mean, neg_max) = stats(negative);
+    let gap = pos_min - neg_max;
+    Ok(SeparationSummary {
+        pos_min,
+        pos_mean,
+        pos_max,
+        neg_min,
+        neg_mean,
+        neg_max,
+        positive_minus_negative_gap: gap,
+        clean_separation: gap > 0.0,
+    })
+}
+
+fn reranker_bundle_hash() -> String {
+    let dir = mem_brand::env_var("RERANKER_MODEL_DIR").unwrap_or_else(|_| mem_core::rerank::default_model_dir());
+    if let Ok(Some(manifest)) = mem_core::model_manifest::load_reranker_manifest(&dir) {
+        return mem_core::rerank::artifact_hash_for_dir(&dir, &manifest);
+    }
+    let weights = std::path::Path::new(&dir).join("model-int8.onnx");
+    match mem_core::model_manifest::stream_sha256_file_with_len(&weights) {
+        Ok((_, hex)) => hex[..12].to_string(),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+fn qa_bundle_hash() -> String {
+    let dir = mem_brand::env_var("QA_VERIFIER_MODEL_DIR").unwrap_or_else(|_| "fixtures/qa-verifier-model".to_string());
+    if let Ok(Some(manifest)) = mem_core::model_manifest::load_qa_manifest(&dir) {
+        return mem_core::qa_verify::artifact_hash_for_dir(&dir, &manifest);
+    }
+    let weights = std::path::Path::new(&dir).join("model-int8.onnx");
+    match mem_core::model_manifest::stream_sha256_file_with_len(&weights) {
+        Ok((_, hex)) => hex[..12].to_string(),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+/// Cross-encoder probe: the same six positive/trivia pairs used for the
+/// embedder geometry — they already share the subject entity Alice, which is
+/// exactly the hard-negative distribution a reranker must reject.
+fn probe_reranker() -> Result<Value, String> {
+    if !mem_core::rerank::available() {
+        return Ok(json!({"available": false}));
+    }
+    let mut pos_logits = Vec::new();
+    let mut neg_logits = Vec::new();
+    for (i, (q, pos_passage)) in POSITIVE_PAIRS.iter().enumerate() {
+        let neg_passage = TRIVIA_PAIRS[i].1;
+        let candidates = vec![pos_passage.to_string(), neg_passage.to_string()];
+        let scores = mem_core::rerank::score_batch(q, &candidates).ok_or_else(|| "reranker scoring returned None".to_string())?;
+        if scores.len() != 2 {
+            return Err(format!("reranker returned {} scores for 2 candidates", scores.len()));
+        }
+        pos_logits.push(scores[0] as f64);
+        neg_logits.push(scores[1] as f64);
+    }
+    let summary = summarize_separation(&pos_logits, &neg_logits)?;
+    // CPU latency after warm-up: one pair, then a 16-passage batch.
+    let warm_q = POSITIVE_PAIRS[0].0;
+    let warm_p = vec![POSITIVE_PAIRS[0].1.to_string()];
+    let _ = mem_core::rerank::score_batch(warm_q, &warm_p);
+    let t0 = Instant::now();
+    let reps = 5;
+    for _ in 0..reps {
+        let _ = mem_core::rerank::score_batch(warm_q, &warm_p);
+    }
+    let single_pair_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+    let batch: Vec<String> = (0..16).map(|i| format!("Synthetic reranker calibration passage number {i} about neutral everyday topics.")).collect();
+    let _ = mem_core::rerank::score_batch(warm_q, &batch);
+    let t1 = Instant::now();
+    let _ = mem_core::rerank::score_batch(warm_q, &batch);
+    let batch16_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let dir = mem_brand::env_var("RERANKER_MODEL_DIR").unwrap_or_else(|_| mem_core::rerank::default_model_dir());
+    let manifest_params = match mem_core::model_manifest::load_reranker_manifest(&dir) {
+        Ok(Some(m)) => json!({
+            "weights_file": m.weights_file,
+            "max_seq_len": m.max_seq_len,
+            "passage_tokens": m.passage_tokens,
+            "output_name": m.output_name,
+            "score_index": m.score_index,
+        }),
+        _ => json!({"weights_file": "model-int8.onnx", "max_seq_len": null, "passage_tokens": 384, "output_name": null, "score_index": null, "manifest": "absent (frozen defaults)"}),
+    };
+    Ok(json!({
+        "available": true,
+        "bundle_hash": reranker_bundle_hash(),
+        "manifest": manifest_params,
+        "positive_logits": { "values": pos_logits, "min": summary.pos_min, "mean": summary.pos_mean, "max": summary.pos_max },
+        "hard_negative_logits": { "values": neg_logits, "min": summary.neg_min, "mean": summary.neg_mean, "max": summary.neg_max },
+        "separation_band": {
+            "positive_minus_negative_gap": summary.positive_minus_negative_gap,
+            "clean_separation": summary.clean_separation,
+        },
+        "latency": { "single_pair_ms": single_pair_ms, "batch16_ms": batch16_ms },
+    }))
+}
+
+/// Answerable extractive pairs: the passage states the answer verbatim, so a
+/// healthy SQuAD verifier returns a positive margin and a non-empty span.
+const QA_ANSWERABLE: &[(&str, &str)] = &[
+    ("Where does Alice live?", "Alice lives in Paris, the French capital."),
+    ("What does Alice do for work?", "Alice works as a pastry chef in a small bakery."),
+    ("Which instrument does Alice play?", "Alice plays the violin in a string quartet."),
+    ("What is Alice's favorite drink?", "Alice's favorite drink is mint tea."),
+    ("Where did Alice study?", "Alice studied at the university in Heidelberg."),
+];
+
+/// Unanswerable pairs sharing the subject entity: the passage is about Alice
+/// but carries zero answer content, so the margin should collapse below the
+/// answerable distribution.
+const QA_UNANSWERABLE: &[(&str, &str)] = &[
+    ("Where does Alice live?", "Alice went camping in the mountains last weekend."),
+    ("What does Alice do for work?", "Alice renewed the spreadsheet software license."),
+    ("Which instrument does Alice play?", "Alice visited the dentist on Tuesday."),
+    ("What is Alice's favorite drink?", "Alice bought a birthday gift for her sister."),
+    ("Where did Alice study?", "Alice keeps a small herb garden on the balcony."),
+];
+
+fn probe_qa_verifier() -> Result<Value, String> {
+    if !mem_core::qa_verify::available() {
+        return Ok(json!({"available": false}));
+    }
+    let mut answerable_margins = Vec::new();
+    let mut unanswerable_margins = Vec::new();
+    let mut non_empty_spans = 0usize;
+    for (q, passage) in QA_ANSWERABLE {
+        let verdict = mem_core::qa_verify::verify_pair(q, passage).ok_or_else(|| "QA verifier returned None".to_string())?;
+        answerable_margins.push(verdict.margin as f64);
+        if !verdict.span.trim().is_empty() {
+            non_empty_spans += 1;
+        }
+    }
+    for (q, passage) in QA_UNANSWERABLE {
+        let verdict = mem_core::qa_verify::verify_pair(q, passage).ok_or_else(|| "QA verifier returned None".to_string())?;
+        unanswerable_margins.push(verdict.margin as f64);
+    }
+    let summary = summarize_separation(&answerable_margins, &unanswerable_margins)?;
+    // CPU latency after warm-up: one pair, then the production top-3 shape.
+    let (wq, wp) = QA_ANSWERABLE[0];
+    let _ = mem_core::qa_verify::verify_pair(wq, wp);
+    let t0 = Instant::now();
+    let reps = 5;
+    for _ in 0..reps {
+        let _ = mem_core::qa_verify::verify_pair(wq, wp);
+    }
+    let single_pair_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+    let top3: Vec<(&str, &str)> = QA_ANSWERABLE.iter().take(3).cloned().collect();
+    for (q, p) in &top3 {
+        let _ = mem_core::qa_verify::verify_pair(q, p);
+    }
+    let t1 = Instant::now();
+    for (q, p) in &top3 {
+        let _ = mem_core::qa_verify::verify_pair(q, p);
+    }
+    let top3_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let calibration = mem_core::qa_verify::active_calibration();
+    let dir = mem_brand::env_var("QA_VERIFIER_MODEL_DIR").unwrap_or_else(|_| "fixtures/qa-verifier-model".to_string());
+    let manifest_params = match mem_core::model_manifest::load_qa_manifest(&dir) {
+        Ok(Some(m)) => json!({
+            "weights_file": m.weights_file,
+            "max_seq_len": m.max_seq_len,
+            "question_max_words": m.question_max_words,
+            "passage_max_words": m.passage_max_words,
+            "max_answer_tokens": m.max_answer_tokens,
+        }),
+        _ => json!({"weights_file": "model-int8.onnx", "max_seq_len": 512, "question_max_words": 64, "passage_max_words": 384, "max_answer_tokens": 30, "manifest": "absent (frozen defaults)"}),
+    };
+    Ok(json!({
+        "available": true,
+        "bundle_hash": qa_bundle_hash(),
+        "manifest": manifest_params,
+        "calibration": {
+            "unanswerable_threshold": calibration.unanswerable_threshold,
+            "supported_margin": calibration.supported_margin,
+            "early_exit_margin": calibration.early_exit_margin,
+        },
+        "answerable_margins": { "values": answerable_margins, "min": summary.pos_min, "mean": summary.pos_mean, "max": summary.pos_max },
+        "unanswerable_margins": { "values": unanswerable_margins, "min": summary.neg_min, "mean": summary.neg_mean, "max": summary.neg_max },
+        "separation_band": {
+            "answerable_minus_unanswerable_gap": summary.positive_minus_negative_gap,
+            "clean_separation": summary.clean_separation,
+        },
+        "answerable_non_empty_spans": non_empty_spans,
+        "answerable_pair_count": QA_ANSWERABLE.len(),
+        "latency": { "single_pair_ms": single_pair_ms, "top3_ms": top3_ms },
+    }))
+}
+
 pub fn run_model_probe() -> i32 {
     let embedder_status = mem_core::embed::status_summary();
     let reranker_status = mem_core::rerank::status_summary();
+    let qa_verifier_status = mem_core::qa_verify::status_summary();
     eprintln!("{embedder_status}");
     eprintln!("{reranker_status}");
+    eprintln!("{qa_verifier_status}");
+    // Reranker and QA probes are independent of the embedder: an operator
+    // swapping only the cross-encoder still gets certified numbers for it.
+    let reranker_section = match probe_reranker() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("model-probe: reranker probe failed loudly: {e}");
+            return 1;
+        }
+    };
+    let qa_section = match probe_qa_verifier() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("model-probe: qa verifier probe failed loudly: {e}");
+            return 1;
+        }
+    };
+    let process_section = json!({"peak_rss_kib": mem_core::profiling::peak_rss_kib()});
     if !mem_core::embed::available() {
         let out = json!({
             "version": "model-probe.v1",
             "status": "embedder_unavailable",
             "embedder_status": embedder_status,
             "reranker_status": reranker_status,
+            "qa_verifier_status": qa_verifier_status,
+            "reranker": reranker_section,
+            "qa_verifier": qa_section,
+            "process": process_section,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return 0;
@@ -305,6 +549,10 @@ pub fn run_model_probe() -> i32 {
         "status": "ok",
         "embedder_status": embedder_status,
         "reranker_status": reranker_status,
+        "qa_verifier_status": qa_verifier_status,
+        "reranker": reranker_section,
+        "qa_verifier": qa_section,
+        "process": process_section,
         "embedder": {
             "dim": dim,
             "bundle_hash": hash,
@@ -454,4 +702,29 @@ mod tests {
             "positive paraphrase cosines actually measured"
         );
     }
+    /// Separation summaries reject non-finite inputs loudly — the probe must
+    /// never emit calibration numbers from a broken artifact.
+    #[test]
+    fn separation_summary_rejects_non_finite() {
+        assert!(super::summarize_separation(&[f64::NAN], &[0.0]).is_err());
+        assert!(super::summarize_separation(&[0.0], &[f64::INFINITY]).is_err());
+        assert!(super::summarize_separation(&[], &[0.0]).is_err());
+        assert!(super::summarize_separation(&[0.0], &[]).is_err());
+    }
+
+    /// Well-separated positive/negative samples produce a strictly positive
+    /// gap and a clean separation verdict; overlapping distributions do not.
+    #[test]
+    fn separation_summary_math() {
+        let s = super::summarize_separation(&[4.0, 5.0, 6.0], &[0.0, 1.0, 2.0]).expect("finite samples");
+        assert!((s.pos_min - 4.0).abs() < 1e-9);
+        assert!((s.pos_max - 6.0).abs() < 1e-9);
+        assert!((s.neg_max - 2.0).abs() < 1e-9);
+        assert!((s.positive_minus_negative_gap - 2.0).abs() < 1e-9);
+        assert!(s.clean_separation);
+        let overlap = super::summarize_separation(&[1.0, 2.0], &[1.5, 3.0]).expect("finite samples");
+        assert!(!overlap.clean_separation);
+        assert!(overlap.positive_minus_negative_gap < 0.0);
+    }
+
 }

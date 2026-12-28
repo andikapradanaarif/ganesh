@@ -1,0 +1,97 @@
+name: certified-models
+
+# Certified-model gate: verifies the exact pinned ONNX artifacts against
+# .github/certified-models.json and runs the full model-required test suite
+# plus frozen executable gates through scripts/verify-certified-models.sh —
+# the same script developers run locally, so local and CI can never drift.
+# The fast ci.yml workflow is untouched: it stays green on fresh clones
+# without weights.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_v4:
+        description: "Also run the corpus-v4 frozen gate"
+        required: false
+        type: boolean
+        default: false
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  certified-models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Restore certified model weights (cache)
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            fixtures/embedder-model/model-int8.onnx
+            fixtures/reranker-model/model-int8.onnx
+            fixtures/qa-verifier-model/model-int8.onnx
+          key: certified-models-${{ hashFiles('.github/certified-models.json') }}
+
+      - name: Download certified model weights (archive fallback)
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        env:
+          CERTIFIED_MODELS_ARCHIVE_URL: ${{ secrets.CERTIFIED_MODELS_ARCHIVE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CERTIFIED_MODELS_ARCHIVE_URL:-}" ]; then
+            echo "FATAL: no certified-model cache entry and secrets.CERTIFIED_MODELS_ARCHIVE_URL is not configured."
+            echo "Populate the cache once (workflow_dispatch with the archive secret) or configure the secret."
+            exit 1
+          fi
+          curl -fSL "$CERTIFIED_MODELS_ARCHIVE_URL" -o /tmp/certified-models.tar.gz
+          tar -xzf /tmp/certified-models.tar.gz -C .
+          echo "archive unpacked"
+
+      - name: Verify weights are present
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in fixtures/embedder-model/model-int8.onnx fixtures/reranker-model/model-int8.onnx fixtures/qa-verifier-model/model-int8.onnx; do
+            if [ ! -f "$f" ]; then
+              echo "MISSING: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "FATAL: certified weights absent — neither the Actions cache nor the archive secret provided them."
+            exit 1
+          fi
+
+      - name: Run certified-model gate
+        env:
+          CERTIFIED_REPORT_DIR: certified-reports
+        run: bash scripts/verify-certified-models.sh
+
+      - name: Optional corpus-v4 frozen gate
+        if: github.event.inputs.run_v4 == 'true'
+        env:
+          MEM_REQUIRE_EMBEDDER: 1
+          MEM_REQUIRE_RERANKER: 1
+          MEM_REQUIRE_QA_VERIFIER: 1
+        run: |
+          set -euo pipefail
+          target/release/mem-bench run \
+            --questions fixtures/corpus-v4/key.v4.json \
+            --corpus fixtures/corpus-v4 \
+            --report certified-reports/v4.md
+
+      - name: Upload certified reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: certified-model-reports
+          path: certified-reports/
+          if-no-files-found: warn

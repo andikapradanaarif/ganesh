@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::facts::graph_read;
 use crate::search::plan::{self, QueryIntent};
-use crate::search::{evaluate_inner, plan::QueryPlan, query_terms, CorpusView, RetrievalConfig};
+use crate::search::{evaluate_inner, plan::QueryPlan, query_terms, CorpusView, RetrievalConfig, SearchDebug};
 use crate::search::select::RerankMemo;
 use crate::store::{eligible_revisions, Store, StoreError};
 use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier, ExecutionTrace, SearchResponse};
@@ -36,6 +36,9 @@ pub struct AdaptiveDriver {
     pub(crate) l4_passages_selected: usize,
     pub(crate) l4_bridge_ids: Vec<String>,
     result: Option<(SearchResponse, ExecutionTrace)>,
+    result_debug: Option<SearchDebug>,
+    l3_debug: Option<SearchDebug>,
+    l1_targeted_ids_capture: Vec<String>,
     /// The exact query plan the terminating tier evaluated with — set inside
     /// `finish` so a certificate can never be computed from a stale pre-
     /// restart preparation plan. `None` until termination, reset to `None`
@@ -87,6 +90,9 @@ impl AdaptiveDriver {
             l4_passages_selected: 0,
             l4_bridge_ids: Vec::new(),
             result: None,
+            result_debug: None,
+            l3_debug: None,
+            l1_targeted_ids_capture: Vec::new(),
             evaluated_plan: None,
             l3_top: Vec::new(),
             l3_idf_union: 0.0,
@@ -168,6 +174,27 @@ impl AdaptiveDriver {
         }
     }
 
+    pub fn take_result_with_debug(self) -> Option<(SearchResponse, ExecutionTrace, SearchDebug)> {
+        match (self.result, self.result_debug) {
+            (Some((resp, trace)), Some(debug)) => Some((resp, trace, debug)),
+            _ => None,
+        }
+    }
+
+    fn capture_debug(&self, debug: SearchDebug) -> Option<SearchDebug> {
+        self.cfg.capture_funnel.then_some(debug)
+    }
+
+    fn capture_l1_targeted(&mut self, targeted: &[String]) {
+        if self.cfg.capture_funnel {
+            for pid in targeted {
+                if !self.l1_targeted_ids_capture.contains(pid) {
+                    self.l1_targeted_ids_capture.push(pid.clone());
+                }
+            }
+        }
+    }
+
     fn trace(&self, tier_executed: ExecutionTier) -> ExecutionTrace {
         ExecutionTrace {
             tier_executed,
@@ -180,7 +207,27 @@ impl AdaptiveDriver {
         }
     }
 
-    fn finish(&mut self, tier: ExecutionTier, resp: SearchResponse) {
+    fn empty_capture_debug(&self) -> SearchDebug {
+        let empty_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
+        SearchDebug {
+            union_coverage: 0.0,
+            top_coverage: 0.0,
+            idf_union_coverage: 0.0,
+            idf_top_coverage: 0.0,
+            idf2_union_coverage: 0.0,
+            terms: query_terms(&self.query),
+            unmatched_terms: vec![],
+            candidates: vec![],
+            selected: vec![],
+            trace: crate::accept::AcceptanceTrace::default(),
+            rerank_scores: vec![],
+            intent: empty_plan.intent,
+            intent_weights: empty_plan.intent_weights,
+            funnel: Some(crate::search::RetrievalFunnel::default()),
+        }
+    }
+
+    fn finish(&mut self, tier: ExecutionTier, resp: SearchResponse, debug: Option<SearchDebug>) {
         // Every terminating adaptive path echoes the requested as_of —
         // evaluate_inner-derived responses and hand-built insufficient()
         // answers alike — before certification and caching: a historical
@@ -197,6 +244,14 @@ impl AdaptiveDriver {
             _ => self.hybrid_plan(),
         });
         let trace = self.trace(tier);
+        let debug = debug.or_else(|| self.cfg.capture_funnel.then(|| self.empty_capture_debug()));
+        if let Some(mut debug) = debug {
+            if let Some(f) = debug.funnel.as_mut() {
+                f.l1_targeted_ids = self.l1_targeted_ids_capture.clone();
+                f.l4_bridge_ids = self.l4_bridge_ids.clone();
+            }
+            self.result_debug = Some(debug);
+        }
         self.result = Some((resp, trace));
         self.need = AdaptiveNeed::Done;
     }
@@ -213,6 +268,10 @@ impl AdaptiveDriver {
     // ------------------------------------------------------------------
 
     pub fn fetch_round(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<(), StoreError> {
+        let _graph_expand_timer = match self.need {
+            AdaptiveNeed::TargetedL1 | AdaptiveNeed::BridgeL4 => crate::profiling::timer(crate::profiling::Stage::GraphExpand),
+            _ => None,
+        };
         match self.need {
             AdaptiveNeed::LexicalView => {
                 let terms = query_terms(&self.query);
@@ -270,6 +329,7 @@ impl AdaptiveDriver {
                 }
                 self.l1_non_entity_terms = all_terms.difference(&mention_terms).cloned().collect();
                 let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+                self.capture_l1_targeted(&targeted);
                 self.l1_targeted_pids = targeted.iter().cloned().collect();
                 self.l1_targeted_evidence = graph_read::targeted_evidence_for(&facts);
                 match self.lexical_view.as_mut() {
@@ -283,7 +343,7 @@ impl AdaptiveDriver {
                             // construct the corpus view directly from it.
                             let terms = query_terms(&self.query);
                             let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
-                            let view = build_corpus_view_from_passages(store, &terms, targeted, &eligible, query_plan)?;
+                            let view = build_corpus_view_from_passages(store, &terms, targeted, &eligible, query_plan, self.cfg.capture_funnel)?;
                             if view.candidates.is_empty() {
                                 self.pending_targeted = Vec::new();
                             } else {
@@ -339,6 +399,7 @@ impl AdaptiveDriver {
                         let seeds = graph_read::resolve_query_entities_indexed(store, &self.query, projects, 8)?;
                         if !seeds.is_empty() {
                             let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+                            self.capture_l1_targeted(&targeted);
                             for p in &targeted {
                                 self.l1_targeted_pids.insert(p.clone());
                             }
@@ -348,7 +409,7 @@ impl AdaptiveDriver {
                     }
                     if !targeted_pids.is_empty() {
                         let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
-                        let built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan)?;
+                        let built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan, self.cfg.capture_funnel)?;
                         if !built.candidates.is_empty() {
                             self.hybrid_view = Some(built);
                         }
@@ -373,7 +434,11 @@ impl AdaptiveDriver {
                         .collect();
                     for cand in missing {
                         if !hybrid.candidates.iter().any(|c| c.passage_id == cand.passage_id) {
+                            let captured_pid = hybrid.funnel.as_ref().map(|_| cand.passage_id.clone());
                             hybrid.candidates.push(cand);
+                            if let (Some(f), Some(pid)) = (hybrid.funnel.as_mut(), captured_pid) {
+                                f.pool_ids.push(pid);
+                            }
                         }
                     }
                 }
@@ -459,13 +524,13 @@ impl AdaptiveDriver {
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L0));
-            self.finish(ExecutionTier::L0, resp);
+            self.finish(ExecutionTier::L0, resp, self.capture_debug(debug));
             return false;
         }
         match l0_verdict(view, &resp, &debug, &self.cfg) {
             Verdict::Satisfied(reason) => {
                 self.steps.push(ExecutionStep { tier: ExecutionTier::L0, outcome: ExecutionOutcome::Satisfied, reason });
-                self.finish(ExecutionTier::L0, resp);
+                self.finish(ExecutionTier::L0, resp, self.capture_debug(debug));
                 false
             }
             Verdict::Escalate(reason) => {
@@ -497,7 +562,7 @@ impl AdaptiveDriver {
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L1));
-            self.finish(ExecutionTier::L1, resp);
+            self.finish(ExecutionTier::L1, resp, self.capture_debug(debug));
             return false;
         }
         // Acceptance is never weakened by soft mode: an abstaining decision
@@ -525,7 +590,7 @@ impl AdaptiveDriver {
             && !resp.passages.is_empty();
         if satisfied {
             self.steps.push(ExecutionStep { tier: ExecutionTier::L1, outcome: ExecutionOutcome::Satisfied, reason: "entity_temporal_direct_hit".to_string() });
-            self.finish(ExecutionTier::L1, resp);
+            self.finish(ExecutionTier::L1, resp, self.capture_debug(debug));
             false
         } else {
             let reason = match corroboration {
@@ -557,7 +622,7 @@ impl AdaptiveDriver {
         let Some(view) = self.hybrid_view.as_ref() else {
             if capped {
                 self.steps.push(cap_step(ExecutionTier::L2));
-                self.finish(ExecutionTier::L2, insufficient(&self.query, &self.as_of));
+                self.finish(ExecutionTier::L2, insufficient(&self.query, &self.as_of), None);
                 return false;
             }
             self.steps.push(ExecutionStep { tier: ExecutionTier::L2, outcome: ExecutionOutcome::Escalated, reason: "no_candidates".to_string() });
@@ -567,7 +632,7 @@ impl AdaptiveDriver {
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L2));
-            self.finish(ExecutionTier::L2, resp);
+            self.finish(ExecutionTier::L2, resp, self.capture_debug(debug));
             return false;
         }
         // BM25+dense consensus, evaluated against the ACTUALLY SELECTED
@@ -604,7 +669,7 @@ impl AdaptiveDriver {
             && !resp.passages.is_empty();
         if satisfied {
             self.steps.push(ExecutionStep { tier: ExecutionTier::L2, outcome: ExecutionOutcome::Satisfied, reason: "hybrid_consensus".to_string() });
-            self.finish(ExecutionTier::L2, resp);
+            self.finish(ExecutionTier::L2, resp, self.capture_debug(debug));
             false
         } else {
             let reason = if !consensus {
@@ -626,7 +691,7 @@ impl AdaptiveDriver {
             // has no seeds to work with either.
             let resp = insufficient(&self.query, &self.as_of);
             self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: "no_candidates".to_string() });
-            self.finish(ExecutionTier::L3, resp);
+            self.finish(ExecutionTier::L3, resp, None);
             return false;
         };
         let mut memo = std::mem::take(&mut self.rerank_memo);
@@ -648,10 +713,11 @@ impl AdaptiveDriver {
         self.l3_idf_union = debug.idf_union_coverage;
         self.l3_evaluated = true;
         self.l3_resp = Some(resp.clone());
+        self.l3_debug = if self.cfg.capture_funnel { Some(debug.clone()) } else { None };
 
         if capped {
             self.steps.push(cap_step(ExecutionTier::L3));
-            self.finish(ExecutionTier::L3, resp);
+            self.finish(ExecutionTier::L3, resp, self.capture_debug(debug));
             return false;
         }
         // K11b — surgical L4 escalation criteria: multi-hop structure,
@@ -698,7 +764,7 @@ impl AdaptiveDriver {
             // exactly matching the legacy path's vocabulary.
             let reason = if self.rerank_used { "reranked_sufficient" } else { "sufficient" };
             self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: reason.to_string() });
-            self.finish(ExecutionTier::L3, resp);
+            self.finish(ExecutionTier::L3, resp, self.capture_debug(debug));
             false
         }
     }
@@ -707,7 +773,7 @@ impl AdaptiveDriver {
         let Some(view) = self.hybrid_view.as_ref() else {
             let resp = insufficient(&self.query, &self.as_of);
             self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "no_candidates".to_string() });
-            self.finish(ExecutionTier::L4, resp);
+            self.finish(ExecutionTier::L4, resp, None);
             return;
         };
         if self.l4_bridge_ids.is_empty() {
@@ -717,11 +783,12 @@ impl AdaptiveDriver {
             // at full cost — reuse the captured L3 result verbatim.
             self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "multihop_no_bridges".to_string() });
             let resp = self.l3_resp.clone().unwrap_or_else(|| insufficient(&self.query, &self.as_of));
-            self.finish(ExecutionTier::L4, resp);
+            let l3_debug = self.l3_debug.take();
+            self.finish(ExecutionTier::L4, resp, l3_debug);
             return;
         }
         let mut memo = std::mem::take(&mut self.rerank_memo);
-        let (resp, _debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
         self.rerank_memo = memo;
         self.l4_passages_selected = resp
             .passages
@@ -729,7 +796,7 @@ impl AdaptiveDriver {
             .filter(|p| self.l4_bridge_ids.iter().any(|b| b == &p.passage_id))
             .count();
         self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "multihop_expanded".to_string() });
-        self.finish(ExecutionTier::L4, resp);
+        self.finish(ExecutionTier::L4, resp, self.capture_debug(debug));
     }
 
     /// Shared empty-pool escalation: record the miss and advance, or finish
@@ -737,7 +804,7 @@ impl AdaptiveDriver {
     fn zero_candidates(&mut self, tier: ExecutionTier, capped: bool, next_need: AdaptiveNeed, next_tier: ExecutionTier) -> bool {
         if capped {
             self.steps.push(cap_step(tier));
-            self.finish(tier, insufficient(&self.query, &self.as_of));
+            self.finish(tier, insufficient(&self.query, &self.as_of), None);
         } else {
             self.steps.push(ExecutionStep { tier, outcome: ExecutionOutcome::Escalated, reason: "no_candidates".to_string() });
             self.tier = next_tier;

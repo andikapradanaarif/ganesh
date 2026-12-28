@@ -59,6 +59,7 @@ fn current_state_recency_breaks_wide_cross_encoder_ties_without_touching_topk3()
         df,
         npass: 2,
         plan: QueryPlan { intent: QueryIntent::CurrentState, expanded_recall: false, intent_weights: weights },
+        funnel: None,
     };
     let cfg = RetrievalConfig {
         top_k: 2,

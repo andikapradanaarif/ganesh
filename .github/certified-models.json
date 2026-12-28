@@ -1,0 +1,70 @@
+{
+  "version": "certified-models.v1",
+  "models": {
+    "embedder": {
+      "default_dir": "fixtures/embedder-model",
+      "files": [
+        {
+          "path": "config.json",
+          "bytes": 683,
+          "sha256": "fa73f90bf92c8cace1fbcb709626306f2bdbc9ea3e5b5f94b440df9b6aa56350"
+        },
+        {
+          "path": "model-int8.onnx",
+          "bytes": 34014426,
+          "sha256": "6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4"
+        },
+        {
+          "path": "tokenizer.json",
+          "bytes": 711396,
+          "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
+        }
+      ]
+    },
+    "reranker": {
+      "default_dir": "fixtures/reranker-model",
+      "files": [
+        {
+          "path": "config.json",
+          "bytes": 826,
+          "sha256": "681b15ee0e4ec2cc2320b4e32e01266ebcbc8a84d55c9f0fac04cfefb7eece30"
+        },
+        {
+          "path": "model-int8.onnx",
+          "bytes": 34201341,
+          "sha256": "c5551b3e446396364913c5ad79e9c8411a76d26523b7d87232052ae6c0d0c7fd"
+        },
+        {
+          "path": "tokenizer.json",
+          "bytes": 711396,
+          "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
+        }
+      ]
+    },
+    "qa_verifier": {
+      "default_dir": "fixtures/qa-verifier-model",
+      "files": [
+        {
+          "path": "config.json",
+          "bytes": 477,
+          "sha256": "688d980e03e028843d378fb3bf9919dc4b677b24e2a6ef37c97815d5c056151b"
+        },
+        {
+          "path": "model-int8.onnx",
+          "bytes": 33784916,
+          "sha256": "209727cb5bfa77e9e60df6ff257078119be73ed86378a563791f2c8021d7f238"
+        },
+        {
+          "path": "tokenizer.json",
+          "bytes": 466062,
+          "sha256": "ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98"
+        },
+        {
+          "path": "vocab.txt",
+          "bytes": 207828,
+          "sha256": "8d708cdf60721544438de99c5c977b64e49795bd5c0a534af263bd2bac9cefef"
+        }
+      ]
+    }
+  }
+}

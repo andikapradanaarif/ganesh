@@ -23,6 +23,7 @@ pub struct CorpusView {
     /// Carrying it in the snapshot keeps fetch, evaluation, debugging and the
     /// server adapter in parity without embedding the query a second time.
     pub plan: crate::search::plan::QueryPlan,
+    pub funnel: Option<crate::search::RetrievalFunnel>,
 }
 
 
@@ -210,6 +211,19 @@ pub fn salient_entities(text: &str, query_tokens: &std::collections::HashSet<Str
 }
 
 
+pub(crate) fn eligible_passage_count(store: &Store, eligible_revs: &std::collections::HashMap<String, crate::store::RevisionMeta>) -> Result<usize, StoreError> {
+    let revisions: Vec<&str> = eligible_revs.keys().map(String::as_str).collect();
+    let mut total = 0usize;
+    for chunk in revisions.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT COUNT(*) FROM passages WHERE revision IN ({marks})");
+        let params: Vec<&dyn rusqlite::types::ToSql> = chunk.iter().map(|r| r as &dyn rusqlite::types::ToSql).collect();
+        let count: i64 = store.conn.query_row(&sql, params.as_slice(), |row| row.get(0))?;
+        total += count as usize;
+    }
+    Ok(total)
+}
+
 impl CorpusView {
     /// Runs every SQLite read the pipeline needs. `terms` are the already-
     /// normalized query terms (the FTS MATCH expression derives from them).
@@ -245,9 +259,16 @@ impl CorpusView {
         plan: crate::search::plan::QueryPlan,
     ) -> Result<Option<CorpusView>, StoreError> {
         let recall_timer = crate::profiling::timer(crate::profiling::Stage::FetchFtsDense);
+        let eligibility_timer = crate::profiling::timer(crate::profiling::Stage::Eligibility);
+        let mut funnel = cfg.capture_funnel.then(crate::search::RetrievalFunnel::default);
         let eligible_revs = crate::store::eligible_revisions(store, projects, as_of, query_scope)?;
+        drop(eligibility_timer);
         if eligible_revs.is_empty() {
             return Ok(None);
+        }
+        if let Some(f) = funnel.as_mut() {
+            f.eligible_revisions = eligible_revs.len();
+            f.eligible_passages = eligible_passage_count(store, &eligible_revs)?;
         }
 
         // ---- lexical recall: BM25 over FTS5, overfetched then filtered ----
@@ -267,6 +288,7 @@ impl CorpusView {
         } else {
             cfg.candidate_limit
         };
+        let lexical_timer = crate::profiling::timer(crate::profiling::Stage::LexicalBm25);
         let mut stmt = store.conn.prepare(
             "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
              JOIN passages p ON p.id = f.passage_id
@@ -289,6 +311,11 @@ impl CorpusView {
             }
         }
 
+        drop(lexical_timer);
+        if let Some(f) = funnel.as_mut() {
+            f.lexical_ids = bm25_hits.iter().map(|(pid, _)| pid.clone()).collect();
+        }
+
         // ---- dense recall: cosine over eligible embeddings only ----
         let mut dense_order: Vec<String> = Vec::new();
         if crate::embed::available() {
@@ -307,6 +334,7 @@ impl CorpusView {
                 // implementation did, and ids are cloned only for the final
                 // candidate-limit winners.
                 let matrix = store.dense_matrix();
+                let dense_timer = crate::profiling::timer(crate::profiling::Stage::DenseScan);
                 if let Some(m) = matrix.as_ref() {
                     let mut scored: Vec<(f32, usize)> = Vec::new();
                     for (row_index, (_pid, rev, start, len)) in m.rows.iter().enumerate() {
@@ -323,10 +351,17 @@ impl CorpusView {
                         .map(|(_, row_index)| m.rows[row_index].0.clone())
                         .collect();
                 }
+                drop(dense_timer);
             }
         }
 
+        if let Some(f) = funnel.as_mut() {
+            f.dense_ids = dense_order.clone();
+        }
+
         drop(recall_timer);
+
+        let graph_expand_timer = crate::profiling::timer(crate::profiling::Stage::GraphExpand);
 
         // ---- lightweight local 2-hop entity expansion (workstream 2D) ----
         // Conversational/multi-hop mode only (top_k > 3, so strict top_k = 3
@@ -394,6 +429,10 @@ impl CorpusView {
                     }
                 }
             }
+        }
+
+        if let Some(f) = funnel.as_mut() {
+            f.hop2_ids = hop2_pids.clone();
         }
 
         // ---- SQLite entity-passage graph expansion (borrow-3, zero-LLM) ----
@@ -479,7 +518,14 @@ impl CorpusView {
             }
         }
 
+        if let Some(f) = funnel.as_mut() {
+            f.graph_expanded_ids = graph_pids.clone();
+        }
+
+        drop(graph_expand_timer);
+
         // ---- reciprocal rank fusion of the two recall lists ----
+        let fusion_timer = crate::profiling::timer(crate::profiling::Stage::Fusion);
         const RRF_K: f64 = 60.0;
         let mut rrf: std::collections::HashMap<String, (f64, usize, Option<usize>, f64)> = std::collections::HashMap::new();
         for (rank, (pid, score)) in bm25_hits.iter().enumerate() {
@@ -586,7 +632,11 @@ impl CorpusView {
             }
         }
         let mut fused = wide_precision_order(quota, temporalq, hop2q, rest, cfg.top_k, crate::rerank::wide_precise_rerank_n(), &plan);
+        if let Some(f) = funnel.as_mut() {
+            f.fused_pre_truncate_ids = fused.iter().map(|row| row.0.clone()).collect();
+        }
         fused.truncate(cfg.candidate_limit);
+        drop(fusion_timer);
         if fused.is_empty() {
             return Ok(None);
         }
@@ -760,7 +810,10 @@ impl CorpusView {
             }
             df.insert(term.clone(), count);
         }
-        Ok(Some(CorpusView { candidates, sources, df, npass, plan }))
+        if let Some(f) = funnel.as_mut() {
+            f.pool_ids = candidates.iter().map(|c| c.passage_id.clone()).collect();
+        }
+        Ok(Some(CorpusView { candidates, sources, df, npass, plan, funnel }))
     }
 }
 

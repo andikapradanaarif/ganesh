@@ -5,6 +5,7 @@ use crate::types::SearchResponse;
 pub mod adaptive;
 pub mod tokenize;
 pub mod plan;
+pub mod funnel;
 pub mod recall;
 pub mod select;
 pub(crate) mod multipart;
@@ -17,6 +18,7 @@ mod conflict;
 mod tests;
 
 pub use tokenize::*;
+pub use funnel::*;
 pub use recall::*;
 pub use select::*;
 pub(crate) use conflict::conflicting_revisions;
@@ -72,6 +74,7 @@ pub struct RetrievalConfig {
     /// pipeline exactly; test fixtures can pin it down to keep tiny pools
     /// observable. Read once from MEM_EXPANDED_POOL_FLOOR at construction.
     pub expanded_pool_floor: usize,
+    pub capture_funnel: bool,
 }
 
 
@@ -96,6 +99,7 @@ pub struct SearchDebug {
     pub rerank_scores: Vec<(String, f32)>,
     pub intent: plan::QueryIntent,
     pub intent_weights: plan::IntentWeights,
+    pub funnel: Option<RetrievalFunnel>,
 }
 
 
@@ -300,6 +304,8 @@ pub fn search_full(
 
 
 pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalConfig) -> Result<(SearchResponse, SearchDebug), StoreError> {
+    let forced_cfg = RetrievalConfig { capture_funnel: true, ..cfg.clone() };
+    let cfg = &forced_cfg;
     let terms = query_terms(query);
     let empty_debug = |terms: &[String]| {
         let empty_plan = plan::plan_query(query, cfg.top_k.clamp(1, 24));
@@ -317,6 +323,7 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
             rerank_scores: vec![],
             intent: empty_plan.intent,
             intent_weights: empty_plan.intent_weights,
+            funnel: cfg.capture_funnel.then(RetrievalFunnel::default),
         }
     };
     let empty = SearchResponse {
@@ -357,6 +364,71 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
 }
 
 
+#[allow(clippy::too_many_arguments)]
+pub fn search_debug_full(
+    store: &Store,
+    query: &str,
+    projects: &[String],
+    as_of: &str,
+    top_k: usize,
+    query_scope: &str,
+    cfg: &RetrievalConfig,
+) -> Result<(SearchResponse, SearchDebug), StoreError> {
+    let terms = query_terms(query);
+    let mut cfg2 = cfg.clone();
+    cfg2.top_k = top_k.clamp(1, 24);
+    let empty_debug = |terms: &[String]| {
+        let empty_plan = plan::plan_query(query, cfg2.top_k);
+        SearchDebug {
+            union_coverage: 0.0,
+            top_coverage: 0.0,
+            idf_union_coverage: 0.0,
+            idf_top_coverage: 0.0,
+            idf2_union_coverage: 0.0,
+            terms: terms.to_vec(),
+            unmatched_terms: vec![],
+            candidates: vec![],
+            selected: vec![],
+            trace: AcceptanceTrace::default(),
+            rerank_scores: vec![],
+            intent: empty_plan.intent,
+            intent_weights: empty_plan.intent_weights,
+            funnel: cfg2.capture_funnel.then(RetrievalFunnel::default),
+        }
+    };
+    let empty = SearchResponse {
+        status: "insufficient_context".to_string(),
+        query: query.to_string(),
+        passages: vec![],
+        confidence: "insufficient_context".to_string(),
+        top_margin: None,
+        effective_time: as_of.to_string(),
+        qa_margin: None,
+        idf_union_coverage: None,
+        qa_passages: None,
+        abstention_reasons: vec![],
+        execution: None,
+        completeness: None,
+    };
+    if terms.is_empty() {
+        return Ok((empty, empty_debug(&terms)));
+    }
+    let qvec = crate::embed::embed_query(query);
+    let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec.as_deref());
+    if cfg2.top_k > 3 && query_plan.expanded_recall {
+        cfg2.candidate_limit = cfg2.candidate_limit.max(cfg2.expanded_pool_floor);
+    }
+    let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, as_of) } else { None };
+    match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)? {
+        Some(view) => {
+            let (r, d) = evaluate(&view, query, "", &cfg2, as_of);
+            Ok((r, d))
+        }
+        None => Ok((empty, empty_debug(&terms))),
+    }
+}
+
+
 impl Default for RetrievalConfig {
     fn default() -> Self {
         RetrievalConfig {
@@ -372,6 +444,7 @@ impl Default for RetrievalConfig {
             action_check: mem_brand::env_var("ACTION_CHECK").map(|v| v != "0").unwrap_or(true),
             include_abstained_passages: false,
             expanded_pool_floor: mem_brand::env_var("EXPANDED_POOL_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+            capture_funnel: false,
         }
     }
 }

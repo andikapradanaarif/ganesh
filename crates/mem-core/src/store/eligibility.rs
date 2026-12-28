@@ -1,5 +1,5 @@
 use crate::types::{CitationOpen, SourceInfo};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use super::*;
 
 
@@ -1527,4 +1527,17 @@ impl Store {
         let projects = if projects.is_empty() { vec!["public".to_string()] } else { projects };
         self.open_citation_for_projects(token, &projects)
     }
+}
+
+
+pub fn passage_eligible_in_store(store: &Store, passage_id: &str, projects: &[String], as_of: &str, query_scope: &str) -> Result<bool, StoreError> {
+    let revision: Option<String> = store
+        .conn
+        .query_row("SELECT revision FROM passages WHERE id = ?1", rusqlite::params![passage_id], |row| row.get(0))
+        .optional()?;
+    let Some(revision) = revision else {
+        return Ok(false);
+    };
+    let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+    Ok(eligible.contains_key(&revision))
 }

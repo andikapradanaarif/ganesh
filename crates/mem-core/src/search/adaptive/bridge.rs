@@ -99,6 +99,7 @@ pub(crate) fn append_candidates(
             .get(&revision)
             .map(|m| (m.claim_key.clone(), m.authority))
             .unwrap_or_default();
+        let captured_pid = view.funnel.as_ref().map(|_| pid.clone());
         view.candidates.push(CandidateRow {
             passage_id: pid,
             score: 0.0,
@@ -121,6 +122,9 @@ pub(crate) fn append_candidates(
             effective_from: eff_from,
             effective_until: eff_until,
         });
+        if let (Some(f), Some(pid)) = (view.funnel.as_mut(), captured_pid) {
+            f.pool_ids.push(pid);
+        }
     }
     Ok(())
 }
@@ -137,13 +141,20 @@ pub(crate) fn build_corpus_view_from_passages(
     targeted: Vec<String>,
     eligible: &HashMap<String, RevisionMeta>,
     plan: crate::search::plan::QueryPlan,
+    capture_funnel: bool,
 ) -> Result<CorpusView, StoreError> {
+    let mut funnel = capture_funnel.then(crate::search::RetrievalFunnel::default);
+    if let Some(f) = funnel.as_mut() {
+        f.eligible_revisions = eligible.len();
+        f.eligible_passages = crate::search::recall::eligible_passage_count(store, eligible)?;
+    }
     let mut view = CorpusView {
         candidates: Vec::new(),
         sources: Vec::new(),
         df: HashMap::new(),
         npass: 0,
         plan,
+        funnel,
     };
     append_candidates(store, &mut view, targeted, eligible)?;
     if view.candidates.is_empty() {

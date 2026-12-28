@@ -54,6 +54,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         rerank_scores: vec![],
         intent: view.plan.intent,
         intent_weights: view.plan.intent_weights,
+        funnel: view.funnel.clone(),
     };
     let empty = |status: &str| SearchResponse {
         status: status.to_string(),
@@ -121,6 +122,11 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         }
         _ => (0..candidate_texts.len()).collect(),
     };
+
+    if let Some(f) = debug.funnel.as_mut() {
+        f.pool_ids = view.candidates.iter().map(|c| c.passage_id.clone()).collect();
+        f.subject_filtered_ids = eligible.iter().map(|&idx| view.candidates[idx].passage_id.clone()).collect();
+    }
 
     let term_present = |term: &str, tokens: &[String]| tokens.iter().any(|h| h == term);
 
@@ -376,7 +382,15 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             for (i, s) in &scored {
                 debug.rerank_scores.push((rows[*i].passage_id.clone(), *s));
             }
-            rerank_order = Some(scored.into_iter().map(|(i, _)| i).collect());
+            let order: Vec<usize> = scored.into_iter().map(|(i, _)| i).collect();
+            if let Some(f) = debug.funnel.as_mut() {
+                f.reranked_ids = order.iter().map(|&idx| rows[idx].passage_id.clone()).collect();
+                f.rerank_ran = true;
+                if cfg.top_k > 3 {
+                    f.wide_precise_window = Some(crate::rerank::wide_precise_rerank_n());
+                }
+            }
+            rerank_order = Some(order);
         }
     }
 
@@ -561,6 +575,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
     }
     selected
     };
+    let selection_timer = crate::profiling::timer(crate::profiling::Stage::Selection);
     let mut selected: Vec<usize> = do_selection(&eligible, &rerank_order);
 
     // Authority-loser resolution BEFORE acceptance, iterated to a FIXED
@@ -598,6 +613,8 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         }
         selected = do_selection(&filtered_eligible, &filtered_order);
     }
+
+    drop(selection_timer);
 
     let passage_texts: Vec<(String, Vec<String>)> = selected.iter()
         .map(|idx| (candidate_texts[*idx].0.clone(), candidate_texts[*idx].1.clone()))
@@ -686,6 +703,9 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         })
         .collect();
     debug.selected = passage_texts.iter().map(|(pid, _)| pid.clone()).collect();
+    if let Some(f) = debug.funnel.as_mut() {
+        f.selected_ids = debug.selected.clone();
+    }
 
     // M2 phase 2: assemble guard-scanning pool context — passages that entered
     // the fused pool but were not selected. Disqualifying epistemic evidence
@@ -789,7 +809,9 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         skip_qa_verifier: skip_qa_verifier(cfg),
         pool_context: &pool_context,
     };
+    let acceptance_timer = crate::profiling::timer(crate::profiling::Stage::Acceptance);
     let trace = accept::decide(&input);
+    drop(acceptance_timer);
     let abstain = trace.decision != "ok";
     debug.trace = trace;
     let hits = super::select_hits::build_hits(view, &passage_texts, cfg.top_k);
@@ -816,6 +838,9 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         if !cfg.include_abstained_passages {
             return (empty("insufficient_context"), debug);
         }
+        if let Some(f) = debug.funnel.as_mut() {
+            f.delivered_ids = hits.iter().map(|h| h.passage_id.clone()).collect();
+        }
         return (SearchResponse {
             status: "insufficient_context".to_string(),
             query: query.to_string(),
@@ -832,6 +857,9 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         }, debug);
     }
 
+    if let Some(f) = debug.funnel.as_mut() {
+        f.delivered_ids = hits.iter().map(|h| h.passage_id.clone()).collect();
+    }
     (super::select_finish::finish_response(query, hits, conflicted, &debug, as_of), debug)
 }
 

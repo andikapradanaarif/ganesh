@@ -601,6 +601,8 @@ fn merge_late_window_scores_cap(
     let base_timer = crate::profiling::timer(crate::profiling::Stage::RerankBase);
     let mut out = backend.score_batch(question, passages)?;
     drop(base_timer);
+    let base_pairs = late_window_cap.map(|cap| passages.len().min(cap)).unwrap_or(passages.len());
+    crate::profiling::record_rerank_scored_pairs(base_pairs);
     let late_timer = crate::profiling::timer(crate::profiling::Stage::RerankLateWindow);
     let mut late_passages = Vec::new();
     let mut late_positions = Vec::new();
@@ -639,6 +641,7 @@ fn merge_late_window_scores_cap(
     // original short-passage batch where padding composition could perturb
     // frozen INT8 scores.
     let late = backend.score_batch(question, &late_passages)?;
+    crate::profiling::record_rerank_scored_pairs(late_passages.len());
     for (pos, score) in late_positions.into_iter().zip(late) {
         if score > out[pos] {
             out[pos] = score;

@@ -652,6 +652,7 @@ fn score_window(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Resu
     let mask_t = Tensor::from_array((shape, mask.clone()))?;
     let (start, end) = {
         let mut session = m.session.lock().map_err(|e| ort::Error::new(format!("lock: {e}")))?;
+        crate::profiling::record_qa_window_scored();
         let outputs = if m.has_types {
             session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t, "token_type_ids" => types_t])?
         } else {

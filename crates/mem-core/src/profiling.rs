@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct ProfileSnapshot {
     pub fetch_fts_dense_ms: f64,
     pub rerank_base_ms: f64,
@@ -23,6 +23,23 @@ pub struct ProfileSnapshot {
     pub facts_embed_ms: f64,
     pub facts_rerank_ms: f64,
     pub facts_rerank_candidates: u64,
+    pub embed_query_ms: f64,
+    pub embed_query_calls: u64,
+    pub embed_doc_ms: f64,
+    pub embed_doc_batches: u64,
+    pub embed_doc_texts: u64,
+    pub eligibility_ms: f64,
+    pub lexical_bm25_ms: f64,
+    pub dense_scan_ms: f64,
+    pub fusion_ms: f64,
+    pub graph_expand_ms: f64,
+    pub selection_ms: f64,
+    /// End-to-end acceptance decision time. QA verification is a nested part
+    /// of acceptance on strict reads and is also reported separately in
+    /// `qa_verify_ms`, so the two fields are intentionally not additive.
+    pub acceptance_ms: f64,
+    pub rerank_scored_pairs: u64,
+    pub qa_windows_scored: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +50,15 @@ pub enum Stage {
     QaVerify,
     FactsEmbed,
     FactsRerank,
+    EmbedQuery,
+    EmbedDoc,
+    Eligibility,
+    LexicalBm25,
+    DenseScan,
+    Fusion,
+    GraphExpand,
+    Selection,
+    Acceptance,
 }
 
 thread_local! {
@@ -49,6 +75,20 @@ thread_local! {
     static FACTS_EMBED_MS: Cell<f64> = const { Cell::new(0.0) };
     static FACTS_RERANK_MS: Cell<f64> = const { Cell::new(0.0) };
     static FACTS_RERANK_CANDIDATES: Cell<u64> = const { Cell::new(0) };
+    static EMBED_QUERY_MS: Cell<f64> = const { Cell::new(0.0) };
+    static EMBED_QUERY_CALLS: Cell<u64> = const { Cell::new(0) };
+    static EMBED_DOC_MS: Cell<f64> = const { Cell::new(0.0) };
+    static EMBED_DOC_BATCHES: Cell<u64> = const { Cell::new(0) };
+    static EMBED_DOC_TEXTS: Cell<u64> = const { Cell::new(0) };
+    static ELIGIBILITY_MS: Cell<f64> = const { Cell::new(0.0) };
+    static LEXICAL_BM25_MS: Cell<f64> = const { Cell::new(0.0) };
+    static DENSE_SCAN_MS: Cell<f64> = const { Cell::new(0.0) };
+    static FUSION_MS: Cell<f64> = const { Cell::new(0.0) };
+    static GRAPH_EXPAND_MS: Cell<f64> = const { Cell::new(0.0) };
+    static SELECTION_MS: Cell<f64> = const { Cell::new(0.0) };
+    static ACCEPTANCE_MS: Cell<f64> = const { Cell::new(0.0) };
+    static RERANK_SCORED_PAIRS: Cell<u64> = const { Cell::new(0) };
+    static QA_WINDOWS_SCORED: Cell<u64> = const { Cell::new(0) };
 }
 
 fn enabled() -> bool {
@@ -72,6 +112,20 @@ pub fn reset() {
     FACTS_EMBED_MS.with(|c| c.set(0.0));
     FACTS_RERANK_MS.with(|c| c.set(0.0));
     FACTS_RERANK_CANDIDATES.with(|c| c.set(0));
+    EMBED_QUERY_MS.with(|c| c.set(0.0));
+    EMBED_QUERY_CALLS.with(|c| c.set(0));
+    EMBED_DOC_MS.with(|c| c.set(0.0));
+    EMBED_DOC_BATCHES.with(|c| c.set(0));
+    EMBED_DOC_TEXTS.with(|c| c.set(0));
+    ELIGIBILITY_MS.with(|c| c.set(0.0));
+    LEXICAL_BM25_MS.with(|c| c.set(0.0));
+    DENSE_SCAN_MS.with(|c| c.set(0.0));
+    FUSION_MS.with(|c| c.set(0.0));
+    GRAPH_EXPAND_MS.with(|c| c.set(0.0));
+    SELECTION_MS.with(|c| c.set(0.0));
+    ACCEPTANCE_MS.with(|c| c.set(0.0));
+    RERANK_SCORED_PAIRS.with(|c| c.set(0));
+    QA_WINDOWS_SCORED.with(|c| c.set(0));
 }
 
 pub fn snapshot() -> ProfileSnapshot {
@@ -88,6 +142,20 @@ pub fn snapshot() -> ProfileSnapshot {
         facts_embed_ms: FACTS_EMBED_MS.with(Cell::get),
         facts_rerank_ms: FACTS_RERANK_MS.with(Cell::get),
         facts_rerank_candidates: FACTS_RERANK_CANDIDATES.with(Cell::get),
+        embed_query_ms: EMBED_QUERY_MS.with(Cell::get),
+        embed_query_calls: EMBED_QUERY_CALLS.with(Cell::get),
+        embed_doc_ms: EMBED_DOC_MS.with(Cell::get),
+        embed_doc_batches: EMBED_DOC_BATCHES.with(Cell::get),
+        embed_doc_texts: EMBED_DOC_TEXTS.with(Cell::get),
+        eligibility_ms: ELIGIBILITY_MS.with(Cell::get),
+        lexical_bm25_ms: LEXICAL_BM25_MS.with(Cell::get),
+        dense_scan_ms: DENSE_SCAN_MS.with(Cell::get),
+        fusion_ms: FUSION_MS.with(Cell::get),
+        graph_expand_ms: GRAPH_EXPAND_MS.with(Cell::get),
+        selection_ms: SELECTION_MS.with(Cell::get),
+        acceptance_ms: ACCEPTANCE_MS.with(Cell::get),
+        rerank_scored_pairs: RERANK_SCORED_PAIRS.with(Cell::get),
+        qa_windows_scored: QA_WINDOWS_SCORED.with(Cell::get),
     }
 }
 
@@ -99,6 +167,15 @@ fn add(stage: Stage, elapsed_ms: f64) {
         Stage::QaVerify => QA_VERIFY_MS.with(|c| c.set(c.get() + elapsed_ms)),
         Stage::FactsEmbed => FACTS_EMBED_MS.with(|c| c.set(c.get() + elapsed_ms)),
         Stage::FactsRerank => FACTS_RERANK_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::EmbedQuery => EMBED_QUERY_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::EmbedDoc => EMBED_DOC_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::Eligibility => ELIGIBILITY_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::LexicalBm25 => LEXICAL_BM25_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::DenseScan => DENSE_SCAN_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::Fusion => FUSION_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::GraphExpand => GRAPH_EXPAND_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::Selection => SELECTION_MS.with(|c| c.set(c.get() + elapsed_ms)),
+        Stage::Acceptance => ACCEPTANCE_MS.with(|c| c.set(c.get() + elapsed_ms)),
     }
 }
 
@@ -148,5 +225,109 @@ pub fn record_qa_verifier_call() {
 pub fn record_facts_rerank_candidates(candidates: usize) {
     if enabled() {
         FACTS_RERANK_CANDIDATES.with(|c| c.set(c.get() + candidates as u64));
+    }
+}
+
+pub fn record_embed_query_call() {
+    if enabled() {
+        EMBED_QUERY_CALLS.with(|c| c.set(c.get() + 1));
+    }
+}
+
+pub fn record_embed_doc_batch(texts: usize) {
+    if enabled() && texts > 0 {
+        EMBED_DOC_BATCHES.with(|c| c.set(c.get() + 1));
+        EMBED_DOC_TEXTS.with(|c| c.set(c.get() + texts as u64));
+    }
+}
+
+pub fn record_rerank_scored_pairs(pairs: usize) {
+    if enabled() {
+        RERANK_SCORED_PAIRS.with(|c| c.set(c.get() + pairs as u64));
+    }
+}
+
+pub fn record_qa_window_scored() {
+    if enabled() {
+        QA_WINDOWS_SCORED.with(|c| c.set(c.get() + 1));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn peak_rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn peak_rss_kib() -> Option<u64> {
+    #[repr(C)]
+    struct Timeval {
+        tv_sec: i64,
+        tv_usec: i32,
+    }
+
+    #[repr(C)]
+    struct Rusage {
+        ru_utime: Timeval,
+        ru_stime: Timeval,
+        ru_maxrss: i64,
+        _ru_ixrss: i64,
+        _ru_idrss: i64,
+        _ru_isrss: i64,
+        _ru_minflt: i64,
+        _ru_majflt: i64,
+        _ru_nswap: i64,
+        _ru_inblock: i64,
+        _ru_oublock: i64,
+        _ru_msgsnd: i64,
+        _ru_msgrcv: i64,
+        _ru_nsignals: i64,
+        _ru_nvcsw: i64,
+        _ru_nivcsw: i64,
+    }
+
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+
+    let mut usage = std::mem::MaybeUninit::<Rusage>::uninit();
+    if unsafe { getrusage(0, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let usage = unsafe { usage.assume_init() };
+    (usage.ru_maxrss > 0).then_some(usage.ru_maxrss as u64 / 1024)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn peak_rss_kib() -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn disabled_profiling_leaves_counters_zero() {
+        super::set_enabled(false);
+        super::reset();
+        super::record_embed_query_call();
+        super::record_embed_doc_batch(4);
+        super::record_rerank_scored_pairs(9);
+        super::record_qa_window_scored();
+        let snap = super::snapshot();
+        assert_eq!(snap.embed_query_calls, 0);
+        assert_eq!(snap.embed_doc_batches, 0);
+        assert_eq!(snap.embed_doc_texts, 0);
+        assert_eq!(snap.rerank_scored_pairs, 0);
+        assert_eq!(snap.qa_windows_scored, 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn peak_rss_is_present_and_in_kib_units() {
+        let kib = super::peak_rss_kib().expect("unix peak rss");
+        assert!((1_024..=100_000_000).contains(&kib), "implausible peak RSS KiB: {kib}");
     }
 }
