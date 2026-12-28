@@ -62,6 +62,39 @@ fn fact_text_parts(
     (lexical, semantic)
 }
 
+pub(crate) fn load_fact_semantic_texts_conn(conn: &Connection) -> Result<Vec<(String, String)>, StoreError> {
+    let facts: Vec<FactRow> = {
+        let sql = format!("SELECT {FACT_COLUMNS} FROM facts ORDER BY fact_id");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], fact_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut names: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT entity_id, canonical_name FROM entities")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, name) = row?;
+            names.insert(id, name);
+        }
+    }
+    let mut out = Vec::with_capacity(facts.len());
+    for row in facts {
+        let subject = names
+            .get(&row.subject_entity_id)
+            .cloned()
+            .unwrap_or_else(|| row.subject_entity_id.clone());
+        let object_entity = row
+            .object_entity_id
+            .as_deref()
+            .map(|id| names.get(id).cloned().unwrap_or_else(|| id.to_string()))
+            .unwrap_or_default();
+        let semantic = canonical_fact_semantic_text(&subject, &row.predicate, &row.object_text, &object_entity, &row.tags);
+        out.push((row.fact_id, semantic));
+    }
+    Ok(out)
+}
+
 pub(crate) fn fact_text_tx(conn: &Connection, fact_id: &str) -> Result<(String, String), StoreError> {
     let row = load_fact_tx(conn, fact_id)?.ok_or_else(|| invalid_fact(format!("fact {fact_id} disappeared during indexing")))?;
     // Legacy or partially migrated rows can reference entity ids that no

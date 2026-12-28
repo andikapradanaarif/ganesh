@@ -781,3 +781,84 @@ fn f9_empty_store_reconciles_stale_watermarks_and_accepts_active_model() {
         }
     }
 }
+
+#[test]
+fn g2_interrupted_migration_empty_store_reconciles_and_accepts_active_model() {
+    let _lock = test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("g2-empty.db");
+    let text = "Alice keeps an interrupted migration deletion regression note.";
+    let model_a = MockEmbedder::new("g2-a", 3, 80);
+    mem_core::models::install_embedder(model_a);
+    {
+        let mut store = Store::open(&db).unwrap();
+        import_one_passage(&mut store, "g2-r1", "g2-a1", text);
+        assert_eq!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::Matched { model: "g2-a".into(), dim: 3 }
+        );
+    }
+
+    let model_b = MockEmbedder::new("g2-b", 3, 81);
+    mem_core::models::install_embedder(model_b.clone());
+    {
+        let store = Store::open(&db).unwrap();
+        assert!(test_migrate_embeddings_interrupt_after(&store, 1).is_err());
+        assert!(matches!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::MigrationInProgress { .. }
+        ));
+        mem_core::store::delete_revision(&store, "g2-r1").unwrap();
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO embedding_migration_passages (target_model, target_dim, passage_id, vector, text_digest) VALUES ('g2-b', 3, 'orphan-passage', ?1, 'orphan')",
+            rusqlite::params![vec![0u8; 12]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO embedding_migration_facts (target_model, target_dim, fact_id, vector, text_digest) VALUES ('g2-b', 3, 'orphan-fact', ?1, 'orphan')",
+            rusqlite::params![vec![0u8; 12]],
+        )
+        .unwrap();
+    }
+    assert_eq!(count_table_rows(&db, "passages"), 0);
+    assert_eq!(count_table_rows(&db, "facts"), 0);
+    assert_eq!(count_table_rows(&db, "embeddings"), 0);
+    assert_eq!(count_table_rows(&db, "embedding_migration_passages"), 1);
+    assert_eq!(count_table_rows(&db, "embedding_migration_facts"), 1);
+    assert_eq!(kv_meta_get(&Store::open(&db).unwrap(), "embed_migration_status").as_deref(), Some("in_progress"));
+
+    {
+        let mut store = Store::open(&db).unwrap();
+        store.rebuild_index().unwrap();
+        assert_eq!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::Empty,
+            "empty store must reconcile even when the interrupted migration targeted the active model"
+        );
+        assert_eq!(count_table_rows(&db, "embedding_migration_passages"), 0);
+        assert_eq!(count_table_rows(&db, "embedding_migration_facts"), 0);
+        assert!(kv_meta_get(&store, "embed_dim").is_none());
+        assert!(kv_meta_get(&store, "embed_model").is_none());
+        assert!(kv_meta_get(&store, "fact_embed_text").is_none());
+        assert!(kv_meta_get(&store, "embed_migration_target_model").is_none());
+        assert!(kv_meta_get(&store, "embed_migration_target_dim").is_none());
+        assert!(kv_meta_get(&store, "embed_migration_status").is_none());
+
+        let new_text = "Alice accepts a fresh memory after interrupted empty-store reconciliation.";
+        store
+            .import_snapshot(&entry("g2-r2", "g2-a2", new_text), new_text.as_bytes())
+            .unwrap();
+        store.rebuild_index().unwrap();
+        assert_eq!(
+            store.embedding_space_status(),
+            EmbeddingSpaceStatus::Matched { model: "g2-b".into(), dim: 3 },
+            "new writes certify Model B after reconciliation"
+        );
+        assert_eq!(embedding_row_count(&store), 1);
+        assert_eq!(model_b.total_embedded(), 2, "one interrupted staged embedding plus the fresh passage");
+    }
+}

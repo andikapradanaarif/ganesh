@@ -383,6 +383,10 @@ impl Store {
     pub fn passage_count(&self) -> Result<i64, StoreError> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0))?)
     }
+
+    pub fn fact_count(&self) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))?)
+    }
 }
 
 /// occurred_at of one revision — corrections read lifecycle metadata from

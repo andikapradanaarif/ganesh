@@ -19,6 +19,16 @@ fn workspace_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("workspace root")
 }
 
+fn fixture_embedder_identity() -> Option<(usize, String)> {
+    let dir = workspace_root().join("fixtures/embedder-model");
+    if !dir.join("model-int8.onnx").is_file() {
+        return None;
+    }
+    let instance = mem_core::embed::load_from_dir(dir.to_str()?)?;
+    use mem_core::models::Embedder;
+    Some((instance.dim(), instance.identity()))
+}
+
 fn tmpdir(tag: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("mem-sectest-{tag}-{}-{nanos}", std::process::id()));
@@ -619,6 +629,147 @@ fn startup_rebuilds_when_embedding_blob_malformed() {
     let emb: i64 = mem_core::store::embedding_row_count(&store);
     let passages: i64 = store.passage_count().unwrap();
     assert_eq!(emb, passages, "completeness restored alongside well-formedness");
+}
+
+#[test]
+fn startup_reconciles_empty_store_after_revision_delete_and_accepts_new_writes() {
+    let Some((active_dim, active_model)) = fixture_embedder_identity() else {
+        eprintln!("skipping startup_reconciles_empty_store_after_revision_delete_and_accepts_new_writes: embedder model artifacts unavailable");
+        return;
+    };
+
+    for with_fact in [false, true] {
+        let tag = if with_fact { "g1emptyfact" } else { "g1empty" };
+        let dir = tmpdir(tag);
+        let db = dir.join("test.db");
+        let policy = write_policy(&dir);
+        let text = if with_fact {
+            "Alice keeps a startup reconciliation fact in Paris."
+        } else {
+            "Alice keeps a startup reconciliation note."
+        };
+        {
+            let mut store = Store::open(&db).expect("open seed db");
+            imp(&mut store, entry("g1-r1", "g1-art", "alpha", "", ""), text);
+        }
+        {
+            let server = spawn_server(&db, &policy);
+            drop(server);
+        }
+        if with_fact {
+            let mut store = Store::open(&db).expect("open fact db");
+            let pid = mem_core::store::first_passage_id(&store, "g1-r1").expect("passage id");
+            let start = text.find("Alice keeps").expect("support start");
+            let end = start + "Alice keeps".len();
+            let support = mem_core::facts::FactSupportInput {
+                passage_id: pid,
+                span_start: start,
+                span_end: end,
+                span_digest: mem_core::facts::sha256_span_prefix(&text.as_bytes()[start..end]),
+            };
+            mem_core::facts::upsert_fact(&mut store, &mem_core::facts::FactWriteSpec {
+                idempotency_key: "g1-fact".into(),
+                project: "alpha".into(),
+                scope: String::new(),
+                subject: "Alice".into(),
+                subject_aliases: vec![],
+                entity_kind: "person".into(),
+                predicate: "keeps".into(),
+                object_text: "startup reconciliation fact".into(),
+                object_entity: None,
+                object_entity_aliases: vec![],
+                slot_cardinality: "single".into(),
+                valid_from: Some("2026-01-01".into()),
+                authority: 1,
+                extractor_id: "g1-test".into(),
+                tags: vec![],
+                fact_semantics: "state".into(),
+                supports: vec![support],
+                support_groups: vec![],
+            }).expect("seed fact write");
+        }
+
+        {
+            let store = Store::open(&db).expect("open delete db");
+            mem_core::store::delete_revision(&store, "g1-r1").expect("delete only revision");
+            assert_eq!(store.passage_count().unwrap(), 0);
+            assert_eq!(mem_core::store::embedding_row_count(&store), 0);
+            assert_eq!(store.fact_count().unwrap(), if with_fact { 1 } else { 0 });
+            if with_fact {
+                mem_core::store::test_set_kv_meta(&store, "embed_model", "stale-startup-model");
+            } else {
+                assert!(mem_core::store::kv_meta_get(&store, "embed_dim").is_some());
+                assert!(mem_core::store::kv_meta_get(&store, "embed_model").is_some());
+            }
+        }
+
+        let server = spawn_server(&db, &policy);
+        {
+            let store = Store::open(&db).expect("open post-start db");
+            if with_fact {
+                assert_eq!(mem_core::store::kv_meta_get(&store, "embed_model").as_deref(), Some(active_model.as_str()));
+                assert!(!mem_core::store::fact_embeddings_need_rebuild(&store, active_dim, &active_model));
+            } else {
+                assert_eq!(store.embedding_space_status(), mem_core::store::EmbeddingSpaceStatus::Empty);
+                assert!(mem_core::store::kv_meta_get(&store, "embed_dim").is_none());
+                assert!(mem_core::store::kv_meta_get(&store, "embed_model").is_none());
+                assert!(mem_core::store::kv_meta_get(&store, "fact_embed_text").is_none());
+                assert!(mem_core::store::kv_meta_get(&store, "embed_migration_status").is_none());
+            }
+        }
+
+        let rev = format!("g1-new-{tag}");
+        let new_text = format!("fresh write after startup reconciliation {tag}");
+        {
+            let mut store = Store::open(&db).expect("open write db");
+            imp(&mut store, entry(&rev, "g1-new-art", "alpha", "", ""), &new_text);
+        }
+        let (st, corrected) = post_key(&server.rest, &format!("/v1/revisions/{rev}/correct"), "key-alpha", json!({
+            "new_text": format!("corrected write after startup reconciliation {tag}"),
+            "expected_revision_id": rev,
+            "reason": "startup reconciliation write probe",
+        }));
+        assert_eq!(st, 200, "post-restart owner write must succeed (with_fact={with_fact}): {corrected}");
+        drop(server);
+    }
+}
+
+#[test]
+fn startup_rolls_back_abandoned_migration_to_non_active_model() {
+    let Some((active_dim, active_model)) = fixture_embedder_identity() else {
+        eprintln!("skipping startup_rolls_back_abandoned_migration_to_non_active_model: embedder model artifacts unavailable");
+        return;
+    };
+    let dir = tmpdir("g1rollback");
+    let db = dir.join("test.db");
+    seed(&db);
+    let policy = write_policy(&dir);
+    {
+        let server = spawn_server(&db, &policy);
+        drop(server);
+    }
+    {
+        let store = Store::open(&db).expect("open migration-fixture db");
+        mem_core::store::test_set_kv_meta(&store, "embed_migration_target_model", "abandoned-non-active-model");
+        mem_core::store::test_set_kv_meta(&store, "embed_migration_target_dim", &active_dim.to_string());
+        mem_core::store::test_set_kv_meta(&store, "embed_migration_status", "in_progress");
+        assert!(matches!(
+            store.embedding_space_status(),
+            mem_core::store::EmbeddingSpaceStatus::MigrationInProgress { .. }
+        ));
+    }
+
+    let _server = spawn_server(&db, &policy);
+    let store = Store::open(&db).expect("open post-rollback db");
+    assert!(mem_core::store::kv_meta_get(&store, "embed_migration_target_model").is_none());
+    assert!(mem_core::store::kv_meta_get(&store, "embed_migration_target_dim").is_none());
+    assert!(mem_core::store::kv_meta_get(&store, "embed_migration_status").is_none());
+    assert_eq!(
+        store.embedding_space_status(),
+        mem_core::store::EmbeddingSpaceStatus::Matched { model: active_model.clone(), dim: active_dim }
+    );
+    let (missing, malformed) = mem_core::store::embedding_integrity_counts(&store, active_dim);
+    assert_eq!((missing, malformed), (0, 0));
 }
 
 #[test]

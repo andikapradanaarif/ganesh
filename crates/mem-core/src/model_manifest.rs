@@ -12,6 +12,7 @@
 //! than silently running a mispooled or mis-pooled model.
 
 use serde::Deserialize;
+use std::io::Read as _;
 
 /// Token-level pooling applied to the bi-encoder output tensor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
@@ -579,14 +580,16 @@ const MAX_PROTO_DEPTH: usize = 32;
 /// Streaming reader over a bounded sub-slice of a `File`, so scanning a large
 /// single-file ONNX graph seeks past `raw_data` blobs instead of allocating
 /// the full weights file in RAM.
-struct ProtoReader<'a, R: std::io::Read + std::io::Seek> {
-    reader: &'a mut R,
+type ProtoStream = std::io::BufReader<std::fs::File>;
+
+struct ProtoReader<'a> {
+    reader: &'a mut ProtoStream,
     pos: u64,
     end: u64,
 }
 
-impl<'a, R: std::io::Read + std::io::Seek> ProtoReader<'a, R> {
-    fn new(reader: &'a mut R, start: u64, end: u64) -> Self {
+impl<'a> ProtoReader<'a> {
+    fn new(reader: &'a mut ProtoStream, start: u64, end: u64) -> Self {
         Self { reader, pos: start, end }
     }
 
@@ -647,8 +650,13 @@ impl<'a, R: std::io::Read + std::io::Seek> ProtoReader<'a, R> {
         if pos > self.end {
             return Err("protobuf seek past message boundary".to_string());
         }
+        if pos == self.pos {
+            return Ok(());
+        }
+        let delta = pos as i128 - self.pos as i128;
+        let delta = i64::try_from(delta).map_err(|_| "protobuf seek distance overflows i64".to_string())?;
         self.reader
-            .seek(std::io::SeekFrom::Start(pos))
+            .seek_relative(delta)
             .map_err(|e| format!("protobuf seek error: {e}"))?;
         self.pos = pos;
         Ok(())
@@ -690,8 +698,8 @@ impl<'a, R: std::io::Read + std::io::Seek> ProtoReader<'a, R> {
     }
 }
 
-fn scan_string_entry<R: std::io::Read + std::io::Seek>(
-    r: &mut R,
+fn scan_string_entry(
+    r: &mut ProtoStream,
     start: u64,
     end: u64,
 ) -> Result<(String, String), String> {
@@ -708,8 +716,8 @@ fn scan_string_entry<R: std::io::Read + std::io::Seek>(
     Ok((key, value))
 }
 
-fn scan_tensor_proto<R: std::io::Read + std::io::Seek>(
-    r: &mut R,
+fn scan_tensor_proto(
+    r: &mut ProtoStream,
     start: u64,
     end: u64,
     out: &mut Vec<String>,
@@ -722,7 +730,7 @@ fn scan_tensor_proto<R: std::io::Read + std::io::Seek>(
             (13, 2) => {
                 let (es, ee) = p.read_len_delimited_bounds()?;
                 let (k, v) = scan_string_entry(p.reader, es, ee)?;
-                p.seek_to(ee)?;
+                p.pos = ee;
                 if k == "location" {
                     let validated = validate_weights_file(&v)
                         .map_err(|m| format!("external_data location invalid: {m}"))?;
@@ -744,8 +752,8 @@ fn scan_tensor_proto<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
-fn scan_sparse_tensor_proto<R: std::io::Read + std::io::Seek>(
-    r: &mut R,
+fn scan_sparse_tensor_proto(
+    r: &mut ProtoStream,
     start: u64,
     end: u64,
     out: &mut Vec<String>,
@@ -756,7 +764,7 @@ fn scan_sparse_tensor_proto<R: std::io::Read + std::io::Seek>(
             (1 | 2, 2) => {
                 let (ts, te) = p.read_len_delimited_bounds()?;
                 scan_tensor_proto(p.reader, ts, te, out)?;
-                p.seek_to(te)?;
+                p.pos = te;
             }
             (_, w) => p.skip_field(w)?,
         }
@@ -764,8 +772,8 @@ fn scan_sparse_tensor_proto<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
-fn scan_attribute_proto<R: std::io::Read + std::io::Seek>(
-    r: &mut R,
+fn scan_attribute_proto(
+    r: &mut ProtoStream,
     start: u64,
     end: u64,
     depth: usize,
@@ -784,17 +792,17 @@ fn scan_attribute_proto<R: std::io::Read + std::io::Seek>(
             (5 | 10, 2) => {
                 let (ts, te) = p.read_len_delimited_bounds()?;
                 scan_tensor_proto(p.reader, ts, te, out)?;
-                p.seek_to(te)?;
+                p.pos = te;
             }
             (6 | 11, 2) => {
                 let (gs, ge) = p.read_len_delimited_bounds()?;
                 scan_graph_proto(p.reader, gs, ge, depth + 1, out)?;
-                p.seek_to(ge)?;
+                p.pos = ge;
             }
             (22 | 23, 2) => {
                 let (ss, se) = p.read_len_delimited_bounds()?;
                 scan_sparse_tensor_proto(p.reader, ss, se, out)?;
-                p.seek_to(se)?;
+                p.pos = se;
             }
             (_, w) => p.skip_field(w)?,
         }
@@ -802,8 +810,8 @@ fn scan_attribute_proto<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
-fn scan_function_proto<R: std::io::Read + std::io::Seek>(
-    r: &mut R,
+fn scan_function_proto(
+    r: &mut ProtoStream,
     start: u64,
     end: u64,
     depth: usize,
@@ -821,12 +829,12 @@ fn scan_function_proto<R: std::io::Read + std::io::Seek>(
             (7, 2) => {
                 let (ns, ne) = p.read_len_delimited_bounds()?;
                 scan_node_proto(p.reader, ns, ne, depth, out)?;
-                p.seek_to(ne)?;
+                p.pos = ne;
             }
             (11, 2) => {
                 let (as_, ae) = p.read_len_delimited_bounds()?;
                 scan_attribute_proto(p.reader, as_, ae, depth, out)?;
-                p.seek_to(ae)?;
+                p.pos = ae;
             }
             (_, w) => p.skip_field(w)?,
         }
@@ -834,8 +842,8 @@ fn scan_function_proto<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
-fn scan_node_proto<R: std::io::Read + std::io::Seek>(
-    r: &mut R,
+fn scan_node_proto(
+    r: &mut ProtoStream,
     start: u64,
     end: u64,
     depth: usize,
@@ -847,7 +855,7 @@ fn scan_node_proto<R: std::io::Read + std::io::Seek>(
             (5, 2) => {
                 let (as_, ae) = p.read_len_delimited_bounds()?;
                 scan_attribute_proto(p.reader, as_, ae, depth, out)?;
-                p.seek_to(ae)?;
+                p.pos = ae;
             }
             (_, w) => p.skip_field(w)?,
         }
@@ -855,8 +863,8 @@ fn scan_node_proto<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
-fn scan_graph_proto<R: std::io::Read + std::io::Seek>(
-    r: &mut R,
+fn scan_graph_proto(
+    r: &mut ProtoStream,
     start: u64,
     end: u64,
     depth: usize,
@@ -871,17 +879,17 @@ fn scan_graph_proto<R: std::io::Read + std::io::Seek>(
             (1, 2) => {
                 let (ns, ne) = p.read_len_delimited_bounds()?;
                 scan_node_proto(p.reader, ns, ne, depth, out)?;
-                p.seek_to(ne)?;
+                p.pos = ne;
             }
             (5, 2) => {
                 let (ts, te) = p.read_len_delimited_bounds()?;
                 scan_tensor_proto(p.reader, ts, te, out)?;
-                p.seek_to(te)?;
+                p.pos = te;
             }
             (15, 2) => {
                 let (ss, se) = p.read_len_delimited_bounds()?;
                 scan_sparse_tensor_proto(p.reader, ss, se, out)?;
-                p.seek_to(se)?;
+                p.pos = se;
             }
             (_, w) => p.skip_field(w)?,
         }
@@ -912,13 +920,13 @@ pub fn onnx_external_data_files(onnx_path: &std::path::Path) -> Result<Vec<Strin
                 (7, 2) => {
                     let (gs, ge) = p.read_len_delimited_bounds()?;
                     scan_graph_proto(p.reader, gs, ge, 0, &mut out)?;
-                    p.seek_to(ge)?;
+                    p.pos = ge;
                 }
                 // ModelProto.functions (field 25)
                 (25, 2) => {
                     let (fs, fe) = p.read_len_delimited_bounds()?;
                     scan_function_proto(p.reader, fs, fe, 0, &mut out)?;
-                    p.seek_to(fe)?;
+                    p.pos = fe;
                 }
                 (_, w) => p.skip_field(w)?,
             }

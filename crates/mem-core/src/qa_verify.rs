@@ -71,7 +71,6 @@ pub(crate) fn load() -> Option<LocalQaVerifier> {
 ///   `<weights_file>`, sorted external data files, and `mem_model.json` when
 ///   present) plus effective QA threshold env overrides.
 pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::QaManifest) -> String {
-    let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
     let weights_path = std::path::Path::new(dir).join(&manifest.weights_file);
     let external_files = if weights_path.is_file() {
         match crate::model_manifest::onnx_external_data_files(&weights_path) {
@@ -81,6 +80,15 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::QaMani
     } else {
         Vec::new()
     };
+    artifact_hash_for_dir_with_external(dir, manifest, &external_files)
+}
+
+fn artifact_hash_for_dir_with_external(
+    dir: &str,
+    manifest: &crate::model_manifest::QaManifest,
+    external_files: &[String],
+) -> String {
+    let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
     let qa_env_unans = mem_brand::env_var("QA_UNANSWERABLE_THRESHOLD").ok();
     let qa_env_margin = mem_brand::env_var("SUPPORTED_MARGIN").ok();
     let qa_env_hard = mem_brand::env_var("QA_HARD_ABSTAIN").ok();
@@ -102,7 +110,7 @@ pub fn artifact_hash_for_dir(dir: &str, manifest: &crate::model_manifest::QaMani
         manifest.weights_file.clone(),
     ];
     let external_set: std::collections::HashSet<String> = external_files.iter().cloned().collect();
-    files.extend(external_files);
+    files.extend(external_files.iter().cloned());
     if manifest_present {
         files.push("mem_model.json".to_string());
     }
@@ -271,15 +279,20 @@ pub fn load_from_dir(dir: &str) -> Option<LocalQaVerifier> {
             return None;
         }
     }
-    let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
+    let mut tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
+    tokenizer.with_padding(None);
+    let _ = tokenizer.with_truncation(None);
     let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
         return None;
     }
-    if let Err(e) = crate::model_manifest::verify_external_data_files(dir, &manifest.weights_file) {
-        eprintln!("qa-verifier external data invalid — refusing to load model: {e}");
-        return None;
-    }
+    let external_files = match crate::model_manifest::verify_external_data_files(dir, &manifest.weights_file) {
+        Ok(ext) => ext,
+        Err(e) => {
+            eprintln!("qa-verifier external data invalid — refusing to load model: {e}");
+            return None;
+        }
+    };
     let session = Session::builder().ok()?
         .with_optimization_level(GraphOptimizationLevel::Level3).ok()?
         .with_intra_threads(mem_brand::env_var("ORT_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_THREADS)).ok()?
@@ -298,7 +311,7 @@ pub fn load_from_dir(dir: &str) -> Option<LocalQaVerifier> {
         }
     };
     let manifest_present = std::path::Path::new(&format!("{dir}/mem_model.json")).exists();
-    let bundle_hash = artifact_hash_for_dir(dir, &manifest);
+    let bundle_hash = artifact_hash_for_dir_with_external(dir, &manifest, &external_files);
     let instance = LocalQaVerifier {
         session: Mutex::new(session),
         tokenizer,
@@ -466,10 +479,9 @@ fn windows_for(question: &str, passage: &str, passage_max_words: usize) -> Vec<S
         let mut seen = std::collections::BTreeSet::new();
         let mut n = 0;
         for w in &words[start..end] {
-            for tok in w.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
-                if !tok.is_empty() && qterms.contains(tok) && seen.insert(tok.to_string()) {
-                    n += 1;
-                }
+            let lw = w.to_lowercase();
+            if qterms.contains(&lw) && seen.insert(lw) {
+                n += 1;
             }
         }
         n
@@ -532,7 +544,9 @@ fn token_windows_for(m: &LocalQaVerifier, question: &str, passage: &str) -> Vec<
     while start < words.len() {
         let max_end = (start + m.manifest.passage_max_words.max(1)).min(words.len());
         let mut end = start + 1;
-        if token_count(start, end) <= avail_tokens {
+        if token_count(start, max_end) <= avail_tokens {
+            end = max_end;
+        } else if token_count(start, end) <= avail_tokens {
             let mut lo = end;
             let mut hi = max_end;
             while lo < hi {
@@ -1070,5 +1084,60 @@ Webb's primary mirror consists of 18 hexagonal mirror segments made of gold-plat
             "expected November 26, 2011 extracted despite passage_max_words=48, got {:?}",
             v.span
         );
+    }
+
+    #[test]
+    fn load_strips_baked_tokenizer_padding_and_truncation_for_token_windows() {
+        let dir_str = super::model_dir();
+        if !std::path::Path::new(&format!("{dir_str}/model-int8.onnx")).exists() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for f in ["model-int8.onnx", "config.json"] {
+            let src = format!("{dir_str}/{f}");
+            let dst = tmp.path().join(f);
+            if std::os::unix::fs::symlink(&src, &dst).is_err() {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
+        let tokenizer_src = std::fs::read_to_string(format!("{dir_str}/tokenizer.json")).unwrap();
+        let mut tokenizer_json: serde_json::Value = serde_json::from_str(&tokenizer_src).unwrap();
+        tokenizer_json["padding"] = serde_json::json!({
+            "strategy": {"Fixed": 128},
+            "direction": "Right",
+            "pad_to_multiple_of": null,
+            "pad_id": 0,
+            "pad_type_id": 0,
+            "pad_token": "[PAD]"
+        });
+        tokenizer_json["truncation"] = serde_json::json!({
+            "direction": "Right",
+            "max_length": 8,
+            "strategy": "LongestFirst",
+            "stride": 0
+        });
+        std::fs::write(tmp.path().join("tokenizer.json"), serde_json::to_string(&tokenizer_json).unwrap()).unwrap();
+        std::fs::write(tmp.path().join("mem_model.json"), r#"{"max_seq_len":64}"#).unwrap();
+
+        let qa = super::load_from_dir(tmp.path().to_str().unwrap())
+            .expect("QA model with baked tokenizer padding/truncation loads cleanly");
+        assert!(qa.tokenizer.get_padding().is_none(), "loader must strip baked-in padding");
+        assert!(qa.tokenizer.get_truncation().is_none(), "loader must strip baked-in truncation");
+
+        let question = "Where is the needle?";
+        let passage = (0..140).map(|i| format!("background{i}")).collect::<Vec<_>>().join(" ");
+        let windows = super::token_windows_for(&qa, question, &passage);
+        assert!(windows.len() > 1, "real token lengths must split the long passage, got {} window(s)", windows.len());
+        assert!(
+            windows[0].split_whitespace().count() > 10,
+            "padding must not collapse every window to the one-word fallback: {:?}",
+            windows[0]
+        );
+        let q_tokens = qa.tokenizer.encode(question, false).unwrap().get_ids().len();
+        let avail_tokens = 64usize.saturating_sub(q_tokens + 4).max(8);
+        for window in windows {
+            let len = qa.tokenizer.encode(window.as_str(), false).unwrap().get_ids().len();
+            assert!(len <= avail_tokens, "window exceeds real token budget: {len} > {avail_tokens}");
+        }
     }
 }

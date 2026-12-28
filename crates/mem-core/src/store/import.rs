@@ -1226,20 +1226,7 @@ impl Store {
     }
 
     fn load_fact_embed_rows(&self) -> Result<Vec<(String, String)>, StoreError> {
-        let mut ids = Vec::new();
-        {
-            let mut stmt = self.conn.prepare("SELECT fact_id FROM facts ORDER BY fact_id")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for r in rows {
-                ids.push(r?);
-            }
-        }
-        let mut out = Vec::with_capacity(ids.len());
-        for fid in ids {
-            let (_, semantic) = crate::facts::index::fact_text_tx(&self.conn, &fid)?;
-            out.push((fid, semantic));
-        }
-        Ok(out)
+        crate::facts::index::load_fact_semantic_texts_conn(&self.conn)
     }
 
     pub(crate) fn rebuild_embeddings(&self) -> Result<(), StoreError> {
@@ -1254,10 +1241,11 @@ impl Store {
                 let live_passages: i64 = self.conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0))?;
                 let live_facts: i64 = self.conn.query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))?;
                 let active_vectors: i64 = self.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))?;
-                let migration_in_progress = kv_get(&self.conn, "embed_migration_status").as_deref() == Some("in_progress");
-                if live_passages == 0 && live_facts == 0 && active_vectors == 0 && !migration_in_progress {
+                if live_passages == 0 && live_facts == 0 && active_vectors == 0 {
+                    self.conn.execute("DELETE FROM embedding_migration_passages", [])?;
+                    self.conn.execute("DELETE FROM embedding_migration_facts", [])?;
                     self.conn.execute(
-                        "DELETE FROM kv_meta WHERE key IN ('embed_dim', 'embed_model', 'fact_embed_text')",
+                        "DELETE FROM kv_meta WHERE key IN ('embed_dim', 'embed_model', 'fact_embed_text', 'embed_migration_target_model', 'embed_migration_target_dim', 'embed_migration_status')",
                         [],
                     )?;
                 }
@@ -1373,7 +1361,7 @@ impl Store {
                 "SELECT COUNT(*) FROM facts WHERE embedding IS NULL OR length(embedding) != ?1",
                 [dim as i64], |r| r.get(0),
             ).unwrap_or(1);
-            if bad == 0 {
+            if bad == 0 && fact_count > 0 {
                 self.conn.execute(
                     "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('fact_embed_text', ?1)",
                     [fact_watermark],
