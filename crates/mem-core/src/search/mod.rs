@@ -341,7 +341,17 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
             completeness: None,
     };
     if terms.is_empty() || !permitted(caller, "public") {
-        return Ok((empty, empty_debug(&terms)));
+        let mut d = empty_debug(&terms);
+        // Stopword-only queries miss everything, but the funnel must still
+        // certify the eligible corpus — except for unauthorized callers,
+        // whose zero counts honestly certify that eligibility itself was
+        // never evaluated for them.
+        if permitted(caller, "public") {
+            let projects = vec!["public".to_string()];
+            let now = crate::types::now_iso();
+            populate_empty_recall_funnel(store, &projects, &now, "", &mut d);
+        }
+        return Ok((empty, d));
     }
     let projects = vec!["public".to_string()];
     let now = crate::types::now_iso();
@@ -427,7 +437,9 @@ pub fn search_debug_full(
         completeness: None,
     };
     if terms.is_empty() {
-        return Ok((empty, empty_debug(&terms)));
+        let mut d = empty_debug(&terms);
+        populate_empty_recall_funnel(store, projects, as_of, query_scope, &mut d);
+        return Ok((empty, d));
     }
     let qvec = crate::embed::embed_query(query);
     let query_plan = plan::plan_query_with_embedding(query, cfg2.top_k, qvec.as_deref());

@@ -228,4 +228,42 @@ fn wide_cascade_weak_bridge_clamped_strong_bridge_enters_head() {
         0,
         "the weak bridge never evicts direct RRF candidates from the final selection: {ids:?}"
     );
+
+    // C1 — the same fixture driven with funnel capture: the memoized wide
+    // second round (small infer batch of genuinely new bridge passages) must
+    // STILL carry the precise-window certificate, because the backfill rows
+    // it joins were floored by the first cascade round whose envelope the
+    // memo carries. A narrow read proves nothing here; this is exactly the
+    // production L4 shape the certificate exists for. Same store, sequential
+    // read — the process-wide NoDenseEmbedder makes parallel fixture
+    // rebuilds impossible, so this continuation lives in the same test.
+    let capture_cfg = RetrievalConfig { top_k: 6, capture_funnel: true, include_abstained_passages: true, ..Default::default() };
+    let out = mem_core::search::adaptive::search_adaptive_with_debug(
+        &store,
+        "What do Alice and the ensemble share in common?",
+        &projects,
+        "2026-06-01",
+        6,
+        "",
+        &capture_cfg,
+        ExecutionTier::L4,
+    )
+    .expect("capture search")
+    .expect("terminating debug present");
+    let (_resp2, trace2, debug2) = out;
+    assert_eq!(trace2.tier_executed, ExecutionTier::L4, "multi-hop reaches L4: {:?}", trace2.steps);
+    assert!(trace2.l4_candidates_found >= 1, "bridge passages genuinely discovered — otherwise the memoized second round never happens: {trace2:?}");
+    let funnel = debug2.funnel.expect("capture funnel present");
+    assert!(funnel.rerank_ran, "the memoized second round still reranks");
+    assert!(
+        !funnel.l4_bridge_ids.is_empty(),
+        "genuinely new bridge passages form the small memoized infer batch: {:?}",
+        funnel.l4_bridge_ids
+    );
+    let precise_default = std::env::var("MEM_WIDE_PRECISE_RERANK_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(12);
+    assert_eq!(
+        funnel.wide_precise_window,
+        Some(precise_default),
+        "the cascade envelope from the first wide round certifies the window even though the second round's infer batch is small and memoized"
+    );
 }

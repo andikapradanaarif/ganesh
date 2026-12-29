@@ -296,6 +296,10 @@ impl AdaptiveDriver {
             AdaptiveNeed::LexicalView => {
                 let terms = query_terms(&self.query);
                 if terms.is_empty() {
+                    // Stopword-only queries never reach recall, but the
+                    // funnel must still certify the eligible corpus they
+                    // missed — zero counts would impersonate an empty store.
+                    self.capture_empty_recall_counts(store, projects, as_of, query_scope);
                     return Ok(());
                 }
                 let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
@@ -380,6 +384,7 @@ impl AdaptiveDriver {
             AdaptiveNeed::HybridView => {
                 let terms = query_terms(&self.query);
                 if terms.is_empty() {
+                    self.capture_empty_recall_counts(store, projects, as_of, query_scope);
                     return Ok(());
                 }
                 self.dense_used = self.qvec.is_some();
@@ -436,6 +441,9 @@ impl AdaptiveDriver {
                         if !built.candidates.is_empty() {
                             self.hybrid_view = Some(built);
                         }
+                    }
+                    if self.hybrid_view.is_none() {
+                        self.capture_empty_recall_counts(store, projects, as_of, query_scope);
                     }
                 }
                 // L1 targeted hits join the hybrid pool (spec 2.3), even

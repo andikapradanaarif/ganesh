@@ -98,6 +98,20 @@ fn avg_profile_json(total: &ProfileSnapshot, n: usize) -> Value {
     })
 }
 
+/// Conditional stage recall: `rate` uses the overall fact denominator for
+/// cross-stage comparability, while `rate_when_ran` isolates the stage's own
+/// execution denominator — and is null (not 0.0) when the stage never ran
+/// for any query, because 0.0 would impersonate a genuine total miss on a
+/// stage that genuinely executed.
+fn conditional_recall_entry(count: usize, applicable: usize, denom: f64) -> Value {
+    json!({
+        "count": count,
+        "applicable": applicable,
+        "rate": count as f64 / denom,
+        "rate_when_ran": (applicable > 0).then(|| count as f64 / applicable as f64),
+    })
+}
+
 /// Profiling is process-global; a probe that forgets to reset it silently
 /// inflates every later measurement in the same process. The guard resets
 /// on any exit path, including early returns.
@@ -125,6 +139,7 @@ fn funnel_counts(funnel: Option<&mem_core::search::RetrievalFunnel>) -> Value {
             "subject_filtered": f.subject_filtered_ids.len(),
             "reranked": f.reranked_ids.len(),
             "rerank_ran": f.rerank_ran,
+            "dense_ran": f.dense_ran,
             "wide_precise_window": f.wide_precise_window,
             "selected": f.selected_ids.len(),
             "delivered": f.delivered_ids.len(),
@@ -367,18 +382,8 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         let mut recall_json = serde_json::Map::new();
         for (name, count) in &recall_counts {
             let entry = match *name {
-                "recall_at_dense" => json!({
-                    "count": count,
-                    "applicable": dense_applicable_facts,
-                    "rate": *count as f64 / denom,
-                    "rate_when_ran": *count as f64 / dense_applicable_facts.max(1) as f64,
-                }),
-                "recall_at_rerank_top_k" => json!({
-                    "count": count,
-                    "applicable": rerank_applicable_facts,
-                    "rate": *count as f64 / denom,
-                    "rate_when_ran": *count as f64 / rerank_applicable_facts.max(1) as f64,
-                }),
+                "recall_at_dense" => conditional_recall_entry(*count, dense_applicable_facts, denom),
+                "recall_at_rerank_top_k" => conditional_recall_entry(*count, rerank_applicable_facts, denom),
                 _ => json!({"count": count, "rate": *count as f64 / denom}),
             };
             recall_json.insert(name.to_string(), entry);
@@ -446,6 +451,18 @@ mod tests {
         // Zero questions must not divide by zero.
         let zero = super::avg_profile_json(&total, 0);
         assert!(zero["embed_query_calls"].as_f64().unwrap().is_finite());
+    }
+
+    /// Zero-applicable conditional recall must emit null rate_when_ran —
+    /// never 0.0, which would impersonate a genuine miss.
+    #[test]
+    fn conditional_recall_null_when_never_applicable() {
+        let entry = super::conditional_recall_entry(0, 0, 4.0);
+        assert!(entry["rate_when_ran"].is_null(), "never-ran stage has no meaningful rate: {entry}");
+        assert_eq!(entry["applicable"].as_u64(), Some(0));
+        assert_eq!(entry["rate"].as_f64(), Some(0.0), "overall rate still uses the shared denominator");
+        let ran = super::conditional_recall_entry(1, 2, 4.0);
+        assert_eq!(ran["rate_when_ran"].as_f64(), Some(0.5));
     }
 
     /// Profiling is process-global: the guard must reset enablement even

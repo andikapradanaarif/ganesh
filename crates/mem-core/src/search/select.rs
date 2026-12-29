@@ -394,7 +394,12 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                 // an earlier L3 round certifies the same cascade behavior
                 // even when this round's infer batch is small.
                 let memo_envelope = rerank_memo.as_deref().and_then(|m| m.min_precise).is_some();
-                if cfg.top_k > 3 && !small_memoized_wide && (memo_envelope || crate::rerank::wide_cascade_active(infer_ref.len())) {
+                // Grouping matters: a memoized envelope certifies the wide
+                // cascade regardless of this round's infer-batch size — the
+                // small memoized batch is scored exactly, but the BACKFILL
+                // rows it joins were floored by the earlier cascade round,
+                // so the window certificate must survive onto the funnel.
+                if cfg.top_k > 3 && (memo_envelope || (!small_memoized_wide && crate::rerank::wide_cascade_active(infer_ref.len()))) {
                     f.wide_precise_window = Some(crate::rerank::wide_precise_rerank_n());
                 }
             }
