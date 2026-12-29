@@ -174,6 +174,23 @@ fn discovered_but_unadmitted_bridges_classify_as_bridge_admission_drops() {
         write_bridge_fact(&mut store, &format!("f-bridge-{i:02}"), &format!("detail {i:02}"), &pid, &text, needle);
     }
     store.rebuild_index().expect("rebuild");
+
+    // The fact-free mirror store for the zero-bridge control (F10) is built
+    // HERE — before the dense-disabling override install — because its
+    // rebuild must not pay failing override inference. Identical passages,
+    // zero facts: the entity graph simply does not exist for discovery.
+    let dir_zero = tempfile::tempdir().unwrap();
+    let mut store_zero = Store::open(&dir_zero.path().join("nofacts.db")).unwrap();
+    for (i, frame) in frames.iter().enumerate() {
+        imp(&mut store_zero, &format!("r-direct-{i:02}"), &format!("direct-{i:02}"), frame);
+    }
+    imp(&mut store_zero, "r-member", "member", "Alice shares common ground with the ensemble. Alice plays cello with the Harbor Quartet every week.");
+    // NO bridge passages and zero facts: every discovery channel — the fact
+    // graph, the entity×uncovered-term FTS cross-session scan and the
+    // multi-entity overlap — comes back empty because nothing connectable
+    // exists beyond the already-pooled passages.
+    store_zero.rebuild_index().expect("mirror rebuild");
+
     mem_core::models::install_embedder(Arc::new(NoDenseEmbedder));
 
     let cfg = RetrievalConfig { top_k: 6, capture_funnel: true, include_abstained_passages: true, ..Default::default() };
@@ -195,6 +212,10 @@ fn discovered_but_unadmitted_bridges_classify_as_bridge_admission_drops() {
     let funnel = debug.funnel.expect("capture funnel present");
 
     // Discovery vs admission: the funnel separates them cleanly.
+    assert!(
+        funnel.l4_discovery_ran,
+        "the typed discovery flag reports the L4 pass genuinely executed"
+    );
     assert!(
         funnel.l4_discovered_ids.len() > 6,
         "ten scripted bridges must exceed the admission cap in discovery — got {} discovered: {:?}",
@@ -234,4 +255,46 @@ fn discovered_but_unadmitted_bridges_classify_as_bridge_admission_drops() {
         assert_ne!(stage, DropStage::DroppedAtBridgeAdmission, "admitted bridge {pid} is not an admission drop");
         assert_ne!(stage, DropStage::MissedRecall, "admitted bridge {pid} certainly never missed recall");
     }
+
+    // Zero-bridge control (F10): the SAME L4-reaching query shape against a
+    // mirror store holding identical passages but ZERO facts — discovery
+    // genuinely executes and finds nothing, because no entity graph exists.
+    // The typed flag must still report `ran`: without this distinction
+    // "no bridges exist" is indistinguishable from "L4 never ran", inflating
+    // every conditional recall denominator. (A zero-candidate query cannot
+    // serve here: the ladder honestly terminates at L3 when no candidates
+    // exist at all — reaching L4 requires real lexical structure.)
+    let out_zero = search_adaptive_with_debug(
+        &store_zero,
+        "What do Alice and the ensemble share in common?",
+        &projects,
+        "2026-06-01",
+        6,
+        "",
+        &cfg,
+        ExecutionTier::L4,
+    )
+    .expect("zero-bridge search")
+    .expect("zero-bridge terminating debug present");
+    let (_resp_zero, trace_zero, debug_zero) = out_zero;
+    assert_eq!(
+        trace_zero.tier_executed,
+        ExecutionTier::L4,
+        "the mirror query climbs the whole ladder exactly like the fact-backed one: {:?}",
+        trace_zero.steps
+    );
+    let funnel_zero = debug_zero.funnel.expect("zero-bridge funnel present");
+    assert!(
+        funnel_zero.l4_discovery_ran,
+        "L4 discovery genuinely executed even with zero entity overlap — the flag is the truth, not the result count"
+    );
+    assert!(
+        funnel_zero.l4_discovered_ids.is_empty(),
+        "no fact entities overlap the query, so discovery finds nothing: {:?}",
+        funnel_zero.l4_discovered_ids
+    );
+    assert!(
+        funnel_zero.l4_bridge_ids.is_empty(),
+        "and therefore nothing is admitted either"
+    );
 }

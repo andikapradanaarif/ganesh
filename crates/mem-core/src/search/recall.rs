@@ -258,12 +258,45 @@ impl CorpusView {
         temporal_window: Option<&crate::temporal::TemporalWindow>,
         plan: crate::search::plan::QueryPlan,
     ) -> Result<Option<CorpusView>, StoreError> {
+        Self::fetch_with_temporal_traced(store, terms, qvec, cfg, projects, as_of, query_scope, temporal_window, plan, None)
+    }
+
+    /// Traced twin of `fetch_with_temporal`: identical retrieval, plus an
+    /// empty-recall funnel preservation channel. An empty recall — zero
+    /// eligible revisions, or zero fused candidates — is itself funnel
+    /// evidence: the dense scan may genuinely have EXECUTED and found
+    /// nothing, the store may be a model mismatch, or the embedder may be
+    /// missing. When `cfg.capture_funnel` is on and the recall comes back
+    /// empty, the partially built funnel is moved into `empty_funnel` so
+    /// debug callers report the typed truth instead of a default
+    /// `NotRequested` shell. Zero extra work when capture is off.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_with_temporal_traced(
+        store: &Store,
+        terms: &[String],
+        qvec: Option<&[f32]>,
+        cfg: &RetrievalConfig,
+        projects: &[String],
+        as_of: &str,
+        query_scope: &str,
+        temporal_window: Option<&crate::temporal::TemporalWindow>,
+        plan: crate::search::plan::QueryPlan,
+        mut empty_funnel: Option<&mut crate::search::RetrievalFunnel>,
+    ) -> Result<Option<CorpusView>, StoreError> {
         let recall_timer = crate::profiling::timer(crate::profiling::Stage::FetchFtsDense);
         let eligibility_timer = crate::profiling::timer(crate::profiling::Stage::Eligibility);
         let mut funnel = cfg.capture_funnel.then(crate::search::RetrievalFunnel::default);
         let eligible_revs = crate::store::eligible_revisions(store, projects, as_of, query_scope)?;
         drop(eligibility_timer);
         if eligible_revs.is_empty() {
+            // Nothing was ever eligible: recall genuinely never ran, so the
+            // preserved funnel honestly reports zero eligibility and
+            // `NotRequested` dense execution.
+            if let Some(f) = funnel.take() {
+                if let Some(slot) = empty_funnel.as_mut() {
+                    **slot = f;
+                }
+            }
             return Ok(None);
         }
         if let Some(f) = funnel.as_mut() {
@@ -667,6 +700,14 @@ impl CorpusView {
         fused.truncate(cfg.candidate_limit);
         drop(fusion_timer);
         if fused.is_empty() {
+            // Recall RAN and found nothing: the preserved funnel carries the
+            // real eligibility counts, the typed dense execution status and
+            // every recall-stage id set exactly as they were measured.
+            if let Some(f) = funnel.take() {
+                if let Some(slot) = empty_funnel.as_mut() {
+                    **slot = f;
+                }
+            }
             return Ok(None);
         }
 
@@ -759,6 +800,11 @@ impl CorpusView {
             });
         }
         if candidates.is_empty() {
+            if let Some(f) = funnel.take() {
+                if let Some(slot) = empty_funnel.as_mut() {
+                    **slot = f;
+                }
+            }
             return Ok(None);
         }
         // One-access-decision statistics: corpus statistics (document

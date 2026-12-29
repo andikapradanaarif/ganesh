@@ -364,7 +364,9 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
     }
     let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, &now) } else { None };
     let embedding_failed = qvec.is_none() && crate::embed::available();
-    match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, &projects, &now, "", temporal_window.as_ref(), query_plan)? {
+    let mut empty_funnel = RetrievalFunnel::default();
+    let traced_slot = if cfg2.capture_funnel { Some(&mut empty_funnel) } else { None };
+    match CorpusView::fetch_with_temporal_traced(store, &terms, qvec.as_deref(), &cfg2, &projects, &now, "", temporal_window.as_ref(), query_plan, traced_slot)? {
         Some(view) => {
             let (mut r, mut d) = evaluate(&view, query, caller, &cfg2, &now);
             // The legacy read always requests dense recall — a missing
@@ -382,7 +384,20 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         }
         None => {
             let mut d = empty_debug(&terms);
-            populate_empty_recall_funnel(store, &projects, &now, "", &mut d);
+            if cfg2.capture_funnel {
+                // The preserved funnel carries the REAL recall evidence of
+                // this empty read — typed dense execution (mismatch,
+                // unavailable, executed-and-found-nothing), eligibility
+                // counts, recall ids — rather than a default shell. The
+                // embedding-failure upgrade applies exactly as on the
+                // non-empty branch.
+                if embedding_failed && empty_funnel.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                    empty_funnel.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                }
+                d.funnel = Some(empty_funnel);
+            } else {
+                populate_empty_recall_funnel(store, &projects, &now, "", &mut d);
+            }
             Ok((empty, d))
         }
     }
@@ -459,7 +474,9 @@ pub fn search_debug_full(
     }
     let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, as_of) } else { None };
     let embedding_failed = qvec.is_none() && crate::embed::available();
-    match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)? {
+    let mut empty_funnel = RetrievalFunnel::default();
+    let traced_slot = if cfg2.capture_funnel { Some(&mut empty_funnel) } else { None };
+    match CorpusView::fetch_with_temporal_traced(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, traced_slot)? {
         Some(view) => {
             let (r, mut d) = evaluate(&view, query, "", &cfg2, as_of);
             if embedding_failed {
@@ -473,7 +490,14 @@ pub fn search_debug_full(
         }
         None => {
             let mut d = empty_debug(&terms);
-            populate_empty_recall_funnel(store, projects, as_of, query_scope, &mut d);
+            if cfg2.capture_funnel {
+                if embedding_failed && empty_funnel.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                    empty_funnel.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                }
+                d.funnel = Some(empty_funnel);
+            } else {
+                populate_empty_recall_funnel(store, projects, as_of, query_scope, &mut d);
+            }
             Ok((empty, d))
         }
     }

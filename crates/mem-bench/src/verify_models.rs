@@ -151,6 +151,17 @@ pub(crate) fn verify_manifest(manifest_path: &str, dirs: &VerifyDirs, require_al
         for role in ["embedder", "reranker", "qa_verifier"] {
             if !manifest.models.contains_key(role) {
                 errors.push(format!("manifest is missing required role `{role}` (--require-all-roles)"));
+                continue;
+            }
+            // Strict certification also pins the EFFECTIVE runtime identity:
+            // a role without a non-empty `expected_runtime_hash` would
+            // certify whatever configuration happened to load — including
+            // inference-affecting env overrides — as clean.
+            let pin = manifest.models[role].expected_runtime_hash.as_deref().unwrap_or("");
+            if pin.trim().is_empty() {
+                errors.push(format!(
+                    "role `{role}` must declare a non-empty expected_runtime_hash under --require-all-roles"
+                ));
             }
         }
     }
@@ -497,6 +508,58 @@ mod tests {
         let receipt = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect("certified manifest passes");
         assert_eq!(receipt["models"]["embedder"]["allow_manifest"].as_bool(), Some(true));
         assert_eq!(receipt["models"]["embedder"]["expected_runtime_hash"].as_str(), Some("abc123"));
+    }
+
+    /// Manifest with all three roles present (sharing one trivial file), the
+    /// embedder's runtime pin parameterized — the other two roles always
+    /// carry a valid pin so ONLY the parameterized one can trip the diagnostic.
+    fn write_manifest_with_roles(dir: &std::path::Path, embedder_pin: Option<&str>) -> String {
+        write_file(dir, "a.bin", b"hello");
+        let (_, hex) = mem_core::model_manifest::stream_sha256_file_with_len(&dir.join("a.bin")).expect("hash");
+        let role = |pin: Option<&str>| {
+            let mut r = json!({"default_dir": dir.to_string_lossy(), "files": [
+                {"path": "a.bin", "bytes": 5, "sha256": hex}
+            ]});
+            if let Some(pin) = pin {
+                r["expected_runtime_hash"] = json!(pin);
+            }
+            r
+        };
+        let manifest = json!({"version": "certified-models.v1", "models": {
+            "embedder": role(embedder_pin),
+            "reranker": role(Some("c5551b3e4463")),
+            "qa_verifier": role(Some("209727cb5bfa")),
+        }});
+        let mpath = dir.join("manifest.json");
+        std::fs::write(&mpath, serde_json::to_string(&manifest).unwrap()).expect("write");
+        mpath.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn require_all_roles_rejects_missing_runtime_hash_pin() {
+        // F13: strict mode must fail loud when a role omits the runtime pin
+        // (or sets it empty/whitespace) — otherwise certification would pass
+        // whatever effective configuration happened to load.
+        for pin in [None, Some(""), Some("   ")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mpath = write_manifest_with_roles(tmp.path(), pin);
+            let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), true)
+                .expect_err("missing/empty pin must fail under --require-all-roles");
+            assert!(
+                errors.iter().any(|e| e.contains("expected_runtime_hash")),
+                "pin {pin:?} must produce a pin diagnostic: {errors:?}"
+            );
+        }
+        // A genuinely pinned manifest does not produce the pin diagnostic.
+        let tmp = tempfile::tempdir().unwrap();
+        let mpath = write_manifest_with_roles(tmp.path(), Some("abc123def456"));
+        let result = verify_manifest(&mpath, &explicit_dirs(tmp.path()), true);
+        if let Err(errors) = &result {
+            assert!(
+                !errors.iter().any(|e| e.contains("expected_runtime_hash")),
+                "a pinned role never raises the pin diagnostic: {errors:?}"
+            );
+        }
     }
 
     #[test]

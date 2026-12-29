@@ -25,7 +25,7 @@ export MEM_REQUIRE_QA_VERIFIER=1
 
 echo "==> model-required test suite"
 cargo test --release -p mem-core --lib
-cargo test --release -p mem-core --test embedding_migration --test facts_embedding_merge --test incremental_parity --test model_portability --test round6_regression --test status_zero_drift --test funnel_observability --test rerank_parallel_profiling --test model_identity_getters --test empty_recall_funnel --test embedder_unavailable_profiling
+cargo test --release -p mem-core --test embedding_migration --test facts_embedding_merge --test incremental_parity --test model_portability --test round6_regression --test status_zero_drift --test funnel_observability --test rerank_parallel_profiling --test model_identity_getters --test empty_recall_funnel --test embedder_unavailable_profiling --test adaptive_bridge_admission --test dense_execution_funnel --test adaptive_clamp_mock
 cargo test --release -p mem-server --test adaptive_search_http
 cargo test --release -p mem-server --test security_http -- startup_
 cargo test --release -p mem-bench
@@ -72,7 +72,9 @@ hash_failures = []
 for role, probe_key in [('embedder', 'embedder'), ('reranker', 'reranker'), ('qa_verifier', 'qa_verifier')]:
     pin = manifest.get('models', {}).get(role, {}).get('expected_runtime_hash')
     actual = d.get(probe_key, {}).get('bundle_hash')
-    if pin and actual != pin:
+    if not pin or not str(pin).strip():
+        hash_failures.append('%s: certified manifest is missing a non-empty expected_runtime_hash pin' % role)
+    elif actual != pin:
         hash_failures.append('%s: runtime hash %r != certified pin %r' % (role, actual, pin))
 for f in hash_failures:
     print('model-probe: HASH MISMATCH', f)

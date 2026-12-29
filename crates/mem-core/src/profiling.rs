@@ -39,11 +39,15 @@ pub struct ProfileSnapshot {
     /// `qa_verify_ms`, so the two fields are intentionally not additive.
     pub acceptance_ms: f64,
     /// Total genuine inference pairs across every rerank stage — fast cascade
-    /// stage-1 pairs, precise cross-encoder pairs, and late-window pairs.
+    /// stage-1 pairs plus precise cross-encoder pairs, whether in the front
+    /// window or a late-window micro-batch. Invariant:
+    /// `rerank_scored_pairs == rerank_fast_pairs + rerank_precise_pairs`.
     /// Synthetic backfill rows are NEVER inference and stay excluded.
     pub rerank_scored_pairs: u64,
     pub rerank_fast_pairs: u64,
     pub rerank_precise_pairs: u64,
+    /// The late-window SUBSET of the genuine inference pairs above — never
+    /// added to `rerank_scored_pairs` again, purely observational.
     pub rerank_late_window_pairs: u64,
     pub rerank_backfill_rows: u64,
     pub qa_windows_scored: u64,
@@ -270,13 +274,25 @@ pub fn record_rerank_scored_pairs(pairs: usize) {
 /// plus synthetic backfill rows, each in its own counter; the aggregate
 /// `rerank_scored_pairs` gains exactly the genuine inference pairs
 /// (`fast + precise + late`) so it stays an honest cost measure.
+/// Record one genuine rerank inference batch at its execution boundary.
+/// The two dimensions are strictly orthogonal with zero double counting:
+///
+/// - **Model work** — `fast_pairs`/`precise_pairs` count every genuine ONNX
+///   pair exactly once, whether it ran in the front window or a late-window
+///   micro-batch; `rerank_scored_pairs` accumulates `fast + precise` only,
+///   so the invariant `rerank_scored_pairs == rerank_fast_pairs +
+///   rerank_precise_pairs` holds at every snapshot.
+/// - **Window work** — `late_window_pairs` tracks the SUBSET of those
+///   inference pairs spent on late windows. It is never added to scored
+///   pairs again.
+/// - **Backfill work** — rows that received no inference at all.
 pub fn record_rerank_execution(fast_pairs: usize, precise_pairs: usize, late_window_pairs: usize, backfill_rows: usize) {
     if enabled() {
         RERANK_FAST_PAIRS.with(|c| c.set(c.get() + fast_pairs as u64));
         RERANK_PRECISE_PAIRS.with(|c| c.set(c.get() + precise_pairs as u64));
         RERANK_LATE_WINDOW_PAIRS.with(|c| c.set(c.get() + late_window_pairs as u64));
         RERANK_BACKFILL_ROWS.with(|c| c.set(c.get() + backfill_rows as u64));
-        RERANK_SCORED_PAIRS.with(|c| c.set(c.get() + (fast_pairs + precise_pairs + late_window_pairs) as u64));
+        RERANK_SCORED_PAIRS.with(|c| c.set(c.get() + (fast_pairs + precise_pairs) as u64));
     }
 }
 

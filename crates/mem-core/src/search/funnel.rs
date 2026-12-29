@@ -40,6 +40,12 @@ pub struct RetrievalFunnel {
     pub hop2_ids: Vec<String>,
     pub graph_expanded_ids: Vec<String>,
     pub l1_targeted_ids: Vec<String>,
+    /// Whether the L4 bridge-discovery pass genuinely executed — including
+    /// rounds that executed and found zero bridges. This is the honest
+    /// conditional-recall denominator: an empty discovery set means "ran,
+    /// found nothing", which is evidence, while `false` means the ladder
+    /// terminated before L4 and the absence of bridges means nothing.
+    pub l4_discovery_ran: bool,
     /// Every bridge candidate `bridge_passages` discovered for the L4 round,
     /// BEFORE the admission cap — supersets `l4_bridge_ids`.
     pub l4_discovered_ids: Vec<String>,

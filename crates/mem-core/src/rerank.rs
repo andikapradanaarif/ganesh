@@ -666,10 +666,19 @@ fn merge_late_window_scores_cap(
     }
     // Long-passage windows are a trailing micro-batch, never mixed into the
     // original short-passage batch where padding composition could perturb
-    // frozen INT8 scores.
-    let late = backend.score_batch(question, &late_passages)?;
-    crate::profiling::record_rerank_execution(0, 0, late_passages.len(), 0);
-    for (pos, score) in late_positions.into_iter().zip(late) {
+    // frozen INT8 scores. The micro-batch is traced like any other execution:
+    // every pair it genuinely infers lands in the orthogonal model counters
+    // (fast/precise — and therefore scored) exactly once, while the SAME
+    // count is tracked in `rerank_late_window_pairs` as the late-window
+    // subset. Zero double counting, zero invisible inference.
+    let late_exec = backend.score_batch_traced(question, &late_passages)?;
+    crate::profiling::record_rerank_execution(
+        late_exec.fast_pairs,
+        late_exec.precise_pairs,
+        late_exec.fast_pairs + late_exec.precise_pairs,
+        late_exec.backfill_rows,
+    );
+    for (pos, score) in late_positions.into_iter().zip(late_exec.scores) {
         if score > out[pos] {
             out[pos] = score;
         }
@@ -1165,6 +1174,73 @@ mod tests {
         assert_eq!(snap2.rerank_precise_pairs, 20);
         assert_eq!(snap2.rerank_scored_pairs, 20);
         assert_eq!(snap2.rerank_backfill_rows, 0);
+        crate::profiling::set_enabled(false);
+    }
+
+    /// F11: the late-window micro-batch is traced through the same execution
+    /// boundary as the front batch, with strictly orthogonal counters — every
+    /// genuine ONNX pair lands in fast/precise (and therefore scored) exactly
+    /// once, and `rerank_late_window_pairs` tracks the late-window SUBSET
+    /// without ever inflating the total. Two-stage cascade, 20 long passages
+    /// (every one produces a late window), stage2_top_n = 4: front pass
+    /// (20 fast + 4 precise) plus late pass (20 fast + 4 precise) must yield
+    /// fast 40 / precise 8 / scored 48 / late-window 24 with zero error.
+    fn long_passage_with_late_hit(i: usize) -> String {
+        // >300 words with the query term planted beyond the front window so
+        // `best_late_window` always fires: 160 filler + needle + 150 filler.
+        format!("{} needle {}", "filler ".repeat(160), format!("padding{i} ").repeat(150))
+    }
+
+    #[test]
+    fn late_window_microbatch_counters_are_orthogonal() {
+        use crate::cascade::CascadeReranker;
+        crate::profiling::set_enabled(true);
+        crate::profiling::reset();
+        let passages: Vec<String> = (0..20).map(long_passage_with_late_hit).collect();
+        for p in &passages {
+            assert!(p.split_whitespace().count() > 300, "fixture passages must exceed the long-passage threshold");
+        }
+        let cascade = CascadeReranker::new(
+            std::sync::Arc::new(PositionalMock { fail: false }),
+            std::sync::Arc::new(PositionalMock { fail: false }),
+            4,
+        );
+        let exec = merge_late_window_scores_cap(&cascade, "needle", &passages, None).expect("cascade scored");
+        assert_eq!(exec.scores.len(), 20);
+        let snap = crate::profiling::snapshot();
+        assert_eq!(snap.rerank_fast_pairs, 40, "front 20 + late 20 cheap stage-1 pairs");
+        assert_eq!(snap.rerank_precise_pairs, 8, "front 4 + late 4 precise stage-2 pairs");
+        assert_eq!(snap.rerank_scored_pairs, 48, "every genuine pair counted exactly once");
+        assert_eq!(snap.rerank_late_window_pairs, 24, "the late micro-batch's inference tracked as a subset, not added again");
+        assert_eq!(
+            snap.rerank_scored_pairs,
+            snap.rerank_fast_pairs + snap.rerank_precise_pairs,
+            "the orthogonality invariant holds with zero error"
+        );
+
+        // Single-stage control: 10 long passages, only 2 carrying a late
+        // query hit — base precise 10, late micro-batch precise 2, totals
+        // precise 12 / scored 12 / late-window 2 / fast 0.
+        crate::profiling::reset();
+        let mut control: Vec<String> = (0..10).map(|i| format!("{} {}", "filler ".repeat(160), format!("padding{i} ").repeat(150))).collect();
+        for (i, p) in control.iter().enumerate() {
+            assert!(p.split_whitespace().count() > 300, "control passages must be long — row {i}");
+        }
+        control[3] = long_passage_with_late_hit(3);
+        control[7] = long_passage_with_late_hit(7);
+        let single = PositionalMock { fail: false };
+        let exec_single = merge_late_window_scores_cap(&single, "needle", &control, None).expect("single-stage scored");
+        assert_eq!(exec_single.scores.len(), 10);
+        let snap2 = crate::profiling::snapshot();
+        assert_eq!(snap2.rerank_fast_pairs, 0);
+        assert_eq!(snap2.rerank_precise_pairs, 12, "10 base + 2 late-window pairs");
+        assert_eq!(snap2.rerank_scored_pairs, 12);
+        assert_eq!(snap2.rerank_late_window_pairs, 2);
+        assert_eq!(
+            snap2.rerank_scored_pairs,
+            snap2.rerank_fast_pairs + snap2.rerank_precise_pairs,
+            "single-stage invariant: scored is exactly fast + precise"
+        );
         crate::profiling::set_enabled(false);
     }
 

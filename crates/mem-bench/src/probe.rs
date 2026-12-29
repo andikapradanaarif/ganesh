@@ -141,6 +141,7 @@ fn funnel_counts(funnel: Option<&mem_core::search::RetrievalFunnel>) -> Value {
             "hop2": f.hop2_ids.len(),
             "graph_expanded": f.graph_expanded_ids.len(),
             "l1_targeted": f.l1_targeted_ids.len(),
+            "l4_discovery_ran": f.l4_discovery_ran,
             "l4_discovered": f.l4_discovered_ids.len(),
             "l4_bridge": f.l4_bridge_ids.len(),
             "fused_pre_truncate": f.fused_pre_truncate_ids.len(),
@@ -202,8 +203,126 @@ fn print_stdout_diagnostics(q: &crate::KeyQuestion, resp: &mem_core::types::Sear
     }
 }
 
+/// Recall accounting shared between the probe loop and its regression
+/// tests: applicability denominators derive strictly from the funnel's
+/// typed execution flags — never from the presence or absence of results.
+pub(crate) struct RecallTotals {
+    pub counts: std::collections::BTreeMap<&'static str, usize>,
+    pub dense_applicable: usize,
+    pub rerank_applicable: usize,
+    pub l4_applicable: usize,
+}
+
+impl RecallTotals {
+    fn new() -> Self {
+        RecallTotals {
+            counts: [
+                "recall_at_lexical",
+                "recall_at_dense",
+                "recall_at_l4_discovered",
+                "recall_at_l4_admitted",
+                "recall_at_fused_pre_truncate",
+                "recall_at_pool",
+                "recall_at_subject_filtered",
+                "recall_at_rerank_top_k",
+                "recall_at_selected",
+                "recall_at_delivered",
+            ].into_iter().map(|k| (k, 0usize)).collect(),
+            dense_applicable: 0,
+            rerank_applicable: 0,
+            l4_applicable: 0,
+        }
+    }
+
+    /// Conditional denominators: a stage's facts count only when that stage
+    /// genuinely executed for their query. For L4 the typed discovery flag
+    /// is the truth — a round that ran and found zero bridges still ran.
+    fn observe_query(&mut self, funnel: &mem_core::search::RetrievalFunnel, fact_count: usize) {
+        if funnel.dense_ran {
+            self.dense_applicable += fact_count;
+        }
+        if funnel.rerank_ran {
+            self.rerank_applicable += fact_count;
+        }
+        if funnel.l4_discovery_ran {
+            self.l4_applicable += fact_count;
+        }
+    }
+
+    fn observe_fact_flags(&mut self, flags: &[(&'static str, bool)]) {
+        for (key, present) in flags {
+            if *present {
+                *self.counts.get_mut(key).expect("recall key") += 1;
+            }
+        }
+    }
+}
+
+pub(crate) struct FactAccount {
+    pub stage: mem_core::search::DropStage,
+    pub flags: Vec<(&'static str, bool)>,
+    pub passage_rows: Vec<Value>,
+}
+
+/// Per-fact funnel attribution across every acceptable passage: the exact
+/// presence flags the recall histogram consumes, plus the best-surviving
+/// drop stage. Extracted so the conditional-recall regression tests drive
+/// the production accounting code rather than a copy of it.
+pub(crate) fn account_fact(
+    acceptables: &[String],
+    funnel: &mem_core::search::RetrievalFunnel,
+    top_k: usize,
+    eligible: &dyn Fn(&str) -> bool,
+) -> FactAccount {
+    use mem_core::search::attribute_passage;
+    let mut any_lexical = false;
+    let mut any_dense = false;
+    let mut any_l4_discovered = false;
+    let mut any_l4_admitted = false;
+    let mut any_fused = false;
+    let mut any_pool = false;
+    let mut any_subject = false;
+    let mut any_rerank_top = false;
+    let mut any_selected = false;
+    let mut any_delivered = false;
+    let mut stages = Vec::new();
+    let mut passage_rows = Vec::new();
+    for acceptable in acceptables {
+        let attr = attribute_passage(acceptable, funnel, top_k, eligible(acceptable));
+        any_lexical |= attr.lexical_rank.is_some();
+        any_dense |= attr.dense_rank.is_some();
+        any_l4_discovered |= attr.in_l4_discovered;
+        any_l4_admitted |= attr.in_l4_bridge;
+        any_fused |= attr.fused_rank.is_some();
+        any_pool |= attr.pool_rank.is_some();
+        any_subject |= funnel.subject_filtered_ids.iter().any(|id| id == acceptable);
+        any_rerank_top |= attr.rerank_rank.is_some_and(|r| r <= top_k);
+        any_selected |= attr.selected_rank.is_some();
+        any_delivered |= attr.delivered_rank.is_some();
+        stages.push(attr.drop_stage);
+        passage_rows.push(json!(attr));
+    }
+    let stage = mem_core::search::best_fact_drop_stage(stages);
+    FactAccount {
+        stage,
+        flags: vec![
+            ("recall_at_lexical", any_lexical),
+            ("recall_at_dense", any_dense),
+            ("recall_at_l4_discovered", any_l4_discovered),
+            ("recall_at_l4_admitted", any_l4_admitted),
+            ("recall_at_fused_pre_truncate", any_fused),
+            ("recall_at_pool", any_pool),
+            ("recall_at_subject_filtered", any_subject),
+            ("recall_at_rerank_top_k", any_rerank_top),
+            ("recall_at_selected", any_selected),
+            ("recall_at_delivered", any_delivered),
+        ],
+        passage_rows,
+    }
+}
+
 pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options: &ProbeOptions) -> i32 {
-    use mem_core::search::{attribute_passage, best_fact_drop_stage, search_debug_full, RetrievalConfig, DropStage};
+    use mem_core::search::{search_debug_full, RetrievalConfig, DropStage};
     let manifest_text = std::fs::read_to_string(format!("{corpus_dir}/manifest.json")).expect("manifest");
     let manifest: Manifest = serde_json::from_str(&manifest_text).expect("parse manifest");
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -278,18 +397,7 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         DropStage::MissedRecall => "missed_recall",
         DropStage::IneligibleOrAbsent => "ineligible_or_absent",
     };
-    let mut recall_counts = std::collections::BTreeMap::from([
-        ("recall_at_lexical", 0usize),
-        ("recall_at_dense", 0usize),
-        ("recall_at_l4_discovered", 0usize),
-        ("recall_at_l4_admitted", 0usize),
-        ("recall_at_fused_pre_truncate", 0usize),
-        ("recall_at_pool", 0usize),
-        ("recall_at_subject_filtered", 0usize),
-        ("recall_at_rerank_top_k", 0usize),
-        ("recall_at_selected", 0usize),
-        ("recall_at_delivered", 0usize),
-    ]);
+    let mut totals = RecallTotals::new();
     let mut total_facts = 0usize;
     let mut answerable = 0usize;
     let mut unanswerable = 0usize;
@@ -297,13 +405,7 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
     // denominator when that stage genuinely ran for their query, so an
     // adaptive L0/L1 early exit or a skipped dense scan can never look
     // like a reranker/dense drop.
-    let mut dense_applicable_facts = 0usize;
-    let mut rerank_applicable_facts = 0usize;
-    // L4 applicability: bridge discovery only runs when the adaptive driver
-    // reaches the L4 round, so a fact only counts toward the L4 denominator
-    // when discovery actually produced candidates for its query — otherwise
-    // narrow/legacy reads would impersonate bridge-recall misses.
-    let mut l4_applicable_facts = 0usize;
+
 
     for q in &key.questions {
         if q.expected_status == "ok" { answerable += 1; } else { unanswerable += 1; }
@@ -329,68 +431,18 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         print_stdout_diagnostics(q, &resp, &dbg);
 
         let funnel = dbg.funnel.clone().unwrap_or_default();
-        if funnel.dense_ran {
-            dense_applicable_facts += q.required_facts.len();
-        }
-        if funnel.rerank_ran {
-            rerank_applicable_facts += q.required_facts.len();
-        }
-        if !funnel.l4_discovered_ids.is_empty() {
-            l4_applicable_facts += q.required_facts.len();
-        }
+        totals.observe_query(&funnel, q.required_facts.len());
         let mut fact_rows = Vec::new();
         for fact in &q.required_facts {
             total_facts += 1;
-            let mut passage_rows = Vec::new();
-            let mut stages = Vec::new();
-            let mut any_lexical = false;
-            let mut any_dense = false;
-            let mut any_l4_discovered = false;
-            let mut any_l4_admitted = false;
-            let mut any_fused = false;
-            let mut any_pool = false;
-            let mut any_subject = false;
-            let mut any_rerank_top = false;
-            let mut any_selected = false;
-            let mut any_delivered = false;
-            for acceptable in &fact.acceptable {
-                let eligible = eligibility_map.get(acceptable).copied().unwrap_or(false);
-                let attr = attribute_passage(acceptable, &funnel, top_k, eligible);
-                any_lexical |= attr.lexical_rank.is_some();
-                any_dense |= attr.dense_rank.is_some();
-                any_l4_discovered |= attr.in_l4_discovered;
-                any_l4_admitted |= attr.in_l4_bridge;
-                any_fused |= attr.fused_rank.is_some();
-                any_pool |= attr.pool_rank.is_some();
-                any_subject |= funnel.subject_filtered_ids.iter().any(|id| id == acceptable);
-                any_rerank_top |= attr.rerank_rank.is_some_and(|r| r <= top_k);
-                any_selected |= attr.selected_rank.is_some();
-                any_delivered |= attr.delivered_rank.is_some();
-                stages.push(attr.drop_stage);
-                passage_rows.push(json!(attr));
-            }
-            let fact_stage = best_fact_drop_stage(stages);
-            *drop_histogram.get_mut(stage_key(fact_stage)).expect("histogram key") += 1;
-            for (present, key) in [
-                (any_lexical, "recall_at_lexical"),
-                (any_dense, "recall_at_dense"),
-                (any_l4_discovered, "recall_at_l4_discovered"),
-                (any_l4_admitted, "recall_at_l4_admitted"),
-                (any_fused, "recall_at_fused_pre_truncate"),
-                (any_pool, "recall_at_pool"),
-                (any_subject, "recall_at_subject_filtered"),
-                (any_rerank_top, "recall_at_rerank_top_k"),
-                (any_selected, "recall_at_selected"),
-                (any_delivered, "recall_at_delivered"),
-            ] {
-                if present {
-                    *recall_counts.get_mut(key).expect("recall key") += 1;
-                }
-            }
+            let eligibility = |pid: &str| eligibility_map.get(pid).copied().unwrap_or(false);
+            let account = account_fact(&fact.acceptable, &funnel, top_k, &eligibility);
+            *drop_histogram.get_mut(stage_key(account.stage)).expect("histogram key") += 1;
+            totals.observe_fact_flags(&account.flags);
             fact_rows.push(json!({
                 "fact": fact.fact,
-                "drop_stage": fact_stage,
-                "passages": passage_rows,
+                "drop_stage": account.stage,
+                "passages": account.passage_rows,
             }));
         }
         question_rows.push(json!({
@@ -409,11 +461,11 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
     if let Some(out_path) = &options.json_out {
         let denom = total_facts.max(1) as f64;
         let mut recall_json = serde_json::Map::new();
-        for (name, count) in &recall_counts {
+        for (name, count) in &totals.counts {
             let entry = match *name {
-                "recall_at_dense" => conditional_recall_entry(*count, dense_applicable_facts, denom),
-                "recall_at_rerank_top_k" => conditional_recall_entry(*count, rerank_applicable_facts, denom),
-                "recall_at_l4_discovered" | "recall_at_l4_admitted" => conditional_recall_entry(*count, l4_applicable_facts, denom),
+                "recall_at_dense" => conditional_recall_entry(*count, totals.dense_applicable, denom),
+                "recall_at_rerank_top_k" => conditional_recall_entry(*count, totals.rerank_applicable, denom),
+                "recall_at_l4_discovered" | "recall_at_l4_admitted" => conditional_recall_entry(*count, totals.l4_applicable, denom),
                 _ => json!({"count": count, "rate": *count as f64 / denom}),
             };
             recall_json.insert(name.to_string(), entry);
@@ -507,6 +559,63 @@ mod tests {
             assert!(mem_core::profiling::enabled());
         }
         assert!(!mem_core::profiling::enabled(), "guard drop resets profiling even on scope exit");
+    }
+
+    /// F10: two queries both reach L4 — one discovers a bridge carrying
+    /// its fact, the other executes discovery and finds nothing. Because
+    /// applicability derives from `l4_discovery_ran` rather than the
+    /// discovery set being non-empty, the denominator is 2 and
+    /// rate_when_ran is 0.5 — NOT the inflated 1.0 the old
+    /// non-empty-discovered heuristic produced.
+    #[test]
+    fn l4_applicability_counts_zero_bridge_rounds_via_production_accounting() {
+        use mem_core::search::RetrievalFunnel;
+
+        let funnel_with_bridge = RetrievalFunnel {
+            l4_discovery_ran: true,
+            l4_discovered_ids: vec!["bridge-passage".to_string()],
+            l4_bridge_ids: vec!["bridge-passage".to_string()],
+            ..Default::default()
+        };
+
+        // discovery genuinely executed and found nothing — empty sets.
+        let funnel_zero_bridges = RetrievalFunnel {
+            l4_discovery_ran: true,
+            ..Default::default()
+        };
+
+        let eligible = |_pid: &str| true;
+        let mut totals = super::RecallTotals::new();
+        // Query A: one fact, acceptable passage discovered at L4.
+        totals.observe_query(&funnel_with_bridge, 1);
+        let account_a = super::account_fact(&["bridge-passage".to_string()], &funnel_with_bridge, 3, &eligible);
+        assert!(account_a.flags.iter().any(|(k, present)| *k == "recall_at_l4_discovered" && *present));
+        totals.observe_fact_flags(&account_a.flags);
+        // Query B: one fact whose acceptable passage is nowhere — L4 ran,
+        // found zero bridges, so the fact is an honest miss IN the denominator.
+        totals.observe_query(&funnel_zero_bridges, 1);
+        let account_b = super::account_fact(&["unretrieved-passage".to_string()], &funnel_zero_bridges, 3, &eligible);
+        assert!(!account_b.flags.iter().any(|(k, present)| *k == "recall_at_l4_discovered" && *present));
+        totals.observe_fact_flags(&account_b.flags);
+
+        assert_eq!(totals.l4_applicable, 2, "both facts applicable: both L4 rounds genuinely ran");
+        let discovered = totals.counts["recall_at_l4_discovered"];
+        assert_eq!(discovered, 1);
+        let entry = super::conditional_recall_entry(discovered, totals.l4_applicable, 2.0);
+        assert_eq!(entry["applicable"].as_u64(), Some(2));
+        assert!((entry["rate_when_ran"].as_f64().unwrap() - 0.5).abs() < 1e-9, "0.5 not the inflated 1.0: {entry}");
+        assert!((entry["rate"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+
+        // Control: had the zero-bridge round NOT been typed as ran (the old
+        // mis-measurement), applicability collapses to 1 and the rate lies at 1.0.
+        let funnel_not_run = RetrievalFunnel::default();
+        let mut totals_old = super::RecallTotals::new();
+        totals_old.observe_query(&funnel_with_bridge, 1);
+        totals_old.observe_fact_flags(&account_a.flags);
+        totals_old.observe_query(&funnel_not_run, 1);
+        assert_eq!(totals_old.l4_applicable, 1);
+        let entry_old = super::conditional_recall_entry(1, totals_old.l4_applicable, 2.0);
+        assert!((entry_old["rate_when_ran"].as_f64().unwrap() - 1.0).abs() < 1e-9);
     }
 
     #[test]

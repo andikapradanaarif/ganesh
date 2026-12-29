@@ -35,6 +35,9 @@ pub struct AdaptiveDriver {
     pub(crate) l4_candidates_found: usize,
     pub(crate) l4_passages_selected: usize,
     pub(crate) l4_bridge_ids: Vec<String>,
+    /// Whether the L4 discovery pass genuinely ran — set the moment
+    /// `bridge_passages` executes, independent of how many bridges it finds.
+    pub(crate) l4_discovery_ran: bool,
     /// Capture-only discovery superset: every bridge candidate before the
     /// admission cap — empty unless `capture_funnel` is on, so the hot path
     /// pays zero extra allocation.
@@ -46,7 +49,12 @@ pub struct AdaptiveDriver {
     /// Eligibility counts captured when a fetch round produced zero
     /// candidates on a non-empty eligible corpus — the empty debug then
     /// reports real counts instead of misleading zeros.
-    empty_recall_counts: Option<(usize, usize)>,
+    /// The funnel preserved from the broadest empty recall fetch — carrying
+    /// the typed dense execution truth (`ModelMismatch`, `MatrixUnavailable`,
+    /// `EmbedderUnavailable`, `QueryEmbeddingFailed`, `Executed`) rather than
+    /// a default `NotRequested` shell — or a counts-only funnel when recall
+    /// never ran at all (stopword-only queries).
+    empty_recall_funnel: Option<crate::search::RetrievalFunnel>,
     /// The exact query plan the terminating tier evaluated with — set inside
     /// `finish` so a certificate can never be computed from a stale pre-
     /// restart preparation plan. `None` until termination, reset to `None`
@@ -74,6 +82,35 @@ pub struct AdaptiveDriver {
     pub(crate) l1_non_entity_terms: std::collections::HashSet<String>,
 }
 
+/// Traced fetch for the adaptive ladder: identical retrieval, plus the
+/// empty-recall preservation channel. When the fetch comes back empty the
+/// measured funnel — real dense execution status included — becomes the
+/// ladder's empty-recall evidence, overwriting any narrower round's.
+/// A free function (not a method) so callers can pass disjoint borrows of
+/// the driver's `qvec` and `empty_recall_funnel` fields in one expression.
+#[allow(clippy::too_many_arguments)]
+fn fetch_view_traced(
+    store: &Store,
+    terms: &[String],
+    qvec: Option<&[f32]>,
+    cfg: &crate::search::RetrievalConfig,
+    projects: &[String],
+    as_of: &str,
+    query_scope: &str,
+    temporal_window: Option<&crate::temporal::TemporalWindow>,
+    query_plan: crate::search::plan::QueryPlan,
+    capture_funnel: bool,
+    empty_recall_funnel: &mut Option<crate::search::RetrievalFunnel>,
+) -> Result<Option<CorpusView>, StoreError> {
+    let mut preserved = crate::search::RetrievalFunnel::default();
+    let slot = if capture_funnel { Some(&mut preserved) } else { None };
+    let view = CorpusView::fetch_with_temporal_traced(store, terms, qvec, cfg, projects, as_of, query_scope, temporal_window, query_plan, slot)?;
+    if view.is_none() && capture_funnel {
+        *empty_recall_funnel = Some(preserved);
+    }
+    Ok(view)
+}
+
 impl AdaptiveDriver {
     pub fn new(query: &str, as_of: &str, top_k: usize, cfg: &RetrievalConfig, max_tier: ExecutionTier) -> Self {
         let mut cfg2 = cfg.clone();
@@ -97,12 +134,13 @@ impl AdaptiveDriver {
             l4_candidates_found: 0,
             l4_passages_selected: 0,
             l4_bridge_ids: Vec::new(),
+            l4_discovery_ran: false,
             l4_discovered_ids_capture: Vec::new(),
             result: None,
             result_debug: None,
             l3_debug: None,
             l1_targeted_ids_capture: Vec::new(),
-            empty_recall_counts: None,
+            empty_recall_funnel: None,
             evaluated_plan: None,
             l3_top: Vec::new(),
             l3_idf_union: 0.0,
@@ -195,13 +233,23 @@ impl AdaptiveDriver {
         self.cfg.capture_funnel.then_some(debug)
     }
 
+    /// Recall never ran at all (stopword-only terms): the empty funnel still
+    /// certifies the real eligible corpus — zero counts would impersonate
+    /// an empty store — while `DenseExecution::NotRequested` stays honest
+    /// because the dense scan genuinely never executed. (See
+    /// `fetch_view_traced` for the measured-empty path, where recall DID run.)
     fn capture_empty_recall_counts(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) {
         if !self.cfg.capture_funnel {
             return;
         }
         if let Ok(eligible) = eligible_revisions(store, projects, as_of, query_scope) {
             let passages = crate::search::recall::eligible_passage_count(store, &eligible).unwrap_or(0);
-            self.empty_recall_counts = Some((eligible.len(), passages));
+            let f = crate::search::RetrievalFunnel {
+                eligible_revisions: eligible.len(),
+                eligible_passages: passages,
+                ..Default::default()
+            };
+            self.empty_recall_funnel = Some(f);
         }
     }
 
@@ -245,9 +293,8 @@ impl AdaptiveDriver {
             intent_weights: empty_plan.intent_weights,
             funnel: Some(crate::search::RetrievalFunnel::default()),
         };
-        if let (Some((revs, passages)), Some(f)) = (self.empty_recall_counts, debug.funnel.as_mut()) {
-            f.eligible_revisions = revs;
-            f.eligible_passages = passages;
+        if let Some(preserved) = &self.empty_recall_funnel {
+            debug.funnel = Some(preserved.clone());
         }
         debug
     }
@@ -275,6 +322,7 @@ impl AdaptiveDriver {
                 f.l1_targeted_ids = self.l1_targeted_ids_capture.clone();
                 f.l4_bridge_ids = self.l4_bridge_ids.clone();
                 f.l4_discovered_ids = self.l4_discovered_ids_capture.clone();
+                f.l4_discovery_ran = self.l4_discovery_ran;
             }
             self.result_debug = Some(debug);
         }
@@ -324,10 +372,7 @@ impl AdaptiveDriver {
                 };
                 // qvec = None: the dense scan inside fetch is skipped entirely,
                 // so L0/L1 pay zero embedding scan cost.
-                let view = CorpusView::fetch_with_temporal(store, &terms, None, &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
-                if view.is_none() {
-                    self.capture_empty_recall_counts(store, projects, as_of, query_scope);
-                }
+                let view = fetch_view_traced(store, &terms, None, &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, self.cfg.capture_funnel, &mut self.empty_recall_funnel)?;
                 self.lexical_view = view;
                 Ok(())
             }
@@ -404,17 +449,24 @@ impl AdaptiveDriver {
                 } else {
                     None
                 };
-                let view = CorpusView::fetch_with_temporal(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
+                let view = fetch_view_traced(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, self.cfg.capture_funnel, &mut self.empty_recall_funnel)?;
                 self.hybrid_view = view;
                 // Hybrid rounds always intend dense recall when the embedder
                 // is available: a missing embedding here is a genuine
                 // inference failure, not an intentional lexical-only scan.
+                // The upgrade applies to the non-empty view's funnel AND the
+                // preserved empty-recall funnel alike.
                 if self.qvec.is_none() && crate::embed::available() {
                     if let Some(v) = self.hybrid_view.as_mut() {
                         if let Some(f) = v.funnel.as_mut() {
                             if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
                                 f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
                             }
+                        }
+                    }
+                    if let Some(f) = self.empty_recall_funnel.as_mut() {
+                        if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                            f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
                         }
                     }
                 }
@@ -460,9 +512,7 @@ impl AdaptiveDriver {
                             self.hybrid_view = Some(built);
                         }
                     }
-                    if self.hybrid_view.is_none() {
-                        self.capture_empty_recall_counts(store, projects, as_of, query_scope);
-                    }
+
                 }
                 // L1 targeted hits join the hybrid pool (spec 2.3), even
                 // when the lexical pool was empty and they never merged.
@@ -498,6 +548,10 @@ impl AdaptiveDriver {
                     return Ok(());
                 }
                 let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref())?;
+                // The discovery pass RAN — even when it returns zero bridges.
+                // That distinction is the conditional-recall denominator:
+                // "ran, found nothing" is evidence; "never ran" is not.
+                self.l4_discovery_ran = true;
                 self.l4_candidates_found = bridges.len();
                 // Discovery-vs-admission attribution (capture-only): every
                 // discovered bridge is remembered before the cap so the
