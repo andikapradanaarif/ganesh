@@ -317,46 +317,59 @@ impl CorpusView {
 
         // ---- dense recall: cosine over eligible embeddings only ----
         let mut dense_order: Vec<String> = Vec::new();
-        if crate::embed::available() {
+        // Typed execution truth at the scan boundary: the funnel must
+        // distinguish an intentionally skipped scan (no embedding requested)
+        // from a skipped scan caused by a vector-space mismatch or a missing
+        // matrix — all three produce empty dense_ids but only the first is
+        // by design. `dense_ran` reports exactly `Executed` now: a mismatched
+        // store never scanned anything, so it must not look like it did.
+        let mut dense_execution = crate::search::funnel::DenseExecution::NotRequested;
+        if !crate::embed::available() {
+            dense_execution = crate::search::funnel::DenseExecution::EmbedderUnavailable;
+        } else if let Some(qvec) = qvec {
             // Dense recall uses the RAW query embedded by the caller BEFORE
             // the store lock is taken: bge-small expects natural text with
             // question structure and word order intact, matching how passages
             // are embedded. Stemmed/alphabetized term-soup destroys both.
-            if let Some(qvec) = qvec {
-                // Generation-keyed dense matrix cache (issue #228): the flat
-                // vectors are scanned slice-wise with zero per-row heap
-                // allocation. Row order is the SQLite scan order the uncached
-                // path used, so the stable sort below breaks ties identically.
-                // Score by matrix row index first: cloning every passage id at
-                // 50k rows was pure allocation waste. The stable descending
-                // sort preserves scan order for ties exactly as the pre-change
-                // implementation did, and ids are cloned only for the final
-                // candidate-limit winners.
-                let dense_timer = crate::profiling::timer(crate::profiling::Stage::DenseScan);
-                let matrix = store.dense_matrix();
-                if let Some(m) = matrix.as_ref() {
-                    let mut scored: Vec<(f32, usize)> = Vec::new();
-                    for (row_index, (_pid, rev, start, len)) in m.rows.iter().enumerate() {
-                        if !eligible_revs.contains_key(rev) {
-                            continue;
-                        }
-                        let slice = &m.flat[*start..*start + *len];
-                        scored.push((crate::embed::dot(qvec, slice), row_index));
+            // Generation-keyed dense matrix cache (issue #228): the flat
+            // vectors are scanned slice-wise with zero per-row heap
+            // allocation. Row order is the SQLite scan order the uncached
+            // path used, so the stable sort below breaks ties identically.
+            // Score by matrix row index first: cloning every passage id at
+            // 50k rows was pure allocation waste. The stable descending
+            // sort preserves scan order for ties exactly as the pre-change
+            // implementation did, and ids are cloned only for the final
+            // candidate-limit winners.
+            let dense_timer = crate::profiling::timer(crate::profiling::Stage::DenseScan);
+            let matrix = store.dense_matrix();
+            if let Some(m) = matrix.as_ref() {
+                let mut scored: Vec<(f32, usize)> = Vec::new();
+                for (row_index, (_pid, rev, start, len)) in m.rows.iter().enumerate() {
+                    if !eligible_revs.contains_key(rev) {
+                        continue;
                     }
-                    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                    dense_order = scored
-                        .into_iter()
-                        .take(cfg.candidate_limit)
-                        .map(|(_, row_index)| m.rows[row_index].0.clone())
-                        .collect();
+                    let slice = &m.flat[*start..*start + *len];
+                    scored.push((crate::embed::dot(qvec, slice), row_index));
                 }
-                drop(dense_timer);
+                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                dense_order = scored
+                    .into_iter()
+                    .take(cfg.candidate_limit)
+                    .map(|(_, row_index)| m.rows[row_index].0.clone())
+                    .collect();
+                dense_execution = crate::search::funnel::DenseExecution::Executed;
+            } else if !store.embedding_space_matches_active() {
+                dense_execution = crate::search::funnel::DenseExecution::ModelMismatch;
+            } else {
+                dense_execution = crate::search::funnel::DenseExecution::MatrixUnavailable;
             }
+            drop(dense_timer);
         }
 
         if let Some(f) = funnel.as_mut() {
             f.dense_ids = dense_order.clone();
-            f.dense_ran = crate::embed::available() && qvec.is_some();
+            f.dense_execution = dense_execution;
+            f.dense_ran = dense_execution == crate::search::funnel::DenseExecution::Executed;
         }
 
         drop(recall_timer);
@@ -368,12 +381,14 @@ impl CorpusView {
             f.eligible_passages = eligible_passage_count(store, &eligible_revs)?;
         }
 
-        // Graph expansion timing only exists when at least one expansion arm
-        // is configured — starting the timer unconditionally would report a
-        // zero-work stage on every legacy narrow read.
-        let graph_expansion_configured = mem_brand::env_var("HOP2").ok().as_deref() == Some("1")
-            || mem_brand::env_var("ENTITY_GRAPH").ok().as_deref() == Some("1");
-        let graph_expand_timer = if graph_expansion_configured {
+        // Graph expansion timing only exists when expansion genuinely runs —
+        // starting the timer unconditionally would report a zero-work stage
+        // on every legacy narrow read. Both feature env vars are resolved
+        // exactly once here and shared by the timer guard and the expansion
+        // arms below: no duplicate `format!` allocation on the hot path.
+        let hop2_enabled = mem_brand::env_var("HOP2").ok().as_deref() == Some("1");
+        let graph_enabled = mem_brand::env_var("ENTITY_GRAPH").ok().as_deref() == Some("1");
+        let graph_expand_timer = if (hop2_enabled || graph_enabled) && cfg.top_k > 3 && !bm25_hits.is_empty() {
             crate::profiling::timer(crate::profiling::Stage::GraphExpand)
         } else {
             None
@@ -392,7 +407,6 @@ impl CorpusView {
         // (wh-form past-tense aggregation queries die in retrieval/acceptance
         // before expansion can matter), so the expansion pass is opt-in via
         // MEM_HOP2=1 rather than default: no recall lift, real latency cost.
-        let hop2_enabled = mem_brand::env_var("HOP2").ok().as_deref() == Some("1");
         if hop2_enabled && cfg.top_k > 3 && !bm25_hits.is_empty() {
             let top3: Vec<String> = bm25_hits.iter().take(3).map(|(p, _)| p.clone()).collect();
             let mut entity_terms: Vec<String> = Vec::new();
@@ -463,7 +477,6 @@ impl CorpusView {
         // Env-gated off pending dev measurement (borrow-3 acceptance rule:
         // default-on only if multi-hop/multi-session recall improves without
         // hurting single-hop, cat-5 abstention, or latency).
-        let graph_enabled = mem_brand::env_var("ENTITY_GRAPH").ok().as_deref() == Some("1");
         if graph_enabled && cfg.top_k > 3 && !bm25_hits.is_empty() {
             // Seed entities come from hop-1 top passages only: the raw query
             // string is not in scope here (fetch sees stemmed terms), and

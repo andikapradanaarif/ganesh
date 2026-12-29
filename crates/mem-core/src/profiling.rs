@@ -38,7 +38,14 @@ pub struct ProfileSnapshot {
     /// of acceptance on strict reads and is also reported separately in
     /// `qa_verify_ms`, so the two fields are intentionally not additive.
     pub acceptance_ms: f64,
+    /// Total genuine inference pairs across every rerank stage — fast cascade
+    /// stage-1 pairs, precise cross-encoder pairs, and late-window pairs.
+    /// Synthetic backfill rows are NEVER inference and stay excluded.
     pub rerank_scored_pairs: u64,
+    pub rerank_fast_pairs: u64,
+    pub rerank_precise_pairs: u64,
+    pub rerank_late_window_pairs: u64,
+    pub rerank_backfill_rows: u64,
     pub qa_windows_scored: u64,
 }
 
@@ -88,6 +95,10 @@ thread_local! {
     static SELECTION_MS: Cell<f64> = const { Cell::new(0.0) };
     static ACCEPTANCE_MS: Cell<f64> = const { Cell::new(0.0) };
     static RERANK_SCORED_PAIRS: Cell<u64> = const { Cell::new(0) };
+    static RERANK_FAST_PAIRS: Cell<u64> = const { Cell::new(0) };
+    static RERANK_PRECISE_PAIRS: Cell<u64> = const { Cell::new(0) };
+    static RERANK_LATE_WINDOW_PAIRS: Cell<u64> = const { Cell::new(0) };
+    static RERANK_BACKFILL_ROWS: Cell<u64> = const { Cell::new(0) };
     static QA_WINDOWS_SCORED: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -125,6 +136,10 @@ pub fn reset() {
     SELECTION_MS.with(|c| c.set(0.0));
     ACCEPTANCE_MS.with(|c| c.set(0.0));
     RERANK_SCORED_PAIRS.with(|c| c.set(0));
+    RERANK_FAST_PAIRS.with(|c| c.set(0));
+    RERANK_PRECISE_PAIRS.with(|c| c.set(0));
+    RERANK_LATE_WINDOW_PAIRS.with(|c| c.set(0));
+    RERANK_BACKFILL_ROWS.with(|c| c.set(0));
     QA_WINDOWS_SCORED.with(|c| c.set(0));
 }
 
@@ -155,6 +170,10 @@ pub fn snapshot() -> ProfileSnapshot {
         selection_ms: SELECTION_MS.with(Cell::get),
         acceptance_ms: ACCEPTANCE_MS.with(Cell::get),
         rerank_scored_pairs: RERANK_SCORED_PAIRS.with(Cell::get),
+        rerank_fast_pairs: RERANK_FAST_PAIRS.with(Cell::get),
+        rerank_precise_pairs: RERANK_PRECISE_PAIRS.with(Cell::get),
+        rerank_late_window_pairs: RERANK_LATE_WINDOW_PAIRS.with(Cell::get),
+        rerank_backfill_rows: RERANK_BACKFILL_ROWS.with(Cell::get),
         qa_windows_scored: QA_WINDOWS_SCORED.with(Cell::get),
     }
 }
@@ -244,6 +263,20 @@ pub fn record_embed_doc_batch(texts: usize) {
 pub fn record_rerank_scored_pairs(pairs: usize) {
     if enabled() {
         RERANK_SCORED_PAIRS.with(|c| c.set(c.get() + pairs as u64));
+    }
+}
+
+/// Record one execution boundary: fast/precise/late-window inference pairs
+/// plus synthetic backfill rows, each in its own counter; the aggregate
+/// `rerank_scored_pairs` gains exactly the genuine inference pairs
+/// (`fast + precise + late`) so it stays an honest cost measure.
+pub fn record_rerank_execution(fast_pairs: usize, precise_pairs: usize, late_window_pairs: usize, backfill_rows: usize) {
+    if enabled() {
+        RERANK_FAST_PAIRS.with(|c| c.set(c.get() + fast_pairs as u64));
+        RERANK_PRECISE_PAIRS.with(|c| c.set(c.get() + precise_pairs as u64));
+        RERANK_LATE_WINDOW_PAIRS.with(|c| c.set(c.get() + late_window_pairs as u64));
+        RERANK_BACKFILL_ROWS.with(|c| c.set(c.get() + backfill_rows as u64));
+        RERANK_SCORED_PAIRS.with(|c| c.set(c.get() + (fast_pairs + precise_pairs + late_window_pairs) as u64));
     }
 }
 

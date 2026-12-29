@@ -55,6 +55,24 @@ impl mem_core::models::Reranker for CascadeMockReranker {
     fn identity(&self) -> String {
         "cascade-mock-v1".to_string()
     }
+
+    /// The mock scripts the exact production cascade composition, so its
+    /// execution metadata must declare it just as faithfully: rows inside
+    /// the precise window are genuine logits, everything beyond it is the
+    /// synthetic floor — and the window certificate exists exactly when
+    /// rows were actually floored, never inferred from batch shape alone.
+    fn score_batch_traced(&self, query: &str, passages: &[String]) -> Option<mem_core::models::RerankExecution> {
+        let scores = self.score_batch(query, passages)?;
+        let precise_n = std::env::var("MEM_WIDE_PRECISE_RERANK_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(12);
+        let score_n = passages.len().min(precise_n);
+        Some(mem_core::models::RerankExecution {
+            scores,
+            fast_pairs: 0,
+            precise_pairs: score_n,
+            backfill_rows: passages.len() - score_n,
+            wide_precise_window: (score_n < passages.len()).then_some(precise_n),
+        })
+    }
 }
 
 /// Dense-disabled embedder: installed strictly AFTER the final rebuild so

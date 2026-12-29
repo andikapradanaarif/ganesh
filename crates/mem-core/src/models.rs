@@ -46,10 +46,36 @@ pub trait Embedder: Send + Sync {
     }
 }
 
+/// Execution metadata of one rerank scoring call — observational only, never
+/// feeds back into scoring. `fast_pairs` counts cheap first-stage cascade
+/// inference, `precise_pairs` counts genuine cross-encoder forward passes,
+/// `backfill_rows` counts rows whose returned score is a synthetic floor
+/// value rather than model output, and `wide_precise_window` certifies the
+/// precise window only when the wide cascade genuinely floored rows. The sum
+/// `fast_pairs + precise_pairs` is the honest inference cost of the call.
+#[derive(Debug, Clone, Default)]
+pub struct RerankExecution {
+    pub scores: Vec<f32>,
+    pub fast_pairs: usize,
+    pub precise_pairs: usize,
+    pub backfill_rows: usize,
+    pub wide_precise_window: Option<usize>,
+}
+
 /// Cross-encoder reranker: one relevance score per (query, passage) pair.
 pub trait Reranker: Send + Sync {
     /// Batch scoring, or None when the backend is unavailable.
     fn score_batch(&self, query: &str, passages: &[String]) -> Option<Vec<f32>>;
+    /// Traced batch scoring with execution metadata. The default
+    /// implementation treats every row as precisely scored — exactly what a
+    /// plain exact backend does — so existing mock and remote backends need
+    /// no changes; cascade backends override this to report their real
+    /// stage split.
+    fn score_batch_traced(&self, query: &str, passages: &[String]) -> Option<RerankExecution> {
+        let scores = self.score_batch(query, passages)?;
+        let n = scores.len();
+        Some(RerankExecution { scores, fast_pairs: 0, precise_pairs: n, backfill_rows: 0, wide_precise_window: None })
+    }
     /// Stable backend identity for report certification — the status line must
     /// never certify a local artifact while inference routes elsewhere.
     fn identity(&self) -> String;

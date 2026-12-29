@@ -160,8 +160,14 @@ fn load_parallel() -> Option<ParallelLocalReranker> {
 
 impl crate::models::Reranker for ParallelLocalReranker {
     fn score_batch(&self, question: &str, passages: &[String]) -> Option<Vec<f32>> {
+        crate::models::Reranker::score_batch_traced(self, question, passages).map(|exec| exec.scores)
+    }
+
+    fn score_batch_traced(&self, question: &str, passages: &[String]) -> Option<crate::models::RerankExecution> {
         if passages.len() <= 8 || self.workers.len() == 1 {
-            return self.workers.first()?.score_batch(question, passages);
+            let scores = self.workers.first()?.score_batch(question, passages)?;
+            let n = scores.len();
+            return Some(crate::models::RerankExecution { scores, fast_pairs: 0, precise_pairs: n, backfill_rows: 0, wide_precise_window: None });
         }
         // Wide retrieval already has a deterministic lexical/dense RRF first
         // stage. Profiling showed precise MiniLM rescoring dominates wall time
@@ -229,7 +235,17 @@ impl crate::models::Reranker for ParallelLocalReranker {
                     *val = floor - (offset + 1) as f32 * 1e-4;
                 }
             }
-            Some(out)
+            // Execution truth at the boundary: the first score_n rows carry
+            // genuine MiniLM logits, the remainder is the synthetic floor —
+            // and the precise-window certificate exists exactly when rows
+            // were actually floored, never inferred from batch shape alone.
+            Some(crate::models::RerankExecution {
+                scores: out,
+                fast_pairs: 0,
+                precise_pairs: score_n,
+                backfill_rows: passages.len() - score_n,
+                wide_precise_window: (score_n < passages.len()).then_some(precise_n),
+            })
         })
     }
 
@@ -580,11 +596,20 @@ fn best_late_window(question: &str, passage: &str) -> Option<String> {
     })
 }
 
+#[cfg(test)]
 fn merge_late_window_scores(
     backend: &dyn crate::models::Reranker,
     question: &str,
     passages: &[String],
 ) -> Option<Vec<f32>> {
+    merge_late_window_scores_traced(backend, question, passages).map(|exec| exec.scores)
+}
+
+fn merge_late_window_scores_traced(
+    backend: &dyn crate::models::Reranker,
+    question: &str,
+    passages: &[String],
+) -> Option<crate::models::RerankExecution> {
     merge_late_window_scores_cap(backend, question, passages, None)
 }
 
@@ -593,17 +618,19 @@ fn merge_late_window_scores_cap(
     question: &str,
     passages: &[String],
     late_window_cap: Option<usize>,
-) -> Option<Vec<f32>> {
+) -> Option<crate::models::RerankExecution> {
     crate::profiling::record_rerank_batch(passages.len());
     // First score the exact original batch. Short passages therefore retain
     // bit-identical batch composition, padding and backend behavior; long
     // passages retain the frozen front-truncated baseline score as window 0.
     let base_timer = crate::profiling::timer(crate::profiling::Stage::RerankBase);
-    let mut out = backend.score_batch(question, passages)?;
+    let mut exec = backend.score_batch_traced(question, passages)?;
     drop(base_timer);
-    let base_pairs = late_window_cap.map(|cap| passages.len().min(cap)).unwrap_or(passages.len());
-    crate::profiling::record_rerank_scored_pairs(base_pairs);
+    // Execution-truth counters: the backend reports how many pairs were
+    // genuinely inferred per stage and how many rows are synthetic backfill.
+    crate::profiling::record_rerank_execution(exec.fast_pairs, exec.precise_pairs, 0, exec.backfill_rows);
     let late_timer = crate::profiling::timer(crate::profiling::Stage::RerankLateWindow);
+    let out = &mut exec.scores;
     let mut late_passages = Vec::new();
     let mut late_positions = Vec::new();
     for (idx, passage) in passages.iter().enumerate() {
@@ -635,29 +662,35 @@ fn merge_late_window_scores_cap(
         late_passages = kept_passages;
     }
     if late_passages.is_empty() {
-        return Some(out);
+        return Some(exec);
     }
     // Long-passage windows are a trailing micro-batch, never mixed into the
     // original short-passage batch where padding composition could perturb
     // frozen INT8 scores.
     let late = backend.score_batch(question, &late_passages)?;
-    crate::profiling::record_rerank_scored_pairs(late_passages.len());
+    crate::profiling::record_rerank_execution(0, 0, late_passages.len(), 0);
     for (pos, score) in late_positions.into_iter().zip(late) {
         if score > out[pos] {
             out[pos] = score;
         }
     }
     drop(late_timer);
-    Some(out)
+    Some(exec)
 }
 
 /// Score a batch of (question, passage) pairs sharing one question in a
 /// single padded forward pass. None when the model is unavailable.
 pub fn score_batch(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    score_batch_traced(question, passages).map(|exec| exec.scores)
+}
+
+/// Crate-internal traced twin of `score_batch`: identical scoring, plus the
+/// execution metadata the funnel certifies.
+pub(crate) fn score_batch_traced(question: &str, passages: &[String]) -> Option<crate::models::RerankExecution> {
     if let Some(backend) = crate::models::reranker_override() {
-        return merge_late_window_scores(backend.as_ref(), question, passages);
+        return merge_late_window_scores_traced(backend.as_ref(), question, passages);
     }
-    merge_late_window_scores(MODEL.get_or_init(load).as_ref()?, question, passages)
+    merge_late_window_scores_traced(MODEL.get_or_init(load).as_ref()?, question, passages)
 }
 
 /// Initialize the wide backend outside a measured query path. Server startup
@@ -669,31 +702,26 @@ pub fn prewarm_wide() {
     }
 }
 
-/// Whether the wide parallel cascade actually drives a batch of this size:
-/// the precise-window certification is only meaningful when scoring fans out
-/// across the prewarmed worker sessions. Override backends and small batches
-/// keep the exact single-session path where every candidate is precisely
-/// scored, so no backfill stranding can exist there. Exposed crate-wide for
-/// funnel attribution; never consulted on the frozen narrow path.
-pub(crate) fn wide_cascade_active(batch_len: usize) -> bool {
-    crate::models::reranker_override().is_none()
-        && batch_len > 8
-        && PARALLEL_MODEL.get_or_init(load_parallel).is_some()
-}
-
 /// Wide-retrieval scoring entry point. It is intentionally separate from
 /// `score_batch` so the frozen top_k = 3 path cannot accidentally acquire
 /// parallel scheduling or any future wide-pool latency heuristic.
 pub fn score_batch_wide(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    score_batch_wide_traced(question, passages).map(|exec| exec.scores)
+}
+
+/// Crate-internal traced twin of `score_batch_wide`: the wide cascade's
+/// precise window and backfill split arrive as execution metadata rather
+/// than being inferred from batch shape downstream.
+pub(crate) fn score_batch_wide_traced(question: &str, passages: &[String]) -> Option<crate::models::RerankExecution> {
     if let Some(backend) = crate::models::reranker_override() {
-        return merge_late_window_scores(backend.as_ref(), question, passages);
+        return merge_late_window_scores_traced(backend.as_ref(), question, passages);
     }
     if passages.len() > 8 {
         if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
             return merge_late_window_scores_cap(backend, question, passages, Some(wide_precise_rerank_n()));
         }
     }
-    score_batch(question, passages)
+    score_batch_traced(question, passages)
 }
 
 /// Small-batch exact parallel scoring for adaptive bridge rescoring: fans
@@ -702,22 +730,29 @@ pub fn score_batch_wide(question: &str, passages: &[String]) -> Option<Vec<f32>>
 /// to the single-session exact scorer. Never used by any frozen path —
 /// narrow and legacy reads keep their exact historical batch composition.
 pub fn score_batch_parallel_small(question: &str, passages: &[String]) -> Option<Vec<f32>> {
+    score_batch_parallel_small_traced(question, passages).map(|exec| exec.scores)
+}
+
+/// Crate-internal traced twin of `score_batch_parallel_small`: exact scoring
+/// always reports every row as precisely inferred — there is no cascade
+/// truncation on this path, so the window certificate is always absent.
+pub(crate) fn score_batch_parallel_small_traced(question: &str, passages: &[String]) -> Option<crate::models::RerankExecution> {
     if passages.is_empty() {
-        return Some(Vec::new());
+        return Some(crate::models::RerankExecution::default());
     }
     // H7: the adaptive path must preserve the exact same late-window rescue
     // semantics as the legacy pipeline — a long passage whose answer sits
     // in the trailing window receives the identical merged score in both,
     // or adaptive and legacy rankings diverge on the same evidence.
     if let Some(backend) = crate::models::reranker_override() {
-        return merge_late_window_scores(backend.as_ref(), question, passages);
+        return merge_late_window_scores_traced(backend.as_ref(), question, passages);
     }
     if passages.len() >= 2 {
         if let Some(backend) = PARALLEL_MODEL.get_or_init(load_parallel).as_ref() {
-            return merge_late_window_scores(&ExactParallelAdapter(backend), question, passages);
+            return merge_late_window_scores_traced(&ExactParallelAdapter(backend), question, passages);
         }
     }
-    merge_late_window_scores(MODEL.get_or_init(load).as_ref()?, question, passages)
+    merge_late_window_scores_traced(MODEL.get_or_init(load).as_ref()?, question, passages)
 }
 
 /// H7 adapter: `merge_late_window_scores` drives its backend through the
@@ -1070,6 +1105,117 @@ mod tests {
         let backend = FrontOnlyReranker;
         let passages = vec!["short needle answer".to_string()];
         assert_eq!(merge_late_window_scores(&backend, "needle", &passages).unwrap(), vec![10.0]);
+    }
+
+    /// F5: execution-truth counters at the merge boundary — a two-stage
+    /// cascade scoring 20 passages with stage2_top_n = 4 must account 20 fast
+    /// pairs, 4 precise pairs, 24 total inference pairs and 16 synthetic
+    /// backfill rows; a stage-1 failure degrades to precise-only scoring with
+    /// zero fast pairs and zero backfill.
+    struct PositionalMock {
+        fail: bool,
+    }
+    impl crate::models::Reranker for PositionalMock {
+        fn score_batch(&self, _q: &str, passages: &[String]) -> Option<Vec<f32>> {
+            if self.fail {
+                return None;
+            }
+            Some((0..passages.len()).map(|i| 10.0 - i as f32 * 0.1).collect())
+        }
+        fn identity(&self) -> String {
+            "positional-mock".into()
+        }
+    }
+
+    #[test]
+    fn cascade_execution_counters_at_merge_boundary() {
+        use crate::cascade::CascadeReranker;
+        crate::profiling::set_enabled(true);
+        crate::profiling::reset();
+        let passages: Vec<String> = (0..20).map(|i| format!("short neutral passage number {i}")).collect();
+        let cascade = CascadeReranker::new(
+            std::sync::Arc::new(PositionalMock { fail: false }),
+            std::sync::Arc::new(PositionalMock { fail: false }),
+            4,
+        );
+        let exec = merge_late_window_scores_cap(&cascade, "q", &passages, None).expect("cascade scored");
+        assert_eq!(exec.scores.len(), 20);
+        assert_eq!(exec.fast_pairs, 20);
+        assert_eq!(exec.precise_pairs, 4);
+        assert_eq!(exec.backfill_rows, 16);
+        assert_eq!(exec.wide_precise_window, None);
+        let snap = crate::profiling::snapshot();
+        assert_eq!(snap.rerank_fast_pairs, 20, "stage 1 scored the full pool cheaply");
+        assert_eq!(snap.rerank_precise_pairs, 4, "stage 2 rescored only the top rows");
+        assert_eq!(snap.rerank_backfill_rows, 16, "the remainder is synthetic floor");
+        assert_eq!(snap.rerank_scored_pairs, 24, "total inference pairs = fast + precise");
+        // Stage-1 failure fallback: precise-only, no fast pairs, no backfill.
+        crate::profiling::reset();
+        let fallback = CascadeReranker::new(
+            std::sync::Arc::new(PositionalMock { fail: true }),
+            std::sync::Arc::new(PositionalMock { fail: false }),
+            4,
+        );
+        let exec2 = merge_late_window_scores_cap(&fallback, "q", &passages, None).expect("fallback scored");
+        assert_eq!(exec2.fast_pairs, 0);
+        assert_eq!(exec2.precise_pairs, 20);
+        assert_eq!(exec2.backfill_rows, 0);
+        let snap2 = crate::profiling::snapshot();
+        assert_eq!(snap2.rerank_fast_pairs, 0);
+        assert_eq!(snap2.rerank_precise_pairs, 20);
+        assert_eq!(snap2.rerank_scored_pairs, 20);
+        assert_eq!(snap2.rerank_backfill_rows, 0);
+        crate::profiling::set_enabled(false);
+    }
+
+    /// F3 matrix: execution truth at the wide-cascade boundary with the real
+    /// certified artifact. Skips cleanly when the weights are absent (plain
+    /// CI); the certified gate exercises it fully.
+    fn build_parallel_for_test(worker_count: usize) -> Option<ParallelLocalReranker> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/reranker-model").to_string();
+        if !std::path::Path::new(&format!("{dir}/model-int8.onnx")).exists() {
+            return None;
+        }
+        let manifest = load_reranker_manifest_or_log(&dir)?;
+        let external_files = verify_reranker_external_or_log(&dir, &manifest)?;
+        let artifact_hash = artifact_hash_for_dir_with_external(&dir, &manifest, &external_files);
+        let mut workers = Vec::new();
+        for _ in 0..worker_count {
+            workers.push(Arc::new(load_reranker_session(&dir, 1, manifest.clone(), artifact_hash.clone())?));
+        }
+        Some(ParallelLocalReranker { workers })
+    }
+
+    #[test]
+    fn parallel_traced_execution_matrix() {
+        let precise_n = wide_precise_rerank_n();
+        let passages20: Vec<String> = (0..20).map(|i| format!("neutral calibration passage number {i} about everyday topics")).collect();
+        if let Some(par2) = build_parallel_for_test(2) {
+            // workers = 2, 20 candidates: the cascade floors rows past the
+            // precise window and certifies it.
+            let exec = crate::models::Reranker::score_batch_traced(&par2, "neutral question", &passages20).expect("traced");
+            let score_n = 20.min(precise_n);
+            assert_eq!(exec.fast_pairs, 0);
+            assert_eq!(exec.precise_pairs, score_n);
+            assert_eq!(exec.backfill_rows, 20 - score_n);
+            assert_eq!(exec.wide_precise_window, if score_n < 20 { Some(precise_n) } else { None });
+            assert_eq!(exec.scores.len(), 20);
+            // workers = 2, 9 candidates: below the precise window, every row
+            // is genuinely scored — no backfill, no certificate.
+            let exec9 = crate::models::Reranker::score_batch_traced(&par2, "neutral question", &passages20[..9]).expect("traced");
+            assert_eq!(exec9.precise_pairs, 9);
+            assert_eq!(exec9.backfill_rows, 0);
+            assert_eq!(exec9.wide_precise_window, None);
+        }
+        if let Some(par1) = build_parallel_for_test(1) {
+            // workers = 1, 20 candidates: the single-worker path is exact —
+            // every row precise, zero backfill, no window certificate, and
+            // therefore (via the funnel's None window) zero stranded rows.
+            let exec = crate::models::Reranker::score_batch_traced(&par1, "neutral question", &passages20).expect("traced");
+            assert_eq!(exec.precise_pairs, 20);
+            assert_eq!(exec.backfill_rows, 0);
+            assert_eq!(exec.wide_precise_window, None);
+        }
     }
 
     #[test]

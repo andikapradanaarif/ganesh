@@ -14,7 +14,10 @@ echo "==> cargo build --release --workspace"
 cargo build --release --workspace
 
 echo "==> verify-models checksum gate"
-target/release/mem-bench verify-models --manifest .github/certified-models.json
+# --require-all-roles: a partial manifest silently certifies a degraded
+# pipeline. The receipt is tee'd into the report directory so the workflow
+# publishes it alongside the probe evidence.
+target/release/mem-bench verify-models --manifest .github/certified-models.json --require-all-roles | tee "$OUT_DIR/verify-models.json"
 
 export MEM_REQUIRE_EMBEDDER=1
 export MEM_REQUIRE_RERANKER=1
@@ -55,16 +58,30 @@ target/release/mem-bench model-probe > "$OUT_DIR/model-probe.json"
 python3 -c "
 import json, sys
 d = json.load(open('$OUT_DIR/model-probe.json'))
+manifest = json.load(open('.github/certified-models.json'))
 ok = d.get('status') == 'ok'
 rr = d.get('reranker', {}).get('available') is True
 qa = d.get('qa_verifier', {}).get('available') is True
 rss = (d.get('process', {}).get('peak_rss_kib') or 0) > 0
+# Runtime identity pinning: the probe's measured bundle hash must match the
+# manifest pin EXACTLY for every role — any uncertified mem_model.json or
+# inference-affecting env override (MEM_RERANK_PASSAGE_TOKENS,
+# MEM_QA_UNANSWERABLE_THRESHOLD, MEM_EMBED_QUERY_PREFIX, ...) changes the
+# effective configuration and therefore the runtime hash, failing loudly.
+hash_failures = []
+for role, probe_key in [('embedder', 'embedder'), ('reranker', 'reranker'), ('qa_verifier', 'qa_verifier')]:
+    pin = manifest.get('models', {}).get(role, {}).get('expected_runtime_hash')
+    actual = d.get(probe_key, {}).get('bundle_hash')
+    if pin and actual != pin:
+        hash_failures.append('%s: runtime hash %r != certified pin %r' % (role, actual, pin))
+for f in hash_failures:
+    print('model-probe: HASH MISMATCH', f)
 st = d.get('status')
 rssv = d.get('process', {}).get('peak_rss_kib')
 print('model-probe: status=%r reranker_available=%s qa_available=%s peak_rss=%s' % (st, rr, qa, rssv))
-sys.exit(0 if (ok and rr and qa and rss) else 1)
+sys.exit(0 if (ok and rr and qa and rss and not hash_failures) else 1)
 " || {
-  echo "FATAL: model-probe certification incomplete — need status ok + reranker + qa_verifier + positive peak RSS"
+  echo "FATAL: model-probe certification incomplete — need status ok + reranker + qa_verifier + positive peak RSS + runtime hashes matching the certified pins"
   exit 1
 }
 

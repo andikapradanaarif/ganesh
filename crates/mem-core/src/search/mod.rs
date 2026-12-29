@@ -363,9 +363,20 @@ pub fn search_debug(store: &Store, query: &str, caller: &str, cfg: &RetrievalCon
         cfg2.candidate_limit = cfg2.candidate_limit.max(cfg2.expanded_pool_floor);
     }
     let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, &now) } else { None };
+    let embedding_failed = qvec.is_none() && crate::embed::available();
     match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, &projects, &now, "", temporal_window.as_ref(), query_plan)? {
         Some(view) => {
-            let (mut r, d) = evaluate(&view, query, caller, &cfg2, &now);
+            let (mut r, mut d) = evaluate(&view, query, caller, &cfg2, &now);
+            // The legacy read always requests dense recall — a missing
+            // embedding with an available backend is genuine inference
+            // failure, never an intentional skip.
+            if embedding_failed {
+                if let Some(f) = d.funnel.as_mut() {
+                    if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                        f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                    }
+                }
+            }
             r.effective_time = now;
             Ok((r, d))
         }
@@ -447,9 +458,17 @@ pub fn search_debug_full(
         cfg2.candidate_limit = cfg2.candidate_limit.max(cfg2.expanded_pool_floor);
     }
     let temporal_window = if cfg2.top_k > 3 { crate::temporal::parse_temporal_query_as_of(query, as_of) } else { None };
+    let embedding_failed = qvec.is_none() && crate::embed::available();
     match CorpusView::fetch_with_temporal(store, &terms, qvec.as_deref(), &cfg2, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)? {
         Some(view) => {
-            let (r, d) = evaluate(&view, query, "", &cfg2, as_of);
+            let (r, mut d) = evaluate(&view, query, "", &cfg2, as_of);
+            if embedding_failed {
+                if let Some(f) = d.funnel.as_mut() {
+                    if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                        f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                    }
+                }
+            }
             Ok((r, d))
         }
         None => {

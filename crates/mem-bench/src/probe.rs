@@ -61,6 +61,10 @@ fn add_profile(total: &mut ProfileSnapshot, s: &ProfileSnapshot) {
     total.selection_ms += s.selection_ms;
     total.acceptance_ms += s.acceptance_ms;
     total.rerank_scored_pairs += s.rerank_scored_pairs;
+    total.rerank_fast_pairs += s.rerank_fast_pairs;
+    total.rerank_precise_pairs += s.rerank_precise_pairs;
+    total.rerank_late_window_pairs += s.rerank_late_window_pairs;
+    total.rerank_backfill_rows += s.rerank_backfill_rows;
     total.qa_windows_scored += s.qa_windows_scored;
 }
 
@@ -77,6 +81,10 @@ fn avg_profile_json(total: &ProfileSnapshot, n: usize) -> Value {
         "rerank_long_passages": total.rerank_long_passages as f64 / d,
         "rerank_late_windows": total.rerank_late_windows as f64 / d,
         "rerank_scored_pairs": total.rerank_scored_pairs as f64 / d,
+        "rerank_fast_pairs": total.rerank_fast_pairs as f64 / d,
+        "rerank_precise_pairs": total.rerank_precise_pairs as f64 / d,
+        "rerank_late_window_pairs": total.rerank_late_window_pairs as f64 / d,
+        "rerank_backfill_rows": total.rerank_backfill_rows as f64 / d,
         "qa_verify_ms": total.qa_verify_ms / d,
         "qa_verifier_calls": total.qa_verifier_calls as f64 / d,
         "qa_windows_scored": total.qa_windows_scored as f64 / d,
@@ -133,6 +141,7 @@ fn funnel_counts(funnel: Option<&mem_core::search::RetrievalFunnel>) -> Value {
             "hop2": f.hop2_ids.len(),
             "graph_expanded": f.graph_expanded_ids.len(),
             "l1_targeted": f.l1_targeted_ids.len(),
+            "l4_discovered": f.l4_discovered_ids.len(),
             "l4_bridge": f.l4_bridge_ids.len(),
             "fused_pre_truncate": f.fused_pre_truncate_ids.len(),
             "pool": f.pool_ids.len(),
@@ -140,6 +149,7 @@ fn funnel_counts(funnel: Option<&mem_core::search::RetrievalFunnel>) -> Value {
             "reranked": f.reranked_ids.len(),
             "rerank_ran": f.rerank_ran,
             "dense_ran": f.dense_ran,
+            "dense_execution": f.dense_execution,
             "wide_precise_window": f.wide_precise_window,
             "selected": f.selected_ids.len(),
             "delivered": f.delivered_ids.len(),
@@ -242,6 +252,7 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         ("dropped_at_rerank", 0),
         ("dropped_at_subject_filter", 0),
         ("dropped_at_fusion", 0),
+        ("dropped_at_bridge_admission", 0),
         ("missed_recall", 0),
         ("ineligible_or_absent", 0),
     ].into_iter().collect();
@@ -252,6 +263,7 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         "dropped_at_rerank",
         "dropped_at_subject_filter",
         "dropped_at_fusion",
+        "dropped_at_bridge_admission",
         "missed_recall",
         "ineligible_or_absent",
     ];
@@ -262,12 +274,15 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         DropStage::DroppedAtRerank => "dropped_at_rerank",
         DropStage::DroppedAtSubjectFilter => "dropped_at_subject_filter",
         DropStage::DroppedAtFusion => "dropped_at_fusion",
+        DropStage::DroppedAtBridgeAdmission => "dropped_at_bridge_admission",
         DropStage::MissedRecall => "missed_recall",
         DropStage::IneligibleOrAbsent => "ineligible_or_absent",
     };
     let mut recall_counts = std::collections::BTreeMap::from([
         ("recall_at_lexical", 0usize),
         ("recall_at_dense", 0usize),
+        ("recall_at_l4_discovered", 0usize),
+        ("recall_at_l4_admitted", 0usize),
         ("recall_at_fused_pre_truncate", 0usize),
         ("recall_at_pool", 0usize),
         ("recall_at_subject_filtered", 0usize),
@@ -284,6 +299,11 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
     // like a reranker/dense drop.
     let mut dense_applicable_facts = 0usize;
     let mut rerank_applicable_facts = 0usize;
+    // L4 applicability: bridge discovery only runs when the adaptive driver
+    // reaches the L4 round, so a fact only counts toward the L4 denominator
+    // when discovery actually produced candidates for its query — otherwise
+    // narrow/legacy reads would impersonate bridge-recall misses.
+    let mut l4_applicable_facts = 0usize;
 
     for q in &key.questions {
         if q.expected_status == "ok" { answerable += 1; } else { unanswerable += 1; }
@@ -315,6 +335,9 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
         if funnel.rerank_ran {
             rerank_applicable_facts += q.required_facts.len();
         }
+        if !funnel.l4_discovered_ids.is_empty() {
+            l4_applicable_facts += q.required_facts.len();
+        }
         let mut fact_rows = Vec::new();
         for fact in &q.required_facts {
             total_facts += 1;
@@ -322,6 +345,8 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
             let mut stages = Vec::new();
             let mut any_lexical = false;
             let mut any_dense = false;
+            let mut any_l4_discovered = false;
+            let mut any_l4_admitted = false;
             let mut any_fused = false;
             let mut any_pool = false;
             let mut any_subject = false;
@@ -333,6 +358,8 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
                 let attr = attribute_passage(acceptable, &funnel, top_k, eligible);
                 any_lexical |= attr.lexical_rank.is_some();
                 any_dense |= attr.dense_rank.is_some();
+                any_l4_discovered |= attr.in_l4_discovered;
+                any_l4_admitted |= attr.in_l4_bridge;
                 any_fused |= attr.fused_rank.is_some();
                 any_pool |= attr.pool_rank.is_some();
                 any_subject |= funnel.subject_filtered_ids.iter().any(|id| id == acceptable);
@@ -347,6 +374,8 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
             for (present, key) in [
                 (any_lexical, "recall_at_lexical"),
                 (any_dense, "recall_at_dense"),
+                (any_l4_discovered, "recall_at_l4_discovered"),
+                (any_l4_admitted, "recall_at_l4_admitted"),
                 (any_fused, "recall_at_fused_pre_truncate"),
                 (any_pool, "recall_at_pool"),
                 (any_subject, "recall_at_subject_filtered"),
@@ -384,6 +413,7 @@ pub(crate) fn probe_with_options(questions_path: &str, corpus_dir: &str, options
             let entry = match *name {
                 "recall_at_dense" => conditional_recall_entry(*count, dense_applicable_facts, denom),
                 "recall_at_rerank_top_k" => conditional_recall_entry(*count, rerank_applicable_facts, denom),
+                "recall_at_l4_discovered" | "recall_at_l4_admitted" => conditional_recall_entry(*count, l4_applicable_facts, denom),
                 _ => json!({"count": count, "rate": *count as f64 / denom}),
             };
             recall_json.insert(name.to_string(), entry);

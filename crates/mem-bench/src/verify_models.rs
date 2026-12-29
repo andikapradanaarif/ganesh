@@ -18,6 +18,18 @@ pub(crate) struct CertifiedManifest {
 pub(crate) struct CertifiedModel {
     pub default_dir: String,
     pub files: Vec<CertifiedFile>,
+    /// Whether a `mem_model.json` manifest inside the model directory is a
+    /// certified part of the artifact set. Default false: an uncertified
+    /// manifest silently overrides inference-affecting parameters (passage
+    /// tokens, thresholds, prefixes), so its mere presence must fail
+    /// certification unless the manifest explicitly certifies it.
+    #[serde(default)]
+    pub allow_manifest: bool,
+    /// The exact runtime identity (`mem_core::{embed,rerank,qa_verify}::model_hash`)
+    /// the certified artifacts must produce — pins the EFFECTIVE
+    /// configuration, not just the bytes on disk.
+    #[serde(default)]
+    pub expected_runtime_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +69,11 @@ fn validate_manifest_structure(manifest: &CertifiedManifest) -> Vec<String> {
         }
         if model.files.is_empty() {
             errors.push(format!("model `{name}` has an empty `files` list — a vacuous certification is not a certification"));
+        }
+        if model.allow_manifest && !model.files.iter().any(|f| f.path == "mem_model.json") {
+            errors.push(format!(
+                "model `{name}` sets allow_manifest=true but does not list `mem_model.json` in `files` — an allowed manifest must be checksummed like every other artifact"
+            ));
         }
         let mut seen = std::collections::HashSet::new();
         for entry in &model.files {
@@ -120,13 +137,23 @@ fn resolve_dir(explicit: &Option<String>, env_key: &str, default_dir: &str) -> S
 /// verification receipt on success or the full list of diagnostics — a partial
 /// pass is impossible by construction because errors accumulate instead of
 /// short-circuiting into a confusing single first-failure.
-pub(crate) fn verify_manifest(manifest_path: &str, dirs: &VerifyDirs) -> Result<Value, Vec<String>> {
+/// `require_all_roles` makes certification exhaustive: a manifest missing
+/// any of the three inference roles would silently certify a degraded
+/// pipeline (no dense recall, no reranking, or no QA verification) as clean.
+pub(crate) fn verify_manifest(manifest_path: &str, dirs: &VerifyDirs, require_all_roles: bool) -> Result<Value, Vec<String>> {
     let text = std::fs::read_to_string(manifest_path).map_err(|e| vec![format!("{manifest_path}: unreadable manifest ({e})")])?;
     let manifest: CertifiedManifest = serde_json::from_str(&text).map_err(|e| vec![format!("{manifest_path}: invalid JSON ({e})")])?;
     if manifest.version != "certified-models.v1" {
         return Err(vec![format!("{manifest_path}: unsupported version `{}`", manifest.version)]);
     }
     let mut errors = validate_manifest_structure(&manifest);
+    if require_all_roles {
+        for role in ["embedder", "reranker", "qa_verifier"] {
+            if !manifest.models.contains_key(role) {
+                errors.push(format!("manifest is missing required role `{role}` (--require-all-roles)"));
+            }
+        }
+    }
     let mut model_reports = serde_json::Map::new();
     for (name, model) in &manifest.models {
         // Unknown keys are structural errors reported above; verification
@@ -140,6 +167,21 @@ pub(crate) fn verify_manifest(manifest_path: &str, dirs: &VerifyDirs) -> Result<
             continue;
         };
         let dir = resolve_dir(explicit, env_key, &model.default_dir);
+        // Uncertified manifest rejection: a `mem_model.json` appearing in a
+        // directory whose certification does not allow it silently rewrites
+        // inference-affecting parameters at load time. symlink_metadata
+        // catches even a symlinked manifest — a link to an outside file is
+        // still an uncertified override.
+        if !model.allow_manifest {
+            let manifest_path_in_dir = std::path::Path::new(&dir).join("mem_model.json");
+            if let Ok(meta) = std::fs::symlink_metadata(&manifest_path_in_dir) {
+                let kind = if meta.file_type().is_symlink() { "symlinked" } else { "uncertified" };
+                errors.push(format!(
+                    "[{name}] {kind} mem_model.json present in {} while allow_manifest=false — remove it or certify it in the manifest",
+                    manifest_path_in_dir.display()
+                ));
+            }
+        }
         let mut verified = 0usize;
         for entry in &model.files {
             match verify_one_file(&dir, entry) {
@@ -154,6 +196,8 @@ pub(crate) fn verify_manifest(manifest_path: &str, dirs: &VerifyDirs) -> Result<
                 "files_verified": verified,
                 "files_expected": model.files.len(),
                 "verified": verified == model.files.len(),
+                "allow_manifest": model.allow_manifest,
+                "expected_runtime_hash": model.expected_runtime_hash,
             }),
         );
     }
@@ -172,6 +216,7 @@ pub(crate) fn verify_manifest(manifest_path: &str, dirs: &VerifyDirs) -> Result<
 pub(crate) fn run_verify_models(args: &[String]) -> i32 {
     let mut manifest = ".github/certified-models.json".to_string();
     let mut dirs = VerifyDirs { embedder: None, reranker: None, qa_verifier: None };
+    let mut require_all_roles = false;
     let mut j = 0;
     let value = |j: usize, flag: &str| -> String {
         args.get(j + 1).cloned().unwrap_or_else(|| {
@@ -197,13 +242,17 @@ pub(crate) fn run_verify_models(args: &[String]) -> i32 {
                 dirs.qa_verifier = Some(value(j, "--qa-dir"));
                 j += 2;
             }
+            "--require-all-roles" => {
+                require_all_roles = true;
+                j += 1;
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 std::process::exit(2);
             }
         }
     }
-    match verify_manifest(&manifest, &dirs) {
+    match verify_manifest(&manifest, &dirs, require_all_roles) {
         Ok(receipt) => {
             println!("{}", serde_json::to_string_pretty(&receipt).expect("serialize receipt"));
             0
@@ -256,7 +305,7 @@ mod tests {
     fn valid_manifest_verifies_cleanly() {
         let tmp = tempfile::tempdir().expect("tmp");
         let (_mtmp, mpath) = manifest_for(tmp.path(), &[("a.bin", b"hello"), ("b.bin", b"world")]);
-        let receipt = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect("valid manifest verifies");
+        let receipt = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect("valid manifest verifies");
         assert_eq!(receipt["status"].as_str(), Some("verified"));
         assert_eq!(receipt["models"]["embedder"]["files_verified"].as_u64(), Some(2));
     }
@@ -266,7 +315,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let (_mtmp, mpath) = manifest_for(tmp.path(), &[("a.bin", b"hello")]);
         write_file(tmp.path(), "a.bin", b"hellp"); // one-byte tamper, same length
-        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("tamper must fail");
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("tamper must fail");
         assert!(errors.iter().any(|e| e.contains("sha256 mismatch")), "diagnostic names the checksum: {errors:?}");
     }
 
@@ -275,7 +324,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let (_mtmp, mpath) = manifest_for(tmp.path(), &[("a.bin", b"hello"), ("b.bin", b"world")]);
         std::fs::remove_file(tmp.path().join("b.bin")).expect("remove");
-        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("missing file must fail");
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("missing file must fail");
         assert!(errors.iter().any(|e| e.contains("missing") && e.contains("b.bin")), "{errors:?}");
     }
 
@@ -284,7 +333,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let (_mtmp, mpath) = manifest_for(tmp.path(), &[("a.bin", b"hello")]);
         write_file(tmp.path(), "a.bin", b"hello, world");
-        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("size mismatch must fail");
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("size mismatch must fail");
         assert!(errors.iter().any(|e| e.contains("size mismatch")), "{errors:?}");
     }
 
@@ -303,7 +352,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let mtmp = tempfile::tempdir().expect("tmp");
         let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1", "models": {}}));
-        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("empty models must fail");
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("empty models must fail");
         assert!(errors.iter().any(|e| e.contains("empty `models`")), "{errors:?}");
     }
 
@@ -313,7 +362,7 @@ mod tests {
         let mtmp = tempfile::tempdir().expect("tmp");
         let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
             "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": []}}}));
-        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("empty files must fail");
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("empty files must fail");
         assert!(errors.iter().any(|e| e.contains("empty `files`")), "{errors:?}");
     }
 
@@ -325,7 +374,7 @@ mod tests {
         let entry = good_file_entry();
         let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
             "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [entry.clone(), entry]}}}));
-        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("duplicate paths must fail");
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("duplicate paths must fail");
         assert!(errors.iter().any(|e| e.contains("duplicate file path")), "{errors:?}");
     }
 
@@ -339,7 +388,7 @@ mod tests {
                 "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [
                     {"path": "a.bin", "bytes": 5, "sha256": bad}
                 ]}}}));
-            let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("malformed sha must fail");
+            let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("malformed sha must fail");
             assert!(errors.iter().any(|e| e.contains("malformed sha256")), "sha len {}: {errors:?}", bad.len());
         }
     }
@@ -354,7 +403,7 @@ mod tests {
             "models": {"rogue_model": {"default_dir": tmp.path().to_string_lossy(), "files": [
                 {"path": "a.bin", "bytes": 5, "sha256": hex}
             ]}}}));
-        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("unknown key must fail");
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("unknown key must fail");
         assert!(errors.iter().any(|e| e.contains("unknown model key")), "{errors:?}");
     }
 
@@ -371,7 +420,7 @@ mod tests {
             "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [
                 {"path": "a.bin", "bytes": 5, "sha256": hex}
             ]}}}));
-        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path())).expect_err("symlink must fail even when bytes match");
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("symlink must fail even when bytes match");
         assert!(errors.iter().any(|e| e.contains("symlink")), "{errors:?}");
     }
 
@@ -381,7 +430,90 @@ mod tests {
         let mtmp = tempfile::tempdir().expect("tmp");
         let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1", "surprise": true,
             "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [good_file_entry()]}}}));
-        assert!(verify_manifest(&mpath, &explicit_dirs(tmp.path())).is_err(), "unknown top-level fields must fail parsing");
+        assert!(verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).is_err(), "unknown top-level fields must fail parsing");
+    }
+
+    #[test]
+    fn uncertified_mem_model_json_is_rejected_when_allow_manifest_false() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(tmp.path(), "a.bin", b"hello");
+        write_file(tmp.path(), "mem_model.json", b"{}");
+        let (_, hex) = mem_core::model_manifest::stream_sha256_file_with_len(&tmp.path().join("a.bin")).expect("hash");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [
+                {"path": "a.bin", "bytes": 5, "sha256": hex}
+            ]}}}));
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("uncertified manifest must fail");
+        assert!(errors.iter().any(|e| e.contains("mem_model.json") && e.contains("allow_manifest=false")), "{errors:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_mem_model_json_is_rejected_when_allow_manifest_false() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let outside = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(tmp.path(), "a.bin", b"hello");
+        write_file(outside.path(), "mem_model.json", b"{}");
+        std::os::unix::fs::symlink(outside.path().join("mem_model.json"), tmp.path().join("mem_model.json")).expect("symlink");
+        let (_, hex) = mem_core::model_manifest::stream_sha256_file_with_len(&tmp.path().join("a.bin")).expect("hash");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [
+                {"path": "a.bin", "bytes": 5, "sha256": hex}
+            ]}}}));
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("symlinked manifest must fail");
+        assert!(errors.iter().any(|e| e.contains("symlinked mem_model.json")), "{errors:?}");
+    }
+
+    #[test]
+    fn allow_manifest_true_requires_mem_model_json_in_files() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(tmp.path(), "a.bin", b"hello");
+        let (_, hex) = mem_core::model_manifest::stream_sha256_file_with_len(&tmp.path().join("a.bin")).expect("hash");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "allow_manifest": true, "files": [
+                {"path": "a.bin", "bytes": 5, "sha256": hex}
+            ]}}}));
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect_err("allow_manifest without listing must fail");
+        assert!(errors.iter().any(|e| e.contains("allow_manifest=true") && e.contains("mem_model.json")), "{errors:?}");
+    }
+
+    #[test]
+    fn allow_manifest_true_verifies_when_manifest_is_certified() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(tmp.path(), "a.bin", b"hello");
+        write_file(tmp.path(), "mem_model.json", b"{}");
+        let entry = |name: &str| {
+            let (_, hex) = mem_core::model_manifest::stream_sha256_file_with_len(&tmp.path().join(name)).expect("hash");
+            let len = std::fs::metadata(tmp.path().join(name)).expect("meta").len();
+            json!({"path": name, "bytes": len, "sha256": hex})
+        };
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "allow_manifest": true,
+                "expected_runtime_hash": "abc123", "files": [entry("a.bin"), entry("mem_model.json")]}}}));
+        let receipt = verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).expect("certified manifest passes");
+        assert_eq!(receipt["models"]["embedder"]["allow_manifest"].as_bool(), Some(true));
+        assert_eq!(receipt["models"]["embedder"]["expected_runtime_hash"].as_str(), Some("abc123"));
+    }
+
+    #[test]
+    fn require_all_roles_rejects_incomplete_manifest() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mtmp = tempfile::tempdir().expect("tmp");
+        write_file(tmp.path(), "a.bin", b"hello");
+        let (_, hex) = mem_core::model_manifest::stream_sha256_file_with_len(&tmp.path().join("a.bin")).expect("hash");
+        let mpath = write_raw_manifest(&mtmp, json!({"version": "certified-models.v1",
+            "models": {"embedder": {"default_dir": tmp.path().to_string_lossy(), "files": [
+                {"path": "a.bin", "bytes": 5, "sha256": hex}
+            ]}}}));
+        // Without the flag a partial manifest verifies structurally fine.
+        assert!(verify_manifest(&mpath, &explicit_dirs(tmp.path()), false).is_ok());
+        let errors = verify_manifest(&mpath, &explicit_dirs(tmp.path()), true).expect_err("missing roles must fail under --require-all-roles");
+        assert!(errors.iter().any(|e| e.contains("missing required role `reranker`")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("missing required role `qa_verifier`")), "{errors:?}");
     }
 
     #[test]
@@ -397,7 +529,7 @@ mod tests {
             });
             let mpath = mtmp.path().join("m.json");
             std::fs::write(&mpath, serde_json::to_string(&manifest).unwrap()).expect("write");
-            let errors = verify_manifest(&mpath.to_string_lossy(), &explicit_dirs(tmp.path())).expect_err("traversal must fail");
+            let errors = verify_manifest(&mpath.to_string_lossy(), &explicit_dirs(tmp.path()), false).expect_err("traversal must fail");
             assert!(errors.iter().any(|e| e.contains("unsafe manifest path")), "{bad}: {errors:?}");
         }
     }

@@ -201,6 +201,53 @@ pub(crate) fn summarize_separation(positive: &[f64], negative: &[f64]) -> Result
 /// Cross-encoder probe: the same six positive/trivia pairs used for the
 /// embedder geometry — they already share the subject entity Alice, which is
 /// exactly the hard-negative distribution a reranker must reject.
+/// Every timed/warm-up inference call in this probe is validated, never
+/// discarded: a latency number measured over a failing or degenerate batch
+/// is not evidence of anything. Cardinality is exact, every value must be
+/// finite, and embeddings must be unit-valid — a violation fails the probe
+/// loudly instead of publishing a meaningless millisecond figure.
+fn checked_score_batch(q: &str, passages: &[String]) -> Result<Vec<f32>, String> {
+    let scores = mem_core::rerank::score_batch(q, passages)
+        .ok_or_else(|| "reranker scoring returned None during latency probe".to_string())?;
+    if scores.len() != passages.len() {
+        return Err(format!("reranker returned {} scores for {} passages during latency probe", scores.len(), passages.len()));
+    }
+    if scores.iter().any(|v| !v.is_finite()) {
+        return Err("reranker returned non-finite scores during latency probe".to_string());
+    }
+    Ok(scores)
+}
+
+fn checked_verify_pair(q: &str, passage: &str) -> Result<mem_core::qa_verify::QaVerdict, String> {
+    let verdict = mem_core::qa_verify::verify_pair(q, passage)
+        .ok_or_else(|| "QA verifier returned None during latency probe".to_string())?;
+    if !verdict.margin.is_finite() || !verdict.null_score.is_finite() || !verdict.best_span_score.is_finite() {
+        return Err("QA verifier returned non-finite scores during latency probe".to_string());
+    }
+    Ok(verdict)
+}
+
+fn checked_embed_query(q: &str) -> Result<Vec<f32>, String> {
+    let vector = mem_core::embed::embed_query(q)
+        .ok_or_else(|| "embedder query embedding returned None during latency probe".to_string())?;
+    if !mem_core::embed::is_valid_unit_vector(&vector) {
+        return Err("embedder returned a non-unit or non-finite query vector during latency probe".to_string());
+    }
+    Ok(vector)
+}
+
+fn checked_embed_batch(texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    let vectors = mem_core::embed::embed_batch(texts)
+        .ok_or_else(|| "embedder batch embedding returned None during latency probe".to_string())?;
+    if vectors.len() != texts.len() {
+        return Err(format!("embedder returned {} vectors for {} texts during latency probe", vectors.len(), texts.len()));
+    }
+    if vectors.iter().any(|v| !mem_core::embed::is_valid_unit_vector(v)) {
+        return Err("embedder returned non-unit or non-finite batch vectors during latency probe".to_string());
+    }
+    Ok(vectors)
+}
+
 fn probe_reranker() -> Result<Value, String> {
     if !mem_core::rerank::available() {
         return Ok(json!({"available": false}));
@@ -221,17 +268,17 @@ fn probe_reranker() -> Result<Value, String> {
     // CPU latency after warm-up: one pair, then a 16-passage batch.
     let warm_q = POSITIVE_PAIRS[0].0;
     let warm_p = vec![POSITIVE_PAIRS[0].1.to_string()];
-    let _ = mem_core::rerank::score_batch(warm_q, &warm_p);
+    checked_score_batch(warm_q, &warm_p)?;
     let t0 = Instant::now();
     let reps = 5;
     for _ in 0..reps {
-        let _ = mem_core::rerank::score_batch(warm_q, &warm_p);
+        checked_score_batch(warm_q, &warm_p)?;
     }
     let single_pair_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
     let batch: Vec<String> = (0..16).map(|i| format!("Synthetic reranker calibration passage number {i} about neutral everyday topics.")).collect();
-    let _ = mem_core::rerank::score_batch(warm_q, &batch);
+    checked_score_batch(warm_q, &batch)?;
     let t1 = Instant::now();
-    let _ = mem_core::rerank::score_batch(warm_q, &batch);
+    checked_score_batch(warm_q, &batch)?;
     let batch16_ms = t1.elapsed().as_secs_f64() * 1000.0;
     // Identity and parameters come from the loaded instance's immutable
     // load-time state — re-reading the directory here would report post-load
@@ -292,20 +339,20 @@ fn probe_qa_verifier() -> Result<Value, String> {
     let summary = summarize_separation(&answerable_margins, &unanswerable_margins)?;
     // CPU latency after warm-up: one pair, then the production top-3 shape.
     let (wq, wp) = QA_ANSWERABLE[0];
-    let _ = mem_core::qa_verify::verify_pair(wq, wp);
+    checked_verify_pair(wq, wp)?;
     let t0 = Instant::now();
     let reps = 5;
     for _ in 0..reps {
-        let _ = mem_core::qa_verify::verify_pair(wq, wp);
+        checked_verify_pair(wq, wp)?;
     }
     let single_pair_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
     let top3: Vec<(&str, &str)> = QA_ANSWERABLE.iter().take(3).cloned().collect();
     for (q, p) in &top3 {
-        let _ = mem_core::qa_verify::verify_pair(q, p);
+        checked_verify_pair(q, p)?;
     }
     let t1 = Instant::now();
     for (q, p) in &top3 {
-        let _ = mem_core::qa_verify::verify_pair(q, p);
+        checked_verify_pair(q, p)?;
     }
     let top3_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let calibration = mem_core::qa_verify::active_calibration();
@@ -459,19 +506,29 @@ pub fn run_model_probe() -> i32 {
 
     // ---- Probe 3: CPU latency — single query and a 16-text batch ----
     let probe_query = "What is the calibration probe measuring today?".to_string();
-    // warm-up
-    let _ = mem_core::embed::embed_query(&probe_query);
-    let t0 = Instant::now();
-    let reps = 5;
-    for _ in 0..reps {
-        let _ = mem_core::embed::embed_query(&probe_query);
-    }
-    let single_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
     let batch_texts: Vec<String> = (0..16).map(|i| format!("Synthetic calibration document number {i} about neutral everyday topics.")).collect();
-    let _ = mem_core::embed::embed_batch(&batch_texts);
-    let t1 = Instant::now();
-    let _ = mem_core::embed::embed_batch(&batch_texts);
-    let batch16_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let embedder_latency = || -> Result<(f64, f64), String> {
+        // warm-up
+        checked_embed_query(&probe_query)?;
+        let t0 = Instant::now();
+        let reps = 5;
+        for _ in 0..reps {
+            checked_embed_query(&probe_query)?;
+        }
+        let single_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        checked_embed_batch(&batch_texts)?;
+        let t1 = Instant::now();
+        checked_embed_batch(&batch_texts)?;
+        let batch16_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        Ok((single_ms, batch16_ms))
+    };
+    let (single_ms, batch16_ms) = match embedder_latency() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("model-probe: embedder latency probe failed loudly: {e}");
+            return 1;
+        }
+    };
 
     // ---- Suggested calibration ----
     // Strict floor: midway between the strongest trivia and the weakest

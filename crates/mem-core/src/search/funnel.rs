@@ -1,7 +1,35 @@
 use serde::{Deserialize, Serialize};
 
+/// Typed dense-recall execution status — observational only. `dense_ran` on
+/// the funnel stays exactly synchronized with `Executed` so existing
+/// consumers keep working; the typed status additionally distinguishes an
+/// intentionally skipped scan (narrow queries pass no embedding) from a
+/// failed embedding, a vector-space mismatch, and a missing matrix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenseExecution {
+    /// Dense recall was never requested for this read (no query embedding
+    /// was computed — e.g. narrow lexical or L0/L1 adaptive rounds).
+    #[default]
+    NotRequested,
+    /// The embedder backend itself is unavailable.
+    EmbedderUnavailable,
+    /// An embedding was requested but `embed_query` returned nothing.
+    QueryEmbeddingFailed,
+    /// The store was embedded under a different vector space than the active
+    /// backend — the dense scan is correctly skipped until re-embedding.
+    ModelMismatch,
+    /// Vector spaces match but no dense matrix is materialized.
+    MatrixUnavailable,
+    /// The dense scan genuinely executed (possibly finding zero neighbors).
+    Executed,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RetrievalFunnel {
+    /// Typed dense execution status; `dense_ran` below is exactly
+    /// `dense_execution == DenseExecution::Executed`.
+    pub dense_execution: DenseExecution,
     pub eligible_revisions: usize,
     pub eligible_passages: usize,
     pub lexical_ids: Vec<String>,
@@ -12,6 +40,9 @@ pub struct RetrievalFunnel {
     pub hop2_ids: Vec<String>,
     pub graph_expanded_ids: Vec<String>,
     pub l1_targeted_ids: Vec<String>,
+    /// Every bridge candidate `bridge_passages` discovered for the L4 round,
+    /// BEFORE the admission cap — supersets `l4_bridge_ids`.
+    pub l4_discovered_ids: Vec<String>,
     pub l4_bridge_ids: Vec<String>,
     pub fused_pre_truncate_ids: Vec<String>,
     pub pool_ids: Vec<String>,
@@ -28,6 +59,7 @@ pub struct RetrievalFunnel {
 pub enum DropStage {
     IneligibleOrAbsent,
     MissedRecall,
+    DroppedAtBridgeAdmission,
     DroppedAtFusion,
     DroppedAtSubjectFilter,
     DroppedAtRerank,
@@ -50,6 +82,7 @@ pub struct PassageFunnelAttribution {
     pub in_hop2: bool,
     pub in_graph_expanded: bool,
     pub in_l1_targeted: bool,
+    pub in_l4_discovered: bool,
     pub in_l4_bridge: bool,
     pub stranded_below_wide_precise: bool,
     pub drop_stage: DropStage,
@@ -86,6 +119,12 @@ pub fn classify_drop_stage(passage_id: &str, funnel: &RetrievalFunnel, top_k: us
     {
         return DropStage::DroppedAtFusion;
     }
+    // A discovered-but-unadmitted L4 bridge never entered fusion — the
+    // admission cap dropped it. That is a distinct, attributable loss and
+    // must never be mislabeled as a recall miss.
+    if funnel.l4_discovered_ids.iter().any(|id| id == passage_id) {
+        return DropStage::DroppedAtBridgeAdmission;
+    }
     if is_eligible_in_store {
         DropStage::MissedRecall
     } else {
@@ -110,6 +149,7 @@ pub fn attribute_passage(passage_id: &str, funnel: &RetrievalFunnel, top_k: usiz
         in_hop2: funnel.hop2_ids.iter().any(|id| id == passage_id),
         in_graph_expanded: funnel.graph_expanded_ids.iter().any(|id| id == passage_id),
         in_l1_targeted: funnel.l1_targeted_ids.iter().any(|id| id == passage_id),
+        in_l4_discovered: funnel.l4_discovered_ids.iter().any(|id| id == passage_id),
         in_l4_bridge,
         // The precise window applies to the subject-filtered rerank input
         // order, not the raw pool: a passage can sit deep in the pool yet be
@@ -234,6 +274,33 @@ mod tests {
         assert_eq!(attr.subject_filtered_rank, Some(15));
         assert!(attr.in_l4_bridge);
         assert!(!attr.stranded_below_wide_precise, "bridge passages are rescored, never backfill");
+    }
+
+    #[test]
+    fn drop_stage_ordering_places_bridge_admission_between_recall_and_fusion() {
+        assert!(DropStage::MissedRecall < DropStage::DroppedAtBridgeAdmission);
+        assert!(DropStage::DroppedAtBridgeAdmission < DropStage::DroppedAtFusion);
+        assert!(DropStage::IneligibleOrAbsent < DropStage::MissedRecall);
+    }
+
+    #[test]
+    fn discovered_but_unadmitted_bridge_is_bridge_admission_drop() {
+        let mut f = funnel();
+        // "bridge7" was discovered by bridge_passages but cut by the
+        // admission cap: present in l4_discovered_ids, absent everywhere
+        // downstream.
+        f.l4_discovered_ids = vec!["bridge1".into(), "bridge7".into()];
+        f.l4_bridge_ids = vec!["bridge1".into()];
+        assert_eq!(classify_drop_stage("bridge7", &f, 3, true), DropStage::DroppedAtBridgeAdmission);
+        // An admitted bridge that then fell out at fusion is NOT an
+        // admission drop.
+        assert_eq!(classify_drop_stage("bridge1", &f, 3, true), DropStage::DroppedAtFusion);
+        // A passage with no discovery record remains an honest recall miss.
+        assert_eq!(classify_drop_stage("missing", &f, 3, true), DropStage::MissedRecall);
+        let attr = attribute_passage("bridge7", &f, 3, true);
+        assert!(attr.in_l4_discovered);
+        assert!(!attr.in_l4_bridge);
+        assert_eq!(attr.drop_stage, DropStage::DroppedAtBridgeAdmission);
     }
 
     /// No precise window exists when the wide cascade never ran — the

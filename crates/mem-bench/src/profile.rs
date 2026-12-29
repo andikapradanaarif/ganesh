@@ -175,6 +175,10 @@ fn snap_json(s: &ProfileSnapshot) -> Value {
         "selection_ms": s.selection_ms,
         "acceptance_ms": s.acceptance_ms,
         "rerank_scored_pairs": s.rerank_scored_pairs,
+        "rerank_fast_pairs": s.rerank_fast_pairs,
+        "rerank_precise_pairs": s.rerank_precise_pairs,
+        "rerank_late_window_pairs": s.rerank_late_window_pairs,
+        "rerank_backfill_rows": s.rerank_backfill_rows,
         "qa_windows_scored": s.qa_windows_scored,
     })
 }

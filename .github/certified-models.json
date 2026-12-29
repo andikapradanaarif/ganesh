@@ -19,7 +19,9 @@
           "bytes": 711396,
           "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
         }
-      ]
+      ],
+      "allow_manifest": false,
+      "expected_runtime_hash": "a32df1e962aa"
     },
     "reranker": {
       "default_dir": "fixtures/reranker-model",
@@ -39,7 +41,9 @@
           "bytes": 711396,
           "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
         }
-      ]
+      ],
+      "allow_manifest": false,
+      "expected_runtime_hash": "c5551b3e4463"
     },
     "qa_verifier": {
       "default_dir": "fixtures/qa-verifier-model",
@@ -64,7 +68,9 @@
           "bytes": 207828,
           "sha256": "8d708cdf60721544438de99c5c977b64e49795bd5c0a534af263bd2bac9cefef"
         }
-      ]
+      ],
+      "allow_manifest": false,
+      "expected_runtime_hash": "209727cb5bfa"
     }
   }
 }

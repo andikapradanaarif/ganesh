@@ -33,6 +33,11 @@ pub(crate) struct RerankMemo {
     pub scores: std::collections::HashMap<String, f32>,
     pub min_precise: Option<f32>,
     pub min_backfill: Option<f32>,
+    /// Strictly observational cascade certificate: the precise window the
+    /// wide cascade actually floored rows under in an earlier round, copied
+    /// verbatim from the scoring call's execution metadata. Never consulted
+    /// for ranking or clamping — `min_precise`/`min_backfill` carry that.
+    pub wide_precise_window: Option<usize>,
 }
 
 /// `rerank_memo` carries deterministic base cross-encoder scores keyed by
@@ -299,15 +304,20 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         // parallel exact path — a handful of new passages must not serialize
         // on one worker when prewarmed wide workers idle.
         let small_memoized_wide = memoized && cfg.top_k > 3 && !infer_ref.is_empty() && infer_ref.len() <= 8;
-        let inferred: Option<Vec<f32>> = if infer_ref.is_empty() {
-            Some(Vec::new())
+        let inferred_exec: Option<crate::models::RerankExecution> = if infer_ref.is_empty() {
+            Some(crate::models::RerankExecution::default())
         } else if small_memoized_wide {
-            crate::rerank::score_batch_parallel_small(query, infer_ref)
+            crate::rerank::score_batch_parallel_small_traced(query, infer_ref)
         } else if cfg.top_k > 3 {
-            crate::rerank::score_batch_wide(query, infer_ref)
+            crate::rerank::score_batch_wide_traced(query, infer_ref)
         } else {
-            crate::rerank::score_batch(query, infer_ref)
+            crate::rerank::score_batch_traced(query, infer_ref)
         };
+        // The precise-window certificate is execution truth: the backend
+        // reports exactly when the cascade floored rows — never inferred
+        // from batch shape, worker count, or memo envelopes downstream.
+        let exec_wide_window = inferred_exec.as_ref().and_then(|exec| exec.wide_precise_window);
+        let inferred: Option<Vec<f32>> = inferred_exec.map(|exec| exec.scores);
         // Wide-cascade envelope capture: when the infer batch itself ran as
         // a cascade (top_k > 3 with more rows than the precise window), the
         // first precise_n logits are genuine and the tail is synthetic
@@ -327,6 +337,17 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                             }
                         }
                     }
+                }
+            }
+        }
+        // Observational memo certificate: when this round's scoring genuinely
+        // floored rows, remember the precise window so later rounds — whose
+        // small bridge batches score exactly — still certify the cascade the
+        // backfill rows were born in.
+        if exec_wide_window.is_some() {
+            if let Some(m) = rerank_memo.as_deref_mut() {
+                if m.wide_precise_window.is_none() {
+                    m.wide_precise_window = exec_wide_window;
                 }
             }
         }
@@ -386,22 +407,13 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             if let Some(f) = debug.funnel.as_mut() {
                 f.reranked_ids = order.iter().map(|&idx| rows[idx].passage_id.clone()).collect();
                 f.rerank_ran = true;
-                // The precise-window certificate is only meaningful when the
-                // wide cascade genuinely ran: small memoized batches score
-                // every row exactly, override backends define their own
-                // semantics, and without the parallel workers `score_batch`
-                // scores the whole batch precisely. A memoized envelope from
-                // an earlier L3 round certifies the same cascade behavior
-                // even when this round's infer batch is small.
-                let memo_envelope = rerank_memo.as_deref().and_then(|m| m.min_precise).is_some();
-                // Grouping matters: a memoized envelope certifies the wide
-                // cascade regardless of this round's infer-batch size — the
-                // small memoized batch is scored exactly, but the BACKFILL
-                // rows it joins were floored by the earlier cascade round,
-                // so the window certificate must survive onto the funnel.
-                if cfg.top_k > 3 && (memo_envelope || (!small_memoized_wide && crate::rerank::wide_cascade_active(infer_ref.len()))) {
-                    f.wide_precise_window = Some(crate::rerank::wide_precise_rerank_n());
-                }
+                // The precise-window certificate is pure execution truth,
+                // reported by the scoring backend itself: the wide cascade
+                // sets it exactly when rows were synthetically floored, exact
+                // scoring never does. A memoized certificate from an earlier
+                // cascade round survives onto the funnel because the backfill
+                // rows joined this round were floored under that window.
+                f.wide_precise_window = exec_wide_window.or_else(|| rerank_memo.as_deref().and_then(|m| m.wide_precise_window));
             }
             rerank_order = Some(order);
         }

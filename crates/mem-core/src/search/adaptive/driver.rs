@@ -35,6 +35,10 @@ pub struct AdaptiveDriver {
     pub(crate) l4_candidates_found: usize,
     pub(crate) l4_passages_selected: usize,
     pub(crate) l4_bridge_ids: Vec<String>,
+    /// Capture-only discovery superset: every bridge candidate before the
+    /// admission cap — empty unless `capture_funnel` is on, so the hot path
+    /// pays zero extra allocation.
+    pub(crate) l4_discovered_ids_capture: Vec<String>,
     result: Option<(SearchResponse, ExecutionTrace)>,
     result_debug: Option<SearchDebug>,
     l3_debug: Option<SearchDebug>,
@@ -93,6 +97,7 @@ impl AdaptiveDriver {
             l4_candidates_found: 0,
             l4_passages_selected: 0,
             l4_bridge_ids: Vec::new(),
+            l4_discovered_ids_capture: Vec::new(),
             result: None,
             result_debug: None,
             l3_debug: None,
@@ -269,6 +274,7 @@ impl AdaptiveDriver {
             if let Some(f) = debug.funnel.as_mut() {
                 f.l1_targeted_ids = self.l1_targeted_ids_capture.clone();
                 f.l4_bridge_ids = self.l4_bridge_ids.clone();
+                f.l4_discovered_ids = self.l4_discovered_ids_capture.clone();
             }
             self.result_debug = Some(debug);
         }
@@ -400,6 +406,18 @@ impl AdaptiveDriver {
                 };
                 let view = CorpusView::fetch_with_temporal(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
                 self.hybrid_view = view;
+                // Hybrid rounds always intend dense recall when the embedder
+                // is available: a missing embedding here is a genuine
+                // inference failure, not an intentional lexical-only scan.
+                if self.qvec.is_none() && crate::embed::available() {
+                    if let Some(v) = self.hybrid_view.as_mut() {
+                        if let Some(f) = v.funnel.as_mut() {
+                            if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                                f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                            }
+                        }
+                    }
+                }
                 // H6: a completely empty hybrid fetch must never strand
                 // targeted-only grounded evidence — when neither retriever
                 // surfaces the passages the graph knows answer the query,
@@ -481,6 +499,12 @@ impl AdaptiveDriver {
                 }
                 let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref())?;
                 self.l4_candidates_found = bridges.len();
+                // Discovery-vs-admission attribution (capture-only): every
+                // discovered bridge is remembered before the cap so the
+                // funnel can distinguish "never found" from "found but cut".
+                if self.cfg.capture_funnel {
+                    self.l4_discovered_ids_capture = bridges.clone();
+                }
                 // At most the 6 highest-priority bridges are admitted for
                 // rescoring (up to 12 discovered still report in
                 // l4_candidates_found) — bounding marginal MiniLM inference.
