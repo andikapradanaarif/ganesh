@@ -507,9 +507,26 @@ impl AdaptiveDriver {
                     }
                     if !targeted_pids.is_empty() {
                         let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
-                        let built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan, self.cfg.capture_funnel)?;
+                        let mut built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan, self.cfg.capture_funnel)?;
                         if !built.candidates.is_empty() {
+                            // F14: the rescue view REPLACES the empty hybrid
+                            // fetch, so it inherits that fetch's measured
+                            // dense-execution truth — a model mismatch (or an
+                            // executed empty scan, or an unavailable backend)
+                            // must not regress to `NotRequested` just because
+                            // targeted evidence rescued the round. Both fields
+                            // copy together, preserving the invariant
+                            // `dense_ran == (dense_execution == Executed)`.
+                            // Zero work when capture is off: both funnels are
+                            // `None` then.
+                            if let (Some(bf), Some(preserved)) = (built.funnel.as_mut(), self.empty_recall_funnel.as_ref()) {
+                                bf.dense_execution = preserved.dense_execution;
+                                bf.dense_ran = preserved.dense_ran;
+                            }
                             self.hybrid_view = Some(built);
+                            // The rescue consumed the empty-fetch evidence —
+                            // no stale state may outlive it.
+                            self.empty_recall_funnel = None;
                         }
                     }
 

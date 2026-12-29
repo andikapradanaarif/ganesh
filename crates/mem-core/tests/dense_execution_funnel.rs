@@ -87,6 +87,28 @@ fn import_project(store: &mut Store, revision: &str, text: &str, project: &str) 
 /// back empty rather than short-circuiting on empty terms.
 const ZERO_LEXICAL_QUERY: &str = "flibberty gibbet wuzzle zanzebra";
 
+/// Ground a structured fact about `subject` with its support span inside
+/// `pid` — the targeted-rescue channel's only evidence path.
+fn write_fact(store: &mut Store, key: &str, subject: &str, object: &str, pid: &str, text: &str, needle: &str) {
+    let start = text.find(needle).expect("needle in passage");
+    let spec = mem_core::facts::FactWriteSpec {
+        idempotency_key: key.into(), project: "public".into(), scope: String::new(),
+        subject: subject.into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "noted_detail".into(), object_text: object.into(),
+        object_entity: None, object_entity_aliases: vec![],
+        slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+        authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+        supports: vec![mem_core::facts::FactSupportInput {
+            passage_id: pid.into(),
+            span_start: start,
+            span_end: start + needle.len(),
+            span_digest: mem_core::facts::sha256_span_prefix(&text.as_bytes()[start..start + needle.len()]),
+        }],
+        support_groups: vec![],
+    };
+    mem_core::facts::write::upsert_fact(store, &spec).expect("write fact");
+}
+
 #[test]
 fn model_mismatch_reports_typed_status_and_honest_dense_ran() {
     // The real model must NEVER load in this process: the unavailable-model
@@ -276,4 +298,58 @@ fn model_mismatch_reports_typed_status_and_honest_dense_ran() {
         af_qf.dense_execution
     );
     assert!(!af_qf.dense_ran);
+
+    // ---- F14: targeted rescue inherits the hybrid round's dense truth ------
+    // A passage with ZERO lexical overlap with the query, reachable only
+    // through the structured fact graph: the hybrid fetch comes back empty
+    // (reporting ModelMismatch — the store was embedded under a different
+    // model), targeted evidence rescues the round, and the rescue view must
+    // carry that typed truth forward instead of regressing to NotRequested.
+    mem_core::models::install_embedder(Arc::new(TaggedEmbedder { id: "model-f14-alpha".to_string() }));
+    let dir_f14 = tempfile::tempdir().unwrap();
+    let mut store_f14 = Store::open(&dir_f14.path().join("f14.db")).unwrap();
+    let prize_text = "She won the Pacific Chamber Prize in Portland. The ceremony took place in June.";
+    import(&mut store_f14, "rev-prize", prize_text);
+    store_f14.rebuild_index().expect("rebuild embeds under f14-alpha");
+    let rows = mem_core::store::revision_passages(&store_f14, "rev-prize");
+    let (prize_pid, _section, prize_ptext) = rows.into_iter().next().expect("prize passage");
+    write_fact(&mut store_f14, "f-f14", "Alice", "Pacific Chamber Prize", &prize_pid, &prize_ptext, "Pacific Chamber Prize");
+    // Swap the embedding identity BEFORE any migration: the dense scan must
+    // refuse the mismatched space during the hybrid round.
+    mem_core::models::install_embedder(Arc::new(TaggedEmbedder { id: "model-f14-beta".to_string() }));
+
+    for top_k in [3usize, 6] {
+        let cfg_f14 = RetrievalConfig { capture_funnel: true, top_k, ..Default::default() };
+        let out = search_adaptive_with_debug(
+            &store_f14,
+            "Which trophy did Alice receive?",
+            &projects,
+            "2026-06-01",
+            top_k,
+            "",
+            &cfg_f14,
+            ExecutionTier::L4,
+        )
+        .expect("f14 search")
+        .expect("f14 terminating debug present");
+        let (_resp, trace, debug) = out;
+        let funnel = debug.funnel.unwrap_or_else(|| panic!("top_k={top_k}: funnel present — steps: {:?}", trace.steps));
+        assert!(
+            !funnel.l1_targeted_ids.is_empty(),
+            "top_k={top_k}: targeted resolution found the fact-grounded passage: {:?}",
+            funnel.l1_targeted_ids
+        );
+        assert!(
+            funnel.pool_ids.iter().any(|p| p == &prize_pid),
+            "top_k={top_k}: the rescue passage reached the pool: {:?}",
+            funnel.pool_ids
+        );
+        assert_eq!(
+            funnel.dense_execution,
+            DenseExecution::ModelMismatch,
+            "top_k={top_k}: the rescue must inherit the hybrid round's mismatch truth, never a NotRequested shell: {:?}",
+            funnel.dense_execution
+        );
+        assert!(!funnel.dense_ran, "top_k={top_k}: a mismatched scan never ran — dense_ran false");
+    }
 }
