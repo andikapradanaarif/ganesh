@@ -108,7 +108,7 @@ fn conditional_recall_entry(count: usize, applicable: usize, denom: f64) -> Valu
         "count": count,
         "applicable": applicable,
         "rate": count as f64 / denom,
-        "rate_when_ran": (applicable > 0).then(|| count as f64 / applicable as f64),
+        "rate_when_ran": if applicable > 0 { Some(count as f64 / applicable as f64) } else { None },
     })
 }
 
