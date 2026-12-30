@@ -194,7 +194,7 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     };
 
     // ================= Embedder workloads =================
-    let want_embed = options.only.as_deref().map_or(true, |o| o == "embed");
+    let want_embed = options.only.as_deref().is_none_or(|o| o == "embed");
     if want_embed && mem_core::embed::available() {
         let query = synth_text(11, 12, None);
         // Single query latency.
@@ -225,7 +225,7 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     }
 
     // ================= Reranker workloads =================
-    let want_rerank = options.only.as_deref().map_or(true, |o| o == "rerank");
+    let want_rerank = options.only.as_deref().is_none_or(|o| o == "rerank");
     if want_rerank && mem_core::rerank::available() {
         let question = "which alpha did the victor receive".to_string();
         for width in [1usize, 8, 16, 32, 64] {
@@ -271,7 +271,7 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     }
 
     // ================= QA verifier workloads =================
-    let want_qa = options.only.as_deref().map_or(true, |o| o == "qa");
+    let want_qa = options.only.as_deref().is_none_or(|o| o == "qa");
     if want_qa && mem_core::qa_verify::available() {
         let question = "which alpha did the victor receive".to_string();
         for (label, words) in [("short", 40usize), ("long", 420usize)] {

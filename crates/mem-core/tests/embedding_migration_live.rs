@@ -111,7 +111,7 @@ fn candidate_dir() -> Option<String> {
             return Some(dir);
         }
     }
-    let default = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.local/model-candidates/leaf-ir-384");
+    let default = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.local/model-candidates/leaf-ir-768");
     if std::path::Path::new(default).is_dir() {
         return Some(default.to_string());
     }
