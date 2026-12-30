@@ -12,3 +12,6 @@ evidence/*/*.log
 evidence/*/*.rc
 
 /.crush/
+
+# python bytecode from scripts/
+__pycache__/

@@ -70,6 +70,7 @@ mod locomo;
 mod longmemeval;
 mod mcpx;
 mod memorylifecycle;
+mod modelbench;
 mod modelprobe;
 mod multihop_probe;
 mod stale;
@@ -123,6 +124,42 @@ fn main() {
         // the configured embedder/reranker (honors MEM_EMBEDDER_MODEL_DIR /
         // MEM_RERANKER_MODEL_DIR), emitting model-probe.v1 JSON on stdout.
         std::process::exit(modelprobe::run_model_probe());
+    }
+    if args.len() >= 2 && args[1] == "model-bench" {
+        // mem-bench model-bench [--warmup N] [--reps N] [--out path.json] —
+        // rigorous controlled latency/RSS benchmark of the configured models
+        // on deterministic synthetic workloads (model-bench.v1 JSON).
+        let mut options = modelbench::BenchOptions { warmup: 10, reps: 50, out: None, only: None };
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--warmup" => {
+                    let Some(v) = args.get(j + 1) else { eprintln!("--warmup requires a value"); std::process::exit(2); };
+                    let Ok(n) = v.parse::<usize>() else { eprintln!("--warmup must be a non-negative integer"); std::process::exit(2); };
+                    options.warmup = n;
+                    j += 2;
+                }
+                "--reps" => {
+                    let Some(v) = args.get(j + 1) else { eprintln!("--reps requires a value"); std::process::exit(2); };
+                    let Ok(n) = v.parse::<usize>() else { eprintln!("--reps must be a positive integer"); std::process::exit(2); };
+                    options.reps = n;
+                    j += 2;
+                }
+                "--out" => {
+                    let Some(v) = args.get(j + 1) else { eprintln!("--out requires a value"); std::process::exit(2); };
+                    options.out = Some(v.clone());
+                    j += 2;
+                }
+                "--only" => {
+                    let Some(v) = args.get(j + 1) else { eprintln!("--only requires a value"); std::process::exit(2); };
+                    if !matches!(v.as_str(), "embed" | "rerank" | "qa") { eprintln!("--only must be embed|rerank|qa"); std::process::exit(2); }
+                    options.only = Some(v.clone());
+                    j += 2;
+                }
+                other => { eprintln!("unknown model-bench argument: {other}"); std::process::exit(2); }
+            }
+        }
+        std::process::exit(modelbench::run_model_bench(&options));
     }
     if args.len() >= 2 && args[1] == "multihop-probe" {
         // mem-bench multihop-probe [--out report.json] — zero-LLM L4

@@ -1,0 +1,15 @@
+{
+  "weights_file": "model_quantized.onnx",
+  "pooling": "pooled",
+  "output_name": "sentence_embedding",
+  "normalize": true,
+  "query_prefix": "Represent this sentence for searching relevant passages: ",
+  "truncate_dim": 256,
+  "calibration": {
+    "profile_dense_floor_strict": 0.488,
+    "profile_dense_floor_broad": 0.438,
+    "intent_margin_scale": 0.098,
+    "intent_min_separation": 0.005,
+    "fact_merge_threshold": 0.92
+  }
+}
