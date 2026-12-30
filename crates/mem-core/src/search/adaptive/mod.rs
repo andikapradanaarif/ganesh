@@ -106,3 +106,33 @@ pub fn search_adaptive(
     });
     Ok((resp, trace))
 }
+
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_adaptive_with_debug(
+    store: &Store,
+    query: &str,
+    projects: &[String],
+    as_of: &str,
+    top_k: usize,
+    query_scope: &str,
+    cfg: &RetrievalConfig,
+    max_tier: ExecutionTier,
+) -> Result<Option<(SearchResponse, ExecutionTrace, crate::search::SearchDebug)>, StoreError> {
+    let mut driver = AdaptiveDriver::new(query, as_of, top_k, cfg, max_tier);
+    loop {
+        match driver.need() {
+            AdaptiveNeed::Done => break,
+            need => {
+                if need == AdaptiveNeed::HybridView && driver.needs_query_embedding() {
+                    let qvec = crate::embed::embed_query(query);
+                    let plan = crate::search::plan::plan_query_with_embedding(query, driver.top_k(), qvec.as_deref());
+                    driver.set_query_embedding_and_plan(qvec, plan);
+                }
+                driver.fetch_round(store, projects, as_of, query_scope)?;
+                driver.evaluate_round();
+            }
+        }
+    }
+    Ok(driver.take_result_with_debug())
+}

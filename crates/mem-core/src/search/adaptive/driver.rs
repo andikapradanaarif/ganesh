@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::facts::graph_read;
 use crate::search::plan::{self, QueryIntent};
-use crate::search::{evaluate_inner, plan::QueryPlan, query_terms, CorpusView, RetrievalConfig};
+use crate::search::{evaluate_inner, plan::QueryPlan, query_terms, CorpusView, RetrievalConfig, SearchDebug};
 use crate::search::select::RerankMemo;
 use crate::store::{eligible_revisions, Store, StoreError};
 use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier, ExecutionTrace, SearchResponse};
@@ -35,7 +35,26 @@ pub struct AdaptiveDriver {
     pub(crate) l4_candidates_found: usize,
     pub(crate) l4_passages_selected: usize,
     pub(crate) l4_bridge_ids: Vec<String>,
+    /// Whether the L4 discovery pass genuinely ran — set the moment
+    /// `bridge_passages` executes, independent of how many bridges it finds.
+    pub(crate) l4_discovery_ran: bool,
+    /// Capture-only discovery superset: every bridge candidate before the
+    /// admission cap — empty unless `capture_funnel` is on, so the hot path
+    /// pays zero extra allocation.
+    pub(crate) l4_discovered_ids_capture: Vec<String>,
     result: Option<(SearchResponse, ExecutionTrace)>,
+    result_debug: Option<SearchDebug>,
+    l3_debug: Option<SearchDebug>,
+    l1_targeted_ids_capture: Vec<String>,
+    /// Eligibility counts captured when a fetch round produced zero
+    /// candidates on a non-empty eligible corpus — the empty debug then
+    /// reports real counts instead of misleading zeros.
+    /// The funnel preserved from the broadest empty recall fetch — carrying
+    /// the typed dense execution truth (`ModelMismatch`, `MatrixUnavailable`,
+    /// `EmbedderUnavailable`, `QueryEmbeddingFailed`, `Executed`) rather than
+    /// a default `NotRequested` shell — or a counts-only funnel when recall
+    /// never ran at all (stopword-only queries).
+    empty_recall_funnel: Option<crate::search::RetrievalFunnel>,
     /// The exact query plan the terminating tier evaluated with — set inside
     /// `finish` so a certificate can never be computed from a stale pre-
     /// restart preparation plan. `None` until termination, reset to `None`
@@ -63,6 +82,35 @@ pub struct AdaptiveDriver {
     pub(crate) l1_non_entity_terms: std::collections::HashSet<String>,
 }
 
+/// Traced fetch for the adaptive ladder: identical retrieval, plus the
+/// empty-recall preservation channel. When the fetch comes back empty the
+/// measured funnel — real dense execution status included — becomes the
+/// ladder's empty-recall evidence, overwriting any narrower round's.
+/// A free function (not a method) so callers can pass disjoint borrows of
+/// the driver's `qvec` and `empty_recall_funnel` fields in one expression.
+#[allow(clippy::too_many_arguments)]
+fn fetch_view_traced(
+    store: &Store,
+    terms: &[String],
+    qvec: Option<&[f32]>,
+    cfg: &crate::search::RetrievalConfig,
+    projects: &[String],
+    as_of: &str,
+    query_scope: &str,
+    temporal_window: Option<&crate::temporal::TemporalWindow>,
+    query_plan: crate::search::plan::QueryPlan,
+    capture_funnel: bool,
+    empty_recall_funnel: &mut Option<crate::search::RetrievalFunnel>,
+) -> Result<Option<CorpusView>, StoreError> {
+    let mut preserved = crate::search::RetrievalFunnel::default();
+    let slot = if capture_funnel { Some(&mut preserved) } else { None };
+    let view = CorpusView::fetch_with_temporal_traced(store, terms, qvec, cfg, projects, as_of, query_scope, temporal_window, query_plan, slot)?;
+    if view.is_none() && capture_funnel {
+        *empty_recall_funnel = Some(preserved);
+    }
+    Ok(view)
+}
+
 impl AdaptiveDriver {
     pub fn new(query: &str, as_of: &str, top_k: usize, cfg: &RetrievalConfig, max_tier: ExecutionTier) -> Self {
         let mut cfg2 = cfg.clone();
@@ -86,7 +134,13 @@ impl AdaptiveDriver {
             l4_candidates_found: 0,
             l4_passages_selected: 0,
             l4_bridge_ids: Vec::new(),
+            l4_discovery_ran: false,
+            l4_discovered_ids_capture: Vec::new(),
             result: None,
+            result_debug: None,
+            l3_debug: None,
+            l1_targeted_ids_capture: Vec::new(),
+            empty_recall_funnel: None,
             evaluated_plan: None,
             l3_top: Vec::new(),
             l3_idf_union: 0.0,
@@ -168,6 +222,47 @@ impl AdaptiveDriver {
         }
     }
 
+    pub fn take_result_with_debug(self) -> Option<(SearchResponse, ExecutionTrace, SearchDebug)> {
+        match (self.result, self.result_debug) {
+            (Some((resp, trace)), Some(debug)) => Some((resp, trace, debug)),
+            _ => None,
+        }
+    }
+
+    fn capture_debug(&self, debug: SearchDebug) -> Option<SearchDebug> {
+        self.cfg.capture_funnel.then_some(debug)
+    }
+
+    /// Recall never ran at all (stopword-only terms): the empty funnel still
+    /// certifies the real eligible corpus — zero counts would impersonate
+    /// an empty store — while `DenseExecution::NotRequested` stays honest
+    /// because the dense scan genuinely never executed. (See
+    /// `fetch_view_traced` for the measured-empty path, where recall DID run.)
+    fn capture_empty_recall_counts(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) {
+        if !self.cfg.capture_funnel {
+            return;
+        }
+        if let Ok(eligible) = eligible_revisions(store, projects, as_of, query_scope) {
+            let passages = crate::search::recall::eligible_passage_count(store, &eligible).unwrap_or(0);
+            let f = crate::search::RetrievalFunnel {
+                eligible_revisions: eligible.len(),
+                eligible_passages: passages,
+                ..Default::default()
+            };
+            self.empty_recall_funnel = Some(f);
+        }
+    }
+
+    fn capture_l1_targeted(&mut self, targeted: &[String]) {
+        if self.cfg.capture_funnel {
+            for pid in targeted {
+                if !self.l1_targeted_ids_capture.contains(pid) {
+                    self.l1_targeted_ids_capture.push(pid.clone());
+                }
+            }
+        }
+    }
+
     fn trace(&self, tier_executed: ExecutionTier) -> ExecutionTrace {
         ExecutionTrace {
             tier_executed,
@@ -180,7 +275,31 @@ impl AdaptiveDriver {
         }
     }
 
-    fn finish(&mut self, tier: ExecutionTier, resp: SearchResponse) {
+    fn empty_capture_debug(&self) -> SearchDebug {
+        let empty_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
+        let mut debug = SearchDebug {
+            union_coverage: 0.0,
+            top_coverage: 0.0,
+            idf_union_coverage: 0.0,
+            idf_top_coverage: 0.0,
+            idf2_union_coverage: 0.0,
+            terms: query_terms(&self.query),
+            unmatched_terms: vec![],
+            candidates: vec![],
+            selected: vec![],
+            trace: crate::accept::AcceptanceTrace::default(),
+            rerank_scores: vec![],
+            intent: empty_plan.intent,
+            intent_weights: empty_plan.intent_weights,
+            funnel: Some(crate::search::RetrievalFunnel::default()),
+        };
+        if let Some(preserved) = &self.empty_recall_funnel {
+            debug.funnel = Some(preserved.clone());
+        }
+        debug
+    }
+
+    fn finish(&mut self, tier: ExecutionTier, resp: SearchResponse, debug: Option<SearchDebug>) {
         // Every terminating adaptive path echoes the requested as_of —
         // evaluate_inner-derived responses and hand-built insufficient()
         // answers alike — before certification and caching: a historical
@@ -197,6 +316,16 @@ impl AdaptiveDriver {
             _ => self.hybrid_plan(),
         });
         let trace = self.trace(tier);
+        let debug = debug.or_else(|| self.cfg.capture_funnel.then(|| self.empty_capture_debug()));
+        if let Some(mut debug) = debug {
+            if let Some(f) = debug.funnel.as_mut() {
+                f.l1_targeted_ids = self.l1_targeted_ids_capture.clone();
+                f.l4_bridge_ids = self.l4_bridge_ids.clone();
+                f.l4_discovered_ids = self.l4_discovered_ids_capture.clone();
+                f.l4_discovery_ran = self.l4_discovery_ran;
+            }
+            self.result_debug = Some(debug);
+        }
         self.result = Some((resp, trace));
         self.need = AdaptiveNeed::Done;
     }
@@ -213,10 +342,18 @@ impl AdaptiveDriver {
     // ------------------------------------------------------------------
 
     pub fn fetch_round(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<(), StoreError> {
+        let _graph_expand_timer = match self.need {
+            AdaptiveNeed::TargetedL1 | AdaptiveNeed::BridgeL4 => crate::profiling::timer(crate::profiling::Stage::GraphExpand),
+            _ => None,
+        };
         match self.need {
             AdaptiveNeed::LexicalView => {
                 let terms = query_terms(&self.query);
                 if terms.is_empty() {
+                    // Stopword-only queries never reach recall, but the
+                    // funnel must still certify the eligible corpus they
+                    // missed — zero counts would impersonate an empty store.
+                    self.capture_empty_recall_counts(store, projects, as_of, query_scope);
                     return Ok(());
                 }
                 let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
@@ -235,7 +372,7 @@ impl AdaptiveDriver {
                 };
                 // qvec = None: the dense scan inside fetch is skipped entirely,
                 // so L0/L1 pay zero embedding scan cost.
-                let view = CorpusView::fetch_with_temporal(store, &terms, None, &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
+                let view = fetch_view_traced(store, &terms, None, &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, self.cfg.capture_funnel, &mut self.empty_recall_funnel)?;
                 self.lexical_view = view;
                 Ok(())
             }
@@ -270,6 +407,7 @@ impl AdaptiveDriver {
                 }
                 self.l1_non_entity_terms = all_terms.difference(&mention_terms).cloned().collect();
                 let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+                self.capture_l1_targeted(&targeted);
                 self.l1_targeted_pids = targeted.iter().cloned().collect();
                 self.l1_targeted_evidence = graph_read::targeted_evidence_for(&facts);
                 match self.lexical_view.as_mut() {
@@ -283,7 +421,7 @@ impl AdaptiveDriver {
                             // construct the corpus view directly from it.
                             let terms = query_terms(&self.query);
                             let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
-                            let view = build_corpus_view_from_passages(store, &terms, targeted, &eligible, query_plan)?;
+                            let view = build_corpus_view_from_passages(store, &terms, targeted, &eligible, query_plan, self.cfg.capture_funnel)?;
                             if view.candidates.is_empty() {
                                 self.pending_targeted = Vec::new();
                             } else {
@@ -297,6 +435,7 @@ impl AdaptiveDriver {
             AdaptiveNeed::HybridView => {
                 let terms = query_terms(&self.query);
                 if terms.is_empty() {
+                    self.capture_empty_recall_counts(store, projects, as_of, query_scope);
                     return Ok(());
                 }
                 self.dense_used = self.qvec.is_some();
@@ -310,8 +449,27 @@ impl AdaptiveDriver {
                 } else {
                     None
                 };
-                let view = CorpusView::fetch_with_temporal(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan)?;
+                let view = fetch_view_traced(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, self.cfg.capture_funnel, &mut self.empty_recall_funnel)?;
                 self.hybrid_view = view;
+                // Hybrid rounds always intend dense recall when the embedder
+                // is available: a missing embedding here is a genuine
+                // inference failure, not an intentional lexical-only scan.
+                // The upgrade applies to the non-empty view's funnel AND the
+                // preserved empty-recall funnel alike.
+                if self.qvec.is_none() && crate::embed::available() {
+                    if let Some(v) = self.hybrid_view.as_mut() {
+                        if let Some(f) = v.funnel.as_mut() {
+                            if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                                f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                            }
+                        }
+                    }
+                    if let Some(f) = self.empty_recall_funnel.as_mut() {
+                        if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                            f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                        }
+                    }
+                }
                 // H6: a completely empty hybrid fetch must never strand
                 // targeted-only grounded evidence — when neither retriever
                 // surfaces the passages the graph knows answer the query,
@@ -339,6 +497,7 @@ impl AdaptiveDriver {
                         let seeds = graph_read::resolve_query_entities_indexed(store, &self.query, projects, 8)?;
                         if !seeds.is_empty() {
                             let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+                            self.capture_l1_targeted(&targeted);
                             for p in &targeted {
                                 self.l1_targeted_pids.insert(p.clone());
                             }
@@ -348,11 +507,29 @@ impl AdaptiveDriver {
                     }
                     if !targeted_pids.is_empty() {
                         let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
-                        let built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan)?;
+                        let mut built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan, self.cfg.capture_funnel)?;
                         if !built.candidates.is_empty() {
+                            // F14: the rescue view REPLACES the empty hybrid
+                            // fetch, so it inherits that fetch's measured
+                            // dense-execution truth — a model mismatch (or an
+                            // executed empty scan, or an unavailable backend)
+                            // must not regress to `NotRequested` just because
+                            // targeted evidence rescued the round. Both fields
+                            // copy together, preserving the invariant
+                            // `dense_ran == (dense_execution == Executed)`.
+                            // Zero work when capture is off: both funnels are
+                            // `None` then.
+                            if let (Some(bf), Some(preserved)) = (built.funnel.as_mut(), self.empty_recall_funnel.as_ref()) {
+                                bf.dense_execution = preserved.dense_execution;
+                                bf.dense_ran = preserved.dense_ran;
+                            }
                             self.hybrid_view = Some(built);
+                            // The rescue consumed the empty-fetch evidence —
+                            // no stale state may outlive it.
+                            self.empty_recall_funnel = None;
                         }
                     }
+
                 }
                 // L1 targeted hits join the hybrid pool (spec 2.3), even
                 // when the lexical pool was empty and they never merged.
@@ -373,7 +550,11 @@ impl AdaptiveDriver {
                         .collect();
                     for cand in missing {
                         if !hybrid.candidates.iter().any(|c| c.passage_id == cand.passage_id) {
+                            let captured_pid = hybrid.funnel.as_ref().map(|_| cand.passage_id.clone());
                             hybrid.candidates.push(cand);
+                            if let (Some(f), Some(pid)) = (hybrid.funnel.as_mut(), captured_pid) {
+                                f.pool_ids.push(pid);
+                            }
                         }
                     }
                 }
@@ -384,7 +565,17 @@ impl AdaptiveDriver {
                     return Ok(());
                 }
                 let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref())?;
+                // The discovery pass RAN — even when it returns zero bridges.
+                // That distinction is the conditional-recall denominator:
+                // "ran, found nothing" is evidence; "never ran" is not.
+                self.l4_discovery_ran = true;
                 self.l4_candidates_found = bridges.len();
+                // Discovery-vs-admission attribution (capture-only): every
+                // discovered bridge is remembered before the cap so the
+                // funnel can distinguish "never found" from "found but cut".
+                if self.cfg.capture_funnel {
+                    self.l4_discovered_ids_capture = bridges.clone();
+                }
                 // At most the 6 highest-priority bridges are admitted for
                 // rescoring (up to 12 discovered still report in
                 // l4_candidates_found) — bounding marginal MiniLM inference.
@@ -459,13 +650,13 @@ impl AdaptiveDriver {
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L0));
-            self.finish(ExecutionTier::L0, resp);
+            self.finish(ExecutionTier::L0, resp, self.capture_debug(debug));
             return false;
         }
         match l0_verdict(view, &resp, &debug, &self.cfg) {
             Verdict::Satisfied(reason) => {
                 self.steps.push(ExecutionStep { tier: ExecutionTier::L0, outcome: ExecutionOutcome::Satisfied, reason });
-                self.finish(ExecutionTier::L0, resp);
+                self.finish(ExecutionTier::L0, resp, self.capture_debug(debug));
                 false
             }
             Verdict::Escalate(reason) => {
@@ -497,7 +688,7 @@ impl AdaptiveDriver {
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L1));
-            self.finish(ExecutionTier::L1, resp);
+            self.finish(ExecutionTier::L1, resp, self.capture_debug(debug));
             return false;
         }
         // Acceptance is never weakened by soft mode: an abstaining decision
@@ -525,7 +716,7 @@ impl AdaptiveDriver {
             && !resp.passages.is_empty();
         if satisfied {
             self.steps.push(ExecutionStep { tier: ExecutionTier::L1, outcome: ExecutionOutcome::Satisfied, reason: "entity_temporal_direct_hit".to_string() });
-            self.finish(ExecutionTier::L1, resp);
+            self.finish(ExecutionTier::L1, resp, self.capture_debug(debug));
             false
         } else {
             let reason = match corroboration {
@@ -557,7 +748,7 @@ impl AdaptiveDriver {
         let Some(view) = self.hybrid_view.as_ref() else {
             if capped {
                 self.steps.push(cap_step(ExecutionTier::L2));
-                self.finish(ExecutionTier::L2, insufficient(&self.query, &self.as_of));
+                self.finish(ExecutionTier::L2, insufficient(&self.query, &self.as_of), None);
                 return false;
             }
             self.steps.push(ExecutionStep { tier: ExecutionTier::L2, outcome: ExecutionOutcome::Escalated, reason: "no_candidates".to_string() });
@@ -567,7 +758,7 @@ impl AdaptiveDriver {
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L2));
-            self.finish(ExecutionTier::L2, resp);
+            self.finish(ExecutionTier::L2, resp, self.capture_debug(debug));
             return false;
         }
         // BM25+dense consensus, evaluated against the ACTUALLY SELECTED
@@ -604,7 +795,7 @@ impl AdaptiveDriver {
             && !resp.passages.is_empty();
         if satisfied {
             self.steps.push(ExecutionStep { tier: ExecutionTier::L2, outcome: ExecutionOutcome::Satisfied, reason: "hybrid_consensus".to_string() });
-            self.finish(ExecutionTier::L2, resp);
+            self.finish(ExecutionTier::L2, resp, self.capture_debug(debug));
             false
         } else {
             let reason = if !consensus {
@@ -626,7 +817,7 @@ impl AdaptiveDriver {
             // has no seeds to work with either.
             let resp = insufficient(&self.query, &self.as_of);
             self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: "no_candidates".to_string() });
-            self.finish(ExecutionTier::L3, resp);
+            self.finish(ExecutionTier::L3, resp, None);
             return false;
         };
         let mut memo = std::mem::take(&mut self.rerank_memo);
@@ -648,10 +839,11 @@ impl AdaptiveDriver {
         self.l3_idf_union = debug.idf_union_coverage;
         self.l3_evaluated = true;
         self.l3_resp = Some(resp.clone());
+        self.l3_debug = if self.cfg.capture_funnel { Some(debug.clone()) } else { None };
 
         if capped {
             self.steps.push(cap_step(ExecutionTier::L3));
-            self.finish(ExecutionTier::L3, resp);
+            self.finish(ExecutionTier::L3, resp, self.capture_debug(debug));
             return false;
         }
         // K11b — surgical L4 escalation criteria: multi-hop structure,
@@ -698,7 +890,7 @@ impl AdaptiveDriver {
             // exactly matching the legacy path's vocabulary.
             let reason = if self.rerank_used { "reranked_sufficient" } else { "sufficient" };
             self.steps.push(ExecutionStep { tier: ExecutionTier::L3, outcome: ExecutionOutcome::Satisfied, reason: reason.to_string() });
-            self.finish(ExecutionTier::L3, resp);
+            self.finish(ExecutionTier::L3, resp, self.capture_debug(debug));
             false
         }
     }
@@ -707,7 +899,7 @@ impl AdaptiveDriver {
         let Some(view) = self.hybrid_view.as_ref() else {
             let resp = insufficient(&self.query, &self.as_of);
             self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "no_candidates".to_string() });
-            self.finish(ExecutionTier::L4, resp);
+            self.finish(ExecutionTier::L4, resp, None);
             return;
         };
         if self.l4_bridge_ids.is_empty() {
@@ -717,11 +909,12 @@ impl AdaptiveDriver {
             // at full cost — reuse the captured L3 result verbatim.
             self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "multihop_no_bridges".to_string() });
             let resp = self.l3_resp.clone().unwrap_or_else(|| insufficient(&self.query, &self.as_of));
-            self.finish(ExecutionTier::L4, resp);
+            let l3_debug = self.l3_debug.take();
+            self.finish(ExecutionTier::L4, resp, l3_debug);
             return;
         }
         let mut memo = std::mem::take(&mut self.rerank_memo);
-        let (resp, _debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
         self.rerank_memo = memo;
         self.l4_passages_selected = resp
             .passages
@@ -729,7 +922,7 @@ impl AdaptiveDriver {
             .filter(|p| self.l4_bridge_ids.iter().any(|b| b == &p.passage_id))
             .count();
         self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "multihop_expanded".to_string() });
-        self.finish(ExecutionTier::L4, resp);
+        self.finish(ExecutionTier::L4, resp, self.capture_debug(debug));
     }
 
     /// Shared empty-pool escalation: record the miss and advance, or finish
@@ -737,7 +930,7 @@ impl AdaptiveDriver {
     fn zero_candidates(&mut self, tier: ExecutionTier, capped: bool, next_need: AdaptiveNeed, next_tier: ExecutionTier) -> bool {
         if capped {
             self.steps.push(cap_step(tier));
-            self.finish(tier, insufficient(&self.query, &self.as_of));
+            self.finish(tier, insufficient(&self.query, &self.as_of), None);
         } else {
             self.steps.push(ExecutionStep { tier, outcome: ExecutionOutcome::Escalated, reason: "no_candidates".to_string() });
             self.tier = next_tier;

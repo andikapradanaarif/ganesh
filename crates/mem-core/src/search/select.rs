@@ -33,6 +33,11 @@ pub(crate) struct RerankMemo {
     pub scores: std::collections::HashMap<String, f32>,
     pub min_precise: Option<f32>,
     pub min_backfill: Option<f32>,
+    /// Strictly observational cascade certificate: the precise window the
+    /// wide cascade actually floored rows under in an earlier round, copied
+    /// verbatim from the scoring call's execution metadata. Never consulted
+    /// for ranking or clamping — `min_precise`/`min_backfill` carry that.
+    pub wide_precise_window: Option<usize>,
 }
 
 /// `rerank_memo` carries deterministic base cross-encoder scores keyed by
@@ -54,6 +59,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         rerank_scores: vec![],
         intent: view.plan.intent,
         intent_weights: view.plan.intent_weights,
+        funnel: view.funnel.clone(),
     };
     let empty = |status: &str| SearchResponse {
         status: status.to_string(),
@@ -121,6 +127,11 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         }
         _ => (0..candidate_texts.len()).collect(),
     };
+
+    if let Some(f) = debug.funnel.as_mut() {
+        f.pool_ids = view.candidates.iter().map(|c| c.passage_id.clone()).collect();
+        f.subject_filtered_ids = eligible.iter().map(|&idx| view.candidates[idx].passage_id.clone()).collect();
+    }
 
     let term_present = |term: &str, tokens: &[String]| tokens.iter().any(|h| h == term);
 
@@ -293,15 +304,20 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         // parallel exact path — a handful of new passages must not serialize
         // on one worker when prewarmed wide workers idle.
         let small_memoized_wide = memoized && cfg.top_k > 3 && !infer_ref.is_empty() && infer_ref.len() <= 8;
-        let inferred: Option<Vec<f32>> = if infer_ref.is_empty() {
-            Some(Vec::new())
+        let inferred_exec: Option<crate::models::RerankExecution> = if infer_ref.is_empty() {
+            Some(crate::models::RerankExecution::default())
         } else if small_memoized_wide {
-            crate::rerank::score_batch_parallel_small(query, infer_ref)
+            crate::rerank::score_batch_parallel_small_traced(query, infer_ref)
         } else if cfg.top_k > 3 {
-            crate::rerank::score_batch_wide(query, infer_ref)
+            crate::rerank::score_batch_wide_traced(query, infer_ref)
         } else {
-            crate::rerank::score_batch(query, infer_ref)
+            crate::rerank::score_batch_traced(query, infer_ref)
         };
+        // The precise-window certificate is execution truth: the backend
+        // reports exactly when the cascade floored rows — never inferred
+        // from batch shape, worker count, or memo envelopes downstream.
+        let exec_wide_window = inferred_exec.as_ref().and_then(|exec| exec.wide_precise_window);
+        let inferred: Option<Vec<f32>> = inferred_exec.map(|exec| exec.scores);
         // Wide-cascade envelope capture: when the infer batch itself ran as
         // a cascade (top_k > 3 with more rows than the precise window), the
         // first precise_n logits are genuine and the tail is synthetic
@@ -321,6 +337,17 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                             }
                         }
                     }
+                }
+            }
+        }
+        // Observational memo certificate: when this round's scoring genuinely
+        // floored rows, remember the precise window so later rounds — whose
+        // small bridge batches score exactly — still certify the cascade the
+        // backfill rows were born in.
+        if exec_wide_window.is_some() {
+            if let Some(m) = rerank_memo.as_deref_mut() {
+                if m.wide_precise_window.is_none() {
+                    m.wide_precise_window = exec_wide_window;
                 }
             }
         }
@@ -376,7 +403,19 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             for (i, s) in &scored {
                 debug.rerank_scores.push((rows[*i].passage_id.clone(), *s));
             }
-            rerank_order = Some(scored.into_iter().map(|(i, _)| i).collect());
+            let order: Vec<usize> = scored.into_iter().map(|(i, _)| i).collect();
+            if let Some(f) = debug.funnel.as_mut() {
+                f.reranked_ids = order.iter().map(|&idx| rows[idx].passage_id.clone()).collect();
+                f.rerank_ran = true;
+                // The precise-window certificate is pure execution truth,
+                // reported by the scoring backend itself: the wide cascade
+                // sets it exactly when rows were synthetically floored, exact
+                // scoring never does. A memoized certificate from an earlier
+                // cascade round survives onto the funnel because the backfill
+                // rows joined this round were floored under that window.
+                f.wide_precise_window = exec_wide_window.or_else(|| rerank_memo.as_deref().and_then(|m| m.wide_precise_window));
+            }
+            rerank_order = Some(order);
         }
     }
 
@@ -561,6 +600,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
     }
     selected
     };
+    let selection_timer = crate::profiling::timer(crate::profiling::Stage::Selection);
     let mut selected: Vec<usize> = do_selection(&eligible, &rerank_order);
 
     // Authority-loser resolution BEFORE acceptance, iterated to a FIXED
@@ -598,6 +638,8 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         }
         selected = do_selection(&filtered_eligible, &filtered_order);
     }
+
+    drop(selection_timer);
 
     let passage_texts: Vec<(String, Vec<String>)> = selected.iter()
         .map(|idx| (candidate_texts[*idx].0.clone(), candidate_texts[*idx].1.clone()))
@@ -686,6 +728,9 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         })
         .collect();
     debug.selected = passage_texts.iter().map(|(pid, _)| pid.clone()).collect();
+    if let Some(f) = debug.funnel.as_mut() {
+        f.selected_ids = debug.selected.clone();
+    }
 
     // M2 phase 2: assemble guard-scanning pool context — passages that entered
     // the fused pool but were not selected. Disqualifying epistemic evidence
@@ -789,7 +834,9 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         skip_qa_verifier: skip_qa_verifier(cfg),
         pool_context: &pool_context,
     };
+    let acceptance_timer = crate::profiling::timer(crate::profiling::Stage::Acceptance);
     let trace = accept::decide(&input);
+    drop(acceptance_timer);
     let abstain = trace.decision != "ok";
     debug.trace = trace;
     let hits = super::select_hits::build_hits(view, &passage_texts, cfg.top_k);
@@ -816,6 +863,9 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         if !cfg.include_abstained_passages {
             return (empty("insufficient_context"), debug);
         }
+        if let Some(f) = debug.funnel.as_mut() {
+            f.delivered_ids = hits.iter().map(|h| h.passage_id.clone()).collect();
+        }
         return (SearchResponse {
             status: "insufficient_context".to_string(),
             query: query.to_string(),
@@ -832,6 +882,9 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         }, debug);
     }
 
+    if let Some(f) = debug.funnel.as_mut() {
+        f.delivered_ids = hits.iter().map(|h| h.passage_id.clone()).collect();
+    }
     (super::select_finish::finish_response(query, hits, conflicted, &debug, as_of), debug)
 }
 

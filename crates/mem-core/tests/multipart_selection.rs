@@ -68,7 +68,7 @@ fn view(candidates: Vec<CandidateRow>) -> CorpusView {
             *df.entry(t.to_string()).or_insert(0) += 1;
         }
     }
-    CorpusView { npass: candidates.len(), candidates, sources: vec![], df, plan: mem_core::search::plan::QueryPlan::narrow() }
+    CorpusView { npass: candidates.len(), candidates, sources: vec![], df, plan: mem_core::search::plan::QueryPlan::narrow(), funnel: None }
 }
 
 fn cfg(top_k: usize) -> RetrievalConfig {
@@ -85,6 +85,7 @@ fn cfg(top_k: usize) -> RetrievalConfig {
         action_check: false,
         include_abstained_passages: true,
         expanded_pool_floor: 64,
+        capture_funnel: false,
     }
 }
 

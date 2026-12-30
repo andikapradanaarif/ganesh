@@ -152,17 +152,266 @@ fn loo_intent_probe(families: &[Vec<Vec<f32>>]) -> Option<LooProbe> {
     })
 }
 
+
+/// Min/mean/max summary plus the separation-band verdict shared by the
+/// reranker and QA verifier probes. Kept pure for deterministic unit tests:
+/// any non-finite input is a hard error because a NaN or infinite logit
+/// means the model artifact is broken, not merely weak.
+pub(crate) struct SeparationSummary {
+    pub pos_min: f64,
+    pub pos_mean: f64,
+    pub pos_max: f64,
+    pub neg_min: f64,
+    pub neg_mean: f64,
+    pub neg_max: f64,
+    pub positive_minus_negative_gap: f64,
+    pub clean_separation: bool,
+}
+
+pub(crate) fn summarize_separation(positive: &[f64], negative: &[f64]) -> Result<SeparationSummary, String> {
+    if positive.is_empty() || negative.is_empty() {
+        return Err("empty positive or negative sample".to_string());
+    }
+    for v in positive.iter().chain(negative.iter()) {
+        if !v.is_finite() {
+            return Err(format!("non-finite value {v}"));
+        }
+    }
+    let stats = |xs: &[f64]| {
+        let min = xs.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mean = xs.iter().sum::<f64>() / xs.len() as f64;
+        (min, mean, max)
+    };
+    let (pos_min, pos_mean, pos_max) = stats(positive);
+    let (neg_min, neg_mean, neg_max) = stats(negative);
+    let gap = pos_min - neg_max;
+    Ok(SeparationSummary {
+        pos_min,
+        pos_mean,
+        pos_max,
+        neg_min,
+        neg_mean,
+        neg_max,
+        positive_minus_negative_gap: gap,
+        clean_separation: gap > 0.0,
+    })
+}
+
+/// Cross-encoder probe: the same six positive/trivia pairs used for the
+/// embedder geometry — they already share the subject entity Alice, which is
+/// exactly the hard-negative distribution a reranker must reject.
+/// Every timed/warm-up inference call in this probe is validated, never
+/// discarded: a latency number measured over a failing or degenerate batch
+/// is not evidence of anything. Cardinality is exact, every value must be
+/// finite, and embeddings must be unit-valid — a violation fails the probe
+/// loudly instead of publishing a meaningless millisecond figure.
+fn checked_score_batch(q: &str, passages: &[String]) -> Result<Vec<f32>, String> {
+    let scores = mem_core::rerank::score_batch(q, passages)
+        .ok_or_else(|| "reranker scoring returned None during latency probe".to_string())?;
+    if scores.len() != passages.len() {
+        return Err(format!("reranker returned {} scores for {} passages during latency probe", scores.len(), passages.len()));
+    }
+    if scores.iter().any(|v| !v.is_finite()) {
+        return Err("reranker returned non-finite scores during latency probe".to_string());
+    }
+    Ok(scores)
+}
+
+fn checked_verify_pair(q: &str, passage: &str) -> Result<mem_core::qa_verify::QaVerdict, String> {
+    let verdict = mem_core::qa_verify::verify_pair(q, passage)
+        .ok_or_else(|| "QA verifier returned None during latency probe".to_string())?;
+    if !verdict.margin.is_finite() || !verdict.null_score.is_finite() || !verdict.best_span_score.is_finite() {
+        return Err("QA verifier returned non-finite scores during latency probe".to_string());
+    }
+    Ok(verdict)
+}
+
+fn checked_embed_query(q: &str) -> Result<Vec<f32>, String> {
+    let vector = mem_core::embed::embed_query(q)
+        .ok_or_else(|| "embedder query embedding returned None during latency probe".to_string())?;
+    if !mem_core::embed::is_valid_unit_vector(&vector) {
+        return Err("embedder returned a non-unit or non-finite query vector during latency probe".to_string());
+    }
+    Ok(vector)
+}
+
+fn checked_embed_batch(texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    let vectors = mem_core::embed::embed_batch(texts)
+        .ok_or_else(|| "embedder batch embedding returned None during latency probe".to_string())?;
+    if vectors.len() != texts.len() {
+        return Err(format!("embedder returned {} vectors for {} texts during latency probe", vectors.len(), texts.len()));
+    }
+    if vectors.iter().any(|v| !mem_core::embed::is_valid_unit_vector(v)) {
+        return Err("embedder returned non-unit or non-finite batch vectors during latency probe".to_string());
+    }
+    Ok(vectors)
+}
+
+fn probe_reranker() -> Result<Value, String> {
+    if !mem_core::rerank::available() {
+        return Ok(json!({"available": false}));
+    }
+    let mut pos_logits = Vec::new();
+    let mut neg_logits = Vec::new();
+    for (i, (q, pos_passage)) in POSITIVE_PAIRS.iter().enumerate() {
+        let neg_passage = TRIVIA_PAIRS[i].1;
+        let candidates = vec![pos_passage.to_string(), neg_passage.to_string()];
+        let scores = mem_core::rerank::score_batch(q, &candidates).ok_or_else(|| "reranker scoring returned None".to_string())?;
+        if scores.len() != 2 {
+            return Err(format!("reranker returned {} scores for 2 candidates", scores.len()));
+        }
+        pos_logits.push(scores[0] as f64);
+        neg_logits.push(scores[1] as f64);
+    }
+    let summary = summarize_separation(&pos_logits, &neg_logits)?;
+    // CPU latency after warm-up: one pair, then a 16-passage batch.
+    let warm_q = POSITIVE_PAIRS[0].0;
+    let warm_p = vec![POSITIVE_PAIRS[0].1.to_string()];
+    checked_score_batch(warm_q, &warm_p)?;
+    let t0 = Instant::now();
+    let reps = 5;
+    for _ in 0..reps {
+        checked_score_batch(warm_q, &warm_p)?;
+    }
+    let single_pair_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+    let batch: Vec<String> = (0..16).map(|i| format!("Synthetic reranker calibration passage number {i} about neutral everyday topics.")).collect();
+    checked_score_batch(warm_q, &batch)?;
+    let t1 = Instant::now();
+    checked_score_batch(warm_q, &batch)?;
+    let batch16_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    // Identity and parameters come from the loaded instance's immutable
+    // load-time state — re-reading the directory here would report post-load
+    // file edits that the running model never saw.
+    Ok(json!({
+        "available": true,
+        "bundle_hash": mem_core::rerank::model_hash(),
+        "manifest": mem_core::rerank::active_manifest_params(),
+        "positive_logits": { "values": pos_logits, "min": summary.pos_min, "mean": summary.pos_mean, "max": summary.pos_max },
+        "hard_negative_logits": { "values": neg_logits, "min": summary.neg_min, "mean": summary.neg_mean, "max": summary.neg_max },
+        "separation_band": {
+            "positive_minus_negative_gap": summary.positive_minus_negative_gap,
+            "clean_separation": summary.clean_separation,
+        },
+        "latency": { "single_pair_ms": single_pair_ms, "batch16_ms": batch16_ms },
+    }))
+}
+
+/// Answerable extractive pairs: the passage states the answer verbatim, so a
+/// healthy SQuAD verifier returns a positive margin and a non-empty span.
+const QA_ANSWERABLE: &[(&str, &str)] = &[
+    ("Where does Alice live?", "Alice lives in Paris, the French capital."),
+    ("What does Alice do for work?", "Alice works as a pastry chef in a small bakery."),
+    ("Which instrument does Alice play?", "Alice plays the violin in a string quartet."),
+    ("What is Alice's favorite drink?", "Alice's favorite drink is mint tea."),
+    ("Where did Alice study?", "Alice studied at the university in Heidelberg."),
+];
+
+/// Unanswerable pairs sharing the subject entity: the passage is about Alice
+/// but carries zero answer content, so the margin should collapse below the
+/// answerable distribution.
+const QA_UNANSWERABLE: &[(&str, &str)] = &[
+    ("Where does Alice live?", "Alice went camping in the mountains last weekend."),
+    ("What does Alice do for work?", "Alice renewed the spreadsheet software license."),
+    ("Which instrument does Alice play?", "Alice visited the dentist on Tuesday."),
+    ("What is Alice's favorite drink?", "Alice bought a birthday gift for her sister."),
+    ("Where did Alice study?", "Alice keeps a small herb garden on the balcony."),
+];
+
+fn probe_qa_verifier() -> Result<Value, String> {
+    if !mem_core::qa_verify::available() {
+        return Ok(json!({"available": false}));
+    }
+    let mut answerable_margins = Vec::new();
+    let mut unanswerable_margins = Vec::new();
+    let mut non_empty_spans = 0usize;
+    for (q, passage) in QA_ANSWERABLE {
+        let verdict = mem_core::qa_verify::verify_pair(q, passage).ok_or_else(|| "QA verifier returned None".to_string())?;
+        answerable_margins.push(verdict.margin as f64);
+        if !verdict.span.trim().is_empty() {
+            non_empty_spans += 1;
+        }
+    }
+    for (q, passage) in QA_UNANSWERABLE {
+        let verdict = mem_core::qa_verify::verify_pair(q, passage).ok_or_else(|| "QA verifier returned None".to_string())?;
+        unanswerable_margins.push(verdict.margin as f64);
+    }
+    let summary = summarize_separation(&answerable_margins, &unanswerable_margins)?;
+    // CPU latency after warm-up: one pair, then the production top-3 shape.
+    let (wq, wp) = QA_ANSWERABLE[0];
+    checked_verify_pair(wq, wp)?;
+    let t0 = Instant::now();
+    let reps = 5;
+    for _ in 0..reps {
+        checked_verify_pair(wq, wp)?;
+    }
+    let single_pair_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+    let top3: Vec<(&str, &str)> = QA_ANSWERABLE.iter().take(3).cloned().collect();
+    for (q, p) in &top3 {
+        checked_verify_pair(q, p)?;
+    }
+    let t1 = Instant::now();
+    for (q, p) in &top3 {
+        checked_verify_pair(q, p)?;
+    }
+    let top3_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let calibration = mem_core::qa_verify::active_calibration();
+    // Same immutable load-time sourcing as the reranker section.
+    Ok(json!({
+        "available": true,
+        "bundle_hash": mem_core::qa_verify::model_hash(),
+        "manifest": mem_core::qa_verify::active_manifest_params(),
+        "calibration": {
+            "unanswerable_threshold": calibration.unanswerable_threshold,
+            "supported_margin": calibration.supported_margin,
+            "early_exit_margin": calibration.early_exit_margin,
+        },
+        "answerable_margins": { "values": answerable_margins, "min": summary.pos_min, "mean": summary.pos_mean, "max": summary.pos_max },
+        "unanswerable_margins": { "values": unanswerable_margins, "min": summary.neg_min, "mean": summary.neg_mean, "max": summary.neg_max },
+        "separation_band": {
+            "answerable_minus_unanswerable_gap": summary.positive_minus_negative_gap,
+            "clean_separation": summary.clean_separation,
+        },
+        "answerable_non_empty_spans": non_empty_spans,
+        "answerable_pair_count": QA_ANSWERABLE.len(),
+        "latency": { "single_pair_ms": single_pair_ms, "top3_ms": top3_ms },
+    }))
+}
+
 pub fn run_model_probe() -> i32 {
     let embedder_status = mem_core::embed::status_summary();
     let reranker_status = mem_core::rerank::status_summary();
+    let qa_verifier_status = mem_core::qa_verify::status_summary();
     eprintln!("{embedder_status}");
     eprintln!("{reranker_status}");
+    eprintln!("{qa_verifier_status}");
+    // Reranker and QA probes are independent of the embedder: an operator
+    // swapping only the cross-encoder still gets certified numbers for it.
+    let reranker_section = match probe_reranker() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("model-probe: reranker probe failed loudly: {e}");
+            return 1;
+        }
+    };
+    let qa_section = match probe_qa_verifier() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("model-probe: qa verifier probe failed loudly: {e}");
+            return 1;
+        }
+    };
     if !mem_core::embed::available() {
+        let process_section = json!({"peak_rss_kib": mem_core::profiling::peak_rss_kib()});
         let out = json!({
             "version": "model-probe.v1",
             "status": "embedder_unavailable",
             "embedder_status": embedder_status,
             "reranker_status": reranker_status,
+            "qa_verifier_status": qa_verifier_status,
+            "reranker": reranker_section,
+            "qa_verifier": qa_section,
+            "process": process_section,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return 0;
@@ -257,19 +506,29 @@ pub fn run_model_probe() -> i32 {
 
     // ---- Probe 3: CPU latency — single query and a 16-text batch ----
     let probe_query = "What is the calibration probe measuring today?".to_string();
-    // warm-up
-    let _ = mem_core::embed::embed_query(&probe_query);
-    let t0 = Instant::now();
-    let reps = 5;
-    for _ in 0..reps {
-        let _ = mem_core::embed::embed_query(&probe_query);
-    }
-    let single_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
     let batch_texts: Vec<String> = (0..16).map(|i| format!("Synthetic calibration document number {i} about neutral everyday topics.")).collect();
-    let _ = mem_core::embed::embed_batch(&batch_texts);
-    let t1 = Instant::now();
-    let _ = mem_core::embed::embed_batch(&batch_texts);
-    let batch16_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let embedder_latency = || -> Result<(f64, f64), String> {
+        // warm-up
+        checked_embed_query(&probe_query)?;
+        let t0 = Instant::now();
+        let reps = 5;
+        for _ in 0..reps {
+            checked_embed_query(&probe_query)?;
+        }
+        let single_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        checked_embed_batch(&batch_texts)?;
+        let t1 = Instant::now();
+        checked_embed_batch(&batch_texts)?;
+        let batch16_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        Ok((single_ms, batch16_ms))
+    };
+    let (single_ms, batch16_ms) = match embedder_latency() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("model-probe: embedder latency probe failed loudly: {e}");
+            return 1;
+        }
+    };
 
     // ---- Suggested calibration ----
     // Strict floor: midway between the strongest trivia and the weakest
@@ -300,11 +559,19 @@ pub fn run_model_probe() -> i32 {
 
     let dim = mem_core::embed::model_dim();
     let hash = mem_core::embed::model_hash();
+    // Peak RSS is captured after every probe has executed — reranker, QA
+    // verifier, embedder geometry, intent prototypes, and the latency loops
+    // — so the certified memory ceiling is never an early-run underestimate.
+    let process_section = json!({"peak_rss_kib": mem_core::profiling::peak_rss_kib()});
     let out: Value = json!({
         "version": "model-probe.v1",
         "status": "ok",
         "embedder_status": embedder_status,
         "reranker_status": reranker_status,
+        "qa_verifier_status": qa_verifier_status,
+        "reranker": reranker_section,
+        "qa_verifier": qa_section,
+        "process": process_section,
         "embedder": {
             "dim": dim,
             "bundle_hash": hash,
@@ -441,12 +708,16 @@ mod tests {
             .arg("model-probe")
             .env("MEM_EMBEDDER_MODEL_DIR", format!("{fixtures}/embedder-model"))
             .env("MEM_RERANKER_MODEL_DIR", format!("{fixtures}/reranker-model"))
+            .env("MEM_QA_VERIFIER_MODEL_DIR", format!("{fixtures}/qa-verifier-model"))
             .output()
             .expect("probe runs");
         assert_eq!(out.status.code(), Some(0), "probe exits 0: {}", String::from_utf8_lossy(&out.stderr));
         let stdout = String::from_utf8(out.stdout).expect("utf8");
         let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON on stdout");
         assert_eq!(parsed["version"].as_str(), Some("model-probe.v1"), "schema version marker present");
+        assert_eq!(parsed["reranker"]["available"].as_bool(), Some(true), "reranker probed with certified weights");
+        assert_eq!(parsed["qa_verifier"]["available"].as_bool(), Some(true), "QA verifier probed with certified weights");
+        assert!(parsed["process"]["peak_rss_kib"].as_u64().unwrap_or(0) > 0, "peak RSS captured positively");
         assert_eq!(parsed["status"].as_str(), Some("ok"), "the probe genuinely measured the fixture models, not the unavailable fallback");
         assert_eq!(parsed["embedder"]["dim"].as_u64(), Some(384), "bge-small baseline width");
         assert!(
@@ -454,4 +725,29 @@ mod tests {
             "positive paraphrase cosines actually measured"
         );
     }
+    /// Separation summaries reject non-finite inputs loudly — the probe must
+    /// never emit calibration numbers from a broken artifact.
+    #[test]
+    fn separation_summary_rejects_non_finite() {
+        assert!(super::summarize_separation(&[f64::NAN], &[0.0]).is_err());
+        assert!(super::summarize_separation(&[0.0], &[f64::INFINITY]).is_err());
+        assert!(super::summarize_separation(&[], &[0.0]).is_err());
+        assert!(super::summarize_separation(&[0.0], &[]).is_err());
+    }
+
+    /// Well-separated positive/negative samples produce a strictly positive
+    /// gap and a clean separation verdict; overlapping distributions do not.
+    #[test]
+    fn separation_summary_math() {
+        let s = super::summarize_separation(&[4.0, 5.0, 6.0], &[0.0, 1.0, 2.0]).expect("finite samples");
+        assert!((s.pos_min - 4.0).abs() < 1e-9);
+        assert!((s.pos_max - 6.0).abs() < 1e-9);
+        assert!((s.neg_max - 2.0).abs() < 1e-9);
+        assert!((s.positive_minus_negative_gap - 2.0).abs() < 1e-9);
+        assert!(s.clean_separation);
+        let overlap = super::summarize_separation(&[1.0, 2.0], &[1.5, 3.0]).expect("finite samples");
+        assert!(!overlap.clean_separation);
+        assert!(overlap.positive_minus_negative_gap < 0.0);
+    }
+
 }

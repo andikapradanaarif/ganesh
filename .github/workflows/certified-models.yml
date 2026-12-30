@@ -1,0 +1,163 @@
+name: certified-models
+
+# Certified-model gate: verifies the exact pinned ONNX artifacts against
+# .github/certified-models.json and runs the full model-required test suite
+# plus frozen executable gates through scripts/verify-certified-models.sh —
+# the same script developers run locally, so local and CI can never drift.
+# The fast ci.yml workflow is untouched: it stays green on fresh clones
+# without weights.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_v4:
+        description: "Also run the corpus-v4 frozen gate"
+        required: false
+        type: boolean
+        default: false
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  certified-models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Restore certified model weights (cache)
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          # reranker-model/ and qa-verifier-model/ are gitignored in FULL
+          # (config/tokenizer included), so caching only the onnx files
+          # restores an incomplete tree that verify-models then rejects.
+          path: |
+            fixtures/embedder-model/model-int8.onnx
+            fixtures/reranker-model
+            fixtures/qa-verifier-model
+          key: certified-models-${{ hashFiles('.github/certified-models.json') }}
+
+      - name: Download certified model weights (archive fallback)
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        env:
+          CERTIFIED_MODELS_ARCHIVE_URL: ${{ secrets.CERTIFIED_MODELS_ARCHIVE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CERTIFIED_MODELS_ARCHIVE_URL:-}" ]; then
+            echo "FATAL: no certified-model cache entry and secrets.CERTIFIED_MODELS_ARCHIVE_URL is not configured."
+            echo "Populate the cache once (workflow_dispatch with the archive secret) or configure the secret."
+            exit 1
+          fi
+          curl -fSL "$CERTIFIED_MODELS_ARCHIVE_URL" -o /tmp/certified-models.tar.gz
+          # Isolated extraction: the archive is NEVER unpacked over the
+          # checkout. It is extracted into a throwaway directory, audited
+          # for symlinks, and only the explicitly allowlisted model artifact
+          # files are copied into the tree — a crafted archive cannot
+          # overwrite source, scripts, or workflow files, and cannot smuggle
+          # a symlink whose later read escapes the model directories.
+          EXTRACT_DIR="$(mktemp -d /tmp/certified-extract.XXXXXX)"
+          tar -xzf /tmp/certified-models.tar.gz -C "$EXTRACT_DIR"
+          if find "$EXTRACT_DIR" -type l -print -quit | grep -q .; then
+            echo "FATAL: certified-model archive contains symlinks — refusing extraction"
+            find "$EXTRACT_DIR" -type l -print
+            rm -rf "$EXTRACT_DIR" /tmp/certified-models.tar.gz
+            exit 1
+          fi
+          ALLOWED="
+            fixtures/embedder-model/model-int8.onnx
+            fixtures/reranker-model/config.json
+            fixtures/reranker-model/tokenizer.json
+            fixtures/reranker-model/model-int8.onnx
+            fixtures/qa-verifier-model/config.json
+            fixtures/qa-verifier-model/tokenizer.json
+            fixtures/qa-verifier-model/vocab.txt
+            fixtures/qa-verifier-model/model-int8.onnx
+          "
+          copied=0
+          for rel in $ALLOWED; do
+            # Tolerate archives rooted directly at the repo layout or one
+            # directory above it; anything else is simply not copied and the
+            # presence check below fails loudly.
+            src=""
+            if [ -f "$EXTRACT_DIR/$rel" ]; then
+              src="$EXTRACT_DIR/$rel"
+            else
+              for candidate in "$EXTRACT_DIR"/*/"$rel"; do
+                if [ -f "$candidate" ]; then src="$candidate"; break; fi
+              done
+            fi
+            if [ -n "$src" ]; then
+              mkdir -p "$(dirname "$rel")"
+              cp "$src" "$rel"
+              copied=$((copied + 1))
+            fi
+          done
+          echo "archive: copied $copied allowlisted artifact(s) out of isolated extraction"
+          rm -rf "$EXTRACT_DIR" /tmp/certified-models.tar.gz
+          echo "archive unpacked (isolated)"
+
+      - name: Verify weights are present
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in             fixtures/embedder-model/model-int8.onnx             fixtures/reranker-model/config.json             fixtures/reranker-model/tokenizer.json             fixtures/reranker-model/model-int8.onnx             fixtures/qa-verifier-model/config.json             fixtures/qa-verifier-model/tokenizer.json             fixtures/qa-verifier-model/vocab.txt             fixtures/qa-verifier-model/model-int8.onnx; do
+            if [ ! -f "$f" ]; then
+              echo "MISSING: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "FATAL: certified weights absent — neither the Actions cache nor the archive secret provided them."
+            exit 1
+          fi
+
+      - name: Run certified-model gate
+        env:
+          CERTIFIED_REPORT_DIR: certified-reports
+        run: bash scripts/verify-certified-models.sh
+
+      - name: Optional corpus-v4 frozen gate
+        if: github.event.inputs.run_v4 == 'true'
+        env:
+          MEM_REQUIRE_EMBEDDER: 1
+          MEM_REQUIRE_RERANKER: 1
+          MEM_REQUIRE_QA_VERIFIER: 1
+        run: |
+          set -euo pipefail
+          # corpus-v4 carries DOCUMENTED baseline deviations on frozen-key
+          # questions i05/i06 (recorded in the evaluation docs): strict gate
+          # mode therefore exits 1 on a clean tree, on main as well as here.
+          # `--mode dev` reports the full metrics without encoding the
+          # documented deviations as a workflow failure — the report artifact
+          # is the comparison surface. Usage errors (exit 2) and incomplete
+          # runs (exit 3) are still hard failures: those mean the gate never
+          # genuinely ran.
+          rc=0
+          target/release/mem-bench run \
+            --questions fixtures/corpus-v4/key.v4.json \
+            --corpus fixtures/corpus-v4 \
+            --mode dev \
+            --report certified-reports/v4.md || rc=$?
+          echo "corpus-v4 dev-mode exit=$rc"
+          if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+            echo "FATAL: corpus-v4 run was incomplete or misinvoked (exit $rc)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "FATAL: unexpected corpus-v4 exit $rc"
+            exit 1
+          fi
+
+      - name: Upload certified reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: certified-model-reports
+          path: certified-reports/
+          if-no-files-found: warn

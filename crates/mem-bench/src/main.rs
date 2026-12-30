@@ -74,6 +74,7 @@ mod modelprobe;
 mod multihop_probe;
 mod stale;
 mod verification;
+mod verify_models;
 mod mode2;
 mod mode2consolidate;
 mod mode2eval;
@@ -340,21 +341,58 @@ fn main() {
     let mut corpus_dir = "fixtures/corpus".to_string();
     let mut details_path = None;
     let mut i;
+    if args.len() >= 2 && args[1] == "verify-models" {
+        std::process::exit(verify_models::run_verify_models(&args[2..]));
+    }
+
     if args.len() >= 2 && args[1] == "probe" {
         // mem-bench probe --questions dev.v1.json [--corpus fixtures/corpus]
         // Development-time coverage analysis: prints per-question coverage diagnostics.
         let mut qpath = None;
         let mut cdir = "fixtures/corpus".to_string();
+        let mut opts = probe::ProbeOptions::default();
         let mut j = 2;
+        let value = |j: usize, flag: &str| -> String {
+            args.get(j + 1).cloned().unwrap_or_else(|| {
+                eprintln!("missing value for {flag}");
+                std::process::exit(2);
+            })
+        };
         while j < args.len() {
             match args[j].as_str() {
-                "--questions" => { qpath = args.get(j + 1).cloned(); j += 2; }
-                "--corpus" => { cdir = args.get(j + 1).cloned().unwrap(); j += 2; }
+                "--questions" => { qpath = Some(value(j, "--questions")); j += 2; }
+                "--corpus" => { cdir = value(j, "--corpus"); j += 2; }
+                "--json" => { opts.json_out = Some(value(j, "--json")); j += 2; }
+                "--top-k" => {
+                    opts.top_k = value(j, "--top-k").parse().unwrap_or_else(|_| {
+                        eprintln!("invalid --top-k value");
+                        std::process::exit(2);
+                    });
+                    j += 2;
+                }
+                "--soft" => { opts.soft = true; j += 1; }
+                "--adaptive" => { opts.adaptive = true; j += 1; }
+                "--max-tier" => {
+                    let v = value(j, "--max-tier");
+                    opts.max_tier = match v.as_str() {
+                        "L0" => mem_core::types::ExecutionTier::L0,
+                        "L1" => mem_core::types::ExecutionTier::L1,
+                        "L2" => mem_core::types::ExecutionTier::L2,
+                        "L3" => mem_core::types::ExecutionTier::L3,
+                        "L4" => mem_core::types::ExecutionTier::L4,
+                        _ => { eprintln!("invalid --max-tier value: {v}"); std::process::exit(2); }
+                    };
+                    j += 2;
+                }
+                "--as-of" => { opts.as_of = Some(value(j, "--as-of")); j += 2; }
                 other => { eprintln!("unknown argument: {other}"); std::process::exit(2); }
             }
         }
-        probe::probe(&qpath.expect("--questions required"), &cdir);
-        return;
+        let Some(qpath) = qpath else {
+            eprintln!("--questions required");
+            std::process::exit(2);
+        };
+        std::process::exit(probe::probe_with_options(&qpath, &cdir, &opts));
     }
     if args.len() >= 2 && args[1] == "preflight" {
         // Pre-freeze validation (issue #173): uses the production importer and

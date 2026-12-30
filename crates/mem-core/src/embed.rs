@@ -489,7 +489,17 @@ pub fn pool_embeddings(
 /// Returns one L2-normalized 384-dim vector per input (CLS pooling).
 /// None when the model is unavailable.
 pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    // Backend resolution happens exactly once per call — the registry read
+    // takes a lock and the override clones an Arc, neither of which belongs
+    // doubled on the import hot path. Timing/counting starts only once a
+    // real backend is confirmed: an unavailable embedder performs zero
+    // inference work, so it must report zero calls.
     if let Some(backend) = crate::models::embedder_override() {
+        let timed = !texts.is_empty();
+        let _embed_doc_timer = if timed { crate::profiling::timer(crate::profiling::Stage::EmbedDoc) } else { None };
+        if timed {
+            crate::profiling::record_embed_doc_batch(texts.len());
+        }
         // Override output validation: a buggy remote backend must degrade to
         // the well-understood unavailable state (None), never write malformed
         // rows that trigger endless validity rebuilds. Cardinality is exact;
@@ -510,7 +520,13 @@ pub fn embed_batch(texts: &[String]) -> Option<Vec<Vec<f32>>> {
         }
         return Some(vectors);
     }
-    crate::models::Embedder::embed_batch(MODEL.get_or_init(load).as_ref()?, texts)
+    let model = MODEL.get_or_init(load).as_ref()?;
+    let timed = !texts.is_empty();
+    let _embed_doc_timer = if timed { crate::profiling::timer(crate::profiling::Stage::EmbedDoc) } else { None };
+    if timed {
+        crate::profiling::record_embed_doc_batch(texts.len());
+    }
+    crate::models::Embedder::embed_batch(model, texts)
 }
 
 /// Peak padded token budget per forward pass: rows * chunk_maxlen stays
@@ -712,7 +728,13 @@ impl crate::models::Embedder for LocalEmbedder {
 /// prefixed while passages stay unprefixed. The prefix is env-configurable so
 /// model swaps stay clean (set MEM_EMBED_QUERY_PREFIX="" to disable).
 pub fn embed_query(query: &str) -> Option<Vec<f32>> {
+    // Backend resolution happens exactly once per call (see embed_batch).
+    // Timing/counting starts only once a real backend is confirmed: an
+    // unavailable embedder performs zero inference work, so it must report
+    // zero calls rather than fabricate cost.
     if let Some(backend) = crate::models::embedder_override() {
+        let _embed_query_timer = crate::profiling::timer(crate::profiling::Stage::EmbedQuery);
+        crate::profiling::record_embed_query_call();
         let vector = backend.embed_query(query)?;
         let dim = backend.dim();
         if dim > 0 && vector.len() != dim {
@@ -725,7 +747,10 @@ pub fn embed_query(query: &str) -> Option<Vec<f32>> {
         }
         return Some(vector);
     }
-    crate::models::Embedder::embed_query(MODEL.get_or_init(load).as_ref()?, query)
+    let model = MODEL.get_or_init(load).as_ref()?;
+    let _embed_query_timer = crate::profiling::timer(crate::profiling::Stage::EmbedQuery);
+    crate::profiling::record_embed_query_call();
+    crate::models::Embedder::embed_query(model, query)
 }
 
 /// Batched query embedding under the asymmetric-retrieval convention — one
@@ -737,6 +762,11 @@ pub fn embed_query(query: &str) -> Option<Vec<f32>> {
 /// inference — close enough for centroid routing, never claimed bit-identical.
 pub fn embed_query_batch(queries: &[String]) -> Option<Vec<Vec<f32>>> {
     if let Some(backend) = crate::models::embedder_override() {
+        let timed = !queries.is_empty();
+        let _embed_query_timer = if timed { crate::profiling::timer(crate::profiling::Stage::EmbedQuery) } else { None };
+        if timed {
+            crate::profiling::record_embed_query_call();
+        }
         let dim = backend.dim();
         let mut out = Vec::with_capacity(queries.len());
         for q in queries {
@@ -753,7 +783,13 @@ pub fn embed_query_batch(queries: &[String]) -> Option<Vec<Vec<f32>>> {
         }
         return Some(out);
     }
-    MODEL.get_or_init(load).as_ref()?.embed_queries(queries)
+    let model = MODEL.get_or_init(load).as_ref()?;
+    let timed = !queries.is_empty();
+    let _embed_query_timer = if timed { crate::profiling::timer(crate::profiling::Stage::EmbedQuery) } else { None };
+    if timed {
+        crate::profiling::record_embed_query_call();
+    }
+    model.embed_queries(queries)
 }
 
 /// Write-side truncation-erasure guard: would encoding `a` and `b` through

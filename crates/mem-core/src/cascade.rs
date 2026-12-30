@@ -29,16 +29,25 @@ impl CascadeReranker {
 
 impl Reranker for CascadeReranker {
     fn score_batch(&self, query: &str, passages: &[String]) -> Option<Vec<f32>> {
+        Reranker::score_batch_traced(self, query, passages).map(|exec| exec.scores)
+    }
+
+    fn score_batch_traced(&self, query: &str, passages: &[String]) -> Option<crate::models::RerankExecution> {
         if passages.is_empty() {
-            return Some(Vec::new());
+            return Some(crate::models::RerankExecution::default());
         }
         let s1 = match self.fast.score_batch(query, passages) {
             Some(scores) if scores.len() == passages.len() => scores,
             // Stage-1 failure degrades cleanly to precise-only scoring — the
             // exact non-cascade behavior — never to absent reranking: a dead
             // fast model must not silently strip the rerank stage out of
-            // retrieval.
-            _ => return self.precise.score_batch(query, passages),
+            // retrieval. Execution truth: zero fast pairs ran successfully,
+            // every row is precisely scored, nothing is backfilled.
+            _ => {
+                let scores = self.precise.score_batch(query, passages)?;
+                let n = scores.len();
+                return Some(crate::models::RerankExecution { scores, fast_pairs: 0, precise_pairs: n, backfill_rows: 0, wide_precise_window: None });
+            }
         };
         // Deterministic top-N selection: descending stage-1 score, ties broken
         // by pool position (the sort is stable over index order).
@@ -86,7 +95,16 @@ impl Reranker for CascadeReranker {
             position += 1;
             out[idx] = floor - position as f32 * 1e-4;
         }
-        Some(out)
+        // Execution truth at the boundary: stage 1 scored the full pool
+        // cheaply, stage 2 genuinely rescored only the top rows, and the
+        // remainder carries the synthetic floor — never model output.
+        Some(crate::models::RerankExecution {
+            scores: out,
+            fast_pairs: passages.len(),
+            precise_pairs: top.len(),
+            backfill_rows: passages.len().saturating_sub(top.len()),
+            wide_precise_window: None,
+        })
     }
 
     fn identity(&self) -> String {
@@ -198,6 +216,37 @@ mod tests {
         for w in out[2..].windows(2) {
             assert!(w[0] > w[1], "stage-1 relative order must be preserved: {:?}", &out[2..]);
         }
+    }
+
+    #[test]
+    fn traced_reports_two_stage_execution_split() {
+        // 20 passages, stage2_top_n = 4: fast scores the pool, precise
+        // rescores 4, the remaining 16 rows are synthetic backfill.
+        let fast = Arc::new(MockReranker::new("fast-t", vec![10.0, 9.0, 8.0, 7.0]));
+        let precise = Arc::new(MockReranker::new("precise-t", vec![1.0, 2.0, 3.0, 4.0]));
+        let cascade = CascadeReranker::new(fast, precise, 4);
+        let exec = Reranker::score_batch_traced(&cascade, "q", &pool(20)).expect("traced");
+        assert_eq!(exec.scores.len(), 20);
+        assert_eq!(exec.fast_pairs, 20);
+        assert_eq!(exec.precise_pairs, 4);
+        assert_eq!(exec.backfill_rows, 16);
+        assert_eq!(exec.wide_precise_window, None, "cascade backfill is a stage-2 truncation, not the wide precise window");
+        // score_batch delegates to the identical scores.
+        let plain = cascade.score_batch("q", &pool(20)).expect("scored");
+        assert_eq!(plain, exec.scores);
+    }
+
+    #[test]
+    fn traced_stage1_failure_reports_precise_only_fallback() {
+        let mut fast = MockReranker::new("fast-dead", vec![1.0]);
+        fast.fail = true;
+        let precise = Arc::new(MockReranker::new("precise-live", vec![2.0]));
+        let cascade = CascadeReranker::new(Arc::new(fast), precise, 4);
+        let exec = Reranker::score_batch_traced(&cascade, "q", &pool(20)).expect("traced");
+        assert_eq!(exec.fast_pairs, 0, "failed stage 1 performed no successful inference");
+        assert_eq!(exec.precise_pairs, 20, "every row falls back to precise scoring");
+        assert_eq!(exec.backfill_rows, 0, "nothing is synthetically floored in exact fallback");
+        assert_eq!(exec.wide_precise_window, None);
     }
 
     #[test]

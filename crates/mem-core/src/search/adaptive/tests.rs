@@ -286,6 +286,7 @@ fn l2_hybrid_consensus_exits_with_dense_and_no_rerank() {
         df,
         npass: 2,
         plan: plan::plan_query_with_embedding(query, 3, None),
+        funnel: None,
     };
     driver.hybrid_view = Some(view);
     driver.dense_used = true;
@@ -405,6 +406,65 @@ fn l4_bridges_structured_entity_chain_across_sessions() {
     // Citations resolve for every returned passage.
     for p in &resp.passages {
         assert!(!p.citation.is_empty(), "every passage carries a citation");
+    }
+}
+
+
+/// Funnel capture: an L1-terminating adaptive read records the entity-
+/// targeted passage IDs the graph read admitted, evaluator-side
+/// observability only.
+#[test]
+fn l1_capture_records_targeted_ids_in_funnel() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-paris", "parislog", "alpha", "Alice currently lives in Paris. She moved there in early spring.");
+    imp(&mut store, "r-node", "nodelog", "alpha", "Node.js is a JavaScript runtime built on the V8 engine.");
+    store.rebuild_index().expect("rebuild");
+    let (pa, ta) = passage_of(&store, "r-paris");
+    write_fact(&mut store, "fact-lives", "alpha", "Alice", "lives_in", "Paris", Some("Paris"), "2025-01-01",
+        vec![support(&pa, &ta, "Alice currently lives in Paris")]);
+    store.rebuild_index().expect("rebuild");
+    let cfg = RetrievalConfig { capture_funnel: true, ..cfg_soft_wide() };
+    let out = super::search_adaptive_with_debug(&store, "Where does Alice currently live?", &projects(), "2026-06-01", 3, "", &cfg, ExecutionTier::L4)
+        .expect("adaptive read")
+        .expect("capture debug present");
+    let (_resp, trace, debug) = out;
+    assert_eq!(trace.tier_executed, ExecutionTier::L1, "fixture must still terminate at L1: {:?}", trace.steps);
+    let funnel = debug.funnel.expect("capture populates funnel");
+    assert!(!funnel.l1_targeted_ids.is_empty(), "L1 targeted ids recorded: {funnel:?}");
+    assert!(funnel.l1_targeted_ids.iter().any(|id| id.starts_with("r-paris")), "the Paris passage is the targeted evidence: {:?}", funnel.l1_targeted_ids);
+}
+
+/// Funnel capture: an L4 multi-hop bridge read records the exact bridge
+/// passage IDs admitted into the pool.
+#[test]
+fn l4_capture_records_bridge_ids_in_funnel() {
+    let (_dir, mut store) = test_store();
+    let (p1, p2) = seed_quartet_chain(&mut store);
+    write_link(&mut store, "fact-member", "alpha", "2025-01-01");
+    let cfg = RetrievalConfig { capture_funnel: true, ..cfg_chain() };
+    let mut driver = AdaptiveDriver::new("What award did Alice's quartet win?", "2026-06-01", 6, &cfg, ExecutionTier::L4);
+    let multihop_plan = plan::QueryPlan {
+        intent: QueryIntent::MultiHop,
+        expanded_recall: true,
+        intent_weights: plan::IntentWeights::default(),
+    };
+    driver.set_query_embedding_and_plan(None, multihop_plan);
+    loop {
+        match driver.need() {
+            AdaptiveNeed::Done => break,
+            _ => {
+                driver.fetch_round(&store, &projects(), "2026-06-01", "").expect("fetch");
+                driver.evaluate_round();
+            }
+        }
+    }
+    let (_resp, trace, debug) = driver.take_result_with_debug().expect("capture debug present");
+    assert_eq!(trace.tier_executed, ExecutionTier::L4, "fixture must reach L4: {:?}", trace.steps);
+    let funnel = debug.funnel.expect("capture populates funnel");
+    assert!(!funnel.l4_bridge_ids.is_empty(), "L4 bridge ids recorded: {funnel:?}");
+    assert!(funnel.l4_bridge_ids.contains(&p2) || funnel.l4_bridge_ids.contains(&p1), "bridge ids are the chain evidence passages: {:?}", funnel.l4_bridge_ids);
+    for pid in &funnel.delivered_ids {
+        assert!(funnel.pool_ids.contains(pid), "delivered {pid} drawn from the recorded pool");
     }
 }
 
@@ -948,6 +1008,7 @@ fn temporal_test_view(rows: Vec<(&str, usize, &str)>, query: &str) -> CorpusView
         df: crate::search::query_terms(query).into_iter().map(|t| (t, 1)).collect(),
         npass: 2,
         plan: plan::plan_query_with_embedding(query, 3, None),
+        funnel: None,
     }
 }
 

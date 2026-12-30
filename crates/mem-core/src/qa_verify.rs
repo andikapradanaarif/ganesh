@@ -652,6 +652,7 @@ fn score_window(m: &LocalQaVerifier, question: &str, passage: &str) -> ort::Resu
     let mask_t = Tensor::from_array((shape, mask.clone()))?;
     let (start, end) = {
         let mut session = m.session.lock().map_err(|e| ort::Error::new(format!("lock: {e}")))?;
+        crate::profiling::record_qa_window_scored();
         let outputs = if m.has_types {
             session.run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t, "token_type_ids" => types_t])?
         } else {
@@ -706,6 +707,50 @@ pub fn active_calibration() -> crate::model_manifest::QaCalibration {
         .as_ref()
         .map(|m| m.manifest.calibration)
         .unwrap_or_default()
+}
+
+/// Identity of the ACTIVE QA verifier — the override backend when one is
+/// installed, otherwise the loaded instance's bundle hash captured at load
+/// time (including effective threshold env overrides, which
+/// `artifact_hash_for_dir` folds into the identity). Zero post-load disk
+/// reads, so post-startup file edits can never drift certification.
+pub fn model_hash() -> String {
+    if let Some(backend) = crate::models::verifier_override() {
+        return backend.identity();
+    }
+    if let Some(m) = MODEL.get_or_init(load).as_ref() {
+        return m.bundle_hash.clone();
+    }
+    static UNAVAILABLE_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UNAVAILABLE_HASH.get_or_init(|| "unavailable".to_string()).clone()
+}
+
+/// Manifest parameters of the active local QA verifier as a JSON summary,
+/// sourced immutably from the loaded instance — the exact resolved values
+/// driving windowing and output resolution, never re-read from disk.
+pub fn active_manifest_params() -> serde_json::Value {
+    if crate::models::verifier_override().is_some() {
+        return serde_json::json!({"present": false, "backend": "override"});
+    }
+    let Some(v) = MODEL.get_or_init(load).as_ref() else {
+        return serde_json::json!({"present": false, "backend": "unavailable"});
+    };
+    let m = &v.manifest;
+    serde_json::json!({
+        "present": v.manifest_present,
+        "weights_file": m.weights_file,
+        "max_seq_len": m.max_seq_len,
+        "question_max_words": m.question_max_words,
+        "passage_max_words": m.passage_max_words,
+        "max_answer_tokens": m.max_answer_tokens,
+        "start_output": v.start_output,
+        "end_output": v.end_output,
+        "calibration": {
+            "unanswerable_threshold": m.calibration.unanswerable_threshold,
+            "supported_margin": m.calibration.supported_margin,
+            "early_exit_margin": m.calibration.early_exit_margin,
+        }
+    })
 }
 
 pub fn available() -> bool {
