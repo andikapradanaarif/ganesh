@@ -1063,7 +1063,13 @@ mod tests {
     /// max_position_embeddings rather than baked-in artifact truncation.
     #[test]
     fn stripped_tokenizer_pair_encoding_not_truncated_by_artifact() {
-        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/reranker-model/tokenizer.json");
+        // NOTE: the embedder fixture tokenizer is the only tokenizer.json
+        // committed to the repo (the reranker fixture directory is fully
+        // gitignored, so CI checkouts lack it). It is a real BERT WordPiece
+        // vocab with [PAD]/[CLS]/[SEP], which is all this length-behavior
+        // test needs — the assertion targets encode_pair length control,
+        // not reranker-specific vocabulary.
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/embedder-model/tokenizer.json");
         let raw = std::fs::read_to_string(fixture).expect("fixture tokenizer");
         let mut spec: serde_json::Value = serde_json::from_str(&raw).expect("parse");
         spec["truncation"] = serde_json::json!({
