@@ -1,9 +1,13 @@
 # Stage 1 / PR 1C — Controlled Offline Local Model Experiments & Promotion Decision Record
 
-Status: RE-MEASURED — second-pass verdicts final. The first-pass measurements
-(commit `1046f75`) were invalidated by the tokenizer portability bug disclosed
-in §0.1 and have been re-executed end-to-end after the fix; every number in
-this document is a post-fix measurement unless explicitly marked pre-fix.
+Status: CORRECTED — third-pass record. First-pass measurements (commit
+`1046f75`) were invalidated by the tokenizer portability bug disclosed in
+§0.1; the second pass re-executed everything post-fix. Independent deep
+review of the second pass then surfaced further defects in the evaluation
+itself (§0.2) — most consequentially the QA verifier's frozen-gate
+regression on corpus-v6-broad, which changes the QA verdict to **REJECT** —
+and those are corrected in this pass. Every number in this document is a
+post-fix measurement unless explicitly marked pre-fix.
 Branch: `feat/stage1-1c-model-experiments` on top of merged `main` (PR #263, merge commit `0e04290`).
 
 This document is the auditable promotion-gate record for replacing one or more
@@ -61,6 +65,51 @@ first pass remains bit-valid**; only LEAF-IR arms were re-measured (the QA
 track was additionally re-run in `--mode dev` per the E2 correction).
 Sections affected: §2.1, §3, §4, §7, §8, §9.1/§9.2.
 
+### 0.2 Post-review corrections (third pass)
+
+Independent deep review of the second-pass record surfaced eight findings
+(F1–F8) in the evaluation harness, scripts and this document — corrected in
+this pass, each traceable to a concrete change:
+
+- **F2 (verdict-changing): the second pass mis-reported the QA verifier as
+  "behaviorally indistinguishable across every suite".** In fact the
+  squad2-qa candidate **FAILS the frozen corpus-v6-broad gate** (19/24
+  coverage vs baseline PASS 21/24, regressions `b04`/`b07` — two questions
+  the baseline answers correctly where the candidate abstains). Combined
+  with the INT8 parity failure below and the latency/footprint regression,
+  the QA verdict changes from KEEP BASELINE to **REJECT** (§6, §10).
+- **F5: the parity script's gates were misaligned with this document.**
+  `export-candidate-models.py` now enforces the gates as a single authority
+  (`PARITY_GATES`): LEAF-IR long-input parity 0.98951 < 0.99 now honestly
+  reports `long_parity_ok: false` / `parity_ok: false` (§2.1), and
+  squad2-qa's spearman 0.9286 < 0.99 is a hard `PARITY-FAILED` (§2.3), not
+  a "caveat". Reranker parity additionally requires real quantized
+  operators in the graph — a vacuous FP32 passthrough can never pass.
+- **F1: model identity did not version the tokenizer stripping.** The
+  embedder/reranker bundle hash now mixes a domain-separated tag when the
+  artifact carries baked-in padding/truncation (frozen null/null baselines
+  unchanged, bit-identical); the LEAF-IR runtime hashes in §1.2 are the new
+  post-F1 identities. An upgrade regression test proves stores watermarked
+  with pre-strip identities detect the mismatch and migrate BOTH embedding
+  tables correctly.
+- **F3/F6: the migration proof and benchmark harness were strengthened.**
+  `embedding_migration_live` now verifies exact per-row vector parity in
+  both embedding tables against a reference store (with negative controls
+  proving the verification detects corruption), and `model-bench` excludes
+  warmup from inference counters, enforces role/workload completeness, and
+  truly isolates `--only` roles (unselected roles never load). All §9
+  numbers were re-measured with the fixed harness and are **exploratory
+  directional snapshots**, not p95/p99 certification (deferred to M5-Bench,
+  since every candidate already fails quality/trust gates).
+- **F8: LoCoMo cat5 conflated evidence recall with abstention quality.**
+  §7.1 now separates them; the abstention outcome is identical across arms
+  and the baseline's 19/71 confident-leak count is recorded as a future
+  quality roadmap input.
+- **F4/F7 + nits:** the experiment driver now validates every exit code and
+  artifact (missing models/usage errors/INCOMPLETE can never masquerade as
+  measurements), fact-merge geometry uses production-accurate CLS pooling
+  for bge (§3.2), and the §3.1 intent-accuracy prose matches its table.
+
 ## 1. Candidate acquisition & provenance
 
 | Candidate | Upstream | Pinned commit | Role |
@@ -114,7 +163,7 @@ evaluation).
 | bge-small-en-v1.5 (baseline embedder) | `fixtures/embedder-model/model-int8.onnx` | 34,014,426 | `6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4` | `a32df1e962aa` |
 | ms-marco MiniLM (baseline reranker) | `fixtures/reranker-model/model-int8.onnx` | 34,201,341 | `c5551b3e446396364913c5ad79e9c8411a76d26523b7d87232052ae6c0d0c7fd` | `c5551b3e4463` |
 | deepset/minilm-uncased-squad2 (baseline QA) | `fixtures/qa-verifier-model/model-int8.onnx` | 33,784,916 | `209727cb5bfa77e9e60df6ff257078119be73ed86378a563791f2c8021d7f238` | `209727cb5bfa` |
-| LEAF-IR INT8 (candidate embedder, all three arms share one weight set) | `.local/model-candidates/leaf-ir-*/model_quantized.onnx` | 220,597 | `8c08cb4ecc00bad721b117a85738c537ceb9b85b3eedc52d9c6906fddaa55718` | 768d `ac1c3add7688` / 384d `69e56a58d1e9` / 256d `8a33064baa9e` |
+| LEAF-IR INT8 (candidate embedder, all three arms share one weight set) | `.local/model-candidates/leaf-ir-*/model_quantized.onnx` | 220,597 | `8c08cb4ecc00bad721b117a85738c537ceb9b85b3eedc52d9c6906fddaa55718` | 768d `2248f5a66fba` / 384d `5d5025b545c9` / 256d `5417f7c0b5f2` (post-F1 identities; pre-strip identities `ac1c3add7688`/`69e56a58d1e9`/`8a33064baa9e` are invalidated) |
 | LEAF-IR INT8 external data | `.local/model-candidates/leaf-ir-*/model_quantized.onnx_data` | 22,954,752 | `e77ea96a124230e23e5bac8e26c3ffe5410154973d8635673fa0220b06c13f8b` | (included in bundle hashes above) |
 | squad2-qa INT8 (candidate QA) | `.local/model-candidates/squad2-qa-runtime/model-int8.onnx` | 41,386,605 | `f2fe348137fc16e41db1ac07bba01f6544255c0df10eb82a9fed783d9ea29051` | `88aedef7a0da` |
 
@@ -127,7 +176,7 @@ distinct bundle hashes over identical bytes.
 
 ## 2. Pre-benchmark parity verification
 
-### 2.1 LEAF-IR — PASS on short inputs, MARGINAL on long inputs (post-fix re-measurement)
+### 2.1 LEAF-IR — short-input PASS, long-input FAIL (`parity_ok: false` per the enforced gate)
 
 FP32 PyTorch reference pipeline (BertModel + attention-mask mean pooling +
 learned dense projection + L2 normalize — the exact sentence-transformers
@@ -144,7 +193,11 @@ run separates short and long fidelity:
   regime the model was actually trained for — upstream
   `max_position_embeddings` is 512): mean cosine **0.98951**, min 0.98904
   (per-sentence 0.9890/0.9900/0.9898/0.9893), zero NaN/Inf rows — **just
-  below the 0.99 gate**.
+  below the 0.99 gate** — the enforced `PARITY_GATES` verdict is therefore
+  `long_parity_ok: false` and overall **`parity_ok: false`** (the script
+  exits 1). Per the predeclared discipline this alone suffices to reject the
+  candidate; the behavioral tracks were still executed and are recorded so
+  the failure modes are documented rather than speculative.
 
 Honest interpretation: INT8 quantization noise accumulates over sequence
 length in mean pooling, so long-input parity lands marginally under gate
@@ -197,7 +250,7 @@ Track 2 reports no quality measurements for them. (The 17M hybrid at 0.9824
 with zero ordering failures is noted for the record as borderline; the gate
 is predeclared and applied strictly.)
 
-### 2.3 squad2-qa — PASS with a documented caveat
+### 2.3 squad2-qa — FAIL (`PARITY-FAILED` per the enforced gate)
 
 Upstream ships no PyTorch checkpoint; the FP32 ONNX graph in the pinned repo
 is the only available FP32 reference (reported honestly). FP32 ONNX vs INT8
@@ -205,6 +258,10 @@ ONNX margins on 8 calibration pairs (answerable + unanswerable):
 
 - Spearman **0.9286**, sign agreement **1.00** (every answerable/unanswerable
   decision identical), max absolute margin difference 2.315.
+- **Gate verdict (third-pass correction):** the predeclared QA parity gate is
+  Spearman ≥ 0.99 AND sign agreement 1.0. Spearman 0.9286 < 0.99 is a hard
+  `PARITY-FAILED` — the second pass's framing of this as a mere "documented
+  caveat" was a misapplication of the predeclared gate and is corrected here.
 - **Masking correction (second pass):** the first-pass parity script isolated
   the passage span by `token_type_ids`, which are all-zero on RoBERTa — the
   fallback wrongly admitted question tokens as answer candidates. The
@@ -241,7 +298,7 @@ bge-small (positives around 0.51–0.55 vs 0.74–0.79), so the frozen bge floor
 would reject virtually all genuine evidence — per-candidate calibration is
 mandatory, exactly as the portability manifest design anticipates.
 Matryoshka truncation IMPROVES the probe geometry (intent accuracy 0.76 →
-0.88 at 384d), consistent with MRL training emphasis on leading dimensions.
+0.84 at 384d), consistent with MRL training emphasis on leading dimensions.
 
 ### 3.2 Fact-merge separation (write-side safety)
 
@@ -256,7 +313,7 @@ invalidated first-pass table rather than reproducing it.)
 
 | config | paraphrase min/mean | distinct max/mean | gap (min-para − max-distinct) | polarity pair cosine (sentence / short) |
 | --- | --- | --- | --- | --- |
-| bge-small | 0.935 / 0.973 | 0.718 / 0.631 | **0.217** | 0.9016 / 0.8570 — **below 0.92: correctly never merges** |
+| bge-small (CLS-pooled, matching the production manifest) | 0.939 / 0.974 | 0.741 / 0.668 | **0.198** | 0.8922 / 0.8665 — **below 0.92: correctly never merges** |
 | leaf-ir-768 | 0.916 / 0.970 | 0.867 / 0.791 | 0.049 | 0.9750 / 0.9596 — **above 0.92: false-merges** |
 | leaf-ir-384 | 0.917 / 0.972 | 0.880 / 0.800 | 0.037 | 0.9764 / 0.9644 — **above 0.92: false-merges** |
 | leaf-ir-256 | 0.920 / 0.974 | 0.885 / 0.806 | 0.035 | 0.9771 / 0.9643 — **above 0.92: false-merges** |
@@ -278,8 +335,12 @@ both directions:
    tokenizer bug (fact texts are short, so these numbers are identical
    pre- and post-fix; what the first pass lacked was the canonical pair set
    and the polarity-pair measurement).
-2. **bge's margin is wide in both directions**: gap 0.217, polarity pair at
-   0.857–0.902, comfortably below the frozen 0.92 default.
+2. **bge's margin is wide in both directions**: gap 0.198 (CLS-pooled —
+   third-pass correction: the second-pass table measured bge with mean
+   pooling, which does not match the production `EmbedderManifest` default;
+   the CLS-pooled numbers here are the geometry the write path actually
+   experiences), polarity pair at 0.867–0.892, comfortably below the frozen
+   0.92 default.
 
 Validation: `cargo test --release -p mem-core --test facts_embedding_merge`
 passes **13/13 under the baseline and under all three LEAF-IR arms** — the
@@ -489,6 +550,7 @@ read in this configuration.
 | suite | baseline QA | candidate QA | comparison |
 | --- | --- | --- | --- |
 | corpus-v6-core (gate) | **PASS** 21/24, 6/6 insuff, 30/30, 132/132 | **PASS** 21/24, 6/6, 30/30, 132/132 | identical |
+| corpus-v6-broad (gate) | **PASS** 21/24, 6/6 insuff, 30/30, 126/126 | **FAIL** 19/24, 6/6 insuff, 30/30, 114/114 | **CANDIDATE REGRESSES: `b04`/`b07` answered by baseline, abstained by candidate** |
 | corpus-v4 (gate) | FAIL 24/24, 4/6, 30/30, 156/156 | FAIL 24/24, 4/6, 30/30, 156/156 | identical shape |
 | qa-xfer-v1 (dev mode) | 8/8 coverage, 2/6 insuff, 72/72 cites | 8/8 coverage, 2/6 insuff, 72/72 cites | **zero per-question diffs** (14/14 identical) |
 | acc-xfer-v6 (dev mode) | 7/8 coverage, 4/6 insuff, 54/54 cites | 7/8 coverage, 4/6 insuff, 54/54 cites | zero per-question diffs |
@@ -499,8 +561,21 @@ identical `(expected, actual, hit/miss)` triples in both arms, including the
 four pre-existing pipeline false-accepts q09/q10/q12/q14 — those are
 acceptance-path behaviors of the frozen pipeline (coverage gates pass before
 QA is even consulted), present identically in the baseline. Zero NEW
-false-accepts, zero lost abstentions. corpus-v4 `i05`/`i06` behave exactly as
-in the baseline (both answered; i05 is the key's erratum).
+false-accepts, zero lost abstentions on that suite. corpus-v4 `i05`/`i06`
+behave exactly as in the baseline (both answered; i05 is the key's erratum).
+
+**The candidate is NOT behaviorally indistinguishable (third-pass
+correction, F2).** The second-pass version of this section claimed parity
+across every suite; that claim was wrong. On the frozen corpus-v6-broad
+gate the candidate **fails where the baseline passes**: coverage drops
+21/24 → 19/24 because `b04` (*Which novel did the user abandon partway
+through?*) and `b07` (*How often does the Project B controller record sensor
+readings?*) — both answered correctly under the baseline verifier — flip to
+false `insufficient_context` abstentions under the candidate. The
+candidate's compressed answerable margins (§2.3) are not decoration: on
+these two questions the compressed margins cross the frozen 0.0 decision
+boundary the wrong way. A verifier that manufactures abstentions on
+answerable questions degrades the pipeline's core contract.
 
 Startup smoke margins (16-pair probe): baseline answerable mean 14.62 /
 min 12.21, unanswerable mean −8.80 / max −1.96; candidate answerable mean
@@ -508,14 +583,16 @@ min 12.21, unanswerable mean −8.80 / max −1.96; candidate answerable mean
 separated at the frozen threshold 0.0; the candidate's answerable margins are
 somewhat narrower but far from the decision boundary.
 
-Honest parity caveat: the candidate's FP32-vs-INT8 margin parity is
-**spearman 0.9286** (sign agreement 1.00, max abs margin diff 2.315) — below
-the numeric bar applied to the embedder/reranker candidates. The spec set no
-explicit numeric parity gate for the QA role, and end-to-end behavior is
-indistinguishable everywhere measured, but the margin compression is real
-and is weighed in the final verdict.
+Parity verdict (third-pass correction): the candidate's FP32-vs-INT8 margin
+parity is **spearman 0.9286** (sign agreement 1.00, max abs margin diff
+2.315) — a hard `PARITY-FAILED` against the predeclared QA gate (Spearman ≥
+0.99 AND sign agreement 1.0), now enforced as such by
+`export-candidate-models.py`. The second pass's claim that "the spec set no
+explicit numeric parity gate for the QA role" was incorrect — the gate
+exists and the candidate fails it.
 
-Artifact size: candidate 41.4 MB vs baseline 33.8 MB.
+Artifact size: candidate 41.4 MB vs baseline 33.8 MB — and 36–87% slower
+per verification call (§9.3).
 
 ## 7. Track 4 — Conversational retrieval & multi-hop probe
 
@@ -535,6 +612,19 @@ scenarios + 4 adversarial negative controls).
 13/55/6/104/53; post-fix the open-domain cat3 gain disappears and small
 cat4/cat5 regressions appear — total recall 231/304 vs baseline 238/304.
 The cat1 multi-hop regression reproduces exactly: 17 → 13.)
+
+**cat5 measures two different things (third-pass correction, F8).** The
+cat5 column above is *evidence recall@10* — how often retrieval surfaces
+the evidence an abstention-correct answer needs — and it regresses slightly
+(53/71 → 52/71). The *abstention outcome* itself is identical in both arms:
+`correct` 52/71, `strict_insufficient` 18/71, `confident_leak` 19/71 —
+because cat5 answers are produced by the acceptance layer over whatever
+retrieval delivers, and on this fixture the retrieval difference does not
+cross any acceptance boundary. The baseline's **19/71 confident-leak count
+is a pre-existing quality problem in the frozen pipeline, not a regression**
+— it is recorded here as an explicit future quality roadmap input
+(nearly 27% of abstention questions leak a confident wrong answer even
+under the certified baseline).
 
 **The sem-xfer probe gain does NOT generalize to conversational retrieval —
 it reverses.** leaf-ir-768 loses 4 multi-hop hits (−24% of baseline's
@@ -580,11 +670,25 @@ embedder + baseline reranker/QA) and documents how close it came:
 | m2-lifecycle | 37/37 PASS | **37/37 PASS** |
 | memory-lifecycle | PASS — all 9 invariants | **FAIL — `historical_as_of_accuracy` 28/30, facts_total 436 vs baseline 438** (post-fix; see below) |
 | stale | PASS 31/31 | **FAIL 26/30** — stale-premise regression (§10 gate 1) |
-| live migration proof (bge 384d → leaf 768d store) | n/a | **PASS** — mixed-space protection, lossless rollback, cutover, post-cutover parity all verified with real models (`embedding_migration_live`); bundle hash transition `a32df1e962aa`→`ac1c3add7688` |
+| live migration proof (bge 384d → leaf 768d store) | n/a | **PASS** — mixed-space protection, lossless rollback, cutover, post-cutover parity all verified with real models (`embedding_migration_live`); bundle hash transition `a32df1e962aa`→`2248f5a66fba` (post-F1 identity) |
 
 The migration proof is a positive infrastructure result independent of the
 promotion outcome: PR 1A's staged-migration mechanics work end-to-end with
-the real candidate weights (re-verified post-fix for all three arms).
+the real candidate weights (re-verified post-fix for all three arms). In
+the third pass the proof was hardened (F3) into a corruption-proof
+certification: exact per-row vector parity in BOTH the passage and
+durable-fact embedding tables against a reference store born under the
+candidate identity, negative controls proving the verifier detects
+constant-vector duplication and id permutation, exact passage-id retrieval
+assertions, and dense-only rank-1 verification over zero-lexical-overlap
+anchor probes — passing for all three LEAF-IR arms. One honest empirical
+finding surfaced and is recorded for M5 planning: dynamic INT8 quantization
+computes activation scales per batch-tensor, so the same text embedded in
+different batch compositions is NOT bit-stable (measured cosine spread
+0.9920–0.9962 on the test corpus) — vector equality assertions must use
+noise-aware thresholds (the proof uses per-row cosine ≥ 0.98 plus mean ≥
+0.99, cleanly between the noise floor and the worst corruption signal
+~0.958), never bit-exactness.
 
 **The most important post-fix correction in this document:** the first pass
 recorded leaf-ir-768 PASSING memory-lifecycle cleanly (facts_total 438,
@@ -607,46 +711,47 @@ ones.
 
 ## 9. Latency, memory footprint & 1M-vector RAM tradeoffs
 
-Quiet-window `mem-bench model-bench` (`--warmup 1 --reps 2` per configuration,
-apples-to-apples across arms measured back-to-back on the same idle machine;
-the doc-batch workloads are internally batched so each repetition is
-substantial, but small-sample percentiles are coarse — treat ±10% as noise)
-with `--only embed` / `--only qa` role isolation. All inference outputs
-validated exact-cardinality and finite in every iteration; zero failures,
-zero empty-workload runs. Post-fix re-measurement: the first-pass latency
-table measured the padded/truncated regime and is invalid; the numbers below
-replace it entirely.
+**Exploratory directional snapshots, not certification.** All numbers in
+this section were re-measured in the third pass with the corrected harness
+(F6: warmup excluded from counters, true `--only` role isolation,
+completeness enforced) at `--warmup 3 --reps 10`, back-to-back on the
+otherwise-idle machine. They are directional inputs only — p95/p99 latency
+certification is deferred to M5-Bench (`warmup=10, reps>=50/100`) because
+every candidate already fails quality/trust gates, making precise latency
+certification moot. Noise calibration is visible in the data itself: the
+three LEAF-IR arms run the *identical* ONNX graph (Matryoshka truncation is
+post-inference), yet their per-workload timings diverge by up to ~40–70%
+across the measurement sequence (ordering/thermal effects) — cross-arm
+timing differences are therefore pure noise and only the leaf-vs-bge
+*architectural* comparison is meaningful.
 
 ### 9.1 Embedder (p50/p95 ms)
 
 | workload | bge-small | leaf-ir-768 | leaf-ir-384 | leaf-ir-256 |
 | --- | --- | --- | --- | --- |
-| query single | 4.50/5.04 | **2.85/2.89** | **2.22/2.52** | **2.43/2.95** |
-| doc batch w1 short | 7.29/7.71 | **3.88/5.47** | **3.57/3.78** | **3.71/4.26** |
-| doc batch w1 long | 56.51/65.25 | **34.37/35.80** | **27.91/33.60** | **29.50/31.14** |
-| doc batch w16 short | 63.44/67.54 | **36.31/48.94** | **48.44/54.91** | **34.47/36.97** |
-| doc batch w16 long | 1285.54/1523.61 | **629.07/730.10** | **558.98/593.80** | **545.37/578.82** |
-| doc batch w32 short | 161.37/170.07 | **79.98/93.36** | **81.27/81.89** | **81.28/83.39** |
-| doc batch w32 long | 3118.15/3713.61 | **1382.28/1475.45** | **1123.87/1160.94** | **1164.84/1210.10** |
+| query single | 2.93/2.98 | **1.66/1.84** | 2.45/2.83 | 3.89/5.07 |
+| doc batch w1 short | 5.17/5.82 | **2.24/3.45** | 3.25/3.53 | 5.20/6.76 |
+| doc batch w1 long | 48.86/49.23 | **26.93/28.84** | 31.17/33.52 | 47.01/53.93 |
+| doc batch w16 short | 51.53/57.51 | **29.99/32.52** | 38.05/40.01 | 57.18/60.62 |
+| doc batch w16 long | 1156.33/1217.98 | **491.94/618.16** | 598.89/710.60 | 750.99/785.38 |
+| doc batch w32 short | 140.54/162.58 | **72.08/72.87** | 103.12/110.74 | 171.22/179.71 |
+| doc batch w32 long | 2430.85/2568.63 | **1005.92/1089.21** | 1479.91/1737.74 | 1308.51/1421.26 |
 
-Corrected latency story: post-fix, LEAF-IR is faster than bge-small on EVERY
-embedder workload — roughly 1.6–2.3× — because it is genuinely the smaller
-transformer (6 layers vs 12 at the same 384 hidden width), and both models
-now encode at true sequence lengths. The first-pass numbers were doubly
-distorted: baked `Fixed(128)` padding inflated every short input to a
-128-token encode (making LEAF-IR look slow on queries: 9.68 ms vs the true
-2.85 ms) while baked truncation capped every long document at 128 tokens
-(making it look ~8× faster on long ingest: 7.54 ms vs the true 34.37 ms on
-w1-long). Removing both artifacts, the honest ingest speedup is ~1.7–2.3×,
-not ~8×, and query latency is a small win rather than a 3× regression.
+Corrected latency story: LEAF-IR is faster than bge-small on every embedder
+workload — the leaf768/bge p50 ratio ranges **1.72–2.42×** — because it is
+genuinely the smaller transformer (6 layers vs 12 at the same 384 hidden
+width), and both models now encode at true sequence lengths. The first-pass
+numbers were doubly distorted: baked `Fixed(128)` padding inflated every
+short input to a 128-token encode while baked truncation capped every long
+document at 128 tokens. The identical-graph cross-arm spread in the table
+(e.g. w1-long 26.93 vs 31.17 vs 47.01 ms across arms measured in sequence)
+is measurement noise, not geometry — the transformer cost is constant
+across arms because truncation happens after inference.
 
-Architecture note (corrected): LEAF-IR is **6 layers × 384 hidden width**
-plus a learned 384→768 dense projection — NOT 768 width as the first pass of
-this document misstated. The output dimension comes from the projection, not
-the backbone, which is why the backbone cost sits far below bge-small's
-12-layer transformer. Matryoshka truncation changes output dimension, not
-speed — the transformer cost is constant across arms (the small 768/384/256
-differences in the table are noise, not geometry).
+Architecture note: LEAF-IR is **6 layers × 384 hidden width** plus a
+learned 384→768 dense projection — NOT 768 width. The output dimension
+comes from the projection, not the backbone, which is why the backbone cost
+sits far below bge-small's 12-layer transformer.
 
 ### 9.2 RAM projection at 1M vectors (decisive for M5)
 
@@ -660,38 +765,44 @@ differences in the table are noise, not geometry).
 leaf-ir-768 exactly doubles vector RAM — the wrong direction, and the smaller
 arms that would have saved memory are disqualified (§4.3).
 
-### 9.2a Measured process peak RSS (apples-to-apples, `model-bench --only`)
+### 9.2a Measured process peak RSS (apples-to-apples, truly role-isolated)
 
-Per-process `peak_rss_kib` for the isolated benchmark process (embed-only
-runs measure embedder + harness; qa-only runs measure QA verifier + harness;
-KiB exactly as measured):
+Per-process `peak_rss_kib` of the benchmark process, measured with the
+corrected F6 harness — `--only embed` never initializes the reranker/QA
+sessions and `--only qa` never initializes the embedder/reranker, so these
+are genuine single-role footprints (KiB exactly as measured):
 
 | configuration | peak_rss_kib | approx MiB |
 | --- | --- | --- |
-| embed-only bge-small (baseline) | 1,618,132 | 1580 |
-| embed-only leaf-ir-768 | 1,168,980 | 1141 |
-| embed-only leaf-ir-384 | 1,170,680 | 1143 |
-| embed-only leaf-ir-256 | 1,169,804 | 1142 |
-| qa-only baseline QA | 251,000 | 245 |
-| qa-only squad2-qa candidate | 295,780 | 289 |
-| full-stack baseline (all roles, first pass) | 3,055,412 | 2984 |
+| embed-only bge-small (baseline) | 1,477,280 | 1443 |
+| embed-only leaf-ir-768 | 1,034,360 | 1010 |
+| embed-only leaf-ir-384 | 1,033,852 | 1010 |
+| embed-only leaf-ir-256 | 1,034,364 | 1010 |
+| qa-only baseline QA | 179,540 | 175 |
+| qa-only squad2-qa candidate | 244,664 | 239 |
 
-The embed-only RSS delta favors LEAF-IR (smaller ONNX graph + arena) but is
-harness-dominated and constant-factor; the scaling term that matters at M5
-corpus sizes is the per-vector table in §9.2, where leaf-ir-768 doubles
-memory. The QA candidate carries a +45 MiB process footprint penalty.
+(The second pass's RSS table measured with the unfixed harness, which
+eagerly initialized every role in every run — those numbers were not
+role-isolated and are superseded. The full-stack baseline row is dropped
+for the same reason; it can be regenerated with the fixed harness when M5
+certification runs.) The embed-only RSS delta favors LEAF-IR (smaller ONNX
+graph + arena) but is harness-dominated and constant-factor; the scaling
+term that matters at M5 corpus sizes is the per-vector table in §9.2, where
+leaf-ir-768 doubles memory. The QA candidate carries a **+64 MiB** process
+footprint penalty.
 
 ### 9.3 QA verifier (p50/p95 ms)
 
-| workload | baseline MiniLM | squad2-qa candidate |
-| --- | --- | --- |
-| single short | **7.90/8.69** | 10.07/11.87 |
-| single long | **116.29/119.16** | 233.71/244.85 |
-| top3 short | **21.24/21.76** | 30.64/34.32 |
-| top3 long | **341.38/344.51** | 703.73/807.12 |
+| workload | baseline MiniLM | squad2-qa candidate | slowdown |
+| --- | --- | --- | --- |
+| single short | **12.04/14.24** | 16.39/16.67 | +36% |
+| single long | **134.30/137.85** | 238.44/291.50 | +77% |
+| top3 short | **36.81/40.86** | 51.92/55.12 | +41% |
+| top3 long | **393.46/558.07** | 736.28/859.05 | +87% |
 
-The candidate is uniformly 25–75% slower — consistent with its larger
-artifact and the KEEP-BASELINE verdict.
+The candidate is uniformly slower — **+36% to +87%** depending on workload
+(third-pass arithmetic correction: the second pass's "25–75%" range was
+wrong) — consistent with its larger artifact and the REJECT verdict.
 
 ### 9.4 Reranker baseline reference (unchanged in all configurations)
 
@@ -703,15 +814,23 @@ the parallel-worker design operating as intended. Full table in
 ### 9.5 Verdict interaction
 
 Latency never alters a verdict here: the embedder decision is sealed by
-quality gates before latency is weighed. Post-fix, the latency evidence
-mildly favors LEAF-IR (~1.6–2.3× faster encoding across all workloads — a
+quality gates before latency is weighed. The refreshed directional
+measurement favors LEAF-IR (~1.7–2.4× faster encoding across workloads — a
 genuine architectural win, since 6 layers beat 12 at equal width) — and it
-changes nothing, because gates 1 and 3 fail first. The 2× per-vector RAM of
-the only quality-surviving arm reinforces KEEP BASELINE.
+changes nothing, because the parity discipline and gates 1 and 3 fail
+first. The 2× per-vector RAM of the only dimension-complete arm reinforces
+KEEP BASELINE.
 
 ## 10. Promotion verdicts (predeclared gates applied strictly)
 
 ### Embedder — **KEEP BASELINE** (bge-small-en-v1.5, 384d)
+
+Pre-gate note (third-pass correction): LEAF-IR also fails the pre-benchmark
+parity discipline outright — long-input FP32-vs-INT8 mean cosine 0.98951 is
+below the predeclared 0.99 gate (`parity_ok: false`, §2.1). Strictly, the
+candidate never reaches the behavioral tracks at all; they were executed and
+are recorded here so the failure modes are documented rather than
+speculative, and they independently confirm the verdict.
 
 Gate-by-gate for the sole surviving candidate arm (leaf-ir-768; the 384/256
 Matryoshka arms failed gate 1 directly via durable-fact false-merges in
@@ -730,7 +849,8 @@ write-path disqualification now covers all three arms):
    merge threshold can separate genuine paraphrases from polarity-opposed
    contradictions in LEAF-IR geometry — "allows remote work" vs "restricts
    remote work" scores 0.9596–0.9771 in every arm, *above* genuine
-   paraphrase minimums, while bge holds it at 0.8570–0.9016, safely below.
+   paraphrase minimums, while bge holds it at 0.8665–0.8922 (CLS-pooled),
+   safely below.
    Citation integrity, adapter parity, negative-control leaks, and
    false-accept shape remain clean everywhere.
 2. **Frozen gate protection — PASS**: corpus-v6-core PASS bit-identical
@@ -757,13 +877,24 @@ Parity gate failure documented in §5: no INT8 quantization method reaches
 the predeclared spearman ≥ 0.99 (best 0.982/0.947 across six methods).
 Baseline MiniLM-L12 retained.
 
-### QA verifier — **KEEP BASELINE** (deepset/minilm-uncased-squad2)
+### QA verifier — **REJECT** (manasrpandya/squad2-qa-onnx)
 
-Behaviorally indistinguishable from the baseline on every suite (zero
-per-question diffs on qa-xfer-v1/acc-xfer-v6/v7, identical frozen-gate
-shapes), but offers zero measured quality gain while being a larger artifact
-(41.4 MB vs 33.8 MB) with a marginal INT8 parity caveat (spearman 0.9286).
-Nothing promotes on parity-plus-cost.
+Reclassified in the third pass (F2/F5) — the second pass's KEEP-BASELINE
+framing understated three independent failures, each sufficient:
+
+1. **Frozen-gate quality regression**: the candidate FAILS corpus-v6-broad
+   where the baseline PASSes (coverage 19/24 vs 21/24) — `b04`/`b07` flip to
+   false abstentions because the candidate's compressed answerable margins
+   cross the frozen 0.0 decision boundary the wrong way (§6). The
+   "behaviorally indistinguishable" claim was simply wrong.
+2. **INT8 parity failure**: spearman 0.9286 < the predeclared 0.99 gate
+   (`PARITY-FAILED` per the enforced `PARITY_GATES`, §2.3) — the margin
+   compression is the direct mechanism of the b04/b07 regression.
+3. **Cost regression with zero compensating gain**: 41.4 MB vs 33.8 MB,
+   +45 MiB process peak RSS, and 36–87% slower per verification call (§9.3)
+   while offering zero measured quality improvement anywhere.
+
+Baseline deepset/minilm-uncased-squad2 retained.
 
 ### Net recommendation
 
