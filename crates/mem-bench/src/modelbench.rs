@@ -151,6 +151,26 @@ pub(crate) struct BenchOptions {
     pub only: Option<String>,
 }
 
+/// Pure outcome mapping, unit-tested: any inference failure OR zero
+/// executed workloads is a loud failure — never a silent ok.
+fn bench_outcome(failed: bool, no_workloads: bool) -> (&'static str, bool) {
+    if failed {
+        ("failed", true)
+    } else if no_workloads {
+        ("no_workloads_executed", true)
+    } else {
+        ("ok", false)
+    }
+}
+
+struct ProfilingGuard;
+
+impl Drop for ProfilingGuard {
+    fn drop(&mut self) {
+        mem_core::profiling::set_enabled(false);
+    }
+}
+
 pub fn run_model_bench(options: &BenchOptions) -> i32 {
     if options.reps == 0 {
         eprintln!("model-bench: --reps must be positive — zero repetitions cannot measure anything");
@@ -163,6 +183,7 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     eprintln!("{reranker_status}");
     eprintln!("{qa_verifier_status}");
     mem_core::profiling::set_enabled(true);
+    let _profiling_guard = ProfilingGuard;
 
     let mut workloads: Vec<Value> = Vec::new();
     let mut failed = false;
@@ -315,8 +336,6 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
             bench(&name3, &mut op3);
         }
     }
-    mem_core::profiling::set_enabled(false);
-
     // ---- Runtime/machine metadata: identity, configuration, memory ----
     let dim = mem_core::embed::model_dim();
     // Projected RAM for the active embedding dimension at corpus scale: raw
@@ -332,9 +351,11 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
             "sq8_mib": sq8_bytes as f64 / 1_048_576.0,
         })
     };
+    let no_workloads = workloads.is_empty();
+    let (status, failure_exit) = bench_outcome(failed, no_workloads);
     let out = json!({
         "version": "model-bench.v1",
-        "status": if failed { "failed" } else { "ok" },
+        "status": status,
         "config": {
             "warmup": options.warmup,
             "reps": options.reps,
@@ -380,7 +401,7 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
             return 1;
         }
     }
-    if failed {
+    if failure_exit {
         return 1;
     }
     0
@@ -389,6 +410,14 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_workloads_is_a_failure_never_ok() {
+        assert_eq!(bench_outcome(false, true), ("no_workloads_executed", true));
+        assert_eq!(bench_outcome(true, true), ("failed", true));
+        assert_eq!(bench_outcome(true, false), ("failed", true));
+        assert_eq!(bench_outcome(false, false), ("ok", false));
+    }
 
     #[test]
     fn percentile_stats_nearest_rank_math() {

@@ -408,7 +408,12 @@ fn load_reranker_session(
     manifest: crate::model_manifest::RerankerManifest,
     artifact_hash: String,
 ) -> Option<LocalReranker> {
-    let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
+    // Strip baked-in tokenizer.json padding/truncation for the same reason
+    // as embed.rs: candidate rerankers (e.g. ettin max_length 7999) must be
+    // controlled strictly by encode_pair and config.json
+    // max_position_embeddings, never by artifact-level inference defaults.
+    // Frozen baseline tokenizer is None/None — bit-identical.
+    let tokenizer = crate::embed::load_tokenizer_stripped(&format!("{dir}/tokenizer.json"))?;
     let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
         return None;
@@ -1053,6 +1058,46 @@ pub fn enforce_requirement(caller: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// E1 regression: the reranker loader shares the stripped-tokenizer
+    /// helper, so pair encoding is controlled by encode_pair and
+    /// max_position_embeddings rather than baked-in artifact truncation.
+    #[test]
+    fn stripped_tokenizer_pair_encoding_not_truncated_by_artifact() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/reranker-model/tokenizer.json");
+        let raw = std::fs::read_to_string(fixture).expect("fixture tokenizer");
+        let mut spec: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+        spec["truncation"] = serde_json::json!({
+            "direction": "Right",
+            "max_length": 128,
+            "strategy": "LongestFirst",
+            "stride": 0
+        });
+        spec["padding"] = serde_json::json!({
+            "strategy": {"Fixed": 128},
+            "direction": "Right",
+            "pad_to_multiple_of": null,
+            "pad_id": 0,
+            "pad_type_id": 0,
+            "pad_token": "[PAD]"
+        });
+        let dir = std::env::temp_dir().join(format!("mem-e1-tokpair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_string(&spec).expect("serialize")).expect("write");
+
+        let baked = tokenizers::Tokenizer::from_file(&path).expect("baked");
+        let long_passage: String = (0..300).map(|i| format!("passageword{i}")).collect::<Vec<_>>().join(" ");
+        let probe = format!("question words here {long_passage}");
+        assert_eq!(baked.encode(probe.as_str(), true).expect("enc").get_ids().len(), 128, "control: baked artifact truncates the pair to 128");
+
+        let stripped = crate::embed::load_tokenizer_stripped(path.to_str().expect("utf8")).expect("stripped");
+        let (ids, types, mask) = encode_pair(&stripped, 512, "question words here", long_passage.as_str(), 512);
+        assert!(ids.len() > 250, "encode_pair must retain long passages up to the positional cap, got {}", ids.len());
+        assert_eq!(ids.len(), types.len());
+        assert_eq!(ids.len(), mask.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::models::Reranker as _;
 

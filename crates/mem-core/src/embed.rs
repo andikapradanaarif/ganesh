@@ -146,7 +146,13 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
     {
         manifest.max_seq_len = manifest.max_seq_len.min(cap as usize);
     }
-    let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
+    // Strip any padding/truncation baked into tokenizer.json: candidate
+    // artifacts ship inference-time defaults (e.g. LEAF-IR Fixed(128) padding
+    // + max_length 128 truncation) that would silently truncate long inputs
+    // and pad short ones. Sequence control belongs to encode_text and the
+    // manifest/config caps, mirroring qa_verify.rs. Frozen baseline
+    // tokenizers carry None/None already, so this is bit-identical there.
+    let tokenizer = load_tokenizer_stripped(&format!("{dir}/tokenizer.json"))?;
     let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
         return None;
@@ -295,6 +301,20 @@ pub(crate) fn truncate_keep_terminator(ids: &mut Vec<i64>, types: &mut Vec<i64>,
             types[cap - 1] = term_type;
         }
     }
+}
+
+/// Load a HF tokenizer.json with any baked-in inference-time padding and
+/// truncation stripped. Candidate artifacts ship defaults (e.g. LEAF-IR
+/// Fixed(128) padding + max_length 128 truncation, ettin max_length 7999)
+/// that would otherwise silently truncate long inputs and pad short ones;
+/// sequence control belongs to the encode paths and the manifest/config
+/// caps. Frozen baseline tokenizers carry None/None already, so this is
+/// bit-identical on the certified baseline.
+pub(crate) fn load_tokenizer_stripped(path: &str) -> Option<Tokenizer> {
+    let mut tokenizer = Tokenizer::from_file(path).ok()?;
+    tokenizer.with_padding(None);
+    let _ = tokenizer.with_truncation(None);
+    Some(tokenizer)
 }
 
 fn encode_text(tok: &Tokenizer, prefix: &str, content: &str, max_words: Option<usize>, max_seq_len: usize) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
@@ -1126,6 +1146,61 @@ pub fn enforce_requirement(caller: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// E1 regression: candidate tokenizer.json files ship inference-time
+    /// padding/truncation (LEAF-IR: Fixed(128) padding + max_length 128
+    /// truncation). load_tokenizer_stripped must strip both so sequence
+    /// control lives in encode_text and the manifest caps.
+    #[test]
+    fn stripped_tokenizer_defeats_baked_in_padding_and_truncation() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/embedder-model/tokenizer.json");
+        let raw = std::fs::read_to_string(fixture).expect("fixture tokenizer");
+        let mut spec: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+        spec["truncation"] = serde_json::json!({
+            "direction": "Right",
+            "max_length": 128,
+            "strategy": "LongestFirst",
+            "stride": 0
+        });
+        spec["padding"] = serde_json::json!({
+            "strategy": {"Fixed": 128},
+            "direction": "Right",
+            "pad_to_multiple_of": null,
+            "pad_id": 0,
+            "pad_type_id": 0,
+            "pad_token": "[PAD]"
+        });
+        let dir = std::env::temp_dir().join(format!("mem-e1-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_string(&spec).expect("serialize")).expect("write");
+
+        // Control: the artifact as-shipped really is padded+truncated —
+        // without stripping, a 10-word text pads out to exactly 128 tokens
+        // and a 300-word text truncates down to exactly 128 tokens.
+        let baked = super::Tokenizer::from_file(&path).expect("baked tokenizer");
+        let short = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+        let long: String = (0..300).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        assert_eq!(baked.encode(short, true).expect("enc").get_ids().len(), 128, "control: baked artifact pads short input to 128");
+        assert_eq!(baked.encode(long.as_str(), true).expect("enc").get_ids().len(), 128, "control: baked artifact truncates long input to 128");
+
+        // Stripped load: short input stays short, long input survives up to
+        // the encode-path cap rather than the artifact cap.
+        let stripped = super::load_tokenizer_stripped(path.to_str().expect("utf8")).expect("stripped tokenizer");
+        let short_len = stripped.encode(short, true).expect("enc").get_ids().len();
+        assert!(short_len < 30, "short text must not be padded to 128, got {short_len}");
+        let long_len = stripped.encode(long.as_str(), true).expect("enc").get_ids().len();
+        assert!(long_len > 250, "300-word text must not be truncated to 128, got {long_len}");
+
+        // Integration: encode_text over the stripped tokenizer honors the
+        // manifest max_seq_len cap (512 default) rather than the artifact's
+        // baked-in 128.
+        let (ids, types, mask) = super::encode_text(&stripped, "", long.as_str(), None, 512);
+        assert!(ids.len() > 250, "encode_text must retain long input up to max_seq_len, got {}", ids.len());
+        assert_eq!(ids.len(), types.len());
+        assert_eq!(ids.len(), mask.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::truncate_keep_terminator;
     use crate::model_manifest::PoolingMode;
 

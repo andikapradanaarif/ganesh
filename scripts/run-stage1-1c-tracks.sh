@@ -39,12 +39,25 @@ probe_suite() {
 }
 
 run_suite() {
-  # $1 label; $2.. suite list (name:questions:corpus)
+  # $1 label; $2.. suite list (name:questions:corpus[:mode])
+  # Suites whose frozen scoring-spec predates the v1 gate spec or carries
+  # mismatched roster denominators (sem-xfer-v2, qa-xfer-v1, acc-xfer-v*)
+  # run in --mode dev: comparison across arms stays apples-to-apples while
+  # the spec parse error cannot masquerade as an INCOMPLETE result.
   local label="$1"; shift
   for spec in "$@"; do
     local name="${spec%%:*}"; local rest="${spec#*:}"
-    local q="${rest%%:*}"; local c="${rest##*:}"
-    $BENCH run --questions "$q" --corpus "$c" --report "$OUT/run-$name-$label.md" >"$OUT/run-$name-$label.stdout.json" 2>"$OUT/run-$name-$label.err"
+    local q="${rest%%:*}"; local tail="${rest#*:}"
+    local c="${tail%%:*}"; local mode="gate"
+    case "$tail" in
+      *:*) mode="${tail##*:}" ;;
+    esac
+    # suites without explicit mode keep gate; explicit dev overrides
+    if [ "$mode" = "dev" ]; then
+      $BENCH run --questions "$q" --corpus "$c" --mode dev --report "$OUT/run-$name-$label.md" >"$OUT/run-$name-$label.stdout.json" 2>"$OUT/run-$name-$label.err"
+    else
+      $BENCH run --questions "$q" --corpus "$c" --report "$OUT/run-$name-$label.md" >"$OUT/run-$name-$label.stdout.json" 2>"$OUT/run-$name-$label.err"
+    fi
     echo "run-$name-$label exit=$?"
   done
 }
@@ -64,7 +77,7 @@ case "$phase" in
     run_suite "$2" \
       "v6core:fixtures/corpus-v6-core/key.v6-core.json:fixtures/corpus-v6-core" \
       "v4:fixtures/corpus-v4/key.v4.json:fixtures/corpus-v4" \
-      "semxfer:fixtures/sem-xfer-v2/key.json:fixtures/sem-xfer-v2" \
+      "semxfer:fixtures/sem-xfer-v2/key.json:fixtures/sem-xfer-v2:dev" \
       "v6broad:fixtures/corpus-v6-broad/key.v6-broad.json:fixtures/corpus-v6-broad"
     ;;
   t3-probe)
@@ -81,12 +94,12 @@ case "$phase" in
   t3-run)
     if [ -n "$1" ]; then export MEM_QA_VERIFIER_MODEL_DIR="$1"; fi
     run_suite "$2" \
-      "qaxfer:fixtures/qa-xfer-v1/key.json:fixtures/qa-xfer-v1" \
+      "qaxfer:fixtures/qa-xfer-v1/key.json:fixtures/qa-xfer-v1:dev" \
       "v6core:fixtures/corpus-v6-core/key.v6-core.json:fixtures/corpus-v6-core" \
       "v4:fixtures/corpus-v4/key.v4.json:fixtures/corpus-v4" \
       "v6broad:fixtures/corpus-v6-broad/key.v6-broad.json:fixtures/corpus-v6-broad" \
-      "accv6:fixtures/acc-xfer-v6/key.json:fixtures/acc-xfer-v6" \
-      "accv7:fixtures/acc-xfer-v7/key.json:fixtures/acc-xfer-v7"
+      "accv6:fixtures/acc-xfer-v6/key.json:fixtures/acc-xfer-v6:dev" \
+      "accv7:fixtures/acc-xfer-v7/key.json:fixtures/acc-xfer-v7:dev"
     ;;
   t4)
     label="$1"; shift

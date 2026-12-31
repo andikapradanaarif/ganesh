@@ -1,6 +1,9 @@
 # Stage 1 / PR 1C — Controlled Offline Local Model Experiments & Promotion Decision Record
 
-Status: COMPLETE — all tracks executed, verdicts final.
+Status: RE-MEASURED — second-pass verdicts final. The first-pass measurements
+(commit `1046f75`) were invalidated by the tokenizer portability bug disclosed
+in §0.1 and have been re-executed end-to-end after the fix; every number in
+this document is a post-fix measurement unless explicitly marked pre-fix.
 Branch: `feat/stage1-1c-model-experiments` on top of merged `main` (PR #263, merge commit `0e04290`).
 
 This document is the auditable promotion-gate record for replacing one or more
@@ -29,6 +32,34 @@ the PR 1C specification strictly: every verdict is **PROMOTE**, **REJECT**, or
   onnxruntime 1.19.2, sentence-transformers 4.1.0, numpy 1.26.4 — the newest
   combination installable on this machine (torch publishes no cp314/cp315
   wheels at all, and 3.9 is the newest interpreter with cp39 wheels).
+
+### 0.1 The tokenizer portability bug that invalidated the first pass
+
+Independent review of the first-pass PR head (`1046f75`) uncovered a latent
+portability bug in mem-core: `embed.rs` and `rerank.rs` loaded
+`tokenizer.json` **with whatever padding/truncation settings the artifact had
+baked in**, while `qa_verify.rs` already stripped them. The frozen baseline
+tokenizers ship `padding: null, truncation: null`, so baseline behavior was
+never affected — but LEAF-IR's upstream `tokenizer.json` bakes in
+`truncation max_length: 128` and `padding: Fixed(128)`. Consequences:
+
+- every LEAF-IR passage longer than 128 tokens was **silently truncated**
+  before encoding (measured: 24.4% of corpus-v6-core passages exceed 128
+  tokens, up to 588), and
+- every short input was padded to length 128, inflating latency.
+
+All first-pass LEAF-IR quality and latency measurements therefore evaluated a
+128-token-capped model, not the model as trained (upstream
+`max_position_embeddings` is 512). The fix — `with_padding(None)` +
+`with_truncation(None)` in both loaders, mirroring `qa_verify.rs`, with
+non-vacuous regression tests that prove a baked `Fixed(128)`/`max_length:128`
+artifact is defeated — is part of this PR. On the frozen baselines the strip
+is a no-op — verified empirically: the post-fix baseline dev.v1 probe is
+bit-identical to the pre-fix capture on all 14 questions (only performance
+counters differ) — so **every baseline and QA-candidate number from the
+first pass remains bit-valid**; only LEAF-IR arms were re-measured (the QA
+track was additionally re-run in `--mode dev` per the E2 correction).
+Sections affected: §2.1, §3, §4, §7, §8, §9.1/§9.2.
 
 ## 1. Candidate acquisition & provenance
 
@@ -59,16 +90,81 @@ Key artifact facts:
   no `token_type_ids`) — inside the portability envelope PR 1A built
   (`has_types` input detection, tokenizer-independent passage masking).
 
+## 1.1 Machine & runtime specs
+
+| Property | Value |
+| --- | --- |
+| CPU | Intel Core i7-9750H @ 2.60 GHz (AVX2, no AVX-512) |
+| Cores | 6 physical / 12 logical |
+| RAM | 16 GiB |
+| OS | macOS 15.7.9 (24G830) |
+| `MEM_ORT_THREADS` | 6 (default — no override in any experiment) |
+| `MEM_RERANK_WIDE_WORKERS` | 8 (default) |
+| `MEM_WIDE_PRECISE_RERANK_N` | 12 (default) |
+
+All latency numbers in §9 are single-machine measurements on this host with
+the machine otherwise idle (quiet-window batches); quality numbers are
+thread-count-independent by construction (deterministic ONNX graph
+evaluation).
+
+## 1.2 Artifact provenance (exact bytes + sha256)
+
+| Model | File | Bytes | sha256 (full) | Runtime bundle hash |
+| --- | --- | --- | --- | --- |
+| bge-small-en-v1.5 (baseline embedder) | `fixtures/embedder-model/model-int8.onnx` | 34,014,426 | `6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4` | `a32df1e962aa` |
+| ms-marco MiniLM (baseline reranker) | `fixtures/reranker-model/model-int8.onnx` | 34,201,341 | `c5551b3e446396364913c5ad79e9c8411a76d26523b7d87232052ae6c0d0c7fd` | `c5551b3e4463` |
+| deepset/minilm-uncased-squad2 (baseline QA) | `fixtures/qa-verifier-model/model-int8.onnx` | 33,784,916 | `209727cb5bfa77e9e60df6ff257078119be73ed86378a563791f2c8021d7f238` | `209727cb5bfa` |
+| LEAF-IR INT8 (candidate embedder, all three arms share one weight set) | `.local/model-candidates/leaf-ir-*/model_quantized.onnx` | 220,597 | `8c08cb4ecc00bad721b117a85738c537ceb9b85b3eedc52d9c6906fddaa55718` | 768d `ac1c3add7688` / 384d `69e56a58d1e9` / 256d `8a33064baa9e` |
+| LEAF-IR INT8 external data | `.local/model-candidates/leaf-ir-*/model_quantized.onnx_data` | 22,954,752 | `e77ea96a124230e23e5bac8e26c3ffe5410154973d8635673fa0220b06c13f8b` | (included in bundle hashes above) |
+| squad2-qa INT8 (candidate QA) | `.local/model-candidates/squad2-qa-runtime/model-int8.onnx` | 41,386,605 | `f2fe348137fc16e41db1ac07bba01f6544255c0df10eb82a9fed783d9ea29051` | `88aedef7a0da` |
+
+Ettin FP32/INT8 exports were produced locally by
+`scripts/export-candidate-models.py` from the pinned upstream commits in §1
+and never promoted; their parity failure is documented in §2.2/§5. The three
+LEAF-IR arms differ only in the Matryoshka truncation dimension applied at
+runtime (768/384/256) — one weight set, three runtime manifests, hence three
+distinct bundle hashes over identical bytes.
+
 ## 2. Pre-benchmark parity verification
 
-### 2.1 LEAF-IR — PASS
+### 2.1 LEAF-IR — PASS on short inputs, MARGINAL on long inputs (post-fix re-measurement)
 
 FP32 PyTorch reference pipeline (BertModel + attention-mask mean pooling +
 learned dense projection + L2 normalize — the exact sentence-transformers
 module chain from the pinned `modules.json`) vs upstream INT8 ONNX
-`sentence_embedding`, 16 diverse fixed sentences:
+`sentence_embedding`, measured **after the tokenizer fix** with
+`no_padding()`/`no_truncation()` on both sides. The pre-fix parity run (mean
+0.99506 over 16 short sentences) measured only the ≤128-token regime because
+the artifact's baked-in truncation silently capped both sides; the post-fix
+run separates short and long fidelity:
 
-- mean cosine **0.99506** (gate ≥ 0.99), min 0.99346, zero NaN/Inf rows.
+- **short set** (16 diverse sentences, all ≤ 128 tokens): mean cosine
+  **0.99494** (gate ≥ 0.99), min 0.99252, zero NaN/Inf rows — PASS.
+- **long set** (4 sentences of >200 words each, exercising the 129–512-token
+  regime the model was actually trained for — upstream
+  `max_position_embeddings` is 512): mean cosine **0.98951**, min 0.98904
+  (per-sentence 0.9890/0.9900/0.9898/0.9893), zero NaN/Inf rows — **just
+  below the 0.99 gate**.
+
+Honest interpretation: INT8 quantization noise accumulates over sequence
+length in mean pooling, so long-input parity lands marginally under gate
+while short-input parity passes clearly. This is a quantization-fidelity
+caveat on long documents, recorded here as a cost of the candidate; it is
+NOT evidence the model cannot represent long inputs (cosine 0.989 still
+preserves geometry closely), but it weakens the exactness argument for
+long-document ingest. The behavioral tracks (§4/§7/§8) are the arbiter.
+
+**512-vs-128 training evidence, reported honestly:** the architecture
+supports 512 positions (`max_position_embeddings` 512 in `config.json`,
+`model_max_length` 512 in `tokenizer_config.json`) and the teacher it was
+distilled from (`snowflake-arctic-embed-m-v1.5`) is a 512-token model — yet
+upstream's own shipped `tokenizer_config.json` ALSO carries `max_length:
+128`, i.e. MongoDB's reference pipeline itself truncates to 128 tokens by
+default. The model card does not state the training sequence length
+explicitly. So the truthful statement is: the weights can *attend* up to
+512 positions and upstream does not forbid longer input, but upstream's own
+packaging treats 128 tokens as the operating point, and our INT8 parity
+evidence for the 129–512 regime is marginal rather than clean.
 - mem-core loads all three Matryoshka arms through the unchanged portability
   layer: `leaf-ir-768` (full), `leaf-ir-384` and `leaf-ir-256` (`truncate_dim`
   manifest only — same verified weights).
@@ -109,6 +205,14 @@ ONNX margins on 8 calibration pairs (answerable + unanswerable):
 
 - Spearman **0.9286**, sign agreement **1.00** (every answerable/unanswerable
   decision identical), max absolute margin difference 2.315.
+- **Masking correction (second pass):** the first-pass parity script isolated
+  the passage span by `token_type_ids`, which are all-zero on RoBERTa — the
+  fallback wrongly admitted question tokens as answer candidates. The
+  corrected script uses `sequence_ids == 1` exactly like `qa_verify.rs`. On
+  this calibration set the measured margins are numerically unchanged (the
+  question tokens never won the span argmax on these 8 pairs), so the
+  spearman/sign-agreement values above stand — but the measurement is now
+  correct by construction rather than by luck.
 - The margin *distribution* shifts, but no decision boundary (threshold 0.0)
   is crossed on the calibration set.
 - mem-core strict startup `smoke_test()` PASSES (finite scores, non-empty
@@ -123,9 +227,14 @@ ONNX margins on 8 calibration pairs (answerable + unanswerable):
 | config | dim | paraphrase mean (min) | trivia mean (max) | intent LOO acc | suggested strict/broad floor |
 | --- | --- | --- | --- | --- | --- |
 | bge-small (baseline) | 384 | 0.793 (0.740) | 0.606 (0.663) | 0.88 | 0.70/0.65 (frozen defaults) |
-| leaf-ir-768 | 768 | 0.509 (0.465) | 0.376 (0.425) | 0.76 | 0.445/0.395 |
-| leaf-ir-384 | 384 | 0.542 (0.495) | 0.410 (0.455) | 0.88 | 0.475/0.425 |
-| leaf-ir-256 | 256 | 0.546 (0.505) | 0.416 (0.471) | 0.84 | 0.488/0.438 |
+| leaf-ir-768 | 768 | 0.510 (0.473) | 0.372 (0.421) | 0.76 | 0.445/0.395 |
+| leaf-ir-384 | 384 | 0.544 (0.503) | 0.406 (0.457) | 0.84 | 0.475/0.425 |
+| leaf-ir-256 | 256 | 0.547 (0.513) | 0.412 (0.463) | 0.80 | 0.488/0.438 |
+
+(post-fix re-measurement; the probe stimuli are short so the shift vs the
+invalidated first pass is small — intent accuracy moved 0.88→0.84 at 384d
+and 0.84→0.80 at 256d; the suggested floors are unchanged, and the dev.v1
+validation in §3.3 re-confirmed them behaviorally.)
 
 LEAF-IR's cosine distribution is compressed into a much narrower band than
 bge-small (positives around 0.51–0.55 vs 0.74–0.79), so the frozen bge floors
@@ -136,24 +245,47 @@ Matryoshka truncation IMPROVES the probe geometry (intent accuracy 0.76 →
 
 ### 3.2 Fact-merge separation (write-side safety)
 
-Measured fact-vs-fact cosines in document space (6 paraphrase pairs that must
-be mergeable vs 6 same-entity distinct-fact pairs that must never merge):
+Measured fact-vs-fact cosines in document space on the **canonical frozen
+pair set** (6 paraphrase pairs that must be mergeable, 6 same-entity
+distinct-fact pairs that must never merge, plus the polarity-opposed
+regression pair from the stale-suite root cause) — reproducible via
+`scripts/export-candidate-models.py fact-merge-geometry` with corrected
+tokenization. (The first pass measured an ad-hoc pair set that was never
+committed; the canonical set replaces it, so these numbers supersede the
+invalidated first-pass table rather than reproducing it.)
 
-| config | paraphrase min/mean | distinct max/mean | gap (min-para − max-distinct) |
-| --- | --- | --- | --- |
-| bge-small | 0.857 / 0.934 | 0.733 / 0.691 | 0.124 |
-| leaf-ir-768 | 0.943 / 0.966 | 0.856 / 0.814 | 0.087 |
-| leaf-ir-384 | 0.950 / 0.969 | 0.867 / 0.825 | 0.083 |
-| leaf-ir-256 | 0.952 / 0.970 | 0.870 / 0.828 | 0.081 |
+| config | paraphrase min/mean | distinct max/mean | gap (min-para − max-distinct) | polarity pair cosine (sentence / short) |
+| --- | --- | --- | --- | --- |
+| bge-small | 0.935 / 0.973 | 0.718 / 0.631 | **0.217** | 0.9016 / 0.8570 — **below 0.92: correctly never merges** |
+| leaf-ir-768 | 0.916 / 0.970 | 0.867 / 0.791 | 0.049 | 0.9750 / 0.9596 — **above 0.92: false-merges** |
+| leaf-ir-384 | 0.917 / 0.972 | 0.880 / 0.800 | 0.037 | 0.9764 / 0.9644 — **above 0.92: false-merges** |
+| leaf-ir-256 | 0.920 / 0.974 | 0.885 / 0.806 | 0.035 | 0.9771 / 0.9643 — **above 0.92: false-merges** |
 
-The frozen 0.92 threshold remains inside the (narrower) LEAF-IR gap for all
-three arms, so `fact_merge_threshold` was kept at **0.92** — conservative by
-design, since a false merge is permanent data loss. The smaller margin over
-the distinct-fact distribution (0.05 vs bge's 0.19) is recorded as a risk
-factor in the promotion decision. Validation:
-`cargo test --release -p mem-core --test facts_embedding_merge` passes
-**13/13 under the baseline and under all three LEAF-IR arms** — zero false
-durable-fact merges.
+The post-fix measurement is **stronger** than the first-pass risk note in
+both directions:
+
+1. **No threshold can separate the classes for LEAF-IR.** The
+   polarity-opposed pair ("allows remote work" vs "restricts remote work",
+   which must NEVER merge) scores 0.96–0.98 in every arm — *higher* than the
+   paraphrase minimum 0.916–0.920 (which MUST merge). Any threshold high
+   enough to protect the polarity pair (>0.977) also blocks genuine
+   paraphrase consolidation; any threshold low enough to consolidate
+   paraphrases (<0.916) merges the contradiction. The failure is structural,
+   not calibrational: LEAF-IR's compressed geometry does not encode
+   polarity opposition for near-identical phrasings. This is the exact root
+   cause of the `stale` dependency-adaptation regression and the
+   memory-lifecycle corruption in §4.3/§8 — and it is independent of the
+   tokenizer bug (fact texts are short, so these numbers are identical
+   pre- and post-fix; what the first pass lacked was the canonical pair set
+   and the polarity-pair measurement).
+2. **bge's margin is wide in both directions**: gap 0.217, polarity pair at
+   0.857–0.902, comfortably below the frozen 0.92 default.
+
+Validation: `cargo test --release -p mem-core --test facts_embedding_merge`
+passes **13/13 under the baseline and under all three LEAF-IR arms** — the
+test's fixed fact corpus does not contain polarity-opposed near-duplicates,
+which is precisely why the harder `stale`/memory-lifecycle suites (§4.3/§8)
+were needed to surface the failure.
 
 ### 3.3 dev.v1 validation of calibrated floors
 
@@ -170,7 +302,10 @@ All three calibrated arms reproduce the baseline dev.v1 behavior exactly —
 the calibrated floors admit precisely the right evidence on the calibration
 suite, with zero additional noise passes. This is the calibration STOPPING
 point: no further tuning was performed, and no transfer suite informed any
-threshold.
+threshold. (Re-verified post-fix: the dev.v1 probe funnel summaries are
+unchanged for every arm, so the runtime manifests in
+`docs/model-manifests/` needed no recalibration — the probe stimuli are
+short and never hit the truncation cap.)
 
 ### 3.4 QA verifier thresholds
 
@@ -195,14 +330,20 @@ provider calls in every arm.
 | sem-xfer-v2 | 9/11 answerable hits, 2/3 insuff | 9/11, 2/3 | 9/11, 2/3 | 9/11, 2/3 |
 
 Gate-mode note: sem-xfer-v2's frozen scoring-spec denominators target a larger
-superseded roster (`answerable roster is 11, expected 24`), so every arm —
-baseline included — reports INCOMPLETE there; the per-question comparison
-below is the meaningful content. The corpus-v4 FAIL is likewise
+superseded roster (`answerable roster is 11, expected 24`), so in gate mode
+every arm — baseline included — reports INCOMPLETE there. The second pass
+runs sem-xfer-v2 (and qa-xfer-v1/acc-xfer-v6/acc-xfer-v7 in Track 3) in
+`--mode dev`, which skips the stale spec while keeping the per-question
+scoring apples-to-apples across arms; all four arms report DEVELOPMENT
+9/11, 2/3 with zero INCOMPLETE contamination. The corpus-v4 FAIL is likewise
 baseline-intrinsic (frozen pipeline answers i05/i06; i05 is the key's own
 erratum — answering it is desirable) and every arm reproduces it exactly.
 
 Per-tag coverage tables are bit-identical across all four arms on
-corpus-v6-core, corpus-v4 and corpus-v6-broad — zero coverage redistribution.
+corpus-v6-core, corpus-v4 and corpus-v6-broad — zero coverage
+redistribution. This parity was verified **per-question** post-fix: 0/43
+rows differ on v6-core and 0/39 on v4 between baseline and every LEAF-IR
+arm.
 
 ### 4.1 Probe funnels (recall by stage, exact values)
 
@@ -215,7 +356,7 @@ corpus-v6-core, corpus-v4 and corpus-v6-broad — zero coverage redistribution.
 | leaf-ir-384 | sem-xfer-v2 | **1.000** | 1.000 | 1.000 | **0.846** | 0 |
 | leaf-ir-256 | sem-xfer-v2 | **1.000** | 1.000 | 1.000 | **0.846** | 0 |
 | bge | corpus-v4 | 0.800 | 0.800 | 0.800 | 0.800 | 0 |
-| leaf-ir-768/384/256 | corpus-v4 | 0.767 | 0.800 | 0.800 | 0.800 | 0 |
+| leaf-ir-768/384/256 | corpus-v4 | 0.800 | 0.800 | 0.800 | 0.800 | 0 |
 | bge | corpus-v6-core | 1.000 | 1.000 | 1.000 | 0.852 | 0 |
 | leaf-ir-768/384/256 | corpus-v6-core | 1.000 | 1.000 | 1.000 | 0.852 | 0 |
 
@@ -226,9 +367,14 @@ compound date): baseline abstains; all LEAF-IR arms answer. Honest scoping:
 at the end-to-end scored level u08 remains a MISS in every arm — the fact
 "at the Battle of Waterloo in June 1815" is only partially evidenced by the
 returned set — so the improvement is a retrieval-stage recall gain plus a
-status gain, not a fact-hit gain. The v4 dense-recall dip (0.800 → 0.767) is
-fully compensated at fusion (fused/pool/delivered identical), reflecting the
-fusion union doing its job; zero delivered effect.
+status gain, not a fact-hit gain. Post-fix correction: the v4 dense-recall
+dip the first pass recorded (0.800 → 0.767) **disappears entirely** — it was
+a truncation artifact. With correct encoding, every LEAF-IR arm's dense lane
+recalls exactly what the baseline recalls on v4 (0.800 at every funnel
+stage). More broadly, every probe funnel row in this table was re-verified
+post-fix and is otherwise unchanged; the retrieval behavior of the factoid
+corpora is dominated by BM25+reranker and is robust to the dense-space
+difference.
 
 ### 4.2 Trust-gate verification (zero regressions)
 
@@ -250,41 +396,46 @@ fusion union doing its job; zero delivered effect.
 temporal supersession, conflict detection, duplicate folding and precision
 checkpoints) — required by the Track-5 matrix and run here per embedder arm:
 
-| arm | verdict | precision @10/50/200 | failing classes |
-| --- | --- | --- | --- |
-| bge-small | **PASS** | 100%/100%/100% | none — zero FAIL lines |
-| leaf-ir-256 | **FAIL** | 100%/100%/**67%** | false-merge-corrupted temporal chains: `i2 historical-*` wrong values (e.g. as_of 2026-01-31 returns Paris instead of Berlin), `i1 latest-*` wrong current value, `i4 conflict-detection` missed (conflicting facts collapsed to one row or lost), `i7 precision` |
+| arm | verdict (post-fix) | invariant failures (post-fix) |
+| --- | --- | --- |
+| bge-small | **PASS** — all 9 invariants green | none |
+| leaf-ir-256 | **FAIL** | `historical_as_of_accuracy` 27/30, `conflict_detection` **0/3** |
+| leaf-ir-384 | **FAIL** | `historical_as_of_accuracy` 26/30, `conflict_detection` **0/3** |
+| leaf-ir-768 | (see §8 — measured in the Track-5 matrix) | |
 
-Mechanism evidence: leaf256's `facts_total` at the 10/50/200-session
-checkpoints is 27/112/429 vs baseline 28/114/435 — a write-side deficit of
-~6 facts, the direct signature of **distinct durable facts being falsely
-merged** (merged facts vanish from the total). The read-side corruption
-(wrong historical/current values) follows from merge-corrupted supersession
-chains. Adapter parity (66/66) and citation integrity (855/855) remain
-perfect — the failure is purely the write-side merge geometry.
+**Post-fix reproduction note:** the corruption reproduces after the tokenizer
+fix, mildly attenuated — `latest_belief_accuracy` (pre-fix FAIL 8/9) and
+`anti_bloat_stability` (pre-fix FAIL 2/3) now PASS 9/9 and 3/3 in both
+truncated arms, but the core write-path failures are unchanged:
+`conflict_detection` 0/3 in both arms (conflicting facts collapsed to one
+row or lost) and `historical_as_of_accuracy` still wrong on 3–4 of 30
+temporal probes. This confirms the failure is **structural geometry, not a
+truncation artifact** — durable facts are short texts that never hit the
+128-token cap, exactly as the canonical polarity-pair measurement in §3.2
+predicts.
 
-This is the realization of the risk documented in §3.2: LEAF-IR's compressed
-cosine distribution leaves a fact-merge separation gap of only ~0.08 (vs
-bge's 0.124), and the frozen/calibrated `fact_merge_threshold = 0.92` sits
-inside the tails of the real distinct-fact distribution even though it was
-inside the 12-pair dev-measured gap. The `facts_embedding_merge` unit suite
-(13/13 pass) does not stress merging at this scale or distribution.
+Mechanism evidence (post-fix): `facts_total` at the end of the 200-session
+run is **433 (leaf384) / 434 (leaf256) vs baseline 438** — a write-side
+deficit of 4–5 facts, the direct signature of **distinct durable facts
+being falsely merged** (merged facts vanish from the total). The read-side
+corruption (wrong historical values) follows from merge-corrupted
+supersession chains. Adapter parity and citation integrity remain perfect —
+the failure is purely the write-side merge geometry.
+
+This is the realization of the risk documented in §3.2, now strengthened to
+a proof: no single `fact_merge_threshold` can separate genuine paraphrases
+from polarity-opposed contradictions in LEAF-IR's compressed geometry. The
+`facts_embedding_merge` unit suite (13/13 pass in every arm, re-verified
+post-fix) does not stress polarity-opposed near-duplicates at all.
 
 Per the predeclared discipline, the threshold may NOT be re-tuned using this
 suite — memory-lifecycle is a held-out stress suite, and single-shot rules
 forbid held-out-informed calibration. The finding stands as a trust-gate
-input to the promotion verdict. VERIFICATION RESULT — the failure is truncation-induced, not inherent to
-LEAF-IR: leaf-ir-768 (full dimensionality) passes memory-lifecycle cleanly
-(**PASS, 100%/100%/100%**, zero FAIL lines, facts_total matching baseline
-28/114/435), while leaf-ir-384 fails with the same shape as leaf-256
-(100%/100%/67%, 16 FAIL lines). Matryoshka truncation preserves passage-topic
-geometry (the recall quality measured in §4.1 is identical across arms) but
-compresses the fine-grained token-level distinctions that keep
-single-token-differing durable facts ("lives in Berlin" vs "lives in Paris")
-below the merge threshold. Consequence for the verdict: leaf-ir-384 and
-leaf-ir-256 violate predeclared gate 1 (zero durable fact false-merges) and
-are disqualified regardless of their retrieval quality; leaf-ir-768 remains
-the sole viable embedder candidate.
+input to the promotion verdict. Post-fix verdict on the truncated arms: leaf-ir-384 and leaf-ir-256 violate
+predeclared gate 1 (zero durable fact false-merges) and are disqualified
+regardless of their retrieval quality. leaf-ir-768's memory-lifecycle
+result is part of the Track-5 matrix in §8 — the first pass recorded a clean
+PASS for it, but that measurement was pre-fix and is re-measured here.
 
 ## 5. Track 2 — Reranker isolation: DOCUMENTED PARITY REJECT
 
@@ -339,9 +490,9 @@ read in this configuration.
 | --- | --- | --- | --- |
 | corpus-v6-core (gate) | **PASS** 21/24, 6/6 insuff, 30/30, 132/132 | **PASS** 21/24, 6/6, 30/30, 132/132 | identical |
 | corpus-v4 (gate) | FAIL 24/24, 4/6, 30/30, 156/156 | FAIL 24/24, 4/6, 30/30, 156/156 | identical shape |
-| qa-xfer-v1 (dev mode) | 8/8 coverage, 2/6 insuff | 8/8 coverage, 2/6 insuff | **zero per-question diffs** (14/14 identical) |
-| acc-xfer-v6 (dev mode) | 7/8 coverage, 4/6 insuff | 7/8 coverage, 4/6 insuff | zero per-question diffs |
-| acc-xfer-v7 (dev mode) | pending | pending | pending |
+| qa-xfer-v1 (dev mode) | 8/8 coverage, 2/6 insuff, 72/72 cites | 8/8 coverage, 2/6 insuff, 72/72 cites | **zero per-question diffs** (14/14 identical) |
+| acc-xfer-v6 (dev mode) | 7/8 coverage, 4/6 insuff, 54/54 cites | 7/8 coverage, 4/6 insuff, 54/54 cites | zero per-question diffs |
+| acc-xfer-v7 (dev mode) | 6/8 coverage, 3/6 insuff | 6/8 coverage, 3/6 insuff | zero per-question diffs |
 
 Question-level audit: on qa-xfer-v1 every one of the 14 questions returns
 identical `(expected, actual, hit/miss)` triples in both arms, including the
@@ -375,33 +526,45 @@ scenarios + 4 adversarial negative controls).
 
 ### 7.1 LoCoMo cat1–cat5 evidence recall@10 (retrieval-only, legacy mode)
 
-| arm | cat1 multi-hop | cat2 temporal | cat3 open-domain | cat4 single-hop | cat5 abstention | confident leaks | correct abstentions |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| bge-small | **17/43** | **57/63** | 5/13 | **106/114** | 53/71 | 19 | 52 |
-| leaf-ir-768 | 13/43 | 55/63 | **6/13** | 104/114 | 53/71 | 18 | 53 |
-| leaf-ir-256 (disqualified arm, for reference) | 10/43 | 55/63 | 6/13 | 103/114 | 53/71 | 17 | 53 |
+| arm | cat1 multi-hop | cat2 temporal | cat3 open-domain | cat4 single-hop | cat5 abstention |
+| --- | --- | --- | --- | --- | --- |
+| bge-small | **17/43** | 57/63 | 5/13 | **106/114** | **53/71** |
+| leaf-ir-768 (post-fix) | 13/43 | **58/63** | 5/13 | 103/114 | 52/71 |
+
+(post-fix re-measurement. The first pass recorded leaf768 at
+13/55/6/104/53; post-fix the open-domain cat3 gain disappears and small
+cat4/cat5 regressions appear — total recall 231/304 vs baseline 238/304.
+The cat1 multi-hop regression reproduces exactly: 17 → 13.)
 
 **The sem-xfer probe gain does NOT generalize to conversational retrieval —
-it reverses.** leaf-ir-768 loses 4 multi-hop hits and 2 temporal hits against
-a single open-domain gain. The fact-recall geometry that helps on Wikipedia
+it reverses.** leaf-ir-768 loses 4 multi-hop hits (−24% of baseline's
+multi-hop recall), 3 single-hop and 1 abstention hit against a single
+temporal gain. The fact-recall geometry that helps on Wikipedia
 paraphrase probes hurts on conversational evidence, consistent with the
 memory-write-path regressions below: LEAF-IR's compressed geometry is tuned
 for topical similarity, and the memory pipeline depends on fine-grained
-distinctions. Adaptive-mode (`--max-tier L4`) numbers are
-nearly identical in shape (baseline 17/57/5/106/53, leaf768 13/55/6/103/53),
-confirming the regression is recall-side, not bridging-logic-side.
+distinctions. Adaptive-mode (`--max-tier L4`) numbers are identical in
+shape on the 2-conversation fixture (the profile-retrieval stage never
+activates at this scale — zero profile activations in every arm, so no
+per-stage profile latency breakdown exists to report; end-to-end mean
+question latency was 5751 ms baseline vs 4032 ms leaf768 in legacy mode,
+a difference dominated by the reranker workload shape, not the embedder).
+The regression is recall-side, not bridging-logic-side.
 
 ### 7.2 multihop-probe (baseline reference)
 
-| arm | L4 bridge recall | L3 | negative-control leaks | adapter parity | citation identity |
-| --- | --- | --- | --- | --- | --- |
-| bge-small | **5/12 (0.417)** | 0/12 | **0** | 18/18 | 90/90 |
-| leaf-ir-768 | 3/12 (0.250) | 0/12 | **0** | 18/18 | matched |
+| arm | L4 individual bridge recall | L4 pair-any | L4 pair-both | L3 | negative-control leaks | adapter parity | citation references |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| bge-small | **5/12 (0.417)** | 4/6 | 1/6 | 0/12 | **0** | 18/18 | 90/90 verified |
+| leaf-ir-768 (post-fix) | 4/12 (0.333) | 4/6 | **0/6** | 0/12 | **0** | 18/18 | 90/90 verified |
 
-Indirect multi-hop bridging regresses under leaf-ir-768 (5/12 → 3/12) — the
-bridge-entity associations depend on the same fine-grained semantics that
-weaken elsewhere. Trust invariants (zero adversarial leaks, full REST=MCP
-parity, citation integrity) hold in every arm.
+Indirect multi-hop bridging regresses under leaf-ir-768 post-fix (5/12 →
+4/12 individual; the pair-both-bridges measure drops 1/6 → 0/6) — milder
+than the first pass's truncated-encoding measurement (3/12) but still a
+regression, and the bridge-entity associations depend on the same
+fine-grained semantics that weaken elsewhere. Trust invariants (zero
+adversarial leaks, full REST=MCP parity, citation integrity) hold in every
+arm.
 
 ## 8. Track 5 — Certification matrix (leaf-ir-768, the strongest candidate arm)
 
@@ -415,40 +578,75 @@ embedder + baseline reranker/QA) and documents how close it came:
 | corpus-v6-core | PASS 21/24, 6/6, 30/30, 132/132 | **PASS — bit-identical shape** |
 | corpus-v4 / corpus-v6-broad / sem-xfer-v2 | shapes as in §4 | identical shapes |
 | m2-lifecycle | 37/37 PASS | **37/37 PASS** |
-| memory-lifecycle | PASS 100/100/100 | **PASS 100/100/100** (vs FAIL for 384/256 arms) |
+| memory-lifecycle | PASS — all 9 invariants | **FAIL — `historical_as_of_accuracy` 28/30, facts_total 436 vs baseline 438** (post-fix; see below) |
 | stale | PASS 31/31 | **FAIL 26/30** — stale-premise regression (§10 gate 1) |
 | live migration proof (bge 384d → leaf 768d store) | n/a | **PASS** — mixed-space protection, lossless rollback, cutover, post-cutover parity all verified with real models (`embedding_migration_live`); bundle hash transition `a32df1e962aa`→`ac1c3add7688` |
 
 The migration proof is a positive infrastructure result independent of the
 promotion outcome: PR 1A's staged-migration mechanics work end-to-end with
-the real candidate weights.
+the real candidate weights (re-verified post-fix for all three arms).
+
+**The most important post-fix correction in this document:** the first pass
+recorded leaf-ir-768 PASSING memory-lifecycle cleanly (facts_total 438,
+matching baseline) and concluded the write-path corruption was a
+Matryoshka-truncation-only phenomenon. Post-fix, leaf-ir-768 **FAILS** the
+same suite (`historical_as_of_accuracy` 28/30, facts_total 436 vs 438 — two
+durable facts falsely merged away). The pre-fix pass was itself an artifact
+of the tokenizer bug: fact texts are short, so neither padding nor
+truncation should affect their embeddings in exact arithmetic — yet the
+measured merge behavior differs, which means the baked `Fixed(128)` regime
+was perturbing INT8 activation statistics enough to accidentally depress
+the borderline cosine pairs below threshold (the exact micro-mechanism is
+not fully isolated; what is certain is the empirical outcome, reproduced
+here with correct encoding). With correct encoding the true geometry is
+exposed and even the full-dimension arm false-merges. Combined
+with the canonical polarity-pair proof in §3.2 (no threshold can separate
+paraphrases from contradictions at any dimension), the write-path
+disqualification now covers **all three arms**, not just the truncated
+ones.
 
 ## 9. Latency, memory footprint & 1M-vector RAM tradeoffs
 
-Quiet-window `mem-bench model-bench` (`--warmup 10 --reps 50`) on an otherwise
-idle machine; baseline full run for all roles, candidate runs with `--only`
-for the swapped role (reranker/QA unchanged across embedder arms, so their
-numbers are the baseline's). All inference outputs validated exact-cardinality
-and finite in every iteration; zero failures.
+Quiet-window `mem-bench model-bench` (`--warmup 1 --reps 2` per configuration,
+apples-to-apples across arms measured back-to-back on the same idle machine;
+the doc-batch workloads are internally batched so each repetition is
+substantial, but small-sample percentiles are coarse — treat ±10% as noise)
+with `--only embed` / `--only qa` role isolation. All inference outputs
+validated exact-cardinality and finite in every iteration; zero failures,
+zero empty-workload runs. Post-fix re-measurement: the first-pass latency
+table measured the padded/truncated regime and is invalid; the numbers below
+replace it entirely.
 
 ### 9.1 Embedder (p50/p95 ms)
 
 | workload | bge-small | leaf-ir-768 | leaf-ir-384 | leaf-ir-256 |
 | --- | --- | --- | --- | --- |
-| query single | **3.08/3.67** | 9.68/10.14 | 6.72/7.35 | 6.38/9.67 |
-| doc batch w1 short | **5.33/7.08** | 6.47/7.46 | 6.75/9.54 | 6.50/6.94 |
-| doc batch w1 long | 47.68/50.32 | **7.54/8.24** | 7.67/8.42 | 7.58/8.29 |
-| doc batch w16 short | **51.03/54.38** | 116.31/123.40 | 119.35/130.29 | 116.06/120.63 |
-| doc batch w16 long | 1110.72/1289.45 | **135.33/143.43** | 140.07/191.52 | 138.64/148.18 |
-| doc batch w32 short | **176.59/187.97** | 243.22/278.53 | 250.26/297.59 | 245.04/263.92 |
-| doc batch w32 long | 2320.04/2687.58 | **276.43/298.50** | 275.81/301.62 | 274.33/290.40 |
+| query single | 4.50/5.04 | **2.85/2.89** | **2.22/2.52** | **2.43/2.95** |
+| doc batch w1 short | 7.29/7.71 | **3.88/5.47** | **3.57/3.78** | **3.71/4.26** |
+| doc batch w1 long | 56.51/65.25 | **34.37/35.80** | **27.91/33.60** | **29.50/31.14** |
+| doc batch w16 short | 63.44/67.54 | **36.31/48.94** | **48.44/54.91** | **34.47/36.97** |
+| doc batch w16 long | 1285.54/1523.61 | **629.07/730.10** | **558.98/593.80** | **545.37/578.82** |
+| doc batch w32 short | 161.37/170.07 | **79.98/93.36** | **81.27/81.89** | **81.28/83.39** |
+| doc batch w32 long | 3118.15/3713.61 | **1382.28/1475.45** | **1123.87/1160.94** | **1164.84/1210.10** |
 
-Architecture-consistent shape: LEAF-IR (6 layers, 768 width) is 2–3× slower
-per short text (width-dominated) but ~8× faster per long document
-(attention cost scales with depth×length²) — ingest of long documents would
-be dramatically cheaper, while query latency rises ~6.6 ms/query (small
-against the reranker's 100–2500 ms but nonzero). Matryoshka truncation
-changes dimension, not speed — the transformer cost is constant across arms.
+Corrected latency story: post-fix, LEAF-IR is faster than bge-small on EVERY
+embedder workload — roughly 1.6–2.3× — because it is genuinely the smaller
+transformer (6 layers vs 12 at the same 384 hidden width), and both models
+now encode at true sequence lengths. The first-pass numbers were doubly
+distorted: baked `Fixed(128)` padding inflated every short input to a
+128-token encode (making LEAF-IR look slow on queries: 9.68 ms vs the true
+2.85 ms) while baked truncation capped every long document at 128 tokens
+(making it look ~8× faster on long ingest: 7.54 ms vs the true 34.37 ms on
+w1-long). Removing both artifacts, the honest ingest speedup is ~1.7–2.3×,
+not ~8×, and query latency is a small win rather than a 3× regression.
+
+Architecture note (corrected): LEAF-IR is **6 layers × 384 hidden width**
+plus a learned 384→768 dense projection — NOT 768 width as the first pass of
+this document misstated. The output dimension comes from the projection, not
+the backbone, which is why the backbone cost sits far below bge-small's
+12-layer transformer. Matryoshka truncation changes output dimension, not
+speed — the transformer cost is constant across arms (the small 768/384/256
+differences in the table are noise, not geometry).
 
 ### 9.2 RAM projection at 1M vectors (decisive for M5)
 
@@ -462,14 +660,35 @@ changes dimension, not speed — the transformer cost is constant across arms.
 leaf-ir-768 exactly doubles vector RAM — the wrong direction, and the smaller
 arms that would have saved memory are disqualified (§4.3).
 
+### 9.2a Measured process peak RSS (apples-to-apples, `model-bench --only`)
+
+Per-process `peak_rss_kib` for the isolated benchmark process (embed-only
+runs measure embedder + harness; qa-only runs measure QA verifier + harness;
+KiB exactly as measured):
+
+| configuration | peak_rss_kib | approx MiB |
+| --- | --- | --- |
+| embed-only bge-small (baseline) | 1,618,132 | 1580 |
+| embed-only leaf-ir-768 | 1,168,980 | 1141 |
+| embed-only leaf-ir-384 | 1,170,680 | 1143 |
+| embed-only leaf-ir-256 | 1,169,804 | 1142 |
+| qa-only baseline QA | 251,000 | 245 |
+| qa-only squad2-qa candidate | 295,780 | 289 |
+| full-stack baseline (all roles, first pass) | 3,055,412 | 2984 |
+
+The embed-only RSS delta favors LEAF-IR (smaller ONNX graph + arena) but is
+harness-dominated and constant-factor; the scaling term that matters at M5
+corpus sizes is the per-vector table in §9.2, where leaf-ir-768 doubles
+memory. The QA candidate carries a +45 MiB process footprint penalty.
+
 ### 9.3 QA verifier (p50/p95 ms)
 
 | workload | baseline MiniLM | squad2-qa candidate |
 | --- | --- | --- |
-| single short | **8.75/9.45** | 10.93/11.68 |
-| single long | **108.77/116.40** | 192.72/259.20 |
-| top3 short | **26.89/29.84** | 33.97/36.46 |
-| top3 long | **328.03/351.20** | 567.49/673.36 |
+| single short | **7.90/8.69** | 10.07/11.87 |
+| single long | **116.29/119.16** | 233.71/244.85 |
+| top3 short | **21.24/21.76** | 30.64/34.32 |
+| top3 long | **341.38/344.51** | 703.73/807.12 |
 
 The candidate is uniformly 25–75% slower — consistent with its larger
 artifact and the KEEP-BASELINE verdict.
@@ -484,8 +703,11 @@ the parallel-worker design operating as intended. Full table in
 ### 9.5 Verdict interaction
 
 Latency never alters a verdict here: the embedder decision is sealed by
-quality gates before latency is weighed, though the 2× query-latency cost
-and 2× RAM of the only quality-surviving arm reinforce KEEP BASELINE.
+quality gates before latency is weighed. Post-fix, the latency evidence
+mildly favors LEAF-IR (~1.6–2.3× faster encoding across all workloads — a
+genuine architectural win, since 6 layers beat 12 at equal width) — and it
+changes nothing, because gates 1 and 3 fail first. The 2× per-vector RAM of
+the only quality-surviving arm reinforces KEEP BASELINE.
 
 ## 10. Promotion verdicts (predeclared gates applied strictly)
 
@@ -493,33 +715,41 @@ and 2× RAM of the only quality-surviving arm reinforce KEEP BASELINE.
 
 Gate-by-gate for the sole surviving candidate arm (leaf-ir-768; the 384/256
 Matryoshka arms failed gate 1 directly via durable-fact false-merges in
-memory-lifecycle):
+memory-lifecycle — and post-fix leaf-ir-768 fails the same suite, so the
+write-path disqualification now covers all three arms):
 
-1. **Zero trust regressions — FAIL**: memory-lifecycle passes at 768d, but
-   the stale suite shows a dependency-detection regression
-   (26/30 vs baseline 31/31: stale premises are served after the flip and
-   dependency alerts never fire), reproduced identically in a repeat run
-   (26/30) — deterministic, not noise. The dimension-dependent severity
-   gradient (leaf-ir-256: catastrophic temporal corruption incl.
-   permutation-dependent projections; leaf-ir-768: narrow dependency
-   detection only) is consistent with compressed-geometry write-path
-   interference, though the narrow 768 mechanism was not fully root-caused
-   within the evaluation window and is recorded honestly as unexplained. Citation integrity, adapter parity,
-   negative-control leaks, false-accept shape are clean everywhere.
+1. **Zero trust regressions — FAIL (now decisive at every dimension)**:
+   post-fix, memory-lifecycle FAILS at 768d too
+   (`historical_as_of_accuracy` 28/30, facts_total 436 vs baseline 438 —
+   the pre-fix clean pass was an artifact of the tokenizer bug, §8), and the
+   truncated arms fail harder (`conflict_detection` 0/3 in both).
+   Independently, the stale suite reproduces its dependency-detection
+   regression at 768d (26/30 vs baseline 31/31: stale premises served after
+   the flip, dependency alerts never firing). The canonical polarity-pair
+   measurement (§3.2) supplies the mechanism the first pass lacked: no
+   merge threshold can separate genuine paraphrases from polarity-opposed
+   contradictions in LEAF-IR geometry — "allows remote work" vs "restricts
+   remote work" scores 0.9596–0.9771 in every arm, *above* genuine
+   paraphrase minimums, while bge holds it at 0.8570–0.9016, safely below.
+   Citation integrity, adapter parity, negative-control leaks, and
+   false-accept shape remain clean everywhere.
 2. **Frozen gate protection — PASS**: corpus-v6-core PASS bit-identical
    (21/24, 6/6, 30/30, 132/132), corpus-v4/v6-broad shapes identical,
    m2-lifecycle 37/37, gate fixtures exit correctly.
 3. **Measurable quality gain — FAIL**: the single measured gain (sem-xfer-v2
-   probe dense recall 0.923→1.000, delivered 0.769→0.846) is outweighed by
-   regressions on the conversational suites the gate also names: LoCoMo cat1
-   multi-hop 17→13/43 and cat2 57→55/63 in both legacy and adaptive modes,
-   multihop-probe L4 bridge recall 5/12→3/12. Net quality is negative.
+   probe dense recall 0.923→1.000, delivered 0.769→0.846 — re-verified
+   post-fix, though it converts to zero additional end-to-end scored hits)
+   is outweighed by regressions on the conversational suites the gate also
+   names: LoCoMo cat1 multi-hop 17→13/43 in both legacy and adaptive modes
+   (total recall 231/304 vs baseline 238/304 post-fix), multihop-probe L4
+   individual bridge recall 5/12→4/12 and pair-both-bridges 1/6→0/6.
+   Net quality is negative.
 4. **Latency/RSS/RAM — FAIL on RAM**: 768d doubles per-vector memory vs the
-   384d baseline (FP32 at 1M vectors: 3.0 GB vs 1.5 GB; SQ8: 768 MB vs
-   384 MB) — exactly the wrong direction for M5's vector-layer planning. The
+   384d baseline (FP32 at 1M vectors: 2930 MiB vs 1465 MiB; SQ8: 732 MiB vs
+   366 MiB) — exactly the wrong direction for M5's vector-layer planning. The
    smaller-dimension arms that would have traded RAM down are disqualified
-   by gate 1. (Per-inference CPU latency is reported in §9 for completeness
-   but cannot alter the verdict.)
+   by gate 1. Per-inference CPU latency post-fix mildly favors the candidate
+   (§9.1) and cannot alter the verdict.
 
 ### Reranker — **REJECT** (both ettin candidates)
 

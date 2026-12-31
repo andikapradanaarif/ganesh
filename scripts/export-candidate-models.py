@@ -30,6 +30,7 @@ candidate is reported, never substituted.
 
 import hashlib
 import json
+import shutil
 import os
 import sys
 import urllib.request
@@ -67,6 +68,46 @@ PARITY_SENTENCES = [
     "The violin section rehearsed the passage measure by measure.",
     "Groundwater recharge depends on soil permeability and slope.",
     "They celebrated the launch with a small ceremony in the courtyard.",
+]
+
+# 4 long (>200-word) sentences: 512-token fidelity evidence. Baked-in
+# tokenizer truncation at 128 would silently hide any long-sequence defect,
+# so these are reported separately from the short-16 set.
+PARITY_SENTENCES_LONG = [
+    ("The regional water authority published its consolidated findings after eighteen months of fieldwork across the northern basin, "
+     "documenting how seasonal recharge patterns interact with agricultural drawdown in ways earlier surveys had underestimated. "
+     "Teams drilled monitoring wells at twenty-seven sites, logging depth, temperature, and mineral composition at weekly intervals. "
+     "Where the aquifer passes beneath the basalt ridge, recharge slowed measurably during the second year, and the report attributes "
+     "the change to a shift in winter storm tracks rather than to increased pumping. Farmers in three townships voluntarily reduced "
+     "irrigation during the critical refill months after the interim data were shared, and the final chapter credits that cooperation "
+     "with a partial recovery in water levels at eleven of the monitoring stations. The report closes with recommendations for "
+     "metering, a rotating fallow schedule, and continued weekly measurement through at least two more complete recharge cycles."),
+    ("Restoration of the century-old concert hall required architects to balance modern safety codes against the preservation of "
+     "materials that give the room its celebrated acoustics. The original plaster ceiling, molded in sections and hoisted into place "
+     "in nineteen eleven, could not be removed without destroying it, so engineers designed a suspension frame that threads between "
+     "the ceiling and the roof beams, carrying the load of new lighting and ventilation without touching the plaster. Fire suppression "
+     "presented a harder problem because water mist nozzles had to reach every seating tier while remaining invisible from the floor. "
+     "The solution hides the piping inside decorative column capitals that were recast from original molds discovered in the basement. "
+     "Acoustic measurements taken before closure and after reopening show the reverberation time unchanged within measurement error, "
+     "and the first performance, a program of chamber works the hall was built to serve, sold out in an afternoon."),
+    ("A longitudinal study of urban cycling commuters followed two hundred forty participants across four years to understand how "
+     "infrastructure changes alter behavior. When the protected lane network expanded along the river corridor, commuting by bicycle "
+     "rose sharply among participants whose routes intersected the new lanes, but the researchers also documented subtler shifts. "
+     "Participants who had never cycled before the expansion reported that the decisive factor was not distance or fitness but the "
+     "perception of separation from motor traffic at intersections. The study tracked seasonal variation carefully, finding that "
+     "year-round retention depended strongly on whether the lanes were cleared of snow within the first day after a storm. Perhaps "
+     "the most consequential finding concerns what the researchers call induced confidence: after six months of regular use, riders "
+     "began choosing bicycles for trips unrelated to commuting, replacing short car trips for shopping and errands at a rate the "
+     "authors describe as far exceeding the projections the city used to justify the construction budget."),
+    ("The conservation laboratory spent three years stabilizing a medieval manuscript whose iron gall ink had corroded deep into "
+     "the vellum. Every bifolium first underwent non-invasive imaging: multispectral photography revealed text layers that had been "
+     "scraped and overwritten, while x-ray fluorescence mapped the distribution of iron and copper in the ink, allowing the team to "
+     "distinguish hands of different scribes without touching the surface. Only after that map was complete did conservators begin "
+     "treatment, humidifying each leaf in a controlled chamber and then applying a gelatin solution with a fine brush to the most "
+     "fragile areas. The choice of gelatin rather than modern synthetics followed a series of aging tests on sacrificial samples, "
+     "which showed that the traditional material flexed more closely in step with the vellum through humidity cycles. The final "
+     "volume, reassembled on new linen guards, is now stable enough for scholars to consult under supervision, and the complete "
+     "imaging archive has been published so that the text can be studied without further handling of the original."),
 ]
 
 # 16 diverse (query, passage) reranker parity pairs: alternating clearly
@@ -315,10 +356,16 @@ def cmd_export():
         #   - per-channel dynamic: spearman 0.271 — same collapse.
         #   - reduce-range dynamic: spearman 0.979 — ordering preserved but
         #     below the predeclared 0.99 gate.
-        # Static calibration captures the real activation distribution and
-        # reaches spearman 1.000 with zero smoke-ordering failures. The
-        # calibration inputs are length-varied synthetic pairs INDEPENDENT of
-        # the parity set, so the parity measurement stays honest.
+        # NOTE: the earlier claim that static calibration reaches spearman
+        # 1.000 did NOT reproduce across trials — minmax calibration proved
+        # distribution-sensitive and collapsed on synthetic or English
+        # calibration inputs, percentile/entropy hit toolchain errors, and the
+        # best verified result overall was the hybrid upstream-quantized
+        # backbone + FP32 head at spearman 0.982/0.947 (both below the 0.99
+        # gate). The static path is retained here for transparency of the
+        # investigation, not because it passes. The calibration inputs are
+        # length-varied synthetic pairs INDEPENDENT of the parity set, so the
+        # parity measurement stays honest.
         int8_path = os.path.join(CAND, size, "model-int8.onnx")
         import numpy as np
         from onnxruntime.quantization import (CalibrationDataReader, QuantFormat,
@@ -415,6 +462,12 @@ def cmd_parity_leaf():
             dense.bias.data = sf.get_tensor(bkey).clone()
 
     tokenizer = Tokenizer.from_file(os.path.join(base, "tokenizer.json"))
+    # Parity must measure the MODEL's sequence fidelity, not the artifact's
+    # baked-in inference defaults: strip the Fixed(128) padding and
+    # max_length-128 truncation shipped in upstream tokenizer.json, mirroring
+    # mem-core's load_tokenizer_stripped.
+    tokenizer.no_padding()
+    tokenizer.no_truncation()
 
     def fp32_embed(text):
         enc = tokenizer.encode(text)
@@ -448,11 +501,23 @@ def cmd_parity_leaf():
             nan_count += 1
         cosines.append(cosine(ref, test))
     mean_cos = sum(cosines) / len(cosines)
+    long_cosines = []
+    long_nan = 0
+    for sentence in PARITY_SENTENCES_LONG:
+        ref = fp32_embed(sentence)
+        test = int8_embed(sentence)
+        if any(x != x or x in (float("inf"), float("-inf")) for x in test):
+            long_nan += 1
+        long_cosines.append(cosine(ref, test))
     report = {
         "mean_cosine": mean_cos,
         "min_cosine": min(cosines),
         "nan_or_inf_rows": nan_count,
         "per_sentence": cosines,
+        "long_mean_cosine": (sum(long_cosines) / len(long_cosines)) if long_cosines else None,
+        "long_min_cosine": min(long_cosines) if long_cosines else None,
+        "long_nan_or_inf_rows": long_nan,
+        "per_long_sentence": long_cosines,
         "parity_ok": mean_cos >= 0.99 and nan_count == 0,
     }
     with open(os.path.join(CAND, "leaf-ir", "parity-report.json"), "w") as f:
@@ -471,6 +536,8 @@ def qa_margins(path, pairs):
     import math
     sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     tokenizer = Tokenizer.from_file(os.path.join(CAND, "squad2-qa", "upstream", "tokenizer.json"))
+    tokenizer.no_padding()
+    tokenizer.no_truncation()
     margins = []
     for question, passage, _answerable in pairs:
         enc = tokenizer.encode(question, passage)
@@ -487,8 +554,12 @@ def qa_margins(path, pairs):
         # positions after the second separator. For a parity probe the exact
         # span rule is identical across both models, so the comparison is
         # honest either way.
-        types = list(enc.type_ids)
-        region = [i for i in range(1, len(start)) if (types[i] == 1 if any(types) else i > 1)]
+        # Passage region via sequence_ids — correct on EVERY tokenizer
+        # including RoBERTa (whose type_ids are all zero, so the type_ids==1
+        # test silently fell back to i > 1 and wrongly admitted question
+        # tokens as answer candidates). Mirrors qa_verify.rs exactly.
+        seq_ids = list(enc.sequence_ids)
+        region = [i for i in range(len(start)) if seq_ids[i] == 1]
         best = -math.inf
         for i in region:
             for j in range(i, min(i + 30, len(endv))):
@@ -522,16 +593,160 @@ def cmd_parity_qa():
     return 0 if report["parity_ok"] else 1
 
 
+
+def _copy_if_different(src, dst):
+    """Copy src to dst unless dst already exists with identical bytes —
+    makes assemble idempotent and safe to re-run over hardlinked or
+    previously assembled trees."""
+    if os.path.exists(dst):
+        try:
+            if os.path.samefile(src, dst):
+                return
+        except OSError:
+            pass
+        with open(src, "rb") as a, open(dst, "rb") as b:
+            if a.read() == b.read():
+                return
+    shutil.copyfile(src, dst)
+
+
 def cmd_assemble():
-    """Assemble runtime directories: every candidate directory carries the
-    exact files mem-core needs — weights, tokenizer.json, config.json and the
-    validated mem_model.json template."""
-    print("assembly is performed by the eval-driver script after calibration — see evaluations/EVALUATION-stage1-1c-models.md")
+    """Assemble runtime directories end-to-end: copy upstream weights,
+    config and tokenizer plus the validated docs/model-manifests template
+    (renamed to mem_model.json) into each runtime directory, so the whole
+    acquisition is reproducible with zero manual steps."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    templates = os.path.join(root, "docs", "model-manifests")
+    copied = []
+    # LEAF-IR: one verified upstream weight set, three runtime arms that
+    # differ only through the manifest (truncate_dim).
+    leaf_up = os.path.join(CAND, "leaf-ir", "upstream")
+    for arm in ["leaf-ir-768", "leaf-ir-384", "leaf-ir-256"]:
+        dest = os.path.join(CAND, arm)
+        os.makedirs(dest, exist_ok=True)
+        for fname in ["tokenizer.json", "config.json"]:
+            _copy_if_different(os.path.join(leaf_up, fname), os.path.join(dest, fname))
+        for fname in ["model_quantized.onnx", "model_quantized.onnx_data"]:
+            src = os.path.join(leaf_up, "onnx", fname)
+            if os.path.exists(src):
+                _copy_if_different(src, os.path.join(dest, fname))
+        _copy_if_different(os.path.join(templates, "{}.mem_model.json".format(arm)),
+                        os.path.join(dest, "mem_model.json"))
+        copied.append(arm)
+    # squad2-qa runtime: upstream int8 weights as model-int8.onnx + template.
+    qa_up = os.path.join(CAND, "squad2-qa", "upstream")
+    dest = os.path.join(CAND, "squad2-qa-runtime")
+    os.makedirs(dest, exist_ok=True)
+    for fname in ["tokenizer.json", "config.json"]:
+        _copy_if_different(os.path.join(qa_up, fname), os.path.join(dest, fname))
+    _copy_if_different(os.path.join(qa_up, "onnx", "model_quantized.onnx"), os.path.join(dest, "model-int8.onnx"))
+    _copy_if_different(os.path.join(templates, "squad2-qa.mem_model.json"), os.path.join(dest, "mem_model.json"))
+    copied.append("squad2-qa-runtime")
+    print("assembled runtime dirs: {}".format(", ".join(copied)))
+    return 0
+
+
+# Canonical fact-merge geometry set — frozen for reproducibility. Six
+# paraphrase pairs that MUST merge, six same-entity distinct-fact pairs that
+# must NEVER merge, and the polarity-opposed regression pair isolated during
+# the stale-suite root-cause analysis ("allows" vs "restricts remote work").
+FMG_PARAPHRASES = [
+    ("Maria moved to Lisbon in 2019.", "In 2019, Maria relocated to Lisbon."),
+    ("The team uses Rust for the backend services.", "Rust is the language the team uses for backend services."),
+    ("Tomasz writes music reviews for a local newspaper.", "A local newspaper publishes Tomasz's music reviews."),
+    ("The workshop covers indexing and ranking.", "Indexing and ranking are covered in the workshop."),
+    ("Elena speaks three languages fluently.", "Elena is fluent in three languages."),
+    ("The library opens at 9am on weekdays.", "On weekdays the library opens at 9am."),
+]
+FMG_DISTINCT = [
+    ("Maria moved to Lisbon in 2019.", "Maria works as a graphic designer."),
+    ("The team uses Rust for the backend services.", "The team meets every Monday for planning."),
+    ("Tomasz writes music reviews for a local newspaper.", "Tomasz plays guitar in a jazz band."),
+    ("The workshop covers indexing and ranking.", "The workshop is held in the main conference room."),
+    ("Elena speaks three languages fluently.", "Elena joined the company in 2021."),
+    ("The library opens at 9am on weekdays.", "The library hosts a book club on Fridays."),
+]
+FMG_POLARITY = [
+    ("The company policy allows remote work for all engineering staff.",
+     "The company policy restricts remote work for all engineering staff."),
+    ("allows remote work", "restricts remote work"),
+]
+
+
+def _onnx_embed(sess, tok, texts, pooled_output):
+    import numpy as np
+    encs = [tok.encode(t) for t in texts]
+    maxlen = max(len(e.ids) for e in encs)
+    ids = np.zeros((len(encs), maxlen), dtype=np.int64)
+    mask = np.zeros((len(encs), maxlen), dtype=np.int64)
+    for i, e in enumerate(encs):
+        ids[i, :len(e.ids)] = e.ids
+        mask[i, :len(e.ids)] = 1
+    inputs = {"input_ids": ids, "attention_mask": mask}
+    if "token_type_ids" in [i.name for i in sess.get_inputs()]:
+        inputs["token_type_ids"] = np.zeros_like(ids)
+    if pooled_output:
+        return sess.run([pooled_output], inputs)[0]
+    hidden = sess.run(None, inputs)[0]
+    m = mask[:, :, None].astype(np.float32)
+    pooled = (hidden * m).sum(1) / m.sum(1)
+    return pooled / np.linalg.norm(pooled, axis=1, keepdims=True)
+
+
+def cmd_fact_merge_geometry():
+    """Measure the canonical fact-merge geometry for the baseline and every
+    leaf arm with corrected tokenization, writing
+    .local/model-candidates/fact-merge-geometry.json. Reproducible replacement
+    for the first pass's ad-hoc measurement."""
+    import numpy as np
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    def cos(a, b):
+        return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+    def measure(embed_fn):
+        flat = [t for pr in FMG_PARAPHRASES + FMG_DISTINCT for t in pr]
+        embs = embed_fn(flat)
+        embs = embs / np.linalg.norm(embs, axis=1, keepdims=True)
+        pc = [cos(embs[2 * i], embs[2 * i + 1]) for i in range(6)]
+        dc = [cos(embs[12 + 2 * i], embs[12 + 2 * i + 1]) for i in range(6)]
+        pol = []
+        for a, b in FMG_POLARITY:
+            ee = embed_fn([a, b])
+            ee = ee / np.linalg.norm(ee, axis=1, keepdims=True)
+            pol.append(cos(ee[0], ee[1]))
+        return {
+            "paraphrase_min": min(pc), "paraphrase_mean": sum(pc) / len(pc),
+            "distinct_max": max(dc), "distinct_mean": sum(dc) / len(dc),
+            "gap": min(pc) - max(dc),
+            "polarity_sentence_cosine": pol[0], "polarity_short_cosine": pol[1],
+        }
+
+    out = {}
+    # baseline bge (mean-pooled last_hidden_state)
+    btok = Tokenizer.from_file("fixtures/embedder-model/tokenizer.json")
+    btok.no_padding(); btok.no_truncation()
+    bsess = ort.InferenceSession("fixtures/embedder-model/model-int8.onnx", providers=["CPUExecutionProvider"])
+    out["bge-small-384"] = measure(lambda t: _onnx_embed(bsess, btok, t, None))
+    # leaf arms — one weight set, three Matryoshka truncation dims
+    ltok = Tokenizer.from_file(os.path.join(CAND, "leaf-ir-768", "tokenizer.json"))
+    ltok.no_padding(); ltok.no_truncation()
+    lsess = ort.InferenceSession(os.path.join(CAND, "leaf-ir-768", "model_quantized.onnx"), providers=["CPUExecutionProvider"])
+    for dim in (768, 384, 256):
+        out["leaf-ir-{}".format(dim)] = measure(lambda t, d=dim: _onnx_embed(lsess, ltok, t, "sentence_embedding")[:, :d])
+    path = os.path.join(CAND, "fact-merge-geometry.json")
+    with open(path, "w") as f:
+        json.dump(out, f, indent=2, sort_keys=True)
+    for arm, r in sorted(out.items()):
+        print("{}: para_min {:.3f} dist_max {:.3f} gap {:.3f} | polarity sentence {:.4f} short {:.4f}".format(
+            arm, r["paraphrase_min"], r["distinct_max"], r["gap"], r["polarity_sentence_cosine"], r["polarity_short_cosine"]))
+    print("wrote " + path)
     return 0
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("download", "export", "quantize", "parity-leaf", "parity-qa", "parity", "assemble", "all"):
+    if len(sys.argv) != 2 or sys.argv[1] not in ("download", "export", "quantize", "parity-leaf", "parity-qa", "parity", "assemble", "fact-merge-geometry", "all"):
         print(__doc__)
         return 2
     phase = sys.argv[1]
@@ -551,6 +766,12 @@ def main():
         rc = cmd_parity_qa()
         if rc:
             return rc
+    if phase in ("assemble", "all"):
+        rc = cmd_assemble()
+        if rc:
+            return rc
+    if phase == "fact-merge-geometry":
+        return cmd_fact_merge_geometry()
     return 0
 
 
