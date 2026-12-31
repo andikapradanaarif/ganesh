@@ -361,6 +361,24 @@ fn artifact_hash_for_dir_with_external(
     } else {
         sha256_prefix(&format!("{dir}/{}", manifest.weights_file))
     };
+    // Preprocessing is part of the behavioral contract: the loader strips
+    // baked-in tokenizer padding/truncation, so a directory whose
+    // tokenizer.json DECLARES such defaults encodes pairs differently than
+    // the artifact claims — and differently than the pre-strip
+    // implementation did. Version that stripping into the identity ONLY when
+    // the artifact carries baked-in defaults; frozen null/null tokenizers
+    // add nothing, keeping the certified baseline hash bit-identical.
+    let tok_path = std::path::Path::new(dir).join("tokenizer.json");
+    let strip_tag = if tok_path.is_file() {
+        match crate::embed::tokenizer_has_baked_in_defaults(&tok_path) {
+            Ok(true) => "+tokstrip1",
+            Ok(false) => "",
+            Err(_) => return "error".to_string(),
+        }
+    } else {
+        ""
+    };
+    let base = format!("{base}{strip_tag}");
     // The passage-token budget changes scoring inputs, so an explicit env
     // override must change the certified identity even without a manifest;
     // when the manifest is present the effective budget is part of the
@@ -1058,6 +1076,60 @@ pub fn enforce_requirement(caller: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// F1: baked-in tokenizer padding/truncation versions the reranker
+    /// artifact identity (the loader strips them, so scoring inputs differ
+    /// from the artifact declaration and from pre-strip behavior), while
+    /// null/null tokenizers keep the exact legacy hash.
+    fn write_synthetic_reranker_dir(dir: &std::path::Path, tokenizer_json: &str) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(dir.join("config.json"), br#"{"architectures":["BertForSequenceClassification"]}"#).expect("config");
+        // Minimal valid ONNX ModelProto (empty GraphProto) so the external-data\n        // scanner validates cleanly.\n        std::fs::write(dir.join("model-int8.onnx"), b"\x3a\x00").expect("weights");
+        std::fs::write(dir.join("tokenizer.json"), tokenizer_json).expect("tokenizer");
+    }
+
+    const TOK_NULL: &str = r#"{"padding":null,"truncation":null,"version":"1.0"}"#;
+    const TOK_BAKED: &str = r#"{"padding":{"strategy":{"Fixed":128},"direction":"Right","pad_to_multiple_of":null,"pad_id":0,"pad_type_id":0,"pad_token":"[PAD]"},"truncation":{"direction":"Right","max_length":7999,"strategy":"LongestFirst","stride":0},"version":"1.0"}"#;
+
+    #[test]
+    fn baked_in_tokenizer_defaults_change_artifact_hash() {
+        let base = std::env::temp_dir().join(format!("mem-f1-rerankhash-{}", std::process::id()));
+        let dir_null = base.join("null");
+        let dir_baked = base.join("baked");
+        write_synthetic_reranker_dir(&dir_null, TOK_NULL);
+        write_synthetic_reranker_dir(&dir_baked, TOK_BAKED);
+        let manifest = crate::model_manifest::RerankerManifest::default();
+        let h_null = super::artifact_hash_for_dir(dir_null.to_str().expect("utf8"), &manifest);
+        let h_baked = super::artifact_hash_for_dir(dir_baked.to_str().expect("utf8"), &manifest);
+        assert_ne!(h_null, h_baked, "baked-in preprocessing defaults must change the certified reranker identity");
+        assert!(!h_null.contains("tokstrip"), "null/null tokenizer must not acquire the strip tag");
+        assert!(h_baked.contains("tokstrip"), "baked-in defaults must acquire the strip tag");
+        assert_ne!(h_null, "error");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn malformed_reranker_tokenizer_json_fails_hash_closed() {
+        let base = std::env::temp_dir().join(format!("mem-f1-rerankbad-{}", std::process::id()));
+        write_synthetic_reranker_dir(&base, "not json");
+        let manifest = crate::model_manifest::RerankerManifest::default();
+        assert_eq!(super::artifact_hash_for_dir(base.to_str().expect("utf8"), &manifest), "error");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// F1: the frozen certified baseline reranker carries a null/null
+    /// tokenizer, so its identity stays bit-identical. Requires the
+    /// gitignored weights; skips when absent (CI checkouts).
+    #[test]
+    fn frozen_baseline_reranker_hash_unchanged() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/reranker-model");
+        if !std::path::Path::new(&format!("{dir}/model-int8.onnx")).is_file() {
+            eprintln!("reranker weights absent in this checkout — skipping exact-hash assertion");
+            return;
+        }
+        let manifest = crate::model_manifest::RerankerManifest::default();
+        assert_eq!(super::artifact_hash_for_dir(dir, &manifest), "c5551b3e4463", "frozen baseline reranker identity must stay bit-identical");
+    }
+
     /// E1 regression: the reranker loader shares the stripped-tokenizer
     /// helper, so pair encoding is controlled by encode_pair and
     /// max_position_embeddings rather than baked-in artifact truncation.

@@ -862,6 +862,18 @@ pub fn model_dim() -> usize {
     MODEL.get_or_init(load).as_ref().map(|e| e.dim).unwrap_or(0)
 }
 
+/// Detect whether a `tokenizer.json` carries baked-in preprocessing defaults
+/// (`padding` or `truncation` non-null) that the loader strips. Deserializes
+/// only the two fields of interest; unreadable or malformed JSON is an error
+/// so callers fail closed rather than silently mis-certifying identity.
+pub(crate) fn tokenizer_has_baked_in_defaults(path: &std::path::Path) -> std::io::Result<bool> {
+    let raw = std::fs::read_to_string(path)?;
+    let spec: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let baked = |key: &str| spec.get(key).map(|v| !v.is_null()).unwrap_or(false);
+    Ok(baked("padding") || baked("truncation"))
+}
+
 /// sha256 prefix of the active embedder weights — the model-identity half of
 /// embedding validity. Dimension alone cannot detect a same-dimension model
 /// swap; the hash can. "missing"/empty when unavailable.
@@ -975,6 +987,23 @@ fn local_model_hash_and_weights_digest_with_external(dir: &str, external_files: 
             weights_digest = format!("{:x}", wh.finalize())[..12].to_string();
         } else if crate::model_manifest::stream_sha256_update(&mut h, &path).is_err() {
             return ("error".to_string(), "error".to_string());
+        }
+    }
+    // Preprocessing is part of the behavioral contract: the loader strips
+    // baked-in tokenizer padding/truncation, so a directory whose
+    // tokenizer.json DECLARES such defaults encodes differently than the
+    // artifact claims — and differently than the pre-strip implementation
+    // did. Version that stripping into the identity ONLY when the artifact
+    // carries baked-in defaults; frozen null/null tokenizers add nothing,
+    // keeping the certified baseline hash bit-identical.
+    let tok_path = std::path::Path::new(dir).join("tokenizer.json");
+    if tok_path.is_file() {
+        match tokenizer_has_baked_in_defaults(&tok_path) {
+            Ok(true) => {
+                h.update(b"tokenizer_stripped_v1\0".as_slice());
+            }
+            Ok(false) => {}
+            Err(_) => return ("error".to_string(), "error".to_string()),
         }
     }
     // The effective query prefix is an input-affecting bundle component.
@@ -1199,6 +1228,84 @@ mod tests {
         assert_eq!(ids.len(), types.len());
         assert_eq!(ids.len(), mask.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1: a directory whose tokenizer.json carries baked-in padding or
+    /// truncation MUST hash differently from the identical byte content
+    /// without those defaults — the loader strips them, so the effective
+    /// preprocessing (and thus the vector space) differs from what the
+    /// artifact declares and from what pre-strip code produced. A null/null
+    /// tokenizer adds nothing, preserving frozen baseline identity.
+    fn write_synthetic_model_dir(dir: &std::path::Path, tokenizer_json: &str) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(dir.join("config.json"), br#"{"architectures":["BertModel"]}"#).expect("config");
+        // Minimal valid ONNX ModelProto (empty GraphProto) so the external-data\n        // scanner validates cleanly.\n        std::fs::write(dir.join("model-int8.onnx"), b"\x3a\x00").expect("weights");
+        std::fs::write(dir.join("tokenizer.json"), tokenizer_json).expect("tokenizer");
+    }
+
+    const TOK_NULL: &str = r#"{"padding":null,"truncation":null,"version":"1.0"}"#;
+    const TOK_BAKED: &str = r#"{"padding":{"strategy":{"Fixed":128},"direction":"Right","pad_to_multiple_of":null,"pad_id":0,"pad_type_id":0,"pad_token":"[PAD]"},"truncation":{"direction":"Right","max_length":128,"strategy":"LongestFirst","stride":0},"version":"1.0"}"#;
+
+    #[test]
+    fn tokenizer_has_baked_in_defaults_detection() {
+        let dir = std::env::temp_dir().join(format!("mem-f1-detect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let tok = dir.join("tokenizer.json");
+        std::fs::write(&tok, TOK_NULL).expect("write");
+        assert!(!super::tokenizer_has_baked_in_defaults(&tok).expect("ok"));
+        std::fs::write(&tok, TOK_BAKED).expect("write");
+        assert!(super::tokenizer_has_baked_in_defaults(&tok).expect("ok"));
+        // Only padding baked in still counts.
+        std::fs::write(&tok, r#"{"padding":{"strategy":{"Fixed":128}},"truncation":null}"#).expect("write");
+        assert!(super::tokenizer_has_baked_in_defaults(&tok).expect("ok"));
+        // Only truncation baked in still counts.
+        std::fs::write(&tok, r#"{"padding":null,"truncation":{"max_length":128}}"#).expect("write");
+        assert!(super::tokenizer_has_baked_in_defaults(&tok).expect("ok"));
+        // Malformed JSON fails closed with Err, never a silent false.
+        std::fs::write(&tok, b"not json").expect("write");
+        assert!(super::tokenizer_has_baked_in_defaults(&tok).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baked_in_tokenizer_defaults_change_bundle_hash() {
+        let base = std::env::temp_dir().join(format!("mem-f1-hash-{}", std::process::id()));
+        let dir_null = base.join("null");
+        let dir_baked = base.join("baked");
+        write_synthetic_model_dir(&dir_null, TOK_NULL);
+        write_synthetic_model_dir(&dir_baked, TOK_BAKED);
+        let h_null = super::local_model_hash_for_dir(dir_null.to_str().expect("utf8"));
+        let h_baked = super::local_model_hash_for_dir(dir_baked.to_str().expect("utf8"));
+        assert_ne!(h_null, h_baked, "baked-in preprocessing defaults must change the certified identity");
+        assert_ne!(h_null, "error");
+        assert_ne!(h_baked, "error");
+        // The same baked-in content re-hashed is stable (deterministic).
+        let h_baked2 = super::local_model_hash_for_dir(dir_baked.to_str().expect("utf8"));
+        assert_eq!(h_baked, h_baked2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn malformed_tokenizer_json_fails_hash_closed() {
+        let base = std::env::temp_dir().join(format!("mem-f1-badjson-{}", std::process::id()));
+        write_synthetic_model_dir(&base, "not json");
+        let h = super::local_model_hash_for_dir(base.to_str().expect("utf8"));
+        assert_eq!(h, "error", "unparseable tokenizer.json must fail closed to error identity");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// F1: the frozen certified baseline embedder directory carries a
+    /// null/null tokenizer, so stripping versions nothing into its identity —
+    /// the exact legacy hash survives. Requires the gitignored weights; skips
+    /// in environments (CI checkouts) where they are absent.
+    #[test]
+    fn frozen_baseline_embedder_hash_unchanged() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/embedder-model");
+        if !std::path::Path::new(&format!("{dir}/model-int8.onnx")).is_file() {
+            eprintln!("embedder weights absent in this checkout — skipping exact-hash assertion");
+            return;
+        }
+        assert_eq!(super::local_model_hash_for_dir(dir), "a32df1e962aa", "frozen baseline embedder identity must stay bit-identical");
     }
 
     use super::truncate_keep_terminator;
@@ -1432,12 +1539,12 @@ mod tests {
         let weights: &[u8] = b"\x3a\x00";
         std::fs::write(format!("{d}/config.json"), b"cfg").unwrap();
         std::fs::write(format!("{d}/model-int8.onnx"), weights).unwrap();
-        std::fs::write(format!("{d}/tokenizer.json"), b"tok").unwrap();
+        std::fs::write(format!("{d}/tokenizer.json"), br#"{"padding":null,"truncation":null}"#).unwrap();
         let legacy = super::local_model_hash_for_dir(d);
         // Exact legacy formula: sha256 over name-framed file bytes, first 12 hex.
         use sha2::Digest;
         let mut h = sha2::Sha256::new();
-        for (name, bytes) in [("config.json", b"cfg".as_slice()), ("model-int8.onnx", weights), ("tokenizer.json", b"tok")] {
+        for (name, bytes) in [("config.json", b"cfg".as_slice()), ("model-int8.onnx", weights), ("tokenizer.json", br#"{"padding":null,"truncation":null}"#.as_slice())] {
             h.update(name.as_bytes());
             h.update(bytes);
         }
