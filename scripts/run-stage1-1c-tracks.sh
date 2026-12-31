@@ -13,9 +13,18 @@
 #   t3-probe <qadir> <label>        — Track 3 QA probe suite (strict top_k=3)
 #   t3-run <qadir> <label>          — Track 3 QA end-to-end suite
 #   t4 <label> [env assignments...] — Track 4 conversational/multihop
+#   t5 <label> [env assignments...] — Track 5 certification/lifecycle
 #   bench <label> [env assignments] — model-bench latency measurement
 # Model dirs are passed as MEM_*_MODEL_DIR environment overrides; empty string
-# means the certified baseline fixture.
+# means the certified baseline fixture — the inherited shell environment is
+# ALWAYS cleared first so "" can never accidentally pick up an outer override.
+#
+# Failure discipline: every invocation goes through run_expect, which
+# validates the exit code against an explicit allowlist AND requires the
+# expected artifact to exist non-empty. Any violation makes the driver
+# itself exit non-zero — a missing model, a usage error (exit 2) or an
+# INCOMPLETE gate run (exit 3 where unallowed) can never masquerade as a
+# successful measurement.
 
 set -u
 OUT=.local/stage1-1c-results
@@ -23,19 +32,87 @@ mkdir -p "$OUT"
 export MEM_REQUIRE_EMBEDDER=1 MEM_REQUIRE_RERANKER=1 MEM_REQUIRE_QA_VERIFIER=1
 BENCH=target/release/mem-bench
 
-phase="$1"; shift || true
+# Certified-baseline isolation: clear inherited model overrides BEFORE any
+# phase applies its own arguments, so passing "" deterministically selects
+# the certified baseline fixture regardless of the caller's shell env.
+unset MEM_EMBEDDER_MODEL_DIR MEM_RERANKER_MODEL_DIR MEM_QA_VERIFIER_MODEL_DIR || true
+
+FAILURES=0
+
+# run_expect <allowed_rc_csv> <required_artifact> <label> <stdout_file> <stderr_file> -- <cmd...>
+#   1. removes any stale artifact first (a stale file can never impersonate
+#      a fresh result),
+#   2. runs the command capturing the real exit code (stdout/stderr go to the
+#      explicit files so this helper's own diagnostics stay visible),
+#   3. validates the exit code against the comma-separated allowlist,
+#   4. requires the artifact to exist and be non-empty,
+#   5. for `bench run` stdout JSON artifacts (outside gate-incomplete arms),
+#      requires "incomplete":false in the final JSON object.
+run_expect() {
+  local allowed="$1" artifact="$2" label="$3" stdout_file="$4" stderr_file="$5"
+  shift 5
+  [ "${1:-}" = "--" ] || { echo "run_expect $label: missing -- separator" >&2; FAILURES=$((FAILURES+1)); return 1; }
+  shift
+  if [ -n "$artifact" ] && [ -e "$artifact" ]; then
+    rm -f "$artifact"
+  fi
+  "$@" >"$stdout_file" 2>"$stderr_file"
+  local rc=$?
+  echo "$label exit=$rc"
+  local ok=0
+  case ",$allowed," in
+    *",$rc,"*) ok=1 ;;
+  esac
+  if [ "$ok" != "1" ]; then
+    echo "run_expect $label: exit $rc not in allowed set {$allowed}" >&2
+    FAILURES=$((FAILURES+1))
+    return 1
+  fi
+  if [ -n "$artifact" ]; then
+    if [ ! -s "$artifact" ]; then
+      echo "run_expect $label: required artifact $artifact missing or empty" >&2
+      FAILURES=$((FAILURES+1))
+      return 1
+    fi
+    case "$artifact" in
+      *run-*.stdout.json)
+        # end-to-end run artifacts must not silently be INCOMPLETE unless the
+        # incomplete exit path (3) was explicitly allowed for this invocation.
+        case ",$allowed," in
+          *",3,"*) ;;
+          *)
+            if grep -q '"incomplete":true' "$artifact" 2>/dev/null || grep -q '"incomplete": true' "$artifact" 2>/dev/null; then
+              echo "run_expect $label: artifact reports incomplete=true but exit-3 was not allowed" >&2
+              FAILURES=$((FAILURES+1))
+              return 1
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  fi
+  return 0
+}
+
+finish() {
+  if [ "$FAILURES" -gt 0 ]; then
+    echo "driver: $FAILURES invalid/failed invocation(s) — FAILING" >&2
+    exit 1
+  fi
+  exit 0
+}
 
 probe_suite() {
   # $1 label prefix; uses current env of this shell
   local label="$1"
-  $BENCH probe --questions fixtures/questions/dev.v1.json --corpus fixtures/corpus --json "$OUT/probe-dev-$label.json" >/dev/null 2>"$OUT/probe-dev-$label.err"
-  echo "probe-dev-$label exit=$?"
-  $BENCH probe --questions fixtures/sem-xfer-v2/key.json --corpus fixtures/sem-xfer-v2 --json "$OUT/probe-semxfer-$label.json" >/dev/null 2>"$OUT/probe-semxfer-$label.err"
-  echo "probe-semxfer-$label exit=$?"
-  $BENCH probe --questions fixtures/corpus-v6-core/key.v6-core.json --corpus fixtures/corpus-v6-core --json "$OUT/probe-v6core-$label.json" >/dev/null 2>"$OUT/probe-v6core-$label.err"
-  echo "probe-v6core-$label exit=$?"
-  $BENCH probe --questions fixtures/corpus-v4/key.v4.json --corpus fixtures/corpus-v4 --json "$OUT/probe-v4-$label.json" >/dev/null 2>"$OUT/probe-v4-$label.err"
-  echo "probe-v4-$label exit=$?"
+  run_expect 0 "$OUT/probe-dev-$label.json" "probe-dev-$label" /dev/null "$OUT/probe-dev-$label.err" -- \
+    $BENCH probe --questions fixtures/questions/dev.v1.json --corpus fixtures/corpus --json "$OUT/probe-dev-$label.json"
+  run_expect 0 "$OUT/probe-semxfer-$label.json" "probe-semxfer-$label" /dev/null "$OUT/probe-semxfer-$label.err" -- \
+    $BENCH probe --questions fixtures/sem-xfer-v2/key.json --corpus fixtures/sem-xfer-v2 --json "$OUT/probe-semxfer-$label.json"
+  run_expect 0 "$OUT/probe-v6core-$label.json" "probe-v6core-$label" /dev/null "$OUT/probe-v6core-$label.err" -- \
+    $BENCH probe --questions fixtures/corpus-v6-core/key.v6-core.json --corpus fixtures/corpus-v6-core --json "$OUT/probe-v6core-$label.json"
+  run_expect 0 "$OUT/probe-v4-$label.json" "probe-v4-$label" /dev/null "$OUT/probe-v4-$label.err" -- \
+    $BENCH probe --questions fixtures/corpus-v4/key.v4.json --corpus fixtures/corpus-v4 --json "$OUT/probe-v4-$label.json"
 }
 
 run_suite() {
@@ -44,6 +121,9 @@ run_suite() {
   # mismatched roster denominators (sem-xfer-v2, qa-xfer-v1, acc-xfer-v*)
   # run in --mode dev: comparison across arms stays apples-to-apples while
   # the spec parse error cannot masquerade as an INCOMPLETE result.
+  # Exit-code discipline: probes/dev/lifecycle must exit 0; formal gate runs
+  # allow 0 (PASS) or 1 (quality FAIL — a valid measurement!) but NEVER 2
+  # (usage/missing model) or 3 (INCOMPLETE).
   local label="$1"; shift
   for spec in "$@"; do
     local name="${spec%%:*}"; local rest="${spec#*:}"
@@ -52,28 +132,30 @@ run_suite() {
     case "$tail" in
       *:*) mode="${tail##*:}" ;;
     esac
-    # suites without explicit mode keep gate; explicit dev overrides
     if [ "$mode" = "dev" ]; then
-      $BENCH run --questions "$q" --corpus "$c" --mode dev --report "$OUT/run-$name-$label.md" >"$OUT/run-$name-$label.stdout.json" 2>"$OUT/run-$name-$label.err"
+  run_expect 0 "$OUT/run-$name-$label.stdout.json" "run-$name-$label" "$OUT/run-$name-$label.stdout.json" "$OUT/run-$name-$label.err" -- \
+        $BENCH run --questions "$q" --corpus "$c" --mode dev --report "$OUT/run-$name-$label.md"
     else
-      $BENCH run --questions "$q" --corpus "$c" --report "$OUT/run-$name-$label.md" >"$OUT/run-$name-$label.stdout.json" 2>"$OUT/run-$name-$label.err"
+  run_expect 0,1 "$OUT/run-$name-$label.stdout.json" "run-$name-$label" "$OUT/run-$name-$label.stdout.json" "$OUT/run-$name-$label.err" -- \
+        $BENCH run --questions "$q" --corpus "$c" --report "$OUT/run-$name-$label.md"
     fi
-    echo "run-$name-$label exit=$?"
   done
 }
 
+phase="$1"; shift || true
+
 case "$phase" in
   probe-dev)
-    if [ -n "$1" ]; then export MEM_EMBEDDER_MODEL_DIR="$1"; fi
-    $BENCH probe --questions fixtures/questions/dev.v1.json --corpus fixtures/corpus --json "$OUT/probe-dev-$2.json" >/dev/null 2>"$OUT/probe-dev-$2.err"
-    echo "probe-dev-$2 exit=$?"
+    if [ -n "${1:-}" ]; then export MEM_EMBEDDER_MODEL_DIR="$1"; fi
+  run_expect 0 "$OUT/probe-dev-$2.json" "probe-dev-$2" /dev/null "$OUT/probe-dev-$2.err" -- \
+      $BENCH probe --questions fixtures/questions/dev.v1.json --corpus fixtures/corpus --json "$OUT/probe-dev-$2.json"
     ;;
   t1-probe)
-    if [ -n "$1" ]; then export MEM_EMBEDDER_MODEL_DIR="$1"; fi
+    if [ -n "${1:-}" ]; then export MEM_EMBEDDER_MODEL_DIR="$1"; fi
     probe_suite "$2"
     ;;
   t1-run)
-    if [ -n "$1" ]; then export MEM_EMBEDDER_MODEL_DIR="$1"; fi
+    if [ -n "${1:-}" ]; then export MEM_EMBEDDER_MODEL_DIR="$1"; fi
     run_suite "$2" \
       "v6core:fixtures/corpus-v6-core/key.v6-core.json:fixtures/corpus-v6-core" \
       "v4:fixtures/corpus-v4/key.v4.json:fixtures/corpus-v4" \
@@ -81,18 +163,18 @@ case "$phase" in
       "v6broad:fixtures/corpus-v6-broad/key.v6-broad.json:fixtures/corpus-v6-broad"
     ;;
   t3-probe)
-    if [ -n "$1" ]; then export MEM_QA_VERIFIER_MODEL_DIR="$1"; fi
-    $BENCH probe --questions fixtures/qa-xfer-v1/key.json --corpus fixtures/qa-xfer-v1 --json "$OUT/probe-qaxfer-$2.json" >/dev/null 2>"$OUT/probe-qaxfer-$2.err"
-    echo "probe-qaxfer-$2 exit=$?"
-    $BENCH probe --questions fixtures/corpus-v6-core/key.v6-core.json --corpus fixtures/corpus-v6-core --json "$OUT/probe-v6core-$2.json" >/dev/null 2>"$OUT/probe-v6core-$2.err"
-    echo "probe-v6core-$2 exit=$?"
-    $BENCH probe --questions fixtures/corpus-v4/key.v4.json --corpus fixtures/corpus-v4 --json "$OUT/probe-v4-$2.json" >/dev/null 2>"$OUT/probe-v4-$2.err"
-    echo "probe-v4-$2 exit=$?"
-    $BENCH probe --questions fixtures/corpus-v6-broad/key.v6-broad.json --corpus fixtures/corpus-v6-broad --json "$OUT/probe-v6broad-$2.json" >/dev/null 2>"$OUT/probe-v6broad-$2.err"
-    echo "probe-v6broad-$2 exit=$?"
+    if [ -n "${1:-}" ]; then export MEM_QA_VERIFIER_MODEL_DIR="$1"; fi
+  run_expect 0 "$OUT/probe-qaxfer-$2.json" "probe-qaxfer-$2" /dev/null "$OUT/probe-qaxfer-$2.err" -- \
+      $BENCH probe --questions fixtures/qa-xfer-v1/key.json --corpus fixtures/qa-xfer-v1 --json "$OUT/probe-qaxfer-$2.json"
+  run_expect 0 "$OUT/probe-v6core-$2.json" "probe-v6core-$2" /dev/null "$OUT/probe-v6core-$2.err" -- \
+      $BENCH probe --questions fixtures/corpus-v6-core/key.v6-core.json --corpus fixtures/corpus-v6-core --json "$OUT/probe-v6core-$2.json"
+  run_expect 0 "$OUT/probe-v4-$2.json" "probe-v4-$2" /dev/null "$OUT/probe-v4-$2.err" -- \
+      $BENCH probe --questions fixtures/corpus-v4/key.v4.json --corpus fixtures/corpus-v4 --json "$OUT/probe-v4-$2.json"
+  run_expect 0 "$OUT/probe-v6broad-$2.json" "probe-v6broad-$2" /dev/null "$OUT/probe-v6broad-$2.err" -- \
+      $BENCH probe --questions fixtures/corpus-v6-broad/key.v6-broad.json --corpus fixtures/corpus-v6-broad --json "$OUT/probe-v6broad-$2.json"
     ;;
   t3-run)
-    if [ -n "$1" ]; then export MEM_QA_VERIFIER_MODEL_DIR="$1"; fi
+    if [ -n "${1:-}" ]; then export MEM_QA_VERIFIER_MODEL_DIR="$1"; fi
     run_suite "$2" \
       "qaxfer:fixtures/qa-xfer-v1/key.json:fixtures/qa-xfer-v1:dev" \
       "v6core:fixtures/corpus-v6-core/key.v6-core.json:fixtures/corpus-v6-core" \
@@ -104,43 +186,46 @@ case "$phase" in
   t4)
     label="$1"; shift
     for kv in "$@"; do export "$kv"; done
-    # LoCoMo conversational retrieval — legacy mode
-    $BENCH locomo --data fixtures/benchmarks/locomo10.json --conversations 2 --top-k 10 --out "$OUT/locomo-legacy-$label.json" >"$OUT/locomo-legacy-$label.stdout" 2>"$OUT/locomo-legacy-$label.err"
-    echo "locomo-legacy-$label exit=$?"
-    # LoCoMo conversational retrieval — adaptive mode capped at L4
-    $BENCH locomo --data fixtures/benchmarks/locomo10.json --conversations 2 --top-k 10 --search-mode adaptive --max-tier L4 --out "$OUT/locomo-adaptive-$label.json" >"$OUT/locomo-adaptive-$label.stdout" 2>"$OUT/locomo-adaptive-$label.err"
-    echo "locomo-adaptive-$label exit=$?"
-    # Multi-hop probe: 12 indirect 2-hop + 4 adversarial negative controls
-    $BENCH multihop-probe --out "$OUT/multihop-$label.json" >"$OUT/multihop-$label.stdout" 2>"$OUT/multihop-$label.err"
-    echo "multihop-$label exit=$?"
+  run_expect 0 "$OUT/locomo-legacy-$label.json" "locomo-legacy-$label" "$OUT/locomo-legacy-$label.stdout" "$OUT/locomo-legacy-$label.err" -- \
+      $BENCH locomo --data fixtures/benchmarks/locomo10.json --conversations 2 --top-k 10 --out "$OUT/locomo-legacy-$label.json"
+  run_expect 0 "$OUT/locomo-adaptive-$label.json" "locomo-adaptive-$label" "$OUT/locomo-adaptive-$label.stdout" "$OUT/locomo-adaptive-$label.err" -- \
+      $BENCH locomo --data fixtures/benchmarks/locomo10.json --conversations 2 --top-k 10 --search-mode adaptive --max-tier L4 --out "$OUT/locomo-adaptive-$label.json"
+  run_expect 0 "$OUT/multihop-$label.json" "multihop-$label" "$OUT/multihop-$label.stdout" "$OUT/multihop-$label.err" -- \
+      $BENCH multihop-probe --out "$OUT/multihop-$label.json"
     ;;
   t5)
     label="$1"; shift
     for kv in "$@"; do export "$kv"; done
-    # frozen gate fixtures: pass must exit 0, fail exit 1, incomplete exit 3
-    for f in pass fail incomplete; do
-      $BENCH run --questions fixtures/gate/$f.questions.json --report "$OUT/gate-$f-$label.md" >"$OUT/gate-$f-$label.stdout.json" 2>"$OUT/gate-$f-$label.err"
-      echo "gate-$f-$label exit=$?"
-    done
+    # frozen gate fixtures: pass must exit 0, fail must exit 1, incomplete
+    # must exit 3 — each pinned to its exact predeclared exit path.
+  run_expect 0 "$OUT/gate-pass-$label.stdout.json" "gate-pass-$label" "$OUT/gate-pass-$label.stdout.json" "$OUT/gate-pass-$label.err" -- \
+      $BENCH run --questions fixtures/gate/pass.questions.json --report "$OUT/gate-pass-$label.md"
+  run_expect 1 "$OUT/gate-fail-$label.stdout.json" "gate-fail-$label" "$OUT/gate-fail-$label.stdout.json" "$OUT/gate-fail-$label.err" -- \
+      $BENCH run --questions fixtures/gate/fail.questions.json --report "$OUT/gate-fail-$label.md"
+  run_expect 3 "$OUT/gate-incomplete-$label.stdout.json" "gate-incomplete-$label" "$OUT/gate-incomplete-$label.stdout.json" "$OUT/gate-incomplete-$label.err" -- \
+      $BENCH run --questions fixtures/gate/incomplete.questions.json --report "$OUT/gate-incomplete-$label.md"
     # lifecycle suites
-    $BENCH lifecycle --corpus fixtures/m2-lifecycle >"$OUT/m2lifecycle-$label.stdout" 2>"$OUT/m2lifecycle-$label.err"
-    echo "m2lifecycle-$label exit=$?"
-    $BENCH stale --out "$OUT/stale-$label.json" >"$OUT/stale-$label.stdout" 2>"$OUT/stale-$label.err"
-    echo "stale-$label exit=$?"
-    $BENCH memory-lifecycle --out "$OUT/memorylifecycle-$label.json" >"$OUT/memorylifecycle-$label.stdout" 2>"$OUT/memorylifecycle-$label.err"
-    echo "memorylifecycle-$label exit=$?"
-    # real-model migration proof (self-skips without candidates)
-    cargo test --release -p mem-core --test embedding_migration_live >"$OUT/migration-$label.stdout" 2>&1
-    echo "migration-$label exit=$?"
+  run_expect 0 "$OUT/m2lifecycle-$label.stdout" "m2lifecycle-$label" "$OUT/m2lifecycle-$label.stdout" "$OUT/m2lifecycle-$label.err" -- \
+      $BENCH lifecycle --corpus fixtures/m2-lifecycle
+  run_expect 0 "$OUT/stale-$label.json" "stale-$label" "$OUT/stale-$label.stdout" "$OUT/stale-$label.err" -- \
+      $BENCH stale --out "$OUT/stale-$label.json"
+  run_expect 0 "$OUT/memorylifecycle-$label.json" "memorylifecycle-$label" "$OUT/memorylifecycle-$label.stdout" "$OUT/memorylifecycle-$label.err" -- \
+      $BENCH memory-lifecycle --out "$OUT/memorylifecycle-$label.json"
+    # real-model migration proof — REQUIRED here: a missing candidate fails
+    # loudly instead of silently skipping.
+  run_expect 0 "$OUT/migration-$label.stdout" "migration-$label" "$OUT/migration-$label.stdout" &1 -- \
+      env MEM_REQUIRE_LIVE_MIGRATION=1 cargo test --release -p mem-core --test embedding_migration_live
     ;;
   bench)
     label="$1"; shift
     for kv in "$@"; do export "$kv"; done
-    $BENCH model-bench --out "$OUT/model-bench-$label.json" >"$OUT/model-bench-$label.stdout.json" 2>"$OUT/model-bench-$label.err"
-    echo "model-bench-$label exit=$?"
+  run_expect 0 "$OUT/model-bench-$label.json" "model-bench-$label" "$OUT/model-bench-$label.stdout.json" "$OUT/model-bench-$label.err" -- \
+      $BENCH model-bench --out "$OUT/model-bench-$label.json"
     ;;
   *)
     echo "unknown phase: $phase" >&2
     exit 2
     ;;
 esac
+
+finish

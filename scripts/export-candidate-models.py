@@ -168,6 +168,36 @@ def download(url, dest):
     return True
 
 
+# Predeclared role-specific parity gates — the single authority the script
+# enforces, matching evaluations/EVALUATION-stage1-1c-models.md. A candidate
+# that cannot meet its gate never reaches benchmark tracks.
+PARITY_GATES = {
+    # Embedder: FP32-vs-INT8 sentence-embedding cosine on both short and
+    # long (>200 word) inputs, plus zero NaN/Inf rows.
+    "embedder": {"short_mean_cosine": 0.99, "long_mean_cosine": 0.99},
+    # Reranker: torch-vs-ONNX export fidelity, FP32-vs-INT8 Spearman, smoke
+    # ordering, AND a real quantization check — a vacuous FP32 passthrough
+    # (zero quantized operators in the graph) can never report parity.
+    "reranker": {"max_diff": 1e-4, "spearman": 0.99},
+    # QA verifier: margin Spearman and exact sign agreement.
+    "qa": {"spearman": 0.99, "sign_agreement": 1.0},
+}
+
+# ONNX operator types that prove real quantization in a graph.
+QUANTIZED_OP_TYPES = {
+    "QuantizeLinear", "DequantizeLinear", "DynamicQuantizeLinear",
+    "MatMulInteger", "QLinearMatMul", "QLinearConv", "QLinearAdd",
+}
+
+
+def count_quantized_nodes(onnx_path):
+    """Count quantized operators in an ONNX graph — the vacuous-passthrough
+    tripwire. Returns 0 for a pure FP32 graph."""
+    import onnx
+    model = onnx.load(onnx_path)
+    return sum(1 for node in model.graph.node if node.op_type in QUANTIZED_OP_TYPES)
+
+
 def spearman(x, y):
     """Spearman rank correlation, average ranks for ties — implemented in
     stdlib so the gate has zero non-pinned dependency surface."""
@@ -334,7 +364,10 @@ def cmd_export():
         smoke_failures = smoke_ordering(torch_scores)
         if smoke_failures:
             print("{} torch composition smoke ordering FAILED: {}".format(size, smoke_failures))
-            return 1
+            report[size] = {"parity_ok": False, "torch_smoke_ordering_failures": smoke_failures}
+            with open(os.path.join(CAND, size, "parity-report.json"), "w") as f:
+                json.dump(report[size], f, indent=2)
+            continue
 
         fp32_path = os.path.join(CAND, size, "ettin-crossencoder-fp32.onnx")
         ids = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0]], dtype=torch.long)
@@ -416,17 +449,21 @@ def cmd_export():
             "fp32_logits": onnx_fp32_scores,
             "int8_logits": onnx_int8_scores,
         }
-        ok = max_diff < 1e-4 and rho >= 0.99 and not int8_smoke
+        qnodes = count_quantized_nodes(int8_path)
+        report[size]["quantized_node_count"] = qnodes
+        report[size]["fp32_bytes"] = os.path.getsize(fp32_path)
+        report[size]["int8_bytes"] = os.path.getsize(int8_path)
+        gate = PARITY_GATES["reranker"]
+        ok = (max_diff < gate["max_diff"] and rho >= gate["spearman"]
+              and not int8_smoke and qnodes > 0)
         report[size]["parity_ok"] = ok
-        print("{}: export maxdiff {:.2e} | fp32/int8 spearman {:.5f} | smoke failures {} | {}".format(
-            size, max_diff, rho, len(int8_smoke), "PARITY-OK" if ok else "PARITY-FAILED"))
-        if not ok:
-            with open(os.path.join(CAND, size, "parity-report.json"), "w") as f:
-                json.dump(report[size], f, indent=2)
-            return 1
+        print("{}: export maxdiff {:.2e} | fp32/int8 spearman {:.5f} | smoke failures {} | quantized nodes {} | {}".format(
+            size, max_diff, rho, len(int8_smoke), qnodes, "PARITY-OK" if ok else "PARITY-FAILED"))
         with open(os.path.join(CAND, size, "parity-report.json"), "w") as f:
             json.dump(report[size], f, indent=2)
-    return 0
+    # Every candidate is evaluated independently — a failure in one arm never
+    # hides the other's measurement; the non-zero exit comes at the end.
+    return 0 if all(r.get("parity_ok") for r in report.values()) else 1
 
 
 def cmd_parity_leaf():
@@ -518,8 +555,10 @@ def cmd_parity_leaf():
         "long_min_cosine": min(long_cosines) if long_cosines else None,
         "long_nan_or_inf_rows": long_nan,
         "per_long_sentence": long_cosines,
-        "parity_ok": mean_cos >= 0.99 and nan_count == 0,
+        "long_parity_ok": bool(long_cosines) and (sum(long_cosines) / len(long_cosines)) >= PARITY_GATES["embedder"]["long_mean_cosine"] and long_nan == 0,
     }
+    report["parity_ok"] = (mean_cos >= PARITY_GATES["embedder"]["short_mean_cosine"] and nan_count == 0
+                           and report["long_parity_ok"])
     with open(os.path.join(CAND, "leaf-ir", "parity-report.json"), "w") as f:
         json.dump(report, f, indent=2)
     print("leaf-ir: mean cosine {:.5f} min {:.5f} nan/inf {} | {}".format(
@@ -584,7 +623,7 @@ def cmd_parity_qa():
         "sign_agreement": sign_agreement,
         "fp32_margins": m_fp32,
         "int8_margins": m_int8,
-        "parity_ok": rho >= 0.99 and sign_agreement == 1.0,
+        "parity_ok": rho >= PARITY_GATES["qa"]["spearman"] and sign_agreement == PARITY_GATES["qa"]["sign_agreement"],
     }
     with open(os.path.join(CAND, "squad2-qa", "parity-report.json"), "w") as f:
         json.dump(report, f, indent=2)
@@ -673,7 +712,7 @@ FMG_POLARITY = [
 ]
 
 
-def _onnx_embed(sess, tok, texts, pooled_output):
+def _onnx_embed(sess, tok, texts, pooled_output, cls_pool=False):
     import numpy as np
     encs = [tok.encode(t) for t in texts]
     maxlen = max(len(e.ids) for e in encs)
@@ -688,8 +727,12 @@ def _onnx_embed(sess, tok, texts, pooled_output):
     if pooled_output:
         return sess.run([pooled_output], inputs)[0]
     hidden = sess.run(None, inputs)[0]
-    m = mask[:, :, None].astype(np.float32)
-    pooled = (hidden * m).sum(1) / m.sum(1)
+    if cls_pool:
+        # CLS pooling — production EmbedderManifest::default() PoolingMode::Cls.
+        pooled = hidden[:, 0, :].astype(np.float32)
+    else:
+        m = mask[:, :, None].astype(np.float32)
+        pooled = (hidden * m).sum(1) / m.sum(1)
     return pooled / np.linalg.norm(pooled, axis=1, keepdims=True)
 
 
@@ -728,7 +771,10 @@ def cmd_fact_merge_geometry():
     btok = Tokenizer.from_file("fixtures/embedder-model/tokenizer.json")
     btok.no_padding(); btok.no_truncation()
     bsess = ort.InferenceSession("fixtures/embedder-model/model-int8.onnx", providers=["CPUExecutionProvider"])
-    out["bge-small-384"] = measure(lambda t: _onnx_embed(bsess, btok, t, None))
+    # CLS pooling matches the production embedder manifest default — measuring
+    # bge with mean pooling would misreport the geometry the write path
+    # actually experiences.
+    out["bge-small-384"] = measure(lambda t: _onnx_embed(bsess, btok, t, None, cls_pool=True))
     # leaf arms — one weight set, three Matryoshka truncation dims
     ltok = Tokenizer.from_file(os.path.join(CAND, "leaf-ir-768", "tokenizer.json"))
     ltok.no_padding(); ltok.no_truncation()
@@ -750,26 +796,28 @@ def main():
         print(__doc__)
         return 2
     phase = sys.argv[1]
-    if phase in ("download", "all"):
-        rc = cmd_download()
-        if rc:
-            return rc
-    if phase in ("export", "quantize", "all"):
-        rc = cmd_export()
-        if rc:
-            return rc
-    if phase in ("parity-leaf", "parity", "all"):
+    if phase == "all":
+        # Independent evaluation: every phase runs regardless of earlier
+        # failures so no candidate's measurement is ever hidden; the
+        # non-zero exit aggregates at the end.
+        rc = 0
+        for sub in (cmd_download, cmd_export, cmd_parity_leaf, cmd_parity_qa, cmd_assemble):
+            rc = sub() or rc
+        return rc
+    if phase == "download":
+        return cmd_download()
+    if phase in ("export", "quantize"):
+        return cmd_export()
+    if phase == "parity-leaf":
+        return cmd_parity_leaf()
+    if phase == "parity-qa":
+        return cmd_parity_qa()
+    if phase == "parity":
         rc = cmd_parity_leaf()
-        if rc:
-            return rc
-    if phase in ("parity-qa", "parity", "all"):
-        rc = cmd_parity_qa()
-        if rc:
-            return rc
-    if phase in ("assemble", "all"):
-        rc = cmd_assemble()
-        if rc:
-            return rc
+        rc2 = cmd_parity_qa()
+        return rc or rc2
+    if phase == "assemble":
+        return cmd_assemble()
     if phase == "fact-merge-geometry":
         return cmd_fact_merge_geometry()
     return 0

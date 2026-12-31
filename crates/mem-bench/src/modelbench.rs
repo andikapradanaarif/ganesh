@@ -98,20 +98,25 @@ pub(crate) fn synth_text(seed: u64, words: usize, plant: Option<(usize, &str)>) 
 /// `reps` individually timed iterations. EVERY call — warmup or timed — is
 /// validated with the same strictness; any failure aborts the whole benchmark
 /// loudly because a partially measured workload is a lie.
-fn measure<F>(warmup: usize, reps: usize, mut op: F) -> Result<Vec<f64>, String>
+fn measure<F>(warmup: usize, reps: usize, mut op: F) -> Result<(Vec<f64>, mem_core::profiling::ProfileSnapshot, mem_core::profiling::ProfileSnapshot), String>
 where
     F: FnMut() -> Result<(), String>,
 {
     for _ in 0..warmup {
         op()?;
     }
+    // Counter attribution covers ONLY the timed repetitions: reset+snapshot
+    // AFTER warmup so warmup inference never inflates a workload's counters.
+    mem_core::profiling::reset();
+    let before = mem_core::profiling::snapshot();
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
         let t0 = Instant::now();
         op()?;
         samples.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
-    Ok(samples)
+    let after = mem_core::profiling::snapshot();
+    Ok((samples, before, after))
 }
 
 fn stats_json(stats: &Stats) -> Value {
@@ -151,16 +156,39 @@ pub(crate) struct BenchOptions {
     pub only: Option<String>,
 }
 
-/// Pure outcome mapping, unit-tested: any inference failure OR zero
-/// executed workloads is a loud failure — never a silent ok.
-fn bench_outcome(failed: bool, no_workloads: bool) -> (&'static str, bool) {
+/// Pure outcome mapping, unit-tested: any inference failure, missing
+/// requested roles, zero executed workloads, or a workload-count shortfall
+/// is a loud failure — never a silent ok.
+fn bench_outcome(failed: bool, no_workloads: bool, incomplete_roles: bool, count_shortfall: bool) -> (&'static str, bool) {
     if failed {
         ("failed", true)
+    } else if incomplete_roles {
+        ("incomplete_roles", true)
     } else if no_workloads {
         ("no_workloads_executed", true)
+    } else if count_shortfall {
+        ("incomplete_workloads", true)
     } else {
         ("ok", false)
     }
+}
+
+/// Exact workload catalog cardinality per role filter — unit-tested.
+fn expected_workload_count(only: Option<&str>) -> usize {
+    let mut n = 0;
+    let want_embed = only.is_none_or(|o| o == "embed");
+    let want_rerank = only.is_none_or(|o| o == "rerank");
+    let want_qa = only.is_none_or(|o| o == "qa");
+    if want_embed {
+        n += 7; // 1 single query + 3 widths x 2 lengths
+    }
+    if want_rerank {
+        n += 24; // 5 widths x 3 lengths narrow + 3 wide widths x 3 lengths
+    }
+    if want_qa {
+        n += 4; // 2 lengths x (single + top3)
+    }
+    n
 }
 
 struct ProfilingGuard;
@@ -176,9 +204,17 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
         eprintln!("model-bench: --reps must be positive — zero repetitions cannot measure anything");
         return 2;
     }
-    let embedder_status = mem_core::embed::status_summary();
-    let reranker_status = mem_core::rerank::status_summary();
-    let qa_verifier_status = mem_core::qa_verify::status_summary();
+    // True role isolation: resolve the filter BEFORE touching any role so a
+    // filtered-out role's ONNX session is never even initialized (model
+    // loading is lazy behind OnceLock — the first status/availability call
+    // is what loads it).
+    let want_embed = options.only.as_deref().is_none_or(|o| o == "embed");
+    let want_rerank = options.only.as_deref().is_none_or(|o| o == "rerank");
+    let want_qa = options.only.as_deref().is_none_or(|o| o == "qa");
+    const SKIP: &str = "skipped (filtered by --only)";
+    let embedder_status = if want_embed { mem_core::embed::status_summary() } else { SKIP.to_string() };
+    let reranker_status = if want_rerank { mem_core::rerank::status_summary() } else { SKIP.to_string() };
+    let qa_verifier_status = if want_qa { mem_core::qa_verify::status_summary() } else { SKIP.to_string() };
     eprintln!("{embedder_status}");
     eprintln!("{reranker_status}");
     eprintln!("{qa_verifier_status}");
@@ -188,11 +224,8 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     let mut workloads: Vec<Value> = Vec::new();
     let mut failed = false;
     let mut bench = |name: &str, op: &mut dyn FnMut() -> Result<(), String>| {
-        mem_core::profiling::reset();
-        let before = mem_core::profiling::snapshot();
         match measure(options.warmup, options.reps, &mut *op) {
-            Ok(samples) => {
-                let after = mem_core::profiling::snapshot();
+            Ok((samples, before, after)) => {
                 match percentile_stats(&samples) {
                     Ok(stats) => {
                         workloads.push(json!({
@@ -215,7 +248,6 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     };
 
     // ================= Embedder workloads =================
-    let want_embed = options.only.as_deref().is_none_or(|o| o == "embed");
     if want_embed && mem_core::embed::available() {
         let query = synth_text(11, 12, None);
         // Single query latency.
@@ -246,7 +278,6 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     }
 
     // ================= Reranker workloads =================
-    let want_rerank = options.only.as_deref().is_none_or(|o| o == "rerank");
     if want_rerank && mem_core::rerank::available() {
         let question = "which alpha did the victor receive".to_string();
         for width in [1usize, 8, 16, 32, 64] {
@@ -292,7 +323,6 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     }
 
     // ================= QA verifier workloads =================
-    let want_qa = options.only.as_deref().is_none_or(|o| o == "qa");
     if want_qa && mem_core::qa_verify::available() {
         let question = "which alpha did the victor receive".to_string();
         for (label, words) in [("short", 40usize), ("long", 420usize)] {
@@ -337,6 +367,23 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
         }
     }
     // ---- Runtime/machine metadata: identity, configuration, memory ----
+    // Role/workload completeness enforcement: a requested role whose model
+    // is unavailable — or any shortfall against the exact workload catalog —
+    // is a loud failure, never a partial "ok". Catalog: embed = 1 query +
+    // 3 widths x 2 lengths = 7; rerank = 5 widths x 3 lengths narrow (15) +
+    // widths 16/32/64 x 3 lengths wide (9) = 24; qa = 2 lengths x
+    // single+top3 = 4; all = 35.
+    let expected_workloads = expected_workload_count(options.only.as_deref());
+    let mut missing_roles: Vec<&str> = Vec::new();
+    if want_embed && !mem_core::embed::available() {
+        missing_roles.push("embed");
+    }
+    if want_rerank && !mem_core::rerank::available() {
+        missing_roles.push("rerank");
+    }
+    if want_qa && !mem_core::qa_verify::available() {
+        missing_roles.push("qa");
+    }
     let dim = mem_core::embed::model_dim();
     // Projected RAM for the active embedding dimension at corpus scale: raw
     // FP32 vectors and the SQ8-quantized layout planned for the M5 vector
@@ -352,7 +399,29 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
         })
     };
     let no_workloads = workloads.is_empty();
-    let (status, failure_exit) = bench_outcome(failed, no_workloads);
+    let incomplete_roles = !missing_roles.is_empty();
+    let count_shortfall = !incomplete_roles && workloads.len() != expected_workloads;
+    let (status, failure_exit) = bench_outcome(failed, no_workloads, incomplete_roles, count_shortfall);
+    let role_meta = |want: bool, hash: fn() -> String, params: fn() -> Value| -> Value {
+        if want {
+            json!({
+                "model_hash": hash(),
+                "manifest_params": params(),
+            })
+        } else {
+            json!({
+                "model_hash": Value::Null,
+                "manifest_params": Value::Null,
+                "status": "skipped (filtered by --only)",
+            })
+        }
+    };
+    let mut embedder_meta = role_meta(want_embed, mem_core::embed::model_hash, mem_core::embed::active_manifest_params);
+    if want_embed {
+        embedder_meta["dim"] = json!(dim);
+    } else {
+        embedder_meta["dim"] = Value::Null;
+    }
     let out = json!({
         "version": "model-bench.v1",
         "status": status,
@@ -361,32 +430,35 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
             "reps": options.reps,
             "only": options.only,
         },
+        "completeness": {
+            "requested_roles": match options.only.as_deref() {
+                None => vec!["embed", "rerank", "qa"],
+                Some(o) => vec![o],
+            },
+            "missing_roles": missing_roles,
+            "expected_workloads": expected_workloads,
+            "executed_workloads": workloads.len(),
+        },
         "models": {
             "embedder_status": embedder_status,
             "reranker_status": reranker_status,
             "qa_verifier_status": qa_verifier_status,
-            "embedder": {
-                "model_hash": mem_core::embed::model_hash(),
-                "manifest_params": mem_core::embed::active_manifest_params(),
-                "dim": dim,
-            },
-            "reranker": {
-                "model_hash": mem_core::rerank::model_hash(),
-                "manifest_params": mem_core::rerank::active_manifest_params(),
-            },
-            "qa_verifier": {
-                "model_hash": mem_core::qa_verify::model_hash(),
-                "manifest_params": mem_core::qa_verify::active_manifest_params(),
-            },
+            "embedder": embedder_meta,
+            "reranker": role_meta(want_rerank, mem_core::rerank::model_hash, mem_core::rerank::active_manifest_params),
+            "qa_verifier": role_meta(want_qa, mem_core::qa_verify::model_hash, mem_core::qa_verify::active_manifest_params),
         },
         "runtime": {
             "ort_threads": mem_brand::env_var("ORT_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6),
             "wide_workers": mem_brand::env_var("RERANK_WIDE_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, 8),
             "wide_precise_n": mem_brand::env_var("WIDE_PRECISE_RERANK_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(12).max(1),
         },
-        "memory_projection": {
-            "at_100k_vectors": projected(100_000),
-            "at_1m_vectors": projected(1_000_000),
+        "memory_projection": if want_embed {
+            json!({
+                "at_100k_vectors": projected(100_000),
+                "at_1m_vectors": projected(1_000_000),
+            })
+        } else {
+            Value::Null
         },
         "workloads": workloads,
         "process": {
@@ -413,10 +485,47 @@ mod tests {
 
     #[test]
     fn empty_workloads_is_a_failure_never_ok() {
-        assert_eq!(bench_outcome(false, true), ("no_workloads_executed", true));
-        assert_eq!(bench_outcome(true, true), ("failed", true));
-        assert_eq!(bench_outcome(true, false), ("failed", true));
-        assert_eq!(bench_outcome(false, false), ("ok", false));
+        assert_eq!(bench_outcome(false, true, false, false), ("no_workloads_executed", true));
+        assert_eq!(bench_outcome(true, true, false, false), ("failed", true));
+        assert_eq!(bench_outcome(true, false, false, false), ("failed", true));
+        assert_eq!(bench_outcome(false, false, false, false), ("ok", false));
+    }
+
+    #[test]
+    fn missing_requested_role_is_incomplete_never_ok() {
+        assert_eq!(bench_outcome(false, false, true, false), ("incomplete_roles", true));
+        // Missing roles take precedence over an empty workload list —
+        // the operator-facing cause is the missing role, not the emptiness.
+        assert_eq!(bench_outcome(false, true, true, false), ("incomplete_roles", true));
+        assert_eq!(bench_outcome(false, false, false, true), ("incomplete_workloads", true));
+    }
+
+    #[test]
+    fn workload_catalog_cardinality_per_role_filter() {
+        assert_eq!(expected_workload_count(None), 35);
+        assert_eq!(expected_workload_count(Some("embed")), 7);
+        assert_eq!(expected_workload_count(Some("rerank")), 24);
+        assert_eq!(expected_workload_count(Some("qa")), 4);
+    }
+
+    #[test]
+    fn warmup_iterations_are_excluded_from_counter_deltas() {
+        // The profiling counters are process-global but only mutate when
+        // enabled; measure() must reset+snapshot AFTER the warmup loop so
+        // counter deltas cover exactly the timed repetitions. Proof: an op
+        // that records one qa-window per call yields a delta of exactly
+        // `reps`, never warmup+reps.
+        mem_core::profiling::set_enabled(true);
+        let op = || {
+            mem_core::profiling::record_qa_window_scored();
+            Ok(())
+        };
+        let (samples, before, after) = measure(3, 2, op).expect("measure");
+        assert_eq!(samples.len(), 2);
+        let delta = after.qa_windows_scored - before.qa_windows_scored;
+        assert_eq!(delta, 2, "warmup increments must be excluded from the counter delta, got {delta}");
+        mem_core::profiling::set_enabled(false);
+        mem_core::profiling::reset();
     }
 
     #[test]
