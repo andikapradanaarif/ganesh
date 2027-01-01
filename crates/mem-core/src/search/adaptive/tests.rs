@@ -103,7 +103,15 @@ fn run(store: &Store, query: &str, top_k: usize, cfg: &RetrievalConfig, max_tier
 /// harness injects that same classified plan so every bridge mechanic
 /// downstream of classification is exercised exactly as in production.
 fn run_multihop(store: &Store, query: &str, top_k: usize, cfg: &RetrievalConfig, max_tier: ExecutionTier) -> (SearchResponse, ExecutionTrace) {
-    let mut driver = AdaptiveDriver::new(query, "2026-06-01", top_k, cfg, max_tier);
+    run_multihop_at(store, query, "2026-06-01", top_k, cfg, max_tier)
+}
+
+fn run_multihop_at(store: &Store, query: &str, as_of: &str, top_k: usize, cfg: &RetrievalConfig, max_tier: ExecutionTier) -> (SearchResponse, ExecutionTrace) {
+    run_multihop_scoped(store, query, as_of, "", top_k, cfg, max_tier)
+}
+
+fn run_multihop_scoped(store: &Store, query: &str, as_of: &str, scope: &str, top_k: usize, cfg: &RetrievalConfig, max_tier: ExecutionTier) -> (SearchResponse, ExecutionTrace) {
+    let mut driver = AdaptiveDriver::new(query, as_of, top_k, cfg, max_tier);
     let multihop_plan = plan::QueryPlan {
         intent: QueryIntent::MultiHop,
         expanded_recall: top_k > 3,
@@ -114,7 +122,7 @@ fn run_multihop(store: &Store, query: &str, top_k: usize, cfg: &RetrievalConfig,
         match driver.need() {
             AdaptiveNeed::Done => break,
             need => {
-                driver.fetch_round(store, &projects(), "2026-06-01", "").expect("fetch");
+                driver.fetch_round(store, &projects(), as_of, scope).expect("fetch");
                 let _ = need;
                 driver.evaluate_round();
             }
@@ -1941,4 +1949,378 @@ fn entity_resolution_is_indexed_and_flat_at_scale() {
         large_us <= small_us.max(500) * 8,
         "resolution work is flat at scale (100: {small_us}us vs 10,000: {large_us}us)"
     );
+}
+
+
+// ---------------------------------------------------------------
+// PR 1D: query-seed-attributed, entity-balanced L4 regression tests
+// ---------------------------------------------------------------
+
+/// Seed a paired two-entity fixture: `a_facts` group chains for entity A
+/// (hub) and one chain for entity B, every terminal bridge passage holding
+/// zero lexical overlap with the balancing query. Returns
+/// (a_link_pid, a_terminal_pids, b_link_pid, b_terminal_pid).
+fn seed_pair_fixture(
+    store: &mut Store,
+    a_groups: usize,
+) -> (String, Vec<String>, String, String) {
+    imp(store, "r-hub-direct", "hubdirect", "alpha",
+        "Hubert Vane plays cello with many ensembles across the valley every season");
+    imp(store, "r-b-direct", "bdirect", "alpha",
+        "Beatrix Wren plays viola with the Rivermere at ensemble rehearsals every Tuesday evening");
+    imp(store, "r-b-bridge", "bbridge", "alpha",
+        "The Rivermere earned the 2024 Coastal Chamber Medal in Astoria as jurors praised their precision");
+    let mut a_terminals = Vec::new();
+    for i in 0..a_groups {
+        imp(store, &format!("r-hub-bridge-{i}"), &format!("hubbridge{i}"), "alpha",
+            &format!("The group{i} collective earned the 202{i} trophy{i} in city{i} as jurors praised their precision"));
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pa, ta) = passage_of(store, "r-hub-direct");
+    let (pb, tb) = passage_of(store, "r-b-direct");
+    let (pbb, tbb) = passage_of(store, "r-b-bridge");
+    // Entity B: one member_of chain.
+    write_fact(store, "fact-b-link", "alpha", "Beatrix Wren", "member_of", "Rivermere", Some("Rivermere"), "2025-01-01",
+        vec![support(&pb, &tb, "Beatrix Wren plays viola with the Rivermere")]);
+    write_fact(store, "fact-b-obj", "alpha", "Rivermere", "won_award", "Coastal Chamber Medal", Some("Coastal Chamber Medal"), "2025-01-01",
+        vec![support(&pbb, &tbb, "The Rivermere earned the 2024 Coastal Chamber Medal")]);
+    // Entity A: `a_groups` independent member_of chains — a high-degree hub.
+    for i in 0..a_groups {
+        let (ph, th) = passage_of(store, &format!("r-hub-bridge-{i}"));
+        write_fact(store, &format!("fact-hub-link-{i}"), "alpha", "Hubert Vane", "member_of", &format!("group{i} collective"), Some(&format!("group{i} collective")), "2025-01-01",
+            vec![support(&pa, &ta, "Hubert Vane plays cello with many ensembles")]);
+        write_fact(store, &format!("fact-hub-obj-{i}"), "alpha", &format!("group{i} collective"), "won_award", &format!("trophy{i}"), Some(&format!("trophy{i}")), "2025-01-01",
+            vec![support(&ph, &th, &format!("earned the 202{i} trophy{i}"))]);
+        a_terminals.push(ph);
+    }
+    store.rebuild_index().expect("rebuild");
+    (pa, a_terminals, pb, pbb)
+}
+
+/// Hub-starvation regression: entity A carries 12 valid fact chains, entity
+/// B exactly one. Entity-balanced admission AND selection must deliver
+/// entity B's bridge alongside entity A's — a global priority-ordered
+/// `.take()` would crowd B out of both stages entirely.
+#[test]
+fn l4_entity_balanced_hub_starvation_both_bridges_delivered() {
+    let (_dir, mut store) = test_store();
+    let (_pa, a_terminals, _pb, pbb) = seed_pair_fixture(&mut store, 12);
+    let cfg = cfg_chain();
+    let (resp, trace) = run_multihop(&store, "What do Hubert Vane and Beatrix Wren have in common?", 5, &cfg, ExecutionTier::L4);
+    assert_eq!(trace.tier_executed, ExecutionTier::L4, "multihop reaches L4: {:?}", trace.steps);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids.contains(&pbb.as_str()),
+        "the starving single-chain entity B bridge must be delivered: {ids:?}");
+    assert!(a_terminals.iter().any(|t| ids.contains(&t.as_str())),
+        "at least one hub entity A bridge must be delivered alongside: {ids:?}");
+}
+
+/// Attribution determinism: the terminal bridges must carry structured
+/// query-seed metadata — observable through the funnel as admitted L4
+/// bridge ids — for BOTH entities, never just the first query mention.
+#[test]
+fn l4_admission_round_robin_covers_distinct_seeds() {
+    let (_dir, mut store) = test_store();
+    let (_pa, _a_terminals, _pb, pbb) = seed_pair_fixture(&mut store, 12);
+    let cfg = RetrievalConfig { capture_funnel: true, ..cfg_chain() };
+    let mut driver = AdaptiveDriver::new("What do Hubert Vane and Beatrix Wren have in common?", "2026-06-01", 5, &cfg, ExecutionTier::L4);
+    driver.set_query_embedding_and_plan(None, plan::QueryPlan {
+        intent: QueryIntent::MultiHop, expanded_recall: true, intent_weights: plan::IntentWeights::default(),
+    });
+    loop {
+        match driver.need() {
+            AdaptiveNeed::Done => break,
+            _ => { driver.fetch_round(&store, &projects(), "2026-06-01", "").expect("fetch"); driver.evaluate_round(); }
+        }
+    }
+    let (_resp, _trace, debug) = driver.take_result_with_debug().expect("debug");
+    let funnel = debug.funnel.expect("funnel captured");
+    assert!(funnel.l4_bridge_ids.iter().any(|p| p == &pbb),
+        "entity B terminal admitted despite 12 competing hub chains: {:?}", funnel.l4_bridge_ids);
+    assert!(funnel.l4_bridge_ids.len() >= 2, "both seeds represented in admission: {:?}", funnel.l4_bridge_ids);
+}
+
+/// 3-hop chain A → B → C → Fact with zero lexical overlap on hop-3: the
+/// terminal evidence must bridge; a broken chain missing its intermediate
+/// must bridge NOTHING.
+fn seed_three_hop(store: &mut Store, complete: bool) -> (String, String) {
+    imp(store, "r-t-direct", "tdirect", "alpha",
+        "Callum Yorke plays oboe with the Northwyke at ensemble rehearsals every Monday evening");
+    imp(store, "r-t-mid", "tmid", "alpha",
+        "The Northwyke ensemble merged with the Copperfell collective during the winter season");
+    imp(store, "r-t-term", "tterm", "alpha",
+        "The Copperfell collective earned the 2023 Prairie Chamber Medal in Topeka as jurors praised their precision");
+    for i in 0..6 {
+        imp(store, &format!("r-t-noise-{i}"), &format!("tnoise{i}"), "alpha",
+            "The city council approved a new cycling lane along the riverfront in March.");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(store, "r-t-direct");
+    let (pm, tm) = passage_of(store, "r-t-mid");
+    let (pt, tt) = passage_of(store, "r-t-term");
+    write_fact(store, "fact-t-l1", "alpha", "Callum Yorke", "member_of", "Northwyke", Some("Northwyke"), "2025-01-01",
+        vec![support(&pd, &td, "Callum Yorke plays oboe with the Northwyke")]);
+    if complete {
+        write_fact(store, "fact-t-l2", "alpha", "Northwyke", "merged_with", "Copperfell", Some("Copperfell collective"), "2025-01-01",
+            vec![support(&pm, &tm, "The Northwyke ensemble merged with the Copperfell collective")]);
+    }
+    write_fact(store, "fact-t-obj", "alpha", "Copperfell collective", "won_award", "Prairie Chamber Medal", Some("Prairie Chamber Medal"), "2025-01-01",
+        vec![support(&pt, &tt, "The Copperfell collective earned the 2023 Prairie Chamber Medal")]);
+    store.rebuild_index().expect("rebuild");
+    (pd, pt)
+}
+
+#[test]
+fn l4_three_hop_chain_terminal_bridged() {
+    let (_dir, mut store) = test_store();
+    let (_pd, pt) = seed_three_hop(&mut store, true);
+    let cfg = cfg_chain();
+    let (resp, trace) = run_multihop(&store, "Compare the recognition of ensembles connected to Callum Yorke", 5, &cfg, ExecutionTier::L4);
+    assert_eq!(trace.tier_executed, ExecutionTier::L4, "3-hop multihop reaches L4: {:?}", trace.steps);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids.contains(&pt.as_str()), "hop-3 terminal evidence delivered: {ids:?}");
+}
+
+#[test]
+fn l4_broken_three_hop_chain_bridges_nothing() {
+    let (_dir, mut store) = test_store();
+    let (_pd, pt) = seed_three_hop(&mut store, false);
+    let cfg = cfg_chain();
+    let (resp, trace) = run_multihop(&store, "Compare the recognition of ensembles connected to Callum Yorke", 5, &cfg, ExecutionTier::L4);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(!ids.contains(&pt.as_str()),
+        "broken chain (missing intermediate) must never bridge the terminal: {ids:?} trace={trace:?}");
+}
+
+/// Conflicted hop-1 link: two equal-authority contradictory memberships —
+/// traversal must never silently certify the downstream hop through an
+/// unresolved contradiction, while the conflict's own evidence may surface.
+#[test]
+fn l4_conflicted_hop1_never_traverses_downstream() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-c-direct", "cdirect", "alpha",
+        "Mireille plays flute with the Harborlight at ensemble rehearsals every Thursday evening");
+    imp(&mut store, "r-c-direct2", "cdirect2", "alpha",
+        "Mireille plays flute with the Rivermere at ensemble rehearsals every Tuesday evening");
+    imp(&mut store, "r-c-term", "cterm", "alpha",
+        "The Harborlight earned the 2025 Pacific Chamber Prize in Portland as jurors praised their precision");
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-c-direct");
+    let (pd2, td2) = passage_of(&store, "r-c-direct2");
+    let (pt, tt) = passage_of(&store, "r-c-term");
+    // slot_cardinality single + same subject/predicate + different objects
+    // at equal authority = genuine conflict.
+    for (key, obj, p, t, needle) in [
+        ("fact-c-1", "Harborlight", &pd, &td, "Mireille plays flute with the Harborlight"),
+        ("fact-c-2", "Rivermere", &pd2, &td2, "Mireille plays flute with the Rivermere"),
+    ] {
+        let spec = FactWriteSpec {
+            idempotency_key: key.into(), project: "alpha".into(), scope: String::new(),
+            subject: "Mireille".into(), subject_aliases: vec![], entity_kind: "person".into(),
+            predicate: "member_of".into(), object_text: obj.into(),
+            object_entity: Some(obj.into()), object_entity_aliases: vec![],
+            slot_cardinality: "single".into(), valid_from: Some("2025-01-01".into()),
+            authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+            supports: vec![support(p, t, needle)], support_groups: vec![],
+        };
+        upsert_fact(&mut store, &spec).expect("write conflicting fact");
+    }
+    write_fact(&mut store, "fact-c-obj", "alpha", "Harborlight", "won_award", "Pacific Chamber Prize", Some("Pacific Chamber Prize"), "2025-01-01",
+        vec![support(&pt, &tt, "The Harborlight earned the 2025 Pacific Chamber Prize")]);
+    store.rebuild_index().expect("rebuild");
+    let cfg = cfg_chain();
+    let (resp, trace) = run_multihop(&store, "What award did ensembles connected to Mireille win?", 5, &cfg, ExecutionTier::L4);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(!ids.contains(&pt.as_str()),
+        "conflicted hop-1 must never silently traverse into hop-2: {ids:?} trace={trace:?}");
+}
+
+/// Future-dated hop-1 link (valid_from after the as_of) never extends a
+/// chain; wrong-scope link likewise. Both are trust controls on the
+/// traversal itself, complementary to the existing foreign/retracted
+/// oracle tests.
+#[test]
+fn l4_future_dated_link_never_bridges() {
+    let (_dir, mut store) = test_store();
+    // Probe-discipline fixture: single-token group name, zero lexical query
+    // overlap on the terminal — the truth-independent salient-entity overlap
+    // channel (>= 2 shared tokens) can never fire, so only a genuine
+    // truth-resolved chain may bridge.
+    imp(&mut store, "r-f-direct", "fdirect", "alpha",
+        "Alice plays cello with the Harborlight at ensemble rehearsals every Thursday evening");
+    imp(&mut store, "r-f-term", "fterm", "alpha",
+        "The Harborlight earned the 2025 Pacific Chamber Prize in Portland as jurors praised their precision");
+    for i in 0..6 {
+        imp(&mut store, &format!("r-f-noise-{i}"), &format!("fnoise{i}"), "alpha",
+            "The city council approved a new cycling lane along the riverfront in March.");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-f-direct");
+    let (pt, tt) = passage_of(&store, "r-f-term");
+    write_fact(&mut store, "fact-member-future", "alpha", "Alice", "member_of", "Harborlight", Some("Harborlight"), "2027-01-01",
+        vec![support(&pd, &td, "Alice plays cello with the Harborlight")]);
+    write_fact(&mut store, "fact-f-obj", "alpha", "Harborlight", "won_award", "Pacific Chamber Prize", Some("Pacific Chamber Prize"), "2025-01-01",
+        vec![support(&pt, &tt, "The Harborlight earned the 2025 Pacific Chamber Prize")]);
+    store.rebuild_index().expect("rebuild");
+    let p2 = pt;
+    let cfg = cfg_chain();
+    let (resp, _trace) = run_multihop(&store, "What recognition did Alice's ensemble receive?", 6, &cfg, ExecutionTier::L4);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(!ids.contains(&p2.as_str()), "future-dated link must never bridge: {ids:?}");
+}
+
+
+
+/// Temporal hop control: a superseded hop-1 link must bridge ONLY the
+/// historically valid chain at a historical as_of, and the current chain at
+/// a current as_of — never the obsolete one in the present nor the future
+/// one in the past.
+fn seed_temporal_chain(store: &mut Store) -> (String, String) {
+    imp(store, "r-td-direct", "tddirect", "alpha",
+        "Domenic plays horn with the Harborlight at ensemble rehearsals every Thursday evening");
+    imp(store, "r-td-term-old", "tddold", "alpha",
+        "The Harborlight earned the 2021 Coastal Chamber Medal in Astoria as jurors praised their precision");
+    imp(store, "r-td-term-new", "tddnew", "alpha",
+        "The Rivermere earned the 2025 Alpine Performance Prize in Innsbruck as jurors praised their precision");
+    for i in 0..6 {
+        imp(store, &format!("r-td-noise-{i}"), &format!("tdnoise{i}"), "alpha",
+            "The city council approved a new cycling lane along the riverfront in March.");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(store, "r-td-direct");
+    let (po, to) = passage_of(store, "r-td-term-old");
+    let (pn, tn) = passage_of(store, "r-td-term-new");
+    // Historical membership (closed valid window) then current membership —
+    // two rows of one single-slot claim, the newer row superseding in the
+    // present while the older remains the truth at historical as_of.
+    for (key, obj, vf, vu) in [
+        ("fact-td-old", "Harborlight", "2020-01-01", Some("2023-06-01")),
+        ("fact-td-new", "Rivermere", "2023-06-02", None),
+    ] {
+        let spec = FactWriteSpec {
+            idempotency_key: key.into(), project: "alpha".into(), scope: String::new(),
+            subject: "Domenic".into(), subject_aliases: vec![], entity_kind: "person".into(),
+            predicate: "member_of".into(), object_text: obj.into(),
+            object_entity: Some(obj.into()), object_entity_aliases: vec![],
+            slot_cardinality: "single".into(), valid_from: Some(vf.into()),
+            authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+            supports: vec![support(&pd, &td, "Domenic plays horn with the Harborlight")], support_groups: vec![],
+        };
+        let fid = upsert_fact(store, &spec).expect("write temporal fact").fact_id;
+        if let Some(until) = vu {
+            store.conn.execute(
+                "UPDATE facts SET valid_until_epoch = strftime('%s', ?1) WHERE fact_id = ?2",
+                params![format!("{until}T00:00:00Z"), fid],
+            ).expect("close valid window");
+        }
+    }
+    write_fact(store, "fact-td-obj-old", "alpha", "Harborlight", "won_award", "Coastal Chamber Medal", Some("Coastal Chamber Medal"), "2021-01-01",
+        vec![support(&po, &to, "The Harborlight earned the 2021 Coastal Chamber Medal")]);
+    write_fact(store, "fact-td-obj-new", "alpha", "Rivermere", "won_award", "Alpine Performance Prize", Some("Alpine Performance Prize"), "2025-01-01",
+        vec![support(&pn, &tn, "The Rivermere earned the 2025 Alpine Performance Prize")]);
+    store.rebuild_index().expect("rebuild");
+    (po, pn)
+}
+
+#[test]
+fn l4_temporal_superseded_link_respects_as_of() {
+    let (_dir, mut store) = test_store();
+    let (p_old, p_new) = seed_temporal_chain(&mut store);
+    let cfg = cfg_chain();
+    // Historical as_of: only the Harborlight chain is valid.
+    let (resp_h, _tr) = run_multihop_at(&store, "What recognition did Domenic's ensemble receive?", "2022-01-15", 5, &cfg, ExecutionTier::L4);
+    let ids_h: Vec<&str> = resp_h.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids_h.contains(&p_old.as_str()), "historical as_of bridges the then-valid chain: {ids_h:?}");
+    assert!(!ids_h.contains(&p_new.as_str()), "historical as_of never bridges the future chain: {ids_h:?}");
+    // Current as_of: only the Rivermere chain is valid.
+    let (resp_c, _tr2) = run_multihop_at(&store, "What recognition did Domenic's ensemble receive?", "2026-06-01", 5, &cfg, ExecutionTier::L4);
+    let ids_c: Vec<&str> = resp_c.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids_c.contains(&p_new.as_str()), "current as_of bridges the current chain: {ids_c:?}");
+    assert!(!ids_c.contains(&p_old.as_str()), "current as_of never bridges the obsolete chain: {ids_c:?}");
+}
+
+/// Wrong-scope link control: a hop-1 link asserted in scope `staging` can
+/// never extend a chain on a production (empty-scope) read.
+#[test]
+fn l4_wrong_scope_link_never_bridges() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-w-direct", "wdirect", "alpha",
+        "Alice plays cello with the Harborlight at ensemble rehearsals every Thursday evening");
+    imp(&mut store, "r-w-term", "wterm", "alpha",
+        "The Harborlight earned the 2025 Pacific Chamber Prize in Portland as jurors praised their precision");
+    for i in 0..6 {
+        imp(&mut store, &format!("r-w-noise-{i}"), &format!("wnoise{i}"), "alpha",
+            "The city council approved a new cycling lane along the riverfront in March.");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-w-direct");
+    let (pt, tt) = passage_of(&store, "r-w-term");
+    let spec = FactWriteSpec {
+        idempotency_key: "fact-w-link".into(), project: "alpha".into(), scope: "staging".into(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "member_of".into(), object_text: "Harborlight".into(),
+        object_entity: Some("Harborlight".into()), object_entity_aliases: vec![],
+        slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+        authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+        supports: vec![support(&pd, &td, "Alice plays cello with the Harborlight")], support_groups: vec![],
+    };
+    upsert_fact(&mut store, &spec).expect("write scoped fact");
+    write_fact(&mut store, "fact-w-obj", "alpha", "Harborlight", "won_award", "Pacific Chamber Prize", Some("Pacific Chamber Prize"), "2025-01-01",
+        vec![support(&pt, &tt, "The Harborlight earned the 2025 Pacific Chamber Prize")]);
+    store.rebuild_index().expect("rebuild");
+    let cfg = cfg_chain();
+    // Scope semantics: an EMPTY query scope is the unrestricted operator
+    // read; a scoped production read sees only default-scope and production
+    // facts — the staging link must be invisible to it.
+    let (resp, _trace) = run_multihop_scoped(&store, "What recognition did Alice's ensemble receive?", "2026-06-01", "production", 6, &cfg, ExecutionTier::L4);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(!ids.contains(&pt.as_str()), "staging-scoped link must never bridge on a production read: {ids:?}");
+}
+
+/// Broken conjunctive support control: a hop-1 link whose support group
+/// requires (A AND B) with B revoked can never extend a chain.
+#[test]
+fn l4_broken_conjunctive_support_never_bridges() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-g-direct", "gdirect", "alpha",
+        "Alice plays cello with the Harborlight at ensemble rehearsals every Thursday evening");
+    imp(&mut store, "r-g-corro", "gcorro", "alpha",
+        "The ensemble registry lists Alice among the Harborlight performing members this season");
+    imp(&mut store, "r-g-term", "gterm", "alpha",
+        "The Harborlight earned the 2025 Pacific Chamber Prize in Portland as jurors praised their precision");
+    for i in 0..6 {
+        imp(&mut store, &format!("r-g-noise-{i}"), &format!("gnoise{i}"), "alpha",
+            "The city council approved a new cycling lane along the riverfront in March.");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-g-direct");
+    let (pc, tc) = passage_of(&store, "r-g-corro");
+    let (pt, tt) = passage_of(&store, "r-g-term");
+    let group = vec![
+        support(&pd, &td, "Alice plays cello with the Harborlight"),
+        support(&pc, &tc, "The ensemble registry lists Alice among the Harborlight performing members"),
+    ];
+    let spec = FactWriteSpec {
+        idempotency_key: "fact-g-link".into(), project: "alpha".into(), scope: String::new(),
+        subject: "Alice".into(), subject_aliases: vec![], entity_kind: "person".into(),
+        predicate: "member_of".into(), object_text: "Harborlight".into(),
+        object_entity: Some("Harborlight".into()), object_entity_aliases: vec![],
+        slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+        authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+        supports: vec![], support_groups: vec![group],
+    };
+    let fid = upsert_fact(&mut store, &spec).expect("write grouped fact").fact_id;
+    // Revoke the corroborating revision — the conjunctive group is broken.
+    store.conn.execute(
+        "INSERT OR REPLACE INTO revocations (revision, project) VALUES ('r-g-corro', 'alpha')",
+        [],
+    ).expect("revoke corroboration");
+    let _ = fid;
+    write_fact(&mut store, "fact-g-obj", "alpha", "Harborlight", "won_award", "Pacific Chamber Prize", Some("Pacific Chamber Prize"), "2025-01-01",
+        vec![support(&pt, &tt, "The Harborlight earned the 2025 Pacific Chamber Prize")]);
+    store.rebuild_index().expect("rebuild");
+    let cfg = cfg_chain();
+    let (resp, _trace) = run_multihop(&store, "What recognition did Alice's ensemble receive?", 6, &cfg, ExecutionTier::L4);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(!ids.contains(&pt.as_str()), "broken conjunctive support must never bridge: {ids:?}");
 }

@@ -10,7 +10,7 @@ use crate::search::select::RerankMemo;
 use crate::store::{eligible_revisions, Store, StoreError};
 use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier, ExecutionTrace, SearchResponse};
 
-use super::bridge::{append_candidates, bridge_passages, build_corpus_view_from_passages};
+use super::bridge::{append_candidates, bridge_passages, build_corpus_view_from_passages, BridgeCandidate};
 use super::verdict::{cap_step, escalate_reason, l0_verdict, l1_corroboration, Verdict};
 use super::{insufficient, AdaptiveNeed};
 
@@ -42,6 +42,13 @@ pub struct AdaptiveDriver {
     /// admission cap — empty unless `capture_funnel` is on, so the hot path
     /// pays zero extra allocation.
     pub(crate) l4_discovered_ids_capture: Vec<String>,
+    /// Truth-verified structured query-seed metadata of the ADMITTED L4
+    /// bridges plus the primary seeds' normalized mention surfaces —
+    /// injected into `evaluate_inner` exclusively on the L4 re-evaluation
+    /// so wide-cascade clamp interaction and entity-balanced selection
+    /// activate exactly there and nowhere else (inert on L0-L3 and legacy).
+    pub(crate) l4_structured_bridges: std::collections::HashMap<String, crate::search::select::StructuredBridgeMeta>,
+    pub(crate) l4_seed_mentions: Vec<(String, Vec<String>)>,
     result: Option<(SearchResponse, ExecutionTrace)>,
     result_debug: Option<SearchDebug>,
     l3_debug: Option<SearchDebug>,
@@ -80,6 +87,60 @@ pub struct AdaptiveDriver {
     /// claim, judged by overlap with the query's non-entity content terms.
     pub(crate) l1_targeted_evidence: Vec<crate::facts::graph_read::TargetedEvidence>,
     pub(crate) l1_non_entity_terms: std::collections::HashSet<String>,
+}
+
+/// Entity-balanced L4 admission, pure and deterministic: round-robin one
+/// candidate at a time across distinct primary query seed entities (in
+/// query-resolution order, each bucket pre-ordered by discovery), then fill
+/// any leftover admission budget with the remaining highest-priority
+/// candidates regardless of bucket. One high-degree hub entity can never
+/// starve a second query entity: its bucket contributes exactly one
+/// candidate per round like every other seed.
+pub(crate) fn admit_bridges_balanced(discovered: Vec<BridgeCandidate>, cap: usize) -> Vec<BridgeCandidate> {
+    // Buckets in first-appearance order — discovery emits primary seed
+    // buckets in query-resolution order with the unattributed bucket last.
+    let mut order: Vec<Option<String>> = Vec::new();
+    let mut buckets: std::collections::HashMap<Option<String>, std::collections::VecDeque<BridgeCandidate>> = std::collections::HashMap::new();
+    for cand in discovered {
+        let key = cand.seed_entity_id.clone();
+        if !buckets.contains_key(&key) {
+            order.push(key.clone());
+            buckets.insert(key.clone(), std::collections::VecDeque::new());
+        }
+        buckets.get_mut(&key).expect("bucket").push_back(cand);
+    }
+    let structured_keys: Vec<Option<String>> = order.iter().filter(|k| k.is_some()).cloned().collect();
+    let mut admitted: Vec<BridgeCandidate> = Vec::new();
+    // Round 1: round-robin across primary query seed buckets only.
+    loop {
+        if admitted.len() >= cap {
+            return admitted;
+        }
+        let mut progressed = false;
+        for key in &structured_keys {
+            if admitted.len() >= cap {
+                return admitted;
+            }
+            if let Some(cand) = buckets.get_mut(key).and_then(|b| b.pop_front()) {
+                admitted.push(cand);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    // Round 2: leftover budget fills with the remaining highest-priority
+    // candidates — unattributed pivots and Bridge B lexical hits included.
+    let mut rest: Vec<BridgeCandidate> = buckets.into_values().flatten().collect();
+    rest.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.hop_depth.cmp(&b.hop_depth)).then(a.passage_id.cmp(&b.passage_id)));
+    for cand in rest {
+        if admitted.len() >= cap {
+            break;
+        }
+        admitted.push(cand);
+    }
+    admitted
 }
 
 /// Traced fetch for the adaptive ladder: identical retrieval, plus the
@@ -136,6 +197,8 @@ impl AdaptiveDriver {
             l4_bridge_ids: Vec::new(),
             l4_discovery_ran: false,
             l4_discovered_ids_capture: Vec::new(),
+            l4_structured_bridges: std::collections::HashMap::new(),
+            l4_seed_mentions: Vec::new(),
             result: None,
             result_debug: None,
             l3_debug: None,
@@ -574,13 +637,55 @@ impl AdaptiveDriver {
                 // discovered bridge is remembered before the cap so the
                 // funnel can distinguish "never found" from "found but cut".
                 if self.cfg.capture_funnel {
-                    self.l4_discovered_ids_capture = bridges.clone();
+                    self.l4_discovered_ids_capture = bridges.iter().map(|c| c.passage_id.clone()).collect();
                 }
-                // At most the 6 highest-priority bridges are admitted for
-                // rescoring (up to 12 discovered still report in
-                // l4_candidates_found) — bounding marginal MiniLM inference.
-                let top: Vec<String> = bridges.into_iter().take(6).collect();
-                self.l4_bridge_ids = top.clone();
+                // Entity-balanced admission: round-robin across distinct
+                // primary query seed entities (each bucket pre-ordered by
+                // (priority DESC, hop_depth ASC, passage_id ASC) in
+                // discovery) so a high-degree hub entity can never starve a
+                // second query entity's bridges, then fill any leftover
+                // budget with the remaining highest-priority candidates.
+                // The cap bounds marginal MiniLM inference; discovered-but-
+                // not-admitted candidates report exactly in the funnel as
+                // DroppedAtBridgeAdmission.
+                let admitted = admit_bridges_balanced(bridges, 8);
+                self.l4_bridge_ids = admitted.iter().map(|c| c.passage_id.clone()).collect();
+                // Structured query-seed metadata for the L4 re-evaluation:
+                // clamp exemption and entity-balanced selection key off it.
+                self.l4_structured_bridges = admitted
+                    .iter()
+                    .filter(|c| c.structured_query_seed)
+                    .map(|c| {
+                        (
+                            c.passage_id.clone(),
+                            crate::search::select::StructuredBridgeMeta {
+                                seed_entity_id: c.seed_entity_id.clone().unwrap_or_default(),
+                                hop_depth: c.hop_depth,
+                                priority: c.priority,
+                            },
+                        )
+                    })
+                    .collect();
+                // Primary seed mention surfaces for direct-evidence
+                // preservation in selection — one indexed resolution,
+                // same canonical owner the traversal used.
+                if !self.l4_structured_bridges.is_empty() {
+                    let detailed = graph_read::resolve_query_entities_detailed(store, &self.query, projects, 8)?;
+                    let mut mentions: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+                    for (eid, norm) in detailed {
+                        mentions.entry(eid).or_default().push(norm);
+                    }
+                    let needed: std::collections::HashSet<&str> = self
+                        .l4_structured_bridges
+                        .values()
+                        .map(|m| m.seed_entity_id.as_str())
+                        .collect();
+                    self.l4_seed_mentions = mentions
+                        .into_iter()
+                        .filter(|(eid, _)| needed.contains(eid.as_str()))
+                        .collect();
+                }
+                let top: Vec<String> = admitted.into_iter().map(|c| c.passage_id).collect();
                 if let Some(view) = self.hybrid_view.as_mut() {
                     let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
                     append_candidates(store, view, top, &eligible)?;
@@ -647,7 +752,7 @@ impl AdaptiveDriver {
         let Some(view) = self.lexical_view.as_ref() else {
             return self.zero_candidates(ExecutionTier::L0, capped, AdaptiveNeed::TargetedL1, ExecutionTier::L1);
         };
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L0));
             self.finish(ExecutionTier::L0, resp, self.capture_debug(debug));
@@ -685,7 +790,7 @@ impl AdaptiveDriver {
         let Some(view) = self.lexical_view.as_ref() else {
             return self.zero_candidates(ExecutionTier::L1, capped, AdaptiveNeed::HybridView, ExecutionTier::L2);
         };
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L1));
             self.finish(ExecutionTier::L1, resp, self.capture_debug(debug));
@@ -755,7 +860,7 @@ impl AdaptiveDriver {
             self.tier = ExecutionTier::L3;
             return true;
         };
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L2));
             self.finish(ExecutionTier::L2, resp, self.capture_debug(debug));
@@ -821,7 +926,7 @@ impl AdaptiveDriver {
             return false;
         };
         let mut memo = std::mem::take(&mut self.rerank_memo);
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo), None);
         self.rerank_memo = memo;
         // Honest trace: rerank_used means the cross-encoder actually produced
         // scores — an available-but-failing reranker never certifies usage.
@@ -913,9 +1018,18 @@ impl AdaptiveDriver {
             self.finish(ExecutionTier::L4, resp, l3_debug);
             return;
         }
+        let structured_ctx = crate::search::select::StructuredBridgeContext {
+            bridges: std::mem::take(&mut self.l4_structured_bridges),
+            seed_mentions: std::mem::take(&mut self.l4_seed_mentions),
+        };
+        let structured_ref = if structured_ctx.bridges.is_empty() { None } else { Some(&structured_ctx) };
         let mut memo = std::mem::take(&mut self.rerank_memo);
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo), structured_ref);
         self.rerank_memo = memo;
+        // The context is consumed by the evaluation round — restore it so
+        // funnel/debug consumers still observe the admission metadata.
+        self.l4_structured_bridges = structured_ctx.bridges;
+        self.l4_seed_mentions = structured_ctx.seed_mentions;
         self.l4_passages_selected = resp
             .passages
             .iter()

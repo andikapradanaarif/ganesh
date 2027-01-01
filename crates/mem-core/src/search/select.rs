@@ -16,7 +16,7 @@ fn skip_qa_verifier(cfg: &RetrievalConfig) -> bool {
 }
 
 pub(crate) fn evaluate(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str) -> (SearchResponse, SearchDebug) {
-    evaluate_inner(view, query, caller, cfg, as_of, false, None)
+    evaluate_inner(view, query, caller, cfg, as_of, false, None, None)
 }
 
 /// Tiered-evaluation variant (M4-B): `skip_rerank` force-elides cross-encoder
@@ -40,11 +40,36 @@ pub(crate) struct RerankMemo {
     pub wide_precise_window: Option<usize>,
 }
 
+/// Truth-verified provenance of one admitted structured L4 bridge: the
+/// primary query seed entity its chain descends from, the chain depth, and
+/// the discovery priority — the exact inputs entity-balanced selection
+/// orders on.
+#[derive(Debug, Clone)]
+pub(crate) struct StructuredBridgeMeta {
+    pub seed_entity_id: String,
+    pub hop_depth: u8,
+    pub priority: i64,
+}
+
+/// L4-only structured bridge context: passage-keyed provenance of every
+/// admitted truth-verified query-seed bridge plus the normalized mention
+/// surfaces of the primary seed entities. Constructed by the adaptive
+/// driver exclusively for the L4 re-evaluation — `None` on legacy search
+/// and L0-L3, so every mechanic keyed on it is inert outside L4 multi-hop.
+#[derive(Debug, Default)]
+pub(crate) struct StructuredBridgeContext {
+    pub bridges: std::collections::HashMap<String, StructuredBridgeMeta>,
+    /// seed entity id -> normalized mention surfaces of that entity in the
+    /// query (for direct hop-1 grounding preservation).
+    pub seed_mentions: Vec<(String, Vec<String>)>,
+}
+
 /// `rerank_memo` carries deterministic base cross-encoder scores keyed by
 /// passage id across re-evaluation rounds so L4 bridge merging pays inference
 /// only for genuinely new passages. Both are inert on the legacy path, which
 /// calls `evaluate` above.
-pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str, skip_rerank: bool, mut rerank_memo: Option<&mut RerankMemo>) -> (SearchResponse, SearchDebug) {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: &RetrievalConfig, as_of: &str, skip_rerank: bool, mut rerank_memo: Option<&mut RerankMemo>, structured: Option<&StructuredBridgeContext>) -> (SearchResponse, SearchDebug) {
     let mut debug = SearchDebug {
         union_coverage: 0.0,
         top_coverage: 0.0,
@@ -362,7 +387,17 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                 // and legitimately enter the head.
                 let mut v = *s;
                 if let Some((min_p, min_b)) = clamp_envelope {
-                    if v < min_p {
+                    // Truth-verified structured query-seed bridges are
+                    // exempt: their evidence is certified by the M3.6-C
+                    // truth pipeline itself, so noisy cross-encoder logits
+                    // and the synthetic-backfill clamp must never starve
+                    // them on multi-hop L4 reads. Unverified/non-query-seed
+                    // bridges keep the clamp exactly — weak Bridge B hits
+                    // still cannot evict direct RRF candidates.
+                    let is_structured = structured.is_some_and(|ctx| {
+                        ctx.bridges.contains_key(&view.candidates[contexts[*min_pos].0].passage_id)
+                    });
+                    if v < min_p && !is_structured {
                         v = min_b - 0.01 - (seq + 1) as f32 * 1e-4;
                     }
                 }
@@ -491,6 +526,132 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                         }
                     }
                     selected.push(idx);
+                }
+            }
+        }
+        // Entity-balanced structured bridge reservation (L4 multi-hop only —
+        // `structured` is None on legacy search and L0-L3 so every mechanic
+        // here is inert outside the L4 re-evaluation, and top_k <= 3 factual
+        // gates are bit-identical):
+        //   1. Direct seed grounding first: each primary query seed keeps its
+        //      top direct (non-bridge) candidate in the top slots, so hop-1
+        //      grounding is never crowded out by bridge evidence.
+        //   2. Entity-balanced bridge slots: exactly one reserved structured
+        //      bridge per seed, ordered within each seed bucket by the
+        //      cross-encoder, capped so direct evidence is never evicted.
+        //   3. Ordinary cross-encoder fill (below) plus the hybrid coverage
+        //      slot complete the selection exactly as before.
+        if cfg.top_k > 3 {
+            if let Some(ctx) = structured {
+                let reserve_cap = want.saturating_sub(1);
+                let seed_order: Vec<String> = {
+                    let mut v: Vec<String> = Vec::new();
+                    for (seed, _) in &ctx.seed_mentions {
+                        if !v.contains(seed) {
+                            v.push(seed.clone());
+                        }
+                    }
+                    for meta in ctx.bridges.values() {
+                        if !v.contains(&meta.seed_entity_id) {
+                            v.push(meta.seed_entity_id.clone());
+                        }
+                    }
+                    v.sort();
+                    v
+                };
+                let admit = |idx: usize, selected: &mut Vec<usize>, rev_counts: &mut std::collections::HashMap<String, usize>, covered: &mut std::collections::BTreeSet<String>| -> bool {
+                    let dup = selected
+                        .iter()
+                        .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
+                    if dup || selected.contains(&idx) {
+                        return false;
+                    }
+                    if diversity_mode && rev_counts.get(&view.candidates[idx].revision).copied().unwrap_or(0) >= max_per_rev {
+                        return false;
+                    }
+                    if diversity_mode {
+                        *rev_counts.entry(view.candidates[idx].revision.clone()).or_insert(0) += 1;
+                    }
+                    for t in &terms {
+                        if term_present(t, &candidate_texts[idx].1) {
+                            covered.insert(t.clone());
+                        }
+                    }
+                    selected.push(idx);
+                    true
+                };
+                // (1) direct seed grounding preservation.
+                for (seed, mentions) in &ctx.seed_mentions {
+                    if selected.len() >= reserve_cap {
+                        break;
+                    }
+                    let mention_tokens: Vec<String> = mentions.iter().flat_map(|m| m.split_whitespace().map(str::to_string)).collect();
+                    if mention_tokens.is_empty() {
+                        continue;
+                    }
+                    let already = selected.iter().any(|&sel| {
+                        mention_tokens.iter().all(|mt| candidate_texts[sel].1.iter().any(|tok| tok == mt))
+                    });
+                    if already {
+                        continue;
+                    }
+                    let _seed = seed;
+                    for &idx in order.iter() {
+                        if ctx.bridges.contains_key(&view.candidates[idx].passage_id) {
+                            continue;
+                        }
+                        if mention_tokens.iter().all(|mt| candidate_texts[idx].1.iter().any(|tok| tok == mt))
+                            && admit(idx, &mut selected, &mut rev_counts, &mut covered)
+                        {
+                            break;
+                        }
+                    }
+                }
+                // (2) round-robin entity-balanced bridge slots. Within each
+                // seed bucket bridges order by (cross-encoder score, then
+                // discovery priority DESC, hop_depth ASC, passage_id ASC) —
+                // the exact deterministic ordering the spec pins.
+                let ce_pos: std::collections::HashMap<usize, usize> = order.iter().enumerate().map(|(pos, &idx)| (idx, pos)).collect();
+                let mut per_seed: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+                for &idx in order.iter() {
+                    let pid = &view.candidates[idx].passage_id;
+                    if let Some(meta) = ctx.bridges.get(pid) {
+                        per_seed.entry(meta.seed_entity_id.as_str()).or_default().push(idx);
+                    }
+                }
+                for list in per_seed.values_mut() {
+                    list.sort_by(|&a, &b| {
+                        let pa = ce_pos.get(&a).copied().unwrap_or(usize::MAX);
+                        let pb = ce_pos.get(&b).copied().unwrap_or(usize::MAX);
+                        let ma = ctx.bridges.get(&view.candidates[a].passage_id).expect("meta");
+                        let mb = ctx.bridges.get(&view.candidates[b].passage_id).expect("meta");
+                        pa.cmp(&pb)
+                            .then(mb.priority.cmp(&ma.priority))
+                            .then(ma.hop_depth.cmp(&mb.hop_depth))
+                            .then(view.candidates[a].passage_id.cmp(&view.candidates[b].passage_id))
+                    });
+                }
+                // Exactly ONE reserved bridge per seed — the spec pins "up
+                // to 1 highest-ranked structured bridge per query seed
+                // entity": multi-round reservation would let weakly-scored
+                // redundant bridges leapfrog genuinely-scored direct
+                // evidence, defeating the wide-cascade inversion guard the
+                // reservation itself is exempt from. Already-selected top
+                // entries (the hop-1 link passage typically arrives as
+                // direct evidence) fall through to the seed's next bridge.
+                for seed in &seed_order {
+                    if selected.len() >= reserve_cap {
+                        break;
+                    }
+                    let Some(list) = per_seed.get(seed.as_str()) else { continue };
+                    for &idx in list.iter() {
+                        if selected.contains(&idx) {
+                            continue;
+                        }
+                        if admit(idx, &mut selected, &mut rev_counts, &mut covered) {
+                            break;
+                        }
+                    }
                 }
             }
         }
