@@ -133,7 +133,7 @@ pub(crate) fn admit_bridges_balanced(discovered: Vec<BridgeCandidate>, cap: usiz
     // Round 2: leftover budget fills with the remaining highest-priority
     // candidates — unattributed pivots and Bridge B lexical hits included.
     let mut rest: Vec<BridgeCandidate> = buckets.into_values().flatten().collect();
-    rest.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.hop_depth.cmp(&b.hop_depth)).then(a.passage_id.cmp(&b.passage_id)));
+    rest.sort_by(|a, b| b.hop_depth.cmp(&a.hop_depth).then(b.priority.cmp(&a.priority)).then(a.passage_id.cmp(&b.passage_id)));
     for cand in rest {
         if admitted.len() >= cap {
             break;
@@ -627,7 +627,8 @@ impl AdaptiveDriver {
                 if self.hybrid_view.is_none() {
                     return Ok(());
                 }
-                let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref())?;
+                let mut visible_entities: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref(), &mut visible_entities)?;
                 // The discovery pass RAN — even when it returns zero bridges.
                 // That distinction is the conditional-recall denominator:
                 // "ran, found nothing" is evidence; "never ran" is not.
@@ -640,11 +641,11 @@ impl AdaptiveDriver {
                     self.l4_discovered_ids_capture = bridges.iter().map(|c| c.passage_id.clone()).collect();
                 }
                 // Entity-balanced admission: round-robin across distinct
-                // primary query seed entities (each bucket pre-ordered by
-                // (priority DESC, hop_depth ASC, passage_id ASC) in
+                // primary query seed entities (each bucket pre-ordered
+                // depth-tiered — hop_depth DESC, priority DESC — in
                 // discovery) so a high-degree hub entity can never starve a
                 // second query entity's bridges, then fill any leftover
-                // budget with the remaining highest-priority candidates.
+                // budget depth-tiered as well.
                 // The cap bounds marginal MiniLM inference; discovered-but-
                 // not-admitted candidates report exactly in the funnel as
                 // DroppedAtBridgeAdmission.
@@ -662,6 +663,7 @@ impl AdaptiveDriver {
                                 seed_entity_id: c.seed_entity_id.clone().unwrap_or_default(),
                                 hop_depth: c.hop_depth,
                                 priority: c.priority,
+                                conflicted: c.conflicted,
                             },
                         )
                     })
@@ -669,21 +671,48 @@ impl AdaptiveDriver {
                 // Primary seed mention surfaces for direct-evidence
                 // preservation in selection — one indexed resolution,
                 // same canonical owner the traversal used.
-                if !self.l4_structured_bridges.is_empty() {
+                {
                     let detailed = graph_read::resolve_query_entities_detailed(store, &self.query, projects, 8)?;
-                    let mut mentions: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+                    // Seed witness = resolution ∩ VISIBLE graph presence, in
+                    // deterministic resolution order. Resolution alone
+                    // witnesses only alias residue — a retracted fact leaves
+                    // its entity aliases behind, so keying acceptance or
+                    // selection on raw resolution would let a caller
+                    // distinguish "retracted" from "never existed" (the
+                    // oracle-free isolation invariant). Filtering to
+                    // entities the truth pipeline actually surfaces in the
+                    // effective graph makes the witness epistemically exact:
+                    // a seed whose every fact is retracted, foreign,
+                    // future-dated, wrong-scope or broken-support is
+                    // indistinguishable from absence, while a broken-chain
+                    // seed (the missing-intermediate case) keeps its witness
+                    // through its remaining visible facts. Vec ordering is
+                    // deterministic across processes — HashMap iteration
+                    // order must never reach wire-visible behavior.
+                    let mut ordered: Vec<(String, Vec<String>)> = Vec::new();
                     for (eid, norm) in detailed {
-                        mentions.entry(eid).or_default().push(norm);
+                        if !visible_entities.contains(&eid) {
+                            continue;
+                        }
+                        // Mention surfaces must be stemmed through the exact
+                        // production tokenizer: candidate matching compares
+                        // against stemmed index_text tokens, so an unstemmed
+                        // surname ("mills", "brooks", "adams") never matches
+                        // its stemmed form and direct grounding silently
+                        // loses the entity it was meant to preserve.
+                        let stemmed = crate::search::stemmed_tokens(&norm).join(" ");
+                        if stemmed.is_empty() {
+                            continue;
+                        }
+                        if let Some(entry) = ordered.iter_mut().find(|(e, _)| *e == eid) {
+                            if !entry.1.contains(&stemmed) {
+                                entry.1.push(stemmed);
+                            }
+                        } else {
+                            ordered.push((eid, vec![stemmed]));
+                        }
                     }
-                    let needed: std::collections::HashSet<&str> = self
-                        .l4_structured_bridges
-                        .values()
-                        .map(|m| m.seed_entity_id.as_str())
-                        .collect();
-                    self.l4_seed_mentions = mentions
-                        .into_iter()
-                        .filter(|(eid, _)| needed.contains(eid.as_str()))
-                        .collect();
+                    self.l4_seed_mentions = ordered;
                 }
                 let top: Vec<String> = admitted.into_iter().map(|c| c.passage_id).collect();
                 if let Some(view) = self.hybrid_view.as_mut() {
@@ -1018,11 +1047,22 @@ impl AdaptiveDriver {
             self.finish(ExecutionTier::L4, resp, l3_debug);
             return;
         }
+        // The completion invariant keys on the router's own classification:
+        // L4 escalation also fires for non-multihop shapes (uncovered
+        // conjunctive clauses, starved list/preference reads) whose answers
+        // legitimately live in hop-1 direct evidence, so chain completion
+        // may only veto when the router itself routed MultiHop. Keys on the
+        // driver's own hybrid plan — the exact classification the ladder
+        // escalated under (injected off-lock with the real query embedding
+        // in production; semantic wh-frame detection is centroid-based,
+        // never lexical).
+        let multihop_intent = self.hybrid_plan().intent == QueryIntent::MultiHop;
         let structured_ctx = crate::search::select::StructuredBridgeContext {
             bridges: std::mem::take(&mut self.l4_structured_bridges),
             seed_mentions: std::mem::take(&mut self.l4_seed_mentions),
+            multihop_intent,
         };
-        let structured_ref = if structured_ctx.bridges.is_empty() { None } else { Some(&structured_ctx) };
+        let structured_ref = if structured_ctx.bridges.is_empty() && structured_ctx.seed_mentions.is_empty() { None } else { Some(&structured_ctx) };
         let mut memo = std::mem::take(&mut self.rerank_memo);
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo), structured_ref);
         self.rerank_memo = memo;

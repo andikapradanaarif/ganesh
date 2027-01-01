@@ -34,6 +34,11 @@ pub struct EffectiveFact {
     pub object_entity_id: Option<String>,
     pub object_text: String,
     pub status: String,
+    /// End of the fact's effective window (epoch seconds) when superseded —
+    /// the pointwise projection needs it: a fact superseded only AFTER the
+    /// query's as_of was still active AT that as_of, so multi-hop traversal
+    /// must treat it as a valid chain link for a historical read.
+    pub valid_until_epoch: Option<i64>,
     /// Eligible Tier-1 support passage ids, batched out of the truth
     /// readout — zero per-fact SQL loops.
     pub passage_ids: Vec<String>,
@@ -578,6 +583,7 @@ fn resolve_effective_facts(
             object_entity_id: fact.object_entity_id.clone(),
             object_text: fact.object_text.clone(),
             status: fact.status.clone(),
+            valid_until_epoch: fact.valid_until_epoch,
             passage_ids,
         });
     }

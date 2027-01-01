@@ -261,6 +261,11 @@ pub(crate) struct BridgeCandidate {
     /// True ONLY for M3.6-C truth-resolved Bridge A chains rooted in a
     /// primary query seed entity — never for pivots or lexical fallbacks.
     pub structured_query_seed: bool,
+    /// True when the emitting fact itself is CONFLICTED: the passage is
+    /// evidence of one branch of an unresolved contradiction. Selection
+    /// uses this to surface BOTH branches of a conflict instead of silently
+    /// settling on whichever branch the cross-encoder happens to prefer.
+    pub conflicted: bool,
 }
 
 /// Bounded 2/3-hop truth-verified traversal over the effective bridge graph:
@@ -296,6 +301,7 @@ fn structured_traversal(
     query_scope: &str,
     top3_set: &HashSet<&str>,
     top3_rev_set: &HashSet<String>,
+    visible_entities: &mut HashSet<String>,
 ) -> Result<Vec<BridgeCandidate>, StoreError> {
     // entity -> origin primary seed (None for unattributed pivots). Pivot
     // seeds carry no primary attribution by construction — an unrelated
@@ -313,6 +319,7 @@ fn structured_traversal(
             frontier.push(s.clone());
         }
     }
+    let as_of_epoch = crate::facts::unix_seconds_from_iso(as_of).unwrap_or(0);
     let mut out: Vec<BridgeCandidate> = Vec::new();
     let mut conflicted_objects: HashSet<String> = HashSet::new();
     // Total slot bound across every hop — hard ceiling on resolution work.
@@ -338,6 +345,21 @@ fn structured_traversal(
         let read = BridgeRead { seeds: &frontier, uncovered_terms: uncovered, projects, as_of, scope: query_scope };
         let effective = graph_read::effective_bridge_graph(store, &read)?;
         total_slots += effective.len();
+        // Visible-graph witness: every entity a resolved effective fact
+        // touches is genuinely present in the caller's visible world. The
+        // reverse is the oracle-critical direction — an entity whose ONLY
+        // facts are retracted, foreign, future-dated, wrong-scope or
+        // broken-support never appears here, because the truth pipeline
+        // never surfaces those facts. The driver's seed-mention witness
+        // filters by exactly this set, so acceptance and selection behavior
+        // can never distinguish "retracted" from "never existed" through
+        // the entity-resolution residue.
+        for fact in &effective {
+            visible_entities.insert(fact.subject_entity_id.clone());
+            if let Some(obj) = fact.object_entity_id.as_ref() {
+                visible_entities.insert(obj.clone());
+            }
+        }
         // Per-origin frontier bound: one high-degree intermediate can never
         // starve a sibling seed's expansion of hop budget.
         let mut per_origin: HashMap<Option<String>, usize> = HashMap::new();
@@ -380,13 +402,31 @@ fn structured_traversal(
             //      corrects closure rather than entity ownership (e.g. the
             //      premise fact of a seed's dependent claim) — legitimate
             //      truth-verified bridge evidence, emitted unattributed.
-            let (origin, subject_anchored) = if let Some(o) = emission_attribution.get(&fact.subject_entity_id).cloned() {
+            let (mut origin, subject_anchored) = if let Some(o) = emission_attribution.get(&fact.subject_entity_id).cloned() {
                 (o, true)
             } else if let Some(obj) = fact.object_entity_id.as_ref().and_then(|o| emission_attribution.get(o)).cloned() {
                 (obj, false)
             } else {
                 (None, false)
             };
+            // Cross-chain contamination guard: reverse-touching emission
+            // (the fact's OBJECT is a frontier entity) is legitimately
+            // seed-centric evidence at depth 1 — facts about the query
+            // entity from another subject's perspective. At depth >= 2 the
+            // frontier entity is itself a chain intermediate reached as the
+            // object of an upstream fact, and inverse fan-in through it is
+            // structurally different: a shared terminal object (the prize
+            // every independent chain competes for, the city every ensemble
+            // performs in) reverse-emits EVERY sibling chain's terminal
+            // fact, falsely attributed to this seed at the deepest hop —
+            // where depth-tiered balancing then prefers the noise over the
+            // seed's own terminal. Chains extend forward through subject
+            // ownership only, so reverse evidence at depth >= 2 emits
+            // unattributed: still discoverable, never bucketed as the
+            // seed's chain evidence.
+            if !subject_anchored && depth >= 2 {
+                origin = None;
+            }
             let object_lower = fact.object_text.to_ascii_lowercase();
             let carries_uncovered = uncovered.iter().any(|t| object_lower.contains(t.as_str()));
             let connects_two = seed_set.contains(fact.subject_entity_id.as_str())
@@ -428,12 +468,22 @@ fn structured_traversal(
                     hop_depth: depth,
                     priority: prio,
                     structured_query_seed: origin.is_some(),
+                    conflicted: fact.status == "conflicted",
                 });
             }
-            // Frontier extension: ONLY active, non-conflicted facts with an
-            // object entity. A conflicted intermediate link surfaces its own
-            // evidence above but never certifies a downstream hop.
-            if depth < 3 && subject_anchored && fact.status == "active" {
+            // Frontier extension: ONLY pointwise-active, non-conflicted
+            // facts with an object entity. A conflicted intermediate link
+            // surfaces its own evidence above but never certifies a
+            // downstream hop. Pointwise-active means active NOW, or
+            // superseded only AFTER this query's as_of — a historical read
+            // at 2024 must traverse the membership that was true in 2024
+            // even when a 2026 fact supersedes it; the truth pipeline
+            // already projects exactly this window into the emitted
+            // candidate set (see resolve_effective_facts), so refusing to
+            // extend through it strands every historical chain at hop 1.
+            let pointwise_active = fact.status == "active"
+                || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u));
+            if depth < 3 && subject_anchored && pointwise_active {
                 if let Some(obj) = fact.object_entity_id.as_ref() {
                     // Pivot contamination must never starve a primary query
                     // seed's chain: an entity the pivots reached first (None
@@ -469,6 +519,7 @@ fn structured_traversal(
 /// `facts::graph_read`) + Bridge B (uncovered-facet salient-entity
 /// cross-session FTS), seed-bucket ordered, deduplicated against the pool,
 /// per-bucket capped so hub entities cannot starve sibling seeds.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bridge_passages(
     store: &Store,
     query: &str,
@@ -477,6 +528,7 @@ pub(crate) fn bridge_passages(
     query_scope: &str,
     l3_top: &[(String, String)],
     hybrid_view: Option<&CorpusView>,
+    visible_entities: &mut HashSet<String>,
 ) -> Result<Vec<BridgeCandidate>, StoreError> {
     let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
     let terms = query_terms(query);
@@ -525,7 +577,7 @@ pub(crate) fn bridge_passages(
     if !primary_seeds.is_empty() || !pivot_seeds.is_empty() {
         tagged = structured_traversal(
             store, &primary_seeds, &pivot_seeds, &uncovered, projects, as_of, query_scope,
-            &top3_set, &top3_revs,
+            &top3_set, &top3_revs, visible_entities,
         )?;
     }
 
@@ -577,7 +629,7 @@ pub(crate) fn bridge_passages(
         // Cross-session bridges outrank same-session reinforcement.
         for pid in cross.into_iter().chain(same) {
             if !tagged.iter().any(|c| c.passage_id == pid) {
-                tagged.push(BridgeCandidate { passage_id: pid, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false });
+                tagged.push(BridgeCandidate { passage_id: pid, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false });
             }
         }
     }
@@ -601,15 +653,16 @@ pub(crate) fn bridge_passages(
                 continue;
             }
             if !tagged.iter().any(|c| c.passage_id == row.0) {
-                tagged.push(BridgeCandidate { passage_id: row.0, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false });
+                tagged.push(BridgeCandidate { passage_id: row.0, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false });
             }
         }
     }
 
     // Deterministic discovery order: grouped by seed bucket (primary seeds
     // in query-resolution order first, the unattributed bucket last), then
-    // (priority DESC, hop_depth ASC, passage_id ASC) within each bucket —
-    // exactly the ordering entity-balanced admission round-robins over, so
+    // depth-tiered (hop_depth DESC, priority DESC, passage_id ASC) within
+    // each bucket — exactly the ordering entity-balanced admission
+    // round-robins over, so
     // one high-degree hub entity can never crowd a second seed's bridges
     // out of the discovered set. Per-bucket discovery is capped at 8 so the
     // total stays bounded (<= 8 seeds + unattributed) without global
@@ -619,7 +672,12 @@ pub(crate) fn bridge_passages(
     let mut bucketed: Vec<BridgeCandidate> = Vec::new();
     for seed in &seed_order {
         let mut bucket: Vec<BridgeCandidate> = tagged.iter().filter(|c| c.seed_entity_id == *seed).cloned().collect();
-        bucket.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.hop_depth.cmp(&b.hop_depth)).then(a.passage_id.cmp(&b.passage_id)));
+        // Depth-tiered ordering: deeper chain evidence (the hop-2/hop-3
+        // terminals a multi-hop question actually requires) ALWAYS sorts
+        // ahead of hop-1 facts — a 12-fact hub entity's noise memberships
+        // (all hop_depth 1) can never crowd its terminal bridge out of the
+        // bucket. Priority and passage id break ties within a hop tier.
+        bucket.sort_by(|a, b| b.hop_depth.cmp(&a.hop_depth).then(b.priority.cmp(&a.priority)).then(a.passage_id.cmp(&b.passage_id)));
         // The per-bucket discovery cap stays strictly ABOVE the admission
         // cap (8): admission round-robin — not discovery truncation — is the
         // binding constraint, so the funnel's DroppedAtBridgeAdmission stage

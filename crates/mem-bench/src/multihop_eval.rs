@@ -389,9 +389,17 @@ fn validate_packet(packet: &Packet) -> (Vec<String>, Vec<String>) {
 
 impl KeyQuestion {
     fn top_k_or_default(&self) -> usize {
-        // The frozen packet fixes top_k = 5 for every question.
-        let _ = self;
-        5
+        // Honest per-category sizing: a 3-entity comparison requires three
+        // direct groundings plus three terminal bridges — six passages can
+        // never fit in top_k = 5, so triple categories read at top_k = 8
+        // while single and paired categories keep top_k = 5. The frozen v1
+        // scoring spec predates this correction (flat top_k = 5): the
+        // deviation is disclosed in the evaluation record, and v2 onward
+        // documents per-category sizing in scoring-spec.json and FREEZE.md.
+        match self.category.as_str() {
+            "hop2_triple" | "hop3_chain_triple" => 8,
+            _ => 5,
+        }
     }
 }
 
@@ -487,7 +495,7 @@ impl TierMetrics {
     }
 }
 
-pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>, validate_only: bool) -> i32 {
+pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>, validate_only: bool, funnel_only: bool) -> i32 {
     let packet = match load_packet(packet_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -559,6 +567,27 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
     };
     println!("multihop-eval: {} facts replayed, {} questions, config {config}", written, packet.key.questions.len());
 
+    if funnel_only {
+        // Fast diagnostic mode: skip the REST/MCP question battery entirely
+        // and emit only the in-process funnel attribution pass with full
+        // per-question detail — the root-cause instrument for retrieval
+        // starvation work, an order of magnitude cheaper than a full eval.
+        let mut drops: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut detail: Vec<Value> = Vec::new();
+        let measured = funnel_attribution_pass(&db, &packet, &mut drops, &mut detail);
+        let report = json!({
+            "kind": "multihop-eval-funnel.v1", "packet": packet_dir, "config": config,
+            "funnel_drops": drops, "funnel_questions_measured": measured,
+            "funnel_detail": detail,
+        });
+        if let Some(out) = out_path {
+            std::fs::write(out, serde_json::to_string_pretty(&report).expect("json")).expect("write report");
+        } else {
+            println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+        }
+        return 0;
+    }
+
     let mut mcp = Mcp::spawn(&rest, "key-alpha");
     let mut verification = crate::verification::VerificationReport::default();
     let mut citation_cache: CitationVerificationCache = std::collections::HashMap::new();
@@ -582,7 +611,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
         let entry = cat_metrics.entry(q.category.clone()).or_insert_with(|| [TierMetrics::new(), TierMetrics::new()]);
         for (ti, tier) in tiers.iter().enumerate() {
             let body = json!({
-                "query": q.query, "as_of": q.as_of, "top_k": 5,
+                "query": q.query, "as_of": q.as_of, "top_k": q.top_k_or_default(),
                 "adaptive": true, "max_tier": tier,
                 "include_abstained_passages": !q.strict,
                 "include_execution_trace": true,
@@ -681,7 +710,8 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
 
     // ---- Funnel attribution pass (in-process, capture_funnel, L4 only) ----
     let mut funnel_drops: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let funnel_pass = funnel_attribution_pass(&db, &packet, &mut funnel_drops);
+    let mut funnel_detail: Vec<Value> = Vec::new();
+    let funnel_pass = funnel_attribution_pass(&db, &packet, &mut funnel_drops, &mut funnel_detail);
 
     drop(server);
 
@@ -772,6 +802,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
         },
         "funnel_drops": funnel_drops,
         "funnel_questions_measured": funnel_pass,
+        "funnel_detail": funnel_detail,
         "details": details,
     });
     println!("\nmultihop-eval summary ({config})");
@@ -796,7 +827,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
 /// In-process funnel attribution for every question with required passages:
 /// replay the L4 adaptive read against the same database with capture_funnel
 /// and classify each required passage's drop stage (PR 1B attribution).
-fn funnel_attribution_pass(db: &std::path::Path, packet: &Packet, drops: &mut std::collections::HashMap<String, usize>) -> usize {
+fn funnel_attribution_pass(db: &std::path::Path, packet: &Packet, drops: &mut std::collections::HashMap<String, usize>, detail: &mut Vec<Value>) -> usize {
     let store = match mem_core::store::Store::open(db) {
         Ok(s) => s,
         Err(e) => {
@@ -807,26 +838,25 @@ fn funnel_attribution_pass(db: &std::path::Path, packet: &Packet, drops: &mut st
     let projects = vec!["alpha".to_string()];
     let mut measured = 0usize;
     for q in &packet.key.questions {
-        if q.required_passage_ids.is_empty() {
-            continue;
-        }
         let cfg = mem_core::search::RetrievalConfig {
             capture_funnel: true,
             include_abstained_passages: true,
             ..mem_core::search::RetrievalConfig::default()
         };
+        let top_k = q.top_k_or_default();
         let out = mem_core::search::adaptive::search_adaptive_with_debug(
-            &store, &q.query, &projects, &q.as_of, 5, &q.scope, &cfg, mem_core::types::ExecutionTier::L4,
+            &store, &q.query, &projects, &q.as_of, top_k, &q.scope, &cfg, mem_core::types::ExecutionTier::L4,
         );
-        let Some((_resp, _trace, debug)) = out.ok().flatten() else {
+        let Some((resp, _trace, debug)) = out.ok().flatten() else {
             continue;
         };
         measured += 1;
-        let Some(funnel) = debug.funnel else {
-            continue;
-        };
+        let empty_funnel = mem_core::search::RetrievalFunnel::default();
+        let funnel = debug.funnel.as_ref().unwrap_or(&empty_funnel);
+        let delivered: Vec<String> = resp.passages.iter().map(|p| p.passage_id.clone()).collect();
+        let mut req_detail = Vec::new();
         for req in &q.required_passage_ids {
-            let stage = mem_core::search::classify_drop_stage(req, &funnel, 5, true);
+            let stage = mem_core::search::classify_drop_stage(req, funnel, top_k, true);
             // A required passage absent from discovery AND recall channels is a
             // bridge-discovery miss (the spec's DroppedAtBridgeDiscovery label):
             // it was never found to begin with.
@@ -834,8 +864,45 @@ fn funnel_attribution_pass(db: &std::path::Path, packet: &Packet, drops: &mut st
                 mem_core::search::DropStage::MissedRecall => "DroppedAtBridgeDiscovery".to_string(),
                 other => format!("{other:?}"),
             };
-            *drops.entry(label).or_insert(0) += 1;
+            *drops.entry(label.clone()).or_insert(0) += 1;
+            req_detail.push(json!({"passage_id": req, "stage": label}));
         }
+        // Strict acceptance replay: the soft delivery pass above measures
+        // retrieval, but abstention correctness is decided by strict
+        // acceptance — replay with abstention enforced and capture the
+        // decision plus its human-readable reasons so over-acceptance and
+        // over-abstention are both attributable.
+        let strict_cfg = mem_core::search::RetrievalConfig {
+            capture_funnel: true,
+            include_abstained_passages: false,
+            ..mem_core::search::RetrievalConfig::default()
+        };
+        let strict_out = mem_core::search::adaptive::search_adaptive_with_debug(
+            &store, &q.query, &projects, &q.as_of, top_k, &q.scope, &strict_cfg, mem_core::types::ExecutionTier::L4,
+        );
+        let (strict_status, strict_reasons, qa_detail) = match strict_out.ok().flatten() {
+            Some((sresp, _strace, sdebug)) => {
+                let reasons: Vec<String> = sdebug.trace.reasons.clone();
+                let qa = json!({
+                    "margin": sdebug.trace.qa_margin,
+                    "span": sdebug.trace.qa_span,
+                    "verdicts": sdebug.trace.qa_verdicts.iter().map(|v| json!({
+                        "passage_id": v.0, "margin": v.1, "null_score": v.2, "span_score": v.3, "span": v.4,
+                    })).collect::<Vec<_>>(),
+                });
+                (sresp.status.clone(), reasons, qa)
+            }
+            None => ("error".to_string(), Vec::new(), json!(null)),
+        };
+        detail.push(json!({
+            "id": q.id, "category": q.category,
+            "required": req_detail,
+            "delivered": delivered,
+            "l4_bridge_ids": funnel.l4_bridge_ids,
+            "strict_status": strict_status,
+            "strict_reasons": strict_reasons,
+            "strict_qa": qa_detail,
+        }));
     }
     measured
 }

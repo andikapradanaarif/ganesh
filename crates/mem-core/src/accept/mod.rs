@@ -75,6 +75,15 @@ pub struct DecideInput<'a> {
     /// of verifier abstention, so the expensive extractive verifier is skipped
     /// there. Strict reads and all frozen top_k <= 3 reads keep it enabled.
     pub skip_qa_verifier: bool,
+    /// L4 multihop chain evidence: passage ids the truth pipeline connected
+    /// to a query seed entity — structured bridges plus the seeds' direct
+    /// grounding. Present ONLY when the adaptive ladder re-evaluated at L4
+    /// with a non-empty structured context; `None` everywhere else. When
+    /// present, an extractive verdict resting on a passage outside this set
+    /// is chain-inconsistent: a multi-hop question's answer must come from
+    /// evidence the chain actually reaches, never from an unrelated passage
+    /// that merely shares surface tokens with the query.
+    pub chain_evidence: Option<&'a std::collections::HashSet<String>>,
     /// M2 phase 2: wider retrieval-pool context passages scanned ONLY by the
     /// epistemic guards — disqualifying evidence ("undecided", "exempt",
     /// "rejected") is decision-relevant wherever it surfaces in the pool,

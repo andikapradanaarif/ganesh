@@ -49,6 +49,9 @@ pub(crate) struct StructuredBridgeMeta {
     pub seed_entity_id: String,
     pub hop_depth: u8,
     pub priority: i64,
+    /// One branch of an unresolved contradiction — both branches of a
+    /// conflict must surface together or neither does.
+    pub conflicted: bool,
 }
 
 /// L4-only structured bridge context: passage-keyed provenance of every
@@ -62,6 +65,13 @@ pub(crate) struct StructuredBridgeContext {
     /// seed entity id -> normalized mention surfaces of that entity in the
     /// query (for direct hop-1 grounding preservation).
     pub seed_mentions: Vec<(String, Vec<String>)>,
+    /// Whether the query router classified this read MultiHop. The L4
+    /// ladder also escalates non-multihop reads (uncovered conjunctive
+    /// clauses, starved list/preference shapes) into bridge discovery, and
+    /// those reads are legitimately answered by hop-1 direct evidence —
+    /// the chain-completion invariant applies exactly when the router
+    /// itself says the question needs chained reasoning.
+    pub multihop_intent: bool,
 }
 
 /// `rerank_memo` carries deterministic base cross-encoder scores keyed by
@@ -466,6 +476,20 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
     let do_selection = |eligible: &[usize], rerank_order: &Option<Vec<usize>>| -> Vec<usize> {
     let want = cfg.top_k.min(eligible.len());
     let mut selected: Vec<usize> = Vec::new();
+    // Distinct truth-resolved claims are never redundant evidence: two
+    // structured-bridge candidates provenance-attributed by the L4 traversal
+    // are independent factual claims even when template-shaped article text
+    // makes them token-near-duplicates. At corpus scale, prize/award
+    // terminals across independent chains routinely share Jaccard >= 0.7, so
+    // unmodified near-duplicate suppression makes multi-terminal evidence
+    // (paired/triple comparisons, conflict branches, temporal revisions)
+    // structurally undeliverable. The exemption applies ONLY to pairs where
+    // BOTH passages are structured bridges: non-L4 queries carry no
+    // structured context at all, so non-multihop selection is bit-identical.
+    let both_structured = |a: usize, b: usize| -> bool {
+        let Some(ctx) = structured else { return false };
+        ctx.bridges.contains_key(&view.candidates[a].passage_id) && ctx.bridges.contains_key(&view.candidates[b].passage_id)
+    };
     if let Some(order) = rerank_order {
         // Slots 1..want-1: greedy cross-encoder order with Jaccard >= 0.7
         // diversity skip. Final slot: highest-scored remaining candidate that
@@ -505,7 +529,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                     }
                     let dup = selected
                         .iter()
-                        .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
+                        .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7 && !both_structured(sel, idx));
                     if dup {
                         continue;
                     }
@@ -562,7 +586,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                 let admit = |idx: usize, selected: &mut Vec<usize>, rev_counts: &mut std::collections::HashMap<String, usize>, covered: &mut std::collections::BTreeSet<String>| -> bool {
                     let dup = selected
                         .iter()
-                        .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
+                        .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7 && !both_structured(sel, idx));
                     if dup || selected.contains(&idx) {
                         return false;
                     }
@@ -597,7 +621,13 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                     }
                     let _seed = seed;
                     for &idx in order.iter() {
-                        if ctx.bridges.contains_key(&view.candidates[idx].passage_id) {
+                        // Depth >= 2 bridges are never direct grounding, but
+                        // a depth-1 candidate IS the seed's hop-1 direct
+                        // evidence (the membership/link support itself) —
+                        // preserving it here means the bridge reservation
+                        // below falls through to the deep terminal exactly
+                        // as the hop separation intends.
+                        if ctx.bridges.get(&view.candidates[idx].passage_id).is_some_and(|m| m.hop_depth >= 2) {
                             continue;
                         }
                         if mention_tokens.iter().all(|mt| candidate_texts[idx].1.iter().any(|tok| tok == mt))
@@ -620,14 +650,23 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                     }
                 }
                 for list in per_seed.values_mut() {
+                    // Hop tier dominates: indirect multi-hop bridges (deep
+                    // chain terminals first) ALWAYS outrank hop-1 passages
+                    // inside the reservation — a hop-1 passage merely
+                    // re-mentioning the query entity (hub noise fact or the
+                    // link evidence itself, typically already pooled as
+                    // direct grounding) must never consume the seed's single
+                    // reserved slot ahead of the truth-verified hop-2/hop-3
+                    // terminal the question actually requires. Cross-encoder
+                    // order breaks ties strictly WITHIN the same hop tier.
                     list.sort_by(|&a, &b| {
                         let pa = ce_pos.get(&a).copied().unwrap_or(usize::MAX);
                         let pb = ce_pos.get(&b).copied().unwrap_or(usize::MAX);
                         let ma = ctx.bridges.get(&view.candidates[a].passage_id).expect("meta");
                         let mb = ctx.bridges.get(&view.candidates[b].passage_id).expect("meta");
-                        pa.cmp(&pb)
+                        mb.hop_depth.cmp(&ma.hop_depth)
+                            .then(pa.cmp(&pb))
                             .then(mb.priority.cmp(&ma.priority))
-                            .then(ma.hop_depth.cmp(&mb.hop_depth))
                             .then(view.candidates[a].passage_id.cmp(&view.candidates[b].passage_id))
                     });
                 }
@@ -644,12 +683,25 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                         break;
                     }
                     let Some(list) = per_seed.get(seed.as_str()) else { continue };
+                    let mut seed_reserved = 0usize;
                     for &idx in list.iter() {
                         if selected.contains(&idx) {
                             continue;
                         }
                         if admit(idx, &mut selected, &mut rev_counts, &mut covered) {
-                            break;
+                            seed_reserved += 1;
+                            // Exactly one reserved bridge per seed — EXCEPT
+                            // conflict branches: when the truth pipeline
+                            // surfaces both sides of an unresolved
+                            // contradiction as structured evidence, silently
+                            // settling on the cross-encoder's preferred branch
+                            // is a truth-integrity failure, so a second
+                            // conflicted branch may reserve alongside the
+                            // first. Non-conflicted redundancy never benefits.
+                            let first_conflicted = ctx.bridges.get(&view.candidates[idx].passage_id).is_some_and(|m| m.conflicted);
+                            if !(first_conflicted && seed_reserved < 2) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -661,7 +713,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             }
             let dup = selected
                 .iter()
-                .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7);
+                .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7 && !both_structured(sel, idx));
             if !dup && !selected.contains(&idx) {
                 if diversity_mode && !rev_cap_admits(&mut rev_counts, &view.candidates[idx].revision, max_per_rev) {
                     continue;
@@ -806,10 +858,65 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         .map(|idx| (candidate_texts[*idx].0.clone(), candidate_texts[*idx].1.clone()))
         .collect();
 
+    // L4 chain evidence: every structured bridge passage plus each query
+    // seed's direct grounding (full stemmed mention token match). When the
+    // adaptive ladder re-evaluated at L4 with a non-empty structured
+    // context, this set is exactly the evidence the truth pipeline connects
+    // to the query seeds.
+    let chain_evidence_set: Option<std::collections::HashSet<String>> = structured.and_then(|ctx| {
+        if ctx.bridges.is_empty() || !ctx.multihop_intent {
+            // Chain-aware acceptance is a multihop invariant: non-multihop
+            // reads escalated to L4 (uncovered conjunctive clauses, starved
+            // list/preference shapes) are answered by direct evidence whose
+            // information need is NOT the chain — scoping their coverage or
+            // excluding their verdicts by chain connectivity would veto
+            // legitimate direct answers. With no chain context every
+            // measurement is bit-identical to the pre-chain-aware pipeline.
+            return None;
+        }
+        let mut set: std::collections::HashSet<String> = ctx.bridges.keys().cloned().collect();
+        for (_seed, mentions) in &ctx.seed_mentions {
+            let mention_tokens: Vec<String> = mentions.iter().flat_map(|m| m.split_whitespace().map(str::to_string)).collect();
+            if mention_tokens.is_empty() {
+                continue;
+            }
+            for cand in &view.candidates {
+                let toks: Vec<String> = cand.index_text.split_whitespace().map(String::from).collect();
+                if mention_tokens.iter().all(|mt| toks.iter().any(|tok| tok == mt)) {
+                    set.insert(cand.passage_id.clone());
+                }
+            }
+        }
+        Some(set)
+    });
+    // Chain-scoped coverage: a multihop question's information need IS the
+    // chain — coverage contributed by chain-disconnected noise (an unrelated
+    // distractor incidentally sharing "prize"/"performance" stems, a wrong
+    // chain's direct matching nothing but the query's framing) is not
+    // evidence for the answer and must not count toward acceptance. At
+    // corpus scale the entity mentions alone (Ignacio Ostrow is rare and
+    // IDF-heavy) plus one noisy decoy otherwise carry a broken-chain query
+    // over the coverage threshold with zero relevant evidence. Scoped to
+    // the chain-connected subset of the selection; the full selection still
+    // ships to the caller and feeds every typed check — only the coverage
+    // measurement is chain-aware. Inert without an L4 structured context,
+    // so non-multihop and pre-L4 evaluation are bit-identical.
+    let coverage_texts: Vec<(String, Vec<String>)> = match &chain_evidence_set {
+        Some(set) if !set.is_empty() => {
+            let scoped: Vec<(String, Vec<String>)> = passage_texts
+                .iter()
+                .filter(|(pid, _)| set.contains(pid))
+                .cloned()
+                .collect();
+            if scoped.is_empty() { passage_texts.clone() } else { scoped }
+        }
+        _ => passage_texts.clone(),
+    };
+
     let framing = framing_stems();
     let total = terms.len() as f64;
     let mut union_matched = std::collections::BTreeSet::new();
-    for (_, tokens) in &passage_texts {
+    for (_, tokens) in &coverage_texts {
         for t in &terms {
             if term_present(t, tokens) {
                 union_matched.insert(t.clone());
@@ -824,7 +931,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         }
     }
     let union_coverage = union_matched.len() as f64 / total;
-    let top_coverage = passage_texts
+    let top_coverage = coverage_texts
         .first()
         .map(|(_, tokens)| terms.iter().filter(|t| term_present(t, tokens) || framing.contains(t.as_str())).count() as f64 / total)
         .unwrap_or(0.0);
@@ -843,7 +950,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             let mut union_w = 0.0;
             let mut unmatched = Vec::new();
             for t in &terms {
-                let hit_any = passage_texts.iter().any(|(_, tokens)| term_present(t, tokens));
+                let hit_any = coverage_texts.iter().any(|(_, tokens)| term_present(t, tokens));
                 if hit_any || framing.contains(t.as_str()) {
                     union_w += weight(t);
                 } else {
@@ -857,7 +964,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             let total_w2: f64 = terms.iter().map(|t| weight(t).powi(2)).sum();
             if total_w2 > 0.0 {
                 let union_w2: f64 = terms.iter()
-                    .filter(|t| passage_texts.iter().any(|(_, tokens)| term_present(t, tokens)))
+                    .filter(|t| coverage_texts.iter().any(|(_, tokens)| term_present(t, tokens)))
                     .map(|t| weight(t).powi(2)).sum();
                 debug.idf2_union_coverage = union_w2 / total_w2;
             }
@@ -960,7 +1067,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                 let total_w: f64 = terms.iter().map(|t| weight_of(t)).sum();
                 if total_w > 0.0 {
                     let union_w: f64 = terms.iter()
-                        .filter(|t| !adjusted.contains(*t) && passage_texts.iter().any(|(_, tokens)| term_present(t, tokens)) || !adjusted.contains(*t) && accept::VERIFY_CUES.iter().chain(accept::PROPOSE_CUES.iter()).chain(accept::ATTEMPT_CUES.iter()).chain(accept::TRANSITION_CUES.iter()).any(|c| c == t))
+                        .filter(|t| !adjusted.contains(*t) && coverage_texts.iter().any(|(_, tokens)| term_present(t, tokens)) || !adjusted.contains(*t) && accept::VERIFY_CUES.iter().chain(accept::PROPOSE_CUES.iter()).chain(accept::ATTEMPT_CUES.iter()).chain(accept::TRANSITION_CUES.iter()).any(|c| c == t))
                         .map(|t| weight_of(t))
                         .sum();
                     debug.idf_union_coverage = union_w / total_w;
@@ -993,10 +1100,42 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
         context_chain: cfg.context_chain,
         action_check: cfg.action_check,
         skip_qa_verifier: skip_qa_verifier(cfg),
+        chain_evidence: chain_evidence_set.as_ref(),
         pool_context: &pool_context,
     };
     let acceptance_timer = crate::profiling::timer(crate::profiling::Stage::Acceptance);
-    let trace = accept::decide(&input);
+    let mut trace = accept::decide(&input);
+    // Chain-completion invariant for wh-extractive multihop reads: the
+    // extractive question shape ("what prize did the group that X performs
+    // with earn?") asks for the object at the END of the entity chain — by
+    // construction nothing at hop 1 can answer it, or the query would never
+    // have been multihop-routed. When the L4 context witnesses seed graph
+    // presence (the seeds resolved against fact-derived entities at all)
+    // yet the selection carries NO depth >= 2 chain-connected evidence, the
+    // chain is broken in the world the truth pipeline can see, and any
+    // acceptance rests on chain-disconnected surface noise — at corpus
+    // scale a wrong-chain direct plus one lexical decoy otherwise covers
+    // enough stems to pass the coverage gates outright. Entity resolution
+    // against the fact-derived index is the exact scope delimiter: corpora
+    // whose extraction never wrote seed facts produce no witness and the
+    // invariant stays inert, so sparsely-extracted conversational reads are
+    // unaffected. Compare/structural multihop frames are not wh-extractive
+    // and never enter this path.
+    if trace.decision == "ok" {
+        if let Some(ctx) = structured {
+            if ctx.multihop_intent && !ctx.seed_mentions.is_empty() && crate::accept::qa_extractive_question(query) {
+                let deep_evidence = selected.iter().any(|&idx| {
+                    ctx.bridges.get(&view.candidates[idx].passage_id).is_some_and(|m| m.hop_depth >= 2)
+                });
+                if !deep_evidence {
+                    trace.reasons.push(
+                        "multihop chain incomplete: wh-extractive question with graph-present seeds but no depth>=2 chain evidence in selection".to_string(),
+                    );
+                    trace.decision = "insufficient_context".to_string();
+                }
+            }
+        }
+    }
     drop(acceptance_timer);
     let abstain = trace.decision != "ok";
     debug.trace = trace;

@@ -150,6 +150,20 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
                     && span_turn(verbatim, &v.span)
                         .map(|(spk, _)| spk != subjects[0])
                         .unwrap_or(false);
+                // Chain consistency: at L4 the truth pipeline has already
+                // resolved exactly which passages the query seed's entity
+                // chain reaches. A multihop answer extracted from a passage
+                // OUTSIDE that set is structurally unsupported — at corpus
+                // scale the verifier otherwise latches onto entity-ish spans
+                // in template-uniform wrong-chain passages (a sibling chain's
+                // group name offered as the prize) with confidently positive
+                // margins. Excluded exactly like binding violations: visible
+                // in the verdict trace, never aggregated. Inert whenever no
+                // L4 chain context exists — non-multihop and pre-L4
+                // evaluations are bit-identical.
+                let chain_violated = input
+                    .chain_evidence
+                    .is_some_and(|set| !set.is_empty() && !set.contains(pid));
                 trace.qa_verdicts.push((
                     pid.to_string(),
                     v.margin,
@@ -157,6 +171,8 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
                     v.best_span_score,
                     if binding_violated {
                         format!("{} [binding-excluded]", v.span)
+                    } else if chain_violated {
+                        format!("{} [chain-excluded]", v.span)
                     } else {
                         v.span.clone()
                     },
@@ -165,6 +181,14 @@ pub(crate) fn verify_qa_extractive(input: &DecideInput, trace: &mut AcceptanceTr
                     if v.margin >= unanswerable_threshold {
                         binding_excluded_positive += 1;
                     }
+                    continue;
+                }
+                // Chain violations are NOT graduated: unlike dialogue binding
+                // (where cross-references make residual false exclusions
+                // common), a chain-inconsistent answer has zero structural
+                // support — the collapsed margin must hard-abstain exactly
+                // like a genuine negative verdict.
+                if chain_violated {
                     continue;
                 }
                 if v.margin > max_margin {
