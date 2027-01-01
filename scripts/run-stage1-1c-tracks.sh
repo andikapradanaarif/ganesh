@@ -32,10 +32,11 @@ mkdir -p "$OUT"
 export MEM_REQUIRE_EMBEDDER=1 MEM_REQUIRE_RERANKER=1 MEM_REQUIRE_QA_VERIFIER=1
 BENCH="${MEM_TRACKS_BENCH:-target/release/mem-bench}"
 
-# Certified-baseline isolation: clear inherited model overrides BEFORE any
-# phase applies its own arguments, so passing "" deterministically selects
-# the certified baseline fixture regardless of the caller's shell env.
-unset MEM_EMBEDDER_MODEL_DIR MEM_RERANKER_MODEL_DIR MEM_QA_VERIFIER_MODEL_DIR || true
+# Certified-baseline isolation: clear ALL inherited model and migration
+# overrides BEFORE any phase applies its own arguments, so passing ""
+# deterministically selects the certified baseline fixture and a stale shell
+# MEM_LIVE_MIGRATION_CANDIDATE_DIR can never hijack Track 5 certification.
+unset MEM_EMBEDDER_MODEL_DIR MEM_RERANKER_MODEL_DIR MEM_QA_VERIFIER_MODEL_DIR MEM_LIVE_MIGRATION_CANDIDATE_DIR || true
 
 FAILURES=0
 
