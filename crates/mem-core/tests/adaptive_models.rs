@@ -680,3 +680,128 @@ fn late_window_end_to_end_l3_parity() {
     assert_eq!(pids(&adaptive), pids(&legacy), "adaptive L3 matches legacy L3 on trailing-window evidence");
     assert_eq!(adaptive.status, legacy.status);
 }
+
+// -------------------------------------------------------------------
+// Hardening regressions exercising the real cross-encoder selection
+// path — the rerank-ordered admission, reservation and Jaccard dedup
+// logic that the model-less in-module harness never reaches (the
+// no-reranker fallback selects by complementary marginal coverage
+// with no near-duplicate suppression at all). Plans are injected
+// exactly as in the in-module harness so every mechanic downstream of
+// classification runs under the production models.
+// -------------------------------------------------------------------
+
+fn run_multihop_models(store: &Store, query: &str, top_k: usize, cfg: &RetrievalConfig) -> (mem_core::types::SearchResponse, mem_core::types::ExecutionTrace) {
+    use mem_core::search::adaptive::AdaptiveNeed;
+    use mem_core::search::plan;
+    let mut driver = mem_core::search::adaptive::AdaptiveDriver::new(query, "2026-06-01", top_k, cfg, ExecutionTier::L4);
+    let multihop_plan = plan::QueryPlan {
+        intent: plan::QueryIntent::MultiHop,
+        expanded_recall: top_k > 3,
+        intent_weights: plan::IntentWeights::default(),
+    };
+    driver.set_query_embedding_and_plan(None, multihop_plan);
+    loop {
+        match driver.need() {
+            AdaptiveNeed::Done => break,
+            need => {
+                driver.fetch_round(store, &projects(), "2026-06-01", "").expect("fetch");
+                let _ = need;
+                driver.evaluate_round();
+            }
+        }
+    }
+    driver.take_result().expect("adaptive result")
+}
+
+/// M6 (model-backed): same-seed, same-depth, non-conflicted near-duplicate
+/// structured bridges must STILL deduplicate under the narrowed exemption —
+/// they carry no independent claim — while the distinct-depth terminal
+/// survives. Pre-narrowing the blanket both-structured exemption shipped
+/// every structured near-duplicate, stuffing the head with redundant hop-1
+/// noise.
+#[test]
+fn l4_m6_same_seed_near_duplicates_dedup_under_reranker() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("m6.db")).unwrap();
+    // Two near-identical hop-1 statements of the SAME chain-root fact for the
+    // same seed: token-Jaccard well above 0.7, same seed entity, same hop
+    // depth, neither conflicted — the narrowed M6 exemption must NOT spare
+    // them, so ordinary dedup keeps exactly one. The hop-2 terminal is
+    // distinct-depth independent chain evidence and must survive.
+    imp(&mut store, "r-m6x-dup1", "m6xdup",
+        "Ottilie rehearses with the Brackenholm ensemble at the harbor hall every Friday evening through the spring season");
+    imp(&mut store, "r-m6x-dup2", "m6xdup",
+        "Ottilie rehearses with the Brackenholm ensemble at the harbor hall every Friday evening through the autumn season");
+    imp(&mut store, "r-m6x-term", "m6xterm",
+        "The Brackenholm ensemble wins the 2023 Elmridge Chamber Award in Norwood as jurors praised their precision");
+    for i in 0..4 {
+        imp(&mut store, &format!("r-m6x-noise-{i}"), &format!("m6xnoise{i}"),
+            "The botanical garden extended its orchid exhibition through the summer months");
+    }
+    store.rebuild_index().expect("rebuild");
+    let p1 = mem_core::store::first_passage_id(&store, "r-m6x-dup1").expect("p1");
+    let p2 = mem_core::store::first_passage_id(&store, "r-m6x-dup2").expect("p2");
+    let pt = mem_core::store::first_passage_id(&store, "r-m6x-term").expect("pt");
+    let t1 = "Ottilie rehearses with the Brackenholm ensemble at the harbor hall every Friday evening through the spring season";
+    let t2 = "Ottilie rehearses with the Brackenholm ensemble at the harbor hall every Friday evening through the autumn season";
+    let tt = "The Brackenholm ensemble wins the 2023 Elmridge Chamber Award in Norwood as jurors praised their precision";
+    write_role_fact(&mut store, &RoleFact { key: "fact-m6x-l1a", subject: "Ottilie", predicate: "rehearses_with", object: "Brackenholm", passage_id: &p1, passage_text: t1, needle: "Ottilie rehearses with the Brackenholm ensemble" });
+    write_role_fact(&mut store, &RoleFact { key: "fact-m6x-l1b", subject: "Ottilie", predicate: "rehearses_with", object: "Brackenholm", passage_id: &p2, passage_text: t2, needle: "Ottilie rehearses with the Brackenholm ensemble" });
+    write_role_fact(&mut store, &RoleFact { key: "fact-m6x-l2", subject: "Brackenholm", predicate: "won_award", object: "Elmridge Chamber Award", passage_id: &pt, passage_text: tt, needle: "The Brackenholm ensemble wins the 2023 Elmridge Chamber Award" });
+    store.rebuild_index().expect("rebuild");
+    let cfg = RetrievalConfig { include_abstained_passages: true, capture_funnel: true, ..RetrievalConfig::default() };
+    let (resp, trace) = run_multihop_models(&store, "What award does the ensemble that Ottilie rehearses with win?", 5, &cfg);
+    assert_eq!(trace.tier_executed, ExecutionTier::L4, "reaches L4: {:?}", trace.steps);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    let dup_count = [p1.as_str(), p2.as_str()].iter().filter(|pid| ids.contains(*pid)).count();
+    assert!(dup_count <= 1,
+        "same-seed same-depth non-conflicted near-duplicates must still deduplicate under the reranker: {ids:?}");
+    assert!(ids.contains(&pt.as_str()),
+        "the distinct-depth terminal — independent chain evidence — survives: {ids:?}");
+}
+
+/// M1 + M2 live scenario (model-backed): a 2-hop wh-question whose hop-2
+/// answering passage ranks inside l3_top[..3] on lexical strength must
+/// ACCEPT — the top-3 residence never erases truth-verified chain
+/// provenance, so chain-scoped coverage sees the answering passage. This is
+/// the exact live reproduction that motivated the hardening: pre-fix the
+/// read abstained because the answering passage was chain-excluded.
+#[test]
+fn l4_m1_top3_resident_terminal_accepts_under_reranker() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("m1.db")).unwrap();
+    imp(&mut store, "r-m1x-direct", "m1xdirect",
+        "Otto performs with the Brassvale group at ensemble rehearsals every Monday evening");
+    imp(&mut store, "r-m1x-term", "m1xterm",
+        "The Brassvale group earned the Golden Horn Prize in spring, the prize every ensemble earns");
+    for i in 0..4 {
+        imp(&mut store, &format!("r-m1x-noise-{i}"), &format!("m1xnoise{i}"),
+            "The municipal council renewed mooring permits along the northern quay in early autumn");
+    }
+    store.rebuild_index().expect("rebuild");
+    let pd = mem_core::store::first_passage_id(&store, "r-m1x-direct").expect("pd");
+    let pt = mem_core::store::first_passage_id(&store, "r-m1x-term").expect("pt");
+    let td = "Otto performs with the Brassvale group at ensemble rehearsals every Monday evening";
+    let tt = "The Brassvale group earned the Golden Horn Prize in spring, the prize every ensemble earns";
+    write_role_fact(&mut store, &RoleFact { key: "fact-m1x-l1", subject: "Otto", predicate: "member_of", object: "Brassvale", passage_id: &pd, passage_text: td, needle: "Otto performs with the Brassvale group" });
+    write_role_fact(&mut store, &RoleFact { key: "fact-m1x-l2", subject: "Brassvale", predicate: "won_award", object: "Golden Horn Prize", passage_id: &pt, passage_text: tt, needle: "The Brassvale group earned the Golden Horn Prize" });
+    store.rebuild_index().expect("rebuild");
+    let cfg = RetrievalConfig::default();
+    for top_k in [5usize, 3] {
+        let (resp, trace) = run_multihop_models(&store, "What prize did the group that Otto performs with earn?", top_k, &cfg);
+        assert_eq!(trace.tier_executed, ExecutionTier::L4, "top_k {top_k} reaches L4: {:?}", trace.steps);
+        assert_eq!(resp.status, "ok",
+            "top_k {top_k}: hop-2 answering passage resident in l3_top[..3] must accept — provenance survives top-3 residence: {:?}", resp.status);
+        let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+        assert!(ids.contains(&pt.as_str()), "top_k {top_k}: the answering terminal ships: {ids:?}");
+    }
+}

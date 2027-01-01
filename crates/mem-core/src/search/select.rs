@@ -52,6 +52,21 @@ pub(crate) struct StructuredBridgeMeta {
     /// One branch of an unresolved contradiction — both branches of a
     /// conflict must surface together or neither does.
     pub conflicted: bool,
+    /// Depth-1 passage supporting the seed's ACTIVE chain-root link — the
+    /// hop-1 fact whose object entity genuinely led to depth >= 2 chain
+    /// evidence. Direct-grounding preservation prefers these over arbitrary
+    /// hop-1 hub noise.
+    pub chain_root: bool,
+    /// True when this passage was genuinely admitted by L4 bridge discovery;
+    /// false when merged purely as top-3-resident chain provenance (M1).
+    /// Greedy dedup exemption applies only when L4 actually brought in at
+    /// least one passage of the pair — pairs already resident together in
+    /// `l3_top[..3]` keep legacy L3 greedy ordering bit-identical.
+    pub admitted: bool,
+    /// Canonical claim signatures (`subject_entity_id|predicate|object`) of
+    /// the supporting fact(s), distinguishing duplicate evidence of the same
+    /// claim from distinct claims sharing seed/depth/non-conflicted metadata.
+    pub claim_signatures: std::collections::BTreeSet<String>,
 }
 
 /// L4-only structured bridge context: passage-keyed provenance of every
@@ -72,6 +87,21 @@ pub(crate) struct StructuredBridgeContext {
     /// the chain-completion invariant applies exactly when the router
     /// itself says the question needs chained reasoning.
     pub multihop_intent: bool,
+}
+
+/// Multi-alias mention matching (M4): TRUE when every stemmed token of AT
+/// LEAST ONE alias surface appears in the passage tokens. Entity resolution
+/// can surface several alias forms of one canonical entity ("nadi korhonen",
+/// "nadia korhonen"); requiring the union of every alias's tokens — the
+/// flattened-all semantics — means NO passage ever matches unless it
+/// mentions every spelling at once, silently stripping direct grounding and
+/// chain-evidence membership for exactly the entities aliasing was meant to
+/// rescue.
+fn matches_any_mention(mentions: &[String], tokens: &[String]) -> bool {
+    mentions.iter().any(|surface| {
+        let toks: Vec<&str> = surface.split_whitespace().collect();
+        !toks.is_empty() && toks.iter().all(|mt| tokens.iter().any(|tok| tok == mt))
+    })
 }
 
 /// `rerank_memo` carries deterministic base cross-encoder scores keyed by
@@ -488,7 +518,46 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
     // structured context at all, so non-multihop selection is bit-identical.
     let both_structured = |a: usize, b: usize| -> bool {
         let Some(ctx) = structured else { return false };
-        ctx.bridges.contains_key(&view.candidates[a].passage_id) && ctx.bridges.contains_key(&view.candidates[b].passage_id)
+        let (Some(ma), Some(mb)) = (
+            ctx.bridges.get(&view.candidates[a].passage_id),
+            ctx.bridges.get(&view.candidates[b].passage_id),
+        ) else {
+            return false;
+        };
+        // Distinct claims only (M6): the exemption exists because distinct
+        // truth-resolved claims are independent evidence even when template
+        // text makes them token-near-duplicates. Same-seed, same-depth,
+        // non-conflicted pairs with identical supporting claim tuples carry no
+        // such independence guarantee — two near-identical statements of the
+        // same (subject, predicate, object) claim ARE the redundancy Jaccard
+        // suppression exists to filter, so they dedup like unstructured
+        // passages. Mirrored directional claims ("Alice manages Carol" vs
+        // "Carol manages Alice") share seed/depth/non-conflicted metadata yet
+        // carry distinct claim signatures and remain protected.
+        // Additionally, greedy bypass fires only when L4 bridge discovery
+        // actually admitted at least one passage of the pair: two passages
+        // already co-resident in `l3_top[..3]` were never reshaped by bridge
+        // admission, so their greedy order stays bit-identical to legacy L3.
+        (ma.admitted || mb.admitted)
+            && (ma.seed_entity_id != mb.seed_entity_id
+                || ma.conflicted
+                || mb.conflicted
+                || ma.hop_depth != mb.hop_depth
+                || ma.claim_signatures != mb.claim_signatures)
+    };
+    let same_claim_bridge_dup = |a: usize, b: usize| -> bool {
+        let Some(ctx) = structured else { return false };
+        let (Some(ma), Some(mb)) = (
+            ctx.bridges.get(&view.candidates[a].passage_id),
+            ctx.bridges.get(&view.candidates[b].passage_id),
+        ) else {
+            return false;
+        };
+        !ma.conflicted
+            && !mb.conflicted
+            && ma.seed_entity_id == mb.seed_entity_id
+            && ma.hop_depth == mb.hop_depth
+            && ma.claim_signatures == mb.claim_signatures
     };
     if let Some(order) = rerank_order {
         // Slots 1..want-1: greedy cross-encoder order with Jaccard >= 0.7
@@ -609,30 +678,48 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                     if selected.len() >= reserve_cap {
                         break;
                     }
-                    let mention_tokens: Vec<String> = mentions.iter().flat_map(|m| m.split_whitespace().map(str::to_string)).collect();
-                    if mention_tokens.is_empty() {
+                    if mentions.iter().all(|m| m.split_whitespace().next().is_none()) {
                         continue;
                     }
                     let already = selected.iter().any(|&sel| {
-                        mention_tokens.iter().all(|mt| candidate_texts[sel].1.iter().any(|tok| tok == mt))
+                        matches_any_mention(mentions, &candidate_texts[sel].1)
                     });
                     if already {
                         continue;
                     }
                     let _seed = seed;
-                    for &idx in order.iter() {
-                        // Depth >= 2 bridges are never direct grounding, but
-                        // a depth-1 candidate IS the seed's hop-1 direct
-                        // evidence (the membership/link support itself) —
-                        // preserving it here means the bridge reservation
-                        // below falls through to the deep terminal exactly
-                        // as the hop separation intends.
-                        if ctx.bridges.get(&view.candidates[idx].passage_id).is_some_and(|m| m.hop_depth >= 2) {
-                            continue;
+                    // Chain-root preference (M5): when the seed's hop-1
+                    // direct evidence includes the ACTIVE chain-root link —
+                    // the hop-1 passage whose object entity genuinely led to
+                    // depth >= 2 chain evidence — prefer it over arbitrary
+                    // hop-1 hub noise. A 12-fact hub entity otherwise
+                    // delivers whichever noise membership the cross-encoder
+                    // scored highest as its "direct grounding", while the
+                    // one passage the chain actually passes through drops.
+                    for prefer_root in [true, false] {
+                        let mut found = false;
+                        for &idx in order.iter() {
+                            // Depth >= 2 bridges are never direct grounding, but
+                            // a depth-1 candidate IS the seed's hop-1 direct
+                            // evidence (the membership/link support itself) —
+                            // preserving it here means the bridge reservation
+                            // below falls through to the deep terminal exactly
+                            // as the hop separation intends.
+                            let meta = ctx.bridges.get(&view.candidates[idx].passage_id);
+                            if meta.is_some_and(|m| m.hop_depth >= 2) {
+                                continue;
+                            }
+                            if prefer_root && !meta.is_some_and(|m| m.chain_root) {
+                                continue;
+                            }
+                            if matches_any_mention(mentions, &candidate_texts[idx].1)
+                                && admit(idx, &mut selected, &mut rev_counts, &mut covered)
+                            {
+                                found = true;
+                                break;
+                            }
                         }
-                        if mention_tokens.iter().all(|mt| candidate_texts[idx].1.iter().any(|tok| tok == mt))
-                            && admit(idx, &mut selected, &mut rev_counts, &mut covered)
-                        {
+                        if found {
                             break;
                         }
                     }
@@ -707,6 +794,81 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                 }
             }
         }
+        // Chain-completeness fill (M5): spare slots complete partial chains
+        // before generic cross-encoder filling can spend them on unlinked
+        // decoys. A hop-3 chain whose terminal reserved its seed's single
+        // bridge slot still needs the hop-2 intermediate for the shipped
+        // evidence to reconstruct the reasoning path — truth-verified,
+        // already-attributed, and strictly preferable to an unrelated
+        // distractor that merely reranks well. Bounded by the same slot
+        // budget as ordinary filling (want - 1) and restricted to seeds
+        // already represented in the selection, so this pass can never
+        // crowd out direct evidence for a chain the selection never
+        // committed to — and it is inert outside L4 structured context
+        // exactly like the reservation above.
+        if cfg.top_k > 3 {
+            if let Some(ctx) = structured {
+                let mut max_depth_by_seed: std::collections::HashMap<&str, u8> = std::collections::HashMap::new();
+                for &sel in &selected {
+                    if let Some(meta) = ctx.bridges.get(&view.candidates[sel].passage_id) {
+                        max_depth_by_seed
+                            .entry(meta.seed_entity_id.as_str())
+                            .and_modify(|d| *d = (*d).max(meta.hop_depth))
+                            .or_insert(meta.hop_depth);
+                    }
+                }
+                if max_depth_by_seed.values().any(|&d| d >= 3) {
+                    let mut intermediates: Vec<usize> = order
+                        .iter()
+                        .filter(|&&idx| {
+                            !selected.contains(&idx)
+                                && ctx.bridges.get(&view.candidates[idx].passage_id).is_some_and(|m| {
+                                    // True chain intermediates only: strictly
+                                    // shallower than an already-selected
+                                    // deeper terminal for the same seed (e.g.
+                                    // hop-2 links for a selected hop-3 chain).
+                                    // Sibling facts at the same max depth are
+                                    // NOT intermediates and must never jump
+                                    // ahead of higher-scored direct evidence.
+                                    m.hop_depth >= 2
+                                        && max_depth_by_seed
+                                            .get(m.seed_entity_id.as_str())
+                                            .is_some_and(|&max_d| m.hop_depth < max_d)
+                                })
+                        })
+                        .copied()
+                        .collect();
+                    // Deepest-first within the same chain-completion intent:
+                    // terminals before intermediates mirrors the reservation
+                    // ordering, so partial chains complete tail-inward.
+                    intermediates.sort_by(|&a, &b| {
+                        let ma = ctx.bridges.get(&view.candidates[a].passage_id).expect("meta");
+                        let mb = ctx.bridges.get(&view.candidates[b].passage_id).expect("meta");
+                        mb.hop_depth.cmp(&ma.hop_depth).then(view.candidates[a].passage_id.cmp(&view.candidates[b].passage_id))
+                    });
+                    for idx in intermediates {
+                        if selected.len() >= want.saturating_sub(1) || selected.len() >= want {
+                            break;
+                        }
+                        let dup = selected
+                            .iter()
+                            .any(|&sel| token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7 && !both_structured(sel, idx));
+                        if dup {
+                            continue;
+                        }
+                        if diversity_mode && !rev_cap_admits(&mut rev_counts, &view.candidates[idx].revision, max_per_rev) {
+                            continue;
+                        }
+                        for t in &terms {
+                            if term_present(t, &candidate_texts[idx].1) {
+                                covered.insert(t.clone());
+                            }
+                        }
+                        selected.push(idx);
+                    }
+                }
+            }
+        }
         for &idx in order.iter() {
             if selected.len() >= want.saturating_sub(1) || selected.len() >= want {
                 break;
@@ -746,6 +908,24 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                     break;
                 }
                 if !selected.contains(&idx) {
+                    // Near-duplicate suppression is a selection invariant,
+                    // not a greedy-pass nicety — scoped to chain evidence
+                    // only. The brute-force fill preserves legacy behavior for
+                    // ordinary pool pairs so non-bridge parity stays
+                    // bit-identical at every tier. For pairs where BOTH
+                    // passages are truth-verified chain evidence, same-claim
+                    // near-duplicates cannot re-enter through the back door
+                    // (M6), while distinct-claim pairs — including mirrored
+                    // directional claims ("Alice manages Carol" vs "Carol
+                    // manages Alice") — survive.
+                    if structured.is_some()
+                        && selected.iter().any(|&sel| {
+                            token_jaccard(&candidate_texts[sel].1, &candidate_texts[idx].1) >= 0.7
+                                && same_claim_bridge_dup(sel, idx)
+                        })
+                    {
+                        continue;
+                    }
                     selected.push(idx);
                 }
             }
@@ -864,7 +1044,7 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
     // context, this set is exactly the evidence the truth pipeline connects
     // to the query seeds.
     let chain_evidence_set: Option<std::collections::HashSet<String>> = structured.and_then(|ctx| {
-        if ctx.bridges.is_empty() || !ctx.multihop_intent {
+        if !ctx.multihop_intent || (ctx.bridges.is_empty() && ctx.seed_mentions.is_empty()) {
             // Chain-aware acceptance is a multihop invariant: non-multihop
             // reads escalated to L4 (uncovered conjunctive clauses, starved
             // list/preference shapes) are answered by direct evidence whose
@@ -872,17 +1052,18 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
             // excluding their verdicts by chain connectivity would veto
             // legitimate direct answers. With no chain context every
             // measurement is bit-identical to the pre-chain-aware pipeline.
+            // The set is constructed whenever the router says MultiHop AND
+            // the seed witness resolved graph presence — even with zero
+            // admitted bridges — because broken-chain abstention must be
+            // monotonic: it can never depend on whether an unrelated
+            // passage happened to enter the bridge set (M3).
             return None;
         }
         let mut set: std::collections::HashSet<String> = ctx.bridges.keys().cloned().collect();
         for (_seed, mentions) in &ctx.seed_mentions {
-            let mention_tokens: Vec<String> = mentions.iter().flat_map(|m| m.split_whitespace().map(str::to_string)).collect();
-            if mention_tokens.is_empty() {
-                continue;
-            }
             for cand in &view.candidates {
                 let toks: Vec<String> = cand.index_text.split_whitespace().map(String::from).collect();
-                if mention_tokens.iter().all(|mt| toks.iter().any(|tok| tok == mt)) {
+                if matches_any_mention(mentions, &toks) {
                     set.insert(cand.passage_id.clone());
                 }
             }
@@ -1121,6 +1302,18 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
     // invariant stays inert, so sparsely-extracted conversational reads are
     // unaffected. Compare/structural multihop frames are not wh-extractive
     // and never enter this path.
+    // Chain-completion is enforced by the acceptance mechanism itself, not
+    // by a blunt shape veto (M2): wh-extractive multihop reads measure
+    // coverage over chain-connected evidence only, and extractive verdicts
+    // resting outside the chain are excluded — so a broken chain abstains
+    // because its noise genuinely fails coverage and verification, while a
+    // legitimate one-hop comparison whose answer IS the chain-connected
+    // direct evidence (both seeds' hop-1 facts about the shared object)
+    // passes on exactly that evidence. The earlier depth>=2-in-selection
+    // veto could not tell those apart: it vetoed answerable one-hop
+    // comparisons routed MultiHop and simultaneously over-vetoed partial
+    // chains whose depth-2 evidence was real but irrelevant. What remains
+    // here is the observational record of chain completeness in the trace.
     if trace.decision == "ok" {
         if let Some(ctx) = structured {
             if ctx.multihop_intent && !ctx.seed_mentions.is_empty() && crate::accept::qa_extractive_question(query) {
@@ -1129,9 +1322,8 @@ pub(crate) fn evaluate_inner(view: &CorpusView, query: &str, caller: &str, cfg: 
                 });
                 if !deep_evidence {
                     trace.reasons.push(
-                        "multihop chain incomplete: wh-extractive question with graph-present seeds but no depth>=2 chain evidence in selection".to_string(),
+                        "multihop chain note: wh-extractive question accepted without depth>=2 chain evidence in selection (chain-scoped coverage and verdicts satisfied)".to_string(),
                     );
-                    trace.decision = "insufficient_context".to_string();
                 }
             }
         }

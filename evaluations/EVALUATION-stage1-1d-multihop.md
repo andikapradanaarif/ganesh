@@ -268,6 +268,57 @@ verifying chain connectivity to the terminal the answer actually lives in
 about the broken link itself, both future work. No iteration was performed:
 this paragraph records the single-shot outcome exactly as measured.
 
+### 4.1 Full-chain completeness (first-shot vs post-hardening)
+
+The pre-hardening single-shot record in §4 reports `l4_recall` (required
+terminal hit). Full-chain completeness (`l4_chain_completeness`: every hop of
+the chain delivered in the response) is reported transparently below for both
+the immutable first-shot `v2` run (`evidence/multihop-v2/`) and the
+post-hardening re-verification (M1–M8 hardening commit, outputs saved under
+`out/hardening/` leaving `evidence/` untouched):
+
+| category | v2 first-shot (compact / default) | v2 post-hardening (compact / default) | note |
+| --- | --- | --- | --- |
+| hop2_single | 1.00 / 1.00 (60/60) | 1.00 / 1.00 (60/60) | — |
+| hop2_paired | 1.00 / 1.00 (40/40) | 1.00 / 1.00 (40/40) | — |
+| hop2_triple | 1.00 / 1.00 (20/20) | 1.00 / 1.00 (20/20) | — |
+| hop3_chain | **0.00 / 0.00** (0/25) | **0.00 / 0.00** (0/25) | 2×3 = 6 passages > `top_k = 5` |
+| hop3_chain_triple | **0.00 / 0.00** (0/20) | **0.00 / 0.00** (0/20) | 3×3 = 9 passages > `top_k = 8` |
+| temporal_link | 0.923 / 0.923 (24/26) | **1.00 / 1.00** (26/26) | `chain_root` hop-depth fix |
+| temporal_target | 1.00 / 1.00 (20/20) | 1.00 / 1.00 (20/20) | — |
+| adversarial_hub | 0.30 / 0.20 (3/10, 2/10) | **1.00 / 1.00** (10/10) | `chain_root` hop-depth fix |
+
+### 4.2 Post-hardening re-verification summary (M1–M8)
+
+Re-verified with the final hardening binary (certified models enforced;
+`cargo build --release --workspace`, `cargo clippy --workspace --all-targets
+-- -D warnings` clean, `cargo test --release --workspace` **1260 passed / 0
+failed / 6 ignored** across 53 binaries):
+
+- **multihop-v2** (both `compact` and `default`): **PASS**, all positive
+  categories 100% L4 recall, `conflict 30/30`, `temporal 46/46`, `0`
+  negative-control leaks, REST=MCP parity `622/622` (1.000), `0` invalid
+  citations, funnel `Delivered: 376` (zero drops). `abstain` is **27/30** in
+  both configs (`h6u-005`, `h6u-031`, `h6u-035` over-accept after M2 removed
+  the blunt `depth>=2` veto; still ≥ 90% PASS). First-shot evidence in
+  `evidence/multihop-v2/` (`29/30`, only `h6u-035`) is preserved unchanged.
+- **multihop-v1** (both `compact` and `default`): exit 1 (`FAIL`) under M7
+  spec-driven `top_k` — `fixtures/multihop-v1/scoring-spec.json` specifies
+  flat `top_k = 5`, so `hop2_triple` and `hop3_chain_triple` score `0/20`
+  (funnel `Delivered: 296, DroppedAtRerank: 80`), matching §6. All other
+  positive categories 100%, `conflict 30/30`, `temporal 46/46`, `abstain
+  29/30` (`h6u-021`), `0` leaks, parity `622/622` (1.000), `0` invalid
+  citations.
+- **Regression matrix**: `multihop-probe` compact/default 12/12 + pair-both
+  6/6 + 0 leaks + parity 18/18; `corpus-v6-core` **PASS** (21/24, 6/6,
+  30/30, 132/132); `corpus-v6-broad` **PASS** (21/24, 6/6, 30/30, 126/126);
+  `corpus-v4` FAIL (24/24, 4/6, byte-identical to main baseline `0e04290`);
+  `m2-lifecycle` **37/37 PASS**; `stale` **PASS** (5/5); `memory-lifecycle`
+  **PASS** (918/918, 168 unique citations); `scripts/verify-certified-models.sh`
+  **ALL GATES PASSED** (`peak_rss=241904`); LoCoMo paired cat5 vs main
+  `0e04290` (legacy & adaptive, 2 convs, 303 paired): **0 transitions, 0 new
+  leaks, 0/303 churn**, identical R@10 across every category.
+
 ## 5. Regression matrix
 
 All arms measured with the final Commit-3 binary, certified models enforced:
@@ -292,7 +343,17 @@ intent-gated final design, and `adaptive_search_http` including the
 oracle-free isolation invariant passes 13/13.
 
 LoCoMo paired cat5 (hard constraint; branch final binary vs frozen main
-baseline `0e04290`, 2 conversations × all categories, 303 paired questions):
+baseline `0e04290`, first 2 conversations of `fixtures/benchmarks/locomo10.json`
+— conv-26 and conv-30 — × all categories). Count reconciliation: the raw JSON
+carries 304 unique (category, question) pairs across those two conversations
+(199 + 105 items; several question texts intentionally appear under both cat-4
+and cat-5 as the benchmark's answerable/unanswerable twins), while the measured
+harness denominators sum to 303 (cat1 43, cat2 63, cat3 13, cat4 113, cat5 71)
+— exactly one cat-4 item of the raw 114 does not enter the harness's measured
+denominator, identically in every arm. The pairing is exact — every transition
+and churn count in this table is a per-question match across arms — so the
+denominator offset is comparison-neutral; it is stated here only so the 303 in
+this table reconciles against the 304 a raw count of `locomo10.json` yields.
 
 | arm | cat5 supported | cat5 uncertain | cat5 strict-insufficient | decision transitions | all-category churn |
 | --- | --- | --- | --- | --- | --- |
@@ -329,4 +390,3 @@ the harness, not the retriever, and is disclosed rather than hidden:
   untouched since `d3ae694`). The v2 packet's scoring spec records the
   per-category `top_k` explicitly, so the v2 single-shot numbers in §4
   are spec-consistent by construction.
-

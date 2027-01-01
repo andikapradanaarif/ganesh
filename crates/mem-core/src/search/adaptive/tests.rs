@@ -2694,3 +2694,195 @@ fn l4_multihop_intent_broken_chain_still_abstains() {
     let (resp, _trace) = run_with_intent(&store, "What prize did the group that Alice performs with earn?", QueryIntent::MultiHop, 5, &cfg);
     assert_eq!(resp.status, "insufficient_context", "multihop-routed broken chain must still abstain: {:?}", resp.status);
 }
+
+// ---------------------------------------------------------------
+// Hardening regressions (M1-M6): unified chain-aware acceptance.
+// ---------------------------------------------------------------
+
+/// M1: the hop-2 answering passage already ranks inside l3_top[..3] — L3
+/// found it lexically before the bridge ever ran. Provenance erasure must
+/// never follow: the passage is still truth-verified depth-2 chain evidence,
+/// so chain-scoped coverage sees it and the read ACCEPTS. Pre-hardening the
+/// top-3 skip erased the provenance, the passage was chain-excluded, and the
+/// question falsely abstained.
+fn m1_top3_resident_fixture() -> (tempfile::TempDir, Store, String, String) {
+    let (dir, mut store) = test_store();
+    // Direct evidence: lexically strong on the query's entity terms.
+    imp(&mut store, "r-m1-direct", "m1direct", "alpha",
+        "Otto performs with the Brassvale group at ensemble rehearsals every Monday evening");
+    // Hop-2 terminal: lexically strong on the query's answer terms — BOTH
+    // passages enter the L3 top-3 naturally, no bridge discovery needed.
+    imp(&mut store, "r-m1-term", "m1term", "alpha",
+        "The Brassvale group earned the Golden Horn Prize in spring, the prize every ensemble earns");
+    // Noise with zero query-term overlap.
+    for i in 0..3 {
+        imp(&mut store, &format!("r-m1-noise-{i}"), &format!("m1noise{i}"), "alpha",
+            "The municipal council renewed mooring permits along the northern quay in early autumn");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-m1-direct");
+    let (pt, tt) = passage_of(&store, "r-m1-term");
+    write_fact(&mut store, "fact-m1-l1", "alpha", "Otto", "member_of", "Brassvale", Some("Brassvale"), "2025-01-01",
+        vec![support(&pd, &td, "Otto performs with the Brassvale group")]);
+    write_fact(&mut store, "fact-m1-l2", "alpha", "Brassvale", "won_award", "Golden Horn Prize", Some("Golden Horn Prize"), "2025-01-01",
+        vec![support(&pt, &tt, "The Brassvale group earned the Golden Horn Prize")]);
+    store.rebuild_index().expect("rebuild");
+    (dir, store, pd, pt)
+}
+
+#[test]
+fn l4_top3_resident_hop2_answer_accepts() {
+    let (_dir, store, pd, pt) = m1_top3_resident_fixture();
+    let cfg = cfg_soft_wide();
+    for top_k in [5usize, 3] {
+        let (resp, trace) = run_multihop(&store, "What prize did the group that Otto performs with earn?", top_k, &cfg, ExecutionTier::L4);
+        assert_eq!(trace.tier_executed, ExecutionTier::L4, "top_k {top_k} reaches L4: {:?}", trace.steps);
+        assert_eq!(resp.status, "ok",
+            "top_k {top_k}: hop-2 answer resident in l3_top[..3] must accept — provenance survives top-3 residence: {:?}", resp.status);
+        let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+        assert!(ids.contains(&pt.as_str()), "top_k {top_k}: the answering terminal ships: {ids:?}");
+        assert!(ids.contains(&pd.as_str()), "top_k {top_k}: the chain-root direct evidence ships: {ids:?}");
+    }
+}
+
+/// M2: answerable one-hop comparison wh-question routed MultiHop — both
+/// seeds' hop-1 facts about the shared object ARE the complete chain. The
+/// blunt depth>=2 completion veto falsely abstained these; chain-scoped
+/// coverage accepts them because the direct evidence covers the query and
+/// sits inside the chain evidence set.
+#[test]
+fn l4_one_hop_comparison_wh_question_accepts() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-cmp-mira", "cmpmira", "alpha",
+        "Mira Solano visited the city of Kyoto in spring with her ensemble colleagues");
+    imp(&mut store, "r-cmp-tomas", "cmptomas", "alpha",
+        "Tomas Lind visited the city of Kyoto in autumn during the ensemble tour season");
+    // Extra hop-1 hub noise on Mira: lexically overlapping but irrelevant.
+    imp(&mut store, "r-cmp-noise", "cmpnoise", "alpha",
+        "Mira Solano visited the archives in winter to consult the ensemble records");
+    for i in 0..3 {
+        imp(&mut store, &format!("r-cmp-dn-{i}"), &format!("cmpdn{i}"), "alpha",
+            "The harbor authority published updated docking schedules for the western marina");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pm, tm) = passage_of(&store, "r-cmp-mira");
+    let (pt, tt) = passage_of(&store, "r-cmp-tomas");
+    let (pn, tn) = passage_of(&store, "r-cmp-noise");
+    write_fact(&mut store, "fact-cmp-m1", "alpha", "Mira Solano", "visited", "Kyoto", Some("Kyoto"), "2025-01-01",
+        vec![support(&pm, &tm, "Mira Solano visited the city of Kyoto")]);
+    write_fact(&mut store, "fact-cmp-t1", "alpha", "Tomas Lind", "visited", "Kyoto", Some("Kyoto"), "2025-01-01",
+        vec![support(&pt, &tt, "Tomas Lind visited the city of Kyoto")]);
+    write_fact(&mut store, "fact-cmp-n1", "alpha", "Mira Solano", "visited", "archives", None, "2025-01-01",
+        vec![support(&pn, &tn, "Mira Solano visited the archives")]);
+    store.rebuild_index().expect("rebuild");
+    let cfg = cfg_soft_wide();
+    for top_k in [5usize, 3] {
+        let (resp, trace) = run_multihop(&store, "What city did both Mira Solano and Tomas Lind visit?", top_k, &cfg, ExecutionTier::L4);
+        assert_eq!(trace.tier_executed, ExecutionTier::L4, "top_k {top_k} reaches L4: {:?}", trace.steps);
+        assert_eq!(resp.status, "ok",
+            "top_k {top_k}: one-hop comparison with complete chain-connected coverage must accept: {:?}", resp.status);
+        let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+        assert!(ids.contains(&pm.as_str()) && ids.contains(&pt.as_str()),
+            "top_k {top_k}: both seeds' Kyoto evidence ships: {ids:?}");
+    }
+}
+
+/// M3: broken-chain abstention is monotonic in bridge discovery — whether an
+/// unrelated fact produces admitted depth-2 bridge candidates or not, the
+/// missing-terminal chain abstains identically. Pre-hardening the
+/// empty-bridge path reused the L3 verdict verbatim, so acceptance depended
+/// on passages irrelevant to the chain.
+fn m3_broken_fixture(store: &mut Store, with_unrelated_bridge: bool) -> (String, String) {
+    imp(store, "r-m3-direct", "m3direct", "alpha",
+        "Otto performs with the Brassvale group at ensemble rehearsals every Monday evening");
+    // Unlinked decoy covering the query's answer terms — exactly the noise
+    // vector the missing-intermediate category engineers.
+    imp(store, "r-m3-decoy", "m3decoy", "alpha",
+        "The Brassvale group announced the Golden Horn Prize earned in spring at a ceremony");
+    if with_unrelated_bridge {
+        imp(store, "r-m3-cph", "m3cph", "alpha",
+            "The Brassvale group is based in Copenhagen, where the ensemble holds winter residencies");
+    }
+    for i in 0..3 {
+        imp(store, &format!("r-m3-noise-{i}"), &format!("m3noise{i}"), "alpha",
+            "The valley railway society published its annual survey of historic stations");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(store, "r-m3-direct");
+    write_fact(store, "fact-m3-l1", "alpha", "Otto", "member_of", "Brassvale", Some("Brassvale"), "2025-01-01",
+        vec![support(&pd, &td, "Otto performs with the Brassvale group")]);
+    if with_unrelated_bridge {
+        let (pc, tc) = passage_of(store, "r-m3-cph");
+        // Truth-verified depth-2 fact that does NOT answer the prize chain:
+        // its discovery makes l4_bridge_ids non-empty while the asked chain
+        // stays broken.
+        write_fact(store, "fact-m3-l2", "alpha", "Brassvale", "based_in", "Copenhagen", None, "2025-01-01",
+            vec![support(&pc, &tc, "The Brassvale group is based in Copenhagen")]);
+    }
+    store.rebuild_index().expect("rebuild");
+    (pd, "r-m3-decoy".to_string())
+}
+
+#[test]
+fn l4_broken_chain_abstention_is_monotonic_in_bridge_discovery() {
+    for with_bridge in [false, true] {
+        let (_dir, mut store) = test_store();
+        m3_broken_fixture(&mut store, with_bridge);
+        let cfg = cfg_soft_wide();
+        let (resp, trace) = run_multihop(&store, "What prize did the group that Otto performs with earn?", 5, &cfg, ExecutionTier::L4);
+        assert_eq!(resp.status, "insufficient_context",
+            "with_unrelated_bridge={with_bridge}: broken chain must abstain regardless of bridge discovery state: {:?} steps {:?}",
+            resp.status, trace.steps);
+    }
+}
+
+/// M4: multi-alias entity resolution — one canonical entity registered under
+/// two surface forms, the query mentioning both. Direct grounding and chain
+/// membership must survive on AT LEAST ONE fully-present alias; the
+/// flattened-all semantics required every alias's tokens simultaneously and
+/// silently stripped both.
+#[test]
+fn l4_multi_alias_seed_direct_grounding_survives() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-ma-direct", "madirect", "alpha",
+        "Nadia Korhonen performs with the Larchmont group at ensemble rehearsals every Friday evening");
+    imp(&mut store, "r-ma-term", "materm", "alpha",
+        "The Larchmont group earned the Silver Reed Prize in autumn as Nadi Korhonen accepted the prize");
+    for i in 0..3 {
+        imp(&mut store, &format!("r-ma-noise-{i}"), &format!("manoise{i}"), "alpha",
+            "The coastal ferry service adjusted its winter timetable for the northern islands");
+    }
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-ma-direct");
+    let (pt, tt) = passage_of(&store, "r-ma-term");
+    // The entity is registered under BOTH surface forms — resolution of a
+    // query mentioning either (or both) surfaces them as alias variants of
+    // one canonical seed.
+    let spec = FactWriteSpec {
+        idempotency_key: "fact-ma-l1".into(), project: "alpha".into(), scope: String::new(),
+        subject: "Nadia Korhonen".into(), subject_aliases: vec!["Nadi Korhonen".into()], entity_kind: "person".into(),
+        predicate: "member_of".into(), object_text: "Larchmont".into(),
+        object_entity: Some("Larchmont".into()), object_entity_aliases: vec![],
+        slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+        authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+        supports: vec![support(&pd, &td, "Nadia Korhonen performs with the Larchmont group")],
+        support_groups: vec![],
+    };
+    upsert_fact(&mut store, &spec).expect("upsert aliased fact");
+    write_fact(&mut store, "fact-ma-l2", "alpha", "Larchmont", "won_award", "Silver Reed Prize", Some("Silver Reed Prize"), "2025-01-01",
+        vec![support(&pt, &tt, "The Larchmont group earned the Silver Reed Prize")]);
+    store.rebuild_index().expect("rebuild");
+    let cfg = cfg_soft_wide();
+    // The query mentions BOTH alias surfaces — seed mention surfaces are
+    // ["nadi korhonen", "nadia korhonen"] — while the passage only ever
+    // carries one spelling.
+    let (resp, trace) = run_multihop(&store,
+        "What prize did the group that Nadi Korhonen and Nadia Korhonen perform with earn?",
+        5, &cfg, ExecutionTier::L4);
+    assert_eq!(trace.tier_executed, ExecutionTier::L4, "reaches L4: {:?}", trace.steps);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids.contains(&pd.as_str()),
+        "direct grounding must survive multi-alias resolution — one fully-present alias suffices: {ids:?} trace={trace:?}");
+    assert_eq!(resp.status, "ok", "chain-connected coverage must accept through the aliased direct evidence: {:?}", resp.status);
+    assert!(ids.contains(&pt.as_str()), "terminal ships alongside: {ids:?}");
+}

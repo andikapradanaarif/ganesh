@@ -628,7 +628,8 @@ impl AdaptiveDriver {
                     return Ok(());
                 }
                 let mut visible_entities: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref(), &mut visible_entities)?;
+                let mut chain_provenance: std::collections::HashMap<String, BridgeCandidate> = std::collections::HashMap::new();
+                let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref(), &mut visible_entities, &mut chain_provenance)?;
                 // The discovery pass RAN — even when it returns zero bridges.
                 // That distinction is the conditional-recall denominator:
                 // "ran, found nothing" is evidence; "never ran" is not.
@@ -664,10 +665,43 @@ impl AdaptiveDriver {
                                 hop_depth: c.hop_depth,
                                 priority: c.priority,
                                 conflicted: c.conflicted,
+                                chain_root: c.chain_root,
+                                admitted: true,
+                                claim_signatures: c.claim_signatures.clone(),
                             },
                         )
                     })
                     .collect();
+                // Top-3-resident chain provenance (M1): a truth-resolved
+                // chain passage the L3 pipeline already surfaced never went
+                // through admission — it was never DISCOVERED as a bridge
+                // because it was already pooled — but it is chain evidence
+                // exactly as much as an admitted one. Merging it here keeps
+                // it inside ctx.bridges and chain_evidence_set with its full
+                // hop depth: the completion logic and chain-scoped coverage
+                // can never treat an already-answering hop-2 passage as
+                // chain-disconnected merely because L3 ranked it first.
+                // Admission/funnel channels (l4_bridge_ids, candidates_found,
+                // discovered_ids) are deliberately NOT widened — they certify
+                // genuine bridge discovery only.
+                for (pid, _) in &self.l3_top {
+                    if self.l4_structured_bridges.contains_key(pid) {
+                        continue;
+                    }
+                    if let Some(prov) = chain_provenance.get(pid) {
+                        if prov.structured_query_seed {
+                            self.l4_structured_bridges.insert(pid.clone(), crate::search::select::StructuredBridgeMeta {
+                                seed_entity_id: prov.seed_entity_id.clone().unwrap_or_default(),
+                                hop_depth: prov.hop_depth,
+                                priority: prov.priority,
+                                conflicted: prov.conflicted,
+                                chain_root: prov.chain_root,
+                                admitted: false,
+                                claim_signatures: prov.claim_signatures.clone(),
+                            });
+                        }
+                    }
+                }
                 // Primary seed mention surfaces for direct-evidence
                 // preservation in selection — one indexed resolution,
                 // same canonical owner the traversal used.
@@ -1036,11 +1070,28 @@ impl AdaptiveDriver {
             self.finish(ExecutionTier::L4, resp, None);
             return;
         };
-        if self.l4_bridge_ids.is_empty() {
-            // Zero bridges survived eligibility: the pool is byte-identical
-            // to the one L3 just evaluated and evaluation is deterministic,
-            // so re-running selection would reproduce the identical response
-            // at full cost — reuse the captured L3 result verbatim.
+        // Monotonic chain-aware acceptance (M3): the L3-result reuse
+        // shortcut is only valid when NO chain-aware context exists at all.
+        // When the router classified the read MultiHop and the seed witness
+        // resolved graph presence (seed mentions or structured provenance),
+        // chain-aware acceptance CHANGES the verdict even over a
+        // byte-identical pool — chain-inconsistent verdict exclusion and
+        // chain-scoped coverage decide abstention, not passage membership.
+        // Skipping the re-evaluation here made broken-chain abstention
+        // depend on whether an unrelated passage happened to be admitted as
+        // a bridge: adding or removing a fact that never enters the answer
+        // could flip insufficient_context to ok, a non-monotonic acceptance
+        // surface. The memoized rerank scores make the re-evaluation cost
+        // pure selection/acceptance compute — zero extra cross-encoder
+        // inference.
+        let multihop_pre = self.hybrid_plan().intent == QueryIntent::MultiHop;
+        let chain_context_present = multihop_pre && (!self.l4_seed_mentions.is_empty() || !self.l4_structured_bridges.is_empty());
+        if self.l4_bridge_ids.is_empty() && !chain_context_present {
+            // Zero bridges survived eligibility AND no chain-aware context
+            // exists: the pool is byte-identical to the one L3 just
+            // evaluated and evaluation is deterministic, so re-running
+            // selection would reproduce the identical response at full
+            // cost — reuse the captured L3 result verbatim.
             self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "multihop_no_bridges".to_string() });
             let resp = self.l3_resp.clone().unwrap_or_else(|| insufficient(&self.query, &self.as_of));
             let l3_debug = self.l3_debug.take();

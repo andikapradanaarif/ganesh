@@ -6,7 +6,7 @@
 //! SQL and re-validates revision eligibility per row: nothing restricted,
 //! revoked, superseded, future-dated or foreign can ever enter the pool.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::facts::graph_read::{self, BridgeRead};
 use crate::search::{query_terms, salient_entities, stemmed_tokens, CandidateRow, CorpusView};
@@ -266,6 +266,33 @@ pub(crate) struct BridgeCandidate {
     /// uses this to surface BOTH branches of a conflict instead of silently
     /// settling on whichever branch the cross-encoder happens to prefer.
     pub conflicted: bool,
+    /// True only for depth-1 passages supporting the ACTIVE chain-root
+    /// link — the hop-1 fact whose object entity actually led to depth >= 2
+    /// chain evidence for the same seed. Selection prefers these as the
+    /// seed's direct grounding over arbitrary hop-1 hub noise, because they
+    /// are the one hop-1 passage the chain genuinely passes through.
+    pub chain_root: bool,
+    /// Canonical claim signatures (`subject_entity_id|predicate|object`) of
+    /// every truth-resolved fact emitting this passage. Lets near-duplicate
+    /// suppression distinguish duplicate evidence of the SAME claim from
+    /// distinct claims that share seed/depth/non-conflicted metadata (such
+    /// as mirrored directional pairs: "Alice manages Carol" vs "Carol
+    /// manages Alice").
+    pub claim_signatures: BTreeSet<String>,
+}
+
+/// Canonical identity of a truth-resolved fact claim for duplicate-evidence
+/// comparison. Uses entity IDs when resolved so alias spellings collapse to
+/// the same claim, and falls back to normalized `object_text` otherwise.
+fn fact_claim_signature(fact: &graph_read::EffectiveFact) -> String {
+    let obj = fact
+        .object_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("ent:{s}"))
+        .unwrap_or_else(|| format!("txt:{}", fact.object_text.trim().to_ascii_lowercase()));
+    format!("{}|{}|{obj}", fact.subject_entity_id, fact.predicate.trim().to_ascii_lowercase())
 }
 
 /// Bounded 2/3-hop truth-verified traversal over the effective bridge graph:
@@ -290,6 +317,32 @@ pub(crate) struct BridgeCandidate {
 ///
 /// Cycle safety: an entity enters the frontier exactly once; re-visiting
 /// entities are skipped, so cyclic memberships terminate in bounded work.
+/// Merge one re-emission into already-recorded bridge provenance (M8):
+/// conflict evidence is cumulative — a passage emitted once through a
+/// conflicted fact and once through a clean one is still conflict evidence,
+/// because the truth pipeline never settled the contradiction. Attribution
+/// upgrades from unattributed to query-seed-attributed exactly once (a pivot
+/// can resolve a terminal before the primary chain reaches it), and the hop
+/// depth keeps the DEEPER chain position when the same seed reaches the same
+/// passage at multiple depths — depth-tiered ordering downstream keys on the
+/// strongest chain position the truth pipeline verified.
+fn merge_bridge_provenance(entry: &mut BridgeCandidate, origin: &Option<String>, depth: u8, priority: i64, conflicted: bool, claim_sig: &str) {
+    entry.conflicted |= conflicted;
+    entry.claim_signatures.insert(claim_sig.to_string());
+    match (&entry.seed_entity_id, origin) {
+        (None, Some(_)) => {
+            entry.seed_entity_id = origin.clone();
+            entry.hop_depth = depth;
+            entry.structured_query_seed = true;
+        }
+        (Some(existing), Some(new)) if existing == new => {
+            entry.hop_depth = entry.hop_depth.max(depth);
+        }
+        _ => {}
+    }
+    entry.priority = entry.priority.max(priority);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn structured_traversal(
     store: &Store,
@@ -302,6 +355,7 @@ fn structured_traversal(
     top3_set: &HashSet<&str>,
     top3_rev_set: &HashSet<String>,
     visible_entities: &mut HashSet<String>,
+    chain_provenance: &mut HashMap<String, BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>, StoreError> {
     // entity -> origin primary seed (None for unattributed pivots). Pivot
     // seeds carry no primary attribution by construction — an unrelated
@@ -322,6 +376,15 @@ fn structured_traversal(
     let as_of_epoch = crate::facts::unix_seconds_from_iso(as_of).unwrap_or(0);
     let mut out: Vec<BridgeCandidate> = Vec::new();
     let mut conflicted_objects: HashSet<String> = HashSet::new();
+    // Chain-root link tracking (M5): pid_link_objects records, for every
+    // depth-1 subject-anchored emission, which (seed, object) link the
+    // supporting fact represents; deep_links records which (seed, entity)
+    // pairs genuinely produced depth >= 2 chain evidence. A depth-1 passage
+    // is the seed's chain-root link exactly when one of its link objects
+    // later produced deep evidence — the distinction between the hop-1
+    // passage the chain passes through and arbitrary hop-1 hub noise.
+    let mut pid_link_objects: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut deep_links: HashSet<(String, String)> = HashSet::new();
     // Total slot bound across every hop — hard ceiling on resolution work.
     let mut total_slots = 0usize;
     const TOTAL_SLOT_CAP: usize = 220;
@@ -402,10 +465,17 @@ fn structured_traversal(
             //      corrects closure rather than entity ownership (e.g. the
             //      premise fact of a seed's dependent claim) — legitimate
             //      truth-verified bridge evidence, emitted unattributed.
-            let (mut origin, subject_anchored) = if let Some(o) = emission_attribution.get(&fact.subject_entity_id).cloned() {
-                (o, true)
-            } else if let Some(obj) = fact.object_entity_id.as_ref().and_then(|o| emission_attribution.get(o)).cloned() {
-                (obj, false)
+            // Forward (subject-anchored) at this depth ONLY when the fact's
+            // subject belongs to the current frontier. Checking
+            // `emission_attribution` alone also matched already-visited
+            // upstream subjects when a downstream frontier entity pulled the
+            // same edge back through its object slot — promoting depth-1
+            // links to depth 2 (erasing `chain_root` and breaking direct
+            // grounding) and promoting depth-2 terminals to depth 3.
+            let (mut origin, subject_anchored) = if seed_set.contains(fact.subject_entity_id.as_str()) {
+                (emission_attribution.get(&fact.subject_entity_id).cloned().flatten(), true)
+            } else if let Some(obj) = fact.object_entity_id.as_ref().filter(|o| seed_set.contains(o.as_str())) {
+                (emission_attribution.get(obj).cloned().flatten(), false)
             } else {
                 (None, false)
             };
@@ -431,24 +501,9 @@ fn structured_traversal(
             let carries_uncovered = uncovered.iter().any(|t| object_lower.contains(t.as_str()));
             let connects_two = seed_set.contains(fact.subject_entity_id.as_str())
                 && fact.object_entity_id.as_deref().is_some_and(|o| seed_set.contains(o) && o != fact.subject_entity_id);
+            let claim_sig = fact_claim_signature(fact);
             for pid in &fact.passage_ids {
-                if top3_set.contains(pid.as_str()) {
-                    continue;
-                }
                 if origin.is_none() && conflicted_objects.contains(&fact.subject_entity_id) {
-                    continue;
-                }
-                if let Some(pos) = out.iter().position(|c| c.passage_id == *pid) {
-                    // Attribution upgrade: a pivot seed can resolve a terminal
-                    // fact at depth 1 BEFORE the primary query seed's chain
-                    // reaches it at depth 2 — the unattributed emission must
-                    // never permanently mask the truth-verified primary-seed
-                    // attribution the entity balancing downstream keys on.
-                    if out[pos].seed_entity_id.is_none() && origin.is_some() {
-                        out[pos].seed_entity_id = origin.clone();
-                        out[pos].hop_depth = depth;
-                        out[pos].structured_query_seed = true;
-                    }
                     continue;
                 }
                 let rev = revmap.get(pid).cloned().unwrap_or_default();
@@ -462,13 +517,65 @@ fn structured_traversal(
                 if !rev.is_empty() && !top3_rev_set.contains(&rev) {
                     prio += 1;
                 }
+                // Chain provenance is recorded for EVERY truth-resolved
+                // structured chain passage — including passages already in
+                // l3_top[..3]. The top-3 skip below exists only to keep
+                // admission/funnel semantics unchanged; it must never erase
+                // the provenance itself (M1): a hop-2 answering passage the
+                // L3 pipeline already surfaced is still depth-2 chain
+                // evidence, and chain-aware acceptance keys on exactly this
+                // record.
+                let conflicted_fact = fact.status == "conflicted";
+                if subject_anchored {
+                    if let (Some(seed), Some(obj)) = (origin.as_ref(), fact.object_entity_id.as_ref()) {
+                        if depth == 1 {
+                            let entry = pid_link_objects.entry(pid.clone()).or_default();
+                            let pair = (seed.clone(), obj.clone());
+                            if !entry.contains(&pair) {
+                                entry.push(pair);
+                            }
+                        } else {
+                            deep_links.insert((seed.clone(), fact.subject_entity_id.clone()));
+                        }
+                    }
+                }
+                match chain_provenance.get_mut(pid) {
+                    Some(entry) => merge_bridge_provenance(entry, &origin, depth, prio, conflicted_fact, &claim_sig),
+                    None => {
+                        chain_provenance.insert(pid.clone(), BridgeCandidate {
+                            passage_id: pid.clone(),
+                            seed_entity_id: origin.clone(),
+                            hop_depth: depth,
+                            priority: prio,
+                            structured_query_seed: origin.is_some(),
+                            conflicted: conflicted_fact,
+                            chain_root: false,
+                            claim_signatures: BTreeSet::from([claim_sig.clone()]),
+                        });
+                    }
+                }
+                if top3_set.contains(pid.as_str()) {
+                    continue;
+                }
+                if let Some(pos) = out.iter().position(|c| c.passage_id == *pid) {
+                    // Duplicate discovery merge shares the exact provenance
+                    // merge semantics (M8): cumulative conflict evidence,
+                    // one-shot attribution upgrade, deepest chain position.
+                    let cand = out[pos].clone();
+                    let mut merged = cand;
+                    merge_bridge_provenance(&mut merged, &origin, depth, prio, conflicted_fact, &claim_sig);
+                    out[pos] = merged;
+                    continue;
+                }
                 out.push(BridgeCandidate {
                     passage_id: pid.clone(),
                     seed_entity_id: origin.clone(),
                     hop_depth: depth,
                     priority: prio,
                     structured_query_seed: origin.is_some(),
-                    conflicted: fact.status == "conflicted",
+                    conflicted: conflicted_fact,
+                    chain_root: false,
+                    claim_signatures: BTreeSet::from([claim_sig.clone()]),
                 });
             }
             // Frontier extension: ONLY pointwise-active, non-conflicted
@@ -512,6 +619,27 @@ fn structured_traversal(
         }
         frontier = next_frontier;
     }
+    // Chain-root resolution: a depth-1 candidate is the seed's active
+    // chain-root link when the object entity its fact links to genuinely
+    // produced depth >= 2 chain evidence for the same seed. Both the
+    // discovery vector and the provenance record carry the mark so
+    // selection can prefer the chain-root passage as direct grounding.
+    let mark_root = |cand: &mut BridgeCandidate| {
+        if cand.hop_depth != 1 || cand.chain_root {
+            return;
+        }
+        if let Some(links) = pid_link_objects.get(&cand.passage_id) {
+            if links.iter().any(|pair| deep_links.contains(pair)) {
+                cand.chain_root = true;
+            }
+        }
+    };
+    for cand in out.iter_mut() {
+        mark_root(cand);
+    }
+    for cand in chain_provenance.values_mut() {
+        mark_root(cand);
+    }
     Ok(out)
 }
 
@@ -529,6 +657,7 @@ pub(crate) fn bridge_passages(
     l3_top: &[(String, String)],
     hybrid_view: Option<&CorpusView>,
     visible_entities: &mut HashSet<String>,
+    chain_provenance: &mut HashMap<String, BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>, StoreError> {
     let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
     let terms = query_terms(query);
@@ -577,7 +706,7 @@ pub(crate) fn bridge_passages(
     if !primary_seeds.is_empty() || !pivot_seeds.is_empty() {
         tagged = structured_traversal(
             store, &primary_seeds, &pivot_seeds, &uncovered, projects, as_of, query_scope,
-            &top3_set, &top3_revs, visible_entities,
+            &top3_set, &top3_revs, visible_entities, chain_provenance,
         )?;
     }
 
@@ -629,7 +758,7 @@ pub(crate) fn bridge_passages(
         // Cross-session bridges outrank same-session reinforcement.
         for pid in cross.into_iter().chain(same) {
             if !tagged.iter().any(|c| c.passage_id == pid) {
-                tagged.push(BridgeCandidate { passage_id: pid, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false });
+                tagged.push(BridgeCandidate { passage_id: pid, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false, chain_root: false, claim_signatures: BTreeSet::new() });
             }
         }
     }
@@ -653,7 +782,7 @@ pub(crate) fn bridge_passages(
                 continue;
             }
             if !tagged.iter().any(|c| c.passage_id == row.0) {
-                tagged.push(BridgeCandidate { passage_id: row.0, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false });
+                tagged.push(BridgeCandidate { passage_id: row.0, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false, chain_root: false, claim_signatures: BTreeSet::new() });
             }
         }
     }

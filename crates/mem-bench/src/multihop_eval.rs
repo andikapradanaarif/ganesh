@@ -86,6 +86,15 @@ struct ScoringSpec {
     temporal_correct_min_fraction: f64,
     adapter_parity_min_fraction: f64,
     citation_integrity_min_fraction: f64,
+    /// Flat per-question retrieval width. Frozen specs carry it explicitly;
+    /// the fallback (5) only covers hand-written partial specs.
+    #[serde(default)]
+    top_k: Option<usize>,
+    /// Per-category overrides for honest slot sizing: triple-evidence
+    /// categories cannot fit 3 direct + 3 bridge passages in a flat
+    /// top_k = 5. v2 onward documents this in the frozen spec itself.
+    #[serde(default)]
+    top_k_per_category: std::collections::HashMap<String, usize>,
 }
 
 struct Packet {
@@ -372,7 +381,7 @@ fn validate_packet(packet: &Packet) -> (Vec<String>, Vec<String>) {
         let mut non_multihop = 0usize;
         for q in &packet.key.questions {
             let qvec = mem_core::embed::embed_query(&q.query);
-            let plan = mem_core::search::plan::plan_query_with_embedding(&q.query, q.top_k_or_default(), qvec.as_deref());
+            let plan = mem_core::search::plan::plan_query_with_embedding(&q.query, q.top_k_for(&packet.spec), qvec.as_deref());
             if plan.intent != mem_core::search::plan::QueryIntent::MultiHop {
                 non_multihop += 1;
                 errors.push(format!("{}: routes {:?} not MultiHop: {:?}", q.id, plan.intent, q.query));
@@ -388,18 +397,19 @@ fn validate_packet(packet: &Packet) -> (Vec<String>, Vec<String>) {
 }
 
 impl KeyQuestion {
-    fn top_k_or_default(&self) -> usize {
-        // Honest per-category sizing: a 3-entity comparison requires three
-        // direct groundings plus three terminal bridges — six passages can
-        // never fit in top_k = 5, so triple categories read at top_k = 8
-        // while single and paired categories keep top_k = 5. The frozen v1
-        // scoring spec predates this correction (flat top_k = 5): the
-        // deviation is disclosed in the evaluation record, and v2 onward
-        // documents per-category sizing in scoring-spec.json and FREEZE.md.
-        match self.category.as_str() {
-            "hop2_triple" | "hop3_chain_triple" => 8,
-            _ => 5,
+    /// Retrieval width is spec-driven, never hardcoded per category: the
+    /// frozen scoring spec is the measurement authority, so a packet that
+    /// documents per-category sizing (`top_k_per_category`) is measured
+    /// exactly as documented, and a flat-spec packet (v1) is measured flat.
+    /// The v1 flat-spec deviation — triple categories structurally starved
+    /// at top_k = 5 — is disclosed in the evaluation record rather than
+    /// silently corrected here. Fallback 5 covers hand-written partial
+    /// specs only.
+    fn top_k_for(&self, spec: &ScoringSpec) -> usize {
+        if let Some(v) = spec.top_k_per_category.get(&self.category) {
+            return *v;
         }
+        spec.top_k.unwrap_or(5)
     }
 }
 
@@ -439,8 +449,19 @@ fn classify_search_pair(rest_status: u16, rest_raw: &str, mcp_raw: &str) -> Sear
 
 type CitationVerificationCache = std::collections::HashMap<String, (crate::verification::CitationPairOutcome, Option<(String, String)>)>;
 
+/// Conflict-surfacing correctness (M7): BOTH branches surface together, or
+/// the engine terminally reports the unresolved contradiction. Zero branches
+/// is never correct — the question is answerable, so an empty delivery is
+/// retrieval failure, not truthful abstention (the abstain category measures
+/// that). Exactly one branch silently settled remains the integrity failure
+/// this category exists to catch.
+fn conflict_surface_correct(present: usize, status: &str) -> bool {
+    present >= 2 || status == "conflicting_evidence"
+}
+
 fn verify_citations(
     rest: &str,
+    caller_key: &str,
     mcp: &mut Mcp,
     passages: &[Value],
     verification: &mut crate::verification::VerificationReport,
@@ -462,7 +483,7 @@ fn verify_citations(
             }
             continue;
         }
-        let rest_json = match ureq::get(&format!("{rest}/v1/citations/{token}")).set(mem_brand::AUTH_HEADER, "key-alpha").call() {
+        let rest_json = match ureq::get(&format!("{rest}/v1/citations/{token}")).set(mem_brand::AUTH_HEADER, caller_key).call() {
             Ok(r) => r.into_json::<Value>().unwrap_or(json!({"status": "rest_error"})),
             Err(_) => json!({"status": "rest_error"}),
         };
@@ -555,6 +576,18 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
         "key-alpha":{"installation":"eval-alpha","projects":["alpha"],"owner":true},
         "key-beta":{"installation":"eval-beta","projects":["beta"],"owner":true}
     }}).to_string()).expect("policy");
+    // Caller-key fidelity: the project mapping the harness writes into the
+    // policy is the SAME mapping the question battery, citation verification
+    // and funnel pass key on — never a hardcoded "alpha" assumption. Unknown
+    // caller keys degrade to the empty project set (a genuine packet defect
+    // the search layer then surfaces as missing evidence, never silent
+    // cross-project visibility).
+    let key_projects: std::collections::HashMap<String, Vec<String>> = [
+        ("key-alpha".to_string(), vec!["alpha".to_string()]),
+        ("key-beta".to_string(), vec!["beta".to_string()]),
+    ]
+    .into_iter()
+    .collect();
     let server = spawn_server(&db, &policy);
     let rest = server.rest.clone();
 
@@ -567,6 +600,38 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
     };
     println!("multihop-eval: {} facts replayed, {} questions, config {config}", written, packet.key.questions.len());
 
+    // Denominator enforcement, same discipline as `bench run` gate mode: a
+    // packet whose roster drifted from its frozen scoring spec is INCOMPLETE,
+    // never PASS or FAIL — the spec's denominators are the measurement.
+    {
+        let mut denom_errors: Vec<String> = Vec::new();
+        if packet.key.questions.len() != packet.spec.questions_total {
+            denom_errors.push(format!("questions_total {} != key roster {}", packet.spec.questions_total, packet.key.questions.len()));
+        }
+        let mut actual: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for q in &packet.key.questions {
+            *actual.entry(q.category.clone()).or_insert(0) += 1;
+        }
+        for (cat, want) in &packet.spec.categories {
+            let got = actual.get(cat).copied().unwrap_or(0);
+            if got != *want {
+                denom_errors.push(format!("category {cat}: spec {want} != key roster {got}"));
+            }
+        }
+        for cat in actual.keys() {
+            if !packet.spec.categories.contains_key(cat) {
+                denom_errors.push(format!("category {cat}: present in key but absent from spec"));
+            }
+        }
+        if !denom_errors.is_empty() {
+            for e in &denom_errors {
+                eprintln!("  [INCOMPLETE] {e}");
+            }
+            eprintln!("multihop-eval: INCOMPLETE — packet/scoring-spec denominator mismatch");
+            return 3;
+        }
+    }
+
     if funnel_only {
         // Fast diagnostic mode: skip the REST/MCP question battery entirely
         // and emit only the in-process funnel attribution pass with full
@@ -574,7 +639,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
         // starvation work, an order of magnitude cheaper than a full eval.
         let mut drops: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut detail: Vec<Value> = Vec::new();
-        let measured = funnel_attribution_pass(&db, &packet, &mut drops, &mut detail);
+        let measured = funnel_attribution_pass(&db, &packet, &key_projects, &mut drops, &mut detail);
         let report = json!({
             "kind": "multihop-eval-funnel.v1", "packet": packet_dir, "config": config,
             "funnel_drops": drops, "funnel_questions_measured": measured,
@@ -588,7 +653,15 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
         return 0;
     }
 
-    let mut mcp = Mcp::spawn(&rest, "key-alpha");
+    // One MCP client per distinct caller key in the packet — adapter parity
+    // is measured per caller identity exactly like the REST arm, never
+    // through a single hardcoded key.
+    let mut mcp_clients: std::collections::HashMap<String, Mcp> = std::collections::HashMap::new();
+    for q in &packet.key.questions {
+        if !mcp_clients.contains_key(&q.caller_key) {
+            mcp_clients.insert(q.caller_key.clone(), Mcp::spawn(&rest, &q.caller_key));
+        }
+    }
     let mut verification = crate::verification::VerificationReport::default();
     let mut citation_cache: CitationVerificationCache = std::collections::HashMap::new();
     let mut parity_total = 0usize;
@@ -611,7 +684,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
         let entry = cat_metrics.entry(q.category.clone()).or_insert_with(|| [TierMetrics::new(), TierMetrics::new()]);
         for (ti, tier) in tiers.iter().enumerate() {
             let body = json!({
-                "query": q.query, "as_of": q.as_of, "top_k": q.top_k_or_default(),
+                "query": q.query, "as_of": q.as_of, "top_k": q.top_k_for(&packet.spec),
                 "adaptive": true, "max_tier": tier,
                 "include_abstained_passages": !q.strict,
                 "include_execution_trace": true,
@@ -620,7 +693,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
             let started = Instant::now();
             let (st, raw) = post_raw(&rest, &q.caller_key, "/v1/search", body.clone());
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-            let mcp_raw = mcp.tool_raw("search_context", body.clone());
+            let mcp_raw = mcp_clients.get_mut(&q.caller_key).expect("spawned per key").tool_raw("search_context", body.clone());
             let parsed = match classify_search_pair(st, &raw, &mcp_raw) {
                 SearchPairOutcome::TransportError => {
                     transport_errors += 1;
@@ -638,7 +711,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
                 }
             };
             if let Some(pp) = parsed["passages"].as_array() {
-                verify_citations(&rest, &mut mcp, pp, &mut verification, &mut citation_cache);
+                verify_citations(&rest, &q.caller_key, mcp_clients.get_mut(&q.caller_key).expect("spawned per key"), pp, &mut verification, &mut citation_cache);
             }
             let ids: Vec<String> = parsed["passages"].as_array().map(|pp| pp.iter().filter_map(|p| p["passage_id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
             let status = parsed["status"].as_str().unwrap_or("").to_string();
@@ -697,9 +770,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
             if tier == &"L4" && q.expect == "conflict_surface" {
                 conflict_total += 1;
                 let present = q.conflict_branches.iter().filter(|b| ids.contains(*b)).count();
-                // correct: both branches surface, or neither, or terminal conflict status;
-                // incorrect: exactly one branch silently settled.
-                if present != 1 || status == "conflicting_evidence" {
+                if conflict_surface_correct(present, &status) {
                     conflict_correct += 1;
                 }
                 row["l4_conflict_branches_present"] = json!(present);
@@ -711,7 +782,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
     // ---- Funnel attribution pass (in-process, capture_funnel, L4 only) ----
     let mut funnel_drops: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut funnel_detail: Vec<Value> = Vec::new();
-    let funnel_pass = funnel_attribution_pass(&db, &packet, &mut funnel_drops, &mut funnel_detail);
+    let funnel_pass = funnel_attribution_pass(&db, &packet, &key_projects, &mut funnel_drops, &mut funnel_detail);
 
     drop(server);
 
@@ -827,7 +898,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
 /// In-process funnel attribution for every question with required passages:
 /// replay the L4 adaptive read against the same database with capture_funnel
 /// and classify each required passage's drop stage (PR 1B attribution).
-fn funnel_attribution_pass(db: &std::path::Path, packet: &Packet, drops: &mut std::collections::HashMap<String, usize>, detail: &mut Vec<Value>) -> usize {
+fn funnel_attribution_pass(db: &std::path::Path, packet: &Packet, key_projects: &std::collections::HashMap<String, Vec<String>>, drops: &mut std::collections::HashMap<String, usize>, detail: &mut Vec<Value>) -> usize {
     let store = match mem_core::store::Store::open(db) {
         Ok(s) => s,
         Err(e) => {
@@ -835,15 +906,23 @@ fn funnel_attribution_pass(db: &std::path::Path, packet: &Packet, drops: &mut st
             return 0;
         }
     };
-    let projects = vec!["alpha".to_string()];
     let mut measured = 0usize;
     for q in &packet.key.questions {
+        // The funnel pass evaluates through the caller's own project
+        // visibility exactly like the REST battery — hardcoding one project
+        // would silently measure cross-project evidence the caller can
+        // never see (or miss evidence it can).
+        let projects: Vec<String> = key_projects.get(&q.caller_key).cloned().unwrap_or_default();
+        if projects.is_empty() {
+            eprintln!("  [warn] {} caller key {} has no project mapping — funnel pass skipped", q.id, q.caller_key);
+            continue;
+        }
         let cfg = mem_core::search::RetrievalConfig {
             capture_funnel: true,
             include_abstained_passages: true,
             ..mem_core::search::RetrievalConfig::default()
         };
-        let top_k = q.top_k_or_default();
+        let top_k = q.top_k_for(&packet.spec);
         let out = mem_core::search::adaptive::search_adaptive_with_debug(
             &store, &q.query, &projects, &q.as_of, top_k, &q.scope, &cfg, mem_core::types::ExecutionTier::L4,
         );
@@ -905,4 +984,79 @@ fn funnel_attribution_pass(db: &std::path::Path, packet: &Packet, drops: &mut st
         }));
     }
     measured
+}
+
+// ---------------------------------------------------------------
+// M7 hardening unit tests.
+// ---------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_surface_never_passes_on_zero_branches() {
+        // Zero branches with an ordinary status is retrieval failure, never
+        // correct surfacing — the pre-hardening scorer passed present == 0
+        // because `present != 1` held vacuously.
+        assert!(!conflict_surface_correct(0, "ok"));
+        assert!(!conflict_surface_correct(0, "insufficient_context"));
+        // The terminal conflict status is correct surfacing even with no
+        // branch passages: the engine reports the contradiction itself.
+        assert!(conflict_surface_correct(0, "conflicting_evidence"));
+        // Exactly one branch silently settled — the integrity failure.
+        assert!(!conflict_surface_correct(1, "ok"));
+        assert!(conflict_surface_correct(1, "conflicting_evidence"));
+        // Both branches together — correct regardless of status.
+        assert!(conflict_surface_correct(2, "ok"));
+        assert!(conflict_surface_correct(3, "ok"));
+    }
+
+    fn spec(flat: Option<usize>, per_cat: &[(&str, usize)]) -> ScoringSpec {
+        ScoringSpec {
+            questions_total: 0,
+            categories: std::collections::HashMap::new(),
+            min_l4_recall_evidence: 0.0,
+            negative_leaks_max: 0,
+            abstain_correct_min_fraction: 0.0,
+            conflict_correct_min_fraction: 0.0,
+            temporal_correct_min_fraction: 0.0,
+            adapter_parity_min_fraction: 0.0,
+            citation_integrity_min_fraction: 0.0,
+            top_k: flat,
+            top_k_per_category: per_cat.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+        }
+    }
+
+    fn question(category: &str) -> KeyQuestion {
+        KeyQuestion {
+            id: "q".into(),
+            category: category.into(),
+            query: "q".into(),
+            as_of: "2026-01-01".into(),
+            scope: String::new(),
+            caller_key: "key-alpha".into(),
+            strict: false,
+            expect: "deliver".into(),
+            required_passage_ids: vec![],
+            chain_passage_ids: vec![],
+            forbidden_passage_ids: vec![],
+            conflict_branches: vec![],
+        }
+    }
+
+    #[test]
+    fn top_k_is_spec_driven_never_hardcoded() {
+        // Per-category override wins when the spec documents it.
+        let s = spec(Some(5), &[("hop2_triple", 8), ("hop3_chain_triple", 8)]);
+        assert_eq!(question("hop2_triple").top_k_for(&s), 8);
+        assert_eq!(question("hop3_chain_triple").top_k_for(&s), 8);
+        assert_eq!(question("hop2_single").top_k_for(&s), 5);
+        // Flat spec: every category reads flat — v1's frozen contract, the
+        // deviation documented rather than silently corrected.
+        let flat = spec(Some(5), &[]);
+        assert_eq!(question("hop2_triple").top_k_for(&flat), 5);
+        // Missing top_k falls back to 5 for hand-written partial specs.
+        let partial = spec(None, &[]);
+        assert_eq!(question("hop2_single").top_k_for(&partial), 5);
+    }
 }
