@@ -279,9 +279,7 @@ pub fn load_from_dir(dir: &str) -> Option<LocalQaVerifier> {
             return None;
         }
     }
-    let mut tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
-    tokenizer.with_padding(None);
-    let _ = tokenizer.with_truncation(None);
+    let tokenizer = crate::embed::load_tokenizer_stripped(&format!("{dir}/tokenizer.json"))?;
     let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
         return None;

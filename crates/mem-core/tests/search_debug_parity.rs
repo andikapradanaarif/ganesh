@@ -90,7 +90,14 @@ fn temporal_reserve_is_preserved_across_all_wide_entry_points() {
     missing_local_models();
     let now = mem_core::types::now_iso();
     let parts: Vec<i64> = now[..10].split('-').map(|p| p.parse().unwrap()).collect();
-    let jan_year = if parts[1] > 1 { parts[0] } else { parts[0] - 1 };
+    // Production bare-month resolution (temporal.rs): year = ry whenever
+    // mon <= rm, and january (mon=1) is <= every month — so "in January"
+    // ALWAYS resolves to January of the current calendar year, including
+    // during January itself (the in-progress month counts as the most
+    // recent occurrence). occurred_at drives only the temporal window
+    // filter, not eligibility, so an in-window mid-January date is correct
+    // fixture content even when it sits in the future early in January.
+    let jan_year = parts[0];
     let in_date = format!("{jan_year:04}-01-15");
     let out_date = format!("{jan_year:04}-02-15");
 

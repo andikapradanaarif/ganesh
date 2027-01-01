@@ -1,0 +1,5 @@
+{
+  "weights_file": "model-int8.onnx",
+  "start_output_name": "start_logits",
+  "end_output_name": "end_logits"
+}

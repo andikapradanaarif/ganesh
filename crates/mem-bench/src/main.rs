@@ -70,6 +70,7 @@ mod locomo;
 mod longmemeval;
 mod mcpx;
 mod memorylifecycle;
+mod modelbench;
 mod modelprobe;
 mod multihop_probe;
 mod stale;
@@ -95,6 +96,13 @@ fn main() {
     // models would already be loaded.
     if args.len() >= 2 && args[1] == "fact-scale" {
         std::process::exit(factscale::cli(&args[2..]));
+    }
+    // model-bench MUST dispatch before any requirement enforcement or cascade
+    // installation for the same reason as fact-scale: `--only <role>` promises
+    // total role isolation, and the enforcement/cascade paths populate the
+    // model OnceLocks. Per-role enforcement happens inside the subcommand.
+    if args.len() >= 2 && args[1] == "model-bench" {
+        std::process::exit(modelbench::cli(&args[2..]));
     }
     mem_core::rerank::enforce_requirement("mem-bench");
     mem_core::embed::enforce_requirement("mem-bench");

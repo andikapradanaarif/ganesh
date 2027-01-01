@@ -146,7 +146,13 @@ pub fn load_from_dir(dir: &str) -> Option<LocalEmbedder> {
     {
         manifest.max_seq_len = manifest.max_seq_len.min(cap as usize);
     }
-    let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).ok()?;
+    // Strip any padding/truncation baked into tokenizer.json: candidate
+    // artifacts ship inference-time defaults (e.g. LEAF-IR Fixed(128) padding
+    // + max_length 128 truncation) that would silently truncate long inputs
+    // and pad short ones. Sequence control belongs to encode_text and the
+    // manifest/config caps, mirroring qa_verify.rs. Frozen baseline
+    // tokenizers carry None/None already, so this is bit-identical there.
+    let tokenizer = load_tokenizer_stripped(&format!("{dir}/tokenizer.json"))?;
     let weights = format!("{dir}/{}", manifest.weights_file);
     if !std::path::Path::new(&weights).exists() {
         return None;
@@ -295,6 +301,20 @@ pub(crate) fn truncate_keep_terminator(ids: &mut Vec<i64>, types: &mut Vec<i64>,
             types[cap - 1] = term_type;
         }
     }
+}
+
+/// Load a HF tokenizer.json with any baked-in inference-time padding and
+/// truncation stripped. Candidate artifacts ship defaults (e.g. LEAF-IR
+/// Fixed(128) padding + max_length 128 truncation, ettin max_length 7999)
+/// that would otherwise silently truncate long inputs and pad short ones;
+/// sequence control belongs to the encode paths and the manifest/config
+/// caps. Frozen baseline tokenizers carry None/None already, so this is
+/// bit-identical on the certified baseline.
+pub(crate) fn load_tokenizer_stripped(path: &str) -> Option<Tokenizer> {
+    let mut tokenizer = Tokenizer::from_file(path).ok()?;
+    tokenizer.with_padding(None);
+    let _ = tokenizer.with_truncation(None);
+    Some(tokenizer)
 }
 
 fn encode_text(tok: &Tokenizer, prefix: &str, content: &str, max_words: Option<usize>, max_seq_len: usize) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
@@ -842,6 +862,18 @@ pub fn model_dim() -> usize {
     MODEL.get_or_init(load).as_ref().map(|e| e.dim).unwrap_or(0)
 }
 
+/// Detect whether a `tokenizer.json` carries baked-in preprocessing defaults
+/// (`padding` or `truncation` non-null) that the loader strips. Deserializes
+/// only the two fields of interest; unreadable or malformed JSON is an error
+/// so callers fail closed rather than silently mis-certifying identity.
+pub(crate) fn tokenizer_has_baked_in_defaults(path: &std::path::Path) -> std::io::Result<bool> {
+    let raw = std::fs::read_to_string(path)?;
+    let spec: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let baked = |key: &str| spec.get(key).map(|v| !v.is_null()).unwrap_or(false);
+    Ok(baked("padding") || baked("truncation"))
+}
+
 /// sha256 prefix of the active embedder weights — the model-identity half of
 /// embedding validity. Dimension alone cannot detect a same-dimension model
 /// swap; the hash can. "missing"/empty when unavailable.
@@ -955,6 +987,23 @@ fn local_model_hash_and_weights_digest_with_external(dir: &str, external_files: 
             weights_digest = format!("{:x}", wh.finalize())[..12].to_string();
         } else if crate::model_manifest::stream_sha256_update(&mut h, &path).is_err() {
             return ("error".to_string(), "error".to_string());
+        }
+    }
+    // Preprocessing is part of the behavioral contract: the loader strips
+    // baked-in tokenizer padding/truncation, so a directory whose
+    // tokenizer.json DECLARES such defaults encodes differently than the
+    // artifact claims — and differently than the pre-strip implementation
+    // did. Version that stripping into the identity ONLY when the artifact
+    // carries baked-in defaults; frozen null/null tokenizers add nothing,
+    // keeping the certified baseline hash bit-identical.
+    let tok_path = std::path::Path::new(dir).join("tokenizer.json");
+    if tok_path.is_file() {
+        match tokenizer_has_baked_in_defaults(&tok_path) {
+            Ok(true) => {
+                h.update(b"tokenizer_stripped_v1\0".as_slice());
+            }
+            Ok(false) => {}
+            Err(_) => return ("error".to_string(), "error".to_string()),
         }
     }
     // The effective query prefix is an input-affecting bundle component.
@@ -1126,6 +1175,142 @@ pub fn enforce_requirement(caller: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// E1 regression: candidate tokenizer.json files ship inference-time
+    /// padding/truncation (LEAF-IR: Fixed(128) padding + max_length 128
+    /// truncation). load_tokenizer_stripped must strip both so sequence
+    /// control lives in encode_text and the manifest caps.
+    #[test]
+    fn stripped_tokenizer_defeats_baked_in_padding_and_truncation() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/embedder-model/tokenizer.json");
+        let raw = std::fs::read_to_string(fixture).expect("fixture tokenizer");
+        let mut spec: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+        spec["truncation"] = serde_json::json!({
+            "direction": "Right",
+            "max_length": 128,
+            "strategy": "LongestFirst",
+            "stride": 0
+        });
+        spec["padding"] = serde_json::json!({
+            "strategy": {"Fixed": 128},
+            "direction": "Right",
+            "pad_to_multiple_of": null,
+            "pad_id": 0,
+            "pad_type_id": 0,
+            "pad_token": "[PAD]"
+        });
+        let dir = std::env::temp_dir().join(format!("mem-e1-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_string(&spec).expect("serialize")).expect("write");
+
+        // Control: the artifact as-shipped really is padded+truncated —
+        // without stripping, a 10-word text pads out to exactly 128 tokens
+        // and a 300-word text truncates down to exactly 128 tokens.
+        let baked = super::Tokenizer::from_file(&path).expect("baked tokenizer");
+        let short = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+        let long: String = (0..300).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        assert_eq!(baked.encode(short, true).expect("enc").get_ids().len(), 128, "control: baked artifact pads short input to 128");
+        assert_eq!(baked.encode(long.as_str(), true).expect("enc").get_ids().len(), 128, "control: baked artifact truncates long input to 128");
+
+        // Stripped load: short input stays short, long input survives up to
+        // the encode-path cap rather than the artifact cap.
+        let stripped = super::load_tokenizer_stripped(path.to_str().expect("utf8")).expect("stripped tokenizer");
+        let short_len = stripped.encode(short, true).expect("enc").get_ids().len();
+        assert!(short_len < 30, "short text must not be padded to 128, got {short_len}");
+        let long_len = stripped.encode(long.as_str(), true).expect("enc").get_ids().len();
+        assert!(long_len > 250, "300-word text must not be truncated to 128, got {long_len}");
+
+        // Integration: encode_text over the stripped tokenizer honors the
+        // manifest max_seq_len cap (512 default) rather than the artifact's
+        // baked-in 128.
+        let (ids, types, mask) = super::encode_text(&stripped, "", long.as_str(), None, 512);
+        assert!(ids.len() > 250, "encode_text must retain long input up to max_seq_len, got {}", ids.len());
+        assert_eq!(ids.len(), types.len());
+        assert_eq!(ids.len(), mask.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1: a directory whose tokenizer.json carries baked-in padding or
+    /// truncation MUST hash differently from the identical byte content
+    /// without those defaults — the loader strips them, so the effective
+    /// preprocessing (and thus the vector space) differs from what the
+    /// artifact declares and from what pre-strip code produced. A null/null
+    /// tokenizer adds nothing, preserving frozen baseline identity.
+    fn write_synthetic_model_dir(dir: &std::path::Path, tokenizer_json: &str) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(dir.join("config.json"), br#"{"architectures":["BertModel"]}"#).expect("config");
+        // Minimal valid ONNX ModelProto (empty GraphProto) so the external-data
+        // scanner validates cleanly.
+        std::fs::write(dir.join("model-int8.onnx"), b"\x3a\x00").expect("weights");
+        assert!(dir.join("model-int8.onnx").is_file(), "synthetic weights must actually be written");
+        std::fs::write(dir.join("tokenizer.json"), tokenizer_json).expect("tokenizer");
+    }
+
+    const TOK_NULL: &str = r#"{"padding":null,"truncation":null,"version":"1.0"}"#;
+    const TOK_BAKED: &str = r#"{"padding":{"strategy":{"Fixed":128},"direction":"Right","pad_to_multiple_of":null,"pad_id":0,"pad_type_id":0,"pad_token":"[PAD]"},"truncation":{"direction":"Right","max_length":128,"strategy":"LongestFirst","stride":0},"version":"1.0"}"#;
+
+    #[test]
+    fn tokenizer_has_baked_in_defaults_detection() {
+        let dir = std::env::temp_dir().join(format!("mem-f1-detect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let tok = dir.join("tokenizer.json");
+        std::fs::write(&tok, TOK_NULL).expect("write");
+        assert!(!super::tokenizer_has_baked_in_defaults(&tok).expect("ok"));
+        std::fs::write(&tok, TOK_BAKED).expect("write");
+        assert!(super::tokenizer_has_baked_in_defaults(&tok).expect("ok"));
+        // Only padding baked in still counts.
+        std::fs::write(&tok, r#"{"padding":{"strategy":{"Fixed":128}},"truncation":null}"#).expect("write");
+        assert!(super::tokenizer_has_baked_in_defaults(&tok).expect("ok"));
+        // Only truncation baked in still counts.
+        std::fs::write(&tok, r#"{"padding":null,"truncation":{"max_length":128}}"#).expect("write");
+        assert!(super::tokenizer_has_baked_in_defaults(&tok).expect("ok"));
+        // Malformed JSON fails closed with Err, never a silent false.
+        std::fs::write(&tok, b"not json").expect("write");
+        assert!(super::tokenizer_has_baked_in_defaults(&tok).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baked_in_tokenizer_defaults_change_bundle_hash() {
+        let base = std::env::temp_dir().join(format!("mem-f1-hash-{}", std::process::id()));
+        let dir_null = base.join("null");
+        let dir_baked = base.join("baked");
+        write_synthetic_model_dir(&dir_null, TOK_NULL);
+        write_synthetic_model_dir(&dir_baked, TOK_BAKED);
+        let h_null = super::local_model_hash_for_dir(dir_null.to_str().expect("utf8"));
+        let h_baked = super::local_model_hash_for_dir(dir_baked.to_str().expect("utf8"));
+        assert_ne!(h_null, h_baked, "baked-in preprocessing defaults must change the certified identity");
+        assert_ne!(h_null, "error");
+        assert_ne!(h_baked, "error");
+        // The same baked-in content re-hashed is stable (deterministic).
+        let h_baked2 = super::local_model_hash_for_dir(dir_baked.to_str().expect("utf8"));
+        assert_eq!(h_baked, h_baked2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn malformed_tokenizer_json_fails_hash_closed() {
+        let base = std::env::temp_dir().join(format!("mem-f1-badjson-{}", std::process::id()));
+        write_synthetic_model_dir(&base, "not json");
+        let h = super::local_model_hash_for_dir(base.to_str().expect("utf8"));
+        assert_eq!(h, "error", "unparseable tokenizer.json must fail closed to error identity");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// F1: the frozen certified baseline embedder directory carries a
+    /// null/null tokenizer, so stripping versions nothing into its identity —
+    /// the exact legacy hash survives. Requires the gitignored weights; skips
+    /// in environments (CI checkouts) where they are absent.
+    #[test]
+    fn frozen_baseline_embedder_hash_unchanged() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/embedder-model");
+        if !std::path::Path::new(&format!("{dir}/model-int8.onnx")).is_file() {
+            eprintln!("embedder weights absent in this checkout — skipping exact-hash assertion");
+            return;
+        }
+        assert_eq!(super::local_model_hash_for_dir(dir), "a32df1e962aa", "frozen baseline embedder identity must stay bit-identical");
+    }
+
     use super::truncate_keep_terminator;
     use crate::model_manifest::PoolingMode;
 
@@ -1357,12 +1542,12 @@ mod tests {
         let weights: &[u8] = b"\x3a\x00";
         std::fs::write(format!("{d}/config.json"), b"cfg").unwrap();
         std::fs::write(format!("{d}/model-int8.onnx"), weights).unwrap();
-        std::fs::write(format!("{d}/tokenizer.json"), b"tok").unwrap();
+        std::fs::write(format!("{d}/tokenizer.json"), br#"{"padding":null,"truncation":null}"#).unwrap();
         let legacy = super::local_model_hash_for_dir(d);
         // Exact legacy formula: sha256 over name-framed file bytes, first 12 hex.
         use sha2::Digest;
         let mut h = sha2::Sha256::new();
-        for (name, bytes) in [("config.json", b"cfg".as_slice()), ("model-int8.onnx", weights), ("tokenizer.json", b"tok")] {
+        for (name, bytes) in [("config.json", b"cfg".as_slice()), ("model-int8.onnx", weights), ("tokenizer.json", br#"{"padding":null,"truncation":null}"#.as_slice())] {
             h.update(name.as_bytes());
             h.update(bytes);
         }
