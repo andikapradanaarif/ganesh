@@ -229,24 +229,65 @@ fn assert_vector_table_parity(
         mean_cos >= 0.99,
         "{label}: mean cosine {mean_cos} below 0.99 — distributional corruption even if individual rows pass"
     );
-    eprintln!("{label}: parity verified over {} rows (min cos {min_cos:.5}, mean cos {mean_cos:.5})", migrated.len());
+    println!("{label}: parity verified over {} rows (min cos {min_cos:.5}, mean cos {mean_cos:.5})", migrated.len());
     migrated.len()
 }
 
 /// Resolve the candidate embedder directory: explicit env first, then the
 /// PR 1C default winning-arm location relative to the workspace root.
 fn candidate_dir() -> Result<Option<String>, String> {
-    if let Ok(dir) = std::env::var("MEM_LIVE_MIGRATION_CANDIDATE_DIR") {
-        if std::path::Path::new(&dir).is_dir() {
-            return Ok(Some(dir));
+    let canon = |dir: &str| -> String {
+        std::fs::canonicalize(dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| dir.to_string())
+    };
+    // Repo convention (AGENTS.md): model paths are given relative to the
+    // workspace root, but cargo runs test binaries with the package root as
+    // CWD — so a relative path is resolved against the workspace root when
+    // it does not exist relative to the test CWD.
+    let resolve = |dir: &str| -> Option<String> {
+        if std::path::Path::new(dir).is_dir() {
+            return Some(canon(dir));
         }
-        // An explicit pointer at a nonexistent directory is operator error:
-        // never silently fall back and certify the WRONG candidate.
-        return Err(format!("MEM_LIVE_MIGRATION_CANDIDATE_DIR={dir} is not a directory"));
+        let p = std::path::Path::new(dir);
+        if p.is_relative() {
+            let ws = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+            let joined = std::path::Path::new(ws).join(p);
+            if joined.is_dir() {
+                return Some(canon(&joined.to_string_lossy()));
+            }
+        }
+        None
+    };
+    // 1. Explicit migration-candidate pointer wins. An explicit pointer at a
+    // nonexistent directory is operator error: never silently fall back and
+    // certify the WRONG candidate.
+    if let Ok(dir) = std::env::var("MEM_LIVE_MIGRATION_CANDIDATE_DIR") {
+        if !dir.trim().is_empty() {
+            if let Some(resolved) = resolve(&dir) {
+                return Ok(Some(resolved));
+            }
+            return Err(format!("MEM_LIVE_MIGRATION_CANDIDATE_DIR={dir} is not a directory"));
+        }
     }
+    // 2. A non-baseline MEM_EMBEDDER_MODEL_DIR IS the candidate under test —
+    // the experiment driver sets exactly this variable per arm, so honoring
+    // it here means an arm can never silently certify the leaf-ir-768
+    // default. Pointing it at the certified baseline fixture means "no
+    // candidate", falling through to the default below.
+    if let Ok(dir) = std::env::var("MEM_EMBEDDER_MODEL_DIR") {
+        if !dir.trim().is_empty() {
+            let Some(resolved) = resolve(&dir) else {
+                return Err(format!("MEM_EMBEDDER_MODEL_DIR={dir} is not a directory"));
+            };
+            let baseline = canon(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/embedder-model"));
+            if resolved != baseline {
+                return Ok(Some(resolved));
+            }
+        }
+    }
+    // 3. Neither env var specified a candidate: the local-experiment default.
     let default = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.local/model-candidates/leaf-ir-768");
     if std::path::Path::new(default).is_dir() {
-        return Ok(Some(default.to_string()));
+        return Ok(Some(canon(default)));
     }
     Ok(None)
 }
@@ -502,5 +543,5 @@ fn live_bge_to_candidate_migration_proof() {
             );
         }
     }
-    eprintln!("live migration proof: bge({bge_id}, dim {bge_dim}) -> candidate({cand_id}, dim {cand_dim}) — mismatch protection, rollback, cutover, exact per-row vector parity in both tables, negative controls, exact-id retrieval and dense-only anchor ranking all verified");
+    println!("live migration proof: bge({bge_id}, dim {bge_dim}) -> candidate({cand_id}, dim {cand_dim}) at {cand_dir} — mismatch protection, rollback, cutover, exact per-row vector parity in both tables, negative controls, exact-id retrieval and dense-only anchor ranking all verified");
 }

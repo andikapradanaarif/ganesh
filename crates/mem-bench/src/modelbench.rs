@@ -199,6 +199,45 @@ impl Drop for ProfilingGuard {
     }
 }
 
+
+/// CLI entry point for `mem-bench model-bench` — parses arguments and runs
+/// the benchmark. main() dispatches here BEFORE any global requirement
+/// enforcement or cascade installation so `--only` role isolation is total:
+/// excluded roles are never enforced, never loaded, never even probed.
+pub fn cli(args: &[String]) -> i32 {
+    let mut options = BenchOptions { warmup: 10, reps: 50, out: None, only: None };
+    let mut j = 0;
+    while j < args.len() {
+        match args[j].as_str() {
+            "--warmup" => {
+                let Some(v) = args.get(j + 1) else { eprintln!("--warmup requires a value"); return 2; };
+                let Ok(n) = v.parse::<usize>() else { eprintln!("--warmup must be a non-negative integer"); return 2; };
+                options.warmup = n;
+                j += 2;
+            }
+            "--reps" => {
+                let Some(v) = args.get(j + 1) else { eprintln!("--reps requires a value"); return 2; };
+                let Ok(n) = v.parse::<usize>() else { eprintln!("--reps must be a positive integer"); return 2; };
+                options.reps = n;
+                j += 2;
+            }
+            "--out" => {
+                let Some(v) = args.get(j + 1) else { eprintln!("--out requires a value"); return 2; };
+                options.out = Some(v.clone());
+                j += 2;
+            }
+            "--only" => {
+                let Some(v) = args.get(j + 1) else { eprintln!("--only requires a value"); return 2; };
+                if !matches!(v.as_str(), "embed" | "rerank" | "qa") { eprintln!("--only must be embed|rerank|qa"); return 2; }
+                options.only = Some(v.clone());
+                j += 2;
+            }
+            other => { eprintln!("unknown model-bench argument: {other}"); return 2; }
+        }
+    }
+    run_model_bench(&options)
+}
+
 pub fn run_model_bench(options: &BenchOptions) -> i32 {
     if options.reps == 0 {
         eprintln!("model-bench: --reps must be positive — zero repetitions cannot measure anything");
@@ -211,6 +250,21 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     let want_embed = options.only.as_deref().is_none_or(|o| o == "embed");
     let want_rerank = options.only.as_deref().is_none_or(|o| o == "rerank");
     let want_qa = options.only.as_deref().is_none_or(|o| o == "qa");
+    // Per-role requirement enforcement and cascade installation: model-bench
+    // dispatches BEFORE the global enforcement in main() precisely so these
+    // touch ONLY the selected roles — under --only qa, embedder/reranker
+    // enforcement never runs and the cascade reranker is never installed,
+    // so excluded roles cannot load weights, mutate RSS, or fail the run.
+    if want_embed {
+        mem_core::embed::enforce_requirement("mem-bench");
+    }
+    if want_rerank {
+        mem_core::rerank::enforce_requirement("mem-bench");
+        mem_core::cascade::install_from_env();
+    }
+    if want_qa {
+        mem_core::qa_verify::enforce_requirement("mem-bench");
+    }
     const SKIP: &str = "skipped (filtered by --only)";
     let embedder_status = if want_embed { mem_core::embed::status_summary() } else { SKIP.to_string() };
     let reranker_status = if want_rerank { mem_core::rerank::status_summary() } else { SKIP.to_string() };
@@ -384,7 +438,7 @@ pub fn run_model_bench(options: &BenchOptions) -> i32 {
     if want_qa && !mem_core::qa_verify::available() {
         missing_roles.push("qa");
     }
-    let dim = mem_core::embed::model_dim();
+    let dim = if want_embed { mem_core::embed::model_dim() } else { 0 };
     // Projected RAM for the active embedding dimension at corpus scale: raw
     // FP32 vectors and the SQ8-quantized layout planned for the M5 vector
     // layer — the dimension tradeoff is a first-class promotion input.

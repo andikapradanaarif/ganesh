@@ -1239,7 +1239,10 @@ mod tests {
     fn write_synthetic_model_dir(dir: &std::path::Path, tokenizer_json: &str) {
         std::fs::create_dir_all(dir).expect("mkdir");
         std::fs::write(dir.join("config.json"), br#"{"architectures":["BertModel"]}"#).expect("config");
-        // Minimal valid ONNX ModelProto (empty GraphProto) so the external-data\n        // scanner validates cleanly.\n        std::fs::write(dir.join("model-int8.onnx"), b"\x3a\x00").expect("weights");
+        // Minimal valid ONNX ModelProto (empty GraphProto) so the external-data
+        // scanner validates cleanly.
+        std::fs::write(dir.join("model-int8.onnx"), b"\x3a\x00").expect("weights");
+        assert!(dir.join("model-int8.onnx").is_file(), "synthetic weights must actually be written");
         std::fs::write(dir.join("tokenizer.json"), tokenizer_json).expect("tokenizer");
     }
 

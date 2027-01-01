@@ -110,6 +110,19 @@ this pass, each traceable to a concrete change:
   measurements), fact-merge geometry uses production-accurate CLS pooling
   for bge (§3.2), and the §3.1 intent-accuracy prose matches its table.
 
+*Fourth-pass revision (R1–R6):* a further review round corrected harness
+defects without changing any verdict — the driver's migration step now
+propagates the exact per-arm candidate (previously every arm silently
+certified the leaf-ir-768 default) and verifies the proof line carries the
+resolved directory/hash/dim; `model-bench --only` isolation is now total
+(excluded roles are never even probed — §9.2a RSS re-measured on the fixed
+binary); the F1 upgrade regression test now holds every artifact byte
+constant and replicates the exact pre-H1 legacy hash, so it fails if the
+preprocessing identity tag is ever removed; and §7.1 now records the
+paired question-level cat5 decision transitions (R4) — identical aggregate
+buckets had concealed real decision churn, including a newly confident
+incorrect response in BOTH retrieval modes.
+
 ## 1. Candidate acquisition & provenance
 
 | Candidate | Upstream | Pinned commit | Role |
@@ -591,8 +604,8 @@ parity is **spearman 0.9286** (sign agreement 1.00, max abs margin diff
 explicit numeric parity gate for the QA role" was incorrect — the gate
 exists and the candidate fails it.
 
-Artifact size: candidate 41.4 MB vs baseline 33.8 MB — and 36–87% slower
-per verification call (§9.3).
+Artifact size: candidate 41.4 MB vs baseline 33.8 MB — and a median +49…+131%
+slower per verification call depending on workload (§9.3).
 
 ## 7. Track 4 — Conversational retrieval & multi-hop probe
 
@@ -619,12 +632,45 @@ the evidence an abstention-correct answer needs — and it regresses slightly
 (53/71 → 52/71). The *abstention outcome* itself is identical in both arms:
 `correct` 52/71, `strict_insufficient` 18/71, `confident_leak` 19/71 —
 because cat5 answers are produced by the acceptance layer over whatever
-retrieval delivers, and on this fixture the retrieval difference does not
-cross any acceptance boundary. The baseline's **19/71 confident-leak count
+retrieval delivers. The baseline's **19/71 confident-leak count
 is a pre-existing quality problem in the frozen pipeline, not a regression**
 — it is recorded here as an explicit future quality roadmap input
 (nearly 27% of abstention questions leak a confident wrong answer even
 under the certified baseline).
+
+**Identical aggregate totals mask real decision churn (fourth-pass
+correction, R4).** The paired question-level comparison tells a different
+story than the identical 52/18/19 buckets: individual questions DO cross
+acceptance boundaries in both directions. Exact cat5 decision transitions,
+paired per question between the bge and leaf768 arms:
+
+*legacy mode — 4/71 changed decisions:*
+
+| question (conversation) | bge-small | leaf-ir-768 | classification |
+| --- | --- | --- | --- |
+| What kind of counseling workshop did Melanie attend recently? (conv-26) | uncertain | strict insufficient | uncertain → strict_insufficient (correct → correct) |
+| What kind of place does Melanie want to create for people? (conv-26) | **supported** | uncertain | confident leak → correct (**recovered leak**) |
+| How is Jon's store doing? (conv-30) | uncertain | **supported** | uncertain → confident (**newly confident incorrect — a fresh leak**) |
+| What does Jon's tattoo symbolize? (conv-30) | strict insufficient | uncertain | strict_insufficient → uncertain (correct → correct) |
+
+*adaptive mode — 6/71 changed decisions:* the same four, plus two further
+`supported → uncertain` recoveries (How did Caroline feel while watching
+the meteor shower? and What motivated Melanie to pursue counseling?, both
+conv-26). Adaptive-mode leak buckets move 20/33/18 → 18/35/18 — slightly
+more conservative under leaf768 — yet the **newly confident incorrect
+response on "How is Jon's store doing?" appears in BOTH modes**: a
+question the baseline answers only uncertainly, leaf768 answers with full
+`supported` confidence — precisely the regression class promotion gates
+exist to catch, and invisible in aggregate totals because the leak count
+stays 19 in both arms while the *composition* of the leaks churns.
+
+**Discipline note for future promotion gates:** aggregate recall/abstention
+totals are necessary but never sufficient. Every future model comparison
+must report paired question-level decision transitions — newly confident
+incorrect, recovered confident incorrect, lost correct, newly correct, and
+changed abstention decisions — because identity of buckets can conceal
+churn in exactly the failure classes (confident wrong answers) the gates
+exist to prevent.
 
 **The sem-xfer probe gain does NOT generalize to conversational retrieval —
 it reverses.** leaf-ir-768 loses 4 multi-hop hits (−24% of baseline's
@@ -729,18 +775,19 @@ timing differences are therefore pure noise and only the leaf-vs-bge
 
 | workload | bge-small | leaf-ir-768 | leaf-ir-384 | leaf-ir-256 |
 | --- | --- | --- | --- | --- |
-| query single | 2.93/2.98 | **1.66/1.84** | 2.45/2.83 | 3.89/5.07 |
-| doc batch w1 short | 5.17/5.82 | **2.24/3.45** | 3.25/3.53 | 5.20/6.76 |
-| doc batch w1 long | 48.86/49.23 | **26.93/28.84** | 31.17/33.52 | 47.01/53.93 |
-| doc batch w16 short | 51.53/57.51 | **29.99/32.52** | 38.05/40.01 | 57.18/60.62 |
-| doc batch w16 long | 1156.33/1217.98 | **491.94/618.16** | 598.89/710.60 | 750.99/785.38 |
-| doc batch w32 short | 140.54/162.58 | **72.08/72.87** | 103.12/110.74 | 171.22/179.71 |
-| doc batch w32 long | 2430.85/2568.63 | **1005.92/1089.21** | 1479.91/1737.74 | 1308.51/1421.26 |
+| query single | 4.20/4.67 | **1.66/1.83** | 2.80/3.43 | 1.75/2.22 |
+| doc batch w1 short | 6.39/7.49 | **2.15/2.28** | 4.29/13.45 | 2.72/3.36 |
+| doc batch w1 long | 58.64/91.36 | **26.22/31.26** | 35.53/42.21 | 36.96/38.79 |
+| doc batch w16 short | 71.49/159.19 | **30.73/38.32** | 47.63/91.29 | 30.79/35.41 |
+| doc batch w16 long | 1395.98/1498.26 | **518.93/588.86** | 486.80/564.14 | 525.62/587.07 |
+| doc batch w32 short | 139.92/152.74 | **71.39/75.55** | 71.26/77.49 | 81.68/138.79 |
+| doc batch w32 long | 2446.96/3144.17 | **1116.13/1340.46** | 1028.53/1295.76 | 1120.03/1504.80 |
 
 Corrected latency story: LEAF-IR is faster than bge-small on every embedder
-workload — the leaf768/bge p50 ratio ranges **1.72–2.42×** — because it is
-genuinely the smaller transformer (6 layers vs 12 at the same 384 hidden
-width), and both models now encode at true sequence lengths. The first-pass
+workload — the leaf768/bge p50 ratio ranges **1.96–2.98×** in this
+measurement — because it is genuinely the smaller transformer (6 layers vs
+12 at the same 384 hidden width), and both models now encode at true
+sequence lengths. The first-pass
 numbers were doubly distorted: baked `Fixed(128)` padding inflated every
 short input to a 128-token encode while baked truncation capped every long
 document at 128 tokens. The identical-graph cross-arm spread in the table
@@ -768,41 +815,56 @@ arms that would have saved memory are disqualified (§4.3).
 ### 9.2a Measured process peak RSS (apples-to-apples, truly role-isolated)
 
 Per-process `peak_rss_kib` of the benchmark process, measured with the
-corrected F6 harness — `--only embed` never initializes the reranker/QA
-sessions and `--only qa` never initializes the embedder/reranker, so these
-are genuine single-role footprints (KiB exactly as measured):
+R3-fixed harness — `--only embed` never initializes the reranker/QA
+sessions and `--only qa` never initializes the embedder/reranker (the
+subcommand now dispatches before any global enforcement, enforcement and
+cascade installation are per-selected-role, and `model_dim()` is never
+touched for filtered-out embedders), so these are genuine single-role
+footprints (KiB exactly as measured):
 
 | configuration | peak_rss_kib | approx MiB |
 | --- | --- | --- |
-| embed-only bge-small (baseline) | 1,477,280 | 1443 |
-| embed-only leaf-ir-768 | 1,034,360 | 1010 |
-| embed-only leaf-ir-384 | 1,033,852 | 1010 |
-| embed-only leaf-ir-256 | 1,034,364 | 1010 |
-| qa-only baseline QA | 179,540 | 175 |
-| qa-only squad2-qa candidate | 244,664 | 239 |
+| embed-only bge-small (baseline) | 1,478,068 | 1443 |
+| embed-only leaf-ir-768 | 1,033,992 | 1010 |
+| embed-only leaf-ir-384 | 1,034,352 | 1010 |
+| embed-only leaf-ir-256 | 1,034,904 | 1010 |
+| qa-only baseline QA | 107,676 | 105 |
+| qa-only squad2-qa candidate | 144,732 | 141 |
 
 (The second pass's RSS table measured with the unfixed harness, which
 eagerly initialized every role in every run — those numbers were not
 role-isolated and are superseded. The full-stack baseline row is dropped
 for the same reason; it can be regenerated with the fixed harness when M5
-certification runs.) The embed-only RSS delta favors LEAF-IR (smaller ONNX
-graph + arena) but is harness-dominated and constant-factor; the scaling
-term that matters at M5 corpus sizes is the per-vector table in §9.2, where
-leaf-ir-768 doubles memory. The QA candidate carries a **+64 MiB** process
-footprint penalty.
+certification runs. Fourth-pass note: even the third-pass QA rows were
+contaminated — `model_dim()` initialized the embedder unconditionally in
+every `--only qa` run, inflating both rows by the embedder's footprint;
+the table above is re-measured on the R3-fixed binary where excluded roles
+are never even probed. Peak RSS for the small-footprint QA processes is
+itself noisy across repeated runs — baseline 107,676–122,184 KiB,
+candidate 144,732–176,056 KiB over three replications — so the footprint
+penalty is honestly a range, **+29 to +64 MiB**, not a point figure.) The
+embed-only RSS delta favors LEAF-IR (smaller ONNX graph + arena) but is
+harness-dominated and constant-factor; the scaling term that matters at M5
+corpus sizes is the per-vector table in §9.2, where leaf-ir-768 doubles
+memory.
 
 ### 9.3 QA verifier (p50/p95 ms)
 
-| workload | baseline MiniLM | squad2-qa candidate | slowdown |
+| workload | baseline MiniLM | squad2-qa candidate | slowdown (median of 3 runs) |
 | --- | --- | --- | --- |
-| single short | **12.04/14.24** | 16.39/16.67 | +36% |
-| single long | **134.30/137.85** | 238.44/291.50 | +77% |
-| top3 short | **36.81/40.86** | 51.92/55.12 | +41% |
-| top3 long | **393.46/558.07** | 736.28/859.05 | +87% |
+| single short | **6.75/7.83** | 10.28/10.71 | +52% (range +33…+72%) |
+| single long | **106.37/202.04** | 232.45/368.18 | +119% (range +79…+123%) |
+| top3 short | **25.97/28.31** | 38.73/39.73 | +49% (range +47…+119%) |
+| top3 long | **337.87/653.11** | 781.13/1113.54 | +131% (range +128…+158%) |
 
-The candidate is uniformly slower — **+36% to +87%** depending on workload
-(third-pass arithmetic correction: the second pass's "25–75%" range was
-wrong) — consistent with its larger artifact and the REJECT verdict.
+The candidate is uniformly slower in every replication — median slowdowns
+**+49% to +131%** depending on workload, with the full replicated range
++33% to +158% (fourth-pass correction: the third pass's single-run "+36% to
++87%" understated the long-window penalty; these workloads are noisy at
+reps=10, so medians and ranges across three quiet-machine replications are
+reported rather than a single run's point figures) — consistent with its
+larger artifact and the REJECT verdict. Table values are the exact p50/p95 measurements
+of whichever replication produced the median ratio for that workload.
 
 ### 9.4 Reranker baseline reference (unchanged in all configurations)
 
@@ -815,7 +877,8 @@ the parallel-worker design operating as intended. Full table in
 
 Latency never alters a verdict here: the embedder decision is sealed by
 quality gates before latency is weighed. The refreshed directional
-measurement favors LEAF-IR (~1.7–2.4× faster encoding across workloads — a
+measurement favors LEAF-IR (~2.0–3.0× faster encoding across workloads in the
+final isolated measurement — a
 genuine architectural win, since 6 layers beat 12 at equal width) — and it
 changes nothing, because the parity discipline and gates 1 and 3 fail
 first. The 2× per-vector RAM of the only dimension-complete arm reinforces
@@ -891,7 +954,8 @@ framing understated three independent failures, each sufficient:
    (`PARITY-FAILED` per the enforced `PARITY_GATES`, §2.3) — the margin
    compression is the direct mechanism of the b04/b07 regression.
 3. **Cost regression with zero compensating gain**: 41.4 MB vs 33.8 MB,
-   +45 MiB process peak RSS, and 36–87% slower per verification call (§9.3)
+   +29…+64 MiB process peak RSS across replications, and a median
+   +49…+131% slower per verification call depending on workload (§9.3)
    while offering zero measured quality improvement anywhere.
 
 Baseline deepset/minilm-uncased-squad2 retained.

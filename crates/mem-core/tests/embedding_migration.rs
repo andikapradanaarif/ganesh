@@ -864,37 +864,64 @@ fn g2_interrupted_migration_empty_store_reconciles_and_accepts_active_model() {
 }
 
 
-/// F1 upgrade regression: an artifact directory whose tokenizer.json gains
-/// baked-in padding/truncation (the post-strip preprocessing contract) MUST
-/// invalidate pre-strip watermarks, and the sanctioned migration path must
-/// re-embed BOTH the passage and durable-fact embedding tables into the new
-/// certified identity — bit-matching a store born under the new identity.
+/// F1 upgrade regression: an artifact directory whose tokenizer.json CARRIES
+/// baked-in padding/truncation — byte-for-byte unchanged across the software
+/// upgrade — MUST invalidate watermarks written by pre-H1 code (which hashed
+/// the bundle WITHOUT the tokenizer_stripped_v1 preprocessing tag), and the
+/// sanctioned migration path must re-embed BOTH the passage and durable-fact
+/// embedding tables into the new certified identity — bit-matching a store
+/// born under the new identity.
 ///
-/// The watermarks here are REAL bundle hashes computed by
-/// `embed::local_model_hash_for_dir` over synthetic artifact dirs, so the
-/// test exercises the exact production identity computation; mock embedders
-/// keyed to those hashes stand in for the ONNX inference side (own test
-/// process, so overrides never race).
+/// Every artifact byte is written ONCE and never mutated: the only thing
+/// that changes is the software's identity computation. The pre-H1 legacy
+/// hash is replicated byte-exactly in the test (filename-framed SHA-256 over
+/// config.json, model-int8.onnx, tokenizer.json — no preprocessing tag), so
+/// the assertion `h_current != h_legacy_pre_h1` FAILS if the H1 versioning
+/// tag is ever removed from production code. Mock embedders keyed to those
+/// hashes stand in for the ONNX inference side (own test process, so
+/// overrides never race).
 #[test]
 fn f1_tokenizer_strip_upgrade_invalidates_and_migrates_both_tables() {
     let _lock = test_lock();
     let dir = tempfile::tempdir().unwrap();
 
-    // --- 1. Synthetic artifact dir, null/null tokenizer (pre-upgrade state) ---
+    // --- 1. Synthetic artifact dir, written ONCE and never mutated: baked-in
+    // padding/truncation exactly as real-world LEAF-IR-style exports ship ---
     let model_dir = dir.path().join("model");
     std::fs::create_dir_all(&model_dir).unwrap();
     std::fs::write(model_dir.join("config.json"), br#"{"architectures":["BertModel"]}"#).unwrap();
     std::fs::write(model_dir.join("model-int8.onnx"), b"\x3a\x00").unwrap();
     std::fs::write(
         model_dir.join("tokenizer.json"),
-        r#"{"padding":null,"truncation":null,"version":"1.0"}"#,
+        r#"{"padding":{"strategy":{"Fixed":128},"direction":"Right","pad_to_multiple_of":null,"pad_id":0,"pad_type_id":0,"pad_token":"[PAD]"},"truncation":{"direction":"Right","max_length":128,"strategy":"LongestFirst","stride":0},"version":"1.0"}"#,
     )
     .unwrap();
-    let h_old = mem_core::embed::local_model_hash_for_dir(model_dir.to_str().unwrap());
-    assert_ne!(h_old, "error");
-    assert_ne!(h_old, "missing");
 
-    // --- 2. Populate a store certified under the pre-upgrade identity ---
+    // --- 2. Replicate the exact pre-H1 legacy bundle hash: filename-framed
+    // SHA-256 over [config.json, model-int8.onnx, tokenizer.json], no
+    // preprocessing tag. This is what the store was watermarked with before
+    // the upgrade, over THESE EXACT BYTES. ---
+    let h_legacy_pre_h1 = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        for name in ["config.json", "model-int8.onnx", "tokenizer.json"] {
+            h.update(name.as_bytes());
+            h.update(std::fs::read(model_dir.join(name)).unwrap());
+        }
+        format!("{:x}", h.finalize())[..12].to_string()
+    };
+    let h_old = h_legacy_pre_h1;
+
+    // --- 3. The SAME untouched directory under post-H1 production code ---
+    let h_new = mem_core::embed::local_model_hash_for_dir(model_dir.to_str().unwrap());
+    assert_ne!(h_new, "error");
+    assert_ne!(h_new, "missing");
+    assert_ne!(
+        h_old, h_new,
+        "post-H1 identity must differ from the pre-H1 legacy hash over identical bytes — if this fails, the tokenizer_stripped_v1 versioning tag was removed or neutered"
+    );
+
+    // --- 4. Populate a store certified under the PRE-H1 legacy identity ---
     let db = dir.path().join("upgrade.db");
     let mock_old = MockEmbedder::new(&h_old, 3, 1);
     mem_core::models::install_embedder(mock_old.clone());
@@ -909,19 +936,8 @@ fn f1_tokenizer_strip_upgrade_invalidates_and_migrates_both_tables() {
         assert_eq!(embedding_row_count(&store), 12);
     }
 
-    // --- 3. Upgrade: tokenizer.json gains baked-in padding/truncation ---
-    std::fs::write(
-        model_dir.join("tokenizer.json"),
-        r#"{"padding":{"strategy":{"Fixed":128},"direction":"Right","pad_to_multiple_of":null,"pad_id":0,"pad_type_id":0,"pad_token":"[PAD]"},"truncation":{"direction":"Right","max_length":128,"strategy":"LongestFirst","stride":0},"version":"1.0"}"#,
-    )
-    .unwrap();
-    let h_new = mem_core::embed::local_model_hash_for_dir(model_dir.to_str().unwrap());
-    assert_ne!(
-        h_old, h_new,
-        "baked-in preprocessing defaults must invalidate the pre-strip identity"
-    );
-
-    // --- 4. Reopen under the upgraded identity: mismatch + refusal ---
+    // --- 5. Reopen under the upgraded SOFTWARE identity (artifact bytes
+    // untouched — only the identity computation changed) ---
     // A different seed models the genuinely different vector space the
     // stripped preprocessing produces.
     let mock_new = MockEmbedder::new(&h_new, 3, 2);
@@ -942,7 +958,7 @@ fn f1_tokenizer_strip_upgrade_invalidates_and_migrates_both_tables() {
             "rebuild/read paths must refuse to certify or serve stale pre-upgrade vectors"
         );
 
-        // --- 5. Sanctioned migration re-embeds BOTH tables ---
+        // --- 6. Sanctioned migration re-embeds BOTH tables ---
         let report = store.migrate_embeddings().unwrap();
         assert!(report.cutover_completed);
         assert_eq!(report.target_model, h_new);
@@ -961,7 +977,7 @@ fn f1_tokenizer_strip_upgrade_invalidates_and_migrates_both_tables() {
         );
     }
 
-    // --- 6. Fresh-import parity: a store born under the upgraded identity
+    // --- 7. Fresh-import parity: a store born under the upgraded identity
     // must be bit-identical in BOTH embedding tables ---
     let db_ref = dir.path().join("reference.db");
     let mock_ref = MockEmbedder::new(&h_new, 3, 2);

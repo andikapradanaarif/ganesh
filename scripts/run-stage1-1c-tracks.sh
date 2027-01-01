@@ -27,10 +27,10 @@
 # successful measurement.
 
 set -u
-OUT=.local/stage1-1c-results
+OUT="${MEM_TRACKS_OUT:-.local/stage1-1c-results}"
 mkdir -p "$OUT"
 export MEM_REQUIRE_EMBEDDER=1 MEM_REQUIRE_RERANKER=1 MEM_REQUIRE_QA_VERIFIER=1
-BENCH=target/release/mem-bench
+BENCH="${MEM_TRACKS_BENCH:-target/release/mem-bench}"
 
 # Certified-baseline isolation: clear inherited model overrides BEFORE any
 # phase applies its own arguments, so passing "" deterministically selects
@@ -212,9 +212,48 @@ case "$phase" in
   run_expect 0 "$OUT/memorylifecycle-$label.json" "memorylifecycle-$label" "$OUT/memorylifecycle-$label.stdout" "$OUT/memorylifecycle-$label.err" -- \
       $BENCH memory-lifecycle --out "$OUT/memorylifecycle-$label.json"
     # real-model migration proof — REQUIRED here: a missing candidate fails
-    # loudly instead of silently skipping.
-  run_expect 0 "$OUT/migration-$label.stdout" "migration-$label" "$OUT/migration-$label.stdout" &1 -- \
-      env MEM_REQUIRE_LIVE_MIGRATION=1 cargo test --release -p mem-core --test embedding_migration_live
+    # loudly instead of silently skipping. The candidate resolves explicitly:
+    # MEM_LIVE_MIGRATION_CANDIDATE_DIR wins, then a non-baseline
+    # MEM_EMBEDDER_MODEL_DIR — NEVER a silent fallthrough to leaf-ir-768,
+    # which would certify the wrong model under the wrong label.
+    mig_cand_dir=""
+    if [ -n "${MEM_LIVE_MIGRATION_CANDIDATE_DIR:-}" ]; then
+      if [ -d "${MEM_LIVE_MIGRATION_CANDIDATE_DIR}" ]; then
+        mig_cand_dir="$(cd "${MEM_LIVE_MIGRATION_CANDIDATE_DIR}" && pwd -P)"
+      else
+        echo "migration-$label: MEM_LIVE_MIGRATION_CANDIDATE_DIR=${MEM_LIVE_MIGRATION_CANDIDATE_DIR} is not a directory" >&2
+        FAILURES=$((FAILURES+1))
+      fi
+    elif [ -n "${MEM_EMBEDDER_MODEL_DIR:-}" ]; then
+      baseline_canon="$(cd fixtures/embedder-model && pwd -P)"
+      if [ -d "${MEM_EMBEDDER_MODEL_DIR}" ]; then
+        cand_canon="$(cd "${MEM_EMBEDDER_MODEL_DIR}" && pwd -P)"
+        if [ "$cand_canon" != "$baseline_canon" ]; then
+          mig_cand_dir="$cand_canon"
+        fi
+      else
+        echo "migration-$label: MEM_EMBEDDER_MODEL_DIR=${MEM_EMBEDDER_MODEL_DIR} is not a directory" >&2
+        FAILURES=$((FAILURES+1))
+      fi
+    fi
+    if [ -z "$mig_cand_dir" ] && [ -z "${MEM_LIVE_MIGRATION_CANDIDATE_DIR:-}" ]; then
+      echo "migration-$label: no migration candidate resolved — set MEM_LIVE_MIGRATION_CANDIDATE_DIR or a non-baseline MEM_EMBEDDER_MODEL_DIR; refusing to silently certify the leaf-ir-768 default" >&2
+      FAILURES=$((FAILURES+1))
+    fi
+    if [ -n "$mig_cand_dir" ]; then
+      run_expect 0 "$OUT/migration-$label.stdout" "migration-$label" "$OUT/migration-$label.stdout" "$OUT/migration-$label.err" -- \
+        env MEM_REQUIRE_LIVE_MIGRATION=1 MEM_LIVE_MIGRATION_CANDIDATE_DIR="$mig_cand_dir" \
+        cargo test --release -p mem-core --test embedding_migration_live -- --nocapture
+      if [ -s "$OUT/migration-$label.stdout" ]; then
+        if ! grep -q "live migration proof:" "$OUT/migration-$label.stdout"; then
+          echo "migration-$label: stdout artifact missing the live migration proof line — certification never happened" >&2
+          FAILURES=$((FAILURES+1))
+        elif ! grep -qF -- "$mig_cand_dir" "$OUT/migration-$label.stdout"; then
+          echo "migration-$label: stdout proof line does not carry the resolved candidate dir $mig_cand_dir — wrong model certified" >&2
+          FAILURES=$((FAILURES+1))
+        fi
+      fi
+    fi
     ;;
   bench)
     label="$1"; shift
