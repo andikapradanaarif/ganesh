@@ -1,0 +1,37 @@
+{
+ "version": "multihop-scoring.v1",
+ "questions_total": 311,
+ "categories": {
+  "hop2_single": 60,
+  "hop2_paired": 40,
+  "hop2_triple": 20,
+  "hop3_chain": 25,
+  "hop3_chain_triple": 20,
+  "temporal_link": 26,
+  "temporal_target": 20,
+  "conflict_hop1": 15,
+  "conflict_hop2": 15,
+  "missing_intermediate": 30,
+  "adversarial_revoked": 6,
+  "adversarial_foreign": 6,
+  "adversarial_scope": 6,
+  "adversarial_future": 6,
+  "adversarial_conjunctive": 6,
+  "adversarial_hub": 10
+ },
+ "top_k": 5,
+ "top_k_per_category": {
+  "hop2_triple": 8,
+  "hop3_chain_triple": 8
+ },
+ "top_k_note": "honest per-category sizing: single/paired categories read at top_k 5; triple categories require 3 direct groundings plus 3 terminal bridges \u2014 six passages cannot fit top_k 5 \u2014 and read at top_k 8. The runner keys per-category sizing off the category label exactly as documented here.",
+ "provider_calls_max": 0,
+ "min_l4_recall_evidence": 0.9,
+ "negative_leaks_max": 0,
+ "abstain_correct_min_fraction": 0.9,
+ "conflict_correct_min_fraction": 0.9,
+ "temporal_correct_min_fraction": 0.9,
+ "adapter_parity_min_fraction": 1.0,
+ "citation_integrity_min_fraction": 1.0,
+ "note": "min_l4_recall_evidence applies per positive category (hop2_single, hop2_paired, hop2_triple, hop3_chain, hop3_chain_triple, adversarial_hub); temporal categories additionally require exact required/forbidden correctness at each as_of"
+}
