@@ -72,6 +72,7 @@ mod mcpx;
 mod memorylifecycle;
 mod modelbench;
 mod modelprobe;
+mod multihop_eval;
 mod multihop_probe;
 mod stale;
 mod verification;
@@ -144,6 +145,28 @@ fn main() {
             }
         }
         std::process::exit(multihop_probe::run_multihop_probe(out.as_deref()));
+    }
+    if args.len() >= 2 && args[1] == "multihop-eval" {
+        // mem-bench multihop-eval --packet fixtures/multihop-v1 [--config compact|default]
+        //   [--out report.json] [--validate-only] — frozen packet evaluation.
+        let mut packet: Option<String> = None;
+        let mut config = "default".to_string();
+        let mut out: Option<String> = None;
+        let mut validate_only = false;
+        let mut funnel_only = false;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--packet" => { packet = args.get(j + 1).cloned(); j += 2; }
+                "--config" => { config = args.get(j + 1).cloned().unwrap_or_else(|| "default".into()); j += 2; }
+                "--out" => { out = args.get(j + 1).cloned(); j += 2; }
+                "--validate-only" => { validate_only = true; j += 1; }
+                "--funnel-only" => { funnel_only = true; j += 1; }
+                other => { eprintln!("unknown multihop-eval argument: {other}"); std::process::exit(2); }
+            }
+        }
+        let Some(packet) = packet else { eprintln!("multihop-eval requires --packet <dir>"); std::process::exit(2); };
+        std::process::exit(multihop_eval::run_multihop_eval(&packet, &config, out.as_deref(), validate_only, funnel_only));
     }
     if args.len() >= 2 && args[1] == "stale" {
         let mut out: Option<String> = None;

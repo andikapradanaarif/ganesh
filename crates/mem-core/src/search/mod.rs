@@ -13,6 +13,7 @@ pub mod completeness;
 mod select_date;
 mod select_finish;
 mod select_hits;
+mod select_state;
 mod conflict;
 #[cfg(test)]
 mod tests;
@@ -75,12 +76,6 @@ pub struct RetrievalConfig {
     /// observable. Read once from MEM_EXPANDED_POOL_FLOOR at construction.
     pub expanded_pool_floor: usize,
     pub capture_funnel: bool,
-}
-
-
-struct Candidate {
-    passage_id: String,
-    score: f64,
 }
 
 
@@ -221,7 +216,7 @@ pub fn capped_snapshot_evaluation(
         let (resp, debug) = evaluate_with_debug(view, query, as_of, cfg);
         (resp, !debug.rerank_scores.is_empty())
     } else {
-        let (mut resp, _dbg) = evaluate_inner(view, query, "", cfg, as_of, true, None);
+        let (mut resp, _dbg) = evaluate_inner(view, query, "", cfg, as_of, true, None, None);
         resp.effective_time = as_of.to_string();
         (resp, false)
     };

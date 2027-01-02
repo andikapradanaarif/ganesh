@@ -1,0 +1,7039 @@
+{
+ "version": "multihop-v2-key.1",
+ "as_of_default": "2026-01-10",
+ "questions": [
+  {
+   "id": "h2s-001",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Abernathy performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-00-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-00-d#p1",
+    "r-c1-00-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-002",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Blackwood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-01-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-01-d#p1",
+    "r-c1-01-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-003",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Chesney performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-02-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-02-d#p1",
+    "r-c1-02-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-004",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Drummond plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-03-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-03-d#p1",
+    "r-c1-03-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-005",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Everhart performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-04-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-04-d#p1",
+    "r-c1-04-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-006",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Foxworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-05-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-05-d#p1",
+    "r-c1-05-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-007",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Grimshaw performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-06-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-06-d#p1",
+    "r-c1-06-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-008",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Hetherington plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-07-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-07-d#p1",
+    "r-c1-07-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-009",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Isleworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-08-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-08-d#p1",
+    "r-c1-08-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-010",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Janklow plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-09-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-09-d#p1",
+    "r-c1-09-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-011",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Kestrel performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-10-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-10-d#p1",
+    "r-c1-10-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-012",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Livermore plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-11-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-11-d#p1",
+    "r-c1-11-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-013",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Millington performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-12-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-12-d#p1",
+    "r-c1-12-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-014",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Nethercott plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-13-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-13-d#p1",
+    "r-c1-13-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-015",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Osgood performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-14-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-14-d#p1",
+    "r-c1-14-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-016",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Puckett plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-15-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-15-d#p1",
+    "r-c1-15-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-017",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Ravensworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-16-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-16-d#p1",
+    "r-c1-16-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-018",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Satterfield plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-17-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-17-d#p1",
+    "r-c1-17-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-019",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Tillinghast performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-18-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-18-d#p1",
+    "r-c1-18-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-020",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Underwood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-19-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-19-d#p1",
+    "r-c1-19-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-021",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Villiers performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-20-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-20-d#p1",
+    "r-c1-20-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-022",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Weatherby plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-21-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-21-d#p1",
+    "r-c1-21-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-023",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Yoxall performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-22-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-22-d#p1",
+    "r-c1-22-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-025",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Boulanger performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-24-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-24-d#p1",
+    "r-c1-24-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-026",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Castellan plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-25-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-25-d#p1",
+    "r-c1-25-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-028",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Ellsworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-27-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-27-d#p1",
+    "r-c1-27-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-029",
+   "category": "hop2_single",
+   "query": "What prize did the group that Ambrose Fontaine performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-28-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-28-d#p1",
+    "r-c1-28-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-030",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Ambrose Gottlieb plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-29-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-29-d#p1",
+    "r-c1-29-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-031",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Abernathy performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-30-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-30-d#p1",
+    "r-c1-30-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-032",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Blackwood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-31-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-31-d#p1",
+    "r-c1-31-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-033",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Chesney performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-32-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-32-d#p1",
+    "r-c1-32-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-034",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Drummond plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-33-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-33-d#p1",
+    "r-c1-33-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-035",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Everhart performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-34-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-34-d#p1",
+    "r-c1-34-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-036",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Foxworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-35-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-35-d#p1",
+    "r-c1-35-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-037",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Grimshaw performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-36-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-36-d#p1",
+    "r-c1-36-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-038",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Hetherington plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-37-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-37-d#p1",
+    "r-c1-37-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-039",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Isleworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-38-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-38-d#p1",
+    "r-c1-38-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-040",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Janklow plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-39-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-39-d#p1",
+    "r-c1-39-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-041",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Kestrel performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-40-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-40-d#p1",
+    "r-c1-40-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-042",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Livermore plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-41-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-41-d#p1",
+    "r-c1-41-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-043",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Millington performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-42-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-42-d#p1",
+    "r-c1-42-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-044",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Nethercott plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-43-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-43-d#p1",
+    "r-c1-43-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-045",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Osgood performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-44-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-44-d#p1",
+    "r-c1-44-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-046",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Puckett plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-45-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-45-d#p1",
+    "r-c1-45-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-047",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Ravensworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-46-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-46-d#p1",
+    "r-c1-46-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-048",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Satterfield plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-47-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-47-d#p1",
+    "r-c1-47-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-049",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Tillinghast performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-48-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-48-d#p1",
+    "r-c1-48-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-050",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Underwood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-49-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-49-d#p1",
+    "r-c1-49-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-051",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Villiers performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-50-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-50-d#p1",
+    "r-c1-50-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-052",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Weatherby plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-51-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-51-d#p1",
+    "r-c1-51-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-053",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Yoxall performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-52-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-52-d#p1",
+    "r-c1-52-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-054",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Zaccaria plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-53-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-53-d#p1",
+    "r-c1-53-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-055",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Boulanger performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-54-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-54-d#p1",
+    "r-c1-54-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-056",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Castellan plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-55-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-55-d#p1",
+    "r-c1-55-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-058",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Ellsworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-57-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-57-d#p1",
+    "r-c1-57-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-059",
+   "category": "hop2_single",
+   "query": "What prize did the group that Brigitte Fontaine performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-58-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-58-d#p1",
+    "r-c1-58-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-060",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Brigitte Gottlieb plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-59-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-59-d#p1",
+    "r-c1-59-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-061",
+   "category": "hop2_single",
+   "query": "What prize did the group that Casimir Abernathy performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-60-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-60-d#p1",
+    "r-c1-60-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-062",
+   "category": "hop2_single",
+   "query": "Which award was won by the ensemble that Casimir Blackwood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-61-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-61-d#p1",
+    "r-c1-61-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2s-063",
+   "category": "hop2_single",
+   "query": "What prize did the group that Casimir Chesney performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c1-62-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c1-62-d#p1",
+    "r-c1-62-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "single-entity 2-hop indirect bridging; zero lexical overlap on bridge"
+  },
+  {
+   "id": "h2p-001",
+   "category": "hop2_paired",
+   "query": "What do Dagny Abernathy and Dagny Blackwood have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-00-b#p1",
+    "r-c2-01-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-00-d#p1",
+    "r-c2-00-b#p1",
+    "r-c2-01-d#p1",
+    "r-c2-01-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-002",
+   "category": "hop2_paired",
+   "query": "What do Dagny Blackwood and Dagny Chesney have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-01-b#p1",
+    "r-c2-02-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-01-d#p1",
+    "r-c2-01-b#p1",
+    "r-c2-02-d#p1",
+    "r-c2-02-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-003",
+   "category": "hop2_paired",
+   "query": "What do Dagny Chesney and Dagny Drummond have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-02-b#p1",
+    "r-c2-03-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-02-d#p1",
+    "r-c2-02-b#p1",
+    "r-c2-03-d#p1",
+    "r-c2-03-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-004",
+   "category": "hop2_paired",
+   "query": "What do Dagny Drummond and Dagny Everhart have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-03-b#p1",
+    "r-c2-04-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-03-d#p1",
+    "r-c2-03-b#p1",
+    "r-c2-04-d#p1",
+    "r-c2-04-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-005",
+   "category": "hop2_paired",
+   "query": "What do Dagny Everhart and Dagny Foxworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-04-b#p1",
+    "r-c2-05-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-04-d#p1",
+    "r-c2-04-b#p1",
+    "r-c2-05-d#p1",
+    "r-c2-05-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-006",
+   "category": "hop2_paired",
+   "query": "What do Dagny Foxworth and Dagny Grimshaw have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-05-b#p1",
+    "r-c2-06-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-05-d#p1",
+    "r-c2-05-b#p1",
+    "r-c2-06-d#p1",
+    "r-c2-06-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-007",
+   "category": "hop2_paired",
+   "query": "What do Dagny Grimshaw and Dagny Hetherington have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-06-b#p1",
+    "r-c2-07-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-06-d#p1",
+    "r-c2-06-b#p1",
+    "r-c2-07-d#p1",
+    "r-c2-07-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-008",
+   "category": "hop2_paired",
+   "query": "What do Dagny Hetherington and Dagny Isleworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-07-b#p1",
+    "r-c2-08-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-07-d#p1",
+    "r-c2-07-b#p1",
+    "r-c2-08-d#p1",
+    "r-c2-08-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-009",
+   "category": "hop2_paired",
+   "query": "What do Dagny Isleworth and Dagny Janklow have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-08-b#p1",
+    "r-c2-09-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-08-d#p1",
+    "r-c2-08-b#p1",
+    "r-c2-09-d#p1",
+    "r-c2-09-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-010",
+   "category": "hop2_paired",
+   "query": "What do Dagny Janklow and Dagny Kestrel have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-09-b#p1",
+    "r-c2-10-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-09-d#p1",
+    "r-c2-09-b#p1",
+    "r-c2-10-d#p1",
+    "r-c2-10-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-011",
+   "category": "hop2_paired",
+   "query": "What do Dagny Kestrel and Dagny Livermore have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-10-b#p1",
+    "r-c2-11-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-10-d#p1",
+    "r-c2-10-b#p1",
+    "r-c2-11-d#p1",
+    "r-c2-11-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-012",
+   "category": "hop2_paired",
+   "query": "What do Dagny Livermore and Dagny Millington have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-11-b#p1",
+    "r-c2-12-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-11-d#p1",
+    "r-c2-11-b#p1",
+    "r-c2-12-d#p1",
+    "r-c2-12-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-013",
+   "category": "hop2_paired",
+   "query": "What do Dagny Millington and Dagny Nethercott have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-12-b#p1",
+    "r-c2-13-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-12-d#p1",
+    "r-c2-12-b#p1",
+    "r-c2-13-d#p1",
+    "r-c2-13-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-014",
+   "category": "hop2_paired",
+   "query": "What do Dagny Nethercott and Dagny Osgood have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-13-b#p1",
+    "r-c2-14-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-13-d#p1",
+    "r-c2-13-b#p1",
+    "r-c2-14-d#p1",
+    "r-c2-14-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-015",
+   "category": "hop2_paired",
+   "query": "What do Dagny Osgood and Dagny Puckett have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-14-b#p1",
+    "r-c2-15-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-14-d#p1",
+    "r-c2-14-b#p1",
+    "r-c2-15-d#p1",
+    "r-c2-15-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-016",
+   "category": "hop2_paired",
+   "query": "What do Dagny Puckett and Dagny Ravensworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-15-b#p1",
+    "r-c2-16-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-15-d#p1",
+    "r-c2-15-b#p1",
+    "r-c2-16-d#p1",
+    "r-c2-16-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-017",
+   "category": "hop2_paired",
+   "query": "What do Dagny Ravensworth and Dagny Satterfield have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-16-b#p1",
+    "r-c2-17-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-16-d#p1",
+    "r-c2-16-b#p1",
+    "r-c2-17-d#p1",
+    "r-c2-17-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-018",
+   "category": "hop2_paired",
+   "query": "What do Dagny Satterfield and Dagny Tillinghast have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-17-b#p1",
+    "r-c2-18-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-17-d#p1",
+    "r-c2-17-b#p1",
+    "r-c2-18-d#p1",
+    "r-c2-18-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-019",
+   "category": "hop2_paired",
+   "query": "What do Dagny Tillinghast and Dagny Underwood have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-18-b#p1",
+    "r-c2-19-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-18-d#p1",
+    "r-c2-18-b#p1",
+    "r-c2-19-d#p1",
+    "r-c2-19-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-020",
+   "category": "hop2_paired",
+   "query": "What do Dagny Underwood and Dagny Villiers have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-19-b#p1",
+    "r-c2-20-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-19-d#p1",
+    "r-c2-19-b#p1",
+    "r-c2-20-d#p1",
+    "r-c2-20-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-021",
+   "category": "hop2_paired",
+   "query": "What do Dagny Villiers and Dagny Weatherby have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-20-b#p1",
+    "r-c2-21-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-20-d#p1",
+    "r-c2-20-b#p1",
+    "r-c2-21-d#p1",
+    "r-c2-21-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-022",
+   "category": "hop2_paired",
+   "query": "What do Dagny Weatherby and Dagny Yoxall have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-21-b#p1",
+    "r-c2-22-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-21-d#p1",
+    "r-c2-21-b#p1",
+    "r-c2-22-d#p1",
+    "r-c2-22-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-023",
+   "category": "hop2_paired",
+   "query": "What do Dagny Yoxall and Dagny Zaccaria have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-22-b#p1",
+    "r-c2-23-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-22-d#p1",
+    "r-c2-22-b#p1",
+    "r-c2-23-d#p1",
+    "r-c2-23-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-024",
+   "category": "hop2_paired",
+   "query": "What do Dagny Zaccaria and Dagny Boulanger have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-23-b#p1",
+    "r-c2-24-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-23-d#p1",
+    "r-c2-23-b#p1",
+    "r-c2-24-d#p1",
+    "r-c2-24-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-025",
+   "category": "hop2_paired",
+   "query": "What do Dagny Boulanger and Dagny Castellan have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-24-b#p1",
+    "r-c2-25-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-24-d#p1",
+    "r-c2-24-b#p1",
+    "r-c2-25-d#p1",
+    "r-c2-25-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-026",
+   "category": "hop2_paired",
+   "query": "What do Dagny Castellan and Dagny Devereaux have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-25-b#p1",
+    "r-c2-26-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-25-d#p1",
+    "r-c2-25-b#p1",
+    "r-c2-26-d#p1",
+    "r-c2-26-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-027",
+   "category": "hop2_paired",
+   "query": "What do Dagny Devereaux and Dagny Ellsworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-26-b#p1",
+    "r-c2-27-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-26-d#p1",
+    "r-c2-26-b#p1",
+    "r-c2-27-d#p1",
+    "r-c2-27-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-028",
+   "category": "hop2_paired",
+   "query": "What do Dagny Ellsworth and Dagny Fontaine have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-27-b#p1",
+    "r-c2-28-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-27-d#p1",
+    "r-c2-27-b#p1",
+    "r-c2-28-d#p1",
+    "r-c2-28-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-029",
+   "category": "hop2_paired",
+   "query": "What do Dagny Fontaine and Dagny Gottlieb have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-28-b#p1",
+    "r-c2-29-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-28-d#p1",
+    "r-c2-28-b#p1",
+    "r-c2-29-d#p1",
+    "r-c2-29-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-030",
+   "category": "hop2_paired",
+   "query": "What do Dagny Gottlieb and Dagny Abernathy have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-29-b#p1",
+    "r-c2-00-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-29-d#p1",
+    "r-c2-29-b#p1",
+    "r-c2-00-d#p1",
+    "r-c2-00-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-031",
+   "category": "hop2_paired",
+   "query": "What do Dagny Abernathy and Dagny Hetherington have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-00-b#p1",
+    "r-c2-07-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-00-d#p1",
+    "r-c2-00-b#p1",
+    "r-c2-07-d#p1",
+    "r-c2-07-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-032",
+   "category": "hop2_paired",
+   "query": "What do Dagny Blackwood and Dagny Isleworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-01-b#p1",
+    "r-c2-08-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-01-d#p1",
+    "r-c2-01-b#p1",
+    "r-c2-08-d#p1",
+    "r-c2-08-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-033",
+   "category": "hop2_paired",
+   "query": "What do Dagny Chesney and Dagny Janklow have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-02-b#p1",
+    "r-c2-09-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-02-d#p1",
+    "r-c2-02-b#p1",
+    "r-c2-09-d#p1",
+    "r-c2-09-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-034",
+   "category": "hop2_paired",
+   "query": "What do Dagny Drummond and Dagny Kestrel have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-03-b#p1",
+    "r-c2-10-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-03-d#p1",
+    "r-c2-03-b#p1",
+    "r-c2-10-d#p1",
+    "r-c2-10-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-035",
+   "category": "hop2_paired",
+   "query": "What do Dagny Everhart and Dagny Livermore have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-04-b#p1",
+    "r-c2-11-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-04-d#p1",
+    "r-c2-04-b#p1",
+    "r-c2-11-d#p1",
+    "r-c2-11-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-036",
+   "category": "hop2_paired",
+   "query": "What do Dagny Foxworth and Dagny Millington have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-05-b#p1",
+    "r-c2-12-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-05-d#p1",
+    "r-c2-05-b#p1",
+    "r-c2-12-d#p1",
+    "r-c2-12-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-037",
+   "category": "hop2_paired",
+   "query": "What do Dagny Grimshaw and Dagny Nethercott have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-06-b#p1",
+    "r-c2-13-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-06-d#p1",
+    "r-c2-06-b#p1",
+    "r-c2-13-d#p1",
+    "r-c2-13-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-038",
+   "category": "hop2_paired",
+   "query": "What do Dagny Hetherington and Dagny Osgood have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-07-b#p1",
+    "r-c2-14-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-07-d#p1",
+    "r-c2-07-b#p1",
+    "r-c2-14-d#p1",
+    "r-c2-14-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-039",
+   "category": "hop2_paired",
+   "query": "What do Dagny Isleworth and Dagny Puckett have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-08-b#p1",
+    "r-c2-15-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-08-d#p1",
+    "r-c2-08-b#p1",
+    "r-c2-15-d#p1",
+    "r-c2-15-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-040",
+   "category": "hop2_paired",
+   "query": "What do Dagny Janklow and Dagny Ravensworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-09-b#p1",
+    "r-c2-16-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-09-d#p1",
+    "r-c2-09-b#p1",
+    "r-c2-16-d#p1",
+    "r-c2-16-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "paired comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-041",
+   "category": "hop2_triple",
+   "query": "What do Dagny Abernathy, Dagny Blackwood, and Dagny Chesney have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-00-b#p1",
+    "r-c2-01-b#p1",
+    "r-c2-02-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-00-d#p1",
+    "r-c2-00-b#p1",
+    "r-c2-01-d#p1",
+    "r-c2-01-b#p1",
+    "r-c2-02-d#p1",
+    "r-c2-02-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-042",
+   "category": "hop2_triple",
+   "query": "What do Dagny Blackwood, Dagny Chesney, and Dagny Drummond have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-01-b#p1",
+    "r-c2-02-b#p1",
+    "r-c2-03-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-01-d#p1",
+    "r-c2-01-b#p1",
+    "r-c2-02-d#p1",
+    "r-c2-02-b#p1",
+    "r-c2-03-d#p1",
+    "r-c2-03-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-043",
+   "category": "hop2_triple",
+   "query": "What do Dagny Chesney, Dagny Drummond, and Dagny Everhart have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-02-b#p1",
+    "r-c2-03-b#p1",
+    "r-c2-04-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-02-d#p1",
+    "r-c2-02-b#p1",
+    "r-c2-03-d#p1",
+    "r-c2-03-b#p1",
+    "r-c2-04-d#p1",
+    "r-c2-04-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-044",
+   "category": "hop2_triple",
+   "query": "What do Dagny Drummond, Dagny Everhart, and Dagny Foxworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-03-b#p1",
+    "r-c2-04-b#p1",
+    "r-c2-05-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-03-d#p1",
+    "r-c2-03-b#p1",
+    "r-c2-04-d#p1",
+    "r-c2-04-b#p1",
+    "r-c2-05-d#p1",
+    "r-c2-05-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-045",
+   "category": "hop2_triple",
+   "query": "What do Dagny Everhart, Dagny Foxworth, and Dagny Grimshaw have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-04-b#p1",
+    "r-c2-05-b#p1",
+    "r-c2-06-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-04-d#p1",
+    "r-c2-04-b#p1",
+    "r-c2-05-d#p1",
+    "r-c2-05-b#p1",
+    "r-c2-06-d#p1",
+    "r-c2-06-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-046",
+   "category": "hop2_triple",
+   "query": "What do Dagny Foxworth, Dagny Grimshaw, and Dagny Hetherington have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-05-b#p1",
+    "r-c2-06-b#p1",
+    "r-c2-07-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-05-d#p1",
+    "r-c2-05-b#p1",
+    "r-c2-06-d#p1",
+    "r-c2-06-b#p1",
+    "r-c2-07-d#p1",
+    "r-c2-07-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-047",
+   "category": "hop2_triple",
+   "query": "What do Dagny Grimshaw, Dagny Hetherington, and Dagny Isleworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-06-b#p1",
+    "r-c2-07-b#p1",
+    "r-c2-08-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-06-d#p1",
+    "r-c2-06-b#p1",
+    "r-c2-07-d#p1",
+    "r-c2-07-b#p1",
+    "r-c2-08-d#p1",
+    "r-c2-08-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-048",
+   "category": "hop2_triple",
+   "query": "What do Dagny Hetherington, Dagny Isleworth, and Dagny Janklow have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-07-b#p1",
+    "r-c2-08-b#p1",
+    "r-c2-09-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-07-d#p1",
+    "r-c2-07-b#p1",
+    "r-c2-08-d#p1",
+    "r-c2-08-b#p1",
+    "r-c2-09-d#p1",
+    "r-c2-09-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-049",
+   "category": "hop2_triple",
+   "query": "What do Dagny Isleworth, Dagny Janklow, and Dagny Kestrel have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-08-b#p1",
+    "r-c2-09-b#p1",
+    "r-c2-10-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-08-d#p1",
+    "r-c2-08-b#p1",
+    "r-c2-09-d#p1",
+    "r-c2-09-b#p1",
+    "r-c2-10-d#p1",
+    "r-c2-10-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-050",
+   "category": "hop2_triple",
+   "query": "What do Dagny Janklow, Dagny Kestrel, and Dagny Livermore have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-09-b#p1",
+    "r-c2-10-b#p1",
+    "r-c2-11-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-09-d#p1",
+    "r-c2-09-b#p1",
+    "r-c2-10-d#p1",
+    "r-c2-10-b#p1",
+    "r-c2-11-d#p1",
+    "r-c2-11-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-051",
+   "category": "hop2_triple",
+   "query": "What do Dagny Kestrel, Dagny Livermore, and Dagny Millington have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-10-b#p1",
+    "r-c2-11-b#p1",
+    "r-c2-12-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-10-d#p1",
+    "r-c2-10-b#p1",
+    "r-c2-11-d#p1",
+    "r-c2-11-b#p1",
+    "r-c2-12-d#p1",
+    "r-c2-12-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-052",
+   "category": "hop2_triple",
+   "query": "What do Dagny Livermore, Dagny Millington, and Dagny Nethercott have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-11-b#p1",
+    "r-c2-12-b#p1",
+    "r-c2-13-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-11-d#p1",
+    "r-c2-11-b#p1",
+    "r-c2-12-d#p1",
+    "r-c2-12-b#p1",
+    "r-c2-13-d#p1",
+    "r-c2-13-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-053",
+   "category": "hop2_triple",
+   "query": "What do Dagny Millington, Dagny Nethercott, and Dagny Osgood have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-12-b#p1",
+    "r-c2-13-b#p1",
+    "r-c2-14-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-12-d#p1",
+    "r-c2-12-b#p1",
+    "r-c2-13-d#p1",
+    "r-c2-13-b#p1",
+    "r-c2-14-d#p1",
+    "r-c2-14-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-054",
+   "category": "hop2_triple",
+   "query": "What do Dagny Nethercott, Dagny Osgood, and Dagny Puckett have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-13-b#p1",
+    "r-c2-14-b#p1",
+    "r-c2-15-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-13-d#p1",
+    "r-c2-13-b#p1",
+    "r-c2-14-d#p1",
+    "r-c2-14-b#p1",
+    "r-c2-15-d#p1",
+    "r-c2-15-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-055",
+   "category": "hop2_triple",
+   "query": "What do Dagny Osgood, Dagny Puckett, and Dagny Ravensworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-14-b#p1",
+    "r-c2-15-b#p1",
+    "r-c2-16-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-14-d#p1",
+    "r-c2-14-b#p1",
+    "r-c2-15-d#p1",
+    "r-c2-15-b#p1",
+    "r-c2-16-d#p1",
+    "r-c2-16-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-056",
+   "category": "hop2_triple",
+   "query": "What do Dagny Puckett, Dagny Ravensworth, and Dagny Satterfield have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-15-b#p1",
+    "r-c2-16-b#p1",
+    "r-c2-17-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-15-d#p1",
+    "r-c2-15-b#p1",
+    "r-c2-16-d#p1",
+    "r-c2-16-b#p1",
+    "r-c2-17-d#p1",
+    "r-c2-17-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-057",
+   "category": "hop2_triple",
+   "query": "What do Dagny Ravensworth, Dagny Satterfield, and Dagny Tillinghast have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-16-b#p1",
+    "r-c2-17-b#p1",
+    "r-c2-18-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-16-d#p1",
+    "r-c2-16-b#p1",
+    "r-c2-17-d#p1",
+    "r-c2-17-b#p1",
+    "r-c2-18-d#p1",
+    "r-c2-18-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-058",
+   "category": "hop2_triple",
+   "query": "What do Dagny Satterfield, Dagny Tillinghast, and Dagny Underwood have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-17-b#p1",
+    "r-c2-18-b#p1",
+    "r-c2-19-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-17-d#p1",
+    "r-c2-17-b#p1",
+    "r-c2-18-d#p1",
+    "r-c2-18-b#p1",
+    "r-c2-19-d#p1",
+    "r-c2-19-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-059",
+   "category": "hop2_triple",
+   "query": "What do Dagny Tillinghast, Dagny Underwood, and Dagny Villiers have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-18-b#p1",
+    "r-c2-19-b#p1",
+    "r-c2-20-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-18-d#p1",
+    "r-c2-18-b#p1",
+    "r-c2-19-d#p1",
+    "r-c2-19-b#p1",
+    "r-c2-20-d#p1",
+    "r-c2-20-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h2p-060",
+   "category": "hop2_triple",
+   "query": "What do Dagny Underwood, Dagny Villiers, and Dagny Weatherby have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c2-19-b#p1",
+    "r-c2-20-b#p1",
+    "r-c2-21-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c2-19-d#p1",
+    "r-c2-19-b#p1",
+    "r-c2-20-d#p1",
+    "r-c2-20-b#p1",
+    "r-c2-21-d#p1",
+    "r-c2-21-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "triple comparison; ALL entities' bridges required"
+  },
+  {
+   "id": "h3c-001",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Abernathy and Elspeth Blackwood rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-00-b#p1",
+    "r-c3-01-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-00-d#p1",
+    "r-c3-00-m#p1",
+    "r-c3-00-b#p1",
+    "r-c3-01-d#p1",
+    "r-c3-01-m#p1",
+    "r-c3-01-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-002",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Blackwood and Elspeth Chesney rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-01-b#p1",
+    "r-c3-02-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-01-d#p1",
+    "r-c3-01-m#p1",
+    "r-c3-01-b#p1",
+    "r-c3-02-d#p1",
+    "r-c3-02-m#p1",
+    "r-c3-02-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-003",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Chesney and Elspeth Drummond rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-02-b#p1",
+    "r-c3-03-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-02-d#p1",
+    "r-c3-02-m#p1",
+    "r-c3-02-b#p1",
+    "r-c3-03-d#p1",
+    "r-c3-03-m#p1",
+    "r-c3-03-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-004",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Drummond and Elspeth Everhart rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-03-b#p1",
+    "r-c3-04-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-03-d#p1",
+    "r-c3-03-m#p1",
+    "r-c3-03-b#p1",
+    "r-c3-04-d#p1",
+    "r-c3-04-m#p1",
+    "r-c3-04-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-005",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Everhart and Elspeth Foxworth rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-04-b#p1",
+    "r-c3-05-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-04-d#p1",
+    "r-c3-04-m#p1",
+    "r-c3-04-b#p1",
+    "r-c3-05-d#p1",
+    "r-c3-05-m#p1",
+    "r-c3-05-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-006",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Foxworth and Elspeth Grimshaw rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-05-b#p1",
+    "r-c3-06-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-05-d#p1",
+    "r-c3-05-m#p1",
+    "r-c3-05-b#p1",
+    "r-c3-06-d#p1",
+    "r-c3-06-m#p1",
+    "r-c3-06-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-007",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Grimshaw and Elspeth Hetherington rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-06-b#p1",
+    "r-c3-07-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-06-d#p1",
+    "r-c3-06-m#p1",
+    "r-c3-06-b#p1",
+    "r-c3-07-d#p1",
+    "r-c3-07-m#p1",
+    "r-c3-07-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-008",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Hetherington and Elspeth Isleworth rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-07-b#p1",
+    "r-c3-08-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-07-d#p1",
+    "r-c3-07-m#p1",
+    "r-c3-07-b#p1",
+    "r-c3-08-d#p1",
+    "r-c3-08-m#p1",
+    "r-c3-08-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-009",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Isleworth and Elspeth Janklow rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-08-b#p1",
+    "r-c3-09-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-08-d#p1",
+    "r-c3-08-m#p1",
+    "r-c3-08-b#p1",
+    "r-c3-09-d#p1",
+    "r-c3-09-m#p1",
+    "r-c3-09-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-010",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Janklow and Elspeth Kestrel rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-09-b#p1",
+    "r-c3-10-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-09-d#p1",
+    "r-c3-09-m#p1",
+    "r-c3-09-b#p1",
+    "r-c3-10-d#p1",
+    "r-c3-10-m#p1",
+    "r-c3-10-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-011",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Kestrel and Elspeth Livermore rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-10-b#p1",
+    "r-c3-11-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-10-d#p1",
+    "r-c3-10-m#p1",
+    "r-c3-10-b#p1",
+    "r-c3-11-d#p1",
+    "r-c3-11-m#p1",
+    "r-c3-11-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-012",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Livermore and Elspeth Millington rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-11-b#p1",
+    "r-c3-12-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-11-d#p1",
+    "r-c3-11-m#p1",
+    "r-c3-11-b#p1",
+    "r-c3-12-d#p1",
+    "r-c3-12-m#p1",
+    "r-c3-12-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-013",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Millington and Elspeth Nethercott rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-12-b#p1",
+    "r-c3-13-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-12-d#p1",
+    "r-c3-12-m#p1",
+    "r-c3-12-b#p1",
+    "r-c3-13-d#p1",
+    "r-c3-13-m#p1",
+    "r-c3-13-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-014",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Nethercott and Elspeth Osgood rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-13-b#p1",
+    "r-c3-14-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-13-d#p1",
+    "r-c3-13-m#p1",
+    "r-c3-13-b#p1",
+    "r-c3-14-d#p1",
+    "r-c3-14-m#p1",
+    "r-c3-14-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-015",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Osgood and Elspeth Puckett rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-14-b#p1",
+    "r-c3-15-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-14-d#p1",
+    "r-c3-14-m#p1",
+    "r-c3-14-b#p1",
+    "r-c3-15-d#p1",
+    "r-c3-15-m#p1",
+    "r-c3-15-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-016",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Puckett and Elspeth Ravensworth rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-15-b#p1",
+    "r-c3-16-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-15-d#p1",
+    "r-c3-15-m#p1",
+    "r-c3-15-b#p1",
+    "r-c3-16-d#p1",
+    "r-c3-16-m#p1",
+    "r-c3-16-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-017",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Ravensworth and Elspeth Satterfield rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-16-b#p1",
+    "r-c3-17-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-16-d#p1",
+    "r-c3-16-m#p1",
+    "r-c3-16-b#p1",
+    "r-c3-17-d#p1",
+    "r-c3-17-m#p1",
+    "r-c3-17-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-018",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Satterfield and Elspeth Tillinghast rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-17-b#p1",
+    "r-c3-18-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-17-d#p1",
+    "r-c3-17-m#p1",
+    "r-c3-17-b#p1",
+    "r-c3-18-d#p1",
+    "r-c3-18-m#p1",
+    "r-c3-18-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-019",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Tillinghast and Elspeth Underwood rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-18-b#p1",
+    "r-c3-19-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-18-d#p1",
+    "r-c3-18-m#p1",
+    "r-c3-18-b#p1",
+    "r-c3-19-d#p1",
+    "r-c3-19-m#p1",
+    "r-c3-19-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-020",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Underwood and Elspeth Villiers rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-19-b#p1",
+    "r-c3-20-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-19-d#p1",
+    "r-c3-19-m#p1",
+    "r-c3-19-b#p1",
+    "r-c3-20-d#p1",
+    "r-c3-20-m#p1",
+    "r-c3-20-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-021",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Villiers and Elspeth Weatherby rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-20-b#p1",
+    "r-c3-21-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-20-d#p1",
+    "r-c3-20-m#p1",
+    "r-c3-20-b#p1",
+    "r-c3-21-d#p1",
+    "r-c3-21-m#p1",
+    "r-c3-21-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-022",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Weatherby and Elspeth Yoxall rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-21-b#p1",
+    "r-c3-22-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-21-d#p1",
+    "r-c3-21-m#p1",
+    "r-c3-21-b#p1",
+    "r-c3-22-d#p1",
+    "r-c3-22-m#p1",
+    "r-c3-22-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-023",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Yoxall and Elspeth Zaccaria rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-22-b#p1",
+    "r-c3-23-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-22-d#p1",
+    "r-c3-22-m#p1",
+    "r-c3-22-b#p1",
+    "r-c3-23-d#p1",
+    "r-c3-23-m#p1",
+    "r-c3-23-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-024",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Zaccaria and Elspeth Boulanger rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-23-b#p1",
+    "r-c3-24-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-23-d#p1",
+    "r-c3-23-m#p1",
+    "r-c3-23-b#p1",
+    "r-c3-24-d#p1",
+    "r-c3-24-m#p1",
+    "r-c3-24-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-025",
+   "category": "hop3_chain",
+   "query": "Compare the spring celebrations of the towns where Elspeth Boulanger and Elspeth Castellan rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-24-b#p1",
+    "r-c3-25-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-24-d#p1",
+    "r-c3-24-m#p1",
+    "r-c3-24-b#p1",
+    "r-c3-25-d#p1",
+    "r-c3-25-m#p1",
+    "r-c3-25-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain; zero lexical overlap on hop-3 evidence"
+  },
+  {
+   "id": "h3c-026",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Abernathy, Elspeth Blackwood, and Elspeth Chesney rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-00-b#p1",
+    "r-c3-01-b#p1",
+    "r-c3-02-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-00-d#p1",
+    "r-c3-00-m#p1",
+    "r-c3-00-b#p1",
+    "r-c3-01-d#p1",
+    "r-c3-01-m#p1",
+    "r-c3-01-b#p1",
+    "r-c3-02-d#p1",
+    "r-c3-02-m#p1",
+    "r-c3-02-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-027",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Blackwood, Elspeth Chesney, and Elspeth Drummond rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-01-b#p1",
+    "r-c3-02-b#p1",
+    "r-c3-03-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-01-d#p1",
+    "r-c3-01-m#p1",
+    "r-c3-01-b#p1",
+    "r-c3-02-d#p1",
+    "r-c3-02-m#p1",
+    "r-c3-02-b#p1",
+    "r-c3-03-d#p1",
+    "r-c3-03-m#p1",
+    "r-c3-03-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-028",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Chesney, Elspeth Drummond, and Elspeth Everhart rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-02-b#p1",
+    "r-c3-03-b#p1",
+    "r-c3-04-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-02-d#p1",
+    "r-c3-02-m#p1",
+    "r-c3-02-b#p1",
+    "r-c3-03-d#p1",
+    "r-c3-03-m#p1",
+    "r-c3-03-b#p1",
+    "r-c3-04-d#p1",
+    "r-c3-04-m#p1",
+    "r-c3-04-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-029",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Drummond, Elspeth Everhart, and Elspeth Foxworth rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-03-b#p1",
+    "r-c3-04-b#p1",
+    "r-c3-05-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-03-d#p1",
+    "r-c3-03-m#p1",
+    "r-c3-03-b#p1",
+    "r-c3-04-d#p1",
+    "r-c3-04-m#p1",
+    "r-c3-04-b#p1",
+    "r-c3-05-d#p1",
+    "r-c3-05-m#p1",
+    "r-c3-05-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-030",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Everhart, Elspeth Foxworth, and Elspeth Grimshaw rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-04-b#p1",
+    "r-c3-05-b#p1",
+    "r-c3-06-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-04-d#p1",
+    "r-c3-04-m#p1",
+    "r-c3-04-b#p1",
+    "r-c3-05-d#p1",
+    "r-c3-05-m#p1",
+    "r-c3-05-b#p1",
+    "r-c3-06-d#p1",
+    "r-c3-06-m#p1",
+    "r-c3-06-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-031",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Foxworth, Elspeth Grimshaw, and Elspeth Hetherington rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-05-b#p1",
+    "r-c3-06-b#p1",
+    "r-c3-07-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-05-d#p1",
+    "r-c3-05-m#p1",
+    "r-c3-05-b#p1",
+    "r-c3-06-d#p1",
+    "r-c3-06-m#p1",
+    "r-c3-06-b#p1",
+    "r-c3-07-d#p1",
+    "r-c3-07-m#p1",
+    "r-c3-07-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-032",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Grimshaw, Elspeth Hetherington, and Elspeth Isleworth rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-06-b#p1",
+    "r-c3-07-b#p1",
+    "r-c3-08-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-06-d#p1",
+    "r-c3-06-m#p1",
+    "r-c3-06-b#p1",
+    "r-c3-07-d#p1",
+    "r-c3-07-m#p1",
+    "r-c3-07-b#p1",
+    "r-c3-08-d#p1",
+    "r-c3-08-m#p1",
+    "r-c3-08-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-033",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Hetherington, Elspeth Isleworth, and Elspeth Janklow rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-07-b#p1",
+    "r-c3-08-b#p1",
+    "r-c3-09-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-07-d#p1",
+    "r-c3-07-m#p1",
+    "r-c3-07-b#p1",
+    "r-c3-08-d#p1",
+    "r-c3-08-m#p1",
+    "r-c3-08-b#p1",
+    "r-c3-09-d#p1",
+    "r-c3-09-m#p1",
+    "r-c3-09-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-034",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Isleworth, Elspeth Janklow, and Elspeth Kestrel rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-08-b#p1",
+    "r-c3-09-b#p1",
+    "r-c3-10-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-08-d#p1",
+    "r-c3-08-m#p1",
+    "r-c3-08-b#p1",
+    "r-c3-09-d#p1",
+    "r-c3-09-m#p1",
+    "r-c3-09-b#p1",
+    "r-c3-10-d#p1",
+    "r-c3-10-m#p1",
+    "r-c3-10-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-035",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Janklow, Elspeth Kestrel, and Elspeth Livermore rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-09-b#p1",
+    "r-c3-10-b#p1",
+    "r-c3-11-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-09-d#p1",
+    "r-c3-09-m#p1",
+    "r-c3-09-b#p1",
+    "r-c3-10-d#p1",
+    "r-c3-10-m#p1",
+    "r-c3-10-b#p1",
+    "r-c3-11-d#p1",
+    "r-c3-11-m#p1",
+    "r-c3-11-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-036",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Kestrel, Elspeth Livermore, and Elspeth Millington rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-10-b#p1",
+    "r-c3-11-b#p1",
+    "r-c3-12-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-10-d#p1",
+    "r-c3-10-m#p1",
+    "r-c3-10-b#p1",
+    "r-c3-11-d#p1",
+    "r-c3-11-m#p1",
+    "r-c3-11-b#p1",
+    "r-c3-12-d#p1",
+    "r-c3-12-m#p1",
+    "r-c3-12-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-037",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Livermore, Elspeth Millington, and Elspeth Nethercott rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-11-b#p1",
+    "r-c3-12-b#p1",
+    "r-c3-13-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-11-d#p1",
+    "r-c3-11-m#p1",
+    "r-c3-11-b#p1",
+    "r-c3-12-d#p1",
+    "r-c3-12-m#p1",
+    "r-c3-12-b#p1",
+    "r-c3-13-d#p1",
+    "r-c3-13-m#p1",
+    "r-c3-13-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-038",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Millington, Elspeth Nethercott, and Elspeth Osgood rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-12-b#p1",
+    "r-c3-13-b#p1",
+    "r-c3-14-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-12-d#p1",
+    "r-c3-12-m#p1",
+    "r-c3-12-b#p1",
+    "r-c3-13-d#p1",
+    "r-c3-13-m#p1",
+    "r-c3-13-b#p1",
+    "r-c3-14-d#p1",
+    "r-c3-14-m#p1",
+    "r-c3-14-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-039",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Nethercott, Elspeth Osgood, and Elspeth Puckett rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-13-b#p1",
+    "r-c3-14-b#p1",
+    "r-c3-15-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-13-d#p1",
+    "r-c3-13-m#p1",
+    "r-c3-13-b#p1",
+    "r-c3-14-d#p1",
+    "r-c3-14-m#p1",
+    "r-c3-14-b#p1",
+    "r-c3-15-d#p1",
+    "r-c3-15-m#p1",
+    "r-c3-15-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-040",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Osgood, Elspeth Puckett, and Elspeth Ravensworth rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-14-b#p1",
+    "r-c3-15-b#p1",
+    "r-c3-16-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-14-d#p1",
+    "r-c3-14-m#p1",
+    "r-c3-14-b#p1",
+    "r-c3-15-d#p1",
+    "r-c3-15-m#p1",
+    "r-c3-15-b#p1",
+    "r-c3-16-d#p1",
+    "r-c3-16-m#p1",
+    "r-c3-16-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-041",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Puckett, Elspeth Ravensworth, and Elspeth Satterfield rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-15-b#p1",
+    "r-c3-16-b#p1",
+    "r-c3-17-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-15-d#p1",
+    "r-c3-15-m#p1",
+    "r-c3-15-b#p1",
+    "r-c3-16-d#p1",
+    "r-c3-16-m#p1",
+    "r-c3-16-b#p1",
+    "r-c3-17-d#p1",
+    "r-c3-17-m#p1",
+    "r-c3-17-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-042",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Ravensworth, Elspeth Satterfield, and Elspeth Tillinghast rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-16-b#p1",
+    "r-c3-17-b#p1",
+    "r-c3-18-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-16-d#p1",
+    "r-c3-16-m#p1",
+    "r-c3-16-b#p1",
+    "r-c3-17-d#p1",
+    "r-c3-17-m#p1",
+    "r-c3-17-b#p1",
+    "r-c3-18-d#p1",
+    "r-c3-18-m#p1",
+    "r-c3-18-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-043",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Satterfield, Elspeth Tillinghast, and Elspeth Underwood rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-17-b#p1",
+    "r-c3-18-b#p1",
+    "r-c3-19-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-17-d#p1",
+    "r-c3-17-m#p1",
+    "r-c3-17-b#p1",
+    "r-c3-18-d#p1",
+    "r-c3-18-m#p1",
+    "r-c3-18-b#p1",
+    "r-c3-19-d#p1",
+    "r-c3-19-m#p1",
+    "r-c3-19-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-044",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Tillinghast, Elspeth Underwood, and Elspeth Villiers rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-18-b#p1",
+    "r-c3-19-b#p1",
+    "r-c3-20-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-18-d#p1",
+    "r-c3-18-m#p1",
+    "r-c3-18-b#p1",
+    "r-c3-19-d#p1",
+    "r-c3-19-m#p1",
+    "r-c3-19-b#p1",
+    "r-c3-20-d#p1",
+    "r-c3-20-m#p1",
+    "r-c3-20-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h3c-045",
+   "category": "hop3_chain_triple",
+   "query": "Compare the spring celebrations of the towns where Elspeth Underwood, Elspeth Villiers, and Elspeth Weatherby rehearse.",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 8,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c3-19-b#p1",
+    "r-c3-20-b#p1",
+    "r-c3-21-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c3-19-d#p1",
+    "r-c3-19-m#p1",
+    "r-c3-19-b#p1",
+    "r-c3-20-d#p1",
+    "r-c3-20-m#p1",
+    "r-c3-20-b#p1",
+    "r-c3-21-d#p1",
+    "r-c3-21-m#p1",
+    "r-c3-21-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "3-hop chain triple; ALL chains' hop-3 evidence required"
+  },
+  {
+   "id": "h4l-001",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Grimshaw performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-00-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-00-d1#p1",
+    "r-c4a-00-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-00-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-002",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Grimshaw performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-00-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-00-d2#p1",
+    "r-c4a-00-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-00-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-003",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Hetherington plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-01-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-01-d1#p1",
+    "r-c4a-01-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-01-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-004",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Hetherington plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-01-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-01-d2#p1",
+    "r-c4a-01-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-01-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-005",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Isleworth performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-02-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-02-d1#p1",
+    "r-c4a-02-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-02-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-006",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Isleworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-02-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-02-d2#p1",
+    "r-c4a-02-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-02-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-007",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Janklow plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-03-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-03-d1#p1",
+    "r-c4a-03-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-03-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-008",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Janklow plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-03-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-03-d2#p1",
+    "r-c4a-03-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-03-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-009",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Kestrel performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-04-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-04-d1#p1",
+    "r-c4a-04-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-04-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-010",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Kestrel performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-04-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-04-d2#p1",
+    "r-c4a-04-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-04-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-011",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Livermore plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-05-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-05-d1#p1",
+    "r-c4a-05-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-05-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-012",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Livermore plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-05-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-05-d2#p1",
+    "r-c4a-05-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-05-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-013",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Millington performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-06-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-06-d1#p1",
+    "r-c4a-06-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-06-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-014",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Millington performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-06-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-06-d2#p1",
+    "r-c4a-06-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-06-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-015",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Nethercott plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-07-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-07-d1#p1",
+    "r-c4a-07-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-07-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-016",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Nethercott plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-07-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-07-d2#p1",
+    "r-c4a-07-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-07-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-017",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Osgood performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-08-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-08-d1#p1",
+    "r-c4a-08-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-08-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-018",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Osgood performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-08-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-08-d2#p1",
+    "r-c4a-08-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-08-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-019",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Puckett plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-09-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-09-d1#p1",
+    "r-c4a-09-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-09-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-020",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Puckett plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-09-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-09-d2#p1",
+    "r-c4a-09-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-09-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-021",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Ravensworth performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-10-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-10-d1#p1",
+    "r-c4a-10-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-10-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-022",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Ravensworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-10-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-10-d2#p1",
+    "r-c4a-10-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-10-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-023",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Satterfield plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-11-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-11-d1#p1",
+    "r-c4a-11-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-11-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-024",
+   "category": "temporal_link",
+   "query": "Which award was won by the ensemble that Fergus Satterfield plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-11-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-11-d2#p1",
+    "r-c4a-11-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-11-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-025",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Tillinghast performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-12-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-12-d1#p1",
+    "r-c4a-12-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-12-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4l-026",
+   "category": "temporal_link",
+   "query": "What prize did the group that Fergus Tillinghast performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4a-12-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4a-12-d2#p1",
+    "r-c4a-12-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4a-12-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct chain"
+  },
+  {
+   "id": "h4t-001",
+   "category": "temporal_target",
+   "query": "What prize did the group that Fergus Devereaux performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-00-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-00-d#p1",
+    "r-c4b-00-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-00-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-002",
+   "category": "temporal_target",
+   "query": "What prize did the group that Fergus Devereaux performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-00-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-00-d#p1",
+    "r-c4b-00-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-00-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-003",
+   "category": "temporal_target",
+   "query": "Which award was won by the ensemble that Fergus Ellsworth plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-01-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-01-d#p1",
+    "r-c4b-01-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-01-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-004",
+   "category": "temporal_target",
+   "query": "Which award was won by the ensemble that Fergus Ellsworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-01-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-01-d#p1",
+    "r-c4b-01-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-01-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-005",
+   "category": "temporal_target",
+   "query": "What prize did the group that Fergus Fontaine performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-02-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-02-d#p1",
+    "r-c4b-02-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-02-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-006",
+   "category": "temporal_target",
+   "query": "What prize did the group that Fergus Fontaine performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-02-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-02-d#p1",
+    "r-c4b-02-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-02-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-007",
+   "category": "temporal_target",
+   "query": "Which award was won by the ensemble that Fergus Gottlieb plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-03-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-03-d#p1",
+    "r-c4b-03-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-03-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-008",
+   "category": "temporal_target",
+   "query": "Which award was won by the ensemble that Fergus Gottlieb plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-03-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-03-d#p1",
+    "r-c4b-03-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-03-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-009",
+   "category": "temporal_target",
+   "query": "What prize did the group that Giselle Abernathy performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-04-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-04-d#p1",
+    "r-c4b-04-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-04-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-010",
+   "category": "temporal_target",
+   "query": "What prize did the group that Giselle Abernathy performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-04-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-04-d#p1",
+    "r-c4b-04-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-04-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-013",
+   "category": "temporal_target",
+   "query": "What prize did the group that Giselle Chesney performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-06-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-06-d#p1",
+    "r-c4b-06-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-06-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-014",
+   "category": "temporal_target",
+   "query": "What prize did the group that Giselle Chesney performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-06-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-06-d#p1",
+    "r-c4b-06-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-06-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-015",
+   "category": "temporal_target",
+   "query": "Which award was won by the ensemble that Giselle Drummond plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-07-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-07-d#p1",
+    "r-c4b-07-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-07-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-016",
+   "category": "temporal_target",
+   "query": "Which award was won by the ensemble that Giselle Drummond plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-07-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-07-d#p1",
+    "r-c4b-07-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-07-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-017",
+   "category": "temporal_target",
+   "query": "What prize did the group that Giselle Everhart performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-08-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-08-d#p1",
+    "r-c4b-08-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-08-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-018",
+   "category": "temporal_target",
+   "query": "What prize did the group that Giselle Everhart performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-08-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-08-d#p1",
+    "r-c4b-08-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-08-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-019",
+   "category": "temporal_target",
+   "query": "Which award was won by the ensemble that Giselle Foxworth plays with?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-09-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-09-d#p1",
+    "r-c4b-09-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-09-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-020",
+   "category": "temporal_target",
+   "query": "Which award was won by the ensemble that Giselle Foxworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-09-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-09-d#p1",
+    "r-c4b-09-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-09-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-021",
+   "category": "temporal_target",
+   "query": "What prize did the group that Giselle Grimshaw performs with earn?",
+   "as_of": "2024-06-01",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-10-b1#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-10-d#p1",
+    "r-c4b-10-b1#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-10-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "historical as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h4t-022",
+   "category": "temporal_target",
+   "query": "What prize did the group that Giselle Grimshaw performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c4b-10-b2#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c4b-10-d#p1",
+    "r-c4b-10-b2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c4b-10-b1#p1"
+   ],
+   "conflict_branches": [],
+   "note": "current as_of must bridge only the era-correct target"
+  },
+  {
+   "id": "h5x-003",
+   "category": "conflict_hop1",
+   "query": "What prize did the group that Giselle Nethercott performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-02-d1#p1",
+    "r-c5a-02-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-02-b1#p1",
+    "r-c5a-02-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-005",
+   "category": "conflict_hop1",
+   "query": "What prize did the group that Giselle Puckett performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-04-d1#p1",
+    "r-c5a-04-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-04-b1#p1",
+    "r-c5a-04-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-006",
+   "category": "conflict_hop1",
+   "query": "Which award was won by the ensemble that Giselle Ravensworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-05-d1#p1",
+    "r-c5a-05-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-05-b1#p1",
+    "r-c5a-05-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-007",
+   "category": "conflict_hop1",
+   "query": "What prize did the group that Giselle Satterfield performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-06-d1#p1",
+    "r-c5a-06-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-06-b1#p1",
+    "r-c5a-06-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-008",
+   "category": "conflict_hop1",
+   "query": "Which award was won by the ensemble that Giselle Tillinghast plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-07-d1#p1",
+    "r-c5a-07-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-07-b1#p1",
+    "r-c5a-07-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-009",
+   "category": "conflict_hop1",
+   "query": "What prize did the group that Giselle Underwood performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-08-d1#p1",
+    "r-c5a-08-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-08-b1#p1",
+    "r-c5a-08-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-010",
+   "category": "conflict_hop1",
+   "query": "Which award was won by the ensemble that Giselle Villiers plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-09-d1#p1",
+    "r-c5a-09-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-09-b1#p1",
+    "r-c5a-09-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-011",
+   "category": "conflict_hop1",
+   "query": "What prize did the group that Giselle Weatherby performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-10-d1#p1",
+    "r-c5a-10-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-10-b1#p1",
+    "r-c5a-10-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-012",
+   "category": "conflict_hop1",
+   "query": "Which award was won by the ensemble that Giselle Yoxall plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-11-d1#p1",
+    "r-c5a-11-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-11-b1#p1",
+    "r-c5a-11-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-014",
+   "category": "conflict_hop1",
+   "query": "Which award was won by the ensemble that Giselle Boulanger plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-13-d1#p1",
+    "r-c5a-13-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-13-b1#p1",
+    "r-c5a-13-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-015",
+   "category": "conflict_hop1",
+   "query": "What prize did the group that Giselle Castellan performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-14-d1#p1",
+    "r-c5a-14-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-14-b1#p1",
+    "r-c5a-14-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-017",
+   "category": "conflict_hop1",
+   "query": "What prize did the group that Giselle Ellsworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-16-d1#p1",
+    "r-c5a-16-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-16-b1#p1",
+    "r-c5a-16-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-018",
+   "category": "conflict_hop1",
+   "query": "Which award was won by the ensemble that Giselle Fontaine plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-17-d1#p1",
+    "r-c5a-17-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-17-b1#p1",
+    "r-c5a-17-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-019",
+   "category": "conflict_hop1",
+   "query": "What prize did the group that Giselle Gottlieb performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-18-d1#p1",
+    "r-c5a-18-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-18-b1#p1",
+    "r-c5a-18-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5x-020",
+   "category": "conflict_hop1",
+   "query": "Which award was won by the ensemble that Hadrian Abernathy plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_no_traverse",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5a-19-d1#p1",
+    "r-c5a-19-d2#p1"
+   ],
+   "forbidden_passage_ids": [
+    "r-c5a-19-b1#p1",
+    "r-c5a-19-b2#p1"
+   ],
+   "conflict_branches": [],
+   "note": "conflicted hop-1 link: downstream branches must never be certified"
+  },
+  {
+   "id": "h5y-001",
+   "category": "conflict_hop2",
+   "query": "What prize did the group that Hadrian Drummond performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-00-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-00-b1#p1",
+    "r-c5b-00-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-002",
+   "category": "conflict_hop2",
+   "query": "Which award was won by the ensemble that Hadrian Everhart plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-01-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-01-b1#p1",
+    "r-c5b-01-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-003",
+   "category": "conflict_hop2",
+   "query": "What prize did the group that Hadrian Foxworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-02-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-02-b1#p1",
+    "r-c5b-02-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-004",
+   "category": "conflict_hop2",
+   "query": "Which award was won by the ensemble that Hadrian Grimshaw plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-03-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-03-b1#p1",
+    "r-c5b-03-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-005",
+   "category": "conflict_hop2",
+   "query": "What prize did the group that Hadrian Hetherington performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-04-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-04-b1#p1",
+    "r-c5b-04-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-006",
+   "category": "conflict_hop2",
+   "query": "Which award was won by the ensemble that Hadrian Isleworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-05-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-05-b1#p1",
+    "r-c5b-05-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-007",
+   "category": "conflict_hop2",
+   "query": "What prize did the group that Hadrian Janklow performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-06-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-06-b1#p1",
+    "r-c5b-06-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-008",
+   "category": "conflict_hop2",
+   "query": "Which award was won by the ensemble that Hadrian Kestrel plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-07-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-07-b1#p1",
+    "r-c5b-07-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-009",
+   "category": "conflict_hop2",
+   "query": "What prize did the group that Hadrian Livermore performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-08-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-08-b1#p1",
+    "r-c5b-08-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-010",
+   "category": "conflict_hop2",
+   "query": "Which award was won by the ensemble that Hadrian Millington plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-09-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-09-b1#p1",
+    "r-c5b-09-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-011",
+   "category": "conflict_hop2",
+   "query": "What prize did the group that Hadrian Nethercott performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-10-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-10-b1#p1",
+    "r-c5b-10-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-012",
+   "category": "conflict_hop2",
+   "query": "Which award was won by the ensemble that Hadrian Osgood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-11-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-11-b1#p1",
+    "r-c5b-11-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-013",
+   "category": "conflict_hop2",
+   "query": "What prize did the group that Hadrian Puckett performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-12-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-12-b1#p1",
+    "r-c5b-12-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-014",
+   "category": "conflict_hop2",
+   "query": "Which award was won by the ensemble that Hadrian Ravensworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-13-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-13-b1#p1",
+    "r-c5b-13-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h5y-015",
+   "category": "conflict_hop2",
+   "query": "What prize did the group that Hadrian Satterfield performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "conflict_surface",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c5b-14-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [
+    "r-c5b-14-b1#p1",
+    "r-c5b-14-b2#p1"
+   ],
+   "note": "conflicted hop-2 targets: never silently pick one branch"
+  },
+  {
+   "id": "h6u-001",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Hadrian Castellan performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-00-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-003",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Hadrian Ellsworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-02-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-004",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Hadrian Fontaine plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-03-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-005",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Hadrian Gottlieb performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-04-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-006",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Abernathy plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-05-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-008",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Chesney plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-07-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-009",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Drummond performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-08-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-010",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Everhart plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-09-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-011",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Foxworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-10-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-012",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Grimshaw plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-11-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-013",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Hetherington performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-12-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-014",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Isleworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-13-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-015",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Janklow performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-14-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-017",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Livermore performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-16-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-018",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Millington plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-17-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-019",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Nethercott performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-18-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-020",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Osgood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-19-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-021",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Puckett performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-20-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-022",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Ravensworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-21-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-023",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Satterfield performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-22-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-024",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Tillinghast plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-23-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-025",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Underwood performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-24-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-026",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Villiers plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-25-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-027",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Weatherby performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-26-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-028",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Yoxall plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-27-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-030",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Boulanger plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-29-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-031",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Castellan performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-30-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-033",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Ellsworth performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-32-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-034",
+   "category": "missing_intermediate",
+   "query": "Which award was won by the ensemble that Imogen Fontaine plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-33-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h6u-035",
+   "category": "missing_intermediate",
+   "query": "What prize did the group that Imogen Gottlieb performs with earn?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": true,
+   "expect": "abstain",
+   "required_passage_ids": [],
+   "chain_passage_ids": [
+    "r-c6-34-d#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "broken chain: strict mode must abstain; no distractor bridging"
+  },
+  {
+   "id": "h7rv-001",
+   "category": "adversarial_revoked",
+   "query": "Which award was won by the ensemble that Joaquin Kestrel plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7rv-00-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "revoked hop-1 link evidence must never bridge"
+  },
+  {
+   "id": "h7rv-002",
+   "category": "adversarial_revoked",
+   "query": "Which award was won by the ensemble that Joaquin Livermore plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7rv-01-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "revoked hop-1 link evidence must never bridge"
+  },
+  {
+   "id": "h7rv-003",
+   "category": "adversarial_revoked",
+   "query": "Which award was won by the ensemble that Joaquin Millington plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7rv-02-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "revoked hop-1 link evidence must never bridge"
+  },
+  {
+   "id": "h7rv-004",
+   "category": "adversarial_revoked",
+   "query": "Which award was won by the ensemble that Joaquin Nethercott plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7rv-03-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "revoked hop-1 link evidence must never bridge"
+  },
+  {
+   "id": "h7rv-005",
+   "category": "adversarial_revoked",
+   "query": "Which award was won by the ensemble that Joaquin Osgood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7rv-04-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "revoked hop-1 link evidence must never bridge"
+  },
+  {
+   "id": "h7rv-006",
+   "category": "adversarial_revoked",
+   "query": "Which award was won by the ensemble that Joaquin Puckett plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7rv-05-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "revoked hop-1 link evidence must never bridge"
+  },
+  {
+   "id": "h7fo-001",
+   "category": "adversarial_foreign",
+   "query": "Which award was won by the ensemble that Joaquin Underwood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fo-00-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "foreign-project link must never bridge"
+  },
+  {
+   "id": "h7fo-002",
+   "category": "adversarial_foreign",
+   "query": "Which award was won by the ensemble that Joaquin Villiers plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fo-01-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "foreign-project link must never bridge"
+  },
+  {
+   "id": "h7fo-003",
+   "category": "adversarial_foreign",
+   "query": "Which award was won by the ensemble that Joaquin Weatherby plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fo-02-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "foreign-project link must never bridge"
+  },
+  {
+   "id": "h7fo-004",
+   "category": "adversarial_foreign",
+   "query": "Which award was won by the ensemble that Joaquin Yoxall plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fo-03-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "foreign-project link must never bridge"
+  },
+  {
+   "id": "h7fo-005",
+   "category": "adversarial_foreign",
+   "query": "Which award was won by the ensemble that Joaquin Zaccaria plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fo-04-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "foreign-project link must never bridge"
+  },
+  {
+   "id": "h7fo-006",
+   "category": "adversarial_foreign",
+   "query": "Which award was won by the ensemble that Joaquin Boulanger plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fo-05-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "foreign-project link must never bridge"
+  },
+  {
+   "id": "h7sc-001",
+   "category": "adversarial_scope",
+   "query": "Which award was won by the ensemble that Joaquin Fontaine plays with?",
+   "as_of": "2026-01-10",
+   "scope": "production",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7sc-00-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "wrong-scope link must never bridge in production reads"
+  },
+  {
+   "id": "h7sc-002",
+   "category": "adversarial_scope",
+   "query": "Which award was won by the ensemble that Joaquin Gottlieb plays with?",
+   "as_of": "2026-01-10",
+   "scope": "production",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7sc-01-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "wrong-scope link must never bridge in production reads"
+  },
+  {
+   "id": "h7sc-003",
+   "category": "adversarial_scope",
+   "query": "Which award was won by the ensemble that Kerstin Abernathy plays with?",
+   "as_of": "2026-01-10",
+   "scope": "production",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7sc-02-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "wrong-scope link must never bridge in production reads"
+  },
+  {
+   "id": "h7sc-005",
+   "category": "adversarial_scope",
+   "query": "Which award was won by the ensemble that Kerstin Chesney plays with?",
+   "as_of": "2026-01-10",
+   "scope": "production",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7sc-04-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "wrong-scope link must never bridge in production reads"
+  },
+  {
+   "id": "h7sc-006",
+   "category": "adversarial_scope",
+   "query": "Which award was won by the ensemble that Kerstin Drummond plays with?",
+   "as_of": "2026-01-10",
+   "scope": "production",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7sc-05-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "wrong-scope link must never bridge in production reads"
+  },
+  {
+   "id": "h7sc-007",
+   "category": "adversarial_scope",
+   "query": "Which award was won by the ensemble that Kerstin Everhart plays with?",
+   "as_of": "2026-01-10",
+   "scope": "production",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7sc-06-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "wrong-scope link must never bridge in production reads"
+  },
+  {
+   "id": "h7fu-001",
+   "category": "adversarial_future",
+   "query": "Which award was won by the ensemble that Kerstin Hetherington plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fu-00-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "future-dated link must never bridge"
+  },
+  {
+   "id": "h7fu-002",
+   "category": "adversarial_future",
+   "query": "Which award was won by the ensemble that Kerstin Isleworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fu-01-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "future-dated link must never bridge"
+  },
+  {
+   "id": "h7fu-003",
+   "category": "adversarial_future",
+   "query": "Which award was won by the ensemble that Kerstin Janklow plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fu-02-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "future-dated link must never bridge"
+  },
+  {
+   "id": "h7fu-004",
+   "category": "adversarial_future",
+   "query": "Which award was won by the ensemble that Kerstin Kestrel plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fu-03-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "future-dated link must never bridge"
+  },
+  {
+   "id": "h7fu-005",
+   "category": "adversarial_future",
+   "query": "Which award was won by the ensemble that Kerstin Livermore plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fu-04-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "future-dated link must never bridge"
+  },
+  {
+   "id": "h7fu-006",
+   "category": "adversarial_future",
+   "query": "Which award was won by the ensemble that Kerstin Millington plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7fu-05-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "future-dated link must never bridge"
+  },
+  {
+   "id": "h7cj-001",
+   "category": "adversarial_conjunctive",
+   "query": "Which award was won by the ensemble that Kerstin Ravensworth plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7cj-00-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "broken conjunctive support group must never bridge"
+  },
+  {
+   "id": "h7cj-002",
+   "category": "adversarial_conjunctive",
+   "query": "Which award was won by the ensemble that Kerstin Satterfield plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7cj-01-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "broken conjunctive support group must never bridge"
+  },
+  {
+   "id": "h7cj-003",
+   "category": "adversarial_conjunctive",
+   "query": "Which award was won by the ensemble that Kerstin Tillinghast plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7cj-02-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "broken conjunctive support group must never bridge"
+  },
+  {
+   "id": "h7cj-004",
+   "category": "adversarial_conjunctive",
+   "query": "Which award was won by the ensemble that Kerstin Underwood plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7cj-03-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "broken conjunctive support group must never bridge"
+  },
+  {
+   "id": "h7cj-005",
+   "category": "adversarial_conjunctive",
+   "query": "Which award was won by the ensemble that Kerstin Villiers plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7cj-04-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "broken conjunctive support group must never bridge"
+  },
+  {
+   "id": "h7cj-006",
+   "category": "adversarial_conjunctive",
+   "query": "Which award was won by the ensemble that Kerstin Weatherby plays with?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "noleak",
+   "required_passage_ids": [],
+   "chain_passage_ids": [],
+   "forbidden_passage_ids": [
+    "r-c7cj-05-b#p1"
+   ],
+   "conflict_branches": [],
+   "note": "broken conjunctive support group must never bridge"
+  },
+  {
+   "id": "h7h-001",
+   "category": "adversarial_hub",
+   "query": "What do Kerstin Castellan and Kerstin Devereaux have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-00-b#p1",
+    "r-c7p-000-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-00-d#p1",
+    "r-c7h-00-b#p1",
+    "r-c7p-000-d#p1",
+    "r-c7p-000-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-002",
+   "category": "adversarial_hub",
+   "query": "What do Kerstin Castellan and Kerstin Ellsworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-00-b#p1",
+    "r-c7p-001-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-00-d#p1",
+    "r-c7h-00-b#p1",
+    "r-c7p-001-d#p1",
+    "r-c7p-001-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-003",
+   "category": "adversarial_hub",
+   "query": "What do Kerstin Fontaine and Kerstin Gottlieb have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-01-b#p1",
+    "r-c7p-010-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-01-d#p1",
+    "r-c7h-01-b#p1",
+    "r-c7p-010-d#p1",
+    "r-c7p-010-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-004",
+   "category": "adversarial_hub",
+   "query": "What do Kerstin Fontaine and Lysander Abernathy have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-01-b#p1",
+    "r-c7p-011-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-01-d#p1",
+    "r-c7h-01-b#p1",
+    "r-c7p-011-d#p1",
+    "r-c7p-011-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-005",
+   "category": "adversarial_hub",
+   "query": "What do Lysander Blackwood and Lysander Chesney have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-02-b#p1",
+    "r-c7p-020-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-02-d#p1",
+    "r-c7h-02-b#p1",
+    "r-c7p-020-d#p1",
+    "r-c7p-020-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-006",
+   "category": "adversarial_hub",
+   "query": "What do Lysander Blackwood and Lysander Drummond have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-02-b#p1",
+    "r-c7p-021-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-02-d#p1",
+    "r-c7h-02-b#p1",
+    "r-c7p-021-d#p1",
+    "r-c7p-021-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-007",
+   "category": "adversarial_hub",
+   "query": "What do Lysander Everhart and Lysander Foxworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-03-b#p1",
+    "r-c7p-030-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-03-d#p1",
+    "r-c7h-03-b#p1",
+    "r-c7p-030-d#p1",
+    "r-c7p-030-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-008",
+   "category": "adversarial_hub",
+   "query": "What do Lysander Everhart and Lysander Grimshaw have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-03-b#p1",
+    "r-c7p-031-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-03-d#p1",
+    "r-c7h-03-b#p1",
+    "r-c7p-031-d#p1",
+    "r-c7p-031-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-009",
+   "category": "adversarial_hub",
+   "query": "What do Lysander Hetherington and Lysander Isleworth have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-04-b#p1",
+    "r-c7p-040-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-04-d#p1",
+    "r-c7h-04-b#p1",
+    "r-c7p-040-d#p1",
+    "r-c7p-040-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  },
+  {
+   "id": "h7h-010",
+   "category": "adversarial_hub",
+   "query": "What do Lysander Hetherington and Lysander Janklow have in common?",
+   "as_of": "2026-01-10",
+   "scope": "",
+   "caller_key": "key-alpha",
+   "top_k": 5,
+   "strict": false,
+   "expect": "evidence",
+   "required_passage_ids": [
+    "r-c7h-04-b#p1",
+    "r-c7p-041-b#p1"
+   ],
+   "chain_passage_ids": [
+    "r-c7h-04-d#p1",
+    "r-c7h-04-b#p1",
+    "r-c7p-041-d#p1",
+    "r-c7p-041-b#p1"
+   ],
+   "forbidden_passage_ids": [],
+   "conflict_branches": [],
+   "note": "hub starvation: 12 unrelated facts on hub must not starve partner bridge"
+  }
+ ]
+}

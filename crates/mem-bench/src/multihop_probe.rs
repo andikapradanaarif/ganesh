@@ -330,8 +330,15 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     // lexically invisible — genuinely sits outside the L3 pool and the
     // L3-vs-L4 delta measures graph rescue rather than pooling luck.
     // The value is reported verbatim in the probe output.
-    std::env::set_var("MEM_RERANK_POOL", "8");
-    std::env::set_var("MEM_EXPANDED_POOL_FLOOR", "8");
+    // The compact pool is the diagnostic default; an operator measuring the
+    // default serving configuration overrides both variables externally
+    // (the report's measurement_config must then record the true values).
+    if std::env::var("MEM_RERANK_POOL").is_err() {
+        std::env::set_var("MEM_RERANK_POOL", "8");
+    }
+    if std::env::var("MEM_EXPANDED_POOL_FLOOR").is_err() {
+        std::env::set_var("MEM_EXPANDED_POOL_FLOOR", "8");
+    }
     let server = spawn_server(&db, &policy);
     let rest = server.rest.clone();
 
@@ -595,7 +602,11 @@ pub fn run_multihop_probe(out_path: Option<&str>) -> i32 {
     let recall = |hits: usize, denom: usize| hits as f64 / denom as f64;
     let report = json!({
         "kind": "multihop-probe.v1",
-        "measurement_config": { "candidate_pool": 8, "expanded_pool_floor": 8, "top_k": 5 },
+        "measurement_config": {
+            "candidate_pool": std::env::var("MEM_RERANK_POOL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8),
+            "expanded_pool_floor": std::env::var("MEM_EXPANDED_POOL_FLOOR").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8),
+            "top_k": 5
+        },
         "scenarios": n,
         "pairs": npairs,
         "individual_bridge_recall": {

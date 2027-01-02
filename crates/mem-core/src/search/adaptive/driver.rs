@@ -10,7 +10,7 @@ use crate::search::select::RerankMemo;
 use crate::store::{eligible_revisions, Store, StoreError};
 use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier, ExecutionTrace, SearchResponse};
 
-use super::bridge::{append_candidates, bridge_passages, build_corpus_view_from_passages};
+use super::bridge::{append_candidates, bridge_passages, build_corpus_view_from_passages, legacy_single_hop_bridge_passages, BridgeCandidate, BridgeRequest};
 use super::verdict::{cap_step, escalate_reason, l0_verdict, l1_corroboration, Verdict};
 use super::{insufficient, AdaptiveNeed};
 
@@ -42,6 +42,14 @@ pub struct AdaptiveDriver {
     /// admission cap — empty unless `capture_funnel` is on, so the hot path
     /// pays zero extra allocation.
     pub(crate) l4_discovered_ids_capture: Vec<String>,
+    /// Truth-verified structured query-seed metadata of the ADMITTED L4
+    /// bridges plus the primary seeds' normalized mention surfaces —
+    /// injected into `evaluate_inner` exclusively on the L4 re-evaluation
+    /// so wide-cascade clamp interaction and entity-balanced selection
+    /// activate exactly there and nowhere else (inert on L0-L3 and legacy).
+    pub(crate) l4_structured_bridges: std::collections::HashMap<String, crate::search::select::StructuredBridgeMeta>,
+    pub(crate) l4_conflict_group_branches: std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+    pub(crate) l4_seed_mentions: Vec<(String, Vec<String>)>,
     result: Option<(SearchResponse, ExecutionTrace)>,
     result_debug: Option<SearchDebug>,
     l3_debug: Option<SearchDebug>,
@@ -80,6 +88,60 @@ pub struct AdaptiveDriver {
     /// claim, judged by overlap with the query's non-entity content terms.
     pub(crate) l1_targeted_evidence: Vec<crate::facts::graph_read::TargetedEvidence>,
     pub(crate) l1_non_entity_terms: std::collections::HashSet<String>,
+}
+
+/// Entity-balanced L4 admission, pure and deterministic: round-robin one
+/// candidate at a time across distinct primary query seed entities (in
+/// query-resolution order, each bucket pre-ordered by discovery), then fill
+/// any leftover admission budget with the remaining highest-priority
+/// candidates regardless of bucket. One high-degree hub entity can never
+/// starve a second query entity: its bucket contributes exactly one
+/// candidate per round like every other seed.
+pub(crate) fn admit_bridges_balanced(discovered: Vec<BridgeCandidate>, cap: usize) -> Vec<BridgeCandidate> {
+    // Buckets in first-appearance order — discovery emits primary seed
+    // buckets in query-resolution order with the unattributed bucket last.
+    let mut order: Vec<Option<String>> = Vec::new();
+    let mut buckets: std::collections::HashMap<Option<String>, std::collections::VecDeque<BridgeCandidate>> = std::collections::HashMap::new();
+    for cand in discovered {
+        let key = cand.seed_entity_id.clone();
+        if !buckets.contains_key(&key) {
+            order.push(key.clone());
+            buckets.insert(key.clone(), std::collections::VecDeque::new());
+        }
+        buckets.get_mut(&key).expect("bucket").push_back(cand);
+    }
+    let structured_keys: Vec<Option<String>> = order.iter().filter(|k| k.is_some()).cloned().collect();
+    let mut admitted: Vec<BridgeCandidate> = Vec::new();
+    // Round 1: round-robin across primary query seed buckets only.
+    loop {
+        if admitted.len() >= cap {
+            return admitted;
+        }
+        let mut progressed = false;
+        for key in &structured_keys {
+            if admitted.len() >= cap {
+                return admitted;
+            }
+            if let Some(cand) = buckets.get_mut(key).and_then(|b| b.pop_front()) {
+                admitted.push(cand);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    // Round 2: leftover budget fills with the remaining highest-priority
+    // candidates — unattributed pivots and Bridge B lexical hits included.
+    let mut rest: Vec<BridgeCandidate> = buckets.into_values().flatten().collect();
+    rest.sort_by(|a, b| b.hop_depth.cmp(&a.hop_depth).then(b.priority.cmp(&a.priority)).then(a.passage_id.cmp(&b.passage_id)));
+    for cand in rest {
+        if admitted.len() >= cap {
+            break;
+        }
+        admitted.push(cand);
+    }
+    admitted
 }
 
 /// Traced fetch for the adaptive ladder: identical retrieval, plus the
@@ -136,6 +198,9 @@ impl AdaptiveDriver {
             l4_bridge_ids: Vec::new(),
             l4_discovery_ran: false,
             l4_discovered_ids_capture: Vec::new(),
+            l4_structured_bridges: std::collections::HashMap::new(),
+            l4_conflict_group_branches: std::collections::HashMap::new(),
+            l4_seed_mentions: Vec::new(),
             result: None,
             result_debug: None,
             l3_debug: None,
@@ -347,248 +412,293 @@ impl AdaptiveDriver {
             _ => None,
         };
         match self.need {
-            AdaptiveNeed::LexicalView => {
-                let terms = query_terms(&self.query);
-                if terms.is_empty() {
-                    // Stopword-only queries never reach recall, but the
-                    // funnel must still certify the eligible corpus they
-                    // missed — zero counts would impersonate an empty store.
-                    self.capture_empty_recall_counts(store, projects, as_of, query_scope);
-                    return Ok(());
-                }
-                let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
-                // Expanded-recall parity with the legacy pipeline: wide
-                // intent classes widen the pool exactly as the non-adaptive
-                // read path does — the ladder accelerates narrow lookups and
-                // adds structured bridging, it never narrows retrieval.
-                let mut cfg = self.cfg.clone();
-                if query_plan.expanded_recall {
-                    cfg.candidate_limit = cfg.candidate_limit.max(cfg.expanded_pool_floor);
-                }
-                let temporal_window = if self.top_k > 3 {
-                    crate::temporal::parse_temporal_query_as_of(&self.query, as_of)
-                } else {
-                    None
-                };
-                // qvec = None: the dense scan inside fetch is skipped entirely,
-                // so L0/L1 pay zero embedding scan cost.
-                let view = fetch_view_traced(store, &terms, None, &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, self.cfg.capture_funnel, &mut self.empty_recall_funnel)?;
-                self.lexical_view = view;
-                Ok(())
-            }
-            AdaptiveNeed::TargetedL1 => {
-                let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
-                // Indexed entity resolution + bounded effective-truth read —
-                // the single graph_read owner, zero ad-hoc visibility SQL.
-                let detailed = graph_read::resolve_query_entities_detailed(store, &self.query, projects, 8)?;
-                let seeds: Vec<String> = {
-                    let mut v: Vec<String> = Vec::new();
-                    for (eid, _) in &detailed {
-                        if !v.contains(eid) {
-                            v.push(eid.clone());
-                        }
-                    }
-                    v
-                };
-                self.l1_matched_entities = seeds.clone();
-                self.l1_matched_mentions = detailed.iter().map(|(_, norm)| norm.clone()).collect();
-                // H4: the query's non-entity stemmed content terms — the
-                // claim being asked ABOUT the entities. Stemmed tokens of
-                // every matched entity mention are subtracted, so "Where
-                // does Alice live?" reduces to {live} and a (Alice, likes,
-                // Paris) grounding can never corroborate it.
-                let all_terms: std::collections::HashSet<String> =
-                    crate::search::tokenize::stemmed_tokens(&self.query).into_iter().collect();
-                let mut mention_terms: std::collections::HashSet<String> = std::collections::HashSet::new();
-                for (_, phrase_norm) in &detailed {
-                    for t in crate::search::tokenize::stemmed_tokens(phrase_norm) {
-                        mention_terms.insert(t);
-                    }
-                }
-                self.l1_non_entity_terms = all_terms.difference(&mention_terms).cloned().collect();
-                let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
-                self.capture_l1_targeted(&targeted);
-                self.l1_targeted_pids = targeted.iter().cloned().collect();
-                self.l1_targeted_evidence = graph_read::targeted_evidence_for(&facts);
-                match self.lexical_view.as_mut() {
-                    Some(view) => append_candidates(store, view, targeted, &eligible)?,
-                    None => {
-                        if targeted.is_empty() {
-                            self.pending_targeted = targeted;
-                        } else {
-                            // K7: zero lexical hits but genuine grounded
-                            // evidence — L1 must evaluate THAT evidence, so
-                            // construct the corpus view directly from it.
-                            let terms = query_terms(&self.query);
-                            let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
-                            let view = build_corpus_view_from_passages(store, &terms, targeted, &eligible, query_plan, self.cfg.capture_funnel)?;
-                            if view.candidates.is_empty() {
-                                self.pending_targeted = Vec::new();
-                            } else {
-                                self.lexical_view = Some(view);
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            AdaptiveNeed::HybridView => {
-                let terms = query_terms(&self.query);
-                if terms.is_empty() {
-                    self.capture_empty_recall_counts(store, projects, as_of, query_scope);
-                    return Ok(());
-                }
-                self.dense_used = self.qvec.is_some();
-                let query_plan = self.hybrid_plan();
-                let mut cfg = self.cfg.clone();
-                if query_plan.expanded_recall {
-                    cfg.candidate_limit = cfg.candidate_limit.max(cfg.expanded_pool_floor);
-                }
-                let temporal_window = if self.top_k > 3 {
-                    crate::temporal::parse_temporal_query_as_of(&self.query, as_of)
-                } else {
-                    None
-                };
-                let view = fetch_view_traced(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, self.cfg.capture_funnel, &mut self.empty_recall_funnel)?;
-                self.hybrid_view = view;
-                // Hybrid rounds always intend dense recall when the embedder
-                // is available: a missing embedding here is a genuine
-                // inference failure, not an intentional lexical-only scan.
-                // The upgrade applies to the non-empty view's funnel AND the
-                // preserved empty-recall funnel alike.
-                if self.qvec.is_none() && crate::embed::available() {
-                    if let Some(v) = self.hybrid_view.as_mut() {
-                        if let Some(f) = v.funnel.as_mut() {
-                            if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
-                                f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
-                            }
-                        }
-                    }
-                    if let Some(f) = self.empty_recall_funnel.as_mut() {
-                        if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
-                            f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
-                        }
-                    }
-                }
-                // H6: a completely empty hybrid fetch must never strand
-                // targeted-only grounded evidence — when neither retriever
-                // surfaces the passages the graph knows answer the query,
-                // the hybrid view is BUILT from that evidence so strict
-                // acceptance remains free to abstain on the real text.
-                if self.hybrid_view.is_none() {
-                    let mut targeted_pids: Vec<String> = Vec::new();
-                    if let Some(lex) = self.lexical_view.as_ref() {
-                        for c in &lex.candidates {
-                            if self.l1_targeted_pids.contains(&c.passage_id) && !targeted_pids.contains(&c.passage_id) {
-                                targeted_pids.push(c.passage_id.clone());
-                            }
-                        }
-                    }
-                    for p in &self.pending_targeted {
-                        if !targeted_pids.contains(p) {
-                            targeted_pids.push(p.clone());
-                        }
-                    }
-                    if targeted_pids.is_empty() && self.top_k > 3 {
-                        // Wide reads skipped L1 up front: run the bounded
-                        // targeted entity lookup now as a zero-cost fallback
-                        // (empty on ordinary queries where hybrid fetch is
-                        // non-empty and this whole branch never runs).
-                        let seeds = graph_read::resolve_query_entities_indexed(store, &self.query, projects, 8)?;
-                        if !seeds.is_empty() {
-                            let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
-                            self.capture_l1_targeted(&targeted);
-                            for p in &targeted {
-                                self.l1_targeted_pids.insert(p.clone());
-                            }
-                            self.l1_targeted_evidence = graph_read::targeted_evidence_for(&facts);
-                            targeted_pids = targeted;
-                        }
-                    }
-                    if !targeted_pids.is_empty() {
-                        let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
-                        let mut built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan, self.cfg.capture_funnel)?;
-                        if !built.candidates.is_empty() {
-                            // F14: the rescue view REPLACES the empty hybrid
-                            // fetch, so it inherits that fetch's measured
-                            // dense-execution truth — a model mismatch (or an
-                            // executed empty scan, or an unavailable backend)
-                            // must not regress to `NotRequested` just because
-                            // targeted evidence rescued the round. Both fields
-                            // copy together, preserving the invariant
-                            // `dense_ran == (dense_execution == Executed)`.
-                            // Zero work when capture is off: both funnels are
-                            // `None` then.
-                            if let (Some(bf), Some(preserved)) = (built.funnel.as_mut(), self.empty_recall_funnel.as_ref()) {
-                                bf.dense_execution = preserved.dense_execution;
-                                bf.dense_ran = preserved.dense_ran;
-                            }
-                            self.hybrid_view = Some(built);
-                            // The rescue consumed the empty-fetch evidence —
-                            // no stale state may outlive it.
-                            self.empty_recall_funnel = None;
-                        }
-                    }
-
-                }
-                // L1 targeted hits join the hybrid pool (spec 2.3), even
-                // when the lexical pool was empty and they never merged.
-                if !self.pending_targeted.is_empty() {
-                    if let Some(hybrid) = self.hybrid_view.as_mut() {
-                        let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
-                        let pending = std::mem::take(&mut self.pending_targeted);
-                        append_candidates(store, hybrid, pending, &eligible)?;
-                    }
-                }
-                if let (Some(hybrid), Some(lexical)) = (self.hybrid_view.as_mut(), self.lexical_view.as_ref()) {
-                    let present: HashSet<String> = hybrid.candidates.iter().map(|c| c.passage_id.clone()).collect();
-                    let missing: Vec<crate::search::CandidateRow> = lexical
-                        .candidates
-                        .iter()
-                        .filter(|c| !c.lexically_matched && !present.contains(&c.passage_id))
-                        .cloned()
-                        .collect();
-                    for cand in missing {
-                        if !hybrid.candidates.iter().any(|c| c.passage_id == cand.passage_id) {
-                            let captured_pid = hybrid.funnel.as_ref().map(|_| cand.passage_id.clone());
-                            hybrid.candidates.push(cand);
-                            if let (Some(f), Some(pid)) = (hybrid.funnel.as_mut(), captured_pid) {
-                                f.pool_ids.push(pid);
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            AdaptiveNeed::BridgeL4 => {
-                if self.hybrid_view.is_none() {
-                    return Ok(());
-                }
-                let bridges = bridge_passages(store, &self.query, projects, as_of, query_scope, &self.l3_top, self.hybrid_view.as_ref())?;
-                // The discovery pass RAN — even when it returns zero bridges.
-                // That distinction is the conditional-recall denominator:
-                // "ran, found nothing" is evidence; "never ran" is not.
-                self.l4_discovery_ran = true;
-                self.l4_candidates_found = bridges.len();
-                // Discovery-vs-admission attribution (capture-only): every
-                // discovered bridge is remembered before the cap so the
-                // funnel can distinguish "never found" from "found but cut".
-                if self.cfg.capture_funnel {
-                    self.l4_discovered_ids_capture = bridges.clone();
-                }
-                // At most the 6 highest-priority bridges are admitted for
-                // rescoring (up to 12 discovered still report in
-                // l4_candidates_found) — bounding marginal MiniLM inference.
-                let top: Vec<String> = bridges.into_iter().take(6).collect();
-                self.l4_bridge_ids = top.clone();
-                if let Some(view) = self.hybrid_view.as_mut() {
-                    let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
-                    append_candidates(store, view, top, &eligible)?;
-                }
-                Ok(())
-            }
+            AdaptiveNeed::LexicalView => self.fetch_lexical_view(store, projects, as_of, query_scope),
+            AdaptiveNeed::TargetedL1 => self.fetch_targeted_l1(store, projects, as_of, query_scope),
+            AdaptiveNeed::HybridView => self.fetch_hybrid_view(store, projects, as_of, query_scope),
+            AdaptiveNeed::BridgeL4 => self.fetch_bridge_l4(store, projects, as_of, query_scope),
             AdaptiveNeed::Done => Ok(()),
         }
+    }
+
+    fn fetch_lexical_view(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<(), StoreError> {
+        let terms = query_terms(&self.query);
+        if terms.is_empty() {
+            self.capture_empty_recall_counts(store, projects, as_of, query_scope);
+            return Ok(());
+        }
+        let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
+        let mut cfg = self.cfg.clone();
+        if query_plan.expanded_recall {
+            cfg.candidate_limit = cfg.candidate_limit.max(cfg.expanded_pool_floor);
+        }
+        let temporal_window = (self.top_k > 3).then(|| crate::temporal::parse_temporal_query_as_of(&self.query, as_of)).flatten();
+        let view = fetch_view_traced(store, &terms, None, &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, self.cfg.capture_funnel, &mut self.empty_recall_funnel)?;
+        self.lexical_view = view;
+        Ok(())
+    }
+
+    fn fetch_targeted_l1(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<(), StoreError> {
+        let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+        let detailed = graph_read::resolve_query_entities_detailed(store, &self.query, projects, 8)?;
+        let mut seen_seeds = HashSet::new();
+        let mut seeds: Vec<String> = Vec::new();
+        for (eid, _) in &detailed {
+            if seen_seeds.insert(eid.as_str()) {
+                seeds.push(eid.clone());
+            }
+        }
+        self.l1_matched_entities = seeds.clone();
+        self.l1_matched_mentions = detailed.iter().map(|(_, norm)| norm.clone()).collect();
+        let all_terms: HashSet<String> = crate::search::tokenize::stemmed_tokens(&self.query).into_iter().collect();
+        let mut mention_terms: HashSet<String> = HashSet::new();
+        for (_, phrase_norm) in &detailed {
+            for t in crate::search::tokenize::stemmed_tokens(phrase_norm) {
+                mention_terms.insert(t);
+            }
+        }
+        self.l1_non_entity_terms = all_terms.difference(&mention_terms).cloned().collect();
+        let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+        self.capture_l1_targeted(&targeted);
+        self.l1_targeted_pids = targeted.iter().cloned().collect();
+        self.l1_targeted_evidence = graph_read::targeted_evidence_for(&facts);
+        match self.lexical_view.as_mut() {
+            Some(view) => append_candidates(store, view, targeted, &eligible)?,
+            None if targeted.is_empty() => self.pending_targeted = targeted,
+            None => {
+                let terms = query_terms(&self.query);
+                let query_plan = plan::plan_query_with_embedding(&self.query, self.top_k, None);
+                let view = build_corpus_view_from_passages(store, &terms, targeted, &eligible, query_plan, self.cfg.capture_funnel)?;
+                if view.candidates.is_empty() {
+                    self.pending_targeted = Vec::new();
+                } else {
+                    self.lexical_view = Some(view);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch_hybrid_view(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<(), StoreError> {
+        let terms = query_terms(&self.query);
+        if terms.is_empty() {
+            self.capture_empty_recall_counts(store, projects, as_of, query_scope);
+            return Ok(());
+        }
+        self.dense_used = self.qvec.is_some();
+        let query_plan = self.hybrid_plan();
+        let mut cfg = self.cfg.clone();
+        if query_plan.expanded_recall {
+            cfg.candidate_limit = cfg.candidate_limit.max(cfg.expanded_pool_floor);
+        }
+        let temporal_window = (self.top_k > 3).then(|| crate::temporal::parse_temporal_query_as_of(&self.query, as_of)).flatten();
+        let view = fetch_view_traced(store, &terms, self.qvec.as_deref(), &cfg, projects, as_of, query_scope, temporal_window.as_ref(), query_plan, self.cfg.capture_funnel, &mut self.empty_recall_funnel)?;
+        self.hybrid_view = view;
+        if self.qvec.is_none() && crate::embed::available() {
+            if let Some(f) = self.hybrid_view.as_mut().and_then(|v| v.funnel.as_mut()) {
+                if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                    f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                }
+            }
+            if let Some(f) = self.empty_recall_funnel.as_mut() {
+                if f.dense_execution == crate::search::funnel::DenseExecution::NotRequested {
+                    f.dense_execution = crate::search::funnel::DenseExecution::QueryEmbeddingFailed;
+                }
+            }
+        }
+        if self.hybrid_view.is_none() {
+            let mut targeted_pids: Vec<String> = Vec::new();
+            let mut seen_pids: HashSet<String> = HashSet::new();
+            if let Some(lex) = self.lexical_view.as_ref() {
+                for c in &lex.candidates {
+                    if self.l1_targeted_pids.contains(&c.passage_id) && seen_pids.insert(c.passage_id.clone()) {
+                        targeted_pids.push(c.passage_id.clone());
+                    }
+                }
+            }
+            for p in &self.pending_targeted {
+                if seen_pids.insert(p.clone()) {
+                    targeted_pids.push(p.clone());
+                }
+            }
+            if targeted_pids.is_empty() && self.top_k > 3 {
+                let seeds = graph_read::resolve_query_entities_indexed(store, &self.query, projects, 8)?;
+                if !seeds.is_empty() {
+                    let (targeted, facts) = graph_read::effective_targeted_passages(store, &seeds, projects, as_of, query_scope, 16)?;
+                    self.capture_l1_targeted(&targeted);
+                    for p in &targeted {
+                        self.l1_targeted_pids.insert(p.clone());
+                    }
+                    self.l1_targeted_evidence = graph_read::targeted_evidence_for(&facts);
+                    targeted_pids = targeted;
+                }
+            }
+            if !targeted_pids.is_empty() {
+                let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+                let mut built = build_corpus_view_from_passages(store, &terms, targeted_pids, &eligible, query_plan, self.cfg.capture_funnel)?;
+                if !built.candidates.is_empty() {
+                    if let (Some(bf), Some(preserved)) = (built.funnel.as_mut(), self.empty_recall_funnel.as_ref()) {
+                        bf.dense_execution = preserved.dense_execution;
+                        bf.dense_ran = preserved.dense_ran;
+                    }
+                    self.hybrid_view = Some(built);
+                    self.empty_recall_funnel = None;
+                }
+            }
+        }
+        if !self.pending_targeted.is_empty() {
+            if let Some(hybrid) = self.hybrid_view.as_mut() {
+                let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+                let pending = std::mem::take(&mut self.pending_targeted);
+                append_candidates(store, hybrid, pending, &eligible)?;
+            }
+        }
+        if let (Some(hybrid), Some(lexical)) = (self.hybrid_view.as_mut(), self.lexical_view.as_ref()) {
+            let mut present: HashSet<String> = hybrid.candidates.iter().map(|c| c.passage_id.clone()).collect();
+            for cand in lexical.candidates.iter().filter(|c| !c.lexically_matched) {
+                if present.insert(cand.passage_id.clone()) {
+                    let captured_pid = hybrid.funnel.as_ref().map(|_| cand.passage_id.clone());
+                    hybrid.candidates.push(cand.clone());
+                    if let (Some(f), Some(pid)) = (hybrid.funnel.as_mut(), captured_pid) {
+                        f.pool_ids.push(pid);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch_bridge_l4(&mut self, store: &Store, projects: &[String], as_of: &str, query_scope: &str) -> Result<(), StoreError> {
+        if self.hybrid_view.is_none() {
+            return Ok(());
+        }
+        // Single query-entity resolution per L4 pass: derive both the
+        // traversal's `primary_seeds` and the selection's `l4_seed_mentions`
+        // from this one indexed call.
+        let detailed = graph_read::resolve_query_entities_detailed(store, &self.query, projects, 8)?;
+        let mut seen_seeds = HashSet::new();
+        let mut primary_seeds: Vec<String> = Vec::new();
+        for (eid, _) in &detailed {
+            if seen_seeds.insert(eid.as_str()) {
+                primary_seeds.push(eid.clone());
+            }
+        }
+        let multihop_intent = self.hybrid_plan().intent == QueryIntent::MultiHop;
+        let req = BridgeRequest {
+            query: &self.query,
+            primary_seeds: &primary_seeds,
+            projects,
+            as_of,
+            query_scope,
+            l3_top: &self.l3_top,
+            hybrid_view: self.hybrid_view.as_ref(),
+        };
+        if !multihop_intent {
+            // F4: preserve exact pre-PR #265 single-hop Bridge A + Bridge B
+            // behavior (cap 6, no structured context) for non-MultiHop L4
+            // escalations (ListOrCount, PreferenceInference, multipart).
+            let bridges = legacy_single_hop_bridge_passages(store, &req)?;
+            self.l4_discovery_ran = true;
+            self.l4_candidates_found = bridges.len();
+            if self.cfg.capture_funnel {
+                self.l4_discovered_ids_capture = bridges.clone();
+            }
+            let top: Vec<String> = bridges.into_iter().take(6).collect();
+            self.l4_bridge_ids = top.clone();
+            self.l4_structured_bridges.clear();
+            self.l4_conflict_group_branches.clear();
+            self.l4_seed_mentions.clear();
+            if let Some(view) = self.hybrid_view.as_mut() {
+                let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+                append_candidates(store, view, top, &eligible)?;
+            }
+            return Ok(());
+        }
+        let mut visible_entities: HashSet<String> = HashSet::new();
+        let mut chain_provenance: std::collections::HashMap<String, BridgeCandidate> = std::collections::HashMap::new();
+        let bridges = bridge_passages(store, &req, &mut visible_entities, &mut chain_provenance)?;
+        self.l4_discovery_ran = true;
+        self.l4_candidates_found = bridges.len();
+        if self.cfg.capture_funnel {
+            self.l4_discovered_ids_capture = bridges.iter().map(|c| c.passage_id.clone()).collect();
+        }
+        // F1: record ALL resolved conflicted branch signatures per conflict
+        // group across the entire truth-resolved graph output (before top-3
+        // skipping or admission capping).
+        let mut conflict_group_branches: std::collections::HashMap<String, std::collections::BTreeSet<String>> = std::collections::HashMap::new();
+        for cand in chain_provenance.values().chain(bridges.iter()) {
+            for (gid, sigs) in &cand.conflict_groups {
+                conflict_group_branches.entry(gid.clone()).or_default().extend(sigs.iter().cloned());
+            }
+        }
+        self.l4_conflict_group_branches = conflict_group_branches;
+        let admitted = admit_bridges_balanced(bridges, 8);
+        self.l4_bridge_ids = admitted.iter().map(|c| c.passage_id.clone()).collect();
+        self.l4_structured_bridges = admitted
+            .iter()
+            .filter(|c| c.structured_query_seed)
+            .map(|c| {
+                (
+                    c.passage_id.clone(),
+                    crate::search::select::StructuredBridgeMeta {
+                        seed_entity_id: c.seed_entity_id.clone().unwrap_or_default(),
+                        hop_depth: c.hop_depth,
+                        priority: c.priority,
+                        conflicted: c.conflicted,
+                        chain_root: c.chain_root,
+                        admitted: true,
+                        claim_signatures: c.claim_signatures.clone(),
+                        conflict_groups: c.conflict_groups.clone(),
+                    },
+                )
+            })
+            .collect();
+        // Top-3-resident chain provenance (M1).
+        for (pid, _) in &self.l3_top {
+            if self.l4_structured_bridges.contains_key(pid) {
+                continue;
+            }
+            if let Some(prov) = chain_provenance.get(pid) {
+                if prov.structured_query_seed {
+                    self.l4_structured_bridges.insert(
+                        pid.clone(),
+                        crate::search::select::StructuredBridgeMeta {
+                            seed_entity_id: prov.seed_entity_id.clone().unwrap_or_default(),
+                            hop_depth: prov.hop_depth,
+                            priority: prov.priority,
+                            conflicted: prov.conflicted,
+                            chain_root: prov.chain_root,
+                            admitted: false,
+                            claim_signatures: prov.claim_signatures.clone(),
+                            conflict_groups: prov.conflict_groups.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        let mut ordered: Vec<(String, Vec<String>)> = Vec::new();
+        for (eid, norm) in detailed {
+            if !visible_entities.contains(&eid) {
+                continue;
+            }
+            let stemmed = crate::search::stemmed_tokens(&norm).join(" ");
+            if stemmed.is_empty() {
+                continue;
+            }
+            if let Some(entry) = ordered.iter_mut().find(|(e, _)| *e == eid) {
+                if !entry.1.contains(&stemmed) {
+                    entry.1.push(stemmed);
+                }
+            } else {
+                ordered.push((eid, vec![stemmed]));
+            }
+        }
+        self.l4_seed_mentions = ordered;
+        let top: Vec<String> = admitted.into_iter().map(|c| c.passage_id).collect();
+        if let Some(view) = self.hybrid_view.as_mut() {
+            let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+            append_candidates(store, view, top, &eligible)?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -647,7 +757,7 @@ impl AdaptiveDriver {
         let Some(view) = self.lexical_view.as_ref() else {
             return self.zero_candidates(ExecutionTier::L0, capped, AdaptiveNeed::TargetedL1, ExecutionTier::L1);
         };
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L0));
             self.finish(ExecutionTier::L0, resp, self.capture_debug(debug));
@@ -685,7 +795,7 @@ impl AdaptiveDriver {
         let Some(view) = self.lexical_view.as_ref() else {
             return self.zero_candidates(ExecutionTier::L1, capped, AdaptiveNeed::HybridView, ExecutionTier::L2);
         };
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L1));
             self.finish(ExecutionTier::L1, resp, self.capture_debug(debug));
@@ -755,7 +865,7 @@ impl AdaptiveDriver {
             self.tier = ExecutionTier::L3;
             return true;
         };
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None);
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, true, None, None);
         if capped {
             self.steps.push(cap_step(ExecutionTier::L2));
             self.finish(ExecutionTier::L2, resp, self.capture_debug(debug));
@@ -821,7 +931,7 @@ impl AdaptiveDriver {
             return false;
         };
         let mut memo = std::mem::take(&mut self.rerank_memo);
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo), None);
         self.rerank_memo = memo;
         // Honest trace: rerank_used means the cross-encoder actually produced
         // scores — an available-but-failing reranker never certifies usage.
@@ -902,20 +1012,61 @@ impl AdaptiveDriver {
             self.finish(ExecutionTier::L4, resp, None);
             return;
         };
-        if self.l4_bridge_ids.is_empty() {
-            // Zero bridges survived eligibility: the pool is byte-identical
-            // to the one L3 just evaluated and evaluation is deterministic,
-            // so re-running selection would reproduce the identical response
-            // at full cost — reuse the captured L3 result verbatim.
+        // Monotonic chain-aware acceptance (M3): the L3-result reuse
+        // shortcut is only valid when NO chain-aware context exists at all.
+        // When the router classified the read MultiHop and the seed witness
+        // resolved graph presence (seed mentions or structured provenance),
+        // chain-aware acceptance CHANGES the verdict even over a
+        // byte-identical pool — chain-inconsistent verdict exclusion and
+        // chain-scoped coverage decide abstention, not passage membership.
+        // Skipping the re-evaluation here made broken-chain abstention
+        // depend on whether an unrelated passage happened to be admitted as
+        // a bridge: adding or removing a fact that never enters the answer
+        // could flip insufficient_context to ok, a non-monotonic acceptance
+        // surface. The memoized rerank scores make the re-evaluation cost
+        // pure selection/acceptance compute — zero extra cross-encoder
+        // inference.
+        let multihop_pre = self.hybrid_plan().intent == QueryIntent::MultiHop;
+        let chain_context_present = multihop_pre && (!self.l4_seed_mentions.is_empty() || !self.l4_structured_bridges.is_empty());
+        if self.l4_bridge_ids.is_empty() && !chain_context_present {
+            // Zero bridges survived eligibility AND no chain-aware context
+            // exists: the pool is byte-identical to the one L3 just
+            // evaluated and evaluation is deterministic, so re-running
+            // selection would reproduce the identical response at full
+            // cost — reuse the captured L3 result verbatim.
             self.steps.push(ExecutionStep { tier: ExecutionTier::L4, outcome: ExecutionOutcome::Satisfied, reason: "multihop_no_bridges".to_string() });
             let resp = self.l3_resp.clone().unwrap_or_else(|| insufficient(&self.query, &self.as_of));
             let l3_debug = self.l3_debug.take();
             self.finish(ExecutionTier::L4, resp, l3_debug);
             return;
         }
+        // The completion invariant keys on the router's own classification:
+        // L4 escalation also fires for non-multihop shapes (uncovered
+        // conjunctive clauses, starved list/preference reads) whose answers
+        // legitimately live in hop-1 direct evidence, so chain completion
+        // may only veto when the router itself routed MultiHop. Keys on the
+        // driver's own hybrid plan — the exact classification the ladder
+        // escalated under (injected off-lock with the real query embedding
+        // in production; semantic wh-frame detection is centroid-based,
+        // never lexical).
+        let multihop_intent = self.hybrid_plan().intent == QueryIntent::MultiHop;
+        let structured_ctx = crate::search::select::StructuredBridgeContext {
+            bridges: std::mem::take(&mut self.l4_structured_bridges),
+            conflict_group_branches: std::mem::take(&mut self.l4_conflict_group_branches),
+            seed_mentions: std::mem::take(&mut self.l4_seed_mentions),
+            multihop_intent,
+        };
+        let structured_ref = if !multihop_intent || (structured_ctx.bridges.is_empty() && structured_ctx.seed_mentions.is_empty()) {
+            None
+        } else {
+            Some(&structured_ctx)
+        };
         let mut memo = std::mem::take(&mut self.rerank_memo);
-        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo));
+        let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo), structured_ref);
         self.rerank_memo = memo;
+        self.l4_structured_bridges = structured_ctx.bridges;
+        self.l4_conflict_group_branches = structured_ctx.conflict_group_branches;
+        self.l4_seed_mentions = structured_ctx.seed_mentions;
         self.l4_passages_selected = resp
             .passages
             .iter()

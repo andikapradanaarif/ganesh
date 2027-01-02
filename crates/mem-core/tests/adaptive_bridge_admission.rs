@@ -1,7 +1,7 @@
 //! F2 regression — L4 bridge discovery vs admission attribution. End-to-end
-//! adaptive read with MORE than six graph-discovered bridge passages: the
+//! adaptive read with MORE than eight graph-discovered bridge passages: the
 //! funnel must report the full discovery set in `l4_discovered_ids`, exactly
-//! six admitted bridges in `l4_bridge_ids`, and every discovered-but-cut
+//! eight admitted bridges in `l4_bridge_ids`, and every discovered-but-cut
 //! bridge must classify as `DroppedAtBridgeAdmission` — never `MissedRecall`.
 //! Separate process: the backend overrides are process-global.
 
@@ -132,7 +132,7 @@ fn discovered_but_unadmitted_bridges_classify_as_bridge_admission_drops() {
     imp(&mut store, "r-member", "member", "Alice shares common ground with the ensemble. Alice plays cello with the Harbor Quartet every week.");
     // TEN bridge passages with zero query tokens — with dense disabled the
     // fact graph is their only path into consideration, and ten comfortably
-    // exceeds the admission cap of six.
+    // exceeds the PR 1D entity-balanced admission cap of eight.
     let bridges = [
         "The Harbor Quartet keeps its sheet music in a cedar cabinet.",
         "The Harbor Quartet tunes carefully before every evening session.",
@@ -224,8 +224,8 @@ fn discovered_but_unadmitted_bridges_classify_as_bridge_admission_drops() {
     );
     assert_eq!(
         funnel.l4_bridge_ids.len(),
-        6,
-        "admission caps at exactly six bridges: {:?}",
+        8,
+        "admission caps at exactly eight bridges (the PR 1D entity-balanced cap): {:?}",
         funnel.l4_bridge_ids
     );
     assert!(

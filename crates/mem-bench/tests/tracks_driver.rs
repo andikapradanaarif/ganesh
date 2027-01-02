@@ -175,6 +175,107 @@ fn r2_driver_fails_loudly_without_any_candidate() {
     );
 }
 
+/// R7: an inherited MEM_LIVE_MIGRATION_CANDIDATE_DIR in the parent shell
+/// MUST be cleared before Track 5 parses its explicit experiment arguments,
+/// so a stale outer override can neither hijack a different requested arm
+/// nor mask a missing candidate, while an explicit t5 CLI override still
+/// takes precedence as intended.
+#[test]
+fn r7_inherited_migration_candidate_env_cannot_override_experiment() {
+    // Case 1: inherited stale-768 + requested arm-256 -> certifies arm-256.
+    {
+        let rig = rig("r7_arm");
+        let stale = rig._tmp.path().join("stale-leaf-768");
+        let arm = rig._tmp.path().join("arm-leaf-256");
+        std::fs::create_dir_all(&stale).expect("mkdir stale");
+        std::fs::create_dir_all(&arm).expect("mkdir arm");
+        let stale_str = stale.to_string_lossy().into_owned();
+        let arm_canon = std::fs::canonicalize(&arm).expect("canonicalize arm");
+        let output = run_driver(
+            &rig,
+            &[format!("MEM_EMBEDDER_MODEL_DIR={}", arm.display())],
+            &[
+                ("MEM_LIVE_MIGRATION_CANDIDATE_DIR", &stale_str),
+                ("STUB_CARGO_EXIT", "0"),
+                ("STUB_CARGO_PROOF", "1"),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "driver must succeed for explicit arm-256 despite inherited override — stdout: {} stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = std::fs::read_to_string(&rig.log).expect("stub cargo log");
+        assert!(
+            log.contains(&format!("MEM_LIVE_MIGRATION_CANDIDATE_DIR={}", arm_canon.display())),
+            "driver must certify requested arm-256, not inherited stale-768: {log}"
+        );
+    }
+
+    // Case 2: inherited stale-768 + no candidate arg -> fails loudly, zero cargo runs.
+    {
+        let rig = rig("r7_none");
+        let stale = rig._tmp.path().join("stale-leaf-768");
+        std::fs::create_dir_all(&stale).expect("mkdir stale");
+        let stale_str = stale.to_string_lossy().into_owned();
+        let output = run_driver(
+            &rig,
+            &[],
+            &[
+                ("MEM_LIVE_MIGRATION_CANDIDATE_DIR", &stale_str),
+                ("STUB_CARGO_EXIT", "0"),
+                ("STUB_CARGO_PROOF", "1"),
+            ],
+        );
+        assert!(
+            !output.status.success(),
+            "driver must fail loudly when no candidate arg is supplied, even with inherited env — stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !rig.log.exists(),
+            "cargo must not execute using an inherited MEM_LIVE_MIGRATION_CANDIDATE_DIR"
+        );
+    }
+
+    // Case 3: inherited stale-768 + explicit CLI MEM_LIVE_MIGRATION_CANDIDATE_DIR=arm-384 -> certifies arm-384.
+    {
+        let rig = rig("r7_explicit");
+        let stale = rig._tmp.path().join("stale-leaf-768");
+        let arm_embed = rig._tmp.path().join("arm-leaf-256");
+        let explicit = rig._tmp.path().join("explicit-leaf-384");
+        std::fs::create_dir_all(&stale).expect("mkdir stale");
+        std::fs::create_dir_all(&arm_embed).expect("mkdir arm_embed");
+        std::fs::create_dir_all(&explicit).expect("mkdir explicit");
+        let stale_str = stale.to_string_lossy().into_owned();
+        let explicit_canon = std::fs::canonicalize(&explicit).expect("canonicalize explicit");
+        let output = run_driver(
+            &rig,
+            &[
+                format!("MEM_EMBEDDER_MODEL_DIR={}", arm_embed.display()),
+                format!("MEM_LIVE_MIGRATION_CANDIDATE_DIR={}", explicit.display()),
+            ],
+            &[
+                ("MEM_LIVE_MIGRATION_CANDIDATE_DIR", &stale_str),
+                ("STUB_CARGO_EXIT", "0"),
+                ("STUB_CARGO_PROOF", "1"),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "explicit CLI MEM_LIVE_MIGRATION_CANDIDATE_DIR must succeed — stdout: {} stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = std::fs::read_to_string(&rig.log).expect("stub cargo log");
+        assert!(
+            log.contains(&format!("MEM_LIVE_MIGRATION_CANDIDATE_DIR={}", explicit_canon.display())),
+            "explicit CLI migration candidate must win: {log}"
+        );
+    }
+}
+
 /// R3 sentinel: `model-bench --only <role>` must never touch excluded-role
 /// model directories. Every excluded role points at a directory whose ONLY
 /// content is a broken mem_model.json — any load attempt screams
