@@ -343,20 +343,41 @@ fn merge_bridge_provenance(entry: &mut BridgeCandidate, origin: &Option<String>,
     entry.priority = entry.priority.max(priority);
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Inputs shared across one L4 bridge-discovery pass. Passing pre-resolved
+/// `primary_seeds` ensures query entities are resolved exactly once per L4
+/// pass (in the adaptive driver) rather than twice.
+pub(crate) struct BridgeRequest<'a> {
+    pub query: &'a str,
+    pub primary_seeds: &'a [String],
+    pub projects: &'a [String],
+    pub as_of: &'a str,
+    pub query_scope: &'a str,
+    pub l3_top: &'a [(String, String)],
+    pub hybrid_view: Option<&'a CorpusView>,
+}
+
+struct TraversalContext<'a> {
+    req: &'a BridgeRequest<'a>,
+    pivot_seeds: &'a [String],
+    uncovered: &'a [String],
+    top3_set: &'a HashSet<&'a str>,
+    top3_rev_set: &'a HashSet<String>,
+}
+
 fn structured_traversal(
     store: &Store,
-    primary_seeds: &[String],
-    pivot_seeds: &[String],
-    uncovered: &[String],
-    projects: &[String],
-    as_of: &str,
-    query_scope: &str,
-    top3_set: &HashSet<&str>,
-    top3_rev_set: &HashSet<String>,
+    tctx: &TraversalContext<'_>,
     visible_entities: &mut HashSet<String>,
     chain_provenance: &mut HashMap<String, BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>, StoreError> {
+    let primary_seeds = tctx.req.primary_seeds;
+    let pivot_seeds = tctx.pivot_seeds;
+    let uncovered = tctx.uncovered;
+    let projects = tctx.req.projects;
+    let as_of = tctx.req.as_of;
+    let query_scope = tctx.req.query_scope;
+    let top3_set = tctx.top3_set;
+    let top3_rev_set = tctx.top3_rev_set;
     // entity -> origin primary seed (None for unattributed pivots). Pivot
     // seeds carry no primary attribution by construction — an unrelated
     // distractor sitting in l3_top can never masquerade as query-seed
@@ -375,6 +396,7 @@ fn structured_traversal(
     }
     let as_of_epoch = crate::facts::unix_seconds_from_iso(as_of).unwrap_or(0);
     let mut out: Vec<BridgeCandidate> = Vec::new();
+    let mut out_index: HashMap<String, usize> = HashMap::new();
     let mut conflicted_objects: HashSet<String> = HashSet::new();
     // Chain-root link tracking (M5): pid_link_objects records, for every
     // depth-1 subject-anchored emission, which (seed, object) link the
@@ -427,17 +449,16 @@ fn structured_traversal(
         // starve a sibling seed's expansion of hop budget.
         let mut per_origin: HashMap<Option<String>, usize> = HashMap::new();
         let mut next_frontier: Vec<String> = Vec::new();
-        let all_fpids: Vec<String> = {
-            let mut v: Vec<String> = Vec::new();
-            for f in &effective {
-                for pid in &f.passage_ids {
-                    if !v.contains(pid) {
-                        v.push(pid.clone());
-                    }
+        let mut next_frontier_set: HashSet<String> = HashSet::new();
+        let mut seen_fpids: HashSet<&str> = HashSet::new();
+        let mut all_fpids: Vec<String> = Vec::new();
+        for f in &effective {
+            for pid in &f.passage_ids {
+                if seen_fpids.insert(pid.as_str()) {
+                    all_fpids.push(pid.clone());
                 }
             }
-            v
-        };
+        }
         let revmap = batch_revisions(store, &all_fpids)?;
         let seed_set: HashSet<&str> = frontier.iter().map(String::as_str).collect();
         // Conflict taint: the object entity of a CONFLICTED fact touching
@@ -557,16 +578,13 @@ fn structured_traversal(
                 if top3_set.contains(pid.as_str()) {
                     continue;
                 }
-                if let Some(pos) = out.iter().position(|c| c.passage_id == *pid) {
+                if let Some(&pos) = out_index.get(pid) {
                     // Duplicate discovery merge shares the exact provenance
-                    // merge semantics (M8): cumulative conflict evidence,
-                    // one-shot attribution upgrade, deepest chain position.
-                    let cand = out[pos].clone();
-                    let mut merged = cand;
-                    merge_bridge_provenance(&mut merged, &origin, depth, prio, conflicted_fact, &claim_sig);
-                    out[pos] = merged;
+                    // merge semantics (M8) in place — zero cloning.
+                    merge_bridge_provenance(&mut out[pos], &origin, depth, prio, conflicted_fact, &claim_sig);
                     continue;
                 }
+                out_index.insert(pid.clone(), out.len());
                 out.push(BridgeCandidate {
                     passage_id: pid.clone(),
                     seed_entity_id: origin.clone(),
@@ -602,7 +620,7 @@ fn structured_traversal(
                         Some(None) => origin.is_some(),
                         Some(Some(_)) => false,
                     };
-                    if expand && !next_frontier.contains(obj) {
+                    if expand && !next_frontier_set.contains(obj) {
                         let count = per_origin.entry(origin.clone()).or_insert(0);
                         if *count < 6 && next_frontier.len() < 16 {
                             *count += 1;
@@ -611,6 +629,7 @@ fn structured_traversal(
                             } else {
                                 attribution.entry(obj.clone()).or_insert(None);
                             }
+                            next_frontier_set.insert(obj.clone());
                             next_frontier.push(obj.clone());
                         }
                     }
@@ -647,81 +666,76 @@ fn structured_traversal(
 /// `facts::graph_read`) + Bridge B (uncovered-facet salient-entity
 /// cross-session FTS), seed-bucket ordered, deduplicated against the pool,
 /// per-bucket capped so hub entities cannot starve sibling seeds.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bridge_passages(
     store: &Store,
-    query: &str,
-    projects: &[String],
-    as_of: &str,
-    query_scope: &str,
-    l3_top: &[(String, String)],
-    hybrid_view: Option<&CorpusView>,
+    req: &BridgeRequest<'_>,
     visible_entities: &mut HashSet<String>,
     chain_provenance: &mut HashMap<String, BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>, StoreError> {
-    let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
-    let terms = query_terms(query);
-    let top3_ids: Vec<String> = l3_top.iter().map(|(pid, _)| pid.clone()).collect();
-    let top3_revs: HashSet<String> = hybrid_view
+    let eligible = eligible_revisions(store, req.projects, req.as_of, req.query_scope)?;
+    let terms = query_terms(req.query);
+    let top3_ids: Vec<String> = req.l3_top.iter().map(|(pid, _)| pid.clone()).collect();
+    let top3_set: HashSet<&str> = top3_ids.iter().map(String::as_str).collect();
+    let top3_revs: HashSet<String> = req
+        .hybrid_view
         .map(|v| {
             v.candidates
                 .iter()
-                .filter(|c| top3_ids.iter().any(|t| t == &c.passage_id))
+                .filter(|c| top3_set.contains(c.passage_id.as_str()))
                 .map(|c| c.revision.clone())
                 .collect()
         })
         .unwrap_or_default();
     // Uncovered query terms: absent from every top-3 L3 passage.
     let mut uncovered: Vec<String> = Vec::new();
-    {
-        let top3_tokens: HashSet<String> = l3_top.iter().flat_map(|(_, text)| stemmed_tokens(text)).collect();
-        for t in &terms {
-            if !top3_tokens.contains(t) && !uncovered.contains(t) {
-                uncovered.push(t.clone());
-            }
+    let mut seen_uncovered: HashSet<&str> = HashSet::new();
+    let top3_tokens: HashSet<String> = req.l3_top.iter().flat_map(|(_, text)| stemmed_tokens(text)).collect();
+    for t in &terms {
+        if !top3_tokens.contains(t) && seen_uncovered.insert(t.as_str()) {
+            uncovered.push(t.clone());
         }
     }
 
     // ---- Bridge A: bounded query-seed-attributed structured traversal ----
-    // Primary query seeds (entities resolved directly from the query) are
-    // the ONLY attribution roots. Pivot seeds grounded in the top-3 L3
-    // passages expand discovery but NEVER acquire primary attribution — an
-    // unrelated distractor sitting in l3_top[2] cannot pollute per-entity
-    // balancing downstream.
-    let primary_seeds = graph_read::resolve_query_entities_indexed(store, query, projects, 8)?;
+    let primary_seeds = req.primary_seeds;
+    let primary_set: HashSet<&str> = primary_seeds.iter().map(String::as_str).collect();
     let mut pivot_seeds: Vec<String> = Vec::new();
+    let mut pivot_set: HashSet<String> = HashSet::new();
     if !top3_ids.is_empty() {
-        let grounded = graph_read::entities_grounded_in_passages(store, &top3_ids, projects, as_of, query_scope)?;
+        let grounded = graph_read::entities_grounded_in_passages(store, &top3_ids, req.projects, req.as_of, req.query_scope)?;
         for e in grounded {
             if primary_seeds.len() + pivot_seeds.len() >= 8 {
                 break;
             }
-            if !primary_seeds.contains(&e) && !pivot_seeds.contains(&e) {
+            if !primary_set.contains(e.as_str()) && pivot_set.insert(e.clone()) {
                 pivot_seeds.push(e);
             }
         }
     }
-    let top3_set: HashSet<&str> = top3_ids.iter().map(String::as_str).collect();
     let mut tagged: Vec<BridgeCandidate> = Vec::new();
     if !primary_seeds.is_empty() || !pivot_seeds.is_empty() {
-        tagged = structured_traversal(
-            store, &primary_seeds, &pivot_seeds, &uncovered, projects, as_of, query_scope,
-            &top3_set, &top3_revs, visible_entities, chain_provenance,
-        )?;
+        let tctx = TraversalContext {
+            req,
+            pivot_seeds: &pivot_seeds,
+            uncovered: &uncovered,
+            top3_set: &top3_set,
+            top3_rev_set: &top3_revs,
+        };
+        tagged = structured_traversal(store, &tctx, visible_entities, chain_provenance)?;
     }
+    let mut tagged_pids: HashSet<String> = tagged.iter().map(|c| c.passage_id.clone()).collect();
 
     // ---- Bridge B: uncovered-facet salient-entity cross-session ----
     let mut entity_terms: Vec<String> = Vec::new();
-    {
-        let query_tokens: HashSet<String> = terms.iter().cloned().collect();
-        for (_, text) in l3_top {
-            for ent in salient_entities(text, &query_tokens) {
-                if entity_terms.len() >= 6 {
-                    break;
-                }
-                if !entity_terms.contains(&ent) {
-                    entity_terms.push(ent);
-                }
+    let mut entity_term_set: HashSet<String> = HashSet::new();
+    let query_tokens: HashSet<String> = terms.iter().cloned().collect();
+    for (_, text) in req.l3_top {
+        for ent in salient_entities(text, &query_tokens) {
+            if entity_terms.len() >= 6 {
+                break;
+            }
+            if entity_term_set.insert(ent.clone()) {
+                entity_terms.push(ent);
             }
         }
     }
@@ -729,9 +743,6 @@ pub(crate) fn bridge_passages(
         let entq = entity_terms.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
         let unq = uncovered.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
         let q = format!("({entq}) AND ({unq})");
-        // Terms arrive pre-quoted with embedded quotes stripped, so the
-        // MATCH expression is well-formed by construction — any failure
-        // here is real storage corruption, propagated, never swallowed.
         let mut stmt = store.conn.prepare(
             "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
              JOIN passages p ON p.id = f.passage_id
@@ -757,7 +768,7 @@ pub(crate) fn bridge_passages(
         }
         // Cross-session bridges outrank same-session reinforcement.
         for pid in cross.into_iter().chain(same) {
-            if !tagged.iter().any(|c| c.passage_id == pid) {
+            if tagged_pids.insert(pid.clone()) {
                 tagged.push(BridgeCandidate { passage_id: pid, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false, chain_root: false, claim_signatures: BTreeSet::new() });
             }
         }
@@ -781,7 +792,7 @@ pub(crate) fn bridge_passages(
             if !eligible.contains_key(&row.1) || top3_revs.contains(&row.1) {
                 continue;
             }
-            if !tagged.iter().any(|c| c.passage_id == row.0) {
+            if tagged_pids.insert(row.0.clone()) {
                 tagged.push(BridgeCandidate { passage_id: row.0, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false, chain_root: false, claim_signatures: BTreeSet::new() });
             }
         }
@@ -790,54 +801,29 @@ pub(crate) fn bridge_passages(
     // Deterministic discovery order: grouped by seed bucket (primary seeds
     // in query-resolution order first, the unattributed bucket last), then
     // depth-tiered (hop_depth DESC, priority DESC, passage_id ASC) within
-    // each bucket — exactly the ordering entity-balanced admission
-    // round-robins over, so
-    // one high-degree hub entity can never crowd a second seed's bridges
-    // out of the discovered set. Per-bucket discovery is capped at 8 so the
-    // total stays bounded (<= 8 seeds + unattributed) without global
-    // starvation.
+    // each bucket.
     let mut seed_order: Vec<Option<String>> = primary_seeds.iter().map(|s| Some(s.clone())).collect();
     seed_order.push(None);
     let mut bucketed: Vec<BridgeCandidate> = Vec::new();
     for seed in &seed_order {
         let mut bucket: Vec<BridgeCandidate> = tagged.iter().filter(|c| c.seed_entity_id == *seed).cloned().collect();
-        // Depth-tiered ordering: deeper chain evidence (the hop-2/hop-3
-        // terminals a multi-hop question actually requires) ALWAYS sorts
-        // ahead of hop-1 facts — a 12-fact hub entity's noise memberships
-        // (all hop_depth 1) can never crowd its terminal bridge out of the
-        // bucket. Priority and passage id break ties within a hop tier.
         bucket.sort_by(|a, b| b.hop_depth.cmp(&a.hop_depth).then(b.priority.cmp(&a.priority)).then(a.passage_id.cmp(&b.passage_id)));
-        // The per-bucket discovery cap stays strictly ABOVE the admission
-        // cap (8): admission round-robin — not discovery truncation — is the
-        // binding constraint, so the funnel's DroppedAtBridgeAdmission stage
-        // measures genuine admission overflow rather than discovery noise.
         bucket.truncate(12);
         bucketed.extend(bucket);
     }
-    // Pivot-only candidates (seed resolved to a pivot, attribution None is
-    // already covered above) plus any seed bucket not in primary order
-    // (defensive: unreachable by construction) append in the same order.
-    let tagged_pids: Vec<String> = bucketed.iter().map(|c| c.passage_id.clone()).collect();
-    let final_revs = batch_revisions(store, &tagged_pids)?;
+    let bucket_pids: Vec<String> = bucketed.iter().map(|c| c.passage_id.clone()).collect();
+    let final_revs = batch_revisions(store, &bucket_pids)?;
     let mut out: Vec<BridgeCandidate> = Vec::new();
+    let mut out_seen: HashSet<String> = HashSet::new();
     for cand in bucketed {
-        if out.iter().any(|c| c.passage_id == cand.passage_id) {
+        if !out_seen.insert(cand.passage_id.clone()) {
             continue;
         }
-        // Strict final eligibility: the passage's revision must be visible
-        // to this caller at this as_of — zero revoked/superseded/foreign/
-        // future evidence can ever bridge.
         let rev_ok = final_revs.get(&cand.passage_id).map(|rev| eligible.contains_key(rev)).unwrap_or(false);
         if rev_ok {
             out.push(cand);
         }
     }
-    // NOTE: candidates already resident in the hybrid pool are NOT dropped —
-    // dense recall semantically pools near-identical bridge passages on any
-    // non-trivial corpus, so dropping pool-resident candidates would strip
-    // their truth-verified structured attribution exactly when it matters.
-    // Hydration deduplicates physically; the metadata is what admission and
-    // selection consume.
-    let _ = hybrid_view;
+    let _ = req.hybrid_view;
     Ok(out)
 }
