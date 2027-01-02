@@ -325,7 +325,43 @@ fn is_positive_category(cat: &str) -> bool {
     )
 }
 
+fn is_known_category(cat: &str) -> bool {
+    matches!(
+        cat,
+        "hop2_single"
+            | "hop2_paired"
+            | "hop2_triple"
+            | "hop3_chain"
+            | "hop3_chain_triple"
+            | "temporal_link"
+            | "temporal_target"
+            | "conflict_hop1"
+            | "conflict_hop2"
+            | "missing_intermediate"
+            | "adversarial_revoked"
+            | "adversarial_foreign"
+            | "adversarial_scope"
+            | "adversarial_future"
+            | "adversarial_conjunctive"
+            | "adversarial_hub"
+    )
+}
+
+fn is_valid_passage_locator(locator: &str, texts: &std::collections::HashMap<String, String>) -> bool {
+    let Some((rev, rest)) = locator.split_once("#p") else {
+        return false;
+    };
+    if rev.is_empty() || !texts.contains_key(rev) {
+        return false;
+    }
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<usize>().is_ok_and(|n| n >= 1)
+}
+
 fn validate_question_contract(q: &KeyQuestion, errors: &mut Vec<String>) {
+    if !is_known_category(&q.category) {
+        errors.push(format!("{}: unknown category {:?}", q.id, q.category));
+        return;
+    }
     if is_positive_category(&q.category) || q.category.starts_with("temporal") {
         if q.expect != QuestionExpect::Evidence {
             errors.push(format!("{}: category {} requires expect=evidence, got {:?}", q.id, q.category, q.expect));
@@ -348,8 +384,12 @@ fn validate_question_contract(q: &KeyQuestion, errors: &mut Vec<String>) {
         if q.expect != QuestionExpect::ConflictSurface {
             errors.push(format!("{}: conflict_hop2 requires expect=conflict_surface, got {:?}", q.id, q.expect));
         }
-        if q.conflict_branches.len() < 2 {
-            errors.push(format!("{}: conflict_hop2 requires at least 2 conflict_branches", q.id));
+        let unique: std::collections::HashSet<&str> = q.conflict_branches.iter().map(String::as_str).collect();
+        if unique.len() != q.conflict_branches.len() {
+            errors.push(format!("{}: conflict_hop2 contains duplicate conflict_branches", q.id));
+        }
+        if unique.len() < 2 {
+            errors.push(format!("{}: conflict_hop2 requires at least 2 distinct conflict_branches", q.id));
         }
     } else if matches!(
         q.category.as_str(),
@@ -364,7 +404,7 @@ fn validate_question_contract(q: &KeyQuestion, errors: &mut Vec<String>) {
     }
 }
 
-/// Structural packet validation (F3): runs automatically in both
+/// Structural packet validation (F3/R3): runs automatically in both
 /// `--validate-only` and normal `run_multihop_eval`.
 fn validate_packet_structure(packet: &Packet) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
@@ -374,6 +414,16 @@ fn validate_packet_structure(packet: &Packet) -> Vec<String> {
     }
     if packet.spec.questions_total != packet.key.questions.len() {
         errors.push(format!("scoring spec total {} != key questions {}", packet.spec.questions_total, packet.key.questions.len()));
+    }
+    for cat in packet.spec.categories.keys() {
+        if !is_known_category(cat) {
+            errors.push(format!("scoring spec categories contains unknown category {cat:?}"));
+        }
+    }
+    for cat in packet.spec.top_k_per_category.keys() {
+        if !is_known_category(cat) {
+            errors.push(format!("scoring spec top_k_per_category contains unknown category {cat:?}"));
+        }
     }
     let mut cats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for q in &packet.key.questions {
@@ -391,14 +441,20 @@ fn validate_packet_structure(packet: &Packet) -> Vec<String> {
         .collect();
     for q in &packet.key.questions {
         let qstems = content_stems(&q.query);
-        for req in q.required_passage_ids.iter().chain(q.forbidden_passage_ids.iter()).chain(q.conflict_branches.iter()) {
-            let rid = req.split('#').next().unwrap_or("");
-            let Some(text) = texts.get(rid) else {
-                errors.push(format!("{}: passage {req} revision missing", q.id));
+        for req in q
+            .required_passage_ids
+            .iter()
+            .chain(q.chain_passage_ids.iter())
+            .chain(q.forbidden_passage_ids.iter())
+            .chain(q.conflict_branches.iter())
+        {
+            if !is_valid_passage_locator(req, &texts) {
+                errors.push(format!("{}: invalid passage locator {req:?} (expected <existing-revision>#p<positive-int>)", q.id));
                 continue;
-            };
+            }
             if q.required_passage_ids.contains(req) {
-                let overlap: Vec<String> = qstems.intersection(&content_stems(text)).cloned().collect();
+                let rid = req.split('#').next().unwrap_or("");
+                let overlap: Vec<String> = qstems.intersection(&content_stems(&texts[rid])).cloned().collect();
                 if !overlap.is_empty() {
                     errors.push(format!("{}: stemmed lexical leakage {overlap:?} into {rid}", q.id));
                 }
@@ -865,7 +921,8 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
             }
             if tier == &"L4" && q.expect == QuestionExpect::ConflictSurface {
                 conflict_total += 1;
-                let present = q.conflict_branches.iter().filter(|b| ids.contains(*b)).count();
+                let distinct_branches: std::collections::HashSet<&str> = q.conflict_branches.iter().map(String::as_str).collect();
+                let present = distinct_branches.iter().filter(|b| ids.iter().any(|id| id == *b)).count();
                 if conflict_surface_correct(present, &status) {
                     conflict_correct += 1;
                 }
@@ -1241,5 +1298,81 @@ mod tests {
         cache_insert(&mut cache, "key-beta", "tok1", denied, None);
         assert_eq!(cache_lookup(&cache, "key-alpha", "tok1").unwrap().0.check(), crate::verification::CitationCheck::Verified);
         assert_ne!(cache_lookup(&cache, "key-beta", "tok1").unwrap().0.check(), crate::verification::CitationCheck::Verified);
+    }
+
+    #[test]
+    fn r3_strict_category_allowlist_distinct_branches_and_locators() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "text").unwrap();
+        let manifest = Manifest {
+            articles: vec![ManifestArticle {
+                article_id: "a".into(), revision: "r-c1-00-b".into(), sha256: String::new(),
+                bytes: 4, file: "a.txt".into(), project: "alpha".into(),
+            }],
+        };
+        let base_spec = |cats: &[(&str, usize)]| ScoringSpec {
+            questions_total: cats.iter().map(|(_, n)| *n).sum(),
+            categories: cats.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            min_l4_recall_evidence: 0.9, negative_leaks_max: 0,
+            abstain_correct_min_fraction: 0.9, conflict_correct_min_fraction: 0.9,
+            temporal_correct_min_fraction: 0.9, adapter_parity_min_fraction: 1.0,
+            citation_integrity_min_fraction: 1.0, top_k: Some(5),
+            top_k_per_category: std::collections::HashMap::new(),
+        };
+        // 1. Duplicate conflict_branches fails structural validation.
+        let dup = Packet {
+            dir: dir.path().to_path_buf(),
+            manifest: Manifest { articles: manifest.articles.iter().map(|a| ManifestArticle { article_id: a.article_id.clone(), revision: a.revision.clone(), sha256: a.sha256.clone(), bytes: a.bytes, file: a.file.clone(), project: a.project.clone() }).collect() },
+            facts: FactsFile { operations: vec![] },
+            key: KeyFile { questions: vec![KeyQuestion {
+                id: "q-dup".into(), category: "conflict_hop2".into(), query: "q".into(),
+                as_of: "2026-01-01".into(), scope: String::new(), caller_key: "key-alpha".into(),
+                strict: false, expect: QuestionExpect::ConflictSurface,
+                required_passage_ids: vec![], chain_passage_ids: vec![], forbidden_passage_ids: vec![],
+                conflict_branches: vec!["r-c1-00-b#p1".into(), "r-c1-00-b#p1".into()],
+            }]},
+            spec: base_spec(&[("conflict_hop2", 1)]),
+        };
+        let dup_errs = validate_packet_structure(&dup);
+        assert!(dup_errs.iter().any(|e| e.contains("duplicate conflict_branches")), "{dup_errs:?}");
+
+        // 2. Unknown category "hop2_singel" fails even when spec.categories matches the typo.
+        let mut bad_top_k_spec = base_spec(&[("hop2_singel", 1)]);
+        bad_top_k_spec.top_k_per_category.insert("hop2_bad_override".into(), 8);
+        let typo = Packet {
+            dir: dir.path().to_path_buf(),
+            manifest: Manifest { articles: manifest.articles.iter().map(|a| ManifestArticle { article_id: a.article_id.clone(), revision: a.revision.clone(), sha256: a.sha256.clone(), bytes: a.bytes, file: a.file.clone(), project: a.project.clone() }).collect() },
+            facts: FactsFile { operations: vec![] },
+            key: KeyFile { questions: vec![KeyQuestion {
+                id: "q-typo".into(), category: "hop2_singel".into(), query: "q".into(),
+                as_of: "2026-01-01".into(), scope: String::new(), caller_key: "key-alpha".into(),
+                strict: false, expect: QuestionExpect::Evidence,
+                required_passage_ids: vec!["r-c1-00-b#p1".into()], chain_passage_ids: vec![],
+                forbidden_passage_ids: vec![], conflict_branches: vec![],
+            }]},
+            spec: bad_top_k_spec,
+        };
+        let typo_errs = validate_packet_structure(&typo);
+        assert!(typo_errs.iter().any(|e| e.contains("hop2_singel") && e.contains("unknown category")), "{typo_errs:?}");
+        assert!(typo_errs.iter().any(|e| e.contains("hop2_bad_override") && e.contains("unknown category")), "{typo_errs:?}");
+
+        // 3. Malformed passage locators (missing #p<n> and non-numeric #px) fail validation.
+        let bad_loc = Packet {
+            dir: dir.path().to_path_buf(),
+            manifest,
+            facts: FactsFile { operations: vec![] },
+            key: KeyFile { questions: vec![KeyQuestion {
+                id: "q-loc".into(), category: "hop2_single".into(), query: "q".into(),
+                as_of: "2026-01-01".into(), scope: String::new(), caller_key: "key-alpha".into(),
+                strict: false, expect: QuestionExpect::Evidence,
+                required_passage_ids: vec!["r-c1-00-b".into(), "r-c1-00-b#px".into(), "r-c1-00-b#p0".into()],
+                chain_passage_ids: vec![], forbidden_passage_ids: vec![], conflict_branches: vec![],
+            }]},
+            spec: base_spec(&[("hop2_single", 1)]),
+        };
+        let loc_errs = validate_packet_structure(&bad_loc);
+        assert!(loc_errs.iter().any(|e| e.contains("\"r-c1-00-b\"") && e.contains("invalid passage locator")), "{loc_errs:?}");
+        assert!(loc_errs.iter().any(|e| e.contains("#px") && e.contains("invalid passage locator")), "{loc_errs:?}");
+        assert!(loc_errs.iter().any(|e| e.contains("#p0") && e.contains("invalid passage locator")), "{loc_errs:?}");
     }
 }

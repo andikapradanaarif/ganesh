@@ -805,3 +805,64 @@ fn l4_m1_top3_resident_terminal_accepts_under_reranker() {
         assert!(ids.contains(&pt.as_str()), "top_k {top_k}: the answering terminal ships: {ids:?}");
     }
 }
+
+/// R1 Scenario B (model-backed): cross-predicate `contradicts` edge
+/// (`won_award` <-> `received_prize`) under the real cross-encoder, embedder,
+/// and QA verifier across top_k = 1..=5.
+#[test]
+fn l4_r1_cross_predicate_contradicts_under_reranker() {
+    if !configure_local_models() {
+        eprintln!("models unavailable — skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("r1b.db")).unwrap();
+    imp(&mut store, "r-r1bx-d", "r1bxd",
+        "Vespera plays cello with the Ashvale ensemble during Tuesday rehearsals");
+    imp(&mut store, "r-r1bx-1", "r1bx1",
+        "The Ashvale ensemble earned the 2024 Sapphire Prize in Lisbon");
+    imp(&mut store, "r-r1bx-2", "r1bx2",
+        "The Ashvale ensemble earned the 2024 Emerald Prize in Lisbon");
+    store.rebuild_index().expect("rebuild");
+    let pd = mem_core::store::first_passage_id(&store, "r-r1bx-d").expect("pd");
+    let p1 = mem_core::store::first_passage_id(&store, "r-r1bx-1").expect("p1");
+    let p2 = mem_core::store::first_passage_id(&store, "r-r1bx-2").expect("p2");
+    let td = "Vespera plays cello with the Ashvale ensemble during Tuesday rehearsals";
+    let t1 = "The Ashvale ensemble earned the 2024 Sapphire Prize in Lisbon";
+    let t2 = "The Ashvale ensemble earned the 2024 Emerald Prize in Lisbon";
+    let write_id = |store: &mut Store, f: &RoleFact<'_>| -> String {
+        let spec = mem_core::facts::FactWriteSpec {
+            idempotency_key: f.key.into(), project: "alpha".into(), scope: String::new(),
+            subject: f.subject.into(), subject_aliases: vec![], entity_kind: "group".into(),
+            predicate: f.predicate.into(), object_text: f.object.into(),
+            object_entity: Some(f.object.to_string()), object_entity_aliases: vec![],
+            slot_cardinality: "multi".into(), valid_from: Some("2025-01-01".into()),
+            authority: 0, extractor_id: "test".into(), tags: Vec::new(), fact_semantics: String::new(),
+            supports: vec![support_json(f.passage_id, f.passage_text, f.needle)],
+            support_groups: vec![],
+        };
+        mem_core::facts::write::upsert_fact(store, &spec).expect("write fact").fact_id
+    };
+    write_id(&mut store, &RoleFact { key: "r1bx-l1", subject: "Vespera", predicate: "member_of", object: "Ashvale", passage_id: &pd, passage_text: td, needle: "Vespera plays cello with the Ashvale ensemble" });
+    let f1 = write_id(&mut store, &RoleFact { key: "r1bx-f1", subject: "Ashvale", predicate: "won_award", object: "Sapphire Prize", passage_id: &p1, passage_text: t1, needle: "earned the 2024 Sapphire Prize" });
+    let f2 = write_id(&mut store, &RoleFact { key: "r1bx-f2", subject: "Ashvale", predicate: "received_prize", object: "Emerald Prize", passage_id: &p2, passage_text: t2, needle: "earned the 2024 Emerald Prize" });
+    mem_core::facts::edges::upsert_fact_edge(&mut store, &mem_core::facts::edges::FactEdgeSpec {
+        project: "alpha".into(), from_fact_id: f1, to_fact_id: f2, edge_type: "contradicts".into(), revision: String::new(),
+    }).expect("contradicts edge");
+    store.rebuild_index().expect("rebuild");
+
+    let cfg = RetrievalConfig::default();
+    let q = "What prize did the ensemble that Vespera plays with earn?";
+    for top_k in [1usize, 2, 3, 4, 5] {
+        let (resp, _) = run_multihop_models(&store, q, top_k, &cfg);
+        assert_ne!(resp.status, "ok", "top_k={top_k}: cross-predicate contradicts must NEVER return ok: {resp:?}");
+        if top_k <= 2 {
+            assert_eq!(resp.status, "insufficient_context", "top_k={top_k}: must fail closed: {resp:?}");
+            assert!(resp.passages.is_empty());
+        } else {
+            let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+            assert_eq!(resp.status, "conflicting_evidence", "top_k={top_k}: must report conflicting_evidence: {resp:?}");
+            assert!(ids.contains(&p1.as_str()) && ids.contains(&p2.as_str()), "top_k={top_k}: both branches ship: {ids:?}");
+        }
+    }
+}

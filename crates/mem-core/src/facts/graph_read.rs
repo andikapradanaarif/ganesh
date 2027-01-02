@@ -21,6 +21,15 @@ use super::truth::{
 };
 use super::unix_seconds_from_iso;
 
+/// Authoritative conflict-group membership emitted directly by the truth layer
+/// (R1): covers equal-authority/singleton/scoped slot conflicts (`slot:...`)
+/// and explicit `contradicts` / mutual-`corrects` components (`edge:...`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConflictMembership {
+    pub group_id: String,
+    pub branch_id: String,
+}
+
 /// One effective-truth fact row as adaptive retrieval consumes it: the
 /// resolved row identity plus its already-resolved, caller-eligible Tier-1
 /// support passages (complete conjunctive groups only — broken joint
@@ -42,6 +51,8 @@ pub struct EffectiveFact {
     /// Eligible Tier-1 support passage ids, batched out of the truth
     /// readout — zero per-fact SQL loops.
     pub passage_ids: Vec<String>,
+    /// Authoritative truth-layer conflict memberships (sorted & deduped).
+    pub conflict_memberships: Vec<ConflictMembership>,
 }
 
 /// One grounding link between a targeted passage and the effective fact
@@ -514,6 +525,76 @@ pub fn effective_bridge_graph(store: &Store, read: &BridgeRead<'_>) -> Result<Ve
 /// retrieval-visible facts — active at `as_of`, conflicted, or superseded
 /// strictly after `as_of` — each carrying its surviving eligible Tier-1
 /// support passages.
+/// Build deterministic truth-layer conflict memberships for visible conflicted
+/// facts (R1): slot conflicts (`slot:project|subject|predicate`) and undirected
+/// connected components of `contradicts` / `corrects` edges between visible
+/// edge-contradicted facts (`edge:<min_fact_id>`).
+fn build_conflict_memberships(
+    visible_conflicted: &[&super::FactRow],
+    temporal_conflicted: &HashSet<String>,
+    edge_contradicted: &HashSet<String>,
+    component_edges: &[&super::edges::FactEdgeRow],
+) -> HashMap<String, Vec<ConflictMembership>> {
+    let mut out: HashMap<String, Vec<ConflictMembership>> = HashMap::new();
+    let visible_set: HashSet<&str> = visible_conflicted.iter().map(|f| f.fact_id.as_str()).collect();
+    for fact in visible_conflicted {
+        if temporal_conflicted.contains(&fact.fact_id) {
+            out.entry(fact.fact_id.clone()).or_default().push(ConflictMembership {
+                group_id: format!("slot:{}|{}|{}", fact.project, fact.subject_entity_id, fact.predicate),
+                branch_id: fact.fact_id.clone(),
+            });
+        }
+    }
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in component_edges {
+        if !matches!(edge.edge_type.as_str(), "contradicts" | "corrects") {
+            continue;
+        }
+        let u = edge.from_fact_id.as_str();
+        let v = edge.to_fact_id.as_str();
+        if edge_contradicted.contains(u) && edge_contradicted.contains(v) && visible_set.contains(u) && visible_set.contains(v) {
+            adj.entry(u).or_default().push(v);
+            adj.entry(v).or_default().push(u);
+        }
+    }
+    let mut sorted_nodes: Vec<&str> = adj.keys().copied().collect();
+    sorted_nodes.sort_unstable();
+    let mut visited: HashSet<&str> = HashSet::new();
+    for start in sorted_nodes {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut comp = vec![start];
+        let mut stack = vec![start];
+        while let Some(cur) = stack.pop() {
+            if let Some(neighbors) = adj.get(cur) {
+                for &nxt in neighbors {
+                    if visited.insert(nxt) {
+                        comp.push(nxt);
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+        if comp.len() < 2 {
+            continue;
+        }
+        comp.sort_unstable();
+        let group_id = format!("edge:{}", comp[0]);
+        for fid in comp {
+            out.entry(fid.to_string()).or_default().push(ConflictMembership {
+                group_id: group_id.clone(),
+                branch_id: fid.to_string(),
+            });
+        }
+    }
+    for memberships in out.values_mut() {
+        memberships.sort();
+        memberships.dedup();
+    }
+    out
+}
+
 fn resolve_effective_facts(
     store: &Store,
     slots: HashSet<FactSlot>,
@@ -551,13 +632,9 @@ fn resolve_effective_facts(
         &closure_artifacts,
         scans_after_sql,
     )?;
-    let mut out: Vec<EffectiveFact> = Vec::new();
+    let mut visible_rows: Vec<(&super::FactRow, Vec<String>)> = Vec::new();
     for belief in &truth.beliefs {
         let fact = &facts[belief.fact_idx];
-        // Effective visibility for retrieval: active at as_of, conflicted
-        // (a live disagreement the caller must see), or superseded only
-        // AFTER this as_of (historical pointwise projection — a 2025 read
-        // still sees Berlin even when 2026 Tokyo supersedes it).
         let visible_status = fact.status == "active"
             || fact.status == "conflicted"
             || (fact.status == "superseded" && fact.valid_until_epoch.is_some_and(|u| as_of_epoch < u));
@@ -575,7 +652,23 @@ fn resolve_effective_facts(
         if passage_ids.is_empty() {
             continue;
         }
-        out.push(EffectiveFact {
+        visible_rows.push((fact, passage_ids));
+    }
+    let visible_conflicted: Vec<&super::FactRow> = visible_rows
+        .iter()
+        .filter(|(f, _)| f.status == "conflicted")
+        .map(|(f, _)| *f)
+        .collect();
+    let mut memberships_map = build_conflict_memberships(
+        &visible_conflicted,
+        &truth.temporal_conflicted_facts,
+        &truth.edge_contradicted_facts,
+        &component_eligible.rows,
+    );
+    let mut out: Vec<EffectiveFact> = visible_rows
+        .into_iter()
+        .map(|(fact, passage_ids)| EffectiveFact {
+            conflict_memberships: memberships_map.remove(&fact.fact_id).unwrap_or_default(),
             fact_id: fact.fact_id.clone(),
             project: fact.project.clone(),
             subject_entity_id: fact.subject_entity_id.clone(),
@@ -585,8 +678,8 @@ fn resolve_effective_facts(
             status: fact.status.clone(),
             valid_until_epoch: fact.valid_until_epoch,
             passage_ids,
-        });
-    }
+        })
+        .collect();
     out.sort_by(|a, b| a.fact_id.cmp(&b.fact_id));
     Ok(out)
 }

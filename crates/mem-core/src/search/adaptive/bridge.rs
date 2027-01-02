@@ -279,10 +279,10 @@ pub(crate) struct BridgeCandidate {
     /// as mirrored directional pairs: "Alice manages Carol" vs "Carol
     /// manages Alice").
     pub claim_signatures: BTreeSet<String>,
-    /// Unresolved conflict-group membership (F1): maps canonical conflict
-    /// group id (`project|subject_entity_id|predicate`) to the claim
-    /// signature(s) of conflicted facts emitted on this passage. Enables
-    /// atomic group reservation and the universal post-selection conflict gate.
+    /// Authoritative truth-layer conflict-group memberships (R1): maps each
+    /// truth-resolved `group_id` (`slot:...` or `edge:...`) to the `branch_id`
+    /// values (`fact_id`) emitted on this passage. Enables atomic group
+    /// reservation and the universal post-selection conflict gate.
     pub conflict_groups: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -298,11 +298,6 @@ fn fact_claim_signature(fact: &graph_read::EffectiveFact) -> String {
         .map(|s| format!("ent:{s}"))
         .unwrap_or_else(|| format!("txt:{}", fact.object_text.trim().to_ascii_lowercase()));
     format!("{}|{}|{obj}", fact.subject_entity_id, fact.predicate.trim().to_ascii_lowercase())
-}
-
-/// Canonical conflict-group identity for an unresolved contradicted slot (F1).
-fn fact_conflict_group_id(fact: &graph_read::EffectiveFact) -> String {
-    format!("{}|{}|{}", fact.project, fact.subject_entity_id, fact.predicate)
 }
 
 /// Bounded 2/3-hop truth-verified traversal over the effective bridge graph:
@@ -341,14 +336,13 @@ fn merge_bridge_provenance(
     origin: &Option<String>,
     depth: u8,
     priority: i64,
-    conflict_group: Option<&str>,
+    conflict_memberships: &[graph_read::ConflictMembership],
     claim_sig: &str,
 ) {
-    let conflicted = conflict_group.is_some();
-    entry.conflicted |= conflicted;
+    entry.conflicted |= !conflict_memberships.is_empty();
     entry.claim_signatures.insert(claim_sig.to_string());
-    if let Some(gid) = conflict_group {
-        entry.conflict_groups.entry(gid.to_string()).or_default().insert(claim_sig.to_string());
+    for m in conflict_memberships {
+        entry.conflict_groups.entry(m.group_id.clone()).or_default().insert(m.branch_id.clone());
     }
     match (&entry.seed_entity_id, origin) {
         (None, Some(_)) => {
@@ -362,6 +356,25 @@ fn merge_bridge_provenance(
         _ => {}
     }
     entry.priority = entry.priority.max(priority);
+}
+
+fn origin_for_fact(
+    fact: &graph_read::EffectiveFact,
+    depth: u8,
+    seed_set: &HashSet<&str>,
+    emission_attribution: &HashMap<String, Option<String>>,
+) -> (Option<String>, bool) {
+    let (mut origin, subject_anchored) = if seed_set.contains(fact.subject_entity_id.as_str()) {
+        (emission_attribution.get(&fact.subject_entity_id).cloned().flatten(), true)
+    } else if let Some(obj) = fact.object_entity_id.as_ref().filter(|o| seed_set.contains(o.as_str())) {
+        (emission_attribution.get(obj).cloned().flatten(), false)
+    } else {
+        (None, false)
+    };
+    if !subject_anchored && depth >= 2 {
+        origin = None;
+    }
+    (origin, subject_anchored)
 }
 
 /// Inputs shared across one L4 bridge-discovery pass. Passing pre-resolved
@@ -494,57 +507,45 @@ fn structured_traversal(
                 }
             }
         }
+        // R1: cross-predicate / cross-subject contradiction partners pulled
+        // into `effective` via edge closure inherit the attributed partner's
+        // seed origin when sharing an authoritative conflict `group_id`, so
+        // atomic group reservation and conflict-gate coverage treat them
+        // identically to same-predicate slot conflicts.
+        let mut group_seed_origin: HashMap<&str, String> = HashMap::new();
         for fact in &effective {
-            // Candidate emission covers every fact the truth pipeline
-            // resolved for this frontier — three shapes:
-            //   1. subject-anchored: the fact is OWNED BY a frontier entity
-            //      (chains extend through these — see below);
-            //   2. reverse-touching: the fact's OBJECT entity is a frontier
-            //      entity — evidence about the seed from another subject's
-            //      perspective, attributed to the seed it touches but never
-            //      extending the chain;
-            //   3. edge-closure: pulled into resolution by a depends_on /
-            //      corrects closure rather than entity ownership (e.g. the
-            //      premise fact of a seed's dependent claim) — legitimate
-            //      truth-verified bridge evidence, emitted unattributed.
-            // Forward (subject-anchored) at this depth ONLY when the fact's
-            // subject belongs to the current frontier. Checking
-            // `emission_attribution` alone also matched already-visited
-            // upstream subjects when a downstream frontier entity pulled the
-            // same edge back through its object slot — promoting depth-1
-            // links to depth 2 (erasing `chain_root` and breaking direct
-            // grounding) and promoting depth-2 terminals to depth 3.
-            let (mut origin, subject_anchored) = if seed_set.contains(fact.subject_entity_id.as_str()) {
-                (emission_attribution.get(&fact.subject_entity_id).cloned().flatten(), true)
-            } else if let Some(obj) = fact.object_entity_id.as_ref().filter(|o| seed_set.contains(o.as_str())) {
-                (emission_attribution.get(obj).cloned().flatten(), false)
-            } else {
-                (None, false)
-            };
-            // Cross-chain contamination guard: reverse-touching emission
-            // (the fact's OBJECT is a frontier entity) is legitimately
-            // seed-centric evidence at depth 1 — facts about the query
-            // entity from another subject's perspective. At depth >= 2 the
-            // frontier entity is itself a chain intermediate reached as the
-            // object of an upstream fact, and inverse fan-in through it is
-            // structurally different: a shared terminal object (the prize
-            // every independent chain competes for, the city every ensemble
-            // performs in) reverse-emits EVERY sibling chain's terminal
-            // fact, falsely attributed to this seed at the deepest hop —
-            // where depth-tiered balancing then prefers the noise over the
-            // seed's own terminal. Chains extend forward through subject
-            // ownership only, so reverse evidence at depth >= 2 emits
-            // unattributed: still discoverable, never bucketed as the
-            // seed's chain evidence.
-            if !subject_anchored && depth >= 2 {
-                origin = None;
+            if fact.conflict_memberships.is_empty() {
+                continue;
+            }
+            let (orig, _) = origin_for_fact(fact, depth, &seed_set, &emission_attribution);
+            if let Some(seed) = orig {
+                for m in &fact.conflict_memberships {
+                    group_seed_origin
+                        .entry(m.group_id.as_str())
+                        .and_modify(|existing| {
+                            if seed < *existing {
+                                *existing = seed.clone();
+                            }
+                        })
+                        .or_insert_with(|| seed.clone());
+                }
+            }
+        }
+        for fact in &effective {
+            let (mut origin, subject_anchored) = origin_for_fact(fact, depth, &seed_set, &emission_attribution);
+            if origin.is_none() {
+                origin = fact
+                    .conflict_memberships
+                    .iter()
+                    .filter_map(|m| group_seed_origin.get(m.group_id.as_str()).cloned())
+                    .min();
             }
             let object_lower = fact.object_text.to_ascii_lowercase();
             let carries_uncovered = uncovered.iter().any(|t| object_lower.contains(t.as_str()));
             let connects_two = seed_set.contains(fact.subject_entity_id.as_str())
                 && fact.object_entity_id.as_deref().is_some_and(|o| seed_set.contains(o) && o != fact.subject_entity_id);
             let claim_sig = fact_claim_signature(fact);
-            let conflict_group = (fact.status == "conflicted").then(|| fact_conflict_group_id(fact));
+            let memberships = &fact.conflict_memberships;
             for pid in &fact.passage_ids {
                 if origin.is_none() && conflicted_objects.contains(&fact.subject_entity_id) {
                     continue;
@@ -560,12 +561,10 @@ fn structured_traversal(
                 if !rev.is_empty() && !top3_rev_set.contains(&rev) {
                     prio += 1;
                 }
-                // Chain provenance is recorded for EVERY truth-resolved
-                // structured chain passage — including passages already in
-                // l3_top[..3]. F2: depth >= 2 deep_links record regardless of
+                // F2: depth >= 2 deep_links record regardless of
                 // object_entity_id so plain-text literal terminals mark their
                 // hop-1 link as chain_root identically to entity terminals.
-                let conflicted_fact = conflict_group.is_some();
+                let conflicted_fact = fact.status == "conflicted" || !memberships.is_empty();
                 if subject_anchored {
                     if let Some(seed) = origin.as_ref() {
                         if depth == 1 {
@@ -582,14 +581,14 @@ fn structured_traversal(
                     }
                 }
                 let init_groups = || {
-                    let mut m = BTreeMap::new();
-                    if let Some(gid) = conflict_group.as_ref() {
-                        m.insert(gid.clone(), BTreeSet::from([claim_sig.clone()]));
+                    let mut m: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                    for cm in memberships {
+                        m.entry(cm.group_id.clone()).or_default().insert(cm.branch_id.clone());
                     }
                     m
                 };
                 match chain_provenance.get_mut(pid) {
-                    Some(entry) => merge_bridge_provenance(entry, &origin, depth, prio, conflict_group.as_deref(), &claim_sig),
+                    Some(entry) => merge_bridge_provenance(entry, &origin, depth, prio, memberships, &claim_sig),
                     None => {
                         chain_provenance.insert(pid.clone(), BridgeCandidate {
                             passage_id: pid.clone(),
@@ -608,7 +607,7 @@ fn structured_traversal(
                     continue;
                 }
                 if let Some(&pos) = out_index.get(pid) {
-                    merge_bridge_provenance(&mut out[pos], &origin, depth, prio, conflict_group.as_deref(), &claim_sig);
+                    merge_bridge_provenance(&mut out[pos], &origin, depth, prio, memberships, &claim_sig);
                     continue;
                 }
                 out_index.insert(pid.clone(), out.len());

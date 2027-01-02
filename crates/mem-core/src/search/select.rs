@@ -67,8 +67,8 @@ pub(crate) struct StructuredBridgeMeta {
     /// the supporting fact(s), distinguishing duplicate evidence of the same
     /// claim from distinct claims sharing seed/depth/non-conflicted metadata.
     pub claim_signatures: BTreeSet<String>,
-    /// Unresolved conflict-group membership (`project|subject_entity_id|predicate`
-    /// -> conflicted claim signatures emitted on this passage).
+    /// Authoritative truth-layer conflict-group memberships (`slot:...` or
+    /// `edge:...` -> conflicted `branch_id` / `fact_id` values emitted here).
     pub conflict_groups: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -80,8 +80,8 @@ pub(crate) struct StructuredBridgeMeta {
 #[derive(Debug, Default)]
 pub(crate) struct StructuredBridgeContext {
     pub bridges: HashMap<String, StructuredBridgeMeta>,
-    /// Unresolved conflict group id -> ALL distinct resolved branch claim
-    /// signatures in that conflicted slot (across the full effective graph).
+    /// Unresolved conflict group id (`slot:...` or `edge:...`) -> ALL distinct
+    /// resolved branch IDs (`fact_id`) in that truth-layer conflict group.
     pub conflict_group_branches: HashMap<String, BTreeSet<String>>,
     /// seed entity id -> normalized mention surfaces of that entity in the
     /// query (for direct hop-1 grounding preservation).
@@ -472,7 +472,24 @@ fn select_direct_grounding(
         if mentions.iter().all(|m| m.split_whitespace().next().is_none()) {
             continue;
         }
-        if state.selected().iter().any(|&sel| matches_any_mention(mentions, state.tokens_of(sel))) {
+        // R2: ownership-aware already-grounded check — when this seed has its
+        // own ownership-verified `chain_root` passage available, an incidental
+        // mention inside a partner's passage must NEVER suppress it.
+        let has_owned_root = order.iter().any(|&idx| {
+            ctx.bridges
+                .get(&view.candidates[idx].passage_id)
+                .is_some_and(|m| m.chain_root && m.seed_entity_id == *seed && m.hop_depth < 2)
+        });
+        let already_grounded = if has_owned_root {
+            state.selected().iter().any(|&sel| {
+                ctx.bridges
+                    .get(&view.candidates[sel].passage_id)
+                    .is_some_and(|m| m.chain_root && m.seed_entity_id == *seed)
+            })
+        } else {
+            state.selected().iter().any(|&sel| matches_any_mention(mentions, state.tokens_of(sel)))
+        };
+        if already_grounded {
             continue;
         }
         for prefer_root in [true, false] {

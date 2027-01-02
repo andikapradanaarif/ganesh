@@ -288,14 +288,14 @@ post-hardening re-verification (M1–M8 hardening commit, outputs saved under
 | temporal_target | 1.00 / 1.00 (20/20) | 1.00 / 1.00 (20/20) | — |
 | adversarial_hub | 0.30 / 0.20 (3/10, 2/10) | **1.00 / 1.00** (10/10) | `chain_root` hop-depth fix |
 
-### 4.2 Post-hardening re-verification summary (M1–M8 & F1–F7)
+### 4.2 Post-hardening re-verification summary (M1–M8, F1–F7, R1–R3)
 
-Re-verified with the final hardening binary after the two-commit cleanup and
-F1–F5/F7 pass (certified models enforced; runtime hashes `a32df1e962aa`,
+Re-verified with the final hardening binary after the M1–M8, F1–F5/F7, and
+R1–R3 polish pass (certified models enforced; runtime hashes `a32df1e962aa`,
 `c5551b3e4463`, `209727cb5bfa` bit-identical; `cargo build --release --workspace`,
 `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test
---release --workspace` **1270 passed / 0 failed / 6 ignored** across 53
-binaries, incl. new F1/F2/F4/F7 and F3/F5 regression tests):
+--release --workspace` **1276 passed / 0 failed / 6 ignored** across 53
+binaries, incl. new R1–R3 unit and model-backed regression tests):
 
 - **multihop-v2** (`--validate-only` **PASS**, 311 questions; both `compact`
   and `default` **PASS**): **100% terminal recall** (`l4_recall`) across all
@@ -322,7 +322,7 @@ binaries, incl. new F1/F2/F4/F7 and F3/F5 regression tests):
   `corpus-v4` FAIL (24/24, 4/6, byte-identical to main baseline `0e04290`);
   `m2-lifecycle` **37/37 PASS**; `stale` **PASS** (5/5); `memory-lifecycle`
   **PASS** (918/918, 168 unique citations); `scripts/verify-certified-models.sh`
-  **ALL GATES PASSED** (`peak_rss=239840`); LoCoMo paired cat5 vs main
+  **ALL GATES PASSED** (`peak_rss=241364`); LoCoMo paired cat5 vs main
   `0e04290` (legacy & adaptive, 2 convs, 303 paired): **0 transitions, 0 new
   leaks, 0/303 churn**, identical R@10 across every category.
 
