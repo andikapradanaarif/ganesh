@@ -2886,3 +2886,321 @@ fn l4_multi_alias_seed_direct_grounding_survives() {
     assert_eq!(resp.status, "ok", "chain-connected coverage must accept through the aliased direct evidence: {:?}", resp.status);
     assert!(ids.contains(&pt.as_str()), "terminal ships alongside: {ids:?}");
 }
+
+// ---------------------------------------------------------------
+// Final hardening regressions (F1, F2, F4, F7).
+// ---------------------------------------------------------------
+
+struct SingleSlotFact<'a> {
+    key: &'a str,
+    subject: &'a str,
+    predicate: &'a str,
+    object_text: &'a str,
+    object_entity: Option<&'a str>,
+    pid: &'a str,
+    text: &'a str,
+    needle: &'a str,
+}
+
+fn write_single_slot_fact(store: &mut Store, f: &SingleSlotFact<'_>) {
+    let spec = FactWriteSpec {
+        idempotency_key: f.key.into(),
+        project: "alpha".into(),
+        scope: String::new(),
+        subject: f.subject.into(),
+        subject_aliases: vec![],
+        entity_kind: "group".into(),
+        predicate: f.predicate.into(),
+        object_text: f.object_text.into(),
+        object_entity: f.object_entity.map(str::to_string),
+        object_entity_aliases: vec![],
+        slot_cardinality: "single".into(),
+        valid_from: Some("2025-01-01".into()),
+        authority: 0,
+        extractor_id: "test".into(),
+        tags: Vec::new(),
+        fact_semantics: String::new(),
+        supports: vec![support(f.pid, f.text, f.needle)],
+        support_groups: vec![],
+    };
+    upsert_fact(store, &spec).expect("upsert single-slot fact");
+}
+
+/// F2: plain-text literal terminal facts (`object_entity_id: None`) must mark
+/// their hop-1 link as `chain_root` identically to entity-valued terminals.
+#[test]
+fn l4_literal_terminal_marks_chain_root_parity_with_entity_terminal() {
+    let run_arm = |entity_terminal: bool| -> (bool, Vec<String>) {
+        let (_dir, mut store) = test_store();
+        imp(&mut store, "r-f2-root", "f2root", "alpha",
+            "Gideon performs with the Lantern ensemble during rehearsal nights every Tuesday");
+        imp(&mut store, "r-f2-hub1", "f2hub1", "alpha",
+            "Gideon performs with the Harbor choir during concert weeks every Sunday");
+        imp(&mut store, "r-f2-hub2", "f2hub2", "alpha",
+            "Gideon performs with the Meadow band during festival days every Saturday");
+        imp(&mut store, "r-f2-term", "f2term", "alpha",
+            "The Lantern ensemble won the 2025 Amber Laurel honor in Vienna");
+        store.rebuild_index().expect("rebuild");
+        let (pr, tr) = passage_of(&store, "r-f2-root");
+        let (ph1, th1) = passage_of(&store, "r-f2-hub1");
+        let (ph2, th2) = passage_of(&store, "r-f2-hub2");
+        let (pt, tt) = passage_of(&store, "r-f2-term");
+        write_fact(&mut store, "f2-root", "alpha", "Gideon", "member_of", "Lantern", Some("Lantern"), "2025-01-01",
+            vec![support(&pr, &tr, "Gideon performs with the Lantern ensemble")]);
+        write_fact(&mut store, "f2-hub1", "alpha", "Gideon", "member_of", "Harbor", Some("Harbor"), "2025-01-01",
+            vec![support(&ph1, &th1, "Gideon performs with the Harbor choir")]);
+        write_fact(&mut store, "f2-hub2", "alpha", "Gideon", "member_of", "Meadow", Some("Meadow"), "2025-01-01",
+            vec![support(&ph2, &th2, "Gideon performs with the Meadow band")]);
+        let obj_ent = entity_terminal.then_some("Amber Laurel");
+        write_fact(&mut store, "f2-term", "alpha", "Lantern", "won_award", "Amber Laurel", obj_ent, "2025-01-01",
+            vec![support(&pt, &tt, "The Lantern ensemble won the 2025 Amber Laurel honor")]);
+        store.rebuild_index().expect("rebuild");
+        let cfg = cfg_soft_wide();
+        let detailed = crate::facts::graph_read::resolve_query_entities_detailed(&store, "What honor did the ensemble that Gideon performs with win?", &projects(), 8).expect("resolve");
+        let primary_seeds: Vec<String> = detailed.iter().map(|(e, _)| e.clone()).collect();
+        let mut vis = std::collections::HashSet::new();
+        let mut prov = std::collections::HashMap::new();
+        let req = super::bridge::BridgeRequest {
+            query: "What honor did the ensemble that Gideon performs with win?",
+            primary_seeds: &primary_seeds,
+            projects: &projects(),
+            as_of: "2026-06-01",
+            query_scope: "",
+            l3_top: &[],
+            hybrid_view: None,
+        };
+        let _ = super::bridge::bridge_passages(&store, &req, &mut vis, &mut prov).expect("bridges");
+        let is_root = prov.get(&pr).is_some_and(|c| c.chain_root);
+        let (resp, _trace) = run_multihop(&store, "What honor did the ensemble that Gideon performs with win?", 5, &cfg, ExecutionTier::L4);
+        let ids: Vec<String> = resp.passages.into_iter().map(|p| p.passage_id).collect();
+        (is_root, ids)
+    };
+    let (ent_root, ent_ids) = run_arm(true);
+    let (lit_root, lit_ids) = run_arm(false);
+    assert!(ent_root, "entity-valued terminal marks hop-1 link as chain_root");
+    assert!(lit_root, "plain-text literal terminal must also mark hop-1 link as chain_root");
+    assert_eq!(lit_ids, ent_ids, "literal and entity terminals must preserve identical direct grounding");
+}
+
+/// F1 (2-way conflict across top_k = 1, 2, 3, 5): zero silent single-branch
+/// "ok" winners; strict tight budgets fail closed with explicit reason;
+/// sufficient budgets return `conflicting_evidence` with both branches.
+#[test]
+fn l4_f1_two_way_conflict_never_returns_single_branch_ok() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-f1-d", "f1d", "alpha",
+        "Thessaly plays viola with the Marrowgate ensemble during Friday rehearsals");
+    imp(&mut store, "r-f1-b1", "f1b1", "alpha",
+        "The Marrowgate ensemble earned the 2024 Alpine Prize in Denver");
+    imp(&mut store, "r-f1-b2", "f1b2", "alpha",
+        "The Marrowgate ensemble earned the 2024 Zephyr Prize in Denver");
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-f1-d");
+    let (p1, t1) = passage_of(&store, "r-f1-b1");
+    let (p2, t2) = passage_of(&store, "r-f1-b2");
+    write_fact(&mut store, "f1-l1", "alpha", "Thessaly", "member_of", "Marrowgate", Some("Marrowgate"), "2025-01-01",
+        vec![support(&pd, &td, "Thessaly plays viola with the Marrowgate ensemble")]);
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f1-b1", subject: "Marrowgate", predicate: "won_award", object_text: "Alpine Prize", object_entity: Some("Alpine Prize"), pid: &p1, text: &t1, needle: "earned the 2024 Alpine Prize" });
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f1-b2", subject: "Marrowgate", predicate: "won_award", object_text: "Zephyr Prize", object_entity: Some("Zephyr Prize"), pid: &p2, text: &t2, needle: "earned the 2024 Zephyr Prize" });
+    store.rebuild_index().expect("rebuild");
+
+    let q = "What prize did the ensemble that Thessaly plays with earn?";
+    for top_k in [1usize, 2, 3, 5] {
+        let strict_cfg = RetrievalConfig::default();
+        let (resp, _trace) = run_multihop(&store, q, top_k, &strict_cfg, ExecutionTier::L4);
+        assert_ne!(resp.status, "ok", "top_k={top_k}: unresolved 2-way conflict must NEVER return status ok: {resp:?}");
+        if resp.status == "conflicting_evidence" {
+            let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+            assert!(ids.contains(&p1.as_str()) && ids.contains(&p2.as_str()),
+                "top_k={top_k}: conflicting_evidence must ship both branches: {ids:?}");
+        } else {
+            assert_eq!(resp.status, "insufficient_context");
+            assert!(resp.passages.is_empty(), "strict fail-closed must return empty passages");
+        }
+    }
+    let soft_cfg = cfg_soft_wide();
+    let (resp5, _) = run_multihop(&store, q, 5, &soft_cfg, ExecutionTier::L4);
+    let ids5: Vec<&str> = resp5.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids5.contains(&p1.as_str()) && ids5.contains(&p2.as_str()), "top_k=5 surfaces both branches: {ids5:?}");
+    assert_eq!(resp5.status, "conflicting_evidence", "top_k=5 returns conflicting_evidence: {resp5:?}");
+}
+
+/// F1 (3-way conflict): tight budgets (top_k = 2, 3) fail closed rather than
+/// shipping a partial subset as "ok"; sufficient budget surfaces all 3 with
+/// `conflicting_evidence`.
+#[test]
+fn l4_f1_three_way_conflict_atomic_and_fail_closed() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-f13-d", "f13d", "alpha",
+        "Cassian plays horn with the Northwind ensemble during Thursday rehearsals");
+    imp(&mut store, "r-f13-b1", "f13b1", "alpha",
+        "The Northwind ensemble earned the 2024 Cedar Prize in Oslo");
+    imp(&mut store, "r-f13-b2", "f13b2", "alpha",
+        "The Northwind ensemble earned the 2024 Birch Prize in Oslo");
+    imp(&mut store, "r-f13-b3", "f13b3", "alpha",
+        "The Northwind ensemble earned the 2024 Maple Prize in Oslo");
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-f13-d");
+    let (p1, t1) = passage_of(&store, "r-f13-b1");
+    let (p2, t2) = passage_of(&store, "r-f13-b2");
+    let (p3, t3) = passage_of(&store, "r-f13-b3");
+    write_fact(&mut store, "f13-l1", "alpha", "Cassian", "member_of", "Northwind", Some("Northwind"), "2025-01-01",
+        vec![support(&pd, &td, "Cassian plays horn with the Northwind ensemble")]);
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f13-b1", subject: "Northwind", predicate: "won_award", object_text: "Cedar Prize", object_entity: Some("Cedar Prize"), pid: &p1, text: &t1, needle: "earned the 2024 Cedar Prize" });
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f13-b2", subject: "Northwind", predicate: "won_award", object_text: "Birch Prize", object_entity: Some("Birch Prize"), pid: &p2, text: &t2, needle: "earned the 2024 Birch Prize" });
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f13-b3", subject: "Northwind", predicate: "won_award", object_text: "Maple Prize", object_entity: Some("Maple Prize"), pid: &p3, text: &t3, needle: "earned the 2024 Maple Prize" });
+    store.rebuild_index().expect("rebuild");
+
+    let q = "What prize did the ensemble that Cassian plays with earn?";
+    for top_k in [2usize, 3] {
+        let (resp, _) = run_multihop(&store, q, top_k, &RetrievalConfig::default(), ExecutionTier::L4);
+        assert_ne!(resp.status, "ok", "top_k={top_k}: 3-way conflict cannot ship partial subset as ok: {resp:?}");
+        if resp.status == "insufficient_context" {
+            assert!(resp.passages.is_empty());
+        }
+    }
+    let (resp8, _) = run_multihop(&store, q, 8, &RetrievalConfig::default(), ExecutionTier::L4);
+    assert_eq!(resp8.status, "conflicting_evidence", "top_k=8 surfaces all 3 branches: {resp8:?}");
+    let ids8: Vec<&str> = resp8.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids8.contains(&p1.as_str()) && ids8.contains(&p2.as_str()) && ids8.contains(&p3.as_str()), "all 3 branches present: {ids8:?}");
+}
+
+/// F1 (shared-passage conflict): when two conflicting claims are both
+/// supported by the SAME passage, that single passage covers both branches
+/// and returns `conflicting_evidence` — never `"ok"`.
+#[test]
+fn l4_f1_shared_passage_conflict_reports_conflicting_evidence() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-f1s-d", "f1sd", "alpha",
+        "Soraya plays oboe with the Clearbrook ensemble during Monday rehearsals");
+    imp(&mut store, "r-f1s-both", "f1sboth", "alpha",
+        "The Clearbrook ensemble earned the 2024 Opal Prize and separately records claim the 2024 Ruby Prize");
+    store.rebuild_index().expect("rebuild");
+    let (pd, td) = passage_of(&store, "r-f1s-d");
+    let (pb, tb) = passage_of(&store, "r-f1s-both");
+    write_fact(&mut store, "f1s-l1", "alpha", "Soraya", "member_of", "Clearbrook", Some("Clearbrook"), "2025-01-01",
+        vec![support(&pd, &td, "Soraya plays oboe with the Clearbrook ensemble")]);
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f1s-b1", subject: "Clearbrook", predicate: "won_award", object_text: "Opal Prize", object_entity: Some("Opal Prize"), pid: &pb, text: &tb, needle: "2024 Opal Prize" });
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f1s-b2", subject: "Clearbrook", predicate: "won_award", object_text: "Ruby Prize", object_entity: Some("Ruby Prize"), pid: &pb, text: &tb, needle: "2024 Ruby Prize" });
+    store.rebuild_index().expect("rebuild");
+
+    let (resp, _) = run_multihop(&store, "What prize did the ensemble that Soraya plays with earn?", 5, &RetrievalConfig::default(), ExecutionTier::L4);
+    assert_eq!(resp.status, "conflicting_evidence", "shared-passage conflict must report conflicting_evidence, never ok: {resp:?}");
+    assert!(resp.passages.iter().any(|p| p.passage_id == pb));
+}
+
+/// F1 (multi-entity query: one conflicted seed + one clean seed): never
+/// silently returns `"ok"` while unresolved conflict branches touch hits.
+#[test]
+fn l4_f1_multi_entity_conflicted_and_clean_seed() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-f1m-da", "f1mda", "alpha", "Dorian plays lute with the Ironvale group on Mondays");
+    imp(&mut store, "r-f1m-db", "f1mdb", "alpha", "Helena plays harp with the Silverfen group on Fridays");
+    imp(&mut store, "r-f1m-ca1", "f1mca1", "alpha", "The Ironvale group won the 2024 Topaz Prize in Berne");
+    imp(&mut store, "r-f1m-ca2", "f1mca2", "alpha", "The Ironvale group won the 2024 Garnet Prize in Berne");
+    imp(&mut store, "r-f1m-cb", "f1mcb", "alpha", "The Silverfen group won the 2024 Quartz Prize in Zurich");
+    store.rebuild_index().expect("rebuild");
+    let (pda, tda) = passage_of(&store, "r-f1m-da");
+    let (pdb, tdb) = passage_of(&store, "r-f1m-db");
+    let (pa1, ta1) = passage_of(&store, "r-f1m-ca1");
+    let (pa2, ta2) = passage_of(&store, "r-f1m-ca2");
+    let (pb, tb) = passage_of(&store, "r-f1m-cb");
+    write_fact(&mut store, "f1m-la", "alpha", "Dorian", "member_of", "Ironvale", Some("Ironvale"), "2025-01-01",
+        vec![support(&pda, &tda, "Dorian plays lute with the Ironvale group")]);
+    write_fact(&mut store, "f1m-lb", "alpha", "Helena", "member_of", "Silverfen", Some("Silverfen"), "2025-01-01",
+        vec![support(&pdb, &tdb, "Helena plays harp with the Silverfen group")]);
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f1m-a1", subject: "Ironvale", predicate: "won_award", object_text: "Topaz Prize", object_entity: Some("Topaz Prize"), pid: &pa1, text: &ta1, needle: "2024 Topaz Prize" });
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f1m-a2", subject: "Ironvale", predicate: "won_award", object_text: "Garnet Prize", object_entity: Some("Garnet Prize"), pid: &pa2, text: &ta2, needle: "2024 Garnet Prize" });
+    write_single_slot_fact(&mut store, &SingleSlotFact { key: "f1m-b", subject: "Silverfen", predicate: "won_award", object_text: "Quartz Prize", object_entity: Some("Quartz Prize"), pid: &pb, text: &tb, needle: "2024 Quartz Prize" });
+    store.rebuild_index().expect("rebuild");
+
+    let (resp, _) = run_multihop(&store, "Compare the prizes won by the groups that Dorian and Helena play with", 8, &RetrievalConfig::default(), ExecutionTier::L4);
+    assert_ne!(resp.status, "ok", "multi-entity query with conflicted seed must not return ok: {resp:?}");
+}
+
+/// F4: non-MultiHop L4 escalations (`ListOrCount`, `PreferenceInference`,
+/// uncovered multipart) must be bit-identical with or without an unrelated
+/// hop-2 group-award chain attached to the queried entity.
+#[test]
+fn l4_f4_non_multihop_escalations_ignore_hop2_chains() {
+    let cases = [
+        (QueryIntent::ListOrCount, "How many different languages does Alice speak?"),
+        (QueryIntent::ListOrCount, "List all the places Alice has visited."),
+        (QueryIntent::PreferenceInference, "What music does Alice prefer?"),
+        (QueryIntent::Single, "What does Alice teach and what is her occupation?"),
+    ];
+    for (intent, query) in cases {
+        let run = |with_hop2: bool| {
+            let (_dir, mut store) = test_store();
+            imp(&mut store, "r-f4-main", "f4main", "alpha",
+                "Alice speaks English and French. Alice visited Kyoto and Lisbon. Alice prefers baroque music. Alice teaches piano and works as a composer.");
+            imp(&mut store, "r-f4-fill1", "f4fill1", "alpha",
+                "Alice speaks about languages, places visited, preferred music, and teaches her occupation.");
+            imp(&mut store, "r-f4-fill2", "f4fill2", "alpha",
+                "Alice listed languages, visited places, music preferences, and teaching occupation notes.");
+            imp(&mut store, "r-f4-mem", "f4mem", "alpha",
+                "Alice belongs to the Starling guild in winter.");
+            if with_hop2 {
+                imp(&mut store, "r-f4-hop2", "f4hop2", "alpha",
+                    "The Starling guild won the 2025 Cobalt Award in Prague.");
+            }
+            for i in 0..4 {
+                imp(&mut store, &format!("r-f4-noise-{i}"), &format!("f4noise{i}"), "alpha",
+                    "Harbor ferries operate hourly across the western bay.");
+            }
+            store.rebuild_index().expect("rebuild");
+            let (pm, tm) = passage_of(&store, "r-f4-mem");
+            write_fact(&mut store, "f4-l1", "alpha", "Alice", "member_of", "Starling", Some("Starling"), "2025-01-01",
+                vec![support(&pm, &tm, "Alice belongs to the Starling guild")]);
+            if with_hop2 {
+                let (ph, th) = passage_of(&store, "r-f4-hop2");
+                write_fact(&mut store, "f4-l2", "alpha", "Starling", "won_award", "Cobalt Award", Some("Cobalt Award"), "2025-01-01",
+                    vec![support(&ph, &th, "won the 2025 Cobalt Award")]);
+            }
+            store.rebuild_index().expect("rebuild");
+            let cfg = cfg_soft_wide();
+            let (resp, _trace) = run_with_intent(&store, query, intent, 5, &cfg);
+            let ids: Vec<String> = resp.passages.into_iter().map(|p| p.passage_id).collect();
+            (ids, resp.status, resp.confidence)
+        };
+        let without = run(false);
+        let with = run(true);
+        assert_eq!(with, without, "F4 non-MultiHop ({intent:?}) query {query:?} must ignore unrelated hop-2 chains");
+    }
+}
+
+/// F7: Seed B's `chain_root` passage that incidentally mentions Seed A must
+/// NOT hijack Seed A's direct grounding slot — Seed A selects its own
+/// `chain_root` passage.
+#[test]
+fn l4_f7_chain_root_direct_grounding_enforces_seed_ownership() {
+    let (_dir, mut store) = test_store();
+    imp(&mut store, "r-f7-b-root", "f7broot", "alpha",
+        "Bram performs with the Willow ensemble alongside Alaric on tour nights");
+    imp(&mut store, "r-f7-a-root", "f7aroot", "alpha",
+        "Alaric performs with the Oakwood ensemble during chamber sessions");
+    imp(&mut store, "r-f7-b-term", "f7bterm", "alpha",
+        "The Willow ensemble won the 2024 Jade Prize in Lyon");
+    imp(&mut store, "r-f7-a-term", "f7aterm", "alpha",
+        "The Oakwood ensemble won the 2024 Pearl Prize in Bern");
+    store.rebuild_index().expect("rebuild");
+    let (pbr, tbr) = passage_of(&store, "r-f7-b-root");
+    let (par, tar) = passage_of(&store, "r-f7-a-root");
+    let (pbt, tbt) = passage_of(&store, "r-f7-b-term");
+    let (pat, tat) = passage_of(&store, "r-f7-a-term");
+    write_fact(&mut store, "f7-b1", "alpha", "Bram", "member_of", "Willow", Some("Willow"), "2025-01-01",
+        vec![support(&pbr, &tbr, "Bram performs with the Willow ensemble")]);
+    write_fact(&mut store, "f7-a1", "alpha", "Alaric", "member_of", "Oakwood", Some("Oakwood"), "2025-01-01",
+        vec![support(&par, &tar, "Alaric performs with the Oakwood ensemble")]);
+    write_fact(&mut store, "f7-b2", "alpha", "Willow", "won_award", "Jade Prize", Some("Jade Prize"), "2025-01-01",
+        vec![support(&pbt, &tbt, "won the 2024 Jade Prize")]);
+    write_fact(&mut store, "f7-a2", "alpha", "Oakwood", "won_award", "Pearl Prize", Some("Pearl Prize"), "2025-01-01",
+        vec![support(&pat, &tat, "won the 2024 Pearl Prize")]);
+    store.rebuild_index().expect("rebuild");
+
+    let cfg = cfg_soft_wide();
+    let (resp, _trace) = run_multihop(&store, "Compare the prizes won by the ensembles that Alaric and Bram perform with", 5, &cfg, ExecutionTier::L4);
+    let ids: Vec<&str> = resp.passages.iter().map(|p| p.passage_id.as_str()).collect();
+    assert!(ids.contains(&par.as_str()), "Seed A must retain its own chain_root direct grounding even when Seed B mentions Alaric: {ids:?}");
+    assert!(ids.contains(&pbr.as_str()), "Seed B retains its own chain_root: {ids:?}");
+}

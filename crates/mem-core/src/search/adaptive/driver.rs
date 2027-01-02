@@ -10,7 +10,7 @@ use crate::search::select::RerankMemo;
 use crate::store::{eligible_revisions, Store, StoreError};
 use crate::types::{ExecutionOutcome, ExecutionStep, ExecutionTier, ExecutionTrace, SearchResponse};
 
-use super::bridge::{append_candidates, bridge_passages, build_corpus_view_from_passages, BridgeCandidate, BridgeRequest};
+use super::bridge::{append_candidates, bridge_passages, build_corpus_view_from_passages, legacy_single_hop_bridge_passages, BridgeCandidate, BridgeRequest};
 use super::verdict::{cap_step, escalate_reason, l0_verdict, l1_corroboration, Verdict};
 use super::{insufficient, AdaptiveNeed};
 
@@ -48,6 +48,7 @@ pub struct AdaptiveDriver {
     /// so wide-cascade clamp interaction and entity-balanced selection
     /// activate exactly there and nowhere else (inert on L0-L3 and legacy).
     pub(crate) l4_structured_bridges: std::collections::HashMap<String, crate::search::select::StructuredBridgeMeta>,
+    pub(crate) l4_conflict_group_branches: std::collections::HashMap<String, std::collections::BTreeSet<String>>,
     pub(crate) l4_seed_mentions: Vec<(String, Vec<String>)>,
     result: Option<(SearchResponse, ExecutionTrace)>,
     result_debug: Option<SearchDebug>,
@@ -198,6 +199,7 @@ impl AdaptiveDriver {
             l4_discovery_ran: false,
             l4_discovered_ids_capture: Vec::new(),
             l4_structured_bridges: std::collections::HashMap::new(),
+            l4_conflict_group_branches: std::collections::HashMap::new(),
             l4_seed_mentions: Vec::new(),
             result: None,
             result_debug: None,
@@ -580,8 +582,7 @@ impl AdaptiveDriver {
                 primary_seeds.push(eid.clone());
             }
         }
-        let mut visible_entities: HashSet<String> = HashSet::new();
-        let mut chain_provenance: std::collections::HashMap<String, BridgeCandidate> = std::collections::HashMap::new();
+        let multihop_intent = self.hybrid_plan().intent == QueryIntent::MultiHop;
         let req = BridgeRequest {
             query: &self.query,
             primary_seeds: &primary_seeds,
@@ -591,12 +592,45 @@ impl AdaptiveDriver {
             l3_top: &self.l3_top,
             hybrid_view: self.hybrid_view.as_ref(),
         };
+        if !multihop_intent {
+            // F4: preserve exact pre-PR #265 single-hop Bridge A + Bridge B
+            // behavior (cap 6, no structured context) for non-MultiHop L4
+            // escalations (ListOrCount, PreferenceInference, multipart).
+            let bridges = legacy_single_hop_bridge_passages(store, &req)?;
+            self.l4_discovery_ran = true;
+            self.l4_candidates_found = bridges.len();
+            if self.cfg.capture_funnel {
+                self.l4_discovered_ids_capture = bridges.clone();
+            }
+            let top: Vec<String> = bridges.into_iter().take(6).collect();
+            self.l4_bridge_ids = top.clone();
+            self.l4_structured_bridges.clear();
+            self.l4_conflict_group_branches.clear();
+            self.l4_seed_mentions.clear();
+            if let Some(view) = self.hybrid_view.as_mut() {
+                let eligible = eligible_revisions(store, projects, as_of, query_scope)?;
+                append_candidates(store, view, top, &eligible)?;
+            }
+            return Ok(());
+        }
+        let mut visible_entities: HashSet<String> = HashSet::new();
+        let mut chain_provenance: std::collections::HashMap<String, BridgeCandidate> = std::collections::HashMap::new();
         let bridges = bridge_passages(store, &req, &mut visible_entities, &mut chain_provenance)?;
         self.l4_discovery_ran = true;
         self.l4_candidates_found = bridges.len();
         if self.cfg.capture_funnel {
             self.l4_discovered_ids_capture = bridges.iter().map(|c| c.passage_id.clone()).collect();
         }
+        // F1: record ALL resolved conflicted branch signatures per conflict
+        // group across the entire truth-resolved graph output (before top-3
+        // skipping or admission capping).
+        let mut conflict_group_branches: std::collections::HashMap<String, std::collections::BTreeSet<String>> = std::collections::HashMap::new();
+        for cand in chain_provenance.values().chain(bridges.iter()) {
+            for (gid, sigs) in &cand.conflict_groups {
+                conflict_group_branches.entry(gid.clone()).or_default().extend(sigs.iter().cloned());
+            }
+        }
+        self.l4_conflict_group_branches = conflict_group_branches;
         let admitted = admit_bridges_balanced(bridges, 8);
         self.l4_bridge_ids = admitted.iter().map(|c| c.passage_id.clone()).collect();
         self.l4_structured_bridges = admitted
@@ -613,6 +647,7 @@ impl AdaptiveDriver {
                         chain_root: c.chain_root,
                         admitted: true,
                         claim_signatures: c.claim_signatures.clone(),
+                        conflict_groups: c.conflict_groups.clone(),
                     },
                 )
             })
@@ -634,6 +669,7 @@ impl AdaptiveDriver {
                             chain_root: prov.chain_root,
                             admitted: false,
                             claim_signatures: prov.claim_signatures.clone(),
+                            conflict_groups: prov.conflict_groups.clone(),
                         },
                     );
                 }
@@ -1016,16 +1052,20 @@ impl AdaptiveDriver {
         let multihop_intent = self.hybrid_plan().intent == QueryIntent::MultiHop;
         let structured_ctx = crate::search::select::StructuredBridgeContext {
             bridges: std::mem::take(&mut self.l4_structured_bridges),
+            conflict_group_branches: std::mem::take(&mut self.l4_conflict_group_branches),
             seed_mentions: std::mem::take(&mut self.l4_seed_mentions),
             multihop_intent,
         };
-        let structured_ref = if structured_ctx.bridges.is_empty() && structured_ctx.seed_mentions.is_empty() { None } else { Some(&structured_ctx) };
+        let structured_ref = if !multihop_intent || (structured_ctx.bridges.is_empty() && structured_ctx.seed_mentions.is_empty()) {
+            None
+        } else {
+            Some(&structured_ctx)
+        };
         let mut memo = std::mem::take(&mut self.rerank_memo);
         let (resp, debug) = evaluate_inner(view, &self.query, "", &self.cfg, &self.as_of, false, Some(&mut memo), structured_ref);
         self.rerank_memo = memo;
-        // The context is consumed by the evaluation round — restore it so
-        // funnel/debug consumers still observe the admission metadata.
         self.l4_structured_bridges = structured_ctx.bridges;
+        self.l4_conflict_group_branches = structured_ctx.conflict_group_branches;
         self.l4_seed_mentions = structured_ctx.seed_mentions;
         self.l4_passages_selected = resp
             .passages

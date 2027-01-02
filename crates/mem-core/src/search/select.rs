@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::accept::{self, AcceptanceTrace};
 use crate::store::permitted;
@@ -67,6 +67,9 @@ pub(crate) struct StructuredBridgeMeta {
     /// the supporting fact(s), distinguishing duplicate evidence of the same
     /// claim from distinct claims sharing seed/depth/non-conflicted metadata.
     pub claim_signatures: BTreeSet<String>,
+    /// Unresolved conflict-group membership (`project|subject_entity_id|predicate`
+    /// -> conflicted claim signatures emitted on this passage).
+    pub conflict_groups: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// L4-only structured bridge context: passage-keyed provenance of every
@@ -77,15 +80,13 @@ pub(crate) struct StructuredBridgeMeta {
 #[derive(Debug, Default)]
 pub(crate) struct StructuredBridgeContext {
     pub bridges: HashMap<String, StructuredBridgeMeta>,
+    /// Unresolved conflict group id -> ALL distinct resolved branch claim
+    /// signatures in that conflicted slot (across the full effective graph).
+    pub conflict_group_branches: HashMap<String, BTreeSet<String>>,
     /// seed entity id -> normalized mention surfaces of that entity in the
     /// query (for direct hop-1 grounding preservation).
     pub seed_mentions: Vec<(String, Vec<String>)>,
-    /// Whether the query router classified this read MultiHop. The L4
-    /// ladder also escalates non-multihop reads (uncovered conjunctive
-    /// clauses, starved list/preference shapes) into bridge discovery, and
-    /// those reads are legitimately answered by hop-1 direct evidence —
-    /// the chain-completion invariant applies exactly when the router
-    /// itself says the question needs chained reasoning.
+    /// Whether the query router classified this read MultiHop.
     pub multihop_intent: bool,
 }
 
@@ -474,14 +475,16 @@ fn select_direct_grounding(
         if state.selected().iter().any(|&sel| matches_any_mention(mentions, state.tokens_of(sel))) {
             continue;
         }
-        let _seed = seed;
         for prefer_root in [true, false] {
             let picked = order.iter().copied().find(|&idx| {
                 let meta = ctx.bridges.get(&view.candidates[idx].passage_id);
                 if meta.is_some_and(|m| m.hop_depth >= 2) {
                     return false;
                 }
-                if prefer_root && !meta.is_some_and(|m| m.chain_root) {
+                // F7: chain_root direct grounding must belong to this seed —
+                // another seed's chain_root passage that incidentally mentions
+                // this seed cannot hijack its direct grounding slot.
+                if prefer_root && !meta.is_some_and(|m| m.chain_root && m.seed_entity_id == *seed) {
                     return false;
                 }
                 matches_any_mention(mentions, state.tokens_of(idx)) && state.can_admit(idx, SelectionPhase::DirectGrounding)
@@ -539,17 +542,98 @@ fn select_bridge_reservations(
             break;
         }
         let Some(list) = per_seed.get(seed.as_str()) else { continue };
-        let mut seed_reserved = 0usize;
         for &idx in list {
-            if state.try_admit(idx, SelectionPhase::BridgeReservation) {
-                seed_reserved += 1;
-                let first_conflicted = ctx.bridges.get(&view.candidates[idx].passage_id).is_some_and(|m| m.conflicted);
-                if !(first_conflicted && seed_reserved < 2) {
+            if state.is_selected(idx) || !state.can_admit(idx, SelectionPhase::BridgeReservation) {
+                continue;
+            }
+            let meta = ctx.bridges.get(&view.candidates[idx].passage_id).expect("meta");
+            let active_groups: Vec<(&str, &BTreeSet<String>)> = meta
+                .conflict_groups
+                .keys()
+                .filter_map(|gid| ctx.conflict_group_branches.get(gid).filter(|all| all.len() >= 2).map(|all| (gid.as_str(), all)))
+                .collect();
+            if active_groups.is_empty() {
+                if state.try_admit(idx, SelectionPhase::BridgeReservation) {
                     break;
                 }
+                continue;
+            }
+            // F1: atomic conflict-group reservation — admit ALL K distinct
+            // branch representatives together if they fit in remaining budget,
+            // or skip the entire conflicted group (never reserve a subset).
+            if try_admit_conflict_group(state, list, view, ctx, idx, &active_groups, reserve_cap) {
+                break;
             }
         }
     }
+}
+
+fn record_group_sigs<'a>(
+    cand: usize,
+    view: &CorpusView,
+    ctx: &'a StructuredBridgeContext,
+    active_groups: &[(&'a str, &BTreeSet<String>)],
+    cov: &mut HashMap<&'a str, BTreeSet<&'a str>>,
+) {
+    if let Some(m) = ctx.bridges.get(&view.candidates[cand].passage_id) {
+        for &(gid, _) in active_groups {
+            if let Some(sigs) = m.conflict_groups.get(gid) {
+                cov.entry(gid).or_default().extend(sigs.iter().map(String::as_str));
+            }
+        }
+    }
+}
+
+fn try_admit_conflict_group<'a>(
+    state: &mut SelectionState<'_>,
+    seed_list: &[usize],
+    view: &CorpusView,
+    ctx: &'a StructuredBridgeContext,
+    anchor: usize,
+    active_groups: &[(&'a str, &BTreeSet<String>)],
+    reserve_cap: usize,
+) -> bool {
+    let mut covered: HashMap<&'a str, BTreeSet<&'a str>> = HashMap::new();
+    for &sel in state.selected() {
+        record_group_sigs(sel, view, ctx, active_groups, &mut covered);
+    }
+    let mut group_picks: Vec<usize> = vec![anchor];
+    record_group_sigs(anchor, view, ctx, active_groups, &mut covered);
+    for &(gid, all_sigs) in active_groups {
+        for sig in all_sigs {
+            if covered.get(gid).is_some_and(|c| c.contains(sig.as_str())) {
+                continue;
+            }
+            let Some(&rep) = seed_list.iter().find(|&&cand| {
+                !state.is_selected(cand)
+                    && !group_picks.contains(&cand)
+                    && state.can_admit(cand, SelectionPhase::BridgeReservation)
+                    && ctx.bridges.get(&view.candidates[cand].passage_id).is_some_and(|m| m.conflict_groups.get(gid).is_some_and(|s| s.contains(sig)))
+            }) else {
+                return false;
+            };
+            group_picks.push(rep);
+            record_group_sigs(rep, view, ctx, active_groups, &mut covered);
+        }
+    }
+    if state.selected().len() + group_picks.len() > reserve_cap {
+        return false;
+    }
+    // Pre-flight shared revision caps before mutating state so the group
+    // admission is strictly all-or-nothing.
+    if state.diversity_mode() {
+        let mut projected = state.rev_counts_clone();
+        for &cand in &group_picks {
+            if !super::recall::rev_cap_admits(&mut projected, &view.candidates[cand].revision, state.max_per_rev()) {
+                return false;
+            }
+        }
+    }
+    for cand in group_picks {
+        let ok = state.try_admit(cand, SelectionPhase::BridgeReservation);
+        debug_assert!(ok, "atomic conflict-group member rejected after pre-flight");
+    }
+    true
 }
 
 fn select_chain_completion(
@@ -984,19 +1068,71 @@ fn evaluate_acceptance(
     trace
 }
 
-/// Stage 7: hit construction, conflict status check, strict/soft abstention
-/// envelope, and final response assembly.
+enum ConflictGateOutcome {
+    None,
+    AllBranchesCovered,
+    PartialBranches { total_branches: usize },
+}
+
+/// F1 universal post-selection conflict gate (ALL `top_k = 1..∞`): inspects
+/// every hit against `ctx.bridges` and `ctx.conflict_group_branches` so no
+/// unresolved contradiction can ever ship as `status: "ok"`.
+fn evaluate_fact_conflict_gate(hits: &[crate::types::PassageHit], structured: Option<&StructuredBridgeContext>) -> ConflictGateOutcome {
+    let Some(ctx) = structured else {
+        return ConflictGateOutcome::None;
+    };
+    let mut covered: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for hit in hits {
+        let Some(meta) = ctx.bridges.get(&hit.passage_id) else { continue };
+        for (gid, sigs) in &meta.conflict_groups {
+            if ctx.conflict_group_branches.get(gid).is_some_and(|all| all.len() >= 2) {
+                covered.entry(gid.as_str()).or_default().extend(sigs.iter().map(String::as_str));
+            }
+        }
+    }
+    if covered.is_empty() {
+        return ConflictGateOutcome::None;
+    }
+    let mut partial_max: Option<usize> = None;
+    for (gid, cov_sigs) in &covered {
+        let total = ctx.conflict_group_branches[*gid].len();
+        if cov_sigs.len() < total {
+            partial_max = Some(partial_max.map_or(total, |prev| prev.max(total)));
+        }
+    }
+    match partial_max {
+        Some(total_branches) => ConflictGateOutcome::PartialBranches { total_branches },
+        None => ConflictGateOutcome::AllBranchesCovered,
+    }
+}
+
+/// Stage 7: hit construction, conflict status check, universal F1 fact-conflict
+/// gate, strict/soft abstention envelope, and final response assembly.
 fn build_response(ectx: &EvalContext<'_>, passage_texts: &[(String, Vec<String>)], trace: AcceptanceTrace, mut debug: SearchDebug) -> (SearchResponse, SearchDebug) {
     let abstain = trace.decision != "ok";
     debug.trace = trace;
     let hits = super::select_hits::build_hits(ectx.view, passage_texts, ectx.cfg.top_k);
-    let (conflicted, _loser_revs) = conflicting_revisions(&hits.iter().map(|h| h.passage_id.clone()).collect::<Vec<_>>(), &ectx.view.candidates);
+    let (rev_conflicted, _loser_revs) = conflicting_revisions(&hits.iter().map(|h| h.passage_id.clone()).collect::<Vec<_>>(), &ectx.view.candidates);
     if hits.is_empty() {
         return (empty_response(ectx.query, ectx.as_of, "insufficient_context"), debug);
     }
-    if abstain {
+    let (fact_conflicted, partial_conflict) = match evaluate_fact_conflict_gate(&hits, ectx.structured) {
+        ConflictGateOutcome::None => (false, None),
+        ConflictGateOutcome::AllBranchesCovered => (true, None),
+        ConflictGateOutcome::PartialBranches { total_branches } => (false, Some(total_branches)),
+    };
+    if let Some(n) = partial_conflict {
+        debug.trace.reasons.push(format!("unresolved fact conflict: result budget cannot accommodate all {n} conflicting branches"));
+        debug.trace.decision = "insufficient_context".to_string();
+    }
+    let conflicted = rev_conflicted || fact_conflicted;
+    if abstain || partial_conflict.is_some() {
         if !ectx.cfg.include_abstained_passages {
-            return (empty_response(ectx.query, ectx.as_of, "insufficient_context"), debug);
+            let mut resp = empty_response(ectx.query, ectx.as_of, "insufficient_context");
+            if partial_conflict.is_some() {
+                resp.abstention_reasons = debug.trace.reasons.clone();
+            }
+            return (resp, debug);
         }
         if let Some(f) = debug.funnel.as_mut() {
             f.delivered_ids = hits.iter().map(|h| h.passage_id.clone()).collect();

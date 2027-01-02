@@ -102,6 +102,18 @@ impl<'a> SelectionState<'a> {
         self.want
     }
 
+    pub(crate) fn diversity_mode(&self) -> bool {
+        self.diversity_mode
+    }
+
+    pub(crate) fn max_per_rev(&self) -> usize {
+        self.max_per_rev
+    }
+
+    pub(crate) fn rev_counts_clone(&self) -> HashMap<String, usize> {
+        self.rev_counts.clone()
+    }
+
     pub(crate) fn is_covered(&self, term: &str) -> bool {
         self.covered.contains(term)
     }
@@ -278,6 +290,7 @@ mod tests {
             chain_root: false,
             admitted,
             claim_signatures: BTreeSet::from([claim.into()]),
+            conflict_groups: std::collections::BTreeMap::new(),
         }
     }
 

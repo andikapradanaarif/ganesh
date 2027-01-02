@@ -288,34 +288,41 @@ post-hardening re-verification (M1–M8 hardening commit, outputs saved under
 | temporal_target | 1.00 / 1.00 (20/20) | 1.00 / 1.00 (20/20) | — |
 | adversarial_hub | 0.30 / 0.20 (3/10, 2/10) | **1.00 / 1.00** (10/10) | `chain_root` hop-depth fix |
 
-### 4.2 Post-hardening re-verification summary (M1–M8)
+### 4.2 Post-hardening re-verification summary (M1–M8 & F1–F7)
 
-Re-verified with the final hardening binary (certified models enforced;
-`cargo build --release --workspace`, `cargo clippy --workspace --all-targets
--- -D warnings` clean, `cargo test --release --workspace` **1260 passed / 0
-failed / 6 ignored** across 53 binaries):
+Re-verified with the final hardening binary after the two-commit cleanup and
+F1–F5/F7 pass (certified models enforced; runtime hashes `a32df1e962aa`,
+`c5551b3e4463`, `209727cb5bfa` bit-identical; `cargo build --release --workspace`,
+`cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test
+--release --workspace` **1270 passed / 0 failed / 6 ignored** across 53
+binaries, incl. new F1/F2/F4/F7 and F3/F5 regression tests):
 
-- **multihop-v2** (both `compact` and `default`): **PASS**, all positive
-  categories 100% L4 recall, `conflict 30/30`, `temporal 46/46`, `0`
-  negative-control leaks, REST=MCP parity `622/622` (1.000), `0` invalid
-  citations, funnel `Delivered: 376` (zero drops). `abstain` is **27/30** in
-  both configs (`h6u-005`, `h6u-031`, `h6u-035` over-accept after M2 removed
-  the blunt `depth>=2` veto; still ≥ 90% PASS). First-shot evidence in
+- **multihop-v2** (`--validate-only` **PASS**, 311 questions; both `compact`
+  and `default` **PASS**): **100% terminal recall** (`l4_recall`) across all
+  positive categories (`hop2_single 60/60`, `hop2_paired 40/40`, `hop2_triple
+  20/20`, `hop3_chain 25/25`, `hop3_chain_triple 20/20`, `temporal_link 26/26`,
+  `temporal_target 20/20`, `adversarial_hub 10/10`), `conflict 30/30`,
+  `temporal 46/46`, `0` negative-control leaks, REST=MCP parity `622/622`
+  (1.000), `0` invalid citations, funnel `Delivered: 376` (zero drops).
+  Full-chain completeness is `1.00` on all 2-hop, temporal, and hub categories;
+  3-hop categories remain `0.00` due to slot-budget arithmetic disclosed in §4.1
+  (`2×3 = 6 > top_k = 5`, `3×3 = 9 > top_k = 8`). `abstain` is **27/30** in both
+  configs (`h6u-005`, `h6u-031`, `h6u-035` over-accept after M2 removed the
+  blunt `depth>=2` veto; still ≥ 90% PASS). First-shot evidence in
   `evidence/multihop-v2/` (`29/30`, only `h6u-035`) is preserved unchanged.
-- **multihop-v1** (both `compact` and `default`): exit 1 (`FAIL`) under M7
-  spec-driven `top_k` — `fixtures/multihop-v1/scoring-spec.json` specifies
-  flat `top_k = 5`, so `hop2_triple` and `hop3_chain_triple` score `0/20`
-  (funnel `Delivered: 296, DroppedAtRerank: 80`), matching §6. All other
-  positive categories 100%, `conflict 30/30`, `temporal 46/46`, `abstain
-  29/30` (`h6u-021`), `0` leaks, parity `622/622` (1.000), `0` invalid
-  citations.
+- **multihop-v1** (M1–M8 hardening check, both `compact` and `default`): exit 1
+  (`FAIL`) under M7 spec-driven `top_k` — `fixtures/multihop-v1/scoring-spec.json`
+  specifies flat `top_k = 5`, so `hop2_triple` and `hop3_chain_triple` score
+  `0/20` (funnel `Delivered: 296, DroppedAtRerank: 80`), matching §6. All other
+  positive categories 100%, `conflict 30/30`, `temporal 46/46`, `abstain 29/30`
+  (`h6u-021`), `0` leaks, parity `622/622` (1.000), `0` invalid citations.
 - **Regression matrix**: `multihop-probe` compact/default 12/12 + pair-both
   6/6 + 0 leaks + parity 18/18; `corpus-v6-core` **PASS** (21/24, 6/6,
   30/30, 132/132); `corpus-v6-broad` **PASS** (21/24, 6/6, 30/30, 126/126);
   `corpus-v4` FAIL (24/24, 4/6, byte-identical to main baseline `0e04290`);
   `m2-lifecycle` **37/37 PASS**; `stale` **PASS** (5/5); `memory-lifecycle`
   **PASS** (918/918, 168 unique citations); `scripts/verify-certified-models.sh`
-  **ALL GATES PASSED** (`peak_rss=241904`); LoCoMo paired cat5 vs main
+  **ALL GATES PASSED** (`peak_rss=239840`); LoCoMo paired cat5 vs main
   `0e04290` (legacy & adaptive, 2 convs, 303 paired): **0 transitions, 0 new
   leaks, 0/303 churn**, identical R@10 across every category.
 

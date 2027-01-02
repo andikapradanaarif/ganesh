@@ -53,6 +53,18 @@ struct KeyFile {
     questions: Vec<KeyQuestion>,
 }
 
+/// Typed question expectation (F3): any misspelled or unknown expectation
+/// fails packet loading loudly instead of silently dropping out of scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum QuestionExpect {
+    Evidence,
+    Abstain,
+    ConflictNoTraverse,
+    ConflictSurface,
+    Noleak,
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 struct KeyQuestion {
     id: String,
@@ -64,7 +76,7 @@ struct KeyQuestion {
     caller_key: String,
     #[serde(default)]
     strict: bool,
-    expect: String,
+    expect: QuestionExpect,
     #[serde(default)]
     required_passage_ids: Vec<String>,
     #[serde(default)]
@@ -306,10 +318,56 @@ fn content_stems(text: &str) -> std::collections::HashSet<String> {
     stems.difference(&stop).cloned().collect()
 }
 
-fn validate_packet(packet: &Packet) -> (Vec<String>, Vec<String>) {
+fn is_positive_category(cat: &str) -> bool {
+    matches!(
+        cat,
+        "hop2_single" | "hop2_paired" | "hop2_triple" | "hop3_chain" | "hop3_chain_triple" | "adversarial_hub"
+    )
+}
+
+fn validate_question_contract(q: &KeyQuestion, errors: &mut Vec<String>) {
+    if is_positive_category(&q.category) || q.category.starts_with("temporal") {
+        if q.expect != QuestionExpect::Evidence {
+            errors.push(format!("{}: category {} requires expect=evidence, got {:?}", q.id, q.category, q.expect));
+        }
+        if q.required_passage_ids.is_empty() {
+            errors.push(format!("{}: category {} requires non-empty required_passage_ids", q.id, q.category));
+        }
+    } else if q.category == "missing_intermediate" {
+        if q.expect != QuestionExpect::Abstain || !q.strict {
+            errors.push(format!("{}: missing_intermediate requires expect=abstain and strict=true", q.id));
+        }
+    } else if q.category == "conflict_hop1" {
+        if q.expect != QuestionExpect::ConflictNoTraverse {
+            errors.push(format!("{}: conflict_hop1 requires expect=conflict_no_traverse, got {:?}", q.id, q.expect));
+        }
+        if q.forbidden_passage_ids.is_empty() {
+            errors.push(format!("{}: conflict_hop1 requires non-empty forbidden_passage_ids", q.id));
+        }
+    } else if q.category == "conflict_hop2" {
+        if q.expect != QuestionExpect::ConflictSurface {
+            errors.push(format!("{}: conflict_hop2 requires expect=conflict_surface, got {:?}", q.id, q.expect));
+        }
+        if q.conflict_branches.len() < 2 {
+            errors.push(format!("{}: conflict_hop2 requires at least 2 conflict_branches", q.id));
+        }
+    } else if matches!(
+        q.category.as_str(),
+        "adversarial_revoked" | "adversarial_foreign" | "adversarial_scope" | "adversarial_future" | "adversarial_conjunctive"
+    ) {
+        if q.expect != QuestionExpect::Noleak {
+            errors.push(format!("{}: category {} requires expect=noleak, got {:?}", q.id, q.category, q.expect));
+        }
+        if q.forbidden_passage_ids.is_empty() {
+            errors.push(format!("{}: category {} requires non-empty forbidden_passage_ids", q.id, q.category));
+        }
+    }
+}
+
+/// Structural packet validation (F3): runs automatically in both
+/// `--validate-only` and normal `run_multihop_eval`.
+fn validate_packet_structure(packet: &Packet) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    // 1. Unique question ids and scoring-spec agreement.
     let ids: std::collections::HashSet<&str> = packet.key.questions.iter().map(|q| q.id.as_str()).collect();
     if ids.len() != packet.key.questions.len() {
         errors.push("duplicate question ids".into());
@@ -320,18 +378,17 @@ fn validate_packet(packet: &Packet) -> (Vec<String>, Vec<String>) {
     let mut cats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for q in &packet.key.questions {
         *cats.entry(q.category.clone()).or_insert(0) += 1;
+        validate_question_contract(q, &mut errors);
     }
     if cats != packet.spec.categories {
         errors.push(format!("scoring spec categories {:?} != key {:?}", packet.spec.categories, cats));
     }
-    // 2. Article/passage existence + zero stemmed leakage on required bridges.
     let texts: std::collections::HashMap<String, String> = packet
         .manifest
         .articles
         .iter()
         .filter_map(|a| std::fs::read_to_string(packet.dir.join(&a.file)).ok().map(|t| (a.revision.clone(), t)))
         .collect();
-    let person_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     for q in &packet.key.questions {
         let qstems = content_stems(&q.query);
         for req in q.required_passage_ids.iter().chain(q.forbidden_passage_ids.iter()).chain(q.conflict_branches.iter()) {
@@ -342,16 +399,12 @@ fn validate_packet(packet: &Packet) -> (Vec<String>, Vec<String>) {
             };
             if q.required_passage_ids.contains(req) {
                 let overlap: Vec<String> = qstems.intersection(&content_stems(text)).cloned().collect();
-                // Entity-name tokens of the query never legitimately overlap;
-                // every overlap is leakage by construction of this packet.
-                let real_overlap: Vec<String> = overlap.into_iter().filter(|t| !person_tokens.contains(t)).collect();
-                if !real_overlap.is_empty() {
-                    errors.push(format!("{}: stemmed lexical leakage {real_overlap:?} into {rid}", q.id));
+                if !overlap.is_empty() {
+                    errors.push(format!("{}: stemmed lexical leakage {overlap:?} into {rid}", q.id));
                 }
             }
         }
     }
-    // 3. Needles resolvable.
     for op in &packet.facts.operations {
         if op["op"].as_str() == Some("fact") {
             let mut check = |arr: &Vec<Value>| {
@@ -371,11 +424,16 @@ fn validate_packet(packet: &Packet) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    // 4. Distractor density.
     let distractors = packet.manifest.articles.iter().filter(|a| a.revision.starts_with("r-noise-") || a.revision.starts_with("r-adecoy-")).count();
     if distractors < 300 {
         errors.push(format!("only {distractors} distractor passages (< 300)"));
     }
+    errors
+}
+
+fn validate_packet(packet: &Packet) -> (Vec<String>, Vec<String>) {
+    let mut errors = validate_packet_structure(packet);
+    let mut warnings: Vec<String> = Vec::new();
     // 5. MultiHop routing under the certified embedder (when available).
     if mem_core::embed::available() {
         let mut non_multihop = 0usize;
@@ -447,7 +505,31 @@ fn classify_search_pair(rest_status: u16, rest_raw: &str, mcp_raw: &str) -> Sear
     }
 }
 
-type CitationVerificationCache = std::collections::HashMap<String, (crate::verification::CitationPairOutcome, Option<(String, String)>)>;
+/// F5: caller-scoped citation verification cache so one caller's citation
+/// openability outcome can never be reused for a different caller key.
+type CitationVerificationCache = std::collections::HashMap<(String, String), (crate::verification::CitationPairOutcome, Option<(String, String)>)>;
+
+fn citation_cache_key(caller_key: &str, token: &str) -> (String, String) {
+    (caller_key.to_string(), token.to_string())
+}
+
+fn cache_lookup(
+    cache: &CitationVerificationCache,
+    caller_key: &str,
+    token: &str,
+) -> Option<(crate::verification::CitationPairOutcome, Option<(String, String)>)> {
+    cache.get(&citation_cache_key(caller_key, token)).cloned()
+}
+
+fn cache_insert(
+    cache: &mut CitationVerificationCache,
+    caller_key: &str,
+    token: &str,
+    outcome: crate::verification::CitationPairOutcome,
+    identity: Option<(String, String)>,
+) {
+    cache.insert(citation_cache_key(caller_key, token), (outcome, identity));
+}
 
 /// Conflict-surfacing correctness (M7): BOTH branches surface together, or
 /// the engine terminally reports the unresolved contradiction. Zero branches
@@ -476,8 +558,8 @@ fn verify_citations(
         }
         let hit_pid = p["passage_id"].as_str().unwrap_or("");
         let hit_rev = p["revision"].as_str().unwrap_or("");
-        if let Some((outcome, identity)) = cache.get(token) {
-            verification.record_reference_reused(token, *outcome);
+        if let Some((outcome, identity)) = cache_lookup(cache, caller_key, token) {
+            verification.record_reference_reused(token, outcome);
             if identity.as_ref().is_some_and(|(pid, rev)| pid != hit_pid || rev != hit_rev) {
                 verification.invalid_items += 1;
             }
@@ -498,7 +580,7 @@ fn verify_citations(
         } else if outcome.check() != crate::verification::CitationCheck::Verified {
             eprintln!("  [FAIL] citation {token} failed strict REST+MCP validation");
         }
-        cache.insert(token.to_string(), (outcome, identity));
+        cache_insert(cache, caller_key, token, outcome, identity);
     }
 }
 
@@ -538,6 +620,20 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
         }
         eprintln!("multihop-eval validation: FAIL ({} errors)", errors.len());
         return 1;
+    }
+
+    // F3: run structural validation automatically in normal execution mode
+    // (never only under --validate-only). Any contract violation returns
+    // INCOMPLETE (exit 3) before running the battery.
+    {
+        let struct_errors = validate_packet_structure(&packet);
+        if !struct_errors.is_empty() {
+            for e in struct_errors.iter().take(40) {
+                eprintln!("  [INCOMPLETE] {e}");
+            }
+            eprintln!("multihop-eval: INCOMPLETE — packet failed structural validation ({} errors)", struct_errors.len());
+            return 3;
+        }
     }
 
     // Measurement configuration: compact pool=8 (bridge genuinely outside the
@@ -753,7 +849,7 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
                 }
             }
             // Abstain correctness (L4, strict).
-            if q.expect == "abstain" && tier == &"L4" {
+            if q.expect == QuestionExpect::Abstain && tier == &"L4" {
                 abstain_total += 1;
                 if status == "insufficient_context" {
                     abstain_correct += 1;
@@ -761,13 +857,13 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
                 row["l4_abstained"] = json!(status == "insufficient_context");
             }
             // Conflict correctness (L4).
-            if tier == &"L4" && q.expect == "conflict_no_traverse" {
+            if tier == &"L4" && q.expect == QuestionExpect::ConflictNoTraverse {
                 conflict_total += 1;
                 if q.forbidden_passage_ids.iter().all(|f| !ids.contains(f)) {
                     conflict_correct += 1;
                 }
             }
-            if tier == &"L4" && q.expect == "conflict_surface" {
+            if tier == &"L4" && q.expect == QuestionExpect::ConflictSurface {
                 conflict_total += 1;
                 let present = q.conflict_branches.iter().filter(|b| ids.contains(*b)).count();
                 if conflict_surface_correct(present, &status) {
@@ -786,10 +882,22 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
 
     drop(server);
 
-    // ---- Report assembly ----
+    // ---- Report assembly + expected vs measured denominator check (F3) ----
     let mut categories = json!({});
     let mut spec_failures: Vec<String> = Vec::new();
-    let positive_cats = ["hop2_single", "hop2_paired", "hop2_triple", "hop3_chain", "hop3_chain_triple", "adversarial_hub"];
+    let mut denom_failures: Vec<String> = Vec::new();
+    let expected_temporal = packet.key.questions.iter().filter(|q| q.category.starts_with("temporal")).count();
+    let expected_abstain = packet.key.questions.iter().filter(|q| q.expect == QuestionExpect::Abstain).count();
+    let expected_conflict = packet.key.questions.iter().filter(|q| matches!(q.expect, QuestionExpect::ConflictNoTraverse | QuestionExpect::ConflictSurface)).count();
+    if temporal_total < expected_temporal {
+        denom_failures.push(format!("temporal denominator {temporal_total} < expected {expected_temporal}"));
+    }
+    if abstain_total < expected_abstain {
+        denom_failures.push(format!("abstain denominator {abstain_total} < expected {expected_abstain}"));
+    }
+    if conflict_total < expected_conflict {
+        denom_failures.push(format!("conflict denominator {conflict_total} < expected {expected_conflict}"));
+    }
     for (cat, m) in &cat_metrics {
         let l3_recall = if m[0].total == 0 { 0.0 } else { m[0].hits as f64 / m[0].total as f64 };
         let l4_recall = if m[1].total == 0 { 0.0 } else { m[1].hits as f64 / m[1].total as f64 };
@@ -807,8 +915,14 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
                 "l4_p50": percentile(&lat4, 0.50), "l4_p95": percentile(&lat4, 0.95),
             },
         });
-        if positive_cats.contains(&cat.as_str()) && l4_recall < packet.spec.min_l4_recall_evidence {
-            spec_failures.push(format!("{cat}: L4 recall {l4_recall:.2} < {}", packet.spec.min_l4_recall_evidence));
+        if is_positive_category(cat) {
+            let expected_cat = packet.spec.categories.get(cat).copied().unwrap_or(0);
+            if m[1].total < expected_cat {
+                denom_failures.push(format!("{cat}: measured denominator {} < expected {expected_cat}", m[1].total));
+            }
+            if l4_recall < packet.spec.min_l4_recall_evidence {
+                spec_failures.push(format!("{cat}: L4 recall {l4_recall:.2} < {}", packet.spec.min_l4_recall_evidence));
+            }
         }
     }
     let spec = &packet.spec;
@@ -843,7 +957,10 @@ pub fn run_multihop_eval(packet_dir: &str, config: &str, out_path: Option<&str>,
         ));
     }
 
-    let verdict = if transport_errors > 0 {
+    let verdict = if transport_errors > 0 || !denom_failures.is_empty() {
+        for e in &denom_failures {
+            eprintln!("  [INCOMPLETE] {e}");
+        }
         "INCOMPLETE"
     } else if spec_failures.is_empty() {
         "PASS"
@@ -1036,7 +1153,7 @@ mod tests {
             scope: String::new(),
             caller_key: "key-alpha".into(),
             strict: false,
-            expect: "deliver".into(),
+            expect: QuestionExpect::Evidence,
             required_passage_ids: vec![],
             chain_passage_ids: vec![],
             forbidden_passage_ids: vec![],
@@ -1058,5 +1175,71 @@ mod tests {
         // Missing top_k falls back to 5 for hand-written partial specs.
         let partial = spec(None, &[]);
         assert_eq!(question("hop2_single").top_k_for(&partial), 5);
+    }
+
+    #[test]
+    fn malformed_three_question_packet_fails_closed() {
+        // Misspelled "abstian" must fail deserialization loudly.
+        let bad_json = r#"{"questions":[
+            {"id":"q1","category":"hop2_single","query":"q","as_of":"2026-01-01","caller_key":"key-alpha","expect":"evidence","required_passage_ids":[]},
+            {"id":"q2","category":"missing_intermediate","query":"q","as_of":"2026-01-01","caller_key":"key-alpha","strict":true,"expect":"abstian"},
+            {"id":"q3","category":"conflict_hop2","query":"q","as_of":"2026-01-01","caller_key":"key-alpha","expect":"conflict_surface","conflict_branches":["r1#p1"]}
+        ]}"#;
+        assert!(serde_json::from_str::<KeyFile>(bad_json).is_err(), "misspelled expect must fail packet load");
+
+        // Even with valid expect spellings, empty required_passage_ids on a
+        // positive question, non-strict abstain, and <2 conflict_branches must
+        // all fail structural validation (blocking PASS in run mode too).
+        let dir = tempfile::tempdir().unwrap();
+        let pkt = Packet {
+            dir: dir.path().to_path_buf(),
+            manifest: Manifest { articles: vec![] },
+            facts: FactsFile { operations: vec![] },
+            key: KeyFile {
+                questions: vec![
+                    KeyQuestion { id: "q1".into(), category: "hop2_single".into(), query: "q".into(), as_of: "2026-01-01".into(), scope: String::new(), caller_key: "key-alpha".into(), strict: false, expect: QuestionExpect::Evidence, required_passage_ids: vec![], chain_passage_ids: vec![], forbidden_passage_ids: vec![], conflict_branches: vec![] },
+                    KeyQuestion { id: "q2".into(), category: "missing_intermediate".into(), query: "q".into(), as_of: "2026-01-01".into(), scope: String::new(), caller_key: "key-alpha".into(), strict: false, expect: QuestionExpect::Abstain, required_passage_ids: vec![], chain_passage_ids: vec![], forbidden_passage_ids: vec![], conflict_branches: vec![] },
+                    KeyQuestion { id: "q3".into(), category: "conflict_hop2".into(), query: "q".into(), as_of: "2026-01-01".into(), scope: String::new(), caller_key: "key-alpha".into(), strict: false, expect: QuestionExpect::ConflictSurface, required_passage_ids: vec![], chain_passage_ids: vec![], forbidden_passage_ids: vec![], conflict_branches: vec!["r1#p1".into()] },
+                ],
+            },
+            spec: ScoringSpec {
+                questions_total: 3,
+                categories: [("hop2_single".into(), 1), ("missing_intermediate".into(), 1), ("conflict_hop2".into(), 1)].into_iter().collect(),
+                min_l4_recall_evidence: 0.9,
+                negative_leaks_max: 0,
+                abstain_correct_min_fraction: 0.9,
+                conflict_correct_min_fraction: 0.9,
+                temporal_correct_min_fraction: 0.9,
+                adapter_parity_min_fraction: 1.0,
+                citation_integrity_min_fraction: 1.0,
+                top_k: Some(5),
+                top_k_per_category: std::collections::HashMap::new(),
+            },
+        };
+        let errs = validate_packet_structure(&pkt);
+        assert!(errs.iter().any(|e| e.contains("q1") && e.contains("required_passage_ids")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("q2") && e.contains("strict=true")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("q3") && e.contains("conflict_branches")), "{errs:?}");
+    }
+
+    #[test]
+    fn citation_cache_is_isolated_across_caller_keys() {
+        let mut cache: CitationVerificationCache = std::collections::HashMap::new();
+        let valid = json!({
+            "citation": "tok1", "passage_id": "r1#p1", "revision": "r1",
+            "article_id": "a", "section": "lead", "text": "t",
+            "source": {"article_id": "a", "title": "t", "publisher": "p", "url": "u", "revision_url": "ru", "license": "l"}
+        });
+        let ok = crate::verification::validate_citation_pair_detailed(&valid, &valid, "tok1");
+        let denied = crate::verification::validate_citation_pair_detailed(
+            &json!({"status":"error"}),
+            &json!({"status":"error"}),
+            "tok1",
+        );
+        cache_insert(&mut cache, "key-alpha", "tok1", ok, Some(("r1#p1".into(), "r1".into())));
+        assert!(cache_lookup(&cache, "key-beta", "tok1").is_none(), "beta must not reuse alpha cache entry");
+        cache_insert(&mut cache, "key-beta", "tok1", denied, None);
+        assert_eq!(cache_lookup(&cache, "key-alpha", "tok1").unwrap().0.check(), crate::verification::CitationCheck::Verified);
+        assert_ne!(cache_lookup(&cache, "key-beta", "tok1").unwrap().0.check(), crate::verification::CitationCheck::Verified);
     }
 }

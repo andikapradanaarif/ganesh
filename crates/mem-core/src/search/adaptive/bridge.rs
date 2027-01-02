@@ -6,7 +6,7 @@
 //! SQL and re-validates revision eligibility per row: nothing restricted,
 //! revoked, superseded, future-dated or foreign can ever enter the pool.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::facts::graph_read::{self, BridgeRead};
 use crate::search::{query_terms, salient_entities, stemmed_tokens, CandidateRow, CorpusView};
@@ -279,6 +279,11 @@ pub(crate) struct BridgeCandidate {
     /// as mirrored directional pairs: "Alice manages Carol" vs "Carol
     /// manages Alice").
     pub claim_signatures: BTreeSet<String>,
+    /// Unresolved conflict-group membership (F1): maps canonical conflict
+    /// group id (`project|subject_entity_id|predicate`) to the claim
+    /// signature(s) of conflicted facts emitted on this passage. Enables
+    /// atomic group reservation and the universal post-selection conflict gate.
+    pub conflict_groups: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Canonical identity of a truth-resolved fact claim for duplicate-evidence
@@ -293,6 +298,11 @@ fn fact_claim_signature(fact: &graph_read::EffectiveFact) -> String {
         .map(|s| format!("ent:{s}"))
         .unwrap_or_else(|| format!("txt:{}", fact.object_text.trim().to_ascii_lowercase()));
     format!("{}|{}|{obj}", fact.subject_entity_id, fact.predicate.trim().to_ascii_lowercase())
+}
+
+/// Canonical conflict-group identity for an unresolved contradicted slot (F1).
+fn fact_conflict_group_id(fact: &graph_read::EffectiveFact) -> String {
+    format!("{}|{}|{}", fact.project, fact.subject_entity_id, fact.predicate)
 }
 
 /// Bounded 2/3-hop truth-verified traversal over the effective bridge graph:
@@ -326,9 +336,20 @@ fn fact_claim_signature(fact: &graph_read::EffectiveFact) -> String {
 /// depth keeps the DEEPER chain position when the same seed reaches the same
 /// passage at multiple depths — depth-tiered ordering downstream keys on the
 /// strongest chain position the truth pipeline verified.
-fn merge_bridge_provenance(entry: &mut BridgeCandidate, origin: &Option<String>, depth: u8, priority: i64, conflicted: bool, claim_sig: &str) {
+fn merge_bridge_provenance(
+    entry: &mut BridgeCandidate,
+    origin: &Option<String>,
+    depth: u8,
+    priority: i64,
+    conflict_group: Option<&str>,
+    claim_sig: &str,
+) {
+    let conflicted = conflict_group.is_some();
     entry.conflicted |= conflicted;
     entry.claim_signatures.insert(claim_sig.to_string());
+    if let Some(gid) = conflict_group {
+        entry.conflict_groups.entry(gid.to_string()).or_default().insert(claim_sig.to_string());
+    }
     match (&entry.seed_entity_id, origin) {
         (None, Some(_)) => {
             entry.seed_entity_id = origin.clone();
@@ -523,6 +544,7 @@ fn structured_traversal(
             let connects_two = seed_set.contains(fact.subject_entity_id.as_str())
                 && fact.object_entity_id.as_deref().is_some_and(|o| seed_set.contains(o) && o != fact.subject_entity_id);
             let claim_sig = fact_claim_signature(fact);
+            let conflict_group = (fact.status == "conflicted").then(|| fact_conflict_group_id(fact));
             for pid in &fact.passage_ids {
                 if origin.is_none() && conflicted_objects.contains(&fact.subject_entity_id) {
                     continue;
@@ -540,28 +562,34 @@ fn structured_traversal(
                 }
                 // Chain provenance is recorded for EVERY truth-resolved
                 // structured chain passage — including passages already in
-                // l3_top[..3]. The top-3 skip below exists only to keep
-                // admission/funnel semantics unchanged; it must never erase
-                // the provenance itself (M1): a hop-2 answering passage the
-                // L3 pipeline already surfaced is still depth-2 chain
-                // evidence, and chain-aware acceptance keys on exactly this
-                // record.
-                let conflicted_fact = fact.status == "conflicted";
+                // l3_top[..3]. F2: depth >= 2 deep_links record regardless of
+                // object_entity_id so plain-text literal terminals mark their
+                // hop-1 link as chain_root identically to entity terminals.
+                let conflicted_fact = conflict_group.is_some();
                 if subject_anchored {
-                    if let (Some(seed), Some(obj)) = (origin.as_ref(), fact.object_entity_id.as_ref()) {
+                    if let Some(seed) = origin.as_ref() {
                         if depth == 1 {
-                            let entry = pid_link_objects.entry(pid.clone()).or_default();
-                            let pair = (seed.clone(), obj.clone());
-                            if !entry.contains(&pair) {
-                                entry.push(pair);
+                            if let Some(obj) = fact.object_entity_id.as_ref() {
+                                let entry = pid_link_objects.entry(pid.clone()).or_default();
+                                let pair = (seed.clone(), obj.clone());
+                                if !entry.contains(&pair) {
+                                    entry.push(pair);
+                                }
                             }
                         } else {
                             deep_links.insert((seed.clone(), fact.subject_entity_id.clone()));
                         }
                     }
                 }
+                let init_groups = || {
+                    let mut m = BTreeMap::new();
+                    if let Some(gid) = conflict_group.as_ref() {
+                        m.insert(gid.clone(), BTreeSet::from([claim_sig.clone()]));
+                    }
+                    m
+                };
                 match chain_provenance.get_mut(pid) {
-                    Some(entry) => merge_bridge_provenance(entry, &origin, depth, prio, conflicted_fact, &claim_sig),
+                    Some(entry) => merge_bridge_provenance(entry, &origin, depth, prio, conflict_group.as_deref(), &claim_sig),
                     None => {
                         chain_provenance.insert(pid.clone(), BridgeCandidate {
                             passage_id: pid.clone(),
@@ -572,6 +600,7 @@ fn structured_traversal(
                             conflicted: conflicted_fact,
                             chain_root: false,
                             claim_signatures: BTreeSet::from([claim_sig.clone()]),
+                            conflict_groups: init_groups(),
                         });
                     }
                 }
@@ -579,9 +608,7 @@ fn structured_traversal(
                     continue;
                 }
                 if let Some(&pos) = out_index.get(pid) {
-                    // Duplicate discovery merge shares the exact provenance
-                    // merge semantics (M8) in place — zero cloning.
-                    merge_bridge_provenance(&mut out[pos], &origin, depth, prio, conflicted_fact, &claim_sig);
+                    merge_bridge_provenance(&mut out[pos], &origin, depth, prio, conflict_group.as_deref(), &claim_sig);
                     continue;
                 }
                 out_index.insert(pid.clone(), out.len());
@@ -594,6 +621,7 @@ fn structured_traversal(
                     conflicted: conflicted_fact,
                     chain_root: false,
                     claim_signatures: BTreeSet::from([claim_sig.clone()]),
+                    conflict_groups: init_groups(),
                 });
             }
             // Frontier extension: ONLY pointwise-active, non-conflicted
@@ -666,6 +694,189 @@ fn structured_traversal(
 /// `facts::graph_read`) + Bridge B (uncovered-facet salient-entity
 /// cross-session FTS), seed-bucket ordered, deduplicated against the pool,
 /// per-bucket capped so hub entities cannot starve sibling seeds.
+fn append_bridge_b_candidates(
+    store: &Store,
+    terms: &[String],
+    uncovered: &[String],
+    l3_top: &[(String, String)],
+    eligible: &HashMap<String, RevisionMeta>,
+    top3_revs: &HashSet<String>,
+    push: &mut dyn FnMut(String),
+) -> Result<(), StoreError> {
+    let mut entity_terms: Vec<String> = Vec::new();
+    let mut entity_term_set: HashSet<String> = HashSet::new();
+    let query_tokens: HashSet<String> = terms.iter().cloned().collect();
+    for (_, text) in l3_top {
+        for ent in salient_entities(text, &query_tokens) {
+            if entity_terms.len() >= 6 {
+                break;
+            }
+            if entity_term_set.insert(ent.clone()) {
+                entity_terms.push(ent);
+            }
+        }
+    }
+    if !entity_terms.is_empty() && !uncovered.is_empty() {
+        let entq = entity_terms.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
+        let unq = uncovered.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
+        let q = format!("({entq}) AND ({unq})");
+        let mut stmt = store.conn.prepare(
+            "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
+             JOIN passages p ON p.id = f.passage_id
+             WHERE passages_fts MATCH ?1
+             ORDER BY score ASC, f.passage_id ASC
+             LIMIT 40",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![q], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut cross: Vec<String> = Vec::new();
+        let mut same: Vec<String> = Vec::new();
+        for row in rows {
+            let row = row?;
+            if !eligible.contains_key(&row.2) {
+                continue;
+            }
+            if top3_revs.contains(&row.2) {
+                same.push(row.0);
+            } else {
+                cross.push(row.0);
+            }
+        }
+        for pid in cross.into_iter().chain(same) {
+            push(pid);
+        }
+    }
+    if !entity_terms.is_empty() {
+        let marks = entity_terms.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT pe.passage_id, COUNT(DISTINCT pe.entity) AS shared, p.revision FROM passage_entities pe
+             JOIN passages p ON p.id = pe.passage_id
+             WHERE pe.entity IN ({marks}) GROUP BY pe.passage_id
+             HAVING shared >= 2 ORDER BY shared DESC, pe.passage_id ASC LIMIT 40"
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::types::ToSql> = entity_terms.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            let row = row?;
+            if !eligible.contains_key(&row.1) || top3_revs.contains(&row.1) {
+                continue;
+            }
+            push(row.0);
+        }
+    }
+    Ok(())
+}
+
+/// Legacy single-hop Bridge A + Bridge B discovery for non-MultiHop L4
+/// escalations (F4): exact pre-PR #265 semantics (no depth-2/3 expansion,
+/// no balanced admission, no structured context, pool-resident skipped,
+/// capped at 12 discovered / 6 admitted).
+pub(crate) fn legacy_single_hop_bridge_passages(
+    store: &Store,
+    req: &BridgeRequest<'_>,
+) -> Result<Vec<String>, StoreError> {
+    let eligible = eligible_revisions(store, req.projects, req.as_of, req.query_scope)?;
+    let terms = query_terms(req.query);
+    let top3_ids: Vec<String> = req.l3_top.iter().map(|(pid, _)| pid.clone()).collect();
+    let top3_set: HashSet<&str> = top3_ids.iter().map(String::as_str).collect();
+    let top3_revs: HashSet<String> = req
+        .hybrid_view
+        .map(|v| v.candidates.iter().filter(|c| top3_set.contains(c.passage_id.as_str())).map(|c| c.revision.clone()).collect())
+        .unwrap_or_default();
+    let mut uncovered: Vec<String> = Vec::new();
+    let mut seen_uncovered: HashSet<&str> = HashSet::new();
+    let top3_tokens: HashSet<String> = req.l3_top.iter().flat_map(|(_, text)| stemmed_tokens(text)).collect();
+    for t in &terms {
+        if !top3_tokens.contains(t) && seen_uncovered.insert(t.as_str()) {
+            uncovered.push(t.clone());
+        }
+    }
+    let mut seeds: Vec<String> = req.primary_seeds.to_vec();
+    let mut seed_set_owned: HashSet<String> = seeds.iter().cloned().collect();
+    if !top3_ids.is_empty() {
+        let grounded = graph_read::entities_grounded_in_passages(store, &top3_ids, req.projects, req.as_of, req.query_scope)?;
+        for e in grounded {
+            if seeds.len() >= 8 {
+                break;
+            }
+            if seed_set_owned.insert(e.clone()) {
+                seeds.push(e);
+            }
+        }
+    }
+    let mut tagged: Vec<(String, i64)> = Vec::new();
+    let mut seen_tagged: HashSet<String> = HashSet::new();
+    if !seeds.is_empty() {
+        let read = BridgeRead { seeds: &seeds, uncovered_terms: &uncovered, projects: req.projects, as_of: req.as_of, scope: req.query_scope };
+        let effective = graph_read::effective_bridge_graph(store, &read)?;
+        let mut seen_fpids: HashSet<&str> = HashSet::new();
+        let mut all_fpids: Vec<String> = Vec::new();
+        for f in &effective {
+            for pid in &f.passage_ids {
+                if seen_fpids.insert(pid.as_str()) {
+                    all_fpids.push(pid.clone());
+                }
+            }
+        }
+        let revmap = batch_revisions(store, &all_fpids)?;
+        let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+        for fact in &effective {
+            let connects_two = seed_set.contains(fact.subject_entity_id.as_str())
+                && fact.object_entity_id.as_deref().is_some_and(|o| seed_set.contains(o) && o != fact.subject_entity_id);
+            let object_lower = fact.object_text.to_ascii_lowercase();
+            let carries_uncovered = uncovered.iter().any(|t| object_lower.contains(t.as_str()));
+            for pid in &fact.passage_ids {
+                if top3_set.contains(pid.as_str()) || !seen_tagged.insert(pid.clone()) {
+                    continue;
+                }
+                let rev = revmap.get(pid).cloned().unwrap_or_default();
+                let mut prio = 0i64;
+                if connects_two {
+                    prio += 2;
+                }
+                if carries_uncovered {
+                    prio += 1;
+                }
+                if !rev.is_empty() && !top3_revs.contains(&rev) {
+                    prio += 1;
+                }
+                tagged.push((pid.clone(), prio));
+            }
+        }
+    }
+    let mut push = |pid: String| {
+        if seen_tagged.insert(pid.clone()) {
+            tagged.push((pid, 0));
+        }
+    };
+    append_bridge_b_candidates(store, &terms, &uncovered, req.l3_top, &eligible, &top3_revs, &mut push)?;
+    tagged.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let in_pool: HashSet<String> = req
+        .hybrid_view
+        .map(|v| v.candidates.iter().map(|c| c.passage_id.clone()).collect())
+        .unwrap_or_default();
+    let tagged_pids: Vec<String> = tagged.iter().map(|(p, _)| p.clone()).collect();
+    let final_revs = batch_revisions(store, &tagged_pids)?;
+    let mut out: Vec<String> = Vec::new();
+    let mut out_seen: HashSet<String> = HashSet::new();
+    for (pid, _) in tagged {
+        if out.len() >= 12 {
+            break;
+        }
+        if in_pool.contains(&pid) || !out_seen.insert(pid.clone()) {
+            continue;
+        }
+        if final_revs.get(&pid).is_some_and(|rev| eligible.contains_key(rev)) {
+            out.push(pid);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn bridge_passages(
     store: &Store,
     req: &BridgeRequest<'_>,
@@ -726,77 +937,22 @@ pub(crate) fn bridge_passages(
     let mut tagged_pids: HashSet<String> = tagged.iter().map(|c| c.passage_id.clone()).collect();
 
     // ---- Bridge B: uncovered-facet salient-entity cross-session ----
-    let mut entity_terms: Vec<String> = Vec::new();
-    let mut entity_term_set: HashSet<String> = HashSet::new();
-    let query_tokens: HashSet<String> = terms.iter().cloned().collect();
-    for (_, text) in req.l3_top {
-        for ent in salient_entities(text, &query_tokens) {
-            if entity_terms.len() >= 6 {
-                break;
-            }
-            if entity_term_set.insert(ent.clone()) {
-                entity_terms.push(ent);
-            }
+    let mut push = |pid: String| {
+        if tagged_pids.insert(pid.clone()) {
+            tagged.push(BridgeCandidate {
+                passage_id: pid,
+                seed_entity_id: None,
+                hop_depth: 0,
+                priority: 0,
+                structured_query_seed: false,
+                conflicted: false,
+                chain_root: false,
+                claim_signatures: BTreeSet::new(),
+                conflict_groups: BTreeMap::new(),
+            });
         }
-    }
-    if !entity_terms.is_empty() && !uncovered.is_empty() {
-        let entq = entity_terms.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
-        let unq = uncovered.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
-        let q = format!("({entq}) AND ({unq})");
-        let mut stmt = store.conn.prepare(
-            "SELECT f.passage_id, bm25(passages_fts) AS score, p.revision FROM passages_fts f
-             JOIN passages p ON p.id = f.passage_id
-             WHERE passages_fts MATCH ?1
-             ORDER BY score ASC, f.passage_id ASC
-             LIMIT 40",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![q], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, String>(2)?))
-        })?;
-        let mut cross: Vec<String> = Vec::new();
-        let mut same: Vec<String> = Vec::new();
-        for row in rows {
-            let row = row?;
-            if !eligible.contains_key(&row.2) {
-                continue;
-            }
-            if top3_revs.contains(&row.2) {
-                same.push(row.0);
-            } else {
-                cross.push(row.0);
-            }
-        }
-        // Cross-session bridges outrank same-session reinforcement.
-        for pid in cross.into_iter().chain(same) {
-            if tagged_pids.insert(pid.clone()) {
-                tagged.push(BridgeCandidate { passage_id: pid, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false, chain_root: false, claim_signatures: BTreeSet::new() });
-            }
-        }
-    }
-    // Multi-entity overlap via passage_entities (shared >= 2, different revision).
-    if !entity_terms.is_empty() {
-        let marks = entity_terms.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT pe.passage_id, COUNT(DISTINCT pe.entity) AS shared, p.revision FROM passage_entities pe
-             JOIN passages p ON p.id = pe.passage_id
-             WHERE pe.entity IN ({marks}) GROUP BY pe.passage_id
-             HAVING shared >= 2 ORDER BY shared DESC, pe.passage_id ASC LIMIT 40"
-        );
-        let mut stmt = store.conn.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::types::ToSql> = entity_terms.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
-        let rows = stmt.query_map(params.as_slice(), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(2)?))
-        })?;
-        for row in rows {
-            let row = row?;
-            if !eligible.contains_key(&row.1) || top3_revs.contains(&row.1) {
-                continue;
-            }
-            if tagged_pids.insert(row.0.clone()) {
-                tagged.push(BridgeCandidate { passage_id: row.0, seed_entity_id: None, hop_depth: 0, priority: 0, structured_query_seed: false, conflicted: false, chain_root: false, claim_signatures: BTreeSet::new() });
-            }
-        }
-    }
+    };
+    append_bridge_b_candidates(store, &terms, &uncovered, req.l3_top, &eligible, &top3_revs, &mut push)?;
 
     // Deterministic discovery order: grouped by seed bucket (primary seeds
     // in query-resolution order first, the unattributed bucket last), then
